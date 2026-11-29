@@ -9,7 +9,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 SEGMENTED_BACKUP_SCHEMA_VERSION = 2
 SEGMENT_CATALOG_VERSION = 1
@@ -191,6 +191,44 @@ def describe_names(values: Sequence[str]) -> str:
     text = ", ".join(json.dumps(name) for name in printed_names(values))
     hidden = len(values) - MAX_PRINTED_NAMES
     return f"{text} and {hidden} more" if hidden > 0 else text
+
+
+class PublicationLink(NamedTuple):
+    temporary: Path
+    published: os.stat_result
+
+    def finish(self, path: Path) -> None:
+        # The history write lock serializes publishers. Keep both name checks,
+        # the unlink and its durability barrier in the same opened directory.
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            expected = _file_identity(self.published)
+            for name in (path.name, self.temporary.name):
+                if _file_identity(os.stat(name, dir_fd=directory, follow_symlinks=False)) != expected:
+                    raise ValueError("History publication link changed before cleanup.")
+            os.unlink(self.temporary.name, dir_fd=directory)
+            os.fsync(directory)
+            remaining = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+            if remaining.st_nlink != 1 or not os.path.samestat(remaining, self.published):
+                raise ValueError("History publication changed during cleanup.")
+        finally:
+            os.close(directory)
+
+
+def publication_link(path: Path, *, prefix: str, invalid: str) -> PublicationLink | None:
+    """Recognize only the two names left by the no-replace JSON publisher."""
+    published = path.lstat()
+    if published.st_nlink == 1:
+        return None
+    if stat.S_ISREG(published.st_mode) and published.st_nlink == 2:
+        name_pattern = re.compile(re.escape(prefix) + r"[a-z0-9_]{8}\.json")
+        for name in scan_folder(
+            path.parent, role="publication folder", matches=lambda name: name_pattern.fullmatch(name) is not None,
+        ):
+            temporary = path.with_name(name)
+            if os.path.samestat(temporary.lstat(), published):
+                return PublicationLink(temporary, published)
+    raise ValueError(invalid)
 
 
 def activation_pending_path(hot_path: str | os.PathLike[str]) -> Path:
