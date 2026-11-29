@@ -2338,6 +2338,12 @@ class HistoryCollector:
             value = summary.get(field_name)
             if value is None:
                 continue
+            if field_name == "power_on_hours" and isinstance(value, int | float) and value < 0:
+                logger.warning(
+                    "Skipping negative power_on_hours for system %s, enclosure %s, slot %s",
+                    slot_record.system_id, slot_record.enclosure_key, slot_record.slot,
+                )
+                continue
             if isinstance(value, bool):
                 value_integer = int(value)
                 value_real = None
