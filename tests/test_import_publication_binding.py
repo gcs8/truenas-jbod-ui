@@ -133,6 +133,38 @@ class ImportPublicationBindingTests(refusal._ImportRootCleanup):
         recount.assert_not_called()
         self.assertEqual(observations, [(True, digest), (True, digest)])  # Before and after rename.
 
+    def test_full_export_before_counter_initialization_round_trips(self) -> None:
+        source = refusal._history_database(self.root / "unseeded.sqlite3", [self.ORDINARY] * 2)
+        exporter = self._service(self.root / "exporter", source)
+        with closing(sqlite3.connect(source)) as db:
+            db.execute("DELETE FROM history_table_counts")
+            db.commit()
+        exporter.store = HistoryStore(str(source), initialize=False)
+        artifact = exporter.export_bundle_to_file(packaging="zip")
+        self.addCleanup(artifact.cleanup)
+        with patch.object(HistoryStore, "_synchronize_table_counts", wraps=HistoryStore._synchronize_table_counts) as sync:
+            self.target.import_bundle_from_file(artifact.path)
+        sync.assert_not_called()
+        self.assertEqual(refusal._metric_rows(self.live), self.IMPORTED_ROWS)
+        with closing(sqlite3.connect(self.live)) as db:
+            self.assertEqual(dict(db.execute("SELECT table_name, row_count FROM history_table_counts")),
+                             {"slot_events": 0, "metric_samples": 2, "metric_rollups": 0})
+
+    def test_import_refuses_partial_or_nonstandard_unseeded_counters(self) -> None:
+        changes = (
+            "DELETE FROM history_table_counts WHERE table_name = 'metric_samples'",
+            "DELETE FROM history_table_counts; CREATE INDEX counts_extra ON history_table_counts(row_count)",
+            "DELETE FROM history_table_counts; CREATE TRIGGER counts_extra AFTER INSERT ON history_table_counts "
+            "BEGIN SELECT 1; END",
+        )
+        for i, sql in enumerate(changes):
+            with self.subTest(i=i):
+                source = refusal._history_database(self.root / f"counts-{i}.sqlite3", [self.ORDINARY])
+                with closing(sqlite3.connect(source)) as db:
+                    db.executescript(sql)
+                with self.assertRaisesRegex(ValueError, "row counts do not match"):
+                    SystemBackupService._validate_history_member(source)
+
     def test_import_refuses_a_disagreeing_stored_count(self) -> None:
         member = refusal._history_database(self.root / "member.sqlite3", [self.ORDINARY] * 2)
         with closing(sqlite3.connect(member)) as connection:

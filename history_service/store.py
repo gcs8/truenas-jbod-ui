@@ -287,7 +287,17 @@ def validated_import_counts(connection: sqlite3.Connection) -> tuple[tuple[str, 
         "CASE WHEN typeof(row_count) = 'integer' THEN row_count END "
         "FROM history_table_counts NOT INDEXED LIMIT ?", (*counts, len(counts) + 1),
     ).fetchall()
-    if len(stored) == len(counts) and dict(stored) == counts:
+    if not stored:
+        # A snapshot taken before startup seeded the counters has no claims
+        # to contradict. Only seed the canonical table and its primary key;
+        # never run additional index or trigger work supplied by the import.
+        if not connection.execute(
+            "SELECT 1 FROM pragma_index_list('history_table_counts', 'main') WHERE origin != 'pk' "
+            "UNION ALL SELECT 1 FROM sqlite_master WHERE type = 'trigger' COLLATE NOCASE "
+            "AND tbl_name = 'history_table_counts' COLLATE NOCASE LIMIT 1"
+        ).fetchone():
+            return tuple(counts.items())
+    elif len(stored) == len(counts) and dict(stored) == counts:
         return ()
     raise ImportCountError(mismatch)
 
@@ -2033,6 +2043,9 @@ class HistoryStore:
             if import_seeds is None:
                 self._synchronize_table_counts(connection)
             elif import_seeds:
+                # This connection closes after the commit. No import-defined
+                # trigger should run as a side effect of initializing counters.
+                connection.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER, False)
                 connection.executemany(
                     "INSERT INTO history_table_counts (table_name, row_count) VALUES (?, ?)", import_seeds
                 )
