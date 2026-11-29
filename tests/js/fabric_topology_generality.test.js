@@ -308,7 +308,9 @@ test("two HBAs to one expander on Linux: one chip, both HBAs, and the unjoined s
   const byCheck = Object.fromEntries(model.checks.map((check) => [check.id, check]));
   assert.equal(byCheck.redundancy.status, "pass");
   assert.equal(byCheck.ports.status, "not_read");
-  assert.match(byCheck.ports.lines[0], /a path via another HBA is not read for 8 disks/);
+  const group = byCheck.ports.disclosures.find((d) => /8 bays: .*another HBA.*one block device per bay/.test(d.summary));
+  assert.ok(group, "the count and the reason for the unjoined path are visible");
+  same(group.indexes.map((i) => byCheck.ports.lines[i].split(": a path via")[0]), Array.from(model.bays, (bay) => `Dual shelf: ${bay.label}: via host7`));
   assert.ok(model.bays.every((bay) => bay.ports.length === 1), "one mark per bay: the path that was joined");
 });
 
@@ -329,7 +331,11 @@ test("an x4 port beside an x8 port to another backplane is not a finding; SATA d
     assert.equal(rate.value, "6 Gb/s (drive maximum not read)");
     assert.ok(!rate.warn, "a disk port at 6 Gb/s is not marked");
   }
-  assert.match(model.checks.find((check) => check.id === "ports").lines[0], /2 SATA disks, one port each/);
+  const ports = model.checks.find((check) => check.id === "ports");
+  assert.match(ports.lines[0], /2 SATA disks, one port each/);
+  const row = T.renderTopology(model).split('data-topology-check="ports"')[1].split("</li>")[0];
+  assert.match(row, /<summary>2 bays: .*Expected for SATA[^<]*<\/summary>[^]*Bay 02[^]*Bay 03[^]*<\/details>/);
+  assert.doesNotMatch(row, /Not read for 2 bays/);
 });
 
 test("an expander with no SES device: no enclosure is drawn or named, the disks hang off the expander", () => {

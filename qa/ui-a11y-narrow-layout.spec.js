@@ -300,9 +300,10 @@ require("./fixture-suites/topology-node-names")({
 });
 
 test("Topology port controls clear the bays on both sides of a board", async ({ page }) => {
-  const { dualPortBoard } = require("../tests/js/helpers/fabric_topology");
+  const { addController, dualPortBoard } = require("../tests/js/helpers/fabric_topology");
   const { pageChecks } = require("./ui-crawl/checks");
   const { fabric, inventory } = dualPortBoard();
+  for (let i = 0; i < 6; i++) addController(fabric, `idle${i}`);
   const html = fixture.fabric.html.replace(/window\.SAS_FABRIC_BOOTSTRAP = (.+);/, (_match, json) => {
     const bootstrap = JSON.parse(json);
     fabric.system_id = bootstrap.systemId;
@@ -320,6 +321,13 @@ test("Topology port controls clear the bays on both sides of a board", async ({ 
     const lowerRow = page.locator(`[data-topo-bay="bay:${inventory.layout_rows[1][0]}"]`);
     await lowerRow.scrollIntoViewIfNeeded();
     expect(await page.evaluate(() => innerWidth)).toBe(viewport.width);
+    const bounds = await page.locator(".topo-bay").evaluateAll((bays) => bays.map((bay) => {
+      const tile = bay.querySelector("rect").getBBox();
+      const labels = [...bay.querySelectorAll("text")].map((label) => label.getBBox());
+      return { width: tile.width, labelsFit: labels.length > 0 && labels.every((box) => box.height > 0 && box.y >= tile.y && box.y + box.height <= tile.y + tile.height) };
+    }));
+    expect(Math.max(...bounds.map((b) => b.width)), "unwired HBAs do not widen bay cells").toBeLessThanOrEqual(64);
+    expect(bounds.every((b) => b.labelsFit), "measured labels stay inside the tile, clear of the port band").toBe(true);
     const { findings } = await page.evaluate(pageChecks, {});
     expect(findings.filter((f) => f.type === "control-overlap"), `${viewport.width} px`).toEqual([]);
     await capture(page, `topology-board-${viewport.width}`);

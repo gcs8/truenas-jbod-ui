@@ -94,7 +94,7 @@ function groupText(group) {
     return lines;
   }
 
-function groupSize(group, hbas) {
+function groupSize(group) {
     const texts = groupText(group);
     // An expandable group's control sits at its top left in both states,
     // its text below the control.
@@ -110,14 +110,6 @@ function groupSize(group, hbas) {
       // profile's column groups set apart.
       const columns = Math.max(...group.rows.map((row) => Math.max(...row.map((cell) => cell.column)) + 1));
       const breaks = context.list(group.breakColumns).filter((column) => column < columns);
-      // Each HBA keeps its own port columns. Reserve the minimum hit width
-      // before sizing the board, rather than letting adjacent targets overlap.
-      group.perHba = Math.max(1, ...group.bays.flatMap((bay) => hbas.map((id) => bay.ports.filter((port) => port.controllerId === id).length)));
-      group.portSlots = Math.max(hbas.length * group.perHba, ...group.bays.map((bay) => bay.ports.length));
-      if (group.bays.some((bay) => bay.ports.length)) {
-        group.cellWidth = Math.max(group.cellWidth, 12 * (group.portSlots + 1));
-        for (const bay of group.bays) bay.w = group.cellWidth;
-      }
       group.pitch = group.cellWidth + context.PHYS_GAP;
       group.breaks = breaks;
       group.cellH = group.cellWidth >= context.PHYS_CELL_NAMED ? context.PHYS_CELL_TALL : context.PHYS_CELL_H;
@@ -775,8 +767,6 @@ function routeRails(model, rails, byId) {
   }
 
 function placeCells(model) {
-    // By the payload's controller id: two HBAs may share a Friendly Label.
-    const hbas = model.nodes.filter((entry) => entry.kind === "controller").map((entry) => entry.id);
     for (const group of model.groups) {
       if (!group.rows) {
         group.cells.forEach((bay, index) => {
@@ -832,7 +822,7 @@ function placeCells(model) {
         bay.tag = group.cellH === context.PHYS_CELL_TALL ? bay.protocol : "";
         const used = new Set();
         bay.ports.forEach((port, index) => {
-          const owner = port.controllerId ? hbas.indexOf(port.controllerId) : -1;
+          const owner = group.portHbas.indexOf(port.controllerId);
           let slot = owner < 0 ? -1 : owner * perHba + bay.ports.slice(0, index).filter((other) => other.controllerId === port.controllerId).length;
           if (slot < 0 || slot >= slots || used.has(slot)) slot = [...Array(slots).keys()].find((at) => !used.has(at)) ?? index;
           used.add(slot);
@@ -1111,10 +1101,17 @@ function layoutModel(model, options = {}) {
       group.chips = model.physical?.boards && group.enclosure ? context.list(group.chipIds).map((id) => model.nodeById.get(id)).filter(Boolean) : [];
       const [w, h] = [Math.max(0, ...group.chips.map((chip) => chip.w)), Math.max(0, ...group.chips.map((chip) => chip.h))];
       group.chips.forEach((chip, index) => Object.assign(chip, { w, h, side: index < group.chips.length / 2 ? "left" : "right" }));
+      if (!group.rows) continue;
+      // Only controllers with paths on this board get columns, in drawing order.
+      const owners = new Set(group.bays.flatMap((bay) => bay.ports.map((port) => port.controllerId)));
+      group.portHbas = hbaOrder.filter((id) => owners.has(id));
+      group.perHba = Math.max(1, ...group.bays.flatMap((bay) => group.portHbas.map((id) => bay.ports.filter((port) => port.controllerId === id).length)));
+      group.portSlots = Math.max(group.portHbas.length * group.perHba, ...group.bays.map((bay) => bay.ports.length));
     }
     // Stacked enclosure blocks: one cell size for all of them, as large as the
     // box allows beside the tier labels and the rails, up to PHYS_CELL_MAX.
     const stackedRows = model.groups.filter((group) => group.stack && group.rows);
+    let stackWidth = 0;
     if (stackedRows.length && stackedRows.every((group) => group.cellWidth === context.PHYS_CELL_W)) {
       const columns = Math.max(...stackedRows.flatMap((group) => group.rows.map((row) => Math.max(...row.map((cell) => cell.column)) + 1)));
       const breaks = Math.max(...stackedRows.map((group) => context.list(group.breakColumns).length));
@@ -1124,13 +1121,19 @@ function layoutModel(model, options = {}) {
       const beside = boards ? (model.links.some((link) => link.cable) ? context.BOARD_ROOM : 0) : context.STACK_ROOM;
       const fit = Math.floor((available - (boards ? context.LEFT_BOARD : context.LEFT) - context.MARGIN - 2 * beside - 20 - breaks * context.GROUP_GAP) / columns) - context.PHYS_GAP;
       // A wide single row (24 bays) may take a slightly narrower cell to fit its box.
-      const size = Math.max(context.PHYS_CELL_MIN, Math.min(context.PHYS_CELL_MAX, fit));
-      for (const group of stackedRows) {
-        group.cellWidth = size;
-        for (const bay of group.bays) bay.w = size;
-      }
+      stackWidth = Math.max(context.PHYS_CELL_MIN, Math.min(context.PHYS_CELL_MAX, fit));
+    } else if (stackedRows.length) {
+      stackWidth = Math.max(...stackedRows.map((group) => group.cellWidth));
     }
-    for (const group of model.groups) [group.w, group.h] = groupSize(group, hbaOrder);
+    const portWidth = (group) => group.portSlots ? 12 * (group.portSlots + 1) : 0;
+    stackWidth = Math.max(stackWidth, ...stackedRows.map(portWidth));
+    for (const group of model.groups) {
+      if (group.rows) {
+        group.cellWidth = group.stack ? stackWidth : Math.max(group.cellWidth, portWidth(group));
+        for (const bay of group.bays) bay.w = group.cellWidth;
+      }
+      [group.w, group.h] = groupSize(group);
+    }
     // A physical enclosure's node is drawn as its block's head: its lines
     // are the head's lines (the block's summary lines when collapsed).
     for (const entry of model.nodes) {
