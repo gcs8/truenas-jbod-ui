@@ -283,7 +283,7 @@ def validated_import_counts(connection: sqlite3.Connection) -> tuple[tuple[str, 
     if not definition[0]:
         raise ImportCountError(mismatch)
     stored = connection.execute(
-        "SELECT CASE WHEN table_name IN (?, ?, ?) THEN table_name END, "
+        "SELECT CASE WHEN octet_length(table_name) <= 64 AND table_name IN (?, ?, ?) THEN table_name END, "
         "CASE WHEN typeof(row_count) = 'integer' THEN row_count END "
         "FROM history_table_counts NOT INDEXED LIMIT ?", (*counts, len(counts) + 1),
     ).fetchall()
@@ -2043,13 +2043,15 @@ class HistoryStore:
             if import_seeds is None:
                 self._synchronize_table_counts(connection)
             elif import_seeds:
-                # This connection closes after the commit. No import-defined
-                # trigger should run as a side effect of initializing counters.
-                connection.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER, False)
-                connection.executemany(
-                    "INSERT INTO history_table_counts (table_name, row_count) VALUES (?, ?)", import_seeds
-                )
+                self._seed_import_counts(connection, import_seeds)
             connection.commit()
+
+    @staticmethod
+    def _seed_import_counts(connection: sqlite3.Connection, seeds: tuple[tuple[str, int], ...]) -> None:
+        # Both callers close the connection after committing. Do not execute
+        # imported triggers or scan data tables to initialize these counters.
+        connection.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER, False)
+        connection.executemany("INSERT INTO history_table_counts (table_name, row_count) VALUES (?, ?)", seeds)
 
     @staticmethod
     def _synchronize_table_counts(connection: sqlite3.Connection) -> list[str]:
@@ -2955,6 +2957,12 @@ class HistoryStore:
                 self._journal_mode_identity = None
                 if self._initialize_enabled:
                     self._initialize_schema(migration_lock_held=True, import_seeds=import_seeds)
+                elif import_seeds:
+                    # Admin skips schema startup. Install only the verified counters
+                    # here so the history service won't need to recount on restart.
+                    with closing(self._connect(migration_lock_held=True)) as connection, connection:
+                        connection.execute(f"CREATE TABLE IF NOT EXISTS history_table_counts {_COUNT_TABLE_COLUMNS}")
+                        self._seed_import_counts(connection, import_seeds)
         finally:
             if temp_fd is not None:
                 os.close(temp_fd)

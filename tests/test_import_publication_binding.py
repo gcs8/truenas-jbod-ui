@@ -150,6 +150,53 @@ class ImportPublicationBindingTests(refusal._ImportRootCleanup):
             self.assertEqual(dict(db.execute("SELECT table_name, row_count FROM history_table_counts")),
                              {"slot_events": 0, "metric_samples": 2, "metric_rollups": 0})
 
+    def test_admin_import_seeds_pre_counter_backup_before_history_starts(self) -> None:
+        from admin_service import route_support
+        from admin_service.services.maintenance import AdminMaintenanceService
+
+        schema = Path(__file__).parent / "fixtures" / "history_released_schemas" / "v0.21.2.sql"
+        source = self.root / "pre-counter.sqlite3"
+        with closing(sqlite3.connect(source)) as db:
+            db.executescript(schema.read_text(encoding="utf-8"))
+            db.execute("INSERT INTO metric_samples (observed_at, system_id, enclosure_key, slot, "
+                       "slot_label, metric_name, value_integer) VALUES (?, 'system', 'enclosure', 0, 'slot', 'temp', 30)",
+                       (self.ORDINARY,))
+            db.commit()
+        archive = self.root / "pre-counter.zip"
+        _write_bundle(archive, source.read_bytes(), segmented=False)
+        with patch.object(route_support, "get_history_settings", return_value=self.target.history_settings):
+            self.target.store = route_support.get_history_store.__wrapped__()
+        admin = AdminMaintenanceService(self.target, None, clean_backup_targets=())
+        with patch.object(HistoryStore, "_initialize_schema", side_effect=AssertionError("admin ran schema startup")):
+            admin.import_bundle_from_file(archive)
+        with closing(sqlite3.connect(self.live)) as db:
+            self.assertTrue(HistoryStore._has_table(db, "history_table_counts"))
+            self.assertFalse(HistoryStore._has_table(db, "metric_rollups"))  # startup still owns migrations
+            self.assertEqual(dict(db.execute("SELECT table_name, row_count FROM history_table_counts")),
+                             {"slot_events": 0, "metric_samples": 1, "metric_rollups": 0})
+        self.assertEqual(refusal._metric_rows(self.live), [(self.ORDINARY, 0, 30)])
+        real_sync = HistoryStore._synchronize_table_counts
+        startup_counts = []
+
+        def track_sync(db):
+            counted = real_sync(db)
+            startup_counts.append(counted)
+            return counted
+
+        with patch.object(HistoryStore, "_synchronize_table_counts", staticmethod(track_sync)):
+            HistoryStore(str(self.live), recover_unreadable_database=False)
+        self.assertEqual(startup_counts, [[]])
+
+    def test_import_refuses_large_counter_name_without_loading_it(self) -> None:
+        source = refusal._history_database(self.root / "large-name.sqlite3", [self.ORDINARY])
+        with closing(sqlite3.connect(source)) as db:
+            db.execute("INSERT INTO history_table_counts VALUES (?, 0)", ("x" * 65_536,))
+            # Loading the name for the IN comparison would raise SQLITE_TOOBIG.
+            # Admission should instead refuse the row without fetching its text.
+            db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 4096)
+            with self.assertRaisesRegex(store_module.ImportCountError, "row counts do not match"):
+                store_module.validated_import_counts(db)
+
     def test_import_refuses_partial_or_nonstandard_unseeded_counters(self) -> None:
         changes = (
             "DELETE FROM history_table_counts WHERE table_name = 'metric_samples'",
