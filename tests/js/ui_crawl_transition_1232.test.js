@@ -276,10 +276,10 @@ test("#1232: option expansion also retires the outgoing page before it arms its 
 const MAIN = { page: "main", label: "synthetic/main", url: `${ORIGINS.ui}/` };
 const ESTIMATE = "/api/export/enclosure-snapshot/estimate";
 
-async function requestCrawler(t, { method = "POST", pathname = ESTIMATE, delayAbort = false, stepRequests = 2 } = {}) {
+async function requestCrawler(t, { method = "POST", pathname = ESTIMATE, delayAbort = false, stepRequests = 2, fixtureMode = true } = {}) {
   const outDir = tmpDir("requests");
   t.after(() => fs.rmSync(outDir, { recursive: true, force: true }));
-  const { crawler, guard, page } = stubCrawler({ outDir });
+  const { crawler, guard, page } = stubCrawler({ outDir, fixtureMode });
   const events = new EventEmitter();
   const pending = new Set();
   const retired = [];
@@ -480,6 +480,57 @@ test("a chain that refills until the cap blocks its own state even when the last
   assert.deepEqual(record.findings.map(({ type, severity, text }) => ({ type, severity, text })), [
     { type: "settle-timeout", severity: "error", text: "document did not stay quiet for 150 ms within 30000 ms" },
   ]);
+});
+
+test("QuantaStor startup can finish its forced reads during settlement, but not during retirement", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { crawler, guard, page, events, requests: [first, next], start, finish, captured } = await requestCrawler(t, {
+    method: "GET", stepRequests: 0, fixtureMode: false,
+  });
+  const frame = {};
+  page.mainFrame = () => frame;
+  const scope = "system_id=sys-a&enclosure_id=enc-a";
+  const target = { ...MAIN, url: `${MAIN.url}?${scope}`, system: "sys-a", platform: "quantastor" };
+  const state = stateById("main.default");
+  first.url = () => `${ORIGINS.ui}/api/inventory?${scope}&force=true`;
+  next.url = () => `${ORIGINS.ui}/api/storage-views?${scope}&force=true`;
+  const admit = (request) => guard.admit({ method: request.method(), url: request.url() });
+  const goto = page.goto.bind(page);
+  let startup;
+  let retirement;
+  page.goto = async (url) => {
+    if (url === "about:blank") retirement = admit(next);
+    const response = await goto(url);
+    if (url === target.url) {
+      events.emit("framenavigated", frame);
+      startup = admit(first);
+      if (startup.allowed) start(first);
+    }
+    return response;
+  };
+  const run = crawler.crawlState(target, state);
+  await new Promise(setImmediate);
+  assert.equal(startup?.allowed, true, startup?.reason);
+  assert.ok(captured(), "capture must finish before the inventory read completes");
+  assert.equal(page.url(), target.url, "the pending inventory read keeps the document alive");
+  finish(first);
+  const followOn = admit(next);
+  if (followOn.allowed) {
+    start(next);
+    finish(next);
+  }
+  t.mock.timers.tick(150);
+  const record = await run;
+
+  assert.equal(followOn.allowed, true, followOn.reason);
+  assert.equal(retirement?.allowed, false);
+  assert.equal(retirement.reason, "appliance-load route outside a declaring state");
+  assert.deepEqual(crawler.loadAdmitted.map(({ state: owner, path: requestPath }) => [owner, requestPath]), [
+    [state.id, `/api/inventory?${scope}&force=true`],
+    [state.id, `/api/storage-views?${scope}&force=true`],
+  ]);
+  assert.deepEqual(record.findings, []);
+  assert.equal(record.status, "done");
 });
 
 test("reload preserves the outgoing load window while draining and settles both requests before a busy retry", async (t) => {

@@ -403,8 +403,8 @@ class Crawler {
   // which on a real appliance can be long after the page is ready). They are
   // admitted only when the page declares them for the target's platform
   // (qa/ui-states.json load_requests), once per load, bound to the target. The
-  // window opens with each navigation or reload and stays open until the next
-  // one or the end of the state; it admits nothing but those reads.
+  // window opens for each navigation or reload and stays open through that
+  // document's request settlement; it admits nothing but those reads.
   async withLoadWindow(target, fn) {
     // Do not open the incoming load window while the outgoing page drains.
     await this.waitForRequests(this.document);
@@ -426,10 +426,10 @@ class Crawler {
     if (admitted.length) (this.followUpAdmitted = this.followUpAdmitted || []).push(...admitted);
   }
 
-  endLoadWindow() {
+  endLoadWindow(stateId = this.guard.state) {
     if (!this.guard.load) return;
     const admitted = this.guard.closeLoad();
-    if (admitted.length) (this.loadAdmitted = this.loadAdmitted || []).push(...admitted.map((entry) => ({ target: this.loadTarget, state: this.guard.state, ...entry })));
+    if (admitted.length) (this.loadAdmitted = this.loadAdmitted || []).push(...admitted.map((entry) => ({ target: this.loadTarget, state: stateId, ...entry })));
   }
 
   beginDocument(target, state, extra) {
@@ -454,15 +454,14 @@ class Crawler {
     }
   }
 
-  // #1232: keep the outgoing policy until its document is gone. The guard
-  // keeps state reads after endState(). Close the load window before the
-  // drain and the bounded follow-up window before the retirement navigation.
+  // #1232: the guard keeps state reads after endState(). Keep declared load
+  // and follow-up reads available during settlement, not during navigation.
   async finishDocument(record, state) {
-    this.endLoadWindow();
     this.guard.endState();
     const owner = this.document;
     await this.waitForRequests(owner);
     this.endFollowUp();
+    this.endLoadWindow(state.id);
     if (this.page && this.page.url() !== "about:blank") {
       owner.retiring = true;
       await this.page.goto("about:blank", { waitUntil: "load", timeout: 60_000 }).catch((error) => {
