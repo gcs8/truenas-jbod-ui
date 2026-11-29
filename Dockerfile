@@ -14,11 +14,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-COPY requirements.txt /app/requirements.txt
+COPY requirements.txt constraints-v0.23.0.txt /app/
 RUN apt-get update \
     && apt-get install -y --no-install-recommends 7zip \
     && rm -rf /var/lib/apt/lists/* \
-    && pip install --no-cache-dir -r /app/requirements.txt
+    && pip install --no-cache-dir -r /app/requirements.txt -c /app/constraints-v0.23.0.txt pip
 
 COPY app /app/app
 COPY history_service /app/history_service

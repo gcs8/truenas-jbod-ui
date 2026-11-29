@@ -115,12 +115,13 @@ jobs:
           cache-dependency-path: |
             requirements.txt
             requirements-dev.txt
+            constraints-v0.23.0.txt
 
       - name: Install Python dependencies
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt
-          python -m pip install -r requirements-dev.txt
+          python -m pip install --upgrade pip -c constraints-v0.23.0.txt
+          python -m pip install -r requirements.txt -c constraints-v0.23.0.txt
+          python -m pip install -r requirements-dev.txt -c constraints-v0.23.0.txt
           python -m pip check
 
       - name: Install pinned promtool
@@ -475,12 +476,14 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: requirements.txt
+          cache-dependency-path: |
+            requirements.txt
+            constraints-v0.23.0.txt
 
       - name: Install Python dependencies
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt
+          python -m pip install --upgrade pip -c constraints-v0.23.0.txt
+          python -m pip install -r requirements.txt -c constraints-v0.23.0.txt
           python -m pip check
 
       - name: Set up Node.js
@@ -557,7 +560,7 @@ jobs:
 
       - name: Install runtime dependencies
         run: |
-          python -m pip install -r requirements.txt
+          python -m pip install -r requirements.txt -c constraints-v0.23.0.txt pip
           python -m pip check
 
       - name: Verify checked-in public demo is publishable
