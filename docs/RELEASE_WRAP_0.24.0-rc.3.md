@@ -38,7 +38,7 @@ Changelog coverage: pass (24 PRs)
 | Docs/wiki/public-demo gate | yes | Release metadata, notes, docs/privacy checks and checked-in public demo evidence passed. Public demo deferred: prerelease. Exact external wiki publication is a separate owner gate. Wrap-only head requires its own CI. | Pass | |
 | Docs/wiki/public-demo publication | yes | Pending owner publication: external wiki | Blocked | |
 | GHCR publish verification | yes | [Registry receipt](#registry-receipt): successful release workflow, full published image reference and exact source revision, five prerelease aliases, and unchanged `latest` before and after publication. | Pass | |
-| Deployment refresh/sniff tests | yes | [Twin receipt](#twin-receipt) and [Alex VM receipt](#alex-vm-receipt): helper and backup verification, Compose scope, previous and running image IDs, disk retention, health and rollback status. The twin matched 157 API responses and passed the delayed Archive observations; Alex's VM passed 30 API reads and guarded browser smoke. | Pass | |
+| Deployment refresh/sniff tests | yes | [Twin receipt](#twin-receipt) and [Second install receipt](#second-install-receipt): helper and backup verification, Compose scope, previous and running image IDs, disk retention, health and rollback status. The twin matched 157 API responses and passed the delayed Archive observations; the second test install passed 30 API reads and guarded browser smoke. | Pass | |
 | Post-release reopen | yes | Final release validation must precede reopen. | Blocked | |
 
 ## Crawler and visual evidence
@@ -102,7 +102,7 @@ Registry readbacks were captured on November 28, 2026 (ET).
   with healthy services and original file hashes confirmed at 3:41:01 PM ET.
   The accepted deployment did not require rollback.
 
-### Alex VM receipt
+### Second install receipt
 
 - November 28, 2026. Update helper exit `0` at 7:59:21 PM ET; independent
   readback at 7:59:25 PM ET. Helper `verify` exit `0`; receipt `active`,
@@ -138,9 +138,9 @@ the deployed twin. The screenshots show the tooltips working (#1465).
 
 ## Deployment notes
 
-- November 28, 2026, 7:59:06 PM ET. Alex VM: configured SSH key mode flagged by the #1450 startup check.
+- November 28, 2026, 7:59:06 PM ET. Second test install: configured SSH key mode flagged by the #1450 startup check.
   The check first shipped in rc.2, which this installation skipped when it
-  upgraded from rc.1. At about 8:20 PM ET, the parent resolved the warning with
+  upgraded from rc.1. At about 8:20 PM ET, the maintainer resolved the warning with
   owner-authorized `chmod 600`. Ownership remained root, the check returned no
   warnings, and the containers remained healthy.
 - `SHIP1559` admitted only the Paramiko `_check_banner` EBADF chain and the
