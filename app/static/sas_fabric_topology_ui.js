@@ -247,10 +247,12 @@ function wiringChecks(model, fabric) {
         if (!total && !lines.length && !found.length && !options.empty) lines.push(`no ${cover.noun} is in the payload to check`);
       }
       const parts = [["critical", found.filter((text) => (tierOf.get(text) || severity) === "critical")], ["warning", found.filter((text) => (tierOf.get(text) || severity) !== "critical")], ["not_read", lines]].filter(([, entries]) => entries.length);
-      // The notes go with the last entry of the check.
-      parts.forEach(([status, entries], index) => {
+      if (!parts.length) parts.push(["pass", [pass]]);
+      // Expected SATA paths are information, never evidence under a finding.
+      else if (found.length && !lines.length && notes.some((note) => typeof note !== "string")) parts.push(["info", []]);
+      const grouped = (items, prefix) => {
         const groups = new Map();
-        const lines = entries.map((item, i) => {
+        const lines = items.map((item, i) => {
           if (typeof item === "string") return item;
           const key = JSON.stringify([item.noun, item.reason]);
           if (!groups.has(key)) groups.set(key, { noun: item.noun, reason: item.reason, subjects: new Set(), indexes: [] });
@@ -262,11 +264,14 @@ function wiringChecks(model, fabric) {
         const disclosures = [...groups.values()].filter((group) => group.indexes.length > 1)
           .map(({ subjects, noun, reason, indexes }) => ({
             key: `topology-${encodeURIComponent(JSON.stringify([model.scope, id, noun, reason]))}`,
-            summary: `Not read for ${context.plural(subjects.size, noun)}: ${reason}`, indexes,
+            summary: `${prefix}${context.plural(subjects.size, noun)}: ${reason}`, indexes,
           }));
-        model.checks.push({ id: index ? `${id}:${status}` : id, title, status, lines, disclosures, notes: index === parts.length - 1 ? notes : [] });
+        return { lines, disclosures };
+      };
+      parts.forEach(([status, entries], index) => {
+        const tail = grouped([...(status === "warning" ? options.findingNotes || [] : []), ...(index === parts.length - 1 ? notes : [])], "");
+        model.checks.push({ id: index ? `${id}:${status}` : id, title, status, ...grouped(entries, "Not read for "), notes: tail.lines, noteDisclosures: tail.disclosures });
       });
-      if (!parts.length) model.checks.push({ id, title, status: "pass", lines: [pass], notes });
     };
     const controllers = model.nodes.filter((entry) => entry.kind === "controller");
     const labelOf = (id) => model.nodeById.get(id)?.label || "an HBA not reported";
@@ -757,15 +762,13 @@ function wiringChecks(model, fabric) {
         // By id; each is named by its label where the check says so.
         const hbas = [...new Set(board.chips.flatMap((chip) => rowsOf(chip).map((row) => row.controllerId)))].filter(Boolean);
         const unmapped = [];
-        const single = new Map();
-        const unsure = new Map();
-        const unjoined = [];
-        const unknownBays = [];
+        const bayItem = (bay, reason, line = reason) => unreadItem("bay", bay.bayId, reason, `${board.name}: ${bay.label}: ${line}`);
+        let unresolvedExpander = false;
         let blind = 0;
         for (const bay of board.enclosure.group.bays) {
           if (bay.occupancy === "no") continue;
           if (bay.occupancy !== "yes") {
-            unknownBays.push(bay);
+            unread.push(bayItem(bay, "whether the bay holds a disk is not read"));
             cover.unread(bay.bayId);
             continue;
           }
@@ -807,7 +810,7 @@ function wiringChecks(model, fabric) {
           const disputed = bay.ports.flatMap((port) => physOf(port).filter((phy) => conflicts.has(phyKey(port.expanderId, phy))).map((phy) => ({ port, phy })));
           if (disputed.length) {
             open = true;
-            unread.push(`${bay.label}: ${disputed.map(({ port, phy }) => `PHY ${phy} of ${chipOf(port.expanderId)?.label || port.expanderId} (${conflicts.get(phyKey(port.expanderId, phy)).text})`).join(", ")}, so which disk is on it is not read`);
+            unread.push(bayItem(bay, "which disk is on the disputed PHY is not read", `${disputed.map(({ port, phy }) => `PHY ${phy} of ${chipOf(port.expanderId)?.label || port.expanderId} (${conflicts.get(phyKey(port.expanderId, phy)).text})`).join(", ")}, so which disk is on it is not read`));
           }
           if (bay.ports.every(onHba)) {
             // Attached directly: its paths are its HBAs' own PHYs.
@@ -817,12 +820,11 @@ function wiringChecks(model, fabric) {
             // Where that expander is not read, its placement is not read.
             if (!used.length) {
               open = true;
-              unread.push(`${bay.label}: SATA, one port, through an expander not read`);
+              unread.push(bayItem(bay, "SATA, one port, through an expander not read"));
             } else if (!found.length) {
               sata += 1;
-              const key = used.map((chip) => chip.label).join(" and ");
-              if (!single.has(key)) single.set(key, []);
-              single.get(key).push(bay.label);
+              const chips = used.map((chip) => chip.label).join(" and ");
+              notes.push(bayItem(bay, `SATA: one port, through ${chips}. Expected for SATA; not counted against redundancy.`));
             }
           } else {
             // No path at all via an HBA is evidence only where every path of
@@ -835,10 +837,11 @@ function wiringChecks(model, fabric) {
             if (missing.length && capped) {
               // Paths past the producer's limit are not read: never absent.
               open = true;
-              unjoined.push(`${bay.label}: via ${missing.map(labelOf).join(", ")} (its paths past the producer's limit are not read)`);
+              unread.push(bayItem(bay, "paths past the producer's limit are not read", `via ${missing.map(labelOf).join(", ")} (its paths past the producer's limit are not read)`));
             } else if (missing.length && ((model.transport && !model.shared) || ownerless)) {
               open = true;
-              unjoined.push(`${bay.label}: via ${missing.map(labelOf).join(", ")}`);
+              const reason = `a path via another HBA is not read (${model.transport && !model.shared ? "the collector joins one block device per bay" : "a path's HBA is not read"})`;
+              unread.push(bayItem(bay, reason, `via ${missing.map(labelOf).join(", ")}: ${reason}`));
               // A path whose HBA is not read may be one of these: never a
               // second, made-up path.
               const extra = Math.max(0, missing.length - ownerless);
@@ -848,14 +851,14 @@ function wiringChecks(model, fabric) {
               open = true;
               // What was retained, of how many, and for each path what exactly
               // is missing: never "no port row" for a path that has one.
+              unresolvedExpander = true;
               const via = hbas.map((id) => `${bay.ports.filter((port) => port.controllerId === id).length} via ${labelOf(id)}`).join(", ");
               const past = Number.isSafeInteger(bay.notReadCounts?.path_states) ? bay.notReadCounts.path_states : null;
               const held = capped ? past !== null ? `${bay.ports.length} of ${context.plural(bay.ports.length + past, "path")} retained (${via}; ${past} past the producer's limit, not read)` : `${context.plural(bay.ports.length, "path")} retained (${via}; more past the producer's limit, not read)` : `${context.plural(bay.ports.length, "path")} (${via})`;
-              const reasons = [...unknown.reduce((map, port) => map.set(port.why, [...(map.get(port.why) || []), port]), new Map())]
-                .map(([why, ports]) => `for ${ports.length}${ports.some((port) => port.device) ? ` (${ports.map((port) => port.device || "?").slice(0, 4).join(", ")}${ports.length > 4 ? ", …" : ""})` : ""}: ${why}`);
-              const shape = `${held}. Which expander a path uses is not read ${reasons.join("; ")}`;
-              if (!unsure.has(shape)) unsure.set(shape, []);
-              unsure.get(shape).push(bay.label);
+              for (const [why, ports] of unknown.reduce((map, port) => map.set(port.why, [...(map.get(port.why) || []), port]), new Map())) {
+                const devices = ports.some((port) => port.device) ? ` (${ports.map((port) => port.device || "?").slice(0, 4).join(", ")}${ports.length > 4 ? ", …" : ""})` : "";
+                unread.push(bayItem(bay, why, `${held}. Which expander a path uses is not read for ${ports.length}${devices}: ${why}.`));
+              }
             } else if (!found.length) {
               const pairs = bay.ports.map((port) => `${port.controllerId || port.controller}|${chipOf(port.expanderId).id}`);
               for (const pair of new Set(pairs.filter((pair, index) => pairs.indexOf(pair) !== index))) found.push(`two paths via ${model.nodeById.get(pair.split("|")[0])?.label || pair.split("|")[0]} through ${chipOf(pair.split("|")[1]).label}`);
@@ -866,7 +869,7 @@ function wiringChecks(model, fabric) {
                 if (!bay.ports.some(onHba)) found.push(`every path runs through ${used[0].label}: one of its two ports is in use`);
                 else if (bay.ports.some((port) => !port.sasAddress)) {
                   open = true;
-                  unread.push(`${bay.label}: which of its disk ports its direct and expander paths use is not read`);
+                  unread.push(bayItem(bay, "which of its disk ports its direct and expander paths use is not read"));
                 } else if (new Set(bay.ports.map((port) => port.sasAddress)).size === 1) found.push(`every path, direct or through ${used[0].label}, names one disk port`);
               }
               if (!found.length && !open) sas2 += 1;
@@ -880,13 +883,10 @@ function wiringChecks(model, fabric) {
           } else if (open) cover.unread(bay.bayId);
           else cover.ok(bay.bayId);
         }
-        const spareText = board.chips.filter((chip) => context.list(chip.unmatched).length).map((chip) => `${chip.unmatchedText} of ${chip.label}`).join("; ");
-        for (const [shape, labels] of unsure) {
-          unread.push(`${board.name}: ${labels.join(", ")}: ${shape}.${spareText ? ` Reported, but not matched to a bay: ${spareText}.` : ""}`);
+        if (unresolvedExpander) {
+          const spare = board.chips.filter((chip) => context.list(chip.unmatched).length).map((chip) => `${chip.unmatchedText} of ${chip.label}`).join("; ");
+          if (spare) unread.push(`${board.name}: Reported, but not matched to a bay: ${spare}.`);
         }
-        if (unjoined.length) unread.push(`${board.name}: a path via another HBA is not read for ${context.plural(unjoined.length, "disk")} (${model.transport && !model.shared ? "the collector joins one block device per bay" : "a path's HBA is not read"}): ${unjoined.slice(0, 6).join("; ")}${unjoined.length > 6 ? `; and ${unjoined.length - 6} more` : ""}`);
-        if (unknownBays.length) unread.push(`${board.name}: ${unknownBays.map((bay) => bay.label).join(", ")}: whether ${unknownBays.length === 1 ? "the bay holds" : "these bays hold"} a disk is not read`);
-        for (const [chip, labels] of single) notes.push(`${board.name}: ${labels.join(", ")}: SATA: one port, through ${chip}. Expected for SATA; not counted against redundancy.`);
         if (blind) unread.push(`${board.name}: the expander or HBA PHY of ${context.plural(blind, "disk port")} is not read`);
         if (!unmapped.length) continue;
         // A disk the payload maps to no port. The transport collector joins
@@ -894,23 +894,26 @@ function wiringChecks(model, fabric) {
         // not read. Otherwise it is unread when every expander on the board
         // still reports that many targets no bay is mapped to.
         const spare = board.chips.map((chip) => (sas.expanders.get(chip.id)?.phys || []).filter((row) => /^(SAS|SATA) Target$/.test(row.device) && row.handle && !portAt.has(phyKey(chip.id, row.phy))).length);
-        const labels = unmapped.map((bay) => bay.label).join(", ");
-        if (model.transport) {
-          for (const bay of unmapped) cover.unread(bay.bayId);
-          unread.push(`${board.name}: ${labels}: the disk's block device is not joined to a port, so ${unmapped.length === 1 ? "its" : "their"} path is not read`);
-        } else if (spare.length && spare.every((count) => count >= unmapped.length)) {
-          for (const bay of unmapped) cover.unread(bay.bayId);
-          unread.push(`${board.name}: ${labels} ${unmapped.length === 1 ? "holds a disk" : "hold disks"} the payload maps to no port; each expander on the board reports ${context.plural(Math.min(...spare), "disk target")} that no bay is mapped to`);
-        } else {
-          for (const bay of unmapped) cover.bad(bay.bayId);
-          const text = `${labels}: no path is reported for ${unmapped.length === 1 ? "this disk" : "these disks"}`;
-          flags.push(`${board.name}: ${text}`);
-          for (const bay of unmapped) flag("bay", bay.bayId, `${bay.label}: no path is reported for this disk`);
+        const reason = model.transport ? "the disk's block device is not joined to a port, so its path is not read"
+          : spare.length && spare.every((count) => count >= unmapped.length) ? `the payload maps the disk to no port; each expander on the board reports ${context.plural(Math.min(...spare), "disk target")} that no bay is mapped to` : "";
+        for (const bay of unmapped) {
+          if (reason) {
+            cover.unread(bay.bayId);
+            unread.push(bayItem(bay, reason));
+          } else {
+            cover.bad(bay.bayId);
+            const text = `${bay.label}: no path is reported for this disk`;
+            flags.push(`${board.name}: ${text}`);
+            flag("bay", bay.bayId, text);
+          }
         }
       }
       const counted = [sas2 ? `${context.plural(sas2, "disk")} with a path via each HBA on its own backplane` : "", sata ? `${context.plural(sata, "SATA disk")}, one port each` : "",
         direct ? `${context.plural(direct, "path")} attached directly to an HBA` : ""].filter(Boolean).join("; ");
-      check("ports", "Each disk has a path via each HBA, on its own backplane's expanders", flags, unread, counted || "no disk is in these bays", notes, cover, { empty: true });
+      const findingBays = new Set(cover.keys("bad"));
+      // A bay belongs to one verdict. Keep its unread detail with its warning, outside the unread counts.
+      const findingNotes = unread.filter((item) => findingBays.has(item.subject)).map((item) => item.line);
+      check("ports", "Each disk has a path via each HBA, on its own backplane's expanders", flags, unread.filter((item) => !findingBays.has(item.subject)), counted || "no disk is in these bays", notes, cover, { empty: true, findingNotes });
     }
 
     // Every physical PHY's one reading, across every observation of its chip.

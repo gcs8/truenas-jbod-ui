@@ -175,9 +175,12 @@ test("a PHY two bays claim has its owner not read on every surface", () => {
   assert.doesNotMatch(busErrors, /^Bay 0[01] PHY/, busErrors);
   assert.match(busErrors, /owner not read/);
   // Placement names both claimants on each bay's line.
-  const placement = checksOf(built, "ports").flatMap((entry) => entry.lines).filter((line) => /^Bay 0[01]:/.test(line));
-  assert.equal(placement.length, 2, textOf(placement));
-  for (const line of placement) assert.match(line, /owner not read: Bay 00 and Bay 01 all claim it/, line);
+  const placement = checksOf(built, "ports").find((entry) => entry.status === "not_read");
+  const disputed = placement?.disclosures?.find((group) => group.summary === "Not read for 2 bays: which disk is on the disputed PHY is not read");
+  assert.ok(disputed, "both claimants are counted under the disputed PHY reason");
+  const lines = disputed.indexes.map((i) => placement.lines[i]);
+  assert.deepEqual(Array.from(lines, (line) => /: (Bay \d+):/.exec(line)?.[1]).sort(), ["Bay 00", "Bay 01"]);
+  for (const line of lines) assert.match(line, /owner not read: Bay 00 and Bay 01 all claim it/, line);
   for (const bay of built.bays.slice(0, 2)) {
     assert.doesNotMatch(bay.extra.join(" "), /101 invalid dword/, `${bay.label}: ${bay.extra.join(" | ")}`);
     const portErrors = cardRow(built, { kind: "port", id: bay.ports[0].key }, /^PHY errors$/);

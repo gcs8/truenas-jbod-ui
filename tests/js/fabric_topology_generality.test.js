@@ -308,7 +308,9 @@ test("two HBAs to one expander on Linux: one chip, both HBAs, and the unjoined s
   const byCheck = Object.fromEntries(model.checks.map((check) => [check.id, check]));
   assert.equal(byCheck.redundancy.status, "pass");
   assert.equal(byCheck.ports.status, "not_read");
-  assert.match(byCheck.ports.lines[0], /a path via another HBA is not read for 8 disks/);
+  const group = byCheck.ports.disclosures.find((d) => /8 bays: .*another HBA.*one block device per bay/.test(d.summary));
+  assert.ok(group, "the count and the reason for the unjoined path are visible");
+  same(group.indexes.map((i) => byCheck.ports.lines[i].split(": a path via")[0]), Array.from(model.bays, (bay) => `Dual shelf: ${bay.label}: via host7`));
   assert.ok(model.bays.every((bay) => bay.ports.length === 1), "one mark per bay: the path that was joined");
 });
 
@@ -329,8 +331,32 @@ test("an x4 port beside an x8 port to another backplane is not a finding; SATA d
     assert.equal(rate.value, "6 Gb/s (drive maximum not read)");
     assert.ok(!rate.warn, "a disk port at 6 Gb/s is not marked");
   }
-  assert.match(model.checks.find((check) => check.id === "ports").lines[0], /2 SATA disks, one port each/);
+  const ports = model.checks.find((check) => check.id === "ports");
+  assert.match(ports.lines[0], /2 SATA disks, one port each/);
+  const row = T.renderTopology(model).split('data-topology-check="ports"')[1].split("</li>")[0];
+  assert.match(row, /<summary>2 bays: .*Expected for SATA[^<]*<\/summary>[^]*Bay 02[^]*Bay 03[^]*<\/details>/);
+  assert.doesNotMatch(row, /Not read for 2 bays/);
 });
+
+for (const mode of ["unread", "warning"]) {
+  test(`a single expected SATA path is a muted note beside ${mode} evidence`, () => {
+    const model = build(byId["wide-x4-sata"], 1150, (fabric) => {
+      fabric.nodes.find((n) => n.id === "bay:3").metrics.present = false;
+      const disk = fabric.traces.find((t) => t.id === "bay:0").metrics;
+      disk.path_states = [];
+      if (mode === "unread") disk.sas_transport_ports = [];
+      else disk.sas_transport_ports.push({ ...disk.sas_transport_ports[0] });
+      return fabric;
+    });
+    const html = T.renderTopology(model);
+    const row = html.split('data-topology-check="ports"')[1]?.split("</li>")[0] || "";
+    if (mode === "warning") {
+      assert.match(row, /WARNING[\s\S]*Bay 00: two paths via/);
+      assert.doesNotMatch(row, /Expected for SATA/);
+    } else assert.match(row, /NOT READ[\s\S]*1 of 6 bays not read/);
+    assert.match(html, /<span class="fabric-topology-check-note">x4 shelf: Bay 02: SATA:[^<]+Expected for SATA/);
+  });
+}
 
 test("an expander with no SES device: no enclosure is drawn or named, the disks hang off the expander", () => {
   const model = build(byId["no-ses"]);
