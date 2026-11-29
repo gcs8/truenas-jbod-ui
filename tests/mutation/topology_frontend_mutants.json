@@ -100,7 +100,7 @@
   "to": "const subjects = boards.flatMap((board) => board.enclosure.group.bays).filter((bay) => bay.occupancy === \"yes\");"
  },
  "S6": {
-  "from": "if (bay.occupancy !== \"yes\") {\n            unknownBays.push(bay);\n            cover.unread(bay.bayId);",
+  "from": "if (bay.occupancy !== \"yes\") {\n            unread.push(bayItem(bay, \"whether the bay holds a disk is not read\"));\n            cover.unread(bay.bayId);",
   "to": "if (bay.occupancy !== \"yes\") {\n            cover.ok(bay.bayId);"
  },
  "S7": {
@@ -148,8 +148,8 @@
   "to": "if (landed && landed !== board) {"
  },
  "S19": {
-  "from": "if (model.transport) {\n          for (const bay of unmapped) cover.unread(bay.bayId);",
-  "to": "if (false) {\n          for (const bay of unmapped) cover.unread(bay.bayId);"
+  "from": "const reason = model.transport ? \"the disk's block device is not joined to a port, so its path is not read\"",
+  "to": "const reason = false ? \"the disk's block device is not joined to a port, so its path is not read\""
  },
  "S20": {
   "from": "const unjoined = unjoinedPaths.get(bay.bayId) || 0;",

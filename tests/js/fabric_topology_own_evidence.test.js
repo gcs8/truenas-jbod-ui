@@ -283,7 +283,7 @@ test("path states the payload did not read are never a passing path-state check"
 
 test("only established paths and rates are counted as read", () => {
   const ports = checksOf(model(fixture("dual-domain-linux")), "ports");
-  assert.match(textOf(ports), /a path via another HBA is not read for 8 disks/);
+  assert.match(textOf(ports), /8 bays: a path via another HBA is not read/);
   assert.doesNotMatch(textOf(ports), /8 disks with a path via each HBA/);
   const item = fixture("wide-x4-sata");
   const phys = item.fabric.nodes.filter((node) => ["expander", "controller"].includes(node.kind)).flatMap((node) => node.raw.phys || node.raw.phy_rows);

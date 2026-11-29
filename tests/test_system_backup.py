@@ -2876,14 +2876,17 @@ class SystemBackupServiceTests(unittest.TestCase):
                     artifact.path,
                     preflighted_archive_sha256=digest,
                 )
-            self.assertEqual(pragmas, [], "a matching preflight digest must skip quick_check")
+            # Both readers are now read-only. Activation always checks its own
+            # private copy; only the archive's preflight check may be skipped.
+            self.assertEqual(len(pragmas), 1, "only the private copy needs quick_check")
+            pragmas.clear()
 
             with patch("history_service.system_backup.sqlite3.connect", side_effect=counting_connect):
                 self.backup_service.import_bundle_from_file(
                     artifact.path,
                     preflighted_archive_sha256="0" * 64,
                 )
-            self.assertEqual(len(pragmas), 1, "a different digest must run quick_check again")
+            self.assertEqual(len(pragmas), 2, "a different digest must check both copies")
         finally:
             artifact.cleanup()
 
