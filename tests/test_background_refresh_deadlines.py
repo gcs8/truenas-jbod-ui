@@ -1447,6 +1447,215 @@ class ReadsDuringARunningRefreshTests(RefreshDeadlineTests):
         self.assertEqual(len(self.appliance.calls), 2)
         self.assert_budget_respected()
 
+    async def test_estimate_does_not_wait_for_smart_or_supply_partial_inputs_to_download(self) -> None:
+        from tests.test_snapshot_export import FakeHistoryBackend, SnapshotExportService
+        from app.models.domain import SmartBatchItem, SmartSummaryView
+
+        snapshot = self.service._cache[SHELF]
+        slot = snapshot.slots[0].model_copy(update={"serial": "preview-disk"})
+        snapshot.slots = [slot]
+        self.service._observe_smart_disk_identities([slot])
+        summary = SmartSummaryView(available=True, temperature_c=37)
+        other = slot.model_copy(update={"serial": "previous-disk"})
+        other_key = self.service._smart_cache_key(other)
+        self.service._smart_cache[other_key] = summary
+        self.service._smart_cache_until[other_key] = datetime.max.replace(tzinfo=timezone.utc)
+        gate = asyncio.Event()
+
+        async def slow_smart(*args, **kwargs):
+            await gate.wait()
+            self.service._store_smart_summary_cache(slot, summary)
+            return [SmartBatchItem(slot=slot.slot, summary=summary)]
+
+        self.service.get_slot_smart_summaries.side_effect = slow_smart
+        history = FakeHistoryBackend()
+        exporter = SnapshotExportService(Settings(), history, route_support.templates)
+        with patch.object(app_routes, "get_snapshot_export_service", return_value=exporter), patch.object(
+            history, "get_scope_history", wraps=history.get_scope_history,
+        ) as history_read:
+            # The gate stays closed until after the estimate, independent of machine speed.
+            (status, _, body), _ = await self.timed(self.export())
+            self.assertEqual(status, 200, body[:300])
+            partial = json.loads(body)
+            self.assertTrue(partial["partial"])
+            self.assertEqual(partial["unread_smart_bays"], 1)
+            self.assertGreater(partial["metric_sample_count"], 0)
+            self.assertFalse(partial["history_omitted"])
+            self.assertGreater(partial["html_size_bytes"], 0)
+            self.assertFalse(route_support.SNAPSHOT_EXPORT_SOURCE_CACHE)
+            self.service.get_slot_smart_summaries.assert_not_awaited()
+            history_read.assert_awaited_once_with(system_id=SYSTEM_ID, enclosure_id=SHELF, slots=[slot.slot], window_hours=24)
+            gate.set()
+            status, headers, artifact = await self.export("/api/export/enclosure-snapshot")
+            self.assertEqual(status, 200, artifact[:300])
+            self.service.get_slot_smart_summaries.assert_awaited_once()
+            history_read.assert_awaited_once()
+            status, _, body = await self.export()
+            self.assertEqual(status, 200, body[:300])
+            warm = json.loads(body)
+            self.assertFalse(warm["partial"])
+            self.assertEqual(warm["html_size_bytes"], int(headers["x-export-html-size-bytes"]))
+            self.assertGreater(warm["metric_sample_count"], 0)
+            self.assertGreater(warm["html_size_bytes"], partial["html_size_bytes"])
+            with patch.object(exporter, "size_limit_bytes", partial["html_size_bytes"]):
+                status, _, _ = await call_app(self.application, "POST", "/api/export/enclosure-snapshot",
+                    query=f"system_id={SYSTEM_ID}&enclosure_id={SHELF}", body={"packaging": "html"})
+                self.assertEqual(status, 413)
+            self.service.invalidate_physical_enclosure_snapshot_cache(reason="test.rename", enclosure_id=SHELF)
+            status, headers, _ = await self.export()
+            self.assertEqual((status, headers.get("retry-after")), (503, "2"))
+
+    async def test_cached_disk_and_confirmed_empty_bay_match_download_without_a_prior_export(self) -> None:
+        from app.models.domain import SlotState, SmartSummaryView
+
+        snapshot = self.service._cache[SHELF]
+        disk = snapshot.slots[0].model_copy(update={"serial": "preview-disk"})
+        empty = next(s for s in snapshot.slots if s.state == SlotState.empty)
+        snapshot.slots = [disk, empty]
+        self.exporter.estimate_enclosure_snapshot_export = AsyncMock(return_value={"ok": True})
+        for platform in ("scale", "quantastor", "esxi"):
+            with self.subTest(platform=platform), patch.object(self.service.system.truenas, "platform", platform):
+                self.service._observe_smart_disk_identities(snapshot.slots)
+                self.service._store_smart_summary_cache(disk, SmartSummaryView(available=True, temperature_c=37))
+                status, _, body = await self.export()
+                self.assertEqual(status, 200, body[:300])
+                self.service.get_slot_smart_summaries.assert_not_awaited()
+                self.assertFalse(json.loads(body)["partial"])
+                source = self.exporter.estimate_enclosure_snapshot_export.await_args.kwargs["smart_summary_cache"]
+                exact = await inventory_module.InventoryService.get_slot_smart_summaries(
+                    self.service, [disk.slot, empty.slot], selected_enclosure_id=SHELF, allow_stale_cache=True,
+                )
+                self.assertEqual(source, {str(item.slot): item.summary.model_dump(mode="json") for item in exact})
+
+    def persisted_preview_fixture(self):
+        from app.models.domain import SmartSummaryView
+
+        snapshot = self.service._cache[SHELF]
+        disk = snapshot.slots[0].model_copy(update={"serial": "preview-disk"})
+        second = disk.model_copy(update={"slot": 1, "serial": "other-disk"})
+        snapshot.slots = [disk, second]
+        self.service._observe_smart_disk_identities(snapshot.slots)
+        store = self.service.slot_detail_store
+        old = second.model_copy(update={"serial": "previous-disk"})
+        store.save_entries([self.service._build_slot_detail_entry(slot, smart_summary=SmartSummaryView(
+            available=True, power_on_hours=hours)) for slot, hours in ((disk, 37), (old, 81))])
+        return disk, store
+
+    async def test_estimates_share_one_detail_read_and_reuse_only_valid_readings(self) -> None:
+        disk, store = self.persisted_preview_fixture()
+        original = self.service.cached_export_smart
+        barrier = asyncio.Barrier(3)
+
+        async def together(slots):
+            await barrier.wait()
+            return await original(slots)
+
+        with patch.object(store, "load_all", wraps=store.load_all) as read:
+            with patch.object(self.service, "cached_export_smart", side_effect=together):
+                responses = await asyncio.gather(self.export(), self.export(), self.export())
+            self.assertEqual([item[0] for item in responses], [200, 200, 200])
+            self.assertEqual(read.call_count, 1)
+            key = self.service._smart_cache_key(disk)
+            self.assertEqual(self.service._smart_cache[key].power_on_hours, 37)
+            self.assertLessEqual(self.service._smart_cache_until[key], datetime.now(timezone.utc))
+            status, _, body = await self.export()
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)["unread_smart_bays"], 1)
+            self.assertNotIn(self.service._smart_cache_key(self.service._cache[SHELF].slots[1]), self.service._smart_cache)
+            self.assertEqual(read.call_count, 1)
+            self.service.get_slot_smart_summaries.assert_not_awaited()
+
+    async def test_cancelled_preview_keeps_one_parse_and_cannot_publish_after_disk_replacement(self) -> None:
+        from app.services.snapshot_export import EXPORT_WORK_COORDINATOR as coordinator, SnapshotExportBusyError
+
+        disk, store = self.persisted_preview_fixture()
+        entered, release = threading.Event(), threading.Event()
+        load_all = store.load_all
+
+        def hold_read():
+            rows = load_all()
+            entered.set()
+            if not release.wait(HANG_TIMEOUT_SECONDS):
+                raise TimeoutError("fixture did not release the read")
+            return rows
+
+        with patch.object(store, "load_all", side_effect=hold_read) as read:
+            waiter = asyncio.create_task(self.service.cached_export_smart({0: disk}))
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, HANG_TIMEOUT_SECONDS))
+                with patch.object(coordinator, "max_pending_keys", 1), self.assertRaises(SnapshotExportBusyError):
+                    await self.service.cached_export_smart({0: disk})
+                waiter.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await waiter
+                self.service._observe_smart_disk_identities([disk.model_copy(update={"serial": "replacement"})])
+                self.service._observe_smart_disk_identities([disk])
+                # Same identity again, but a new generation must neither join nor start a second parse.
+                with self.assertRaises(SnapshotExportBusyError):
+                    await self.service.cached_export_smart({0: disk})
+                self.assertEqual(read.call_count, 1)
+            finally:
+                release.set()
+                await asyncio.gather(waiter, return_exceptions=True)
+                await wait_for_condition(lambda: coordinator.pending_key_count == 0, timeout=HANG_TIMEOUT_SECONDS)
+            self.assertNotIn(self.service._smart_cache_key(disk), self.service._smart_cache)
+            self.assertEqual((await self.service.cached_export_smart({0: disk}))["0"]["power_on_hours"], 37)
+            self.assertEqual(read.call_count, 2)
+
+    async def test_busy_export_admission_refuses_preview_before_detail_read(self) -> None:
+        from app.services.snapshot_export import EXPORT_WORK_COORDINATOR as coordinator
+
+        _, store = self.persisted_preview_fixture()
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def occupied():
+            entered.set()
+            await release.wait()
+
+        with patch.object(coordinator, "max_pending_keys", 1), patch.object(store, "load_all", wraps=store.load_all) as read:
+            holder = asyncio.create_task(coordinator.run(key="occupied", retained_bytes=1, work=occupied))
+            try:
+                await asyncio.wait_for(entered.wait(), timeout=HANG_TIMEOUT_SECONDS)
+                status, headers, _ = await self.export()
+                self.assertEqual((status, headers.get("retry-after")), (503, "5"))
+                read.assert_not_called()
+            finally:
+                release.set()
+                await holder
+            self.assertEqual((await self.export())[0], 200)
+            read.assert_called_once()
+
+    async def test_saved_view_preview_checks_disk_identity_before_using_a_physical_bay(self) -> None:
+        from app.models.domain import SmartSummaryView
+        from tests.test_snapshot_export import build_storage_view_runtime
+
+        snapshot = self.service._cache[SHELF]
+        slot = snapshot.slots[0].model_copy(update={"serial": "current-disk"})
+        snapshot.slots = [slot]
+        self.service._observe_smart_disk_identities([slot])
+        entry = self.service._build_slot_detail_entry(slot, smart_summary=SmartSummaryView(available=True, power_on_hours=37))
+        self.service.slot_detail_store.save_entries([entry])
+        runtime = build_storage_view_runtime()
+        view = runtime.views[0]
+        view.backing_enclosure_id = SHELF
+        mapped = view.slots[0]
+        mapped.snapshot_slot, mapped.snapshot_enclosure_id = slot.slot, SHELF
+        self.exporter.estimate_enclosure_snapshot_export = AsyncMock(return_value={"ok": True})
+        with patch.object(self.service, "get_storage_view_runtime", return_value=runtime), patch.object(
+            self.service, "get_storage_view_slot_smart_summary", new=AsyncMock(return_value=SmartSummaryView()),
+        ) as live_read:
+            for serial, unread in (("previous-disk", 1), (slot.serial, 0)):
+                mapped.serial = serial
+                status, _, body = await call_app(self.application, "POST", "/api/export/enclosure-snapshot/estimate",
+                    query=f"system_id={SYSTEM_ID}&enclosure_id={SHELF}", body={"include_storage_views": True})
+                self.assertEqual(status, 200, body[:300])
+                live_read.assert_not_awaited()
+                self.assertEqual(json.loads(body)["unread_smart_bays"], unread)
+                inputs = self.exporter.estimate_enclosure_snapshot_export.await_args.kwargs
+                self.assertEqual(inputs["smart_summary_cache"]["0"]["power_on_hours"], 37)
+                cached = inputs["storage_view_smart_summary_cache"][view.id]
+                self.assertEqual(cached.get("0", {}).get("power_on_hours"), None if unread else 37)
+
     async def test_export_estimate_answers_from_the_expired_view_with_a_staleness_note(self) -> None:
         cached = self.service._cache[SHELF]
         with patch.object(inventory_module, "BACKGROUND_REFRESH_DEADLINE_SECONDS", 60.0, create=True):
@@ -1459,8 +1668,7 @@ class ReadsDuringARunningRefreshTests(RefreshDeadlineTests):
             # The estimate is built from the cached view and says how old it is.
             self.assertEqual(len(self.exported_snapshots), 1)
             self.assertEqual(self.exported_snapshots[0].last_updated, cached.last_updated)
-            self.assertIn("read at", payload["inventory_note"])
-            self.assertIn(payload["inventory_note"], self.exported_snapshots[0].warnings)
+            self.assertEqual(payload["inventory_read_at"], cached.last_updated.isoformat())
             self.assert_no_new_appliance_call()
             # An older view is never kept as the export's reusable source.
             self.assertFalse(route_support.SNAPSHOT_EXPORT_SOURCE_CACHE)
@@ -1470,7 +1678,7 @@ class ReadsDuringARunningRefreshTests(RefreshDeadlineTests):
             await self.settle()
             status, _headers, content = await asyncio.wait_for(self.export(), timeout=ANSWER_CEILING_SECONDS)
         self.assertEqual(status, 200, content[:300])
-        self.assertIsNone(json.loads(content).get("inventory_note"))
+        self.assertEqual(json.loads(content)["inventory_read_at"], self.exported_snapshots[-1].last_updated.isoformat())
         self.assertGreater(self.exported_snapshots[-1].last_updated, cached.last_updated)
         self.assertEqual(self.appliance.limiter.active, 0)
         self.assert_budget_respected()
@@ -1493,9 +1701,68 @@ class ReadsDuringARunningRefreshTests(RefreshDeadlineTests):
             (status, _headers, content), elapsed = await self.timed(self.export())
         self.assertEqual(status, 200, content[:300])
         self.assertLess(elapsed, USER_WAIT_SECONDS)
-        self.assertIsNone(json.loads(content).get("inventory_note"))
+        self.assertEqual(json.loads(content)["inventory_read_at"], current.last_updated.isoformat())
         self.assertIs(self.exported_snapshots[0], current)
         self.assert_no_new_appliance_call()
+
+    async def test_estimate_refreshes_an_unvisited_selected_enclosure_once(self) -> None:
+        from tests.core_ses_fixtures import sesutil_map
+
+        rear = "500cccc00000111"
+        shelves = sesutil_map(("ses0", "Synthetic front", SHELF, 12, {0: "da0"}),
+                              ("ses1", "Synthetic rear", rear, 12, {0: "da1"}))
+
+        async def estimate():
+            return await call_app(self.application, "POST", "/api/export/enclosure-snapshot/estimate",
+                                  query=f"system_id={SYSTEM_ID}&enclosure_id={SHELF}",
+                                  body={"include_live_enclosures": True, "enclosure_ids": [SHELF, rear]})
+
+        self.exporter.estimate_enclosure_snapshot_export = AsyncMock(return_value={"ok": True})
+        with (patch.dict(SSH_OUTPUTS, {"sesutil map": shelves}),
+              patch.object(inventory_module, "BACKGROUND_REFRESH_DEADLINE_SECONDS", 60.0),
+              patch.object(self.service, "_background_snapshot_refresh", wraps=self.service._background_snapshot_refresh) as builds):
+            front = await self.service.get_snapshot(force_refresh=True, selected_enclosure_id=SHELF)
+            self.assertIn(rear, {option.id for option in front.enclosures})
+            self.assertNotIn(rear, self.service._cache)
+            reads = self.appliance.reads
+            self.appliance.hang_next = True
+            status, headers, _ = await asyncio.wait_for(estimate(), timeout=ANSWER_CEILING_SECONDS)
+            self.assertEqual((status, headers.get("retry-after")), (503, "2"))
+            self.assertEqual(set(self.service._snapshot_refresh_tasks), {rear})
+            refresh = self.service._snapshot_refresh_tasks[rear]
+            await asyncio.wait_for(self.appliance.hung.wait(), timeout=HANG_TIMEOUT_SECONDS)
+            status, headers, _ = await asyncio.wait_for(estimate(), timeout=ANSWER_CEILING_SECONDS)
+            self.assertEqual((status, headers.get("retry-after")), (503, "2"))
+            self.assertEqual(self.service._snapshot_refresh_tasks, {rear: refresh})
+            self.appliance.answer.set()
+            await asyncio.wait_for(refresh, timeout=HANG_TIMEOUT_SECONDS)
+            self.assertEqual(self.service._cache[rear].selected_enclosure_id, rear)
+            status, _, body = await estimate()
+            self.assertEqual(status, 200, body[:300])
+            builds.assert_awaited_once_with(rear, default_selection=False)
+            self.assertEqual(self.appliance.reads, reads + 1)
+            self.service.get_slot_smart_summaries.assert_not_awaited()
+            scopes = self.exporter.estimate_enclosure_snapshot_export.await_args.kwargs["live_enclosure_snapshots"]
+            self.assertEqual(set(scopes), {SHELF, rear})
+
+    async def test_estimate_recovers_inventory_without_saved_view_inputs(self) -> None:
+        # A snapshot carried over a settings reload may have no associated source bundle.
+        self.service._view_order_read_inputs.clear()
+        self.appliance.hang_next = True
+        query = f"system_id={SYSTEM_ID}&enclosure_id={SHELF}"
+
+        async def estimate():
+            return await call_app(self.application, "POST", "/api/export/enclosure-snapshot/estimate",
+                                  query=query, body={"include_storage_views": True})
+
+        status, headers, _ = await estimate()
+        self.assertEqual((status, headers.get("retry-after")), (503, "2"))
+        self.assertIn(SHELF, self.service._snapshot_refresh_tasks)
+        refresh = self.service._snapshot_refresh_tasks[SHELF]
+        self.appliance.answer.set()
+        await asyncio.wait_for(refresh, timeout=HANG_TIMEOUT_SECONDS)
+        status, _, body = await estimate()
+        self.assertEqual(status, 200, body[:300])
 
     async def test_export_estimate_with_no_cached_view_answers_a_retryable_busy(self) -> None:
         with patch.object(inventory_module, "BACKGROUND_REFRESH_DEADLINE_SECONDS", 60.0, create=True):

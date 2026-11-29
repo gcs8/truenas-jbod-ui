@@ -2298,13 +2298,15 @@ class MainAppBoundaryTests(unittest.TestCase):
     def test_snapshot_export_estimate_uses_stale_smart_cache(self) -> None:
         route = next(route for route in main_app.routes if route.path == "/api/export/enclosure-snapshot/estimate")
         snapshot = MagicMock()
-        snapshot.slots = [SimpleNamespace(slot=0), SimpleNamespace(slot=1)]
+        snapshot.slots = [SimpleNamespace(slot=i, present=True) for i in (0, 1)]
+        snapshot.last_updated = datetime.now(timezone.utc)
         fake_summary = MagicMock()
         fake_summary.model_dump.return_value = {"available": True}
         fake_service = MagicMock()
         fake_service.system.id = "archive-core"
         fake_service.system.truenas.platform = "core"
-        # The export reads a current view, or the cached one during a refresh (#1144).
+        fake_service.cached_export_snapshot.return_value = snapshot
+        fake_service.cached_export_smart = AsyncMock(return_value={"0": {"available": True}})
         fake_service.get_current_or_cached_snapshot = AsyncMock(return_value=(snapshot, None))
         fake_service.get_slot_smart_summaries = AsyncMock(
             return_value=[SimpleNamespace(slot=0, summary=fake_summary)]
@@ -2328,17 +2330,16 @@ class MainAppBoundaryTests(unittest.TestCase):
             )
 
         self.assertEqual(response.status_code, 200)
-        fake_service.get_slot_smart_summaries.assert_awaited_once_with(
-            [0, 1],
-            selected_enclosure_id="front",
-            allow_stale_cache=True,
-        )
+        fake_service.get_slot_smart_summaries.assert_not_awaited()
+        fake_service.cached_export_snapshot.assert_called_once_with("front")
+        self.assertEqual(json.loads(response.body)["unread_smart_bays"], 1)
 
     def test_snapshot_export_download_reuses_estimate_source_inputs_when_packaging_changes(self) -> None:
         estimate_route = next(route for route in main_app.routes if route.path == "/api/export/enclosure-snapshot/estimate")
         export_route = next(route for route in main_app.routes if route.path == "/api/export/enclosure-snapshot")
         snapshot = MagicMock()
-        snapshot.slots = [SimpleNamespace(slot=0), SimpleNamespace(slot=1)]
+        snapshot.slots = [SimpleNamespace(slot=i, present=True) for i in (0, 1)]
+        snapshot.last_updated = datetime.now(timezone.utc)
         fake_summary = MagicMock()
         fake_summary.model_dump.return_value = {"available": True}
         fake_service = MagicMock()
@@ -2351,7 +2352,8 @@ class MainAppBoundaryTests(unittest.TestCase):
             "bmc": {"host": "bmc206.route.invalid"},
         }
         fake_service.system.model_dump.return_value = source_config
-        # The export reads a current view, or the cached one during a refresh (#1144).
+        fake_service.cached_export_snapshot.return_value = snapshot
+        fake_service.cached_export_smart = AsyncMock(return_value={"0": {"available": True}})
         fake_service.get_current_or_cached_snapshot = AsyncMock(return_value=(snapshot, None))
         fake_service.get_slot_smart_summaries = AsyncMock(
             return_value=[SimpleNamespace(slot=0, summary=fake_summary)]

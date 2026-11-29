@@ -7988,7 +7988,7 @@
       return "Live estimate is unavailable right now. Export can still run with the current settings.";
     }
     const targetLabel = estimate.size_limit_label || "24 MiB";
-    const downsamplingPart = estimate.history_coverage_note
+    const downsamplingPart = estimate.history_omitted ? "" : estimate.history_coverage_note
       ? ` ${estimate.history_coverage_note}`
       : estimate.downsampling_label && estimate.downsampling_label !== "None"
         ? ` ${estimate.downsampling_note || `History will be thinned to fit (${estimate.downsampling_label}).`}`
@@ -8113,6 +8113,16 @@
       return;
     }
 
+    const inventoryTime = estimate.inventory_read_at ? `Inventory read at ${formatTimestamp(estimate.inventory_read_at)}.` : "";
+    if (estimate.partial) {
+      const unread = estimate.unread_smart_bays;
+      const details = [unread ? `SMART unread for ${unread} ${unread === 1 ? "bay" : "bays"}.` : "",
+        inventoryTime, estimate.selected_within_limit === false
+          ? `This estimate is already over ${estimate.size_limit_label}. ${estimate.allow_oversize ? "Larger files are allowed." : "Shorten the history window or allow a larger file."}`
+          : "", "Download checks the final file size."];
+      exportSnapshotEstimate.innerHTML = `<p class="snapshot-export-estimate-message">Partial estimate: HTML ${escapeHtml(estimate.html_size_label)}, ZIP ${escapeHtml(estimate.zip_size_label)}. ${escapeHtml(details.filter(Boolean).join(" "))}</p>`;
+      return;
+    }
     const selectedTone = estimate.selected_within_limit
       ? "ok"
       : estimate.selected_allowed
@@ -8140,12 +8150,12 @@
         </div>
         <div class="snapshot-export-estimate-card">
           <span class="snapshot-export-estimate-label">History detail</span>
-          <span class="snapshot-export-estimate-value">${escapeHtml(estimate.history_coverage === "truncated" ? "Incomplete" : estimate.history_coverage === "unknown" ? "Unverified" : estimate.downsampling_label && estimate.downsampling_label !== "None" ? estimate.downsampling_label : "Full")}</span>
+          <span class="snapshot-export-estimate-value">${escapeHtml(estimate.history_omitted ? "Omitted" : estimate.history_coverage === "truncated" ? "Incomplete" : estimate.history_coverage === "unknown" ? "Unverified" : estimate.downsampling_label && estimate.downsampling_label !== "None" ? estimate.downsampling_label : "Full")}</span>
           <span class="snapshot-export-estimate-meta">${escapeHtml(`${estimate.metric_sample_count ?? 0} samples / ${estimate.event_count ?? 0} events`)}</span>
         </div>
       </div>
       <p class="${adviceClass}">${escapeHtml(buildEstimateAdvice(estimate))}</p>
-      ${estimate.inventory_note ? `<p class="snapshot-export-estimate-message warning">${escapeHtml(estimate.inventory_note)}</p>` : ""}
+      ${inventoryTime || estimate.inventory_note ? `<p class="snapshot-export-estimate-message">${escapeHtml(inventoryTime || estimate.inventory_note)}</p>` : ""}
     `;
   }
 
@@ -8213,7 +8223,8 @@
       return;
     }
     const estimateBasisKey = snapshotExportEstimateBasisKey();
-    if (state.export.estimate.data?._estimate_basis_key === estimateBasisKey && updateSnapshotExportEstimateSelectionFromCache()) {
+    const cached = state.export.estimate.data;
+    if (cached?._estimate_basis_key === estimateBasisKey && !cached.partial && updateSnapshotExportEstimateSelectionFromCache()) {
       syncSnapshotExportDialog();
       return;
     }
@@ -8362,11 +8373,12 @@
         : "All real names, IP addresses, serial numbers and disk IDs are included.",
     ];
     parts.push(snapshotExportSelectionDescription());
-    if (!isHistoryAvailable()) parts.push("History is unavailable and will be omitted.");
-    if (state.export.estimate.data?.history_coverage_note) {
+    const historyOmitted = state.export.estimate.data?.history_omitted ?? !isHistoryAvailable();
+    if (historyOmitted) parts.push("History is unavailable and will be omitted.");
+    if (!historyOmitted && state.export.estimate.data?.history_coverage_note) {
       parts.push(state.export.estimate.data.history_coverage_note);
     }
-    if (state.export.estimate.data?.downsampling_label && state.export.estimate.data.downsampling_label !== "None") {
+    if (!historyOmitted && state.export.estimate.data?.downsampling_label && state.export.estimate.data.downsampling_label !== "None") {
       parts.push(`History will be thinned (${state.export.estimate.data.downsampling_label.toLowerCase()}) to get closer to the size limit.`);
     }
     if (state.export.estimate.error) {
@@ -8378,7 +8390,7 @@
     }
     exportSnapshotNote.textContent = parts.join(" ");
     if (exportSnapshotWindowHint) {
-      if (isHistoryAvailable()) {
+      if (!historyOmitted) {
         exportSnapshotWindowHint.textContent = `Change the export range in the History drawer. Current range: ${formatHistoryWindowDescription(currentHistoryWindowHours())}.`;
       } else {
         exportSnapshotWindowHint.textContent = "History is currently unavailable, so this snapshot will be exported without historical samples or events.";
@@ -8387,7 +8399,7 @@
     renderSnapshotExportEstimate();
     if (exportSnapshotConfirm) {
       const estimate = state.export.estimate.data;
-      const shouldBlock = Boolean(estimate && !estimate.selected_allowed);
+      const shouldBlock = Boolean(estimate && !estimate.partial && !estimate.selected_allowed);
       exportSnapshotConfirm.textContent = state.export.downloadRetryAtMs ? "Retry download" : "Download copy";
       exportSnapshotConfirm.disabled = state.export.running || shouldBlock
         || (state.export.estimate.loading && !state.export.estimate.retryNote);

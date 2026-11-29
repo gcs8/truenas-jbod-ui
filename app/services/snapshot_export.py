@@ -153,6 +153,7 @@ class SnapshotExportPendingWork:
     task: asyncio.Task[Any] | None = None
     waiters: int = 0
     started: bool = False
+    exclusive_group: str | None = None
 
 
 class SnapshotExportBusyError(RuntimeError):
@@ -163,7 +164,7 @@ class SnapshotExportBusyError(RuntimeError):
 
 
 class SnapshotExportWorkCoordinator:
-    """Process-wide single-flight admission for render and ZIP work."""
+    """Process-wide single-flight admission for export source, render and ZIP work."""
 
     def __init__(
         self,
@@ -227,11 +228,18 @@ class SnapshotExportWorkCoordinator:
         key: Hashable,
         retained_bytes: int | Callable[[], int],
         work: Callable[[], Awaitable[Any]],
+        exclusive_group: str | None = None,
     ) -> Any:
         self._bind_running_loop()
         pending = self._pending.get(key)
         if pending is None:
+            # Different scopes cannot materialize the same large source in parallel.
+            if exclusive_group is not None and any(p.exclusive_group == exclusive_group for p in self._pending.values()):
+                raise SnapshotExportBusyError()
             pending = self._admit(key, retained_bytes, work)
+            pending.exclusive_group = exclusive_group
+        elif exclusive_group is not None and pending.waiters >= self.max_pending_keys:
+            raise SnapshotExportBusyError()
         return await self._wait(pending)
 
     async def run_deferred(
@@ -1084,9 +1092,11 @@ class SnapshotExportService:
         configured_hostnames: list[str] | None = None,
         packaging: str = "auto",
         allow_oversize: bool = False,
+        preview_missing_bays: int = 0,
     ) -> dict[str, Any]:
         with perf_stage("snapshot_export.estimate.render_html"):
             rendered = await self.build_enclosure_snapshot_html(
+                preview_missing_bays=preview_missing_bays,
                 request=request,
                 snapshot=snapshot,
                 smart_summary_cache=smart_summary_cache,
@@ -1143,8 +1153,9 @@ class SnapshotExportService:
             "redaction_label": rendered.export_meta.get("redaction_label"),
             "downsampling_label": rendered.export_meta.get("downsampling_label"),
             "downsampling_note": rendered.export_meta.get("downsampling_note"),
+            "history_omitted": not rendered.history_available,
             "history_coverage": rendered.export_meta.get("history_coverage"),
-            "history_coverage_note": rendered.export_meta.get("history_coverage_note"),
+            "history_coverage_note": rendered.export_meta.get("history_coverage_note") if rendered.history_available else None,
             "enclosure_count": rendered.export_meta.get("enclosure_count"),
             "storage_view_count": rendered.export_meta.get("storage_view_count"),
             "metric_sample_count": rendered.export_meta.get("metric_sample_count"),
@@ -1174,11 +1185,12 @@ class SnapshotExportService:
         generated_at: datetime | None = None,
         identifier_policy_label: str | None = None,
         identifier_policy_note: str | None = None,
+        preview_missing_bays: int = 0,
         _coordinated: bool = False,
     ) -> RenderedSnapshotExport:
         if not _coordinated:
             return await self._work_coordinator.run_deferred(
-                key_factory=lambda: self._build_render_work_key(
+                key_factory=lambda: (preview_missing_bays, self._build_render_work_key(
                     snapshot=snapshot,
                     smart_summary_cache=smart_summary_cache,
                     live_enclosure_snapshots=live_enclosure_snapshots,
@@ -1196,7 +1208,7 @@ class SnapshotExportService:
                     generated_at=generated_at,
                     identifier_policy_label=identifier_policy_label,
                     identifier_policy_note=identifier_policy_note,
-                ),
+                )),
                 reservation_bytes=DEFAULT_EXPORT_RENDER_RESERVATION_BYTES,
                 retained_bytes=lambda: self._render_work_retained_bytes(
                     snapshot=snapshot,
@@ -1227,6 +1239,7 @@ class SnapshotExportService:
                     generated_at=generated_at,
                     identifier_policy_label=identifier_policy_label,
                     identifier_policy_note=identifier_policy_note,
+                    preview_missing_bays=preview_missing_bays,
                     _coordinated=True,
                 ),
             )
@@ -1279,6 +1292,8 @@ class SnapshotExportService:
             identifier_policy_label=identifier_policy_label,
             identifier_policy_note=identifier_policy_note,
         )
+        if preview_missing_bays:
+            render_cache_key += "|preview"
         cached_render = self._get_cached_value(self._render_cache, render_cache_key)
         if cached_render is not None:
             add_perf_metadata(

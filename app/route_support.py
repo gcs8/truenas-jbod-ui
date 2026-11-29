@@ -11,6 +11,7 @@ import urllib.parse
 import urllib.request
 from collections import OrderedDict
 from dataclasses import dataclass
+from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Collection, Literal
@@ -236,6 +237,12 @@ async def mapping_durability_exception_handler(
 
 
 @dataclass(slots=True)
+class SnapshotExportPreview:
+    unread_smart_bays: int = 0
+    oldest_inventory: datetime | None = None
+
+
+@dataclass(slots=True)
 class SnapshotExportSourceCacheEntry:
     generation: SettingsGeneration
     stored_at_monotonic: float
@@ -403,8 +410,15 @@ async def _load_snapshot_export_source(
     enclosure_id: str | None,
     stage_prefix: str,
     settings: Settings,
-    inventory_notes: list[str] | None = None,
+    preview: SnapshotExportPreview | None = None,
 ) -> tuple[InventorySnapshot, dict[str, dict[str, Any]]]:
+    if preview is not None:
+        snapshot = service.cached_export_snapshot(enclosure_id)
+        preview.oldest_inventory = min(preview.oldest_inventory or snapshot.last_updated, snapshot.last_updated)
+        summaries = await service.cached_export_smart({slot.slot: slot for slot in snapshot.slots})
+        preview.unread_smart_bays += len(snapshot.slots) - len(summaries)
+        return snapshot, summaries
+
     generation = SETTINGS_RUNTIME.active()
     cache_key = _snapshot_export_source_cache_key(
         system_id=service.system.id,
@@ -434,8 +448,6 @@ async def _load_snapshot_export_source(
     }
     if inventory_note is not None:
         # Not kept for reuse: the next export reads the refreshed view.
-        if inventory_notes is not None and inventory_note not in inventory_notes:
-            inventory_notes.append(inventory_note)
         return snapshot, smart_summary_cache
     _store_snapshot_export_source_cache_entry(
         cache_key,
@@ -487,12 +499,14 @@ async def _load_storage_view_export_source(
     payload: SnapshotExportRequest,
     snapshot: InventorySnapshot,
     enclosure_id: str | None,
+    preview: SnapshotExportPreview | None = None,
 ) -> tuple[StorageViewRuntimePayload | None, dict[str, dict[str, dict[str, Any]]]]:
     if not payload.include_storage_views:
         return None, {}
     runtime = await service.get_storage_view_runtime(
         selected_enclosure_id=enclosure_id,
         snapshot=snapshot,
+        cache_only=preview is not None,
     )
     filtered_runtime = _filter_storage_view_runtime(runtime, payload.storage_view_ids)
     if not filtered_runtime.views:
@@ -500,6 +514,12 @@ async def _load_storage_view_export_source(
 
     smart_summary_cache: dict[str, dict[str, dict[str, Any]]] = {}
     for view in filtered_runtime.views:
+        if preview is not None:
+            occupied = [slot for slot in view.slots if slot_occupancy(slot) == "present"]
+            summaries = await service.cached_storage_view_export_smart(view, occupied, snapshot)
+            smart_summary_cache[view.id] = summaries
+            preview.unread_smart_bays += len(occupied) - len(summaries)
+            continue
         slot_cache: dict[str, dict[str, Any]] = {}
         for runtime_slot in view.slots:
             if slot_occupancy(runtime_slot) != "present":
@@ -564,7 +584,7 @@ async def _load_live_enclosure_export_sources(
     enclosure_id: str | None,
     stage_prefix: str,
     settings: Settings,
-    inventory_notes: list[str] | None = None,
+    preview: SnapshotExportPreview | None = None,
 ) -> tuple[dict[str, InventorySnapshot] | None, dict[str, dict[str, dict[str, Any]]] | None]:
     selected_enclosure_ids = _selected_snapshot_export_enclosure_ids(
         payload=payload,
@@ -593,7 +613,7 @@ async def _load_live_enclosure_export_sources(
             enclosure_id=selected_enclosure_id,
             stage_prefix=stage_prefix,
             settings=settings,
-            inventory_notes=inventory_notes,
+            preview=preview,
         )
         resolved_enclosure_id = next_snapshot.selected_enclosure_id or selected_enclosure_id
         if not resolved_enclosure_id:

@@ -232,6 +232,7 @@ from app.services.ssh_probe import (
     classify_ssh_command_failure,
     ssh_failure_reason,
 )
+from app.services import snapshot_export
 from app.services.slot_detail_store import SlotDetailCacheEntry, SlotDetailStore
 from app.services.smartctl_status import smartctl_exit_flags
 from app.services.supermicro_bmc import BMCInventory, SupermicroBMCService, bmc_request_url
@@ -2013,6 +2014,8 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
             SmartCacheKey,
             tuple[SmartSummaryView, datetime],
         ] = OrderedDict()
+        # Briefly remember unread rows for previews only; never suppress a real SMART read.
+        self._preview_detail_misses: OrderedDict[tuple[SmartCacheKey, SmartCacheGenerationToken], float] = OrderedDict()
         self._smart_persistence_lock = threading.Lock()
         # A pending snapshot fences conflicting disk writes without observing
         # its identity or detaching SMART owners before publication succeeds.
@@ -3229,6 +3232,15 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
                         discovered_snapshot = None
         if selected_enclosure_id is None:
             return self._canonical_default_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY, discovered_snapshot
+        self._validate_enclosure_selection(selected_enclosure_id, options)
+        return selected_enclosure_id, (
+            discovered_snapshot
+            if discovered_snapshot is not None
+            and discovered_snapshot.selected_enclosure_id == selected_enclosure_id
+            else None
+        )
+
+    def _validate_enclosure_selection(self, selected_enclosure_id: str, options: dict[str, EnclosureOption]) -> None:
         if selected_enclosure_id not in options:
             # Explicit CORE stacks are opt-in views of discovered shelves, not
             # new identities inferred from matching model names. Admit only
@@ -3251,12 +3263,6 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
                 ):
                     raise SplitEnclosureError(selected_enclosure_id, members)
                 raise UnknownEnclosureError()
-        return selected_enclosure_id, (
-            discovered_snapshot
-            if discovered_snapshot is not None
-            and discovered_snapshot.selected_enclosure_id == selected_enclosure_id
-            else None
-        )
 
     def _learn_canonical_options_from_cache(self) -> None:
         if self._canonical_enclosure_options is not None:
@@ -3810,6 +3816,7 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
         tolerate_hidden_view_targets: bool = False,
         include_view_order: bool = True,
         ignore_saved_view_order: bool = False,
+        cache_only: bool = False,
     ) -> StorageViewRuntimePayload:
         """Runtime for every stored view.
 
@@ -3820,12 +3827,17 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
         raise, and hidden views whose target resolves are built as usual, so the
         rest of the payload matches what the main page renders.
         """
+        if cache_only and snapshot is None:
+            snapshot = self.cached_export_snapshot(selected_enclosure_id)
         active_snapshot = snapshot or await self.get_snapshot(
             force_refresh=force_refresh,
             selected_enclosure_id=selected_enclosure_id,
             allow_stale_cache=not force_refresh,
         )
         active_inputs = self._opening_order_inputs_for(active_snapshot)
+        if cache_only and active_inputs is None:
+            self._schedule_missing_export_inventory(active_snapshot.selected_enclosure_id)
+            raise SnapshotRefreshWaitTimeout()
         # Cached, supplied and freshly built snapshots retain their own source.
         # Legacy snapshots without an association still serialize via the normal
         # provider, but cannot invent inputs for optional secondary scoring.
@@ -3859,9 +3871,9 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
         ses_snapshots_by_view_id: dict[str, InventorySnapshot] = {}
         if primary_view is not None and ha_owner_enclosure_id:
             if ha_owner_enclosure_id not in target_snapshots:
-                target_snapshots[ha_owner_enclosure_id] = await self._get_secondary_runtime_snapshot(
-                    ha_owner_enclosure_id,
-                    force_refresh=force_refresh,
+                target_snapshots[ha_owner_enclosure_id] = (
+                    self.cached_export_snapshot(ha_owner_enclosure_id) if cache_only
+                    else await self._get_secondary_runtime_snapshot(ha_owner_enclosure_id, force_refresh=force_refresh)
                 )
             ses_snapshots_by_view_id[primary_view.id] = target_snapshots[ha_owner_enclosure_id]
 
@@ -3872,10 +3884,10 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
             target_system_id = self._storage_view_target_system_id(storage_view, active_snapshot)
             if target_system_id not in target_snapshots:
                 try:
-                    target_snapshots[target_system_id] = await self.get_snapshot(
-                        force_refresh=force_refresh,
-                        selected_enclosure_id=target_system_id,
-                        allow_stale_cache=not force_refresh,
+                    target_snapshots[target_system_id] = (
+                        self.cached_export_snapshot(target_system_id) if cache_only
+                        else await self.get_snapshot(force_refresh=force_refresh, selected_enclosure_id=target_system_id,
+                                                     allow_stale_cache=not force_refresh)
                     )
                 except UnknownEnclosureError:
                     shown_in_main_ui = storage_view.enabled and storage_view.render.show_in_main_ui is not False
@@ -5028,6 +5040,119 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
         if exact or not self._cache:
             return None
         return max(self._cache.values(), key=lambda snapshot: snapshot.last_updated)
+
+    def _schedule_missing_export_inventory(self, enclosure_id: str | None) -> None:
+        key = enclosure_id or self._canonical_default_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY
+        if self._snapshot_key_is_active(key):
+            return
+        options = self._canonical_enclosure_options
+        # Before discovery, one worker must learn the real options. Do not queue a task per supplied ID.
+        if options is None and (self._snapshot_discovery_lock.locked() or self._snapshot_refresh_tasks):
+            return
+        if options is not None and enclosure_id is not None:
+            self._validate_enclosure_selection(enclosure_id, options)
+        # Admit new keys before registering work, as foreground inventory does.
+        self._admit_snapshot_key(key)
+        self._schedule_background_snapshot_refresh(key, default_selection=enclosure_id is None)
+
+    def cached_export_snapshot(self, enclosure_id: str | None) -> InventorySnapshot:
+        key = enclosure_id or self._canonical_default_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY
+        snapshot = self.peek_cached_snapshot(selected_enclosure_id=enclosure_id, exact=True)
+        if (snapshot is None or key in self._snapshot_invalidated
+                or (enclosure_id is not None and snapshot.selected_enclosure_id != enclosure_id)
+                or not self._snapshot_has_trusted_topology(snapshot)):
+            self._schedule_missing_export_inventory(enclosure_id)
+            raise SnapshotRefreshWaitTimeout(first_read=self._source_bundle is None and not self._cache)
+        return snapshot
+
+    async def cached_export_smart(self, slots: dict[int, SlotView]) -> dict[str, dict[str, Any]]:
+        """Read this layout's identified disks, without joining or scheduling a SMART read."""
+        self._evict_expired_smart_cache_entries()
+        keys = {index: self._smart_cache_key(slot) for index, slot in slots.items()
+                if slot_occupancy(slot) == "present" and self._slot_identity_state(slot) == "known"}
+        generations = {key: self._smart_cache_generation_token(key) for key in keys.values()}
+        now = time.monotonic()
+        missing = {(key, generations[key]): slots[index] for index, key in keys.items()
+                   if key not in self._smart_cache and key not in self._smart_negative_cache and self._smart_disk_is_current(key)
+                   and self._preview_detail_misses.get((key, generations[key]), 0) <= now}
+        store = self.slot_detail_store
+        if missing and store is not None:
+            await snapshot_export.EXPORT_WORK_COORDINATOR.run(
+                key=("preview-slot-details", self, frozenset(missing)), exclusive_group="preview-slot-details",
+                retained_bytes=snapshot_export.DEFAULT_EXPORT_RENDER_RESERVATION_BYTES,
+                work=lambda: self._hydrate_preview_smart(missing, store),
+            )
+        summaries = {}
+        for index, slot in slots.items():
+            if slot_occupancy(slot) == "empty" and (empty := self._empty_export_smart_summary(slot)) is not None:
+                summaries[str(index)] = empty.model_dump(mode="json")
+        for index, key in keys.items():
+            if not self._smart_request_is_current(key, generations[key]):
+                continue
+            slot = slots[index]
+            summary = self._smart_cache.get(key)
+            if summary is not None and summary.available and not self._smart_summary_identity_conflicts(slot, summary):
+                summaries[str(index)] = summary.model_dump(mode="json")
+        return summaries
+
+    async def _hydrate_preview_smart(
+        self, missing: dict[tuple[SmartCacheKey, SmartCacheGenerationToken], SlotView], store: SlotDetailStore,
+    ) -> None:
+        def read_selected():
+            entries = store.load_all()
+            selected = {}
+            for token, slot in missing.items():
+                try:
+                    selected[token] = self._build_persisted_smart_summary(slot, loaded_entries=entries)
+                except _SmartIdentityConflict:
+                    selected[token] = None
+            return selected
+
+        # Only selected readings leave the worker, whose admission lasts until it exits.
+        selected = await _drain_inventory_worker(asyncio.get_running_loop().run_in_executor(None, read_selected))
+        for (key, generation), summary in selected.items():
+            if (key in self._smart_cache or key in self._smart_negative_cache
+                    or not self._smart_detail_request_is_current(key, generation)):
+                continue
+            if summary is not None and summary.available:
+                # A persisted reading is reusable, not fresh for a live SMART reader.
+                self._store_smart_summary_cache(missing[key, generation], summary, cache_key=key,
+                                                expected_generation=generation, expires_at=utcnow())
+            else:
+                miss = (key, generation)
+                self._preview_detail_misses[miss] = time.monotonic() + SMART_NEGATIVE_CACHE_TTL_SECONDS
+                self._preview_detail_misses.move_to_end(miss)
+                if len(self._preview_detail_misses) > SMART_NEGATIVE_CACHE_MAX_ENTRIES:
+                    self._preview_detail_misses.popitem(last=False)
+
+    def _empty_export_smart_summary(self, slot: SlotView) -> SmartSummaryView | None:
+        # Mirror the download's local answers. A conflicting device target is not proof of an empty bay.
+        platform = self.system.truenas.platform
+        if self._smart_candidate_devices(slot, own_node_paths_only=platform == "quantastor"):
+            return None
+        if platform == "quantastor":
+            return self._merge_smart_summary(slot, self._build_quantastor_smart_summary(slot))
+        if platform == "esxi":
+            raw = slot.raw_status.get("storcli_physical_drive")
+            if isinstance(raw, dict) and self._esxi_host_smart_device_candidates(slot, raw):
+                return None
+            return self._merge_smart_summary(slot, self._build_esxi_smart_summary(slot))
+        return self._no_device_smart_summary(slot)
+
+    async def cached_storage_view_export_smart(
+        self, view: StorageViewRuntimeView, occupied: list[StorageViewRuntimeSlot], snapshot: InventorySnapshot,
+    ) -> dict[str, dict[str, Any]]:
+        physical = {slot.slot: slot for slot in snapshot.slots}
+        slots = {}
+        for slot in occupied:
+            candidate = self._build_slot_view_from_storage_view_runtime_slot(view, slot)
+            if slot.snapshot_slot is not None and slot.snapshot_enclosure_id in {None, snapshot.selected_enclosure_id}:
+                mapped = physical.get(slot.snapshot_slot)
+                if mapped is None or self._smart_disk_identity(mapped) != self._smart_disk_identity(candidate):
+                    continue
+                candidate = mapped
+            slots[slot.slot_index] = candidate
+        return await self.cached_export_smart(slots)
 
     async def prewarm_cache(self, *, warm_smart: bool = False) -> None:
         """Read the inventory once at startup, as supervised background work (#1125).
@@ -7136,10 +7261,7 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
             return summary
 
         if not candidates:
-            fallback = self._fallback_smart_summary(
-                slot_view,
-                "This bay has no device to read SMART from.",
-            )
+            fallback = self._no_device_smart_summary(slot_view)
             cached_fallback = await merge_fallback(fallback)
             self._observe_smart_summary_request("no-device-fallback")
             return cached_fallback or fallback
@@ -17468,6 +17590,9 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
                 else None
             )
         )
+
+    def _no_device_smart_summary(self, slot: SlotView) -> SmartSummaryView:
+        return self._fallback_smart_summary(slot, "This bay has no device to read SMART from.")
 
     @staticmethod
     def _fallback_smart_summary(slot_view: SlotView, message: str) -> SmartSummaryView:
