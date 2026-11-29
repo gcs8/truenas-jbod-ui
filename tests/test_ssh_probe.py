@@ -230,7 +230,7 @@ class SSHProbeTests(unittest.TestCase):
             password="secret-pass",
             look_for_keys=False,
             allow_agent=False,
-            timeout=15,
+            timeout=16,
             banner_timeout=15,
             auth_timeout=15,
         )
@@ -318,7 +318,7 @@ class SSHProbeTests(unittest.TestCase):
             password=None,
             look_for_keys=False,
             allow_agent=False,
-            timeout=15,
+            timeout=16,
             banner_timeout=15,
             auth_timeout=15,
         )
@@ -400,7 +400,7 @@ class SSHProbeTests(unittest.TestCase):
                 enabled=True,
                 host="archive-core.example.test",
                 user="jbodmap",
-                timeout_seconds=15,
+                timeout_seconds=7,
                 strict_host_key_checking=False,
             )
         )
@@ -411,9 +411,9 @@ class SSHProbeTests(unittest.TestCase):
         )
 
         self.assertTrue(result.ok)
-        self.assertEqual(ssh_client.connect.call_args.kwargs["timeout"], 15)
-        self.assertEqual(ssh_client.connect.call_args.kwargs["banner_timeout"], 15)
-        self.assertEqual(ssh_client.connect.call_args.kwargs["auth_timeout"], 15)
+        self.assertEqual(ssh_client.connect.call_args.kwargs["timeout"], 8)
+        self.assertEqual(ssh_client.connect.call_args.kwargs["banner_timeout"], 7)
+        self.assertEqual(ssh_client.connect.call_args.kwargs["auth_timeout"], 7)
         ssh_client.exec_command.assert_called_once_with(
             "sudo -n /usr/local/bin/midclt call disk.multipath_sync",
             timeout=180,
@@ -952,6 +952,33 @@ class SSHCommandLifetimeTests(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertIn("timed out", result.stderr.lower())
         self.assertTrue(wire.closed.is_set())
+
+    def test_planned_batch_reports_protocol_error_after_exec_ack_timeout(self):
+        wire = MemorySSHWire(lambda _channel, _command: None)
+        wire.acknowledge = False
+
+        def plan_next(results):
+            wire.acknowledge = True
+            wire.respond = wire.success
+            return ["next"] if len(results) == 1 else []
+
+        # Rescue a broken watchdog without letting the test wait forever.
+        rescue = threading.Timer(10, wire.client.close)
+        rescue.start()
+        try:
+            with patch.object(self.probe, "_client", return_value=wire.client), patch.object(
+                self.probe.config, "timeout_seconds", 1,
+            ):
+                first, next_result = self.probe._run_planned_commands_sync(plan_next, ["first"])
+        finally:
+            rescue.cancel()
+            rescue.join()
+
+        self.assertEqual(wire.commands, ["first"])
+        assert first.local_failure is not None and next_result.local_failure is not None
+        self.assertEqual(first.local_failure.reason, "timeout")
+        self.assertEqual(next_result.local_failure.reason, "protocol_error")
+        self.assertIsNone(wire.client.get_transport())  # Batch cleanup still closes the client.
 
     def test_combined_output_budget_exact_boundary_and_one_over(self):
         for error in (b"e" * 32, b"e" * 33):

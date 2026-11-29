@@ -11,6 +11,7 @@ code, a timeout, an exception class name). The raw text stays in the logs.
 from __future__ import annotations
 
 import errno
+import re
 
 MAX_DIAGNOSTIC_SUMMARY_CHARS = 160
 
@@ -35,6 +36,7 @@ RETENTION_SKIP_ANCHOR_UNAVAILABLE = (
 SOURCE_FAILURE_SENTENCES: dict[str, str] = {
     "source_unreachable": "Could not reach the main UI service.",
     "source_timeout": "The main UI did not answer within the request timeout.",
+    "source_busy": "The main UI is busy refreshing inventory.",
     "source_rejected": "The main UI rejected the request.",
     "source_bad_payload": "The main UI returned a response the collector could not read.",
     "source_error_reply": "The main UI reported an error for this request.",
@@ -111,12 +113,14 @@ class HistorySourceError(RuntimeError):
         kind: str,
         detail: str | None = None,
         status_code: int | None = None,
+        retry_after_seconds: int | None = None,
     ) -> None:
         super().__init__(message)
         self.kind = kind
         # The HTTP status of a rejected request, so callers can tell a route
         # the main UI does not have (404/405) from a real failure.
         self.status_code = status_code
+        self.retry_after_seconds = retry_after_seconds
         self.summary = _with_detail(
             SOURCE_FAILURE_SENTENCES.get(kind, UNEXPECTED_COLLECTION_SUMMARY),
             detail,
@@ -131,7 +135,15 @@ class HistorySourceError(RuntimeError):
         return cls(message, kind="source_timeout", detail=f"timeout {int(timeout_seconds)} s")
 
     @classmethod
-    def rejected(cls, message: str, *, status_code: int) -> "HistorySourceError":
+    def rejected(cls, message: str, *, status_code: int, retry_after: str | None = None) -> "HistorySourceError":
+        # Inventory uses integer seconds. Do not parse an unbounded header or
+        # treat an unhinted 503 as a refresh in progress.
+        delay = (retry_after or "").strip(" \t")
+        if status_code == 503 and re.fullmatch(r"[0-9]{1,5}", delay):
+            return cls(
+                message, kind="source_busy", detail="HTTP 503", status_code=503,
+                retry_after_seconds=int(delay),
+            )
         return cls(
             message,
             kind="source_rejected",
