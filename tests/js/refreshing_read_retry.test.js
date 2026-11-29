@@ -277,6 +277,18 @@ test("the estimate shows the note when it was made from an older cached view", (
   assert.match(element.innerHTML, /taking longer than usual, so this view shows the inventory read at &lt;then&gt;\./);
 });
 
+test("partial sizes name omitted inputs and leave the final size check to download", () => {
+  const h = exportDialogHarness([]);
+  h.state.export.estimate.data = { partial: true, unread_smart_bays: 3, history_omitted: true,
+    html_size_label: "2 MiB", zip_size_label: "1 MiB", selected_allowed: false };
+  h.syncSnapshotExportDialog();
+  assert.match(h.estimateElement.innerHTML, /Partial estimate.*2 MiB.*1 MiB/s);
+  assert.match(h.estimateElement.innerHTML, /SMART.*3 bays/);
+  assert.match(h.estimateElement.innerHTML, /history omitted/i);
+  assert.doesNotMatch(h.estimateElement.innerHTML, /Will save|Full|Too large/);
+  assert.equal(h.confirm.disabled, false);
+});
+
 function exportDialogHarness(responses) {
   const state = exportEstimateState();
   state.snapshot = {};
@@ -290,6 +302,7 @@ function exportDialogHarness(responses) {
   const h = load([
     "refreshSnapshotExportEstimate", "exportEnclosureSnapshot", "syncSnapshotExportDialog",
     "renderSnapshotExportEstimate", "escapeHtml", "closeSnapshotExportDialog",
+    "estimatePackagingLabel", "estimateCurrentPackagingLabel", "estimateCurrentPackagingMeta", "buildEstimateAdvice",
   ], {
     state, AbortController, Date: { now: () => clock.now },
     exportSnapshotDialog: dialog, exportSnapshotConfirm: confirm, exportEstimateRetry: retryEstimate,

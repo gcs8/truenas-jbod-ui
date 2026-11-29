@@ -1104,7 +1104,10 @@ def _run(args: argparse.Namespace) -> int:
             if name == "snapshot_export_estimate":
                 # The preceding mapping mutation may invalidate the view. Do not
                 # call that recovery a warm estimate, or omit it from workflow time.
-                ready = run_timed("snapshot_export_estimate_readiness", fn)
+                prepare = (lambda: merge_request_metrics(inventory_cached(), fn())) if (
+                    not mappings and not args.skip_mappings_import_roundtrip
+                ) else fn
+                ready = run_timed("snapshot_export_estimate_readiness", prepare)
                 readiness.append(ready)
                 warm = run_timed(name, fn)
                 results.append(warm)

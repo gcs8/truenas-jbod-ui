@@ -8113,6 +8113,15 @@
       return;
     }
 
+    const inventoryTime = estimate.inventory_read_at ? `Inventory read at ${formatTimestamp(estimate.inventory_read_at)}.` : "";
+    if (estimate.partial) {
+      const unread = estimate.unread_smart_bays;
+      const details = [unread ? `SMART unread for ${unread} ${unread === 1 ? "bay" : "bays"}.` : "",
+        estimate.omitted_empty_bays ? "Empty-bay details omitted." : "",
+        estimate.history_omitted ? "History omitted." : "", inventoryTime, "Download checks the final file size."];
+      exportSnapshotEstimate.innerHTML = `<p class="snapshot-export-estimate-message">Partial estimate: HTML ${escapeHtml(estimate.html_size_label)}, ZIP ${escapeHtml(estimate.zip_size_label)}. ${escapeHtml(details.filter(Boolean).join(" "))}</p>`;
+      return;
+    }
     const selectedTone = estimate.selected_within_limit
       ? "ok"
       : estimate.selected_allowed
@@ -8145,7 +8154,7 @@
         </div>
       </div>
       <p class="${adviceClass}">${escapeHtml(buildEstimateAdvice(estimate))}</p>
-      ${estimate.inventory_note ? `<p class="snapshot-export-estimate-message warning">${escapeHtml(estimate.inventory_note)}</p>` : ""}
+      ${inventoryTime || estimate.inventory_note ? `<p class="snapshot-export-estimate-message">${escapeHtml(inventoryTime || estimate.inventory_note)}</p>` : ""}
     `;
   }
 
@@ -8213,7 +8222,8 @@
       return;
     }
     const estimateBasisKey = snapshotExportEstimateBasisKey();
-    if (state.export.estimate.data?._estimate_basis_key === estimateBasisKey && updateSnapshotExportEstimateSelectionFromCache()) {
+    const cached = state.export.estimate.data;
+    if (cached?._estimate_basis_key === estimateBasisKey && !cached.partial && updateSnapshotExportEstimateSelectionFromCache()) {
       syncSnapshotExportDialog();
       return;
     }
@@ -8387,7 +8397,7 @@
     renderSnapshotExportEstimate();
     if (exportSnapshotConfirm) {
       const estimate = state.export.estimate.data;
-      const shouldBlock = Boolean(estimate && !estimate.selected_allowed);
+      const shouldBlock = Boolean(estimate && !estimate.partial && !estimate.selected_allowed);
       exportSnapshotConfirm.textContent = state.export.downloadRetryAtMs ? "Retry download" : "Download copy";
       exportSnapshotConfirm.disabled = state.export.running || shouldBlock
         || (state.export.estimate.loading && !state.export.estimate.retryNote);

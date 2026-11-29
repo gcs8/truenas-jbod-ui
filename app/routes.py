@@ -65,6 +65,7 @@ from app.route_support import (
     HistoryScopeProxyRequest,  # noqa: F401  (kept importable here)
     HistoryScopesProxyRequest,  # noqa: F401  (kept importable here)
     _load_live_enclosure_export_sources,
+    SnapshotExportPreview,
     _load_snapshot_export_source,
     _load_storage_view_export_source,
     build_health_payload,
@@ -358,7 +359,7 @@ def build_router() -> APIRouter:
         enclosure_id: str | None,
         stage_prefix: str,
         settings: Any,
-        inventory_notes: list[str] | None = None,
+        preview: SnapshotExportPreview | None = None,
     ) -> tuple[Any, Any, Any, Any, Any, Any]:
         # The views this export reads share one wait bound behind a running
         # background refresh, then fall back to their cached views (#1144).
@@ -369,13 +370,14 @@ def build_router() -> APIRouter:
                 enclosure_id=enclosure_id,
                 stage_prefix=stage_prefix,
                 settings=settings,
-                inventory_notes=inventory_notes,
+                preview=preview,
             )
             storage_view_runtime, storage_view_smart_summary_cache = await _load_storage_view_export_source(
                 service=service,
                 payload=payload,
                 snapshot=snapshot,
                 enclosure_id=enclosure_id,
+                preview=preview,
             )
             live_enclosure_snapshots, live_enclosure_smart_summary_cache = await _load_live_enclosure_export_sources(
                 service=service,
@@ -385,7 +387,7 @@ def build_router() -> APIRouter:
                 enclosure_id=enclosure_id,
                 stage_prefix=stage_prefix,
                 settings=settings,
-                inventory_notes=inventory_notes,
+                preview=preview,
             )
         return (
             snapshot,
@@ -1322,7 +1324,7 @@ def build_router() -> APIRouter:
     ) -> JSONResponse:
         settings = get_settings()
         service = route_service(system_id, enclosure_id=enclosure_id)
-        inventory_notes: list[str] = []
+        preview = SnapshotExportPreview()
         (
             snapshot,
             smart_summary_cache,
@@ -1336,11 +1338,12 @@ def build_router() -> APIRouter:
             enclosure_id=enclosure_id,
             stage_prefix="route.export_snapshot_estimate",
             settings=settings,
-            inventory_notes=inventory_notes,
+            preview=preview,
         )
         exporter = get_snapshot_export_service()
         with perf_stage("route.export_snapshot_estimate.build_estimate"):
             estimate = await exporter.estimate_enclosure_snapshot_export(
+                preview_missing_bays=preview.unread_smart_bays + preview.omitted_empty_bays,
                 request=request,
                 snapshot=snapshot,
                 smart_summary_cache=smart_summary_cache,
@@ -1358,10 +1361,13 @@ def build_router() -> APIRouter:
                 packaging=payload.packaging,
                 allow_oversize=payload.allow_oversize,
             )
-        # Shown in the export dialog when a running refresh meant the estimate
-        # was made from an older cached view (#1144).
-        estimate = {**estimate, "inventory_note": " ".join(inventory_notes) or None}
-        return JSONResponse(estimate)
+        return JSONResponse({
+            **estimate,
+            "partial": bool(preview.unread_smart_bays or preview.omitted_empty_bays or estimate.get("history_omitted")),
+            "unread_smart_bays": preview.unread_smart_bays,
+            "omitted_empty_bays": preview.omitted_empty_bays,
+            "inventory_read_at": preview.oldest_inventory.isoformat() if preview.oldest_inventory else None,
+        })
 
     @router.get("/livez")
     async def livez() -> JSONResponse:

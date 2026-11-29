@@ -680,17 +680,19 @@ class PerfHarnessReadinessTests(unittest.TestCase):
 
     def run_main(self, directory, clock, *, stuck=False, wrapped_timeout=False, extra_args=()):
         estimate_calls = 0
-        imported = False
+        imported = inventory_ready = False
 
         def open_url(request, timeout):
-            nonlocal estimate_calls, imported
+            nonlocal estimate_calls, imported, inventory_ready
             path = urlsplit(request.full_url).path
             if path == "/api/mappings/import/preview":
                 return Response({"revision": "a" * 64, "import_digest": "b" * 64})
             if path == "/api/mappings/import":
                 imported = True
+            if path == "/api/inventory" and imported:
+                inventory_ready = True
             if path == ESTIMATE:
-                self.assertTrue(imported)
+                self.assertTrue(inventory_ready, "a cache-only estimate cannot reassemble the invalidated inventory")
                 estimate_calls += 1
                 if wrapped_timeout:
                     clock.now += timeout
@@ -721,14 +723,14 @@ class PerfHarnessReadinessTests(unittest.TestCase):
         self.assertEqual(payload["status"], "passed")
         ready = next(row for row in payload["readiness"] if row["name"] == "snapshot_export_estimate_readiness")
         self.assertEqual(ready["duration_ms"], 28250)
-        self.assertEqual(ready["request_count"], 5)
+        self.assertEqual(ready["request_count"], 6)
         rows = {row["name"]: row for row in payload["results"]}
         warm = rows["snapshot_export_estimate"]
         workflow = rows["snapshot_export_estimate_workflow"]
         self.assertEqual(warm["duration_ms"], 250)
         self.assertEqual(warm["request_count"], 1)
         self.assertEqual(workflow["duration_ms"], 28500)
-        self.assertEqual(workflow["request_count"], 6)
+        self.assertEqual(workflow["request_count"], 7)
         self.assertEqual(workflow["metadata_counts"]["busy_wait_ms"], 28000)
         markdown = harness.render_markdown(payload)
         self.assertIn("Readiness waits", markdown)
@@ -773,6 +775,8 @@ class EmptyImportReadinessWorkflowTests(deadlines.RefreshDeadlineTests):
             self.assertEqual(self.appliance.reads, 2)
             self.appliance.answer.set()
             await self.settle()
+            status, _, body = await call_app(self.application, "GET", "/api/inventory", query=query)
+            self.assertEqual(status, 200, body)
             status, _, body = await call_app(self.application, "POST", ESTIMATE, query=query, body={})
             self.assertEqual(status, 200, body)
             self.assertTrue(json.loads(body)["selected_allowed"])

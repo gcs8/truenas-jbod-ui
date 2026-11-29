@@ -408,6 +408,16 @@ test("closing before a snapshot refresh requires a new estimate when the dialog 
   assert.equal(state.export.estimate.data.html_size_label, "7.0 MiB");
 });
 
+test("reopening a partial estimate checks whether the remaining inputs are cached", async () => {
+  const state = exportEstimateState();
+  const loaded = loadExportEstimateFunctions(state, { exportSnapshotDialog: { open: true },
+    fetch: async () => ({ ok: true, json: async () => ({ partial: false, html_size_label: "7 MiB" }) }),
+  });
+  state.export.estimate.data = { partial: true, _estimate_basis_key: loaded.snapshotExportEstimateBasisKey() };
+  await loaded.refreshSnapshotExportEstimate();
+  assert.equal(state.export.estimate.data.partial, false);
+});
+
 test("closing before a scope switch requires a new estimate when the dialog reopens", async () => {
   const state = exportEstimateState();
   const exportSnapshotDialog = { open: false };

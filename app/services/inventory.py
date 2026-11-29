@@ -3808,6 +3808,7 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
         tolerate_hidden_view_targets: bool = False,
         include_view_order: bool = True,
         ignore_saved_view_order: bool = False,
+        cache_only: bool = False,
     ) -> StorageViewRuntimePayload:
         """Runtime for every stored view.
 
@@ -3818,12 +3819,16 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
         raise, and hidden views whose target resolves are built as usual, so the
         rest of the payload matches what the main page renders.
         """
+        if cache_only and snapshot is None:
+            snapshot = self.cached_export_snapshot(selected_enclosure_id)
         active_snapshot = snapshot or await self.get_snapshot(
             force_refresh=force_refresh,
             selected_enclosure_id=selected_enclosure_id,
             allow_stale_cache=not force_refresh,
         )
         active_inputs = self._opening_order_inputs_for(active_snapshot)
+        if cache_only and active_inputs is None:
+            raise SnapshotRefreshWaitTimeout()
         # Cached, supplied and freshly built snapshots retain their own source.
         # Legacy snapshots without an association still serialize via the normal
         # provider, but cannot invent inputs for optional secondary scoring.
@@ -3857,9 +3862,9 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
         ses_snapshots_by_view_id: dict[str, InventorySnapshot] = {}
         if primary_view is not None and ha_owner_enclosure_id:
             if ha_owner_enclosure_id not in target_snapshots:
-                target_snapshots[ha_owner_enclosure_id] = await self._get_secondary_runtime_snapshot(
-                    ha_owner_enclosure_id,
-                    force_refresh=force_refresh,
+                target_snapshots[ha_owner_enclosure_id] = (
+                    self.cached_export_snapshot(ha_owner_enclosure_id) if cache_only
+                    else await self._get_secondary_runtime_snapshot(ha_owner_enclosure_id, force_refresh=force_refresh)
                 )
             ses_snapshots_by_view_id[primary_view.id] = target_snapshots[ha_owner_enclosure_id]
 
@@ -3870,10 +3875,10 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
             target_system_id = self._storage_view_target_system_id(storage_view, active_snapshot)
             if target_system_id not in target_snapshots:
                 try:
-                    target_snapshots[target_system_id] = await self.get_snapshot(
-                        force_refresh=force_refresh,
-                        selected_enclosure_id=target_system_id,
-                        allow_stale_cache=not force_refresh,
+                    target_snapshots[target_system_id] = (
+                        self.cached_export_snapshot(target_system_id) if cache_only
+                        else await self.get_snapshot(force_refresh=force_refresh, selected_enclosure_id=target_system_id,
+                                                     allow_stale_cache=not force_refresh)
                     )
                 except UnknownEnclosureError:
                     shown_in_main_ui = storage_view.enabled and storage_view.render.show_in_main_ui is not False
@@ -5026,6 +5031,47 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
         if exact or not self._cache:
             return None
         return max(self._cache.values(), key=lambda snapshot: snapshot.last_updated)
+
+    def cached_export_snapshot(self, enclosure_id: str | None) -> InventorySnapshot:
+        key = enclosure_id or self._canonical_default_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY
+        snapshot = self.peek_cached_snapshot(selected_enclosure_id=enclosure_id, exact=True)
+        if (snapshot is None or key in self._snapshot_invalidated
+                or (enclosure_id is not None and snapshot.selected_enclosure_id != enclosure_id)
+                or not self._snapshot_has_trusted_topology(snapshot)):
+            raise SnapshotRefreshWaitTimeout(first_read=self._source_bundle is None and not self._cache)
+        return snapshot
+
+    async def cached_export_smart(self, slots: dict[int, SlotView]) -> dict[str, dict[str, Any]]:
+        """Read this layout's identified disks, without joining or scheduling a SMART read."""
+        self._evict_expired_smart_cache_entries()
+        keys = {index: self._smart_cache_key(slot) for index, slot in slots.items()
+                if slot_occupancy(slot) == "present" and self._slot_identity_state(slot) == "known"}
+        entries = (await asyncio.to_thread(self.slot_detail_store.load_all)
+                   if self.slot_detail_store and any(key not in self._smart_cache for key in keys.values()) else {})
+        summaries = {}
+        for index, key in keys.items():
+            if not self._smart_disk_is_current(key):
+                continue
+            slot = slots[index]
+            summary = self._smart_cache.get(key) or self._build_persisted_smart_summary(slot, loaded_entries=entries)
+            if summary is not None and summary.available and not self._smart_summary_identity_conflicts(slot, summary):
+                summaries[str(index)] = summary.model_dump(mode="json")
+        return summaries
+
+    async def cached_storage_view_export_smart(
+        self, view: StorageViewRuntimeView, occupied: list[StorageViewRuntimeSlot], snapshot: InventorySnapshot,
+    ) -> dict[str, dict[str, Any]]:
+        physical = {slot.slot: slot for slot in snapshot.slots}
+        slots = {}
+        for slot in occupied:
+            candidate = self._build_slot_view_from_storage_view_runtime_slot(view, slot)
+            if slot.snapshot_slot is not None and slot.snapshot_enclosure_id in {None, snapshot.selected_enclosure_id}:
+                mapped = physical.get(slot.snapshot_slot)
+                if mapped is None or self._smart_disk_identity(mapped) != self._smart_disk_identity(candidate):
+                    continue
+                candidate = mapped
+            slots[slot.slot_index] = candidate
+        return await self.cached_export_smart(slots)
 
     async def prewarm_cache(self, *, warm_smart: bool = False) -> None:
         """Read the inventory once at startup, as supervised background work (#1125).

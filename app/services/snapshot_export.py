@@ -1084,9 +1084,11 @@ class SnapshotExportService:
         configured_hostnames: list[str] | None = None,
         packaging: str = "auto",
         allow_oversize: bool = False,
+        preview_missing_bays: int | None = None,
     ) -> dict[str, Any]:
         with perf_stage("snapshot_export.estimate.render_html"):
             rendered = await self.build_enclosure_snapshot_html(
+                preview_missing_bays=preview_missing_bays,
                 request=request,
                 snapshot=snapshot,
                 smart_summary_cache=smart_summary_cache,
@@ -1143,6 +1145,7 @@ class SnapshotExportService:
             "redaction_label": rendered.export_meta.get("redaction_label"),
             "downsampling_label": rendered.export_meta.get("downsampling_label"),
             "downsampling_note": rendered.export_meta.get("downsampling_note"),
+            "history_omitted": rendered.export_meta.get("history_omitted", False),
             "history_coverage": rendered.export_meta.get("history_coverage"),
             "history_coverage_note": rendered.export_meta.get("history_coverage_note"),
             "enclosure_count": rendered.export_meta.get("enclosure_count"),
@@ -1174,11 +1177,12 @@ class SnapshotExportService:
         generated_at: datetime | None = None,
         identifier_policy_label: str | None = None,
         identifier_policy_note: str | None = None,
+        preview_missing_bays: int | None = None,
         _coordinated: bool = False,
     ) -> RenderedSnapshotExport:
         if not _coordinated:
             return await self._work_coordinator.run_deferred(
-                key_factory=lambda: self._build_render_work_key(
+                key_factory=lambda: (preview_missing_bays, self._build_render_work_key(
                     snapshot=snapshot,
                     smart_summary_cache=smart_summary_cache,
                     live_enclosure_snapshots=live_enclosure_snapshots,
@@ -1196,7 +1200,7 @@ class SnapshotExportService:
                     generated_at=generated_at,
                     identifier_policy_label=identifier_policy_label,
                     identifier_policy_note=identifier_policy_note,
-                ),
+                )),
                 reservation_bytes=DEFAULT_EXPORT_RENDER_RESERVATION_BYTES,
                 retained_bytes=lambda: self._render_work_retained_bytes(
                     snapshot=snapshot,
@@ -1227,6 +1231,7 @@ class SnapshotExportService:
                     generated_at=generated_at,
                     identifier_policy_label=identifier_policy_label,
                     identifier_policy_note=identifier_policy_note,
+                    preview_missing_bays=preview_missing_bays,
                     _coordinated=True,
                 ),
             )
@@ -1280,6 +1285,17 @@ class SnapshotExportService:
             identifier_policy_note=identifier_policy_note,
         )
         cached_render = self._get_cached_value(self._render_cache, render_cache_key)
+        cached_history = None
+        history_omitted = False
+        if preview_missing_bays is not None and cached_render is None:
+            if self.history_backend.configured and not live_enclosure_snapshots_for_render and not storage_view_runtime:
+                cached_history = self._get_cached_value(self._history_cache, self._build_history_snapshot_cache_key(
+                    snapshot, history_window_hours=normalized_window_hours))
+            history_omitted = bool(self.history_backend.configured and cached_history is None)
+            # A complete cached preview can serve the download. Omitted inputs cannot.
+            if history_omitted or preview_missing_bays:
+                render_cache_key += "|preview-no-history" if history_omitted else "|preview"
+                cached_render = self._get_cached_value(self._render_cache, render_cache_key)
         if cached_render is not None:
             add_perf_metadata(
                 snapshot_export_render_cache="hit",
@@ -1295,7 +1311,9 @@ class SnapshotExportService:
         )
         generated_at = generated_at or datetime.now(timezone.utc)
 
-        if live_enclosure_snapshots_for_render:
+        if preview_missing_bays is not None:
+            raw_history_cache = cached_history or {}
+        elif live_enclosure_snapshots_for_render:
             live_slot_count = sum(len(candidate.slots) for candidate in live_enclosure_snapshots_for_render.values())
             with perf_stage(
                 "snapshot_export.collect_live_enclosure_histories",
@@ -1312,7 +1330,7 @@ class SnapshotExportService:
                     snapshot,
                     history_window_hours=normalized_window_hours,
                 )
-        if storage_view_runtime is not None and storage_view_runtime.views:
+        if preview_missing_bays is None and storage_view_runtime is not None and storage_view_runtime.views:
             with perf_stage("snapshot_export.collect_storage_view_histories", view_count=len(storage_view_runtime.views)):
                 raw_storage_view_history_cache = await self._collect_storage_view_histories(
                     snapshot,
@@ -1567,6 +1585,7 @@ class SnapshotExportService:
                 "event_count": event_count,
                 "downsampling_label": downsampling_meta["label"],
                 "downsampling_note": downsampling_meta["note"],
+                **({"history_omitted": True} if history_omitted else {}),
                 "history_coverage": downsampling_meta["coverage"],
                 "history_coverage_note": downsampling_meta["coverage_note"],
             }
