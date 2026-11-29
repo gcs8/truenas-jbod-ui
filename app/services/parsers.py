@@ -113,6 +113,7 @@ from app.services.parsers_storcli import (  # noqa: F401 - re-exported; callers 
     _collect_storcli_physical_drive_rows,
     _parse_storcli_physical_drive_response,
     parse_storcli_physical_drives,
+    _storcli_census_blocks,
     storcli_physical_drive_list_complete,
     _collect_storcli_virtual_drive_details,
     _collect_storcli_virtual_drive_rows,
@@ -4274,6 +4275,11 @@ def parse_ssh_outputs(
         )
     if lsscsi_devices:
         parsed.linux_scsi_devices = lsscsi_devices
+    summaries = {
+        match[1]: _storcli_census_blocks(output, match[1])
+        for command, output in normalized_outputs.items()
+        if (match := re.fullmatch(r"storcli /(c\d+|call) show all J", command))
+    }
     for command_key in sorted(normalized_outputs):
         if re.match(r"^storcli /(?:c\d+|call) show all J$", command_key):
             controller_info = parse_storcli_controller_info(normalized_outputs[command_key])
@@ -4291,7 +4297,7 @@ def parse_ssh_outputs(
         elif re.match(r"^storcli /(?:c\d+|call)/eall/sall show all J$", command_key):
             controller_match = re.match(r"^storcli /(?P<controller>c\d+)/", command_key)
             parsed.esxi_storcli_drive_lists[command_key] = storcli_physical_drive_list_complete(
-                normalized_outputs[command_key]
+                normalized_outputs[command_key], controller_match["controller"] if controller_match else "call", summaries,
             )
             parsed.esxi_storcli_physical_drives.extend(
                 parse_storcli_physical_drives(
