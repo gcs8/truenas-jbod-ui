@@ -62,6 +62,7 @@ HISTORY_METRICS_SERVICE_NAME = "enclosure-history"
 
 FAST_METRIC_FIELDS = ("temperature_c",)
 CACHED_SMART_REQUEST_TIMEOUT_SECONDS = 5
+INVENTORY_BUSY_MAX_WAIT_SECONDS = 5
 SLOW_METRIC_FIELDS = (
     "bytes_read",
     "bytes_written",
@@ -2900,24 +2901,24 @@ class HistoryCollector:
                     f"{held_for:.0f}s ago and may still be running",
                     timeout_seconds=timeout_seconds or self._fresh_request_timeout_seconds(),
                 )
-        try:
-            payload = await asyncio.to_thread(
-                self._fetch_json_sync,
-                path,
-                params or {},
-                method,
-                body,
-                headers or {},
-                timeout_seconds,
-            )
-        except HistorySourceError as exc:
-            if fresh_key is not None and exc.kind == "source_timeout":
-                self._note_fresh_read_outcome(fresh_key, timed_out=True)
-            raise
-        finally:
-            # Finish the in-flight request, but do not start another request or
-            # treat shutdown as a recoverable failure of this source.
-            self._raise_if_stopping()
+        retried_busy = False
+        while True:
+            try:
+                payload = await asyncio.to_thread(
+                    self._fetch_json_sync, path, params or {}, method, body, headers or {}, timeout_seconds,
+                )
+                break
+            except HistorySourceError as exc:
+                if fresh_key is not None and exc.kind == "source_timeout":
+                    self._note_fresh_read_outcome(fresh_key, timed_out=True)
+                delay = exc.retry_after_seconds
+                if retried_busy or delay is None or delay > INVENTORY_BUSY_MAX_WAIT_SECONDS:
+                    raise
+            finally:
+                # Finish the in-flight request, but do not treat shutdown as a source failure.
+                self._raise_if_stopping()
+            retried_busy = True
+            await asyncio.sleep(delay)
         if fresh_key is not None:
             self._note_fresh_read_outcome(fresh_key, timed_out=False)
         return payload
@@ -2953,6 +2954,7 @@ class HistoryCollector:
             raise HistorySourceError.rejected(
                 f"{method} {url} failed with HTTP {exc.code}: {detail}",
                 status_code=exc.code,
+                retry_after=exc.headers.get("Retry-After") if method == "GET" and path == "/api/inventory" else None,
             ) from exc
         except urllib.error.URLError as exc:
             raise HistorySourceError.unreachable(f"{method} {url} failed: {exc.reason}") from exc
