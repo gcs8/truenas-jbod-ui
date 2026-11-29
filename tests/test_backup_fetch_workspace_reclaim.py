@@ -671,17 +671,16 @@ class PinnedStateFolderTests(_FetchWorkspaceBase):
         materialize = self.scheduler.materialize
 
         @contextlib.contextmanager
-        def overwrite_after_materialize(artifact_id: str):
+        def append_after_materialize(artifact_id: str):
             with materialize(artifact_id) as opened:
                 workspace = next(self.state_dir.glob(f"{service.FETCH_WORKSPACE_PREFIX}*"))
-                with (workspace / "archive").open("r+b") as replacement:
-                    replacement.write(b"x" * self.remote.size + b"y")
-                    replacement.truncate()
+                with (workspace / "archive").open("ab") as archive:
+                    archive.write(b"y")  # The recorded prefix still matches its digest.
                 yield opened
 
         caught, body = self._download_attempt(
             self.remote.artifact_id,
-            overwrite_after_materialize,
+            append_after_materialize,
             chunk_size=self.remote.size,
         )
         self.assertIsInstance(caught, service.ArchiveIntegrityError)
