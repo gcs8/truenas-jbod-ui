@@ -202,6 +202,88 @@ test("#1118 a revert that leaves the store semantically different is a revert fa
   assert.deepEqual(unread.calls, ["capture"], "nothing is written when the store cannot be read first");
 });
 
+const writeChild = path.join(__dirname, "fixtures", "ui_crawl_write_child.js");
+function writeRun(t, kind) {
+  const dir = tmpDir("write");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const prior = kind === "notes" ? [] : [{ object_id: "enc-a", object_kind: "enclosure", system_id: "sys-a", enclosure_id: null, label: "old alias" }];
+  const file = (name) => path.join(dir, name);
+  const json = (name) => JSON.parse(fs.readFileSync(file(name), "utf8"));
+  fs.writeFileSync(file("store.json"), JSON.stringify(prior));
+  const run = (...args) => spawnSync(process.execPath, args, { env: { ...process.env, HOME: dir }, encoding: "utf8", timeout: 10_000 });
+  const cli = req("scripts/ui_crawl");
+  const restart = (...args) => run("--require", writeChild, path.join(root, "scripts/ui_crawl.js"), "--ui", cli.FIXTURE_ORIGINS.ui, "--out", file("next"), ...args);
+  return { file, json, run, restart, prior, ui: cli.FIXTURE_ORIGINS.ui };
+}
+
+for (const [point, signal, number] of [["capture", "SIGHUP", 1], ["inflight", "SIGTERM", 15], ["commit", "SIGINT", 2], ["revert", "SIGHUP", 1], ["verify", "SIGTERM", 15]]) {
+  test(`#1130 ${signal} at ${point} waits for verified write cleanup`, (t) => {
+    const kind = ["inflight", "verify"].includes(point) ? "alias" : "notes";
+    const { file, json, run, prior, ui } = writeRun(t, kind);
+    const child = run(writeChild, kind, point, signal);
+    assert.equal(child.status, 128 + number, child.stderr);
+    assert.deepEqual(json("store.json"), prior);
+    assert.equal(json("receipt.json").writeCleanup.ok, true);
+    if (point === "capture") assert.equal(fs.existsSync(file("events")), false);
+    else {
+      assert.deepEqual(fs.readFileSync(file("events"), "utf8").trim().split("\n"), ["commit", "revert"]);
+      const pending = json("before-post");
+      assert.deepEqual([pending.ui, pending.system, pending.enclosure, pending.object, pending.prior],
+        [ui, "sys-a", "enc-a", kind === "notes" ? "5" : "enc-a", kind === "notes" ? null : "old alias"]);
+    }
+    assert.equal(fs.existsSync(file(".tnj-crawl-write.json")), false);
+  });
+}
+
+for (const kind of ["notes", "alias"]) {
+  test(`#1130 killed ${kind} write blocks fresh output until scoped readback verifies repair`, (t) => {
+    const { file, json, run, restart, prior, ui } = writeRun(t, kind);
+    assert.equal(run(writeChild, kind, "commit", "SIGKILL").signal, "SIGKILL");
+    assert.notDeepEqual(json("store.json"), prior);
+    const pending = file(".tnj-crawl-write.json");
+    const blocked = restart();
+    assert.equal(blocked.status, 3, blocked.stderr);
+    assert.equal(fs.existsSync(file("reads")), false, "no discovery or blind replay");
+    assert.equal(fs.statSync(pending).mode & 0o777, 0o600);
+    assert.equal(restart("--verify-write-recovery", "--ui", `${ui}:1234`).status, 3);
+    assert.equal(fs.existsSync(file("reads")), false, "different origin cannot verify");
+    assert.equal(restart("--verify-write-recovery").status, 3, "not yet restored");
+    assert.ok(fs.existsSync(pending));
+    fs.writeFileSync(file("store.json"), JSON.stringify(prior));
+    fs.writeFileSync(file("wrong-scope"), "");
+    assert.equal(restart("--verify-write-recovery").status, 3, "equal rows from another system cannot verify");
+    fs.unlinkSync(file("wrong-scope"));
+    const verified = restart("--verify-write-recovery");
+    assert.equal(verified.status, 0, verified.stderr);
+    assert.equal(fs.existsSync(pending), false);
+    const endpoint = kind === "notes" ? "/api/mappings/export" : "/api/sas-fabric";
+    const expected = `GET ${ui}${endpoint}?system_id=sys-a&enclosure_id=enc-a`;
+    assert.deepEqual(fs.readFileSync(file("reads"), "utf8").trim().split("\n"), [expected, expected, expected]);
+  });
+}
+
+test("#1130 signal during a write whose readback differs retains the intent", (t) => {
+  const { file, json, run, restart } = writeRun(t, "notes");
+  const child = run(writeChild, "notes", "dirty", "SIGTERM");
+  assert.equal(child.status, 3, child.stderr);
+  assert.equal(json("receipt.json").writeCleanup.ok, false);
+  assert.ok(fs.existsSync(file(".tnj-crawl-write.json")));
+  assert.equal(restart().status, 3);
+  assert.equal(fs.existsSync(file("reads")), false);
+});
+
+test("#1130 unreadable intent never becomes an empty journal or permits a replacement write", (t) => {
+  const { file, restart, run, json, prior } = writeRun(t, "notes");
+  const pending = file(".tnj-crawl-write.json");
+  fs.writeFileSync(pending, "{", { mode: 0o600 });
+  assert.equal(run(writeChild, "notes", "none", "SIGTERM").status, 2, "existing intent refuses the write");
+  assert.deepEqual(json("store.json"), prior);
+  assert.equal(fs.existsSync(file("events")), false);
+  for (const args of [[], ["--verify-write-recovery"]]) assert.equal(restart(...args).status, 3);
+  assert.equal(fs.readFileSync(pending, "utf8"), "{");
+  assert.equal(fs.existsSync(file("reads")), false);
+});
+
 test("#1120 a forbidden preview needs a dismissed dialog and no attempted request", async () => {
   const { runState } = req("qa/ui-crawl/actuation");
   const state = { id: "main.disk-sync", safety: "forbidden", confirm_preview: true, reason: "x", steps: labelled("preview") };
