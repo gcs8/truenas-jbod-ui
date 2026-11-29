@@ -225,7 +225,7 @@ class TrustedAdmissionTests(unittest.TestCase):
         for body, error, reason in (
             (b"class (", SyntaxError, "invalid syntax"),
             (b"class T: pass\nclass T: pass", ValueError, "duplicate class"),
-            (b"class T:\n def test_a(self): pass\n def test_a(self): pass", ValueError, "duplicate class or test"),
+            (b"class Example:\n def test_a(self): pass\n def test_a(self): pass", ValueError, "duplicate class or test"),
         ):
             with self.subTest(body=body), mock.patch.object(subprocess, "check_output", return_value=body):
                 with self.assertRaisesRegex(error, reason):
