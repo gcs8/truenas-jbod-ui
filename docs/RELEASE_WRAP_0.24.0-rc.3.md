@@ -93,9 +93,11 @@ Registry readbacks were captured on November 28, 2026 (ET).
   services `enclosure-ui` and `enclosure-history`. Compose was unchanged.
 - Previous and rollback image ID (rc.2):
   `sha256:283fa755b23971efe23c7d2d198184a9abfc9fa80ea90aa8b68dba345a7bce5f`.
-  Both services ran image ID
-  `sha256:11d44addbd1506f446dd4e52ceea6dc29a082621c54871af2df9c827f36d2a2d`;
-  both were healthy, with zero restarts or OOM kills. Retention: 59/59 disks,
+  Both services ran local image ID
+  `sha256:11d44addbd1506f446dd4e52ceea6dc29a082621c54871af2df9c827f36d2a2d`
+  (read from `docker inspect` on each running container and from the
+  receipt's `result.image_id`, re-read 8:58 PM ET; on this host it is the same
+  value as the registry digest listed above); both were healthy, with zero restarts or OOM kills. Retention: 59/59 disks,
   no duplicates or unplaced disks.
 - Fresh backup checksums passed and the predecessor remained available for
   helper rollback. An earlier attempt rolled back to rc.2, helper exit `0`,
@@ -114,9 +116,11 @@ Registry readbacks were captured on November 28, 2026 (ET).
   `enclosure-admin`. The base and override were unchanged.
 - Previous and rollback image ID (rc.1):
   `sha256:f428f1c5a5886d91c6c74dd500c258c64dd0ee4e1df40ea21251941cb189cfe7`.
-  All three services ran image ID
-  `sha256:11d44addbd1506f446dd4e52ceea6dc29a082621c54871af2df9c827f36d2a2d`;
-  all were healthy, with zero restarts or OOM kills. Retention: 11/11 disks,
+  All three services ran local image ID
+  `sha256:11d44addbd1506f446dd4e52ceea6dc29a082621c54871af2df9c827f36d2a2d`
+  (read from `docker inspect` on each running container and from the
+  receipt's `result.image_id`, re-read 8:58 PM ET; on this host it is the same
+  value as the registry digest listed above); all were healthy, with zero restarts or OOM kills. Retention: 11/11 disks,
   no duplicates or unplaced disks.
 - Fresh backup checksums and SQLite `quick_check` passed. The predecessor
   and verified backup were available for helper rollback. No rollback was
