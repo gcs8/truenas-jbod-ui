@@ -1321,7 +1321,11 @@ test("in a board, port marks never overlap their bay, another bay or a label, an
     // A bus junction is a circle.
     const dot = box ? null : /<circle\b[^>]*\bcx="([-\d.]+)" cy="([-\d.]+)" r="([\d.]+)"/.exec(match[2]);
     const [x, y, w, h] = box ? box.slice(1).map(Number) : [Number(dot[1]) - Number(dot[3]), Number(dot[2]) - Number(dot[3]), 2 * Number(dot[3]), 2 * Number(dot[3])];
-    // This checks the drawn shapes; the browser spec measures the actual text bounds.
+    // Allow a 12 px ascent in the fast overlap check; the browser measures the actual glyphs.
+    for (const label of match[2].matchAll(/<text class="topo-bay-(?:number|device)"[^>]* y="([-\d.]+)"/g)) {
+      const baseline = Number(label[1]);
+      assert.ok(baseline - 12 >= y && baseline <= y + h, `bay label at ${baseline} outside tile ${y}..${y + h}`);
+    }
     return { name: /aria-label="([^"]*)"/.exec(match[1])?.[1] || "", body: match[2], x, y, w, h };
   });
   const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x)) * Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));

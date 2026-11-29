@@ -1980,22 +1980,22 @@ function renderTransportNote(model) {
 
 function renderChecks(model, openEvidencePanels) {
     if (!model.checks.length) return "";
-    const words = { pass: "PASS", critical: "CRITICAL", warning: "WARNING", not_read: "NOT READ" };
+    const words = { pass: "PASS", critical: "CRITICAL", warning: "WARNING", not_read: "NOT READ", info: "INFO" };
     const count = (status) => model.checks.filter((check) => check.status === status).length;
     const lineHtml = (text) => `<div class="fabric-topology-check-line">${context.escapeHtml(text)}</div>`;
-    const linesHtml = (check) => {
-      const groups = check.disclosures || [];
+    const noteHtml = (text) => `<span class="fabric-topology-check-note">${context.escapeHtml(text)}</span>`;
+    const linesHtml = (lines, groups = [], render = lineHtml) => {
       const hidden = new Set(groups.flatMap((group) => group.indexes));
-      return check.lines.map((line, i) => hidden.has(i) ? "" : lineHtml(line)).join("")
+      return lines.map((line, i) => hidden.has(i) ? "" : render(line)).join("")
         + groups.map(({ indexes, summary, key }) => `<details data-topology-unread data-fabric-evidence-key="${context.escapeHtml(key)}"${openEvidencePanels?.has(key) ? " open" : ""}><summary>${context.escapeHtml(summary)}</summary>`
-          + indexes.map((i) => lineHtml(check.lines[i])).join("") + "</details>").join("");
+          + indexes.map((i) => render(lines[i])).join("") + "</details>").join("");
     };
     const finding = (check) => check.status === "critical" || check.status === "warning";
     const ordered = [...model.checks.filter(finding), ...model.checks.filter((check) => !finding(check))];
     const rows = ordered.map((check) => `<li class="fabric-topology-check is-${context.token(check.status)}" data-topology-check="${context.escapeHtml(check.id)}"><span class="fabric-topology-check-status">${words[check.status]}</span>`
       + `<div class="fabric-topology-check-body"><span class="fabric-topology-check-title">${context.escapeHtml(check.title)}</span>`
-      + linesHtml(check)
-      + check.notes.map((line) => `<span class="fabric-topology-check-note">${context.escapeHtml(line)}</span>`).join("")
+      + linesHtml(check.lines, check.disclosures)
+      + linesHtml(check.notes, check.noteDisclosures, noteHtml)
       + "</div></li>").join("");
     return `<section class="fabric-topology-checks" aria-label="Wiring checks"><h3 class="fabric-topology-checks-title">Wiring checks <span class="subtle">${count("critical")} critical · ${count("warning")} warning · ${count("not_read")} not read · ${count("pass")} pass</span></h3><ul>${rows}</ul></section>`;
   }

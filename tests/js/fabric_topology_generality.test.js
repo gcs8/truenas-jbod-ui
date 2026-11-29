@@ -338,6 +338,26 @@ test("an x4 port beside an x8 port to another backplane is not a finding; SATA d
   assert.doesNotMatch(row, /Not read for 2 bays/);
 });
 
+for (const mode of ["unread", "warning"]) {
+  test(`a single expected SATA path is a muted note beside ${mode} evidence`, () => {
+    const model = build(byId["wide-x4-sata"], 1150, (fabric) => {
+      fabric.nodes.find((n) => n.id === "bay:3").metrics.present = false;
+      const disk = fabric.traces.find((t) => t.id === "bay:0").metrics;
+      disk.path_states = [];
+      if (mode === "unread") disk.sas_transport_ports = [];
+      else disk.sas_transport_ports.push({ ...disk.sas_transport_ports[0] });
+      return fabric;
+    });
+    const html = T.renderTopology(model);
+    const row = html.split('data-topology-check="ports"')[1]?.split("</li>")[0] || "";
+    if (mode === "warning") {
+      assert.match(row, /WARNING[\s\S]*Bay 00: two paths via/);
+      assert.doesNotMatch(row, /Expected for SATA/);
+    } else assert.match(row, /NOT READ[\s\S]*1 of 6 bays not read/);
+    assert.match(html, /<span class="fabric-topology-check-note">x4 shelf: Bay 02: SATA:[^<]+Expected for SATA/);
+  });
+}
+
 test("an expander with no SES device: no enclosure is drawn or named, the disks hang off the expander", () => {
   const model = build(byId["no-ses"]);
   assert.equal(model.physical, null);

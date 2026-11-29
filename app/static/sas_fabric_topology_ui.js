@@ -248,25 +248,29 @@ function wiringChecks(model, fabric) {
       }
       const parts = [["critical", found.filter((text) => (tierOf.get(text) || severity) === "critical")], ["warning", found.filter((text) => (tierOf.get(text) || severity) !== "critical")], ["not_read", lines]].filter(([, entries]) => entries.length);
       if (!parts.length) parts.push(["pass", [pass]]);
-      // The notes go with the last entry of the check.
-      parts.forEach(([status, entries], index) => {
+      // Expected SATA paths are information, never evidence under a finding.
+      else if (found.length && !lines.length && notes.some((note) => typeof note !== "string")) parts.push(["info", []]);
+      const grouped = (items, prefix) => {
         const groups = new Map();
-        const tail = index === parts.length - 1 ? notes : [];
-        const lines = [...entries, ...tail.filter((note) => typeof note !== "string")].map((item, i) => {
+        const lines = items.map((item, i) => {
           if (typeof item === "string") return item;
           const key = JSON.stringify([item.noun, item.reason]);
-          if (!groups.has(key)) groups.set(key, { noun: item.noun, reason: item.reason, prefix: i < entries.length ? "Not read for " : "", subjects: new Set(), indexes: [] });
+          if (!groups.has(key)) groups.set(key, { noun: item.noun, reason: item.reason, subjects: new Set(), indexes: [] });
           const group = groups.get(key);
           group.subjects.add(item.subject);
           group.indexes.push(i);
           return item.line;
         });
         const disclosures = [...groups.values()].filter((group) => group.indexes.length > 1)
-          .map(({ subjects, noun, reason, prefix, indexes }) => ({
+          .map(({ subjects, noun, reason, indexes }) => ({
             key: `topology-${encodeURIComponent(JSON.stringify([model.scope, id, noun, reason]))}`,
             summary: `${prefix}${context.plural(subjects.size, noun)}: ${reason}`, indexes,
           }));
-        model.checks.push({ id: index ? `${id}:${status}` : id, title, status, lines, disclosures, notes: tail.filter((note) => typeof note === "string") });
+        return { lines, disclosures };
+      };
+      parts.forEach(([status, entries], index) => {
+        const tail = grouped([...(status === "warning" ? options.findingNotes || [] : []), ...(index === parts.length - 1 ? notes : [])], "");
+        model.checks.push({ id: index ? `${id}:${status}` : id, title, status, ...grouped(entries, "Not read for "), notes: tail.lines, noteDisclosures: tail.disclosures });
       });
     };
     const controllers = model.nodes.filter((entry) => entry.kind === "controller");
@@ -906,7 +910,10 @@ function wiringChecks(model, fabric) {
       }
       const counted = [sas2 ? `${context.plural(sas2, "disk")} with a path via each HBA on its own backplane` : "", sata ? `${context.plural(sata, "SATA disk")}, one port each` : "",
         direct ? `${context.plural(direct, "path")} attached directly to an HBA` : ""].filter(Boolean).join("; ");
-      check("ports", "Each disk has a path via each HBA, on its own backplane's expanders", flags, unread, counted || "no disk is in these bays", notes, cover, { empty: true });
+      const findingBays = new Set(cover.keys("bad"));
+      // A bay belongs to one verdict. Keep its unread detail with its warning, outside the unread counts.
+      const findingNotes = unread.filter((item) => findingBays.has(item.subject)).map((item) => item.line);
+      check("ports", "Each disk has a path via each HBA, on its own backplane's expanders", flags, unread.filter((item) => !findingBays.has(item.subject)), counted || "no disk is in these bays", notes, cover, { empty: true, findingNotes });
     }
 
     // Every physical PHY's one reading, across every observation of its chip.

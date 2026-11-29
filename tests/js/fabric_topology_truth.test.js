@@ -830,16 +830,27 @@ test("disk path checks fold all bays with the same unread cause, not the individ
   const html = H.loadTopology().render(fabric, { inventory });
   const warning = html.split('data-topology-check="ports"')[1]?.split("</li>")[0] || "";
   assert.match(warning, /Bay 00: no path via mpr1/);
+  assert.match(warning, /class="fabric-topology-check-note">[^<]*Bay 00:[^<]*path-0-0[^<]*no port row/, "the finding keeps its unread path evidence as context");
   assert.ok(html.indexOf(warning) < html.indexOf('data-topology-check="ports:not_read"'));
   const unread = html.split('data-topology-check="ports:not_read"')[1]?.split("</li>")[0] || "";
   const details = /<details [^>]*><summary>([^<]+)<\/summary>([\s\S]*?)<\/details>/.exec(unread);
   assert.ok(details, "the disk path check has a native bay disclosure");
-  assert.match(details[1], /48 bays: .*no port row/);
+  assert.match(unread, /47 of 48 bays not read/);
+  assert.match(details[1], /Not read for 47 bays: .*no port row/);
+  assert.doesNotMatch(details[2], /Bay 00:/);
   assert.doesNotMatch(unread.replace(details[0], ""), /Bay \d|path-\d/);
-  for (const trace of fabric.traces) {
+  for (const trace of fabric.traces.slice(1)) {
     assert.ok(details[2].includes(`Bay ${String(trace.slots[0]).padStart(2, "0")}:`));
     for (const state of trace.metrics.path_states) assert.ok(details[2].includes(state.device_name));
   }
+});
+
+test("an occupied bay with no reported path stays an individual warning", () => {
+  const { fabric, inventory } = H.dualPortBoard();
+  fabric.traces[0].metrics.path_states = [];
+  const html = H.loadTopology().render(fabric, { inventory });
+  const warning = html.match(/<li class="fabric-topology-check is-warning" data-topology-check="ports">([\s\S]*?)<\/li>/)?.[1] || "";
+  assert.match(warning.replace(/<details\b[^>]*>[\s\S]*?<\/details>/g, ""), /Synthetic board: Bay 00: no path is reported for this disk/);
 });
 
 test("a singleton unread reason stays visible outside any disclosure", () => {
