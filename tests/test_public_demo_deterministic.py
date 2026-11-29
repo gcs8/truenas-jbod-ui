@@ -173,6 +173,7 @@ class DeterministicPublicDemoContractTests(unittest.TestCase):
 
     def test_checked_artifact_rejects_source_version_drift(self) -> None:
         module = importlib.import_module("scripts.public_demo_inputs")
+        drifted_version = "0.0.0"
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_root = Path(temp_dir)
             source_root = temp_root / "source"
@@ -186,13 +187,13 @@ class DeterministicPublicDemoContractTests(unittest.TestCase):
                 shutil.copy2(ROOT / relative_path, target)
             version_file = source_root / "app/__init__.py"
             version_file.write_text(
-                version_file.read_text(encoding="utf-8").replace(__version__, "0.23.1"),
+                version_file.read_text(encoding="utf-8").replace(__version__, drifted_version),
                 encoding="utf-8",
             )
             result = run_checker(demo_dir, source_root=source_root)
 
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("artifact app version 0.23.0 does not match source 0.23.1", result.stderr)
+        self.assertIn(f"artifact app version {__version__} does not match source {drifted_version}", result.stderr)
 
     def test_shared_input_graph_is_complete_and_unique(self) -> None:
         module = importlib.import_module("scripts.public_demo_inputs")

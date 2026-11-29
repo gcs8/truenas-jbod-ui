@@ -18,19 +18,24 @@ class ReleaseStatusTests(unittest.TestCase):
         changelog = (repository / "CHANGELOG.md").read_text(encoding="utf-8")
         roadmap = (repository / "docs" / "ROADMAP.md").read_text(encoding="utf-8")
         wiki_home = (repository / "wiki" / "Home.md").read_text(encoding="utf-8")
-        release_notes = (repository / "docs" / "RELEASE_NOTES_0.23.0.md").read_text(encoding="utf-8")
+        release_notes = (repository / "docs" / "RELEASE_NOTES_0.23.1.md").read_text(encoding="utf-8")
+        previous_notes = (repository / "docs" / "RELEASE_NOTES_0.23.0.md").read_text(encoding="utf-8")
 
         from app import __version__
 
-        self.assertEqual(__version__, "0.23.0")
-        self.assertEqual(package["version"], "0.23.0")
-        self.assertEqual(package_lock["version"], "0.23.0")
-        self.assertEqual(package_lock["packages"][""]["version"], "0.23.0")
+        self.assertEqual(__version__, "0.23.1")
+        self.assertEqual(package["version"], "0.23.1")
+        self.assertEqual(package_lock["version"], "0.23.1")
+        self.assertEqual(package_lock["packages"][""]["version"], "0.23.1")
+        self.assertIn("## v0.23.1 - 2026-11-28", changelog)
         self.assertIn("## v0.23.0 - 2026-09-08", changelog)
+        self.assertLess(changelog.index("## v0.23.1"), changelog.index("## v0.23.0"))
         self.assertLess(changelog.index("## v0.23.0"), changelog.index("## v0.22.2"))
         self.assertIn("## v0.22.2 - 2026-09-01", changelog)
-        self.assertIn("# Release Notes - v0.23.0", release_notes)
-        self.assertIn("two synthetic spares", release_notes)
+        self.assertIn("# Release Notes - v0.23.1", release_notes)
+        self.assertIn("No application changes.", release_notes)
+        self.assertIn("# Release Notes - v0.23.0", previous_notes)
+        self.assertIn("two synthetic spares", previous_notes)
 
         release_url = "https://github.com/gcs8/truenas-jbod-ui/releases/tag/v0.22.2"
         for current_doc in (roadmap, wiki_home):
