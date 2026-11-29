@@ -26,6 +26,12 @@ Format (see CONTRIBUTING.md, "Changelog And Release Notes"):
   Highlights and Upgrade notes prepended via scripts/render_release_notes.py.
 -->
 
+## v0.23.1 - 2026-11-28
+
+### Security
+
+- Container base image refreshed to pick up Debian security updates. No application changes.
+
 ## v0.23.0 - 2026-09-08
 
 This release includes every pull request merged after `v0.22.2` through the
