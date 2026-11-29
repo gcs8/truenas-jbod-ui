@@ -477,3 +477,5 @@ fe298a0f8ba331ad68a0285047607f2899b59a7c:tests/test_full_backup_benchmark.py:gen
 
 # Reviewed public-demo/index.html: app/secret_files.py source SHA-256 equals that file at the manifest-recorded revision, not a credential.
 ff049c77671ec9d280c2209dc90924ebe2bde8e3:public-demo/index.html:generic-api-key:1
+# Reviewed public-demo/index.html: app/secret_files.py source SHA-256 equals that file at the manifest-recorded revision, not a credential.
+7f0f44d8fd0c874bfcb43e30a5477ca326ec4299:public-demo/index.html:generic-api-key:1
