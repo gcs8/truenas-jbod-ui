@@ -1479,11 +1479,12 @@ class ReadsDuringARunningRefreshTests(RefreshDeadlineTests):
             partial = json.loads(body)
             self.assertTrue(partial["partial"])
             self.assertEqual(partial["unread_smart_bays"], 1)
-            self.assertTrue(partial["history_omitted"])
+            self.assertGreater(partial["metric_sample_count"], 0)
+            self.assertFalse(partial["history_omitted"])
             self.assertGreater(partial["html_size_bytes"], 0)
             self.assertFalse(route_support.SNAPSHOT_EXPORT_SOURCE_CACHE)
             self.service.get_slot_smart_summaries.assert_not_awaited()
-            history_read.assert_not_awaited()
+            history_read.assert_awaited_once_with(system_id=SYSTEM_ID, enclosure_id=SHELF, slots=[slot.slot], window_hours=24)
             gate.set()
             status, headers, artifact = await self.export("/api/export/enclosure-snapshot")
             self.assertEqual(status, 200, artifact[:300])
@@ -1503,6 +1504,28 @@ class ReadsDuringARunningRefreshTests(RefreshDeadlineTests):
             self.service.invalidate_physical_enclosure_snapshot_cache(reason="test.rename", enclosure_id=SHELF)
             status, headers, _ = await self.export()
             self.assertEqual((status, headers.get("retry-after")), (503, "2"))
+
+    async def test_cached_disk_and_confirmed_empty_bay_match_download_without_a_prior_export(self) -> None:
+        from app.models.domain import SlotState, SmartSummaryView
+
+        snapshot = self.service._cache[SHELF]
+        disk = snapshot.slots[0].model_copy(update={"serial": "preview-disk"})
+        empty = next(s for s in snapshot.slots if s.state == SlotState.empty)
+        snapshot.slots = [disk, empty]
+        self.exporter.estimate_enclosure_snapshot_export = AsyncMock(return_value={"ok": True})
+        for platform in ("scale", "quantastor", "esxi"):
+            with self.subTest(platform=platform), patch.object(self.service.system.truenas, "platform", platform):
+                self.service._observe_smart_disk_identities(snapshot.slots)
+                self.service._store_smart_summary_cache(disk, SmartSummaryView(available=True, temperature_c=37))
+                status, _, body = await self.export()
+                self.assertEqual(status, 200, body[:300])
+                self.service.get_slot_smart_summaries.assert_not_awaited()
+                self.assertFalse(json.loads(body)["partial"])
+                source = self.exporter.estimate_enclosure_snapshot_export.await_args.kwargs["smart_summary_cache"]
+                exact = await inventory_module.InventoryService.get_slot_smart_summaries(
+                    self.service, [disk.slot, empty.slot], selected_enclosure_id=SHELF, allow_stale_cache=True,
+                )
+                self.assertEqual(source, {str(item.slot): item.summary.model_dump(mode="json") for item in exact})
 
     async def test_saved_view_preview_checks_disk_identity_before_using_a_physical_bay(self) -> None:
         from app.models.domain import SmartSummaryView

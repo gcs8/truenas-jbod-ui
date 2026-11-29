@@ -239,7 +239,6 @@ async def mapping_durability_exception_handler(
 @dataclass(slots=True)
 class SnapshotExportPreview:
     unread_smart_bays: int = 0
-    omitted_empty_bays: int = 0
     oldest_inventory: datetime | None = None
 
 
@@ -413,6 +412,13 @@ async def _load_snapshot_export_source(
     settings: Settings,
     preview: SnapshotExportPreview | None = None,
 ) -> tuple[InventorySnapshot, dict[str, dict[str, Any]]]:
+    if preview is not None:
+        snapshot = service.cached_export_snapshot(enclosure_id)
+        preview.oldest_inventory = min(preview.oldest_inventory or snapshot.last_updated, snapshot.last_updated)
+        summaries = await service.cached_export_smart({slot.slot: slot for slot in snapshot.slots})
+        preview.unread_smart_bays += len(snapshot.slots) - len(summaries)
+        return snapshot, summaries
+
     generation = SETTINGS_RUNTIME.active()
     cache_key = _snapshot_export_source_cache_key(
         system_id=service.system.id,
@@ -420,25 +426,6 @@ async def _load_snapshot_export_source(
         payload=payload,
     )
     cached_entry = _get_snapshot_export_source_cache_entry(cache_key, settings, generation)
-    if preview is not None:
-        snapshot = service.cached_export_snapshot(enclosure_id)
-        preview.oldest_inventory = min(preview.oldest_inventory or snapshot.last_updated, snapshot.last_updated)
-        summaries = await service.cached_export_smart({slot.slot: slot for slot in snapshot.slots})
-        # Empty-bay metadata from a completed export is reusable only for that exact layout.
-        for slot in snapshot.slots:
-            key = str(slot.slot)
-            if key in summaries:
-                continue
-            if slot_occupancy(slot) == "empty":
-                previous = (cached_entry.smart_summary_cache.get(key)
-                            if cached_entry and cached_entry.snapshot is snapshot else None)
-                if previous and previous.get("available") is False:
-                    summaries[key] = previous
-                else:
-                    preview.omitted_empty_bays += 1
-            else:
-                preview.unread_smart_bays += 1
-        return snapshot, summaries
     if cached_entry is not None:
         add_perf_metadata(snapshot_export_source_cache="hit")
         return cached_entry.snapshot, cached_entry.smart_summary_cache

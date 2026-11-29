@@ -279,14 +279,36 @@ test("the estimate shows the note when it was made from an older cached view", (
 
 test("partial sizes name omitted inputs and leave the final size check to download", () => {
   const h = exportDialogHarness([]);
-  h.state.export.estimate.data = { partial: true, unread_smart_bays: 3, history_omitted: true,
+  h.state.export.estimate.data = { partial: true, unread_smart_bays: 3, history_omitted: false,
+    history_coverage_note: "Bounded history included.", size_limit_label: "900 KiB", selected_within_limit: false,
     html_size_label: "2 MiB", zip_size_label: "1 MiB", selected_allowed: false };
   h.syncSnapshotExportDialog();
   assert.match(h.estimateElement.innerHTML, /Partial estimate.*2 MiB.*1 MiB/s);
   assert.match(h.estimateElement.innerHTML, /SMART.*3 bays/);
-  assert.match(h.estimateElement.innerHTML, /history omitted/i);
-  assert.doesNotMatch(h.estimateElement.innerHTML, /Will save|Full|Too large/);
+  assert.match(h.estimateElement.innerHTML, /over.*900 KiB/i);
+  assert.match(h.estimateElement.innerHTML, /allow.*larger/i);
+  assert.match(h.sandbox.exportSnapshotNote.textContent, /Bounded history included/);
+  assert.doesNotMatch(h.sandbox.exportSnapshotNote.textContent, /will be omitted/);
+  assert.doesNotMatch(h.estimateElement.innerHTML, /Will save|History omitted/);
   assert.equal(h.confirm.disabled, false);
+  Object.assign(h.state.export.estimate.data, { allow_oversize: true, selected_allowed: true });
+  h.syncSnapshotExportDialog();
+  assert.match(h.estimateElement.innerHTML, /over.*900 KiB/i);
+  assert.doesNotMatch(h.estimateElement.innerHTML, /or allow a larger file/i);
+});
+
+test("omitted history never appears beside a coverage or thinning claim", () => {
+  const h = exportDialogHarness([]);
+  for (const partial of [false, true]) {
+    h.state.export.estimate.data = { partial, unread_smart_bays: 1, history_omitted: true,
+      selected_packaging: "auto", auto_packaging: "html", selected_allowed: true,
+      history_coverage: "unknown", history_coverage_note: "History coverage is unverified.",
+      downsampling_label: "Hourly", downsampling_note: "History will be thinned." };
+    h.syncSnapshotExportDialog();
+    const dialog = `${h.sandbox.exportSnapshotNote.textContent} ${h.estimateElement.innerHTML}`;
+    assert.match(dialog, /omitted/i);
+    assert.doesNotMatch(dialog, /unverified|thinned/i);
+  }
 });
 
 function exportDialogHarness(responses) {

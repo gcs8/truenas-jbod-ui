@@ -5049,6 +5049,9 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
         entries = (await asyncio.to_thread(self.slot_detail_store.load_all)
                    if self.slot_detail_store and any(key not in self._smart_cache for key in keys.values()) else {})
         summaries = {}
+        for index, slot in slots.items():
+            if slot_occupancy(slot) == "empty" and (empty := self._empty_export_smart_summary(slot)) is not None:
+                summaries[str(index)] = empty.model_dump(mode="json")
         for index, key in keys.items():
             if not self._smart_disk_is_current(key):
                 continue
@@ -5057,6 +5060,20 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
             if summary is not None and summary.available and not self._smart_summary_identity_conflicts(slot, summary):
                 summaries[str(index)] = summary.model_dump(mode="json")
         return summaries
+
+    def _empty_export_smart_summary(self, slot: SlotView) -> SmartSummaryView | None:
+        # Mirror the download's local answers. A conflicting device target is not proof of an empty bay.
+        platform = self.system.truenas.platform
+        if self._smart_candidate_devices(slot, own_node_paths_only=platform == "quantastor"):
+            return None
+        if platform == "quantastor":
+            return self._merge_smart_summary(slot, self._build_quantastor_smart_summary(slot))
+        if platform == "esxi":
+            raw = slot.raw_status.get("storcli_physical_drive")
+            if isinstance(raw, dict) and self._esxi_host_smart_device_candidates(slot, raw):
+                return None
+            return self._merge_smart_summary(slot, self._build_esxi_smart_summary(slot))
+        return self._no_device_smart_summary(slot)
 
     async def cached_storage_view_export_smart(
         self, view: StorageViewRuntimeView, occupied: list[StorageViewRuntimeSlot], snapshot: InventorySnapshot,
@@ -7180,10 +7197,7 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
             return summary
 
         if not candidates:
-            fallback = self._fallback_smart_summary(
-                slot_view,
-                "This bay has no device to read SMART from.",
-            )
+            fallback = self._no_device_smart_summary(slot_view)
             cached_fallback = await merge_fallback(fallback)
             self._observe_smart_summary_request("no-device-fallback")
             return cached_fallback or fallback
@@ -17525,6 +17539,9 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
                 else None
             )
         )
+
+    def _no_device_smart_summary(self, slot: SlotView) -> SmartSummaryView:
+        return self._fallback_smart_summary(slot, "This bay has no device to read SMART from.")
 
     @staticmethod
     def _fallback_smart_summary(slot_view: SlotView, message: str) -> SmartSummaryView:

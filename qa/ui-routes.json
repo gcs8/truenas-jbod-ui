@@ -51,7 +51,7 @@
     {"service":"ui","method":"GET","path":"/api/history/scope","class":"read","why":"Scope history read.","fingerprint":"8a3e3573ba6cd01820c08c2e"},
     {"service":"ui","method":"GET","path":"/api/storage-views/{view_id}/history","class":"read","why":"Storage-view history read.","fingerprint":"8e704849161f72c57bdb2c52"},
     {"service":"ui","method":"POST","path":"/api/export/enclosure-snapshot","class":"read-heavy","why":"Builds the offline snapshot download; declared per state.","fingerprint":"84d273911b52e4056ec02c12"},
-    {"service":"ui","method":"POST","path":"/api/export/enclosure-snapshot/estimate","class":"read-post","why":"Size estimate from cached inventory and SMART; it does not refresh appliance data.","fingerprint":"24a3bdd94b86c0cbf409f0c3"},
+    {"service":"ui","method":"POST","path":"/api/export/enclosure-snapshot/estimate","class":"read-post","why":"Size estimate from cached inventory and SMART plus bounded scoped history; no fresh disk reads.","fingerprint":"b45f5736c24ffd8a6078e1f2"},
     {"service":"ui","method":"GET","path":"/livez","class":"read","why":"Liveness probe.","fingerprint":"9ee2c3b9239653cf08d6d634"},
     {"service":"ui","method":"GET","path":"/healthz","class":"read","why":"Health probe.","fingerprint":"abcd25caac9521904e8e2977"},
     {"service":"ui","method":"GET","path_expr":"metrics_mount_path","path":"/metrics","class":"internal","why":"Prometheus metrics; never requested by a page.","fingerprint":"ad8e70b2a0de9cc6de76b64f"},

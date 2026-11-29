@@ -7988,7 +7988,7 @@
       return "Live estimate is unavailable right now. Export can still run with the current settings.";
     }
     const targetLabel = estimate.size_limit_label || "24 MiB";
-    const downsamplingPart = estimate.history_coverage_note
+    const downsamplingPart = estimate.history_omitted ? "" : estimate.history_coverage_note
       ? ` ${estimate.history_coverage_note}`
       : estimate.downsampling_label && estimate.downsampling_label !== "None"
         ? ` ${estimate.downsampling_note || `History will be thinned to fit (${estimate.downsampling_label}).`}`
@@ -8117,8 +8117,9 @@
     if (estimate.partial) {
       const unread = estimate.unread_smart_bays;
       const details = [unread ? `SMART unread for ${unread} ${unread === 1 ? "bay" : "bays"}.` : "",
-        estimate.omitted_empty_bays ? "Empty-bay details omitted." : "",
-        estimate.history_omitted ? "History omitted." : "", inventoryTime, "Download checks the final file size."];
+        inventoryTime, estimate.selected_within_limit === false
+          ? `This estimate is already over ${estimate.size_limit_label}. ${estimate.allow_oversize ? "Larger files are allowed." : "Shorten the history window or allow a larger file."}`
+          : "", "Download checks the final file size."];
       exportSnapshotEstimate.innerHTML = `<p class="snapshot-export-estimate-message">Partial estimate: HTML ${escapeHtml(estimate.html_size_label)}, ZIP ${escapeHtml(estimate.zip_size_label)}. ${escapeHtml(details.filter(Boolean).join(" "))}</p>`;
       return;
     }
@@ -8149,7 +8150,7 @@
         </div>
         <div class="snapshot-export-estimate-card">
           <span class="snapshot-export-estimate-label">History detail</span>
-          <span class="snapshot-export-estimate-value">${escapeHtml(estimate.history_coverage === "truncated" ? "Incomplete" : estimate.history_coverage === "unknown" ? "Unverified" : estimate.downsampling_label && estimate.downsampling_label !== "None" ? estimate.downsampling_label : "Full")}</span>
+          <span class="snapshot-export-estimate-value">${escapeHtml(estimate.history_omitted ? "Omitted" : estimate.history_coverage === "truncated" ? "Incomplete" : estimate.history_coverage === "unknown" ? "Unverified" : estimate.downsampling_label && estimate.downsampling_label !== "None" ? estimate.downsampling_label : "Full")}</span>
           <span class="snapshot-export-estimate-meta">${escapeHtml(`${estimate.metric_sample_count ?? 0} samples / ${estimate.event_count ?? 0} events`)}</span>
         </div>
       </div>
@@ -8372,11 +8373,12 @@
         : "All real names, IP addresses, serial numbers and disk IDs are included.",
     ];
     parts.push(snapshotExportSelectionDescription());
-    if (!isHistoryAvailable()) parts.push("History is unavailable and will be omitted.");
-    if (state.export.estimate.data?.history_coverage_note) {
+    const historyOmitted = state.export.estimate.data?.history_omitted ?? !isHistoryAvailable();
+    if (historyOmitted) parts.push("History is unavailable and will be omitted.");
+    if (!historyOmitted && state.export.estimate.data?.history_coverage_note) {
       parts.push(state.export.estimate.data.history_coverage_note);
     }
-    if (state.export.estimate.data?.downsampling_label && state.export.estimate.data.downsampling_label !== "None") {
+    if (!historyOmitted && state.export.estimate.data?.downsampling_label && state.export.estimate.data.downsampling_label !== "None") {
       parts.push(`History will be thinned (${state.export.estimate.data.downsampling_label.toLowerCase()}) to get closer to the size limit.`);
     }
     if (state.export.estimate.error) {
@@ -8388,7 +8390,7 @@
     }
     exportSnapshotNote.textContent = parts.join(" ");
     if (exportSnapshotWindowHint) {
-      if (isHistoryAvailable()) {
+      if (!historyOmitted) {
         exportSnapshotWindowHint.textContent = `Change the export range in the History drawer. Current range: ${formatHistoryWindowDescription(currentHistoryWindowHours())}.`;
       } else {
         exportSnapshotWindowHint.textContent = "History is currently unavailable, so this snapshot will be exported without historical samples or events.";
