@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from fastapi.routing import APIRoute
 
 # Must precede admin_service.main, which builds its app at import time.
-import tests.admin_test_env  # noqa: F401  (must precede admin_service.main)
+from tests.admin_test_env import ADMIN_TEST_PUBLIC_ORIGIN  # must precede admin_service.main
 from admin_service import main as admin_main
 from admin_service import routes as admin_routes
 from app import main as app_main
@@ -25,101 +25,109 @@ from app.services.inventory import SnapshotStateBusyError, UnknownEnclosureError
 from app.services.mapping_store import bind_mapping_revision
 from app.services.snapshot_export import SnapshotExportBusyError
 from tests import wait_bounds
+from tests.test_admin_auth import MARKER_ALPHA, basic_header, invoke_asgi
 
 
+UI_GUARDS = {
+    "read": (),
+    "credentials": (app_route_support.require_read_ui_basic_credentials,),
+    "mutation": (app_route_support.require_read_ui_mutation_authorization,),
+}
+
+# Each row pins path, methods, endpoint, response class, response model and auth policy.
 APP_ROUTE_MATRIX = [
-    ("/openapi.json", ("GET", "HEAD"), "openapi", None, None),
-    ("/static", (), "static", None, None),
-    ("/metrics", ("GET",), "prometheus_metrics_endpoint", "starlette.responses.JSONResponse", None),
-    ("/", ("GET",), "index", "starlette.responses.HTMLResponse", None),
-    ("/api/release-status", ("GET",), "get_release_status", "starlette.responses.JSONResponse", None),
-    ("/api/upgrade-notice/dismiss", ("POST",), "dismiss_upgrade_notice", "starlette.responses.JSONResponse", None),
-    ("/sas-fabric", ("GET",), "sas_fabric_view", "starlette.responses.HTMLResponse", None),
-    ("/api/inventory", ("GET",), "get_inventory", "starlette.responses.JSONResponse", "app.models.domain.InventoryReadResponse"),
-    ("/api/read-ui/auth/verify", ("GET",), "verify_read_ui_credentials", "starlette.responses.JSONResponse", None),
-    ("/api/sas-fabric", ("GET",), "get_sas_fabric", "starlette.responses.JSONResponse", "app.models.domain.SasFabricSnapshot"),
-    ("/api/sas-fabric/aliases", ("POST",), "save_sas_fabric_alias", "starlette.responses.JSONResponse", None),
-    ("/api/storage-views", ("GET",), "get_storage_views", "starlette.responses.JSONResponse", "app.models.domain.StorageViewRuntimePayload"),
-    ("/api/slots/{slot}/led", ("POST",), "set_slot_led", "starlette.responses.JSONResponse", None),
-    ("/api/systems/{system_id}/disk-inventory-sync", ("POST",), "sync_disk_inventory", "starlette.responses.JSONResponse", None),
-    ("/api/systems/{system_id}/disk-inventory-sync", ("GET",), "disk_inventory_sync_status", "starlette.responses.JSONResponse", None),
-    ("/api/system-locator", ("GET",), "get_system_locator", "starlette.responses.JSONResponse", "app.models.domain.SystemLocatorStatusView"),
-    ("/api/system-locator", ("POST",), "set_system_locator", "starlette.responses.JSONResponse", "app.models.domain.SystemLocatorStatusView"),
-    ("/api/slots/{slot}/mapping", ("POST",), "save_mapping", "starlette.responses.JSONResponse", None),
-    ("/api/slots/{slot}/mapping", ("DELETE",), "clear_mapping", "starlette.responses.JSONResponse", None),
-    ("/api/mappings/export", ("GET",), "export_mappings", "starlette.responses.JSONResponse", "app.models.domain.MappingBundle"),
-    ("/api/mappings/import/preview", ("POST",), "preview_mapping_import", "starlette.responses.JSONResponse", None),
-    ("/api/mappings/import", ("POST",), "import_mappings", "starlette.responses.JSONResponse", None),
-    ("/api/slots/{slot}/smart", ("GET",), "get_slot_smart_summary", "starlette.responses.JSONResponse", "app.models.domain.SmartSummaryView"),
-    ("/api/storage-views/{view_id}/slots/{slot_index}/smart", ("GET",), "get_storage_view_slot_smart_summary", "starlette.responses.JSONResponse", "app.models.domain.SmartSummaryView"),
-    ("/api/storage-views/{view_id}/slots/{slot_index}/history", ("GET",), "get_storage_view_slot_history", "starlette.responses.JSONResponse", None),
-    ("/api/slots/smart-batch", ("POST",), "get_slot_smart_summaries", "starlette.responses.JSONResponse", "app.models.domain.SmartBatchResponse"),
-    ("/api/storage-views/{view_id}/slots/smart-batch", ("POST",), "get_storage_view_slot_smart_summaries", "starlette.responses.JSONResponse", "app.models.domain.SmartBatchResponse"),
-    ("/api/history/status", ("GET",), "get_history_status", "starlette.responses.JSONResponse", None),
-    ("/api/history/refresh", ("POST",), "refresh_history_proxy", "starlette.responses.JSONResponse", None),
-    ("/api/history/scopes/bundle", ("POST",), "get_history_scopes_bundle", "starlette.responses.JSONResponse", None),
-    ("/api/slots/{slot}/history", ("GET",), "get_slot_history", "starlette.responses.JSONResponse", None),
-    ("/api/history/scope", ("GET",), "get_history_scope", "starlette.responses.JSONResponse", None),
-    ("/api/storage-views/{view_id}/history", ("GET",), "get_storage_view_history", "starlette.responses.JSONResponse", None),
-    ("/api/export/enclosure-snapshot", ("POST",), "export_enclosure_snapshot", "starlette.responses.JSONResponse", None),
-    ("/api/export/enclosure-snapshot/estimate", ("POST",), "estimate_enclosure_snapshot", "starlette.responses.JSONResponse", None),
-    ("/livez", ("GET",), "livez", "starlette.responses.JSONResponse", None),
-    ("/healthz", ("GET",), "healthz", "starlette.responses.JSONResponse", None),
+    ("/openapi.json", ("GET", "HEAD"), "openapi", None, None, "read"),
+    ("/static", (), "static", None, None, "read"),
+    ("/metrics", ("GET",), "prometheus_metrics_endpoint", "starlette.responses.JSONResponse", None, "read"),
+    ("/", ("GET",), "index", "starlette.responses.HTMLResponse", None, "read"),
+    ("/api/release-status", ("GET",), "get_release_status", "starlette.responses.JSONResponse", None, "read"),
+    ("/api/upgrade-notice/dismiss", ("POST",), "dismiss_upgrade_notice", "starlette.responses.JSONResponse", None, "mutation"),
+    ("/sas-fabric", ("GET",), "sas_fabric_view", "starlette.responses.HTMLResponse", None, "read"),
+    ("/api/inventory", ("GET",), "get_inventory", "starlette.responses.JSONResponse", "app.models.domain.InventoryReadResponse", "read"),
+    ("/api/read-ui/auth/verify", ("GET",), "verify_read_ui_credentials", "starlette.responses.JSONResponse", None, "credentials"),
+    ("/api/sas-fabric", ("GET",), "get_sas_fabric", "starlette.responses.JSONResponse", "app.models.domain.SasFabricSnapshot", "read"),
+    ("/api/sas-fabric/aliases", ("POST",), "save_sas_fabric_alias", "starlette.responses.JSONResponse", None, "mutation"),
+    ("/api/storage-views", ("GET",), "get_storage_views", "starlette.responses.JSONResponse", "app.models.domain.StorageViewRuntimePayload", "read"),
+    ("/api/slots/{slot}/led", ("POST",), "set_slot_led", "starlette.responses.JSONResponse", None, "mutation"),
+    ("/api/systems/{system_id}/disk-inventory-sync", ("POST",), "sync_disk_inventory", "starlette.responses.JSONResponse", None, "mutation"),
+    ("/api/systems/{system_id}/disk-inventory-sync", ("GET",), "disk_inventory_sync_status", "starlette.responses.JSONResponse", None, "mutation"),
+    ("/api/system-locator", ("GET",), "get_system_locator", "starlette.responses.JSONResponse", "app.models.domain.SystemLocatorStatusView", "read"),
+    ("/api/system-locator", ("POST",), "set_system_locator", "starlette.responses.JSONResponse", "app.models.domain.SystemLocatorStatusView", "mutation"),
+    ("/api/slots/{slot}/mapping", ("POST",), "save_mapping", "starlette.responses.JSONResponse", None, "mutation"),
+    ("/api/slots/{slot}/mapping", ("DELETE",), "clear_mapping", "starlette.responses.JSONResponse", None, "mutation"),
+    ("/api/mappings/export", ("GET",), "export_mappings", "starlette.responses.JSONResponse", "app.models.domain.MappingBundle", "read"),
+    ("/api/mappings/import/preview", ("POST",), "preview_mapping_import", "starlette.responses.JSONResponse", None, "read"),
+    ("/api/mappings/import", ("POST",), "import_mappings", "starlette.responses.JSONResponse", None, "mutation"),
+    ("/api/slots/{slot}/smart", ("GET",), "get_slot_smart_summary", "starlette.responses.JSONResponse", "app.models.domain.SmartSummaryView", "read"),
+    ("/api/storage-views/{view_id}/slots/{slot_index}/smart", ("GET",), "get_storage_view_slot_smart_summary", "starlette.responses.JSONResponse", "app.models.domain.SmartSummaryView", "read"),
+    ("/api/storage-views/{view_id}/slots/{slot_index}/history", ("GET",), "get_storage_view_slot_history", "starlette.responses.JSONResponse", None, "read"),
+    ("/api/slots/smart-batch", ("POST",), "get_slot_smart_summaries", "starlette.responses.JSONResponse", "app.models.domain.SmartBatchResponse", "read"),
+    ("/api/storage-views/{view_id}/slots/smart-batch", ("POST",), "get_storage_view_slot_smart_summaries", "starlette.responses.JSONResponse", "app.models.domain.SmartBatchResponse", "read"),
+    ("/api/history/status", ("GET",), "get_history_status", "starlette.responses.JSONResponse", None, "read"),
+    ("/api/history/refresh", ("POST",), "refresh_history_proxy", "starlette.responses.JSONResponse", None, "mutation"),
+    ("/api/history/scopes/bundle", ("POST",), "get_history_scopes_bundle", "starlette.responses.JSONResponse", None, "read"),
+    ("/api/slots/{slot}/history", ("GET",), "get_slot_history", "starlette.responses.JSONResponse", None, "read"),
+    ("/api/history/scope", ("GET",), "get_history_scope", "starlette.responses.JSONResponse", None, "read"),
+    ("/api/storage-views/{view_id}/history", ("GET",), "get_storage_view_history", "starlette.responses.JSONResponse", None, "read"),
+    ("/api/export/enclosure-snapshot", ("POST",), "export_enclosure_snapshot", "starlette.responses.JSONResponse", None, "read"),
+    ("/api/export/enclosure-snapshot/estimate", ("POST",), "estimate_enclosure_snapshot", "starlette.responses.JSONResponse", None, "read"),
+    ("/livez", ("GET",), "livez", "starlette.responses.JSONResponse", None, "read"),
+    ("/healthz", ("GET",), "healthz", "starlette.responses.JSONResponse", None, "read"),
 ]
 
 ADMIN_ROUTE_MATRIX = [
-    ("/openapi.json", ("GET", "HEAD"), "openapi", None, None),
-    ("/static", (), "static", None, None),
-    ("/metrics", ("GET",), "prometheus_metrics_endpoint", "starlette.responses.JSONResponse", None),
-    ("/", ("GET",), "index", "starlette.responses.HTMLResponse", None),
-    ("/api/admin/state", ("GET",), "get_admin_state", "starlette.responses.JSONResponse", None),
-    ("/api/admin/runtime", ("GET",), "get_admin_runtime", "starlette.responses.JSONResponse", None),
-    ("/api/admin/runtime-behavior", ("POST",), "update_runtime_behavior", "starlette.responses.JSONResponse", None),
-    ("/api/admin/runtime/containers/{container_key}/stop", ("POST",), "stop_container", "starlette.responses.JSONResponse", None),
-    ("/api/admin/runtime/containers/{container_key}/start", ("POST",), "start_container", "starlette.responses.JSONResponse", None),
-    ("/api/admin/runtime/containers/{container_key}/restart", ("POST",), "restart_container", "starlette.responses.JSONResponse", None),
-    ("/api/admin/backup/export", ("POST",), "export_backup", "starlette.responses.JSONResponse", None),
-    ("/api/admin/debug/export", ("POST",), "export_debug_bundle", "starlette.responses.JSONResponse", None),
-    ("/api/admin/backup/inspect", ("POST",), "inspect_backup", "starlette.responses.JSONResponse", None),
-    ("/api/admin/backup/import", ("POST",), "import_backup", "starlette.responses.JSONResponse", None),
-    ("/api/admin/esxi-host-prep/upload", ("POST",), "upload_esxi_host_prep_package", "starlette.responses.JSONResponse", None),
-    ("/api/admin/esxi-host-prep/install", ("POST",), "install_esxi_host_prep_package", "starlette.responses.JSONResponse", None),
-    ("/api/admin/ssh-keys", ("GET",), "list_ssh_keys", "starlette.responses.JSONResponse", None),
-    ("/api/admin/ssh-keys/generate", ("POST",), "generate_ssh_key", "starlette.responses.JSONResponse", None),
-    ("/api/admin/tls/inspect", ("POST",), "inspect_tls_certificate", "starlette.responses.JSONResponse", None),
-    ("/api/admin/tls/import", ("POST",), "import_tls_bundle", "starlette.responses.JSONResponse", None),
-    ("/api/admin/tls/trust-remote", ("POST",), "trust_remote_tls_certificate", "starlette.responses.JSONResponse", None),
-    ("/api/admin/tls/saved-status", ("GET",), "saved_tls_bundle_status", "starlette.responses.JSONResponse", None),
-    ("/api/admin/system-setup/quantastor-nodes", ("POST",), "discover_quantastor_nodes", "starlette.responses.JSONResponse", None),
-    ("/api/admin/system-setup", ("POST",), "create_system", "starlette.responses.JSONResponse", None),
-    ("/api/admin/system-setup/demo", ("POST",), "create_demo_system", "starlette.responses.JSONResponse", None),
-    ("/api/admin/system-setup/{system_id}", ("DELETE",), "delete_system", "starlette.responses.JSONResponse", None),
-    ("/api/admin/history/purge-orphaned", ("POST",), "purge_orphaned_history", "starlette.responses.JSONResponse", None),
-    ("/api/admin/history/orphaned", ("GET",), "list_orphaned_history", "starlette.responses.JSONResponse", None),
-    ("/api/admin/history/systems", ("GET",), "list_history_systems", "starlette.responses.JSONResponse", None),
-    ("/api/admin/history/adopt-removed-system", ("POST",), "adopt_removed_system_history", "starlette.responses.JSONResponse", None),
-    ("/api/admin/system-setup/bootstrap", ("POST",), "bootstrap_service_account", "starlette.responses.JSONResponse", None),
-    ("/api/admin/system-setup/sudoers-preview", ("POST",), "preview_sudoers_file", "starlette.responses.JSONResponse", None),
-    ("/api/admin/storage-views/candidates", ("GET",), "list_storage_view_candidates", "starlette.responses.JSONResponse", None),
-    ("/api/admin/storage-views/live-enclosures", ("GET",), "list_storage_view_live_enclosures", "starlette.responses.JSONResponse", None),
-    ("/api/admin/profiles", ("POST",), "save_profile", "starlette.responses.JSONResponse", None),
-    ("/api/admin/profiles/{profile_id}", ("DELETE",), "delete_profile", "starlette.responses.JSONResponse", None),
-    ("/api/admin/backups", ("GET",), "list_backups", "starlette.responses.JSONResponse", None),
-    ("/api/admin/backups/run", ("POST",), "run_backup", "starlette.responses.JSONResponse", None),
-    ("/api/admin/backups/policy", ("GET",), "get_backup_policy", "starlette.responses.JSONResponse", None),
-    ("/api/admin/backups/policy", ("PUT",), "save_backup_policy", "starlette.responses.JSONResponse", None),
-    ("/api/admin/backups/lifecycle/plan", ("GET",), "plan_backup_grooming", "starlette.responses.JSONResponse", None),
-    ("/api/admin/backups/lifecycle/apply", ("POST",), "apply_backup_grooming", "starlette.responses.JSONResponse", None),
-    ("/api/admin/backups/targets/{target_id}/test", ("POST",), "test_backup_target", "starlette.responses.JSONResponse", None),
-    ("/api/admin/backups/{artifact_id}", ("GET",), "get_backup", "starlette.responses.JSONResponse", None),
-    ("/api/admin/backups/{artifact_id}/verify", ("POST",), "verify_backup", "starlette.responses.JSONResponse", None),
-    ("/api/admin/backups/{artifact_id}/preserve", ("POST",), "preserve_backup", "starlette.responses.JSONResponse", None),
-    ("/api/admin/backups/{artifact_id}/preserve", ("DELETE",), "unpreserve_backup", "starlette.responses.JSONResponse", None),
-    ("/api/admin/backups/{artifact_id}/download", ("GET",), "download_backup", "starlette.responses.JSONResponse", None),
-    ("/api/admin/backups/{artifact_id}/restore/inspect", ("POST",), "inspect_catalog_backup", "starlette.responses.JSONResponse", None),
-    ("/api/admin/backups/{artifact_id}/restore/import", ("POST",), "import_catalog_backup", "starlette.responses.JSONResponse", None),
-    ("/healthz", ("GET",), "healthz", "starlette.responses.JSONResponse", None),
-    ("/livez", ("GET",), "livez", "starlette.responses.JSONResponse", None),
+    ("/openapi.json", ("GET", "HEAD"), "openapi", None, None, "admin"),
+    ("/static", (), "static", None, None, "admin"),
+    ("/metrics", ("GET",), "prometheus_metrics_endpoint", "starlette.responses.JSONResponse", None, "public-read"),
+    ("/", ("GET",), "index", "starlette.responses.HTMLResponse", None, "admin"),
+    ("/api/admin/state", ("GET",), "get_admin_state", "starlette.responses.JSONResponse", None, "admin"),
+    ("/api/admin/runtime", ("GET",), "get_admin_runtime", "starlette.responses.JSONResponse", None, "admin"),
+    ("/api/admin/runtime-behavior", ("POST",), "update_runtime_behavior", "starlette.responses.JSONResponse", None, "admin-write"),
+    ("/api/admin/runtime/containers/{container_key}/stop", ("POST",), "stop_container", "starlette.responses.JSONResponse", None, "admin-write"),
+    ("/api/admin/runtime/containers/{container_key}/start", ("POST",), "start_container", "starlette.responses.JSONResponse", None, "admin-write"),
+    ("/api/admin/runtime/containers/{container_key}/restart", ("POST",), "restart_container", "starlette.responses.JSONResponse", None, "admin-write"),
+    ("/api/admin/backup/export", ("POST",), "export_backup", "starlette.responses.JSONResponse", None, "admin-write"),
+    ("/api/admin/debug/export", ("POST",), "export_debug_bundle", "starlette.responses.JSONResponse", None, "admin-write"),
+    ("/api/admin/backup/inspect", ("POST",), "inspect_backup", "starlette.responses.JSONResponse", None, "admin-write"),
+    ("/api/admin/backup/import", ("POST",), "import_backup", "starlette.responses.JSONResponse", None, "admin-write"),
+    ("/api/admin/esxi-host-prep/upload", ("POST",), "upload_esxi_host_prep_package", "starlette.responses.JSONResponse", None, "admin-write"),
+    ("/api/admin/esxi-host-prep/install", ("POST",), "install_esxi_host_prep_package", "starlette.responses.JSONResponse", None, "admin-write"),
+    ("/api/admin/ssh-keys", ("GET",), "list_ssh_keys", "starlette.responses.JSONResponse", None, "admin"),
+    ("/api/admin/ssh-keys/generate", ("POST",), "generate_ssh_key", "starlette.responses.JSONResponse", None, "admin-write"),
+    ("/api/admin/tls/inspect", ("POST",), "inspect_tls_certificate", "starlette.responses.JSONResponse", None, "admin-write"),
+    ("/api/admin/tls/import", ("POST",), "import_tls_bundle", "starlette.responses.JSONResponse", None, "admin-write"),
+    ("/api/admin/tls/trust-remote", ("POST",), "trust_remote_tls_certificate", "starlette.responses.JSONResponse", None, "admin-write"),
+    ("/api/admin/tls/saved-status", ("GET",), "saved_tls_bundle_status", "starlette.responses.JSONResponse", None, "admin"),
+    ("/api/admin/system-setup/quantastor-nodes", ("POST",), "discover_quantastor_nodes", "starlette.responses.JSONResponse", None, "admin-write"),
+    ("/api/admin/system-setup", ("POST",), "create_system", "starlette.responses.JSONResponse", None, "admin-write"),
+    ("/api/admin/system-setup/demo", ("POST",), "create_demo_system", "starlette.responses.JSONResponse", None, "admin-write"),
+    ("/api/admin/system-setup/{system_id}", ("DELETE",), "delete_system", "starlette.responses.JSONResponse", None, "admin-write"),
+    ("/api/admin/history/purge-orphaned", ("POST",), "purge_orphaned_history", "starlette.responses.JSONResponse", None, "admin-write"),
+    ("/api/admin/history/orphaned", ("GET",), "list_orphaned_history", "starlette.responses.JSONResponse", None, "admin"),
+    ("/api/admin/history/systems", ("GET",), "list_history_systems", "starlette.responses.JSONResponse", None, "admin"),
+    ("/api/admin/history/adopt-removed-system", ("POST",), "adopt_removed_system_history", "starlette.responses.JSONResponse", None, "admin-write"),
+    ("/api/admin/system-setup/bootstrap", ("POST",), "bootstrap_service_account", "starlette.responses.JSONResponse", None, "admin-write"),
+    ("/api/admin/system-setup/sudoers-preview", ("POST",), "preview_sudoers_file", "starlette.responses.JSONResponse", None, "admin-write"),
+    ("/api/admin/storage-views/candidates", ("GET",), "list_storage_view_candidates", "starlette.responses.JSONResponse", None, "admin"),
+    ("/api/admin/storage-views/live-enclosures", ("GET",), "list_storage_view_live_enclosures", "starlette.responses.JSONResponse", None, "admin"),
+    ("/api/admin/profiles", ("POST",), "save_profile", "starlette.responses.JSONResponse", None, "admin-write"),
+    ("/api/admin/profiles/{profile_id}", ("DELETE",), "delete_profile", "starlette.responses.JSONResponse", None, "admin-write"),
+    ("/api/admin/backups", ("GET",), "list_backups", "starlette.responses.JSONResponse", None, "admin"),
+    ("/api/admin/backups/run", ("POST",), "run_backup", "starlette.responses.JSONResponse", None, "admin-write"),
+    ("/api/admin/backups/policy", ("GET",), "get_backup_policy", "starlette.responses.JSONResponse", None, "admin"),
+    ("/api/admin/backups/policy", ("PUT",), "save_backup_policy", "starlette.responses.JSONResponse", None, "admin-write"),
+    ("/api/admin/backups/lifecycle/plan", ("GET",), "plan_backup_grooming", "starlette.responses.JSONResponse", None, "admin"),
+    ("/api/admin/backups/lifecycle/apply", ("POST",), "apply_backup_grooming", "starlette.responses.JSONResponse", None, "admin-write"),
+    ("/api/admin/backups/targets/{target_id}/test", ("POST",), "test_backup_target", "starlette.responses.JSONResponse", None, "admin-write"),
+    ("/api/admin/backups/{artifact_id}", ("GET",), "get_backup", "starlette.responses.JSONResponse", None, "admin"),
+    ("/api/admin/backups/{artifact_id}/verify", ("POST",), "verify_backup", "starlette.responses.JSONResponse", None, "admin-write"),
+    ("/api/admin/backups/{artifact_id}/preserve", ("POST",), "preserve_backup", "starlette.responses.JSONResponse", None, "admin-write"),
+    ("/api/admin/backups/{artifact_id}/preserve", ("DELETE",), "unpreserve_backup", "starlette.responses.JSONResponse", None, "admin-write"),
+    ("/api/admin/backups/{artifact_id}/download", ("GET",), "download_backup", "starlette.responses.JSONResponse", None, "admin"),
+    ("/api/admin/backups/{artifact_id}/restore/inspect", ("POST",), "inspect_catalog_backup", "starlette.responses.JSONResponse", None, "admin-write"),
+    ("/api/admin/backups/{artifact_id}/restore/import", ("POST",), "import_catalog_backup", "starlette.responses.JSONResponse", None, "admin-write"),
+    ("/healthz", ("GET",), "healthz", "starlette.responses.JSONResponse", None, "public-read"),
+    ("/livez", ("GET",), "livez", "starlette.responses.JSONResponse", None, "public-read"),
 ]
 
 
@@ -996,7 +1004,7 @@ class OpeningOrderRouteTests(unittest.IsolatedAsyncioTestCase):
 
 class RouteContractTests(unittest.TestCase):
     def test_main_route_matrix_is_frozen(self) -> None:
-        self.assertEqual(_route_matrix(app_main.create_app()), APP_ROUTE_MATRIX)
+        self.assertEqual(_route_matrix(app_main.create_app()), [row[:5] for row in APP_ROUTE_MATRIX])
 
     def test_build_router_keeps_route_order_and_mutation_authorization(self) -> None:
         # build_router is the one place that composes the main routes, including
@@ -1021,23 +1029,80 @@ class RouteContractTests(unittest.TestCase):
             for method in route.methods
             if route.dependencies
         }
-        mutation = (app_routes.require_read_ui_mutation_authorization,)
-        self.assertEqual(
-            dependencies,
-            {
-                ("POST", "/api/upgrade-notice/dismiss"): mutation,
-                ("GET", "/api/read-ui/auth/verify"): (app_routes.require_read_ui_basic_credentials,),
-                ("POST", "/api/sas-fabric/aliases"): mutation,
-                ("POST", "/api/slots/{slot}/led"): mutation,
-                ("POST", "/api/systems/{system_id}/disk-inventory-sync"): mutation,
-                ("GET", "/api/systems/{system_id}/disk-inventory-sync"): mutation,
-                ("POST", "/api/system-locator"): mutation,
-                ("POST", "/api/slots/{slot}/mapping"): mutation,
-                ("DELETE", "/api/slots/{slot}/mapping"): mutation,
-                ("POST", "/api/mappings/import"): mutation,
-                ("POST", "/api/history/refresh"): mutation,
-            },
+        self.assertEqual(dependencies, {
+            (method, path): UI_GUARDS[policy]
+            for path, methods, _, _, _, policy in APP_ROUTE_MATRIX if policy != "read"
+            for method in methods
+        })
+
+    def test_registered_routes_have_reviewed_guards(self) -> None:
+        from pydantic import SecretStr
+        from starlette.responses import Response
+        from starlette.routing import Mount, Route
+        from starlette.staticfiles import StaticFiles
+
+        from admin_service.config import AdminSettings
+        from app.config import AppConfig, Settings
+
+        # Debug also registers the framework documentation routes.
+        with patch.object(app_main, "get_settings", return_value=Settings(app=AppConfig(debug=True))):
+            ui = app_main.create_app()
+        settings = AdminSettings(
+            auth_mode="basic", auth_username="operator", auth_password=SecretStr(MARKER_ALPHA),
+            public_origin=ADMIN_TEST_PUBLIC_ORIGIN,
         )
+        with patch.object(admin_main, "get_admin_settings", return_value=settings):
+            admin = admin_main.create_app()
+        # Exercise real middleware without running a handler if its guard is missing.
+        admin.router.middleware_stack = Response(status_code=204)
+        for app, matrix in ((ui, APP_ROUTE_MATRIX), (admin, ADMIN_ROUTE_MATRIX)):
+            policies = {(row[0], row[1]): row[5] for row in matrix if len(row) == 6}
+            if app is ui:
+                for path in ("/docs", "/docs/oauth2-redirect", "/redoc"):
+                    policies[path, ("GET", "HEAD")] = "read"
+            for route in app.routes:
+                with self.subTest(service=app.title, route=route):
+                    if isinstance(route, Mount):
+                        self.assertIs(type(route.app), StaticFiles)
+                        methods = ()
+                    elif isinstance(route, Route):
+                        self.assertTrue(route.methods)
+                        methods = tuple(sorted(route.methods or ()))
+                    else:
+                        self.fail(f"unclassified route type: {type(route).__name__}")
+                    key = (route.path, methods)
+                    self.assertIn(key, policies, "registered route lacks an explicit auth classification")
+                    policy = policies.pop(key)
+                    if app is admin:
+                        self.assert_admin_guard(admin, route, methods, policy)
+                    else:
+                        calls = tuple(d.call for d in route.dependant.dependencies) if isinstance(route, APIRoute) else ()
+                        self.assertIn(policy, UI_GUARDS)
+                        self.assertEqual(calls, UI_GUARDS[policy])
+            self.assertFalse(policies, f"classified routes no longer registered: {sorted(policies)}")
+
+    def assert_admin_guard(self, admin, route, methods, policy):
+        self.assertIn(policy, {"admin", "admin-write", "public-read"})
+        params = {name: "1" for name in route.param_convertors}
+        path = str(route.url_path_for(route.name, **params))
+        credentials = basic_header("operator", MARKER_ALPHA)
+        for method in methods or ("GET", "HEAD"):  # StaticFiles serves both.
+            self.assertEqual(policy == "admin-write", method not in {"GET", "HEAD", "OPTIONS"})
+            status, headers, _ = asyncio.run(invoke_asgi(admin, path, method=method))
+            if policy == "public-read":
+                self.assertEqual(status, 204)
+            else:
+                self.assertEqual(status, 401)
+                self.assertEqual(headers.get("www-authenticate"), 'Basic realm="truenas-jbod-admin"')
+            if policy == "admin-write":
+                status, _, body = asyncio.run(invoke_asgi(
+                    admin, path, method=method, authorization=credentials, origin="null",
+                ))
+                self.assertEqual(status, 403)
+                self.assertIn("ADMIN_PUBLIC_ORIGIN", json.loads(body)["detail"])
+            if policy != "public-read":
+                allowed, _, _ = asyncio.run(invoke_asgi(admin, path, method=method, authorization=credentials))
+                self.assertEqual(allowed, 204)
 
     def test_inventory_route_maps_unknown_enclosure_to_bounded_404(self) -> None:
         service = MagicMock()
@@ -1502,7 +1567,7 @@ class RouteContractTests(unittest.TestCase):
         )
 
     def test_admin_route_matrix_is_frozen(self) -> None:
-        self.assertEqual(_route_matrix(admin_main.create_app()), ADMIN_ROUTE_MATRIX)
+        self.assertEqual(_route_matrix(admin_main.create_app()), [row[:5] for row in ADMIN_ROUTE_MATRIX])
 
     def test_critical_openapi_request_and_response_contracts_are_frozen(self) -> None:
         app_schema = app_main.create_app().openapi()
