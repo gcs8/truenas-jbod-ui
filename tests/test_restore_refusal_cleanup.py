@@ -356,6 +356,7 @@ class MalformedJournalDiscriminatorTests(_ImportRootCleanup):
 def _history_database(path: Path, timestamps: list[str]) -> Path:
     with sqlite3.connect(path) as connection:
         connection.executescript(SCHEMA)
+        HistoryStore._synchronize_table_counts(connection)
         for index, observed_at in enumerate(timestamps):
             connection.execute(
                 """

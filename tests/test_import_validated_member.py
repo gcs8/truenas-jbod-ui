@@ -409,6 +409,24 @@ class MemberChecksOnThePrivateCopyTests(_ImportRootCleanup):
         self._restore(member)
         self.assertEqual(_metric_rows(self.live), [(ORDINARY, 0, 30), (ORDINARY, 1, 31)])
 
+    def test_pre_counter_history_uses_validated_counts_at_initialization(self) -> None:
+        member = self.root / "old.sqlite3"
+        schema = Path(__file__).parent / "fixtures" / "history_released_schemas" / "v0.21.2.sql"
+        with closing(sqlite3.connect(member)) as connection:
+            connection.executescript(schema.read_text(encoding="utf-8"))
+            connection.execute(
+                "INSERT INTO metric_samples (observed_at, system_id, enclosure_key, slot, "
+                "slot_label, metric_name, value_integer) VALUES (?, 'system', 'enclosure', 0, 'slot', 'temp', 30)",
+                (ORDINARY,),
+            )
+            connection.commit()
+        with patch.object(HistoryStore, "_synchronize_table_counts", wraps=HistoryStore._synchronize_table_counts) as sync:
+            self._restore(member)
+        sync.assert_not_called()
+        with closing(sqlite3.connect(self.live)) as connection:
+            self.assertEqual(dict(connection.execute("SELECT table_name, row_count FROM history_table_counts")),
+                             {"slot_events": 0, "metric_samples": 1, "metric_rollups": 0})
+
     def test_member_whose_header_records_write_ahead_logging_is_installed(self) -> None:
         member = _history_database(self.root / "member.sqlite3", [ORDINARY, ORDINARY])
         with closing(sqlite3.connect(member)) as connection:
@@ -505,11 +523,12 @@ class PrivateCopySideFilesTests(_ImportRootCleanup):
         real_copy = HistoryStore._copy_validated_member
         real_gate = store_module.require_restorable_schema_version
 
-        def copy_then_plant(source: Path, target_descriptor: int, *args: Any) -> None:
-            real_copy(source, target_descriptor, *args)
+        def copy_then_plant(source: Path, target_descriptor: int, *args: Any):
+            seeds = real_copy(source, target_descriptor, *args)
             self.private.append(Path(os.readlink(f"/proc/self/fd/{target_descriptor}")))
             if after_copy is not None:
                 self._plant(self.private[0], after_copy)
+            return seeds
 
         def plant_then_gate(version: int) -> None:
             if after_open is not None and self.private and not self.planted:
@@ -544,7 +563,7 @@ class PrivateCopySideFilesTests(_ImportRootCleanup):
 
     def test_write_ahead_log_after_the_side_file_check_is_refused(self) -> None:
         # The log appears once the side-file check has passed, before SQLite's
-        # first read: SQLite then reports write-ahead logging, which refuses.
+        # first read: the second side-file check must refuse it.
         real_check = getattr(HistoryStore, "_refuse_private_copy_side_files", None)
 
         def check_then_plant(private: Path) -> None:
@@ -563,14 +582,12 @@ class PrivateCopySideFilesTests(_ImportRootCleanup):
         ):
             self._import()
         self._assert_refused_unchanged(refused, "-wal")
-        # The refusal comes from SQLite's journal-mode report, not from the
-        # later side-file recheck.
-        self.assertIn("SQLite opened the private copy", str(refused.exception))
+        self.assertIn("-wal", str(refused.exception))
 
     def test_rollback_journal_after_the_side_file_check_is_refused(self) -> None:
         # A hot journal appears once the side-file check has passed, before
-        # SQLite's first read: SQLite replays it at that read and reports
-        # rollback journaling, so the journal left beside the copy refuses.
+        # SQLite's first read: the immutable reader ignores its bytes and
+        # the second side-file check refuses the import.
         real_check = HistoryStore._refuse_private_copy_side_files
 
         def check_then_plant(private: Path) -> None:
@@ -667,7 +684,7 @@ class SegmentedImportInstallsTheValidatedMembersTests(_ImportRootCleanup):
         other_segment = next(
             path for path in sorted(self.other_segments.rglob("*.sqlite3"))
         )
-        SystemBackupService._validate_history_member(other_segment)
+        SystemBackupService._validate_history_member(other_segment, check_counts=False)
         with open(staged, "r+b") as handle:
             handle.write(other_segment.read_bytes())
             handle.truncate()
@@ -737,8 +754,10 @@ class MemberValidationReadsOneFileTests(_ImportRootCleanup):
         member = _history_database(self.root / "member.sqlite3", [ORDINARY, ORDINARY])
         content = member.read_bytes()
         expected = (len(content), hashlib.sha256(content).hexdigest())
-        self.assertEqual(tuple(SystemBackupService._validate_history_member(member)), expected)
-        self.assertEqual(tuple(SystemBackupService._validate_history_member(content)), expected)
+        for candidate in (member, content):
+            validated = SystemBackupService._validate_history_member(candidate)
+            self.assertEqual((validated.size_bytes, validated.sha256), expected)
+            self.assertEqual(validated.import_seeds, ())
 
 
 if __name__ == "__main__":

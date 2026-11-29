@@ -52,6 +52,7 @@ FUTURE_SCHEMA_VERSION = CURRENT_SCHEMA_VERSION + 1
 def _write_history_database(path: Path, marker: str, user_version: int) -> None:
     with closing(sqlite3.connect(path)) as connection:
         connection.executescript(SCHEMA)
+        HistoryStore._synchronize_table_counts(connection)
         connection.execute("CREATE TABLE restore_marker (value TEXT)")
         connection.execute("INSERT INTO restore_marker VALUES (?)", (marker,))
         connection.execute(f"PRAGMA user_version = {int(user_version)}")
