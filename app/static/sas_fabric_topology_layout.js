@@ -1975,7 +1975,7 @@ function renderTransportNote(model) {
       + `<ul class="fabric-topology-adds-list">${note.measured.map((text) => item(text, "measured")).join("")}${note.open.map((text) => item(text, "open")).join("")}</ul></section>`;
   }
 
-function renderChecks(model) {
+function renderChecks(model, openEvidencePanels) {
     if (!model.checks.length) return "";
     const words = { pass: "PASS", critical: "CRITICAL", warning: "WARNING", not_read: "NOT READ" };
     const count = (status) => model.checks.filter((check) => check.status === status).length;
@@ -1984,7 +1984,7 @@ function renderChecks(model) {
       const groups = check.disclosures || [];
       const hidden = new Set(groups.flatMap((group) => group.indexes));
       return check.lines.map((line, i) => hidden.has(i) ? "" : lineHtml(line)).join("")
-        + groups.map(({ indexes, summary }) => `<details data-topology-unread><summary>${context.escapeHtml(summary)}</summary>`
+        + groups.map(({ indexes, summary, key }) => `<details data-topology-unread data-fabric-evidence-key="${context.escapeHtml(key)}"${openEvidencePanels?.has(key) ? " open" : ""}><summary>${context.escapeHtml(summary)}</summary>`
           + indexes.map((i) => lineHtml(check.lines[i])).join("") + "</details>").join("");
     };
     const finding = (check) => check.status === "critical" || check.status === "warning";
@@ -2066,7 +2066,7 @@ function renderTopology(model, view = {}) {
     return `<div class="fabric-topology" data-topology-kind="${context.escapeHtml(model.kind)}">`
       + `<div class="fabric-topology-parts" aria-label="Part status">${parts}</div>`
       + `<div class="fabric-topology-legend" aria-label="Legend">${legend}${order}</div>`
-      + renderChecks(model)
+      + renderChecks(model, view.openEvidencePanels)
       + renderTransportNote(model)
       + notices
       // Shown while something is pinned or searched for: the same as Esc.

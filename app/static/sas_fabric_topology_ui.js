@@ -260,7 +260,10 @@ function wiringChecks(model, fabric) {
           return item.line;
         });
         const disclosures = [...groups.values()].filter((group) => group.indexes.length > 1)
-          .map(({ subjects, noun, reason, indexes }) => ({ summary: `Not read for ${context.plural(subjects.size, noun)}: ${reason}`, indexes }));
+          .map(({ subjects, noun, reason, indexes }) => ({
+            key: `topology-${encodeURIComponent(JSON.stringify([model.scope, id, noun, reason]))}`,
+            summary: `Not read for ${context.plural(subjects.size, noun)}: ${reason}`, indexes,
+          }));
         model.checks.push({ id: index ? `${id}:${status}` : id, title, status, lines, disclosures, notes: index === parts.length - 1 ? notes : [] });
       });
       if (!parts.length) model.checks.push({ id, title, status: "pass", lines: [pass], notes });
@@ -2023,7 +2026,7 @@ function render(fabric, options = {}) {
       const label = live.input.labels?.[0];
       if (label) label.textContent = help.label;
     }
-    return context.renderTopology(model, { pin: live.pin, query: live.query, fit: live.fit });
+    return context.renderTopology(model, { pin: live.pin, query: live.query, fit: live.fit, openEvidencePanels: options.openEvidencePanels });
   }
 
 function firstViewLeft(model, width) {

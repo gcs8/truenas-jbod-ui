@@ -799,7 +799,7 @@ test("wiring checks disclose repeated reasons by subject, after individual findi
   const panel = T.renderTopology(built).match(/<section [^>]*aria-label="Wiring checks"[\s\S]*?<\/section>/)[0];
   for (const [id, count, unit] of [["lanes", 2, "cables"], ["cable-errors:not_read", 12, "PHYs"]]) {
     const row = panel.split(`data-topology-check="${id}"`)[1]?.split("</li>")[0] || "";
-    const groups = [...row.matchAll(/<details data-topology-unread><summary>([^<]+)<\/summary>([\s\S]*?)<\/details>/g)];
+    const groups = [...row.matchAll(/<details data-topology-unread data-fabric-evidence-key="[^"]+"><summary>([^<]+)<\/summary>([\s\S]*?)<\/details>/g)];
     assert.equal(groups.length, 2, `${id}: a closed disclosure for each missing list`);
     for (const [index, list] of ["device", "enclosure"].entries()) {
       const group = groups.find(([, title]) => title.includes(`${list} list`));
@@ -810,10 +810,44 @@ test("wiring checks disclose repeated reasons by subject, after individual findi
       assert.doesNotMatch(details, new RegExp(`mpr${1 - index}&#39;s`));
     }
   }
-  const before = panel.slice(0, panel.indexOf("<details data-topology-unread>"));
+  const before = panel.slice(0, panel.indexOf("<details data-topology-unread"));
   assert.match(before, /is-critical[^]*101 invalid dword/);
   assert.match(before, /is-warning[^]*: 1 invalid dword/);
   assert.match(before, /6 passive, 1 fail, 1 missing/);
+});
+
+test("a singleton unread reason stays visible outside any disclosure", () => {
+  const { fabric, snapshot } = structuredClone(cases.core_cascade);
+  fabric.links.find((link) => link.kind === "controller-expander").reported_lanes = null;
+  const html = H.loadTopology().render(fabric, { inventory: snapshot });
+  const lanes = html.split('data-topology-check="lanes"')[1]?.split("</li>")[0] || "";
+  const visible = lanes.replace(/<details\b[^>]*>[\s\S]*?<\/details>/g, "");
+  assert.match(visible, /class="fabric-topology-check-line">[^<]+: lanes not reported<\/div>/);
+});
+
+test("an unread disclosure stays open across a Topology redraw until the operator closes it", () => {
+  const dom = fakeDom();
+  const T = H.loadTopology({ document: dom.document });
+  const { fabric, snapshot } = structuredClone(cases.core_cascade);
+  fabric.controllers[0].mpr_lists.devices = "not_read";
+  const { page, elements, sandbox } = loadFullPage(T, dom.document, fabric, snapshot);
+  const panel = elements.get("fabric-map-panel");
+  const groups = () => [...panel.innerHTML.matchAll(/<details (data-topology-unread\b[^>]*)><summary>([^<]+)<\/summary>/g)];
+  const openTitles = () => groups().filter(([, attrs]) => /\sopen\b/.test(attrs)).map(([, , title]) => title);
+  assert.ok(groups().length > 1);
+  assert.deepEqual(openTitles(), []);
+  const [, attrs, title] = groups()[0];
+  const key = /data-fabric-evidence-key="([^"]+)"/.exec(attrs)?.[1];
+  const details = Object.assign(new sandbox.HTMLDetailsElement(), { dataset: { fabricEvidenceKey: key },
+    matches: (selector) => Boolean(key) && selector === "[data-fabric-evidence-key]", open: true });
+  const toggle = dom.documentHandlers.find((event) => event.name === "toggle").handler;
+  toggle({ target: details });
+  page.render();
+  assert.deepEqual(openTitles(), [title]);
+  details.open = false;
+  toggle({ target: details });
+  page.render();
+  assert.deepEqual(openTitles(), []);
 });
 
 test("the expander error-log time uses the Last updated format and keeps its source", () => {
