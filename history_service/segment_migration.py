@@ -20,6 +20,7 @@ from history_service.segment_catalog import (
     SEGMENT_ID_PATTERN,
     describe_names,
     path_entry_exists,
+    publication_link,
     scan_folder,
 )
 from history_service.segment_reader import SegmentedHistoryReader
@@ -1060,11 +1061,25 @@ def _recover_pending_migration_locked(
     pending_path = segments_directory / MIGRATION_PENDING_MARKER
     source_metadata = _require_regular_source(source)
     _require_source_owner(source_metadata)
+    catalog_link = (
+        publication_link(catalog_path, prefix=".catalog-", invalid="Segmented history catalog link set is invalid.")
+        if path_entry_exists(catalog_path) else None
+    )
     if not path_entry_exists(pending_path):
         _raise_for_unreferenced_segment_temporaries(
             segments_directory,
             label="Segmented history recovery",
         )
+        if catalog_link is not None:
+            # Earlier recovery could clear the marker without finishing the publication.
+            _load_rollback_catalog(catalog_path, source)
+            if apply:
+                catalog_link.finish(catalog_path)
+            return {
+                "apply": apply,
+                "recovery_state": "published-catalog-finalized" if apply else "published-catalog-ready-to-finalize",
+                "catalog_path": str(catalog_path),
+            }
         if path_entry_exists(catalog_path) or not path_entry_exists(rollback_path):
             raise ValueError("Segmented history migration recovery is not pending.")
         rollback_path = SegmentedHistoryReader._require_regular_file(
@@ -1183,6 +1198,8 @@ def _recover_pending_migration_locked(
                 "catalog_path": str(catalog_path),
                 "detail": "Dry run only. Pass --apply to finalize the published catalog.",
             }
+        if catalog_link is not None:
+            catalog_link.finish(catalog_path)
         _clear_pending_marker(pending_path)
         return {
             "apply": True,

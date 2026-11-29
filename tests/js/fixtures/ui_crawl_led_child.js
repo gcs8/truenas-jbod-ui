@@ -26,7 +26,7 @@ const { startLedSupervisor } = require(path.join(root, "qa/ui-crawl/led-supervis
 const [origin, ledgerPath, outDir, mode = "hang", blockMs = "8000"] = process.argv.slice(2);
 const leaseMs = 1500;
 const ledger = new LedLedger(ledgerPath, { leaseMs });
-const guards = createExitGuards({ ledger, outDir, sweepOptions: { verifyMs: 3000, pollMs: 200 } }).install();
+const guards = createExitGuards({ ledger, outDir, sweepOptions: { verifyMs: 3000, pollMs: 200, settleMs: 800 } }).install();
 
 (async () => {
   // Like the CLI: a startup sweep on the (empty) ledger runs first. Cleanup at
@@ -43,8 +43,10 @@ const guards = createExitGuards({ ledger, outDir, sweepOptions: { verifyMs: 3000
     },
   });
   const url = `${origin}/api/slots/5/led?system_id=sys-a&enclosure_id=enc-1`;
-  ledger.arm(armedEntry(url, "main.led"));
-  await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "IDENTIFY" }) });
+  const lease = ledger.arm(armedEntry(url, "main.led"));
+  const response = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "IDENTIFY" }) });
+  if (!response.ok || !(await response.json()).identify_active) throw new Error("fixture identify not acknowledged");
+  ledger.update({ requestId: lease.requestId }, { pending: false });
   process.stdout.write("ARMED\n");
   if (mode === "block") {
     // Let the test read ARMED, then never yield for blockMs.

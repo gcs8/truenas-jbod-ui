@@ -605,8 +605,7 @@ class Crawler {
         record.status = outcome.status;
         Object.assign(record, { outcome });
         if (state.safety !== "read" && state.safety !== "forbidden" || outcome.status === "previewed" || outcome.status === "preview-failed") this.actuations.push({ target: target.label, ...outcome, dialogs: driver.dialogTexts });
-        // #1117: a light that read back off leaves the ledger; anything else stays for the out-of-band sweep.
-        if (state.safety === "led" && outcome.verified && this.ledger) this.ledger.disarm({ state: state.id });
+        // Only the out-of-band settled readback may release an identify lease.
         if (this.auditSpecs && outcome.status === "done") record.rendered = await this.page.evaluate(renderedKeys, this.auditSpecs).catch(() => []);
         if (outcome.status === "revert-failed") record.findings.push({ type: "revert-failed", severity: "error", text: outcome.error });
         if (driver.downloads.length) record.downloads = driver.downloads.map((file) => path.relative(this.outDir, file));

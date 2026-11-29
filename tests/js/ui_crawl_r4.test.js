@@ -63,19 +63,20 @@ function pidAlive(pid) {
   }
 }
 
-function fakeAppliance() {
+function fakeAppliance({ holdIdentify = null } = {}) {
   const seen = [];
   const lit = new Set();
   const server = http.createServer((request, response) => {
     let body = "";
     request.on("data", (chunk) => { body += chunk; });
-    request.on("end", () => {
+    request.on("end", async () => {
       const url = new URL(request.url, "http://127.0.0.1");
       seen.push({ at: performance.now(), line: `${request.method} ${url.pathname}${url.search} ${body}` });
       const led = /^\/api\/slots\/(\d+)\/led$/.exec(url.pathname);
       response.setHeader("Content-Type", "application/json");
       if (led && request.method === "POST") {
         const action = JSON.parse(body || "{}").action;
+        if (action === "IDENTIFY" && holdIdentify) await holdIdentify;
         if (action === "IDENTIFY") lit.add(led[1]);
         else lit.delete(led[1]);
         return response.end(JSON.stringify({ ok: true, identify_active: action === "IDENTIFY" }));
@@ -121,6 +122,26 @@ function shiftLeaseWallFields(file, ms) {
 }
 
 const CLEAR_LINE = /^POST \/api\/slots\/5\/led\?system_id=sys-a&enclosure_id=enc-1 \{"action":"CLEAR"\}/;
+
+test("#1131 killing the crawler before the reply leaves its watchdog covering a late identify", async () => {
+  const held = Promise.withResolvers();
+  const appliance = await fakeAppliance({ holdIdentify: held.promise });
+  const run = startChild(appliance, tmpDir("late"));
+  try {
+    await waitFor(() => appliance.seen.some(({ line }) => line.includes('"IDENTIFY"')), () => "identify never arrived");
+    run.child.kill("SIGKILL");
+    await run.exited;
+    await waitFor(() => appliance.seen.filter(({ line }) => line.startsWith("GET /api/inventory")).length >= 2, () => "no post-settle watchdog read");
+    const before = appliance.seen.length;
+    held.resolve();
+    await waitFor(() => appliance.seen.slice(before).some(({ line }) => CLEAR_LINE.test(line)) || !JSON.parse(fs.readFileSync(run.ledger)).armed.length,
+      () => "watchdog did not reconcile the late identify");
+    assert.equal(JSON.parse(fs.readFileSync(run.ledger)).armed.length, 1, "a dead client cannot acknowledge its request");
+    assert.equal(appliance.lit.has("5"), false, "watchdog cleared the delayed effect");
+  } finally {
+    held.resolve();
+  }
+});
 
 // ------------------------------------------------ #1117 monotonic lease ----
 

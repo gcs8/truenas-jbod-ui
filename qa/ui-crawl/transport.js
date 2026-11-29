@@ -91,16 +91,29 @@ async function installRoutes(context, { guard, origins, fixture = null, local = 
         (stats.applianceLoads = stats.applianceLoads || []).push(`${method} ${url.pathname}${url.search}`);
         if (cache) cache.clear();
       }
+      let lease;
       if (WRITE_CLASSES.has(verdict.cls)) {
-        // #1117: the exact light is leased durably, with a live watchdog
-        // behind it, before IDENTIFY leaves; if that fails it never leaves.
-        if (verdict.cls === "led" && /"action"\s*:\s*"IDENTIFY"/.test(body || "")) {
-          // (A synthetic fixture answers it in-process; nothing physical exists.)
-          if (ledger) ledger.arm(armedEntry(url.href, verdict.state));
-          else if (!fixture) throw new Error("IDENTIFY without an LED ledger and watchdog is refused");
+        if (verdict.cls === "led" && !fixture) {
+          if (!ledger) throw new Error("LED request without an LED ledger and watchdog is refused");
+          lease = ledger.arm(armedEntry(url.href, verdict.state), JSON.parse(body).action);
         }
         stats.writes.push(`${method} ${url.pathname}${url.search}`);
         if (cache) cache.clear();
+      }
+      if (lease) {
+        // Handoff to the browser is not an acknowledgement. Record the application's
+        // reply before the browser can send its next action. Never replay or redirect.
+        const response = await route.fetch({ maxRedirects: 0, maxRetries: 0, timeout: 60_000 });
+        try {
+          const ack = response.ok() && await response.json();
+          if (ack?.ok !== true || String(ack.slot) !== lease.slot || ack.requested_active !== (lease.action === "IDENTIFY")) {
+            throw new Error("LED request not acknowledged; lease retained");
+          }
+          ledger.update({ requestId: lease.requestId }, { pending: false });
+          return await route.fulfill({ response });
+        } finally {
+          await response.dispose();
+        }
       }
       const info = { method, url, service: serviceFor(url), body: request.postData() };
       if (fixture) return fixture(route, info);
