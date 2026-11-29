@@ -934,7 +934,7 @@ def _storcli_drives_reply(*blocks: dict[str, Any]) -> str:
 
 
 class StorcliPerDriveCensusTests(unittest.TestCase):
-    """A successful reply in the per-drive form is a whole census, as the table form is.
+    """A consistent per-drive reply can establish absence, as the table form can.
 
     Through the real SSH parser, the ESXi correlation, the SES storage-view
     runtime and the Storage Fabric builder.
@@ -986,6 +986,49 @@ class StorcliPerDriveCensusTests(unittest.TestCase):
         self.assertEqual(result["bays"], [(0, "present", "SANITIZED-C0-S0"), (1, "empty", None)])
         # The storage view shows the bay as read and empty (`Empty`), not unknown.
         self.assertEqual(result["runtime"], [(0, True, True), (1, False, True)])
+        self.assertEqual(result["fabric"], [True, False])
+
+    def test_unlisted_bay_depends_on_matching_controller_coverage(self) -> None:
+        listing = STORCLI_LIST.format(controller=0)
+        one = _storcli_block([_storcli_drive(0)], form="per-drive")
+        summary = _storcli_block([])
+        for label, evidence, in_listing, known in (
+            ("reported two, read one", {"Physical Drives": 2}, True, False),
+            ("controller reported two", {"Physical Drives": 2}, False, False),
+            ("another listed slot", {"PD LIST": [_storcli_drive(1)]}, False, False),
+            ("omitted enclosure", {"Enclosure LIST": [{"EID": 14, "PD": 1}]}, False, False),
+            ("incomplete enclosure list", {"Enclosures": 2, "Enclosure LIST": [{"EID": 13, "PD": 1}]}, False, False),
+            ("no attached enclosure", {"Physical Drives": 1, "Enclosures": 0}, False, True),
+            ("matching controller", {"Physical Drives": 1, "PD LIST": [_storcli_drive(0)], "Enclosures": 2,
+                                     "Enclosure LIST": [{"EID": 13, "PD": 1}, {"EID": 14, "PD": 0}]}, False, True),
+        ):
+            with self.subTest(label):
+                drive_block = {**one, "Response Data": one["Response Data"] | (evidence if in_listing else {})}
+                outputs = {listing: _storcli_drives_reply(drive_block)}
+                if not in_listing:
+                    summary["Response Data"] = evidence
+                    outputs["storcli /c0 show all J"] = _storcli_drives_reply(summary)
+                result = self.read(outputs)
+                self.assertEqual(result["bays"], [(0, "present", "SANITIZED-C0-S0"),
+                                                  (1, "empty" if known else "unknown", None)])
+                self.assertEqual(result["runtime"], [(0, True, True), (1, False, known)])
+                self.assertEqual(result["fabric"], [True, False if known else "unknown"])
+                self.assertEqual(list(result["census"].values()), [known])
+
+    def test_all_controllers_are_matched_by_id_not_by_block_order(self) -> None:
+        listing = "storcli /call/eall/sall show all J"
+        first = _storcli_block([_storcli_drive(0)])
+        second = _storcli_block([_storcli_drive(1, controller=1)], controller=1)
+        summary = "storcli /call show all J"
+        for blocks, complete in (([first, second], True), ([first], False), ([first, first], False)):
+            with self.subTest(complete=complete, blocks=len(blocks)):
+                result = self.read({summary: _storcli_drives_reply(second, first),
+                                    listing: _storcli_drives_reply(*blocks)}, controllers=())
+                self.assertEqual(result["census"], {listing: complete})
+        # The other controller's summary cannot contradict a controller-specific listing.
+        second["Response Data"] = {"Physical Drives": 2}
+        result = self.read({summary: _storcli_drives_reply(second, first),
+                            STORCLI_LIST.format(controller=0): _storcli_drives_reply(first)})
         self.assertEqual(result["fabric"], [True, False])
 
     def test_a_per_drive_reply_with_two_drives_keeps_both(self) -> None:
