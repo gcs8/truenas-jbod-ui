@@ -16,12 +16,12 @@
     {
       "rule": "dangerous-triggers",
       "path": ".github/workflows/pr-labels.yml",
-      "line": 12,
+      "line": 7,
       "column": 3,
       "severity": "High",
       "confidence": "Medium",
-      "source_sha256": "d0c036a2f2f3f07c8c1fd71c3ef7b189dec5314f0c5d035a83342103cfc09e63",
-      "reason": "The labeler intentionally uses pull_request_target for its label-write token. It only reads the event title and number through environment variables, derives fixed label names, and calls the GitHub labels API. It never checks out or executes pull-request code. The whole workflow hash binds that safety argument, including every step, not just the trigger."
+      "source_sha256": "8150fa236fbe0f8d22a557beebc64618f8594c5e49cd6b392aeb79e4ea1eb80c",
+      "reason": "The existing title step uses fixed label names. Approval reads a live label and runs only the helper extracted from the workflow revision against a bare object store, with no candidate checkout, import or credential in the comparison step."
     },
     {
       "rule": "template-injection",

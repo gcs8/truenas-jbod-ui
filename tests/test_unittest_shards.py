@@ -638,39 +638,15 @@ class CIShardContractTests(unittest.TestCase):
 
     def test_removed_tests_fail_pull_requests_unless_labelled_and_only_report_on_main(self) -> None:
         gate = self.workflow["jobs"]["python-source"]
-        self.assertEqual(gate["permissions"], {"contents": "read", "pull-requests": "read"})
-        approval = next(s for s in gate["steps"] if s.get("id") == "removal-approval")
-        compare = next(s for s in gate["steps"] if "run_test_shard.py compare" in str(s.get("run") or ""))
+        self.assertNotIn("removal-approval", [s.get("id") for s in gate["steps"]],
+                         "candidate discovery must not decide test-removal approval")
         steps = gate["steps"]
-
-        # The token is used before any pull-request code (checkout, installs,
-        # test imports) has run on the runner, so test code cannot shim `gh`.
-        # A pull request can still edit this workflow; the check guards
-        # against unnoticed removal, not against an edit that disables it.
-        self.assertIs(steps[0], approval)
-        self.assertLess(steps.index(approval), steps.index(compare))
-        self.assertEqual(approval["if"], "github.event_name == 'pull_request'")
-        self.assertIn('index("tests-removed-ok")', approval["run"])
-        self.assertIn('test "$approved" = true || test "$approved" = false', approval["run"])
-        self.assertEqual(
-            compare["if"],
-            "github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')",
-        )
-        self.assertEqual(compare["continue-on-error"], "${{ github.event_name != 'pull_request' }}")
-        self.assertIn("github.event.pull_request.base.sha", compare["env"]["BASE_SHA"])
-        self.assertEqual(
-            compare["env"]["REMOVALS_APPROVED"], "${{ steps.removal-approval.outputs.approved == 'true' }}"
-        )
-        # The token is confined to the label read; the steps that import test code never see it.
-        for step in steps:
-            if step is not approval:
-                self.assertNotIn("GH_TOKEN", step.get("env", {}), step.get("name"))
-        script = compare["run"]
-        self.assertIn('git worktree add --detach "$base_dir" "$BASE_SHA"', script)
-        self.assertIn('-I "$GITHUB_WORKSPACE/scripts/run_test_shard.py" discover', script)
-        self.assertIn('--root "$base_dir"', script)
-        self.assertIn("approval=(--removals-approved)", script)
-        self.assertIn('--candidate "$RUNNER_TEMP/test-identities/candidate.json"', script)
+        compare = next(s for s in steps if "run_test_shard.py compare" in str(s.get("run") or ""))
+        self.assertIs(compare["continue-on-error"], True)
+        self.assertIn("git rev-parse HEAD^1", compare["run"])
+        self.assertIn("github.event.before", compare["env"]["BEFORE_SHA"])
+        self.assertEqual(gate["permissions"], {"contents": "read"})
+        self.assertTrue(all("GH_TOKEN" not in step.get("env", {}) for step in steps))
         upload = next(s for s in steps if s.get("name") == "Upload test identities")
         self.assertEqual(upload["if"], "always()")
         self.assertIn("${{ github.run_attempt }}", upload["with"]["name"])

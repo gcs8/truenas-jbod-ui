@@ -676,19 +676,25 @@ that ran without being discovered. Method- and class-level skips still count as
 completed; a `setUpClass` skip that stops tests from starting does not. Adding a
 test needs no count file and no regeneration step.
 
-On pull requests the gate also discovers the identities of the base commit (in a
-separate worktree, with this checkout kept off the import path) and runs
-`run_test_shard.py compare`. A test present at the base and gone from the pull
-request, including a rename or a deletion paired with an addition, fails the check
-and is listed in the job summary. If the removal is intended, a maintainer applies
-the `tests-removed-ok` label and reruns the `Python compile and unittest` jobs; the
-label is read live. Pushes to `main` run the same comparison but only report. The
-comparison is a guard against unnoticed removal, not a trust boundary: it runs in
-the pull request's own workflow with the pull request's `run_test_shard.py` and
-test code, so a pull request that edits `.github/workflows/ci.yml`,
-`scripts/run_test_shard.py` or the test code discovery imports can switch it off.
-Review such an edit with the same attention as a test removal. Every
-`tests/test_*.py` module must sit in exactly one shard; `run` refuses to start
+On pull requests, the base-owned `Apply type label from title` job also checks
+for test removals. Its title step still runs only on title-related events. It
+reads the synthetic merge as Git objects, checks the second parent against the
+event head and compares with the first parent. It never runs candidate code.
+Removing or renaming a declared test requires the live `tests-removed-ok` label.
+An edit to discovery structure that the static check cannot prove preserves
+identities, such as changing a test base class, import or loading hook, also
+needs the label. A recognized dynamic discovery hook can depend on data outside
+its module, so it needs review even when the module itself is unchanged. This
+is a check on test declarations, not on what test bodies assert. Read the job
+log before applying the label. Adding or removing the
+label reruns the check; it does not waive shard completeness. The original
+dynamic comparison remains diagnostic on pull requests and pushes to main.
+
+Require `Apply type label from title` in branch protection before relying on
+this policy. Check the run belongs to the base workflow and the current head,
+not merely that a status has that name. After installing the base workflow,
+obtain a new run for each open pull request; the old labeler did not check tests.
+Every `tests/test_*.py` module must sit in exactly one shard; `run` refuses to start
 otherwise and `tests.test_unittest_shards` asserts the same partition. Report-only
 coverage runs on the 3.14 shards with coverage's `sys.monitoring` core and is
 combined in the 3.14 gate. Coverage is report-only. CodeQL is report-only until
@@ -716,8 +722,7 @@ runs no test, a run that reports no test count, and any failure from test or
 harness code (a fixture, a hook, an exception a test's own code throws), even
 beside an assertion that failed, fail it.
 Publish workflows are release gates,
-not ordinary pull-request checks. `PR type labels` is a labelling helper, not a
-check. If a check name changes, update branch protection and this list together
+not ordinary pull-request checks. If a check name changes, update branch protection and this list together
 after the new workflow has run successfully.
 
 ## High-Risk File Rules
@@ -819,8 +824,7 @@ that comment yet; the table below is the authoritative list either way.
 | A change an operator could notice | One new `changelog.d/<N>.<section>.md` fragment named for the pull request number, not an edit to `CHANGELOG.md` | The `Changelog entry` gate requires an added fragment; `scripts/changelog_fragments.py collect` writes `CHANGELOG.md` at release time, so pull requests never conflict there |
 | A new `tests/test_*.py` module | `WINDOWS_PORTABLE_TEST_MODULES` or `WINDOWS_EXCLUSIONS` in `scripts/dev_check.py`, and one shard tuple in `SHARDS` in `scripts/run_test_shard.py` (keep it sorted) | `tests.test_dev_check` fails on an unclassified module; the shard runner rejects a module outside every shard |
 | An added or generated Python unittest | Nothing else. There is no count file to update | The required gate discovers every test identity on the checked-out commit and fails unless each one completed exactly once across the shards |
-| A removed or renamed Python unittest | The `tests-removed-ok` label on the pull request, applied by a maintainer after reading the removal list in the `Python compile and unittest` job summary | The gate compares the pull request's test identities with its base and fails on any that disappeared, including a deletion paired with an addition that keeps the count the same. The label acknowledges the listed removals; it does not waive the completeness check |
-| `.github/workflows/ci.yml` gate steps, `scripts/run_test_shard.py`, or how test modules load | The same reviewer attention as a test removal | The removal check runs from these files as the pull request has them, so an edit to them can switch it off; it guards against unnoticed removal, not against a change that disables it |
+| A removed or renamed Python unittest or a change to test discovery structure that cannot be proved safe statically | The `tests-removed-ok` label, applied by a maintainer after reading the trusted metadata job's removal report | That job uses the base workflow and never imports candidate tests. Shard completeness is still required independently |
 | Serial numbers, WWNs, hostnames or addresses in any tracked text, including tests and fixtures | Use the synthetic forms the privacy scan accepts (`SANITIZED-` serials, `host.example.test`-style hosts, `192.0.2.x` addresses) or add a reviewed exception in `tests/public_text_privacy_exceptions.json` with a reason | `tests.test_public_doc_privacy` pins every finding by file, category and value hash |
 | A wiki page added or removed | The page count in `scripts/check_public_docs.py`, the page set in `tests/test_public_docs_contract.py`, and `wiki/_Sidebar.md` (the inventory under `docs/archive/` is a historical baseline and is not updated) | `check_public_docs.py` and the docs contract test count and enumerate pages |
 | `.env.example` comment wording that a test quotes (for example the `latest remains the compatibility default` sentence) | The quoting test in `tests/test_ghcr_release_contract.py`, or keep the sentence | The test pins the sentence |

@@ -105,6 +105,60 @@ def _rewrite(path: Path, **changes) -> None:
     path.write_text(json.dumps(payload), encoding="utf-8")
 
 
+class TrustedAdmissionTests(unittest.TestCase):
+    def test_base_policy_reads_git_objects_without_importing_the_candidate(self) -> None:
+        from tests.test_changelog_fragments import ScratchRepository, _git
+
+        workflow = (ROOT / ".github/workflows/pr-labels.yml").read_text()
+        self.assertIn("Check test removal", workflow, "no base-owned test-removal decision")
+        policy = ROOT / ".github/scripts/test_removal.py"
+        with tempfile.TemporaryDirectory() as raw:
+            repo = ScratchRepository(Path(raw))
+            original = ONE_TEST + "\nclass Child(A):\n    pass\n"
+            path = "tests/test_sample.py"
+            repo.write(path, original)
+            repo.write("tests/test_other.py", _two_tests("before_base_rename"))
+            repo.commit("original tests")
+            fork = repo.head()
+            repo.write("tests/test_other.py", _two_tests("base_only"))
+            repo.commit("new base tests")
+            base = repo.head()
+            for name, source, reason in (
+                ("retained-hook", original, "dynamic test discovery"),
+                ("addition", original.replace("class Child", "    def test_new(self): pass\n\nclass Child"), None),
+                ("deletion", None, "A.test_x"),
+                ("rename", original.replace("test_x", "test_y"), "A.test_x"),
+                ("inheritance", original.replace("Child(A)", "Child(object)"), "discovery structure"),
+                ("hook", original + "\ndef load_tests(loader, tests, pattern):\n    return tests\n", "discovery structure"),
+                ("not-imported", original + "\nraise AssertionError('must not import')\n", "discovery structure"),
+            ):
+                with self.subTest(name=name):
+                    _git(repo.root, "checkout", "-q", "-B", "topic", fork)
+                    if source is None:
+                        (repo.root / path).unlink()
+                    else:
+                        repo.write(path, source)
+                    repo.commit(name)
+                    head = repo.head()
+                    _git(repo.root, "checkout", "-q", "--detach", base)
+                    if name == "retained-hook":
+                        repo.write("tests/test_generated.py", "def load_tests(loader, tests, pattern): return tests\n")
+                        repo.commit("already reviewed discovery hook")
+                    _git(repo.root, "merge", "--no-ff", "--no-edit", head)
+                    for approved in (False, True):
+                        command = [sys.executable, "-I", str(policy), "HEAD", head]
+                        result = subprocess.run(command + (["--approved"] if approved else []), cwd=repo.root,
+                                                capture_output=True, text=True)
+                        self.assertEqual(result.returncode, int(bool(reason) and not approved), result)
+                        if reason:
+                            self.assertIn(reason, result.stdout)
+                        self.assertNotIn("test_other", result.stdout)
+                    wrong = subprocess.run([sys.executable, "-I", str(policy), "HEAD", fork, "--approved"],
+                                           cwd=repo.root, capture_output=True, text=True)
+                    self.assertNotEqual(wrong.returncode, 0)
+                    self.assertIn("not the event head", wrong.stderr)
+
+
 class SyntheticControlTests(unittest.TestCase):
     def test_a_discovered_test_that_no_shard_ran_fails_and_is_named(self) -> None:
         with _Tree() as tree:
@@ -489,9 +543,8 @@ class CommandLineTests(unittest.TestCase):
         self.assertIn("cannot read inventory", completed.stderr)
 
     def test_the_removal_check_is_described_as_a_guard_a_workflow_edit_can_switch_off(self) -> None:
-        # The comparison runs in the pull request's own workflow with its own
-        # script and imports its test code, so it cannot hold against a pull
-        # request that edits those. Every place that describes it must say so.
+        # The candidate can still change the dynamic report, not the separate
+        # base-owned decision. Keep the limitation explicit in all three places.
         statements = {
             "script help": run_test_shard.__doc__ or "",
             "CONTRIBUTING.md": (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8"),
@@ -499,8 +552,8 @@ class CommandLineTests(unittest.TestCase):
         }
         for label, text in statements.items():
             with self.subTest(source=label):
-                flat = " ".join(text.replace("#", " ").split())
-                for phrase in ("can switch it off", "unnoticed"):
+                flat = " ".join(text.lower().replace("#", " ").split())
+                for phrase in ("diagnostic", "base"):
                     self.assertTrue(phrase in flat, f"{label} does not say {phrase!r}")
 
     def test_count_manifest_commands_are_gone(self) -> None:
