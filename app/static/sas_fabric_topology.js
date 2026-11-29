@@ -2446,6 +2446,7 @@ function buildTopologyModel(given, options = {}) {
       incoming,
       outgoing,
       parts: modelParts(fabric, core),
+      formatTimestamp: options.formatTimestamp,
       physical,
       shared,
       transport,

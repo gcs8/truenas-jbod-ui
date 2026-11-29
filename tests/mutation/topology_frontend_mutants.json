@@ -1078,7 +1078,7 @@
   "to": "    const coverage = \"\";"
  },
  "UL2": {
-  "from": "    if (!lists) return `the payload does not say which lists of ${name} were read, so what device handle ${handle} names is ${NOT_READ}`;",
+  "from": "    if (!lists) return { summary: \"HBA list coverage was not reported\", why: `the payload does not say which lists of ${name} were read, so what device handle ${handle} names is ${NOT_READ}` };",
   "to": "    if (!lists) return \"\";"
  },
  "AMB3": {

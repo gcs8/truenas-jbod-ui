@@ -1975,15 +1975,25 @@ function renderTransportNote(model) {
       + `<ul class="fabric-topology-adds-list">${note.measured.map((text) => item(text, "measured")).join("")}${note.open.map((text) => item(text, "open")).join("")}</ul></section>`;
   }
 
-function renderChecks(model) {
+function renderChecks(model, openEvidencePanels) {
     if (!model.checks.length) return "";
     const words = { pass: "PASS", critical: "CRITICAL", warning: "WARNING", not_read: "NOT READ" };
     const count = (status) => model.checks.filter((check) => check.status === status).length;
-    const rows = model.checks.map((check) => `<li class="fabric-topology-check is-${context.token(check.status)}" data-topology-check="${context.escapeHtml(check.id)}"><span class="fabric-topology-check-status">${words[check.status]}</span>`
-      + `<span class="fabric-topology-check-body"><span class="fabric-topology-check-title">${context.escapeHtml(check.title)}</span>`
-      + check.lines.map((line) => `<span class="fabric-topology-check-line">${context.escapeHtml(line)}</span>`).join("")
+    const lineHtml = (text) => `<div class="fabric-topology-check-line">${context.escapeHtml(text)}</div>`;
+    const linesHtml = (check) => {
+      const groups = check.disclosures || [];
+      const hidden = new Set(groups.flatMap((group) => group.indexes));
+      return check.lines.map((line, i) => hidden.has(i) ? "" : lineHtml(line)).join("")
+        + groups.map(({ indexes, summary, key }) => `<details data-topology-unread data-fabric-evidence-key="${context.escapeHtml(key)}"${openEvidencePanels?.has(key) ? " open" : ""}><summary>${context.escapeHtml(summary)}</summary>`
+          + indexes.map((i) => lineHtml(check.lines[i])).join("") + "</details>").join("");
+    };
+    const finding = (check) => check.status === "critical" || check.status === "warning";
+    const ordered = [...model.checks.filter(finding), ...model.checks.filter((check) => !finding(check))];
+    const rows = ordered.map((check) => `<li class="fabric-topology-check is-${context.token(check.status)}" data-topology-check="${context.escapeHtml(check.id)}"><span class="fabric-topology-check-status">${words[check.status]}</span>`
+      + `<div class="fabric-topology-check-body"><span class="fabric-topology-check-title">${context.escapeHtml(check.title)}</span>`
+      + linesHtml(check)
       + check.notes.map((line) => `<span class="fabric-topology-check-note">${context.escapeHtml(line)}</span>`).join("")
-      + "</span></li>").join("");
+      + "</div></li>").join("");
     return `<section class="fabric-topology-checks" aria-label="Wiring checks"><h3 class="fabric-topology-checks-title">Wiring checks <span class="subtle">${count("critical")} critical · ${count("warning")} warning · ${count("not_read")} not read · ${count("pass")} pass</span></h3><ul>${rows}</ul></section>`;
   }
 
@@ -2056,7 +2066,7 @@ function renderTopology(model, view = {}) {
     return `<div class="fabric-topology" data-topology-kind="${context.escapeHtml(model.kind)}">`
       + `<div class="fabric-topology-parts" aria-label="Part status">${parts}</div>`
       + `<div class="fabric-topology-legend" aria-label="Legend">${legend}${order}</div>`
-      + renderChecks(model)
+      + renderChecks(model, view.openEvidencePanels)
       + renderTransportNote(model)
       + notices
       // Shown while something is pinned or searched for: the same as Esc.
