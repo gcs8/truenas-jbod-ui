@@ -491,8 +491,9 @@ def storcli_physical_drive_list_complete(
         slots = _storcli_census_slots(_collect_storcli_physical_drive_rows(response), controller)
         if not slots or (named and named != slots) or (entries and entries != slots):
             return False
-        if not all(_storcli_coverage_agrees(source, controller, slots) for source in evidence[controller]):
-            return False
+        for source in evidence[controller]:
+            if not _storcli_coverage_agrees(source, controller, slots):
+                return False
     return True
 
 
