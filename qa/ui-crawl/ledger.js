@@ -423,7 +423,7 @@ async function sweepLedger(ledger, options = {}) {
 }
 
 module.exports = {
-  LedLedger, armedEntry, clearAndVerify, readIdentify, sweepLedger, pidAlive, targetOf, writeDurable,
+  LedLedger, armedEntry, clearAndVerify, readIdentify, sweepLedger, pidAlive, targetOf, writeDurable, fsyncDir,
   monoNow, bootId, leaseExpired, leaseCapMs, heartbeatFresh, keyOf, acknowledged,
   DEFAULT_LEASE_MS, MAX_LEASE_MS, MIN_LEASE_MS, HEARTBEAT_STALE_MS,
 };

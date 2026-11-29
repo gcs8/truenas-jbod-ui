@@ -25,9 +25,16 @@
 // (safety-failed). Lights are also cleared at
 // startup, on SIGTERM/SIGINT/SIGHUP, after a browser disconnect, at exit, and by
 //   node scripts/ui_crawl.js --led-sweep --led-ledger FILE --out DIR
+// A live start refuses a pending .tnj-crawl-write.json in the runner's home,
+// regardless of --out. After a hard stop, quiesce the old request at the
+// application and restore the recorded alias or absent mapping. Run with the
+// same --ui, an --out and --verify-write-recovery to check the scoped store;
+// this reads only, never replays a mutation and does not start a crawl. A
+// killed verifier can leave a .verify lock: confirm no verifier is running
+// before removing only that lock, never the intent, then retry verification.
 // Exit status (#1119): 0 ok, 1 crawl errors, 2 safety gate failed (a live
 // discovery failure or a live crawl that ran no state included), 3 a light
-// could not be verified off; 128+n after a signal whose cleanup verified.
+// or write cleanup could not be verified; 128+n after a signal whose cleanup verified.
 
 const { spawn } = require("node:child_process");
 const fs = require("node:fs");
@@ -36,6 +43,7 @@ const { loadInventory, validateInventory, expandStates, selectStates } = require
 const controls = require("../qa/ui-crawl/controls");
 const routes = require("../qa/ui-crawl/routes");
 const { LedLedger, sweepLedger } = require("../qa/ui-crawl/ledger");
+const { WriteRecovery } = require("../qa/ui-crawl/write-recovery");
 const { startLedSupervisor } = require("../qa/ui-crawl/led-supervisor");
 const { chromium } = require("@playwright/test");
 const { EXIT } = require("../qa/ui-crawl/gate");
@@ -99,6 +107,7 @@ function parseArgs(argv) {
     else if (flag === "--appliance-load") args.applianceLoad = true;
     else if (flag === "--scopes") args.scopes = next();
     else if (flag === "--merge") args.merge = next().split(",");
+    else if (flag === "--verify-write-recovery") args.verifyWriteRecovery = true;
     else if (flag === "--led-ledger") args.ledLedger = next();
     else if (flag === "--led-sweep") args.ledSweep = true;
     else if (flag === "--led-verify-ms") args.ledVerifyMs = Number(next());
@@ -106,6 +115,9 @@ function parseArgs(argv) {
     else throw new Error(`unknown argument ${flag}`);
   }
   if (!args.out) throw new Error("--out is required");
+  if (args.verifyWriteRecovery && (!args.ui || args.fixture || args.allow.length || args.merge || args.ledLedger || args.ledSweep)) {
+    throw new Error("--verify-write-recovery checks one live UI read-only and never crawls");
+  }
   if (args.merge) return args;
   if (args.ledSweep) {
     if (!args.ledLedger) throw new Error("--led-sweep needs --led-ledger");
@@ -263,10 +275,11 @@ function writeReceipt(outDir, receipt) {
 
 // #1117: identify cleanup on every exit path the process itself sees. The
 // startup sweep of the next run covers the ones it cannot (SIGKILL, crash).
-function createExitGuards({ ledger, outDir, sweepOptions = {}, log = (line) => process.stderr.write(`${line}\n`) }) {
+function createExitGuards({ ledger, outDir, ui, sweepOptions = {}, log = (line) => process.stderr.write(`${line}\n`) }) {
   // Only an in-progress sweep is shared (a signal during the final cleanup);
   // every later call reads the ledger again, so a light armed after the
   // startup sweep is still cleared.
+  const writeRecovery = ui ? new WriteRecovery(ui) : null;
   let inflight = null;
   const sweep = () => {
     if (!inflight) {
@@ -290,20 +303,20 @@ function createExitGuards({ ledger, outDir, sweepOptions = {}, log = (line) => p
     return async () => {
       if (handled) return;
       handled = true;
-      const ledCleanup = await sweep();
-      const code = ledCleanup && ledCleanup.ok === false ? EXIT["cleanup-uncertain"] : 128 + number;
-      writeReceipt(outDir, { status: "interrupted", signal, exitCode: code, ledCleanup });
+      const [writeCleanup, ledCleanup] = await Promise.all([writeRecovery?.stop(), sweep()]);
+      const code = writeCleanup?.ok === false || ledCleanup?.ok === false ? EXIT["cleanup-uncertain"] : 128 + number;
+      writeReceipt(outDir, { status: "interrupted", signal, exitCode: code, ledCleanup, writeCleanup });
       process.exit(code);
     };
   };
   const onFatal = async (error) => {
-    const ledCleanup = await sweep();
-    const code = ledCleanup && ledCleanup.ok === false ? EXIT["cleanup-uncertain"] : 1;
-    writeReceipt(outDir, { status: "crashed", error: String(error && error.message ? error.message : error).replace(/wss?:\/\/\S+/g, "<cdp-url>").slice(0, 300), exitCode: code, ledCleanup });
+    const [writeCleanup, ledCleanup] = await Promise.all([writeRecovery?.stop(), sweep()]);
+    const code = writeCleanup?.ok === false || ledCleanup?.ok === false ? EXIT["cleanup-uncertain"] : 1;
+    writeReceipt(outDir, { status: "crashed", error: String(error && error.message ? error.message : error).replace(/wss?:\/\/\S+/g, "<cdp-url>").slice(0, 300), exitCode: code, ledCleanup, writeCleanup });
     process.exit(code);
   };
   return {
-    sweep,
+    sweep, writeRecovery,
     install() {
       process.on("SIGTERM", onSignal("SIGTERM", 15));
       process.on("SIGINT", onSignal("SIGINT", 2));
@@ -378,7 +391,7 @@ async function main() {
     console.log(JSON.stringify(ledCleanup, null, 1));
     return code;
   }
-  const guards = createExitGuards({ ledger, outDir, sweepOptions }).install();
+  const guards = createExitGuards({ ledger, outDir, ui: args.fixture ? null : args.ui, sweepOptions }).install();
   // Startup sweep: no crawl starts while a previous run's light may be on.
   if (ledger) {
     const startup = await guards.sweep();
@@ -387,6 +400,16 @@ async function main() {
       console.error("identify cleanup from a previous run could not be verified; nothing was crawled");
       return EXIT["cleanup-uncertain"];
     }
+  }
+  const { writeRecovery } = guards;
+  if (writeRecovery && (args.verifyWriteRecovery || writeRecovery.pending())) {
+    // Never start discovery with an unresolved intent or turn a read-only
+    // invocation into a write. Explicit verification is its own operation.
+    const ok = args.verifyWriteRecovery && await writeRecovery.verify().catch(() => false);
+    const code = ok ? EXIT.ok : EXIT["cleanup-uncertain"];
+    writeReceipt(outDir, { status: ok ? "verified" : "cleanup-uncertain", stage: "write recovery", exitCode: code });
+    if (!ok) console.error("write recovery unverified; quiesce outstanding writes, restore the recorded object, then run --verify-write-recovery; nothing was crawled");
+    return code;
   }
   // #1117: the watchdog must be watching, and this process's supervisor
   // watching the watchdog, before any IDENTIFY can be armed.
@@ -504,7 +527,7 @@ async function main() {
       allow: args.allow, confirmPreview: Boolean(args.confirmPreview), downloads: Boolean(args.downloads),
       axeSource: args.axe && axePath ? fs.readFileSync(axePath, "utf8") : null,
       baselineDir: args.baseline ? path.resolve(args.baseline) : null, fixtureMode: Boolean(fixture), cache,
-      paceMs: args.paceMs ?? (fixture ? 0 : 1500), ledger, writeSystem: args.writeSystem || null,
+      paceMs: args.paceMs ?? (fixture ? 0 : 1500), ledger, writeRecovery, writeSystem: args.writeSystem || null,
     });
     for (const { target, states: chosen } of plan) {
       if (chosen.length) await crawler.crawlTarget(target, chosen);
