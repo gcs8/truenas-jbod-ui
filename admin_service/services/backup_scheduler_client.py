@@ -234,6 +234,9 @@ class BackupSchedulerClient:
             try:
                 while chunk := response.read(CHUNK_SIZE):
                     yield chunk
+                # Bounded HTTPResponse reads leave the missing byte count at EOF.
+                if response.length:
+                    raise http.client.IncompleteRead(b"", response.length)
             finally:
                 connection.close()
 

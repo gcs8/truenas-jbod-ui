@@ -3364,6 +3364,33 @@ class AdminProxyTests(unittest.TestCase):
         self.assertEqual(good.status, 200)
         self.assertEqual(good.payload, {"filename": "full.archive", "sha256": digest})
 
+    def test_stream_reports_a_premature_eof(self) -> None:
+        import http.client
+        import io
+        from unittest.mock import Mock
+
+        from admin_service.services.backup_scheduler_client import BackupSchedulerClient
+
+        client = BackupSchedulerClient()
+        for length in (4, None, 5):
+            with self.subTest(length=length), patch.object(client, "_connection") as connect:
+                header = b"" if length is None else f"Content-Length: {length}\r\n".encode()
+                sock = Mock()
+                sock.makefile.return_value = io.BytesIO(b"HTTP/1.0 200 OK\r\n" + header + b"\r\ndata")
+                upstream = http.client.HTTPResponse(sock)
+                upstream.begin()
+                connect.return_value.getresponse.return_value = upstream
+
+                _, chunks = client.stream("abc123")
+                self.assertEqual(next(chunks), b"data")
+                if length == 5:
+                    with self.assertRaises(http.client.IncompleteRead) as error:
+                        list(chunks)
+                    self.assertEqual(error.exception.expected, 1)
+                else:
+                    self.assertEqual(list(chunks), [])
+                connect.return_value.close.assert_called_once_with()
+
     def test_cross_origin_mutation_is_rejected(self) -> None:
         status, _ = asgi_call(self.admin_main.app, "POST", "/api/admin/backups/run", {"backup_class": "full"},
                               {"origin": "http://evil.example.test"})

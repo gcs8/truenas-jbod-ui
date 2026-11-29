@@ -75,7 +75,8 @@ class StorcliModuleSplitTests(unittest.TestCase):
 
         self.assertEqual(len(MOVED_NAMES), 22)
         storcli_names = {name for name in vars(storcli) if not name.startswith("__")}
-        self.assertEqual(storcli_names, set(MOVED_NAMES) | set(STORCLI_IMPORTS))
+        census_helpers = {"_storcli_census_blocks", "_storcli_census_slots", "_storcli_coverage_agrees"}
+        self.assertEqual(storcli_names, set(MOVED_NAMES) | set(STORCLI_IMPORTS) | census_helpers)
         for name in MOVED_NAMES:
             with self.subTest(name=name):
                 self.assertIs(getattr(parsers, name), getattr(storcli, name))
@@ -109,7 +110,7 @@ class StorcliModuleSplitTests(unittest.TestCase):
             mock.patch.object(parsers, "parse_storcli_controller_info", lambda output: calls.append("info") or {"m": 1}),
             mock.patch.object(parsers, "parse_storcli_virtual_drives", lambda *args: calls.append("vd") or [{"v": 1}]),
             mock.patch.object(parsers, "parse_storcli_physical_drives", lambda *args: calls.append("pd") or [{"p": 1}]),
-            mock.patch.object(parsers, "storcli_physical_drive_list_complete", lambda output: calls.append("ok") or True),
+            mock.patch.object(parsers, "storcli_physical_drive_list_complete", lambda *args: calls.append("ok") or True),
         ):
             parsed = parsers.parse_ssh_outputs(outputs, 24, None)
         self.assertEqual(calls, ["info", "ok", "pd", "vd"])
@@ -190,7 +191,8 @@ class StorcliWorkIsStillMeteredTests(unittest.TestCase):
     # (call through a name kept on parsers, result, regex calls, regex work,
     # Python lines), as measured before the StorCLI readers moved to parsers_storcli,
     # then remeasured when the drive parser also read per-drive entries beside a
-    # table (#1305) and the detail reader admitted only an entry's own row (#1306).
+    # table (#1305), the detail reader admitted only an entry's own row (#1306),
+    # and the census checked coverage before declaring absence (#1304).
     @staticmethod
     def _cases() -> tuple:
         from app.services import parsers
@@ -200,7 +202,7 @@ class StorcliWorkIsStillMeteredTests(unittest.TestCase):
         return (
             ("parse_storcli_physical_drives", lambda: len(parsers.parse_storcli_physical_drives(physical)), 1, 8, 1256, 510),
             ("storcli_physical_drive_list_complete",
-             lambda: parsers.storcli_physical_drive_list_complete(physical), True, 3, 579, 98),
+             lambda: parsers.storcli_physical_drive_list_complete(physical), True, 9, 1017, 156),
             ("parse_storcli_virtual_drives", lambda: len(parsers.parse_storcli_virtual_drives(virtual)), 1, 13, 882, 214),
             ("_coerce_int_like", lambda: parsers._coerce_int_like("12 C"), 12, 1, 16, 10),
         )
@@ -229,6 +231,8 @@ class StorcliWorkIsStillMeteredTests(unittest.TestCase):
             r"/(?P<controller>c\d+)/e(?P<enclosure>\d+)/s(?P<slot>\d+)",
             r"^Drive\s+/c\d+/e\d+/s\d+$",
             r"^Drive\s+/c\d+/e\d+/s\d+$",
+            r"[0-9]+:[0-9]+",
+            r"Drive\s+/c\d+/e\d+/s\d+",
             r"/c\d+/v(?P<vd>\d+)",
             r"^VD(?P<vd>\d+)\s+Properties$",
             r"^/c\d+/v\d+$",

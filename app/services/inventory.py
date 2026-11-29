@@ -229,6 +229,7 @@ from app.services.ssh_probe import (
     SSHLocalFailure,
     SSHProbe,
     SSHSession,
+    classify_ssh_command_failure,
     ssh_failure_reason,
 )
 from app.services.slot_detail_store import SlotDetailCacheEntry, SlotDetailStore
@@ -1685,6 +1686,9 @@ def _public_source_failure_message(label: str, exc: BaseException) -> str:
     return f"{label} collection failed."
 
 
+SMART_INTERNAL_ERROR_MESSAGE = "SMART data collection stopped on an internal error; see the service log."
+
+
 def public_smart_failure_message(exc: BaseException) -> str:
     """SMART fallback text: this service's own sentence, else a fixed category."""
 
@@ -1698,7 +1702,7 @@ def public_smart_failure_message(exc: BaseException) -> str:
     return {
         "authentication_failed": "SMART data authentication failed.",
         "busy": "The SMART data source is busy; try again shortly.",
-        INTERNAL_FAILURE_CATEGORY: "SMART data collection stopped on an internal error; see the service log.",
+        INTERNAL_FAILURE_CATEGORY: SMART_INTERNAL_ERROR_MESSAGE,
         "method_unavailable": "SMART data is unavailable through this API.",
         "response_invalid": "The SMART data source returned an unusable response.",
         "timeout": "SMART data collection timed out.",
@@ -1720,11 +1724,8 @@ def _public_device_path(device_path: str) -> str:
 class SmartSshFailure(str):
     """A SMART-over-SSH failure, with its origin recorded where it is produced.
 
-    The string value is the full diagnostic and may hold remote command output;
-    it is never published or logged. ``public_message`` is set only when the
-    producer wrote the sentence itself (SSH turned off, sudo guidance, a parse
-    failure); otherwise read responses use a fixed category. ``kind`` and
-    ``exit_status`` are the value-safe facts for the service log.
+    Only ``public_message`` is shown to the operator. ``kind`` and a real
+    remote ``exit_status``, when known, are the facts used in the service log.
     """
 
     kind: str
@@ -1755,7 +1756,8 @@ def _smart_ssh_failure_public_message(error: str) -> str:
 def _log_smart_ssh_failure(error: str) -> None:
     kind = error.kind if isinstance(error, SmartSshFailure) else "unclassified"
     exit_status = error.exit_status if isinstance(error, SmartSshFailure) else None
-    logger.warning(
+    logger.log(
+        logging.ERROR if kind == SSH_INTERNAL_ERROR_REASON else logging.WARNING,
         "SMART SSH collection failed (kind=%s, exit_status=%s)",
         kind,
         "none" if exit_status is None else exit_status,
@@ -7637,7 +7639,7 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
             return None, None
 
         def parse_primary(result: SSHCommandResult | None) -> SmartSummaryView | None:
-            if result is None or not result.stdout.strip():
+            if result is None or result.local_failure is not None or not result.stdout.strip():
                 return None
             candidate_summary = self._parse_smart_payload_for_slot(slot_view, result.stdout)
             # smartctl commonly returns advisory non-zero exit codes even when
@@ -7723,25 +7725,8 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
                             None if result.exit_code is None else smartctl_exit_flags(result.exit_code)
                         )
                     if summary is None:
-                        remote_detail = result.stderr.strip() or result.stdout.strip()
-                        detail = remote_detail or "Unknown SSH smartctl error."
-                        detail = self._describe_smartctl_ssh_failure(detail, device_path)
-                        kind, guidance = self._smartctl_ssh_failure_guidance(
-                            remote_detail,
-                            _public_device_path(device_path),
-                        )
-                        last_error = SmartSshFailure(
-                            (
-                                f"{target_host}:{device_path}: {detail}"
-                                if target_host
-                                else f"{device_path}: {detail}"
-                            ),
-                            kind=kind,
-                            public_message=(
-                                f"{_public_device_path(device_path)}: {guidance}" if guidance else None
-                            ),
-                            exit_status=result.exit_code,
-                        )
+                        detail = result.stderr.strip() or result.stdout.strip()
+                        last_error = self._smartctl_ssh_failure(result, device_path)
                         if "command not found" not in detail.lower():
                             skipped_candidate = candidate
                         continue
@@ -7787,32 +7772,36 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
 
         return None, last_error
 
-    def _describe_smartctl_ssh_failure(self, detail: str, device_path: str) -> str:
-        _kind, guidance = self._smartctl_ssh_failure_guidance(detail, device_path)
-        return guidance or detail
-
-    def _smartctl_ssh_failure_guidance(self, detail: str, device_path: str) -> tuple[str, str | None]:
-        """The failure kind and, for the known sudo refusals, this service's guidance.
-
-        The guidance is written here; the remote output only selects which
-        fixed sentence applies and is never part of it.
-        """
-
-        lowered = detail.lower()
-        if "not allowed to execute" in lowered and "smartctl" in lowered:
-            service_user = normalize_text(self.system.ssh.user) or "the SSH service account"
-            return "sudo_denied", (
-                f"The SSH user {service_user} is not allowed to run smartctl on {device_path}. "
-                "Re-run the SSH access setup in the admin console to fix the sudo permissions."
-            )
-        if "a password is required" in lowered or "password is required" in lowered:
-            return "sudo_password", (
-                "smartctl needs a sudo password on this host. "
-                "Re-run the SSH access setup in the admin console to fix the sudo permissions."
-            )
-        if not detail:
-            return "no_output", "Unknown SSH smartctl error."
-        return "command_failed", None
+    def _smartctl_ssh_failure(self, result: SSHCommandResult, device_path: str) -> SmartSshFailure:
+        device = _public_device_path(device_path)
+        exit_status = result.exit_code
+        if result.local_failure is not None:
+            kind = result.local_failure.reason
+            exit_status = None  # The runner's synthetic status is not a remote exit.
+            if kind == SSH_INTERNAL_ERROR_REASON:
+                message = SMART_INTERNAL_ERROR_MESSAGE
+            # Only a runner with independent evidence can report a sudo refusal.
+            elif kind == "sudo_denied":
+                user = normalize_text(self.system.ssh.user) or "the SSH service account"
+                message = (
+                    f"{device}: The SSH user {user} is not allowed to run smartctl on {device}. "
+                    "Re-run the SSH access setup in the admin console to fix the sudo permissions."
+                )
+            elif kind == "sudo_password_required":
+                message = (
+                    f"{device}: smartctl needs a sudo password on this host. "
+                    "Re-run the SSH access setup in the admin console to fix the sudo permissions."
+                )
+            else:
+                message = SSH_LOCAL_FAILURE_SENTENCES.get(kind) or f"SMART data collection over SSH failed ({kind})."
+        else:
+            # sudo and smartctl can both exit 1. Neither the exit nor diagnostic
+            # wording identifies a sudo refusal. Use structural exit facts only.
+            kind = classify_ssh_command_failure(exit_code=exit_status)
+            message = SMART_SSH_REMOTE_FAILURE_MESSAGE
+            if kind == SSH_COMMAND_FAILURE_REASON and not (result.stderr.strip() or result.stdout.strip()):
+                kind, message = "no_output", f"{device}: Unknown SSH smartctl error."
+        return SmartSshFailure(message, kind=kind, public_message=message, exit_status=exit_status)
 
     def _smartctl_binary_candidates(self) -> tuple[str, ...]:
         if self.system.truenas.platform == "core":

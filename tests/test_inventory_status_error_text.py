@@ -19,6 +19,7 @@ from types import SimpleNamespace
 from urllib.error import HTTPError, URLError
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import paramiko
 from fastapi import HTTPException
 from fastapi.responses import JSONResponse
 from websockets.datastructures import Headers
@@ -57,7 +58,7 @@ from app.services.quantastor_api import QuantastorRESTClient
 from app.services.slot_detail_store import SlotDetailStore
 from app.services.snapshot_export import SnapshotExportService
 from app.services.parsers import ParsedSSHData
-from app.services.ssh_probe import SSHCommandResult
+from app.services.ssh_probe import SSHCommandResult, SSHLocalFailure, SSHProbe
 from app.services.supermicro_bmc import BMCInventory, SupermicroBMCService
 from app.services.tls_context import TlsTrustConfigurationError
 from app.services import truenas_ws as truenas_ws_module
@@ -636,7 +637,7 @@ class FailureOriginTests(_InventoryFixture):
         return service
 
     @staticmethod
-    def _ssh_smart_result(stderr: str, exit_code: int | None):
+    def _ssh_smart_result(stderr: str, exit_code: int | None, reason: str | None = None):
         async def run(_planner, *, initial_commands, host=None):
             return [
                 SSHCommandResult(
@@ -645,6 +646,7 @@ class FailureOriginTests(_InventoryFixture):
                     stdout="",
                     stderr=stderr,
                     exit_code=exit_code,
+                    local_failure=SSHLocalFailure(reason) if reason else None,
                 )
             ]
 
@@ -814,33 +816,62 @@ class FailureOriginTests(_InventoryFixture):
         guidance_suffix = "Re-run the SSH access setup in the admin console to fix the sudo permissions."
         cases = (
             (
-                f"Sorry, user svcuser is not allowed to execute '/usr/sbin/smartctl -x -j /dev/sda' "
-                f"as root on {PRIVATE_MARKER}.",
-                1,
+                "sudo_denied", PRIVATE_MARKER, None,
                 f"/dev/sda: The SSH user svcuser is not allowed to run smartctl on /dev/sda. {guidance_suffix}",
-                "kind=sudo_denied, exit_status=1",
+                "kind=sudo_denied, exit_status=none",
             ),
             (
-                f"sudo: a password is required {PRIVATE_MARKER}",
-                1,
+                "sudo_password_required", PRIVATE_MARKER, None,
                 f"/dev/sda: smartctl needs a sudo password on this host. {guidance_suffix}",
-                "kind=sudo_password, exit_status=1",
+                "kind=sudo_password_required, exit_status=none",
             ),
             (
-                PRIVATE_MARKER,
-                2,
-                "SMART data collection over SSH failed.",
-                "kind=command_failed, exit_status=2",
+                None, f"smartctl not allowed to execute {PRIVATE_MARKER}", 1,
+                "SMART data collection over SSH failed.", "kind=ssh_command_failed, exit_status=1",
+            ),
+            (
+                None, f"sudo: a password is required {PRIVATE_MARKER}", 1,
+                "SMART data collection over SSH failed.", "kind=ssh_command_failed, exit_status=1",
+            ),
+            (
+                None, PRIVATE_MARKER, 127,
+                "SMART data collection over SSH failed.", "kind=command_not_found, exit_status=127",
             ),
         )
-        for stderr, exit_code, expected, log_fields in cases:
+        for reason, stderr, exit_code, expected, log_fields in cases:
             with self.subTest(log_fields=log_fields):
                 service = self._smart_service(platform="scale", ssh_enabled=True)
-                service._run_ssh_planned_commands = self._ssh_smart_result(stderr, exit_code)
+                service._run_ssh_planned_commands = self._ssh_smart_result(stderr, exit_code, reason)
                 with _RecordedLogs() as logs:
                     summary = await service.get_slot_smart_summary(0, selected_enclosure_id="synthetic-enclosure")
                 self.assertEqual(summary.message, expected)
                 self.assertTrue(logs.matching(f"SMART SSH collection failed ({log_fields})"), logs.text())
+                self.assertNotIn(PRIVATE_MARKER, summary.model_dump_json())
+                self.assertNotIn(PRIVATE_MARKER, logs.text())
+
+    async def test_ssh_smart_keeps_the_runner_failure_and_logs_internal_errors(self) -> None:
+        for reason, fault in (
+            ("internal_error", RuntimeError(PRIVATE_MARKER)),
+            ("ssh_transport_failed", ConnectionResetError(PRIVATE_MARKER)),
+            ("timeout", TimeoutError(PRIVATE_MARKER)),
+            ("protocol_error", paramiko.SSHException(PRIVATE_MARKER)),
+            ("auth_failed", paramiko.AuthenticationException(PRIVATE_MARKER)),
+            ("channel_refused", paramiko.ChannelException(1, PRIVATE_MARKER)),
+        ):
+            with self.subTest(reason=reason):
+                service = self._smart_service(platform="linux", ssh_enabled=True)
+                probe = service.ssh_probe = SSHProbe(service.system.ssh)
+                with patch.object(probe, "_lease_client", side_effect=fault), _RecordedLogs() as logs:
+                    summary = await service.get_slot_smart_summary(0, selected_enclosure_id="synthetic-enclosure")
+                internal = reason == "internal_error"
+                self.assertEqual(summary.message, (
+                    "SMART data collection stopped on an internal error; see the service log." if internal
+                    else f"SMART data collection over SSH failed ({reason})."
+                ))
+                records = logs.matching(f"SMART SSH collection failed (kind={reason}, exit_status=none)")
+                self.assertEqual([row.levelno for row in records], [logging.ERROR if internal else logging.WARNING])
+                if internal:
+                    self.assertIn("Stack (exception message omitted):", logs.text())
                 self.assertNotIn(PRIVATE_MARKER, summary.model_dump_json())
                 self.assertNotIn(PRIVATE_MARKER, logs.text())
 
@@ -867,7 +898,7 @@ class FailureOriginTests(_InventoryFixture):
             ),
             logs.text(),
         )
-        self.assertTrue(logs.matching("SMART SSH collection failed (kind=command_failed, exit_status=2)"), logs.text())
+        self.assertTrue(logs.matching("SMART SSH collection failed (kind=ssh_command_failed, exit_status=2)"), logs.text())
         self.assertNotIn(PRIVATE_MARKER, summary.model_dump_json())
         self.assertNotIn(PRIVATE_MARKER, logs.text())
 

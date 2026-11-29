@@ -12253,11 +12253,7 @@ Enclosure Status diagnostic page:
                     command=command,
                     ok=False,
                     stdout="",
-                    stderr=(
-                        "Sorry, user jbodmap is not allowed to execute "
-                        "'/usr/local/sbin/smartctl -x -j /dev/da95' as root on The-Archive.gcs8.com."
-                    ),
-                    exit_code=1,
+                    local_failure=SSHLocalFailure("sudo_denied"),
                 )
 
         with tempfile.TemporaryDirectory() as temp_dir:
