@@ -5,6 +5,7 @@ import asyncio
 import importlib.util
 import inspect
 import json
+import runpy
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,10 +27,12 @@ from app.services.mapping_store import bind_mapping_revision
 from app.services.snapshot_export import SnapshotExportBusyError
 from tests import wait_bounds
 from tests.test_admin_auth import MARKER_ALPHA, basic_header, invoke_asgi
+from tests.test_read_ui_auth import READ_ONLY_NON_GET_ROUTES
 
 
 UI_GUARDS = {
     "read": (),
+    "read-post": (),
     "credentials": (app_route_support.require_read_ui_basic_credentials,),
     "mutation": (app_route_support.require_read_ui_mutation_authorization,),
 }
@@ -56,21 +59,21 @@ APP_ROUTE_MATRIX = [
     ("/api/slots/{slot}/mapping", ("POST",), "save_mapping", "starlette.responses.JSONResponse", None, "mutation"),
     ("/api/slots/{slot}/mapping", ("DELETE",), "clear_mapping", "starlette.responses.JSONResponse", None, "mutation"),
     ("/api/mappings/export", ("GET",), "export_mappings", "starlette.responses.JSONResponse", "app.models.domain.MappingBundle", "read"),
-    ("/api/mappings/import/preview", ("POST",), "preview_mapping_import", "starlette.responses.JSONResponse", None, "read"),
+    ("/api/mappings/import/preview", ("POST",), "preview_mapping_import", "starlette.responses.JSONResponse", None, "read-post"),
     ("/api/mappings/import", ("POST",), "import_mappings", "starlette.responses.JSONResponse", None, "mutation"),
     ("/api/slots/{slot}/smart", ("GET",), "get_slot_smart_summary", "starlette.responses.JSONResponse", "app.models.domain.SmartSummaryView", "read"),
     ("/api/storage-views/{view_id}/slots/{slot_index}/smart", ("GET",), "get_storage_view_slot_smart_summary", "starlette.responses.JSONResponse", "app.models.domain.SmartSummaryView", "read"),
     ("/api/storage-views/{view_id}/slots/{slot_index}/history", ("GET",), "get_storage_view_slot_history", "starlette.responses.JSONResponse", None, "read"),
-    ("/api/slots/smart-batch", ("POST",), "get_slot_smart_summaries", "starlette.responses.JSONResponse", "app.models.domain.SmartBatchResponse", "read"),
-    ("/api/storage-views/{view_id}/slots/smart-batch", ("POST",), "get_storage_view_slot_smart_summaries", "starlette.responses.JSONResponse", "app.models.domain.SmartBatchResponse", "read"),
+    ("/api/slots/smart-batch", ("POST",), "get_slot_smart_summaries", "starlette.responses.JSONResponse", "app.models.domain.SmartBatchResponse", "read-post"),
+    ("/api/storage-views/{view_id}/slots/smart-batch", ("POST",), "get_storage_view_slot_smart_summaries", "starlette.responses.JSONResponse", "app.models.domain.SmartBatchResponse", "read-post"),
     ("/api/history/status", ("GET",), "get_history_status", "starlette.responses.JSONResponse", None, "read"),
     ("/api/history/refresh", ("POST",), "refresh_history_proxy", "starlette.responses.JSONResponse", None, "mutation"),
-    ("/api/history/scopes/bundle", ("POST",), "get_history_scopes_bundle", "starlette.responses.JSONResponse", None, "read"),
+    ("/api/history/scopes/bundle", ("POST",), "get_history_scopes_bundle", "starlette.responses.JSONResponse", None, "read-post"),
     ("/api/slots/{slot}/history", ("GET",), "get_slot_history", "starlette.responses.JSONResponse", None, "read"),
     ("/api/history/scope", ("GET",), "get_history_scope", "starlette.responses.JSONResponse", None, "read"),
     ("/api/storage-views/{view_id}/history", ("GET",), "get_storage_view_history", "starlette.responses.JSONResponse", None, "read"),
-    ("/api/export/enclosure-snapshot", ("POST",), "export_enclosure_snapshot", "starlette.responses.JSONResponse", None, "read"),
-    ("/api/export/enclosure-snapshot/estimate", ("POST",), "estimate_enclosure_snapshot", "starlette.responses.JSONResponse", None, "read"),
+    ("/api/export/enclosure-snapshot", ("POST",), "export_enclosure_snapshot", "starlette.responses.JSONResponse", None, "read-post"),
+    ("/api/export/enclosure-snapshot/estimate", ("POST",), "estimate_enclosure_snapshot", "starlette.responses.JSONResponse", None, "read-post"),
     ("/livez", ("GET",), "livez", "starlette.responses.JSONResponse", None, "read"),
     ("/healthz", ("GET",), "healthz", "starlette.responses.JSONResponse", None, "read"),
 ]
@@ -129,6 +132,43 @@ ADMIN_ROUTE_MATRIX = [
     ("/healthz", ("GET",), "healthz", "starlette.responses.JSONResponse", None, "public-read"),
     ("/livez", ("GET",), "livez", "starlette.responses.JSONResponse", None, "public-read"),
 ]
+
+
+HISTORY_ROUTE_POLICIES = {
+    ("/openapi.json", ("GET", "HEAD")): "read",
+    ("/docs", ("GET", "HEAD")): "read",
+    ("/docs/oauth2-redirect", ("GET", "HEAD")): "read",
+    ("/redoc", ("GET", "HEAD")): "read",
+    ("/static", ()): "read",
+    ("/metrics", ("GET",)): "read",
+    ("/", ("GET",)): "read",
+    ("/healthz", ("GET",)): "read",
+    ("/livez", ("GET",)): "read",
+    ("/api/history/overview", ("GET",)): "read",
+    ("/api/history/refresh", ("POST",)): "refresh-auth",
+    ("/api/history/slots/{slot}/events", ("GET",)): "read",
+    ("/api/history/slots/{slot}/metrics", ("GET",)): "read",
+    ("/api/history/slots/{slot}/bundle", ("GET",)): "read",
+    ("/api/history/scopes/slots", ("GET",)): "read",
+    ("/api/history/scopes/bundle", ("POST",)): "read-post",
+}
+
+
+def _history_guard_app():
+    from pydantic import SecretStr
+    from history_service.config import HistorySettings
+
+    # History registers its routes at import. Do not open a store, start a
+    # collector or replace the process-wide history module used by other tests.
+    settings = HistorySettings(
+        refresh_auth_mode="token", refresh_token=SecretStr(MARKER_ALPHA), public_origin=ADMIN_TEST_PUBLIC_ORIGIN,
+    )
+    with (
+        patch("history_service.startup.open_history_store_with_retries", return_value=(settings, object())),
+        patch("history_service.collector.HistoryCollector", return_value=None),
+        patch("app.logging_config.configure_service_logging"),
+    ):
+        return runpy.run_path(str(_REPOSITORY_ROOT / "history_service" / "main.py"))["app"]
 
 
 def _symbol(value: object) -> str | None:
@@ -1031,7 +1071,7 @@ class RouteContractTests(unittest.TestCase):
         }
         self.assertEqual(dependencies, {
             (method, path): UI_GUARDS[policy]
-            for path, methods, _, _, _, policy in APP_ROUTE_MATRIX if policy != "read"
+            for path, methods, _, _, _, policy in APP_ROUTE_MATRIX if UI_GUARDS[policy]
             for method in methods
         })
 
@@ -1055,11 +1095,12 @@ class RouteContractTests(unittest.TestCase):
             admin = admin_main.create_app()
         # Exercise real middleware without running a handler if its guard is missing.
         admin.router.middleware_stack = Response(status_code=204)
-        for app, matrix in ((ui, APP_ROUTE_MATRIX), (admin, ADMIN_ROUTE_MATRIX)):
-            policies = {(row[0], row[1]): row[5] for row in matrix if len(row) == 6}
-            if app is ui:
-                for path in ("/docs", "/docs/oauth2-redirect", "/redoc"):
-                    policies[path, ("GET", "HEAD")] = "read"
+        ui_policies = {(row[0], row[1]): row[5] for row in APP_ROUTE_MATRIX if len(row) == 6}
+        for path in ("/docs", "/docs/oauth2-redirect", "/redoc"):
+            ui_policies[path, ("GET", "HEAD")] = "read"
+        admin_policies = {(row[0], row[1]): row[5] for row in ADMIN_ROUTE_MATRIX if len(row) == 6}
+        history = _history_guard_app()
+        for app, policies in ((ui, ui_policies), (admin, admin_policies), (history, HISTORY_ROUTE_POLICIES.copy())):
             for route in app.routes:
                 with self.subTest(service=app.title, route=route):
                     if isinstance(route, Mount):
@@ -1075,11 +1116,60 @@ class RouteContractTests(unittest.TestCase):
                     policy = policies.pop(key)
                     if app is admin:
                         self.assert_admin_guard(admin, route, methods, policy)
-                    else:
-                        calls = tuple(d.call for d in route.dependant.dependencies) if isinstance(route, APIRoute) else ()
+                        continue
+                    if policy == "read":
+                        self.assertTrue(set(methods) <= {"GET", "HEAD"}, "read policy requires GET or HEAD")
+                    elif policy == "read-post":
+                        self.assertEqual(methods, ("POST",))
+                        if app is ui:
+                            self.assertIn(("POST", route.path), READ_ONLY_NON_GET_ROUTES)
+                        else:
+                            self.assertEqual(route.path, "/api/history/scopes/bundle")
+                    calls = tuple(d.call for d in route.dependant.dependencies) if isinstance(route, APIRoute) else ()
+                    if app is ui:
                         self.assertIn(policy, UI_GUARDS)
                         self.assertEqual(calls, UI_GUARDS[policy])
+                    else:
+                        self.assertIn(policy, {"read", "read-post", "refresh-auth"})
+                        self.assertEqual(calls, ())  # Refresh authorizes inside the handler.
+                        if policy == "refresh-auth":
+                            self.assertEqual(key, ("/api/history/refresh", ("POST",)))
+                            self.assert_history_refresh_guard(history, route.path)
             self.assertFalse(policies, f"classified routes no longer registered: {sorted(policies)}")
+
+    def test_unclassified_history_route_fails_guard_check(self) -> None:
+        history = _history_guard_app()
+        history.add_api_route("/classification-control", lambda: None, methods=["GET"])
+        # A separate TestCase propagates the first subtest failure to assertRaisesRegex.
+        with patch(__name__ + "._history_guard_app", return_value=history), self.assertRaisesRegex(
+            AssertionError, r"/classification-control.*registered route lacks an explicit auth classification",
+        ):
+            RouteContractTests().test_registered_routes_have_reviewed_guards()
+
+    def test_ui_post_labelled_read_fails_guard_check(self) -> None:
+        # Even an existing read-only POST requires a reviewed exception, not 'read'.
+        row = next(row for row in APP_ROUTE_MATRIX if row[2] == "preview_mapping_import")
+        rows = [(*r[:5], "read") if r == row else r for r in APP_ROUTE_MATRIX]
+        with patch(__name__ + ".APP_ROUTE_MATRIX", rows), self.assertRaisesRegex(
+            AssertionError, "read policy requires GET or HEAD",
+        ):
+            RouteContractTests().test_registered_routes_have_reviewed_guards()
+
+    def assert_history_refresh_guard(self, history, path):
+        token = f"Bearer {MARKER_ALPHA}"
+        # The positive control deliberately omits Content-Type: authorization
+        # admits it to body validation, but no request can reach collection.
+        for auth, origin, expected, detail in (
+            (None, ADMIN_TEST_PUBLIC_ORIGIN, 401, "History refresh authentication required."),
+            (token, "null", 403, "Cross-origin history refresh rejected."),
+            (token, ADMIN_TEST_PUBLIC_ORIGIN, 422, "Refresh request must use application/json."),
+        ):
+            status, headers, body = asyncio.run(invoke_asgi(
+                history, path, method="POST", authorization=auth, origin=origin,
+            ))
+            self.assertEqual((status, json.loads(body)["detail"]), (expected, detail))
+            if expected == 401:
+                self.assertEqual(headers.get("www-authenticate"), "Bearer")
 
     def assert_admin_guard(self, admin, route, methods, policy):
         self.assertIn(policy, {"admin", "admin-write", "public-read"})
