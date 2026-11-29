@@ -73,6 +73,19 @@ class SummaryTableAndPerDriveEntryTests(unittest.TestCase):
         )
         self.assertTrue(storcli_physical_drive_list_complete(_reply(entries)))
 
+    def test_census_rejects_duplicate_or_conflicting_drive_coordinates(self) -> None:
+        first, second = _row(0, "first"), _row(1, "second")
+        for name, data in {
+            "duplicate table slot": {"PD LIST": [first, first]},
+            "duplicate per-drive row": {"Drive /c0/e13/s0": [first, first]},
+            "per-drive entries omit a table drive": {"PD LIST": [first, second], "Drive /c0/e13/s0": [first]},
+            "table hides a contradictory per-drive row": {"PD LIST": [first], "Drive /c0/e13/s0": [second]},
+            "summary tables disagree": {"Drive Information": [first], "PD LIST": [second]},
+            "malformed count": {"PD LIST": [first], "Physical Drives": True},
+        }.items():
+            with self.subTest(name):
+                self.assertFalse(storcli_physical_drive_list_complete(_reply(data)))
+
     def test_the_bay_is_present_through_correlation_and_the_census_still_refuses(self) -> None:
         listing = occupancy.STORCLI_LIST.format(controller=0)
         contradicting = occupancy._storcli_block([occupancy._storcli_drive(0)])

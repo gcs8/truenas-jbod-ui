@@ -1267,6 +1267,50 @@ test("the trace band's reserved height is the whole band at every breakpoint, un
   assert.equal(Math.max(...forms.map((text) => lines(text, 1478 - 466))), 2, "the margin is used up just below 1480 px");
 });
 
+test("unwired controllers do not widen a 60-bay board or move its port marks", () => {
+  const T = H.loadTopology();
+  const { fabric, inventory } = H.dualPortBoard();
+  H.addBays(fabric, H.range(40, 60), fabric.nodes.filter((n) => n.kind === "mpr-enclosure").map((n) => n.id), fabric.traces[0].metrics.path_states);
+  inventory.layout_rows = [H.range(0, 30), H.range(30, 60)];
+  fabric.traces[0].metrics.path_states.shift(); // Only the second wired controller reaches this bay.
+  const geometry = () => {
+    const model = T.buildTopologyModel(fabric, { inventory, width: 1888 });
+    const group = model.groups[0];
+    return { drawing: model.width, board: group.w, cell: [group.cellWidth, group.cellH], offsets: Array.from(group.bays.slice(0, 2), (bay) => Array.from(bay.ports, (p) => p.x - bay.x)) };
+  };
+  const { drawing, ...wired } = geometry();
+  assert.equal(drawing, 1888);
+  assert.deepEqual(wired.offsets[0], [wired.offsets[1][1]], "the second controller keeps its column");
+  for (const [start, end] of [[0, 2], [2, 6]]) {
+    for (let i = start; i < end; i++) {
+      H.addController(fabric, `idle${i}`);
+      fabric.nodes.splice(1, 0, fabric.nodes.pop()); // Unwired HBAs precede the wired pair.
+    }
+    const { drawing: width, ...board } = geometry();
+    if (end === 2) assert.equal(width, drawing, "no scroll for the four-controller drawing");
+    assert.deepEqual(board, wired, "unwired controllers can widen the HBA row, not the board");
+  }
+});
+
+test("stacked boards share a cell width but place only their own controllers' marks", () => {
+  const { fabric, ids } = H.twoHbaCascade();
+  for (const side of Object.values(ids)) {
+    side.front.raw.logical_id = "front";
+    side.rear.raw.logical_id = "rear";
+  }
+  for (const trace of fabric.traces.filter((item) => item.slots[0] >= 24)) {
+    trace.metrics.path_states = H.range(0, 5).map((i) => ({ ...trace.metrics.path_states[1], device_name: `path${i}` }));
+  }
+  const inventory = { layout_rows: H.range(0, 4).map((i) => H.range(i * 12, i * 12 + 12)) };
+  const { groups } = H.loadTopology().buildTopologyModel(fabric, { inventory, width: 1100 });
+  assert.equal(groups.length, 2);
+  const [front, rear] = groups.map((group) => group.bays[0]);
+  assert.equal(front.w, rear.w, "the front and rear bay columns line up");
+  assert.equal(rear.w, 72, "reserve six 12 px gaps for five paths, not ten paths");
+  assert.deepEqual(Array.from(rear.ports, (p) => p.x - rear.x), [12, 24, 36, 48, 60]);
+  assert.deepEqual(Array.from(front.ports, (p) => p.x - front.x), [24, 48]);
+});
+
 // Board views (inventory layout rows): a port's target, its bay's box and a
 // label never overlap, and a bay's name leads with the words it shows (#1471,
 // #1465). Checked on every board the synthetic fabrics draw.
@@ -1277,12 +1321,12 @@ test("in a board, port marks never overlap their bay, another bay or a label, an
     // A bus junction is a circle.
     const dot = box ? null : /<circle\b[^>]*\bcx="([-\d.]+)" cy="([-\d.]+)" r="([\d.]+)"/.exec(match[2]);
     const [x, y, w, h] = box ? box.slice(1).map(Number) : [Number(dot[1]) - Number(dot[3]), Number(dot[2]) - Number(dot[3]), 2 * Number(dot[3]), 2 * Number(dot[3])];
-    // The button is the SVG group, not just its rectangle. Include the bay
-    // label's ascent (one em at the default 12 px); the browser spec measures
-    // the actual font bounds with the crawler.
-    const baseline = /<text class="topo-bay-number"[^>]* y="([-\d.]+)"/.exec(match[2]);
-    const top = baseline ? Math.min(y, Number(baseline[1]) - 12) : y;
-    return { name: /aria-label="([^"]*)"/.exec(match[1])?.[1] || "", body: match[2], x, y: top, w, h: y + h - top };
+    // Allow a 12 px ascent in the fast overlap check; the browser measures the actual glyphs.
+    for (const label of match[2].matchAll(/<text class="topo-bay-(?:number|device)"[^>]* y="([-\d.]+)"/g)) {
+      const baseline = Number(label[1]);
+      assert.ok(baseline - 12 >= y && baseline <= y + h, `bay label at ${baseline} outside tile ${y}..${y + h}`);
+    }
+    return { name: /aria-label="([^"]*)"/.exec(match[1])?.[1] || "", body: match[2], x, y, w, h };
   });
   const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x)) * Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
   const decode = (text) => text.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
