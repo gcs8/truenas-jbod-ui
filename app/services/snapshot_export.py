@@ -153,6 +153,7 @@ class SnapshotExportPendingWork:
     task: asyncio.Task[Any] | None = None
     waiters: int = 0
     started: bool = False
+    exclusive_group: str | None = None
 
 
 class SnapshotExportBusyError(RuntimeError):
@@ -163,7 +164,7 @@ class SnapshotExportBusyError(RuntimeError):
 
 
 class SnapshotExportWorkCoordinator:
-    """Process-wide single-flight admission for render and ZIP work."""
+    """Process-wide single-flight admission for export source, render and ZIP work."""
 
     def __init__(
         self,
@@ -227,11 +228,18 @@ class SnapshotExportWorkCoordinator:
         key: Hashable,
         retained_bytes: int | Callable[[], int],
         work: Callable[[], Awaitable[Any]],
+        exclusive_group: str | None = None,
     ) -> Any:
         self._bind_running_loop()
         pending = self._pending.get(key)
         if pending is None:
+            # Different scopes cannot materialize the same large source in parallel.
+            if exclusive_group is not None and any(p.exclusive_group == exclusive_group for p in self._pending.values()):
+                raise SnapshotExportBusyError()
             pending = self._admit(key, retained_bytes, work)
+            pending.exclusive_group = exclusive_group
+        elif exclusive_group is not None and pending.waiters >= self.max_pending_keys:
+            raise SnapshotExportBusyError()
         return await self._wait(pending)
 
     async def run_deferred(

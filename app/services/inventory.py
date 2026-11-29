@@ -232,6 +232,7 @@ from app.services.ssh_probe import (
     classify_ssh_command_failure,
     ssh_failure_reason,
 )
+from app.services import snapshot_export
 from app.services.slot_detail_store import SlotDetailCacheEntry, SlotDetailStore
 from app.services.smartctl_status import smartctl_exit_flags
 from app.services.supermicro_bmc import BMCInventory, SupermicroBMCService, bmc_request_url
@@ -2013,6 +2014,8 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
             SmartCacheKey,
             tuple[SmartSummaryView, datetime],
         ] = OrderedDict()
+        # Briefly remember unread rows for previews only; never suppress a real SMART read.
+        self._preview_detail_misses: OrderedDict[tuple[SmartCacheKey, SmartCacheGenerationToken], float] = OrderedDict()
         self._smart_persistence_lock = threading.Lock()
         # A pending snapshot fences conflicting disk writes without observing
         # its identity or detaching SMART owners before publication succeeds.
@@ -5067,20 +5070,60 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
         self._evict_expired_smart_cache_entries()
         keys = {index: self._smart_cache_key(slot) for index, slot in slots.items()
                 if slot_occupancy(slot) == "present" and self._slot_identity_state(slot) == "known"}
-        entries = (await asyncio.to_thread(self.slot_detail_store.load_all)
-                   if self.slot_detail_store and any(key not in self._smart_cache for key in keys.values()) else {})
+        generations = {key: self._smart_cache_generation_token(key) for key in keys.values()}
+        now = time.monotonic()
+        missing = {(key, generations[key]): slots[index] for index, key in keys.items()
+                   if key not in self._smart_cache and key not in self._smart_negative_cache and self._smart_disk_is_current(key)
+                   and self._preview_detail_misses.get((key, generations[key]), 0) <= now}
+        store = self.slot_detail_store
+        if missing and store is not None:
+            await snapshot_export.EXPORT_WORK_COORDINATOR.run(
+                key=("preview-slot-details", self, frozenset(missing)), exclusive_group="preview-slot-details",
+                retained_bytes=snapshot_export.DEFAULT_EXPORT_RENDER_RESERVATION_BYTES,
+                work=lambda: self._hydrate_preview_smart(missing, store),
+            )
         summaries = {}
         for index, slot in slots.items():
             if slot_occupancy(slot) == "empty" and (empty := self._empty_export_smart_summary(slot)) is not None:
                 summaries[str(index)] = empty.model_dump(mode="json")
         for index, key in keys.items():
-            if not self._smart_disk_is_current(key):
+            if not self._smart_request_is_current(key, generations[key]):
                 continue
             slot = slots[index]
-            summary = self._smart_cache.get(key) or self._build_persisted_smart_summary(slot, loaded_entries=entries)
+            summary = self._smart_cache.get(key)
             if summary is not None and summary.available and not self._smart_summary_identity_conflicts(slot, summary):
                 summaries[str(index)] = summary.model_dump(mode="json")
         return summaries
+
+    async def _hydrate_preview_smart(
+        self, missing: dict[tuple[SmartCacheKey, SmartCacheGenerationToken], SlotView], store: SlotDetailStore,
+    ) -> None:
+        def read_selected():
+            entries = store.load_all()
+            selected = {}
+            for token, slot in missing.items():
+                try:
+                    selected[token] = self._build_persisted_smart_summary(slot, loaded_entries=entries)
+                except _SmartIdentityConflict:
+                    selected[token] = None
+            return selected
+
+        # Only selected readings leave the worker, whose admission lasts until it exits.
+        selected = await _drain_inventory_worker(asyncio.get_running_loop().run_in_executor(None, read_selected))
+        for (key, generation), summary in selected.items():
+            if (key in self._smart_cache or key in self._smart_negative_cache
+                    or not self._smart_detail_request_is_current(key, generation)):
+                continue
+            if summary is not None and summary.available:
+                # A persisted reading is reusable, not fresh for a live SMART reader.
+                self._store_smart_summary_cache(missing[key, generation], summary, cache_key=key,
+                                                expected_generation=generation, expires_at=utcnow())
+            else:
+                miss = (key, generation)
+                self._preview_detail_misses[miss] = time.monotonic() + SMART_NEGATIVE_CACHE_TTL_SECONDS
+                self._preview_detail_misses.move_to_end(miss)
+                if len(self._preview_detail_misses) > SMART_NEGATIVE_CACHE_MAX_ENTRIES:
+                    self._preview_detail_misses.popitem(last=False)
 
     def _empty_export_smart_summary(self, slot: SlotView) -> SmartSummaryView | None:
         # Mirror the download's local answers. A conflicting device target is not proof of an empty bay.

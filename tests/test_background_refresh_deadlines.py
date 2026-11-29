@@ -1527,6 +1527,104 @@ class ReadsDuringARunningRefreshTests(RefreshDeadlineTests):
                 )
                 self.assertEqual(source, {str(item.slot): item.summary.model_dump(mode="json") for item in exact})
 
+    def persisted_preview_fixture(self):
+        from app.models.domain import SmartSummaryView
+
+        snapshot = self.service._cache[SHELF]
+        disk = snapshot.slots[0].model_copy(update={"serial": "preview-disk"})
+        second = disk.model_copy(update={"slot": 1, "serial": "other-disk"})
+        snapshot.slots = [disk, second]
+        self.service._observe_smart_disk_identities(snapshot.slots)
+        store = self.service.slot_detail_store
+        old = second.model_copy(update={"serial": "previous-disk"})
+        store.save_entries([self.service._build_slot_detail_entry(slot, smart_summary=SmartSummaryView(
+            available=True, power_on_hours=hours)) for slot, hours in ((disk, 37), (old, 81))])
+        return disk, store
+
+    async def test_estimates_share_one_detail_read_and_reuse_only_valid_readings(self) -> None:
+        disk, store = self.persisted_preview_fixture()
+        original = self.service.cached_export_smart
+        barrier = asyncio.Barrier(3)
+
+        async def together(slots):
+            await barrier.wait()
+            return await original(slots)
+
+        with patch.object(store, "load_all", wraps=store.load_all) as read:
+            with patch.object(self.service, "cached_export_smart", side_effect=together):
+                responses = await asyncio.gather(self.export(), self.export(), self.export())
+            self.assertEqual([item[0] for item in responses], [200, 200, 200])
+            self.assertEqual(read.call_count, 1)
+            key = self.service._smart_cache_key(disk)
+            self.assertEqual(self.service._smart_cache[key].power_on_hours, 37)
+            self.assertLessEqual(self.service._smart_cache_until[key], datetime.now(timezone.utc))
+            status, _, body = await self.export()
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)["unread_smart_bays"], 1)
+            self.assertNotIn(self.service._smart_cache_key(self.service._cache[SHELF].slots[1]), self.service._smart_cache)
+            self.assertEqual(read.call_count, 1)
+            self.service.get_slot_smart_summaries.assert_not_awaited()
+
+    async def test_cancelled_preview_keeps_one_parse_and_cannot_publish_after_disk_replacement(self) -> None:
+        from app.services.snapshot_export import EXPORT_WORK_COORDINATOR as coordinator, SnapshotExportBusyError
+
+        disk, store = self.persisted_preview_fixture()
+        entered, release = threading.Event(), threading.Event()
+        load_all = store.load_all
+
+        def hold_read():
+            rows = load_all()
+            entered.set()
+            if not release.wait(HANG_TIMEOUT_SECONDS):
+                raise TimeoutError("fixture did not release the read")
+            return rows
+
+        with patch.object(store, "load_all", side_effect=hold_read) as read:
+            waiter = asyncio.create_task(self.service.cached_export_smart({0: disk}))
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, HANG_TIMEOUT_SECONDS))
+                with patch.object(coordinator, "max_pending_keys", 1), self.assertRaises(SnapshotExportBusyError):
+                    await self.service.cached_export_smart({0: disk})
+                waiter.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await waiter
+                self.service._observe_smart_disk_identities([disk.model_copy(update={"serial": "replacement"})])
+                self.service._observe_smart_disk_identities([disk])
+                # Same identity again, but a new generation must neither join nor start a second parse.
+                with self.assertRaises(SnapshotExportBusyError):
+                    await self.service.cached_export_smart({0: disk})
+                self.assertEqual(read.call_count, 1)
+            finally:
+                release.set()
+                await asyncio.gather(waiter, return_exceptions=True)
+                await wait_for_condition(lambda: coordinator.pending_key_count == 0, timeout=HANG_TIMEOUT_SECONDS)
+            self.assertNotIn(self.service._smart_cache_key(disk), self.service._smart_cache)
+            self.assertEqual((await self.service.cached_export_smart({0: disk}))["0"]["power_on_hours"], 37)
+            self.assertEqual(read.call_count, 2)
+
+    async def test_busy_export_admission_refuses_preview_before_detail_read(self) -> None:
+        from app.services.snapshot_export import EXPORT_WORK_COORDINATOR as coordinator
+
+        _, store = self.persisted_preview_fixture()
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def occupied():
+            entered.set()
+            await release.wait()
+
+        with patch.object(coordinator, "max_pending_keys", 1), patch.object(store, "load_all", wraps=store.load_all) as read:
+            holder = asyncio.create_task(coordinator.run(key="occupied", retained_bytes=1, work=occupied))
+            try:
+                await asyncio.wait_for(entered.wait(), timeout=HANG_TIMEOUT_SECONDS)
+                status, headers, _ = await self.export()
+                self.assertEqual((status, headers.get("retry-after")), (503, "5"))
+                read.assert_not_called()
+            finally:
+                release.set()
+                await holder
+            self.assertEqual((await self.export())[0], 200)
+            read.assert_called_once()
+
     async def test_saved_view_preview_checks_disk_identity_before_using_a_physical_bay(self) -> None:
         from app.models.domain import SmartSummaryView
         from tests.test_snapshot_export import build_storage_view_runtime
