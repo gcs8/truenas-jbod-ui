@@ -25,6 +25,7 @@ from history_service.segment_catalog import (
     hash_descriptor,
     open_regular_file,
     path_entry_exists,
+    publication_link,
     require_unchanged,
     scan_folder,
 )
@@ -802,7 +803,8 @@ def _rotate_segmented_history_locked(
         )
         _remove_journal(journal_path, journal_record)
     except Exception:
-        if not marker_written:
+        # The first journal link can survive a later publication or fsync error.
+        if not marker_written and not path_entry_exists(journal_path):
             _cleanup_unjournaled_artifacts(rollback_records)
         raise
 
@@ -856,9 +858,16 @@ def _recover_pending_rotation_locked(
 
     configuration_records = find_import_seals(restore_configuration_folders())
     journal_pair: tuple[dict[str, Any], dict[str, Any]] | None = None
+    journal_link = None
     if path_entry_exists(journal_path):
         try:
-            journal_pair = read_activation_journal(journal_path)
+            journal_link = publication_link(
+                journal_path, prefix=".rotation-journal-", invalid="History activation journal is invalid.",
+            )
+            if journal_link is None:
+                journal_pair = read_activation_journal(journal_path)
+            else:
+                journal_pair = read_activation_journal(journal_path, rotation_publication=journal_link)
         except (OSError, ValueError):
             if configuration_records:
                 return configuration_recovery_incomplete(configuration_records, apply=apply)
@@ -873,7 +882,8 @@ def _recover_pending_rotation_locked(
                 apply=apply,
                 configuration_records=configuration_records,
             )
-        journal_pair = None
+        if journal_link is None:
+            journal_pair = None
     if configuration_records:
         return configuration_recovery_incomplete(configuration_records, apply=apply)
     segments_directory = _require_output_directory(segments_directory)
@@ -1153,6 +1163,8 @@ def _recover_pending_rotation_locked(
             "recovery_state": "prior-generation-ready-to-restore",
             "phase": phase,
         }
+    if journal_link is not None:
+        journal_link.finish(journal_path)
     _prepare_output_directory(segments_directory, source_metadata)
     if not live_hot_is_prior:
         _restore_hot(source, rollback_hot_record, mode=int(source_record["mode"]))
