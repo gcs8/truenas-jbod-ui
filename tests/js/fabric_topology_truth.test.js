@@ -828,10 +828,10 @@ test("disk path checks fold all bays with the same unread cause, not the individ
   fabric.traces[0].metrics.path_states.pop(); // One missing route really is a warning.
   const inventory = { layout_rows: H.range(0, 4).map((i) => H.range(i * 12, i * 12 + 12)) };
   const html = H.loadTopology().render(fabric, { inventory });
-  const warning = html.split('data-topology-check="ports"')[1].split("</li>")[0];
+  const warning = html.split('data-topology-check="ports"')[1]?.split("</li>")[0] || "";
   assert.match(warning, /Bay 00: no path via mpr1/);
   assert.ok(html.indexOf(warning) < html.indexOf('data-topology-check="ports:not_read"'));
-  const unread = html.split('data-topology-check="ports:not_read"')[1].split("</li>")[0];
+  const unread = html.split('data-topology-check="ports:not_read"')[1]?.split("</li>")[0] || "";
   const details = /<details [^>]*><summary>([^<]+)<\/summary>([\s\S]*?)<\/details>/.exec(unread);
   assert.ok(details, "the disk path check has a native bay disclosure");
   assert.match(details[1], /48 bays: .*no port row/);
