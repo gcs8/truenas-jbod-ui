@@ -592,7 +592,9 @@ class _CommandDeadline:
         self.until = time.monotonic() + seconds
         self.expired = threading.Event()
         self._lock = threading.Lock()
-        self._target = client
+        # SSHClient.close() detaches the transport; later commands in the same
+        # batch need the inactive transport to report a connection failure.
+        self._target: paramiko.Transport | paramiko.Channel | None = client.get_transport()
         self._timer = threading.Timer(max(0, seconds), self._expire)
         self._timer.start()
 
@@ -601,7 +603,8 @@ class _CommandDeadline:
             self.expired.set()
             target = self._target
         try:
-            target.close()
+            if target is not None:
+                target.close()
         except Exception:
             logger.warning("SSH deadline close failed", exc_info=False)
 
@@ -1163,7 +1166,8 @@ class SSHProbe:
             "password": self.config.password or None,
             "look_for_keys": False,
             "allow_agent": False,
-            "timeout": self.config.timeout_seconds,
+            # Give Paramiko's banner reader time to report its own timeout.
+            "timeout": self.config.timeout_seconds + 1,
             "banner_timeout": self.config.timeout_seconds,
             "auth_timeout": self.config.timeout_seconds,
         }
