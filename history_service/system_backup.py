@@ -115,8 +115,10 @@ from history_service.store import (
     SQLITE_CONNECT_TIMEOUT_SECONDS,
     VALIDATED_MEMBER_CHANGED_MESSAGE,
     HistoryStore,
+    ImportCountError,
     require_bounded_restored_timestamps,
     require_restorable_schema_version,
+    validated_import_counts,
 )
 
 
@@ -336,10 +338,11 @@ ExtractedMember = bytes | Path
 
 
 class _MemberContent(NamedTuple):
-    """The size and SHA-256 of a member's bytes."""
+    """Content identity and, for an admitted single-file import, its legacy counter seeds."""
 
     size_bytes: int
     sha256: str
+    import_seeds: tuple[tuple[str, int], ...] | None = None
 
 
 PASSPHRASE_REQUIRED_MESSAGE = "This backup is encrypted. Enter its passphrase to continue."
@@ -742,10 +745,10 @@ class _ImportActivationTransaction:
                         len(content), hashlib.sha256(content).hexdigest()
                     )
                 validated = (validated_members or {}).get(member_key)
-                if validated is not None and validated != staged_content:
+                if validated is not None and validated[:2] != staged_content[:2]:
                     raise ValueError(VALIDATED_MEMBER_CHANGED_MESSAGE)
                 self._staged_members[member_key] = staged_path
-                self._member_contents[member_key] = staged_content
+                self._member_contents[member_key] = validated or staged_content
             self._fsync_directory(self.staging_root)
             self._fsync_directory(self.rollback_root)
             self._fsync_directory(self.root)
@@ -1650,6 +1653,7 @@ class _ImportActivationTransaction:
             self._staged_member(member_key),
             size_bytes=content.size_bytes,
             sha256=content.sha256,
+            import_seeds=content.import_seeds,
             member_check=SystemBackupService._check_history_structure,
         )
         self._fsync_file(entry.target_path)
@@ -3762,6 +3766,7 @@ class SystemBackupService:
                 segment_content = self._validate_history_member(
                     extracted[member_key],
                     integrity_checked=history_integrity_checked,
+                    check_counts=False,
                 )
             except HistorySchemaVersionError as exc:
                 raise ValueError(exc.reason) from exc
@@ -4071,6 +4076,7 @@ class SystemBackupService:
                     validated[member_key] = self._validate_history_member(
                         content,
                         integrity_checked=history_integrity_checked,
+                        check_counts=manifest.get("schema_version") != SEGMENTED_BACKUP_SCHEMA_VERSION,
                     )
                 # In memory or on disk, the same streaming validator (#1286):
                 # one verdict, whatever the representation.
@@ -4102,6 +4108,8 @@ class SystemBackupService:
                     validator(self._extracted_member_bytes(content))
             except HistorySchemaVersionError as exc:
                 raise ValueError(exc.reason) from exc
+            except ImportCountError:
+                raise
             except JsonStateFileRefused as exc:
                 if isinstance(exc, JsonStateFileTooLarge) and exc.unit == "levels of nesting":
                     # Preserve the streaming validator's existing depth diagnostic.
@@ -4511,6 +4519,7 @@ class SystemBackupService:
         content: ExtractedMember,
         *,
         integrity_checked: bool = False,
+        check_counts: bool = True,
     ) -> _MemberContent:
         """Check a history member; return the size and SHA-256 it was judged at.
 
@@ -4530,15 +4539,16 @@ class SystemBackupService:
                 invalid="Backup bundle extracted member is not a regular file.",
                 single_link=False,
             ) as (descriptor, opened):
-                sha256 = hash_descriptor(descriptor, opened, changed=changed)
                 database_uri = f"file:/proc/self/fd/{descriptor}?mode=ro&immutable=1"
                 with closing(sqlite3.connect(database_uri, uri=True)) as connection:
+                    seeds = validated_import_counts(connection) if check_counts else None
+                    sha256 = hash_descriptor(descriptor, opened, changed=changed)
                     SystemBackupService._check_history_connection(
                         connection,
                         integrity_checked=integrity_checked,
                     )
                 require_unchanged(candidate_path, descriptor, opened, changed=changed)
-        return _MemberContent(opened.st_size, sha256)
+        return _MemberContent(opened.st_size, sha256, seeds)
 
     @staticmethod
     def _check_history_connection(

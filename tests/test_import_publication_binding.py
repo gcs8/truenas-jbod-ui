@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 import shutil
 import sqlite3
-import sys
+from contextlib import closing
 from pathlib import Path
 from typing import Callable
 from unittest.mock import patch
@@ -20,6 +20,7 @@ from history_service.store import HistoryStore, VALIDATED_MEMBER_CHANGED_MESSAGE
 from history_service.system_backup import SystemBackupService
 from tests import test_import_validated_member as validated
 from tests import test_restore_refusal_cleanup as refusal
+from tests.test_restore_history_schema_gate import _write_bundle
 
 
 class ImportPublicationBindingTests(refusal._ImportRootCleanup):
@@ -57,7 +58,7 @@ class ImportPublicationBindingTests(refusal._ImportRootCleanup):
             target_path: Path,
             **kwargs,
         ) -> None:
-            if target_path == self.live and not self.publication_seen:
+            if target_path == self.live and kwargs.get("expected_content") is not None and not self.publication_seen:
                 descriptor = kwargs.get("temp_descriptor")
                 self.assertIsInstance(descriptor, int)
                 if not isinstance(descriptor, int):
@@ -83,7 +84,7 @@ class ImportPublicationBindingTests(refusal._ImportRootCleanup):
     def _rewrite_metric_in_place(self, path: Path, *, suffix: str) -> None:
         replacement = self.root / f"changed-private-copy-{suffix}.sqlite3"
         shutil.copyfile(path, replacement)
-        with sqlite3.connect(replacement) as connection:
+        with closing(sqlite3.connect(replacement)) as connection:
             connection.execute("UPDATE metric_samples SET value_integer = 777")
             connection.commit()
         replacement_bytes = replacement.read_bytes()
@@ -110,9 +111,90 @@ class ImportPublicationBindingTests(refusal._ImportRootCleanup):
         self.assertFalse(os.path.lexists(self.live), "a refused first publication left live history")
 
     def test_clean_private_copy_is_published(self) -> None:
-        self._import(None)
+        member, = self.artifact.manifest["files"]
+        digest = (member["size_bytes"], member["sha256"])
+        real_hash = HistoryStore._hash_private_publication_descriptor
+        observations = []
+
+        def record_hash(descriptor):
+            observed = real_hash(descriptor)
+            observations.append((self.publication_seen, observed))
+            return observed
+
+        with (
+            patch.object(store_module, "MAX_IMPORT_COUNTED_ROWS", 2, create=True),
+            patch.object(HistoryStore, "_hash_private_publication_descriptor", staticmethod(record_hash)),
+            patch.object(HistoryStore, "_recount_restored_table_counts",
+                         wraps=HistoryStore._recount_restored_table_counts) as recount,
+        ):
+            self._import(None)
         self.assertTrue(self.publication_seen)
         self.assertEqual(refusal._metric_rows(self.live), self.IMPORTED_ROWS)
+        recount.assert_not_called()
+        self.assertEqual(observations, [(True, digest), (True, digest)])  # Before and after rename.
+
+    def test_import_refuses_a_disagreeing_stored_count(self) -> None:
+        member = refusal._history_database(self.root / "member.sqlite3", [self.ORDINARY] * 2)
+        with closing(sqlite3.connect(member)) as connection:
+            connection.execute("UPDATE history_table_counts SET row_count = 1 WHERE table_name = 'metric_samples'")
+            connection.commit()
+        bundle = self.root / "counts.zip"
+        _write_bundle(bundle, member.read_bytes(), segmented=False)
+        with self.assertRaisesRegex(ValueError, "row counts do not match"):
+            self.target.import_bundle_from_file(bundle)
+        self.assertEqual(refusal._dump(self.live), self.original_dump)
+
+    def test_import_row_budget_stops_before_scanning_the_whole_table(self) -> None:
+        member = refusal._history_database(self.root / "member.sqlite3", [self.ORDINARY] * 2048)
+        # Count SQLite VM work, not elapsed time. A full scan of the fixture
+        # costs more than the entire allowance below, even for a constant column.
+        instructions = 0
+        selects = []
+        real_connect = sqlite3.connect
+
+        def track(*args, **kwargs):
+            connection = real_connect(*args, **kwargs)
+
+            def tick():
+                nonlocal instructions
+                instructions += 10
+                return 0
+
+            connection.set_progress_handler(tick, 10)
+            connection.set_trace_callback(selects.append)
+            return connection
+
+        with (
+            patch.object(store_module, "MAX_IMPORT_COUNTED_ROWS", 3, create=True),
+            patch.object(sqlite3, "connect", track),
+            self.assertRaisesRegex(ValueError, "row budget"),
+        ):
+            SystemBackupService._validate_history_member(member)
+        self.assertLess(instructions, 2000)
+        # SQLite's Count opcode can walk a whole b-tree in one VM step.
+        # Rule it out too: a small progress count by itself is not proof.
+        with closing(real_connect(member)) as connection:
+            for query in selects:
+                opcodes = [row[1] for row in connection.execute("EXPLAIN " + query)]
+                self.assertNotIn("Count", opcodes)
+
+    def test_import_shares_the_row_budget_across_tables(self) -> None:
+        member = refusal._history_database(self.root / "member.sqlite3", [self.ORDINARY] * 2)
+        with closing(sqlite3.connect(member)) as connection:
+            connection.execute(
+                "INSERT INTO slot_events (observed_at, system_id, enclosure_key, slot, slot_label, "
+                "event_type, details_json) VALUES (?, 'system', 'enclosure', 1, 'slot-1', 'change', '{}')",
+                (self.ORDINARY,),
+            )
+            connection.commit()
+        bundle = self.root / "budget.zip"
+        _write_bundle(bundle, member.read_bytes(), segmented=False)
+        with (
+            patch.object(store_module, "MAX_IMPORT_COUNTED_ROWS", 2, create=True),
+            self.assertRaisesRegex(ValueError, "row budget"),
+        ):
+            self.target.import_bundle_from_file(bundle)
+        self.assertEqual(refusal._dump(self.live), self.original_dump)
 
     def test_multiply_linked_private_copy_is_refused(self) -> None:
         alias = self.root / "private-copy-alias.sqlite3"
@@ -148,39 +230,40 @@ class ImportPublicationBindingTests(refusal._ImportRootCleanup):
 
         with (
             patch.object(SystemBackupService, "_check_history_structure", check_then_change),
-            self.assertRaises(ValueError) as refused,
+            self.assertRaisesRegex(sqlite3.OperationalError, "readonly"),
         ):
             self._import(None)
-        self._assert_refused_unchanged(refused.exception, publication_seen=None)
+        self.assertFalse(self.publication_seen)
+        self.assertEqual(refusal._dump(self.live), self.original_dump)
 
     def test_private_copy_changed_before_publish_hash_is_refused(self) -> None:
+        # A failed pre-rename comparison must not install even briefly; the
+        # post-rename comparison and rollback are separate guards.
         real_hash = HistoryStore._hash_private_publication_descriptor
-        changed = False
+        real_rename = HistoryStore._rename_at2
+        candidate = []
+        renamed = []
 
-        def rewrite_before_publish_hash(descriptor: int) -> tuple[int, str]:
-            nonlocal changed
-            connection = sys._getframe(1).f_locals.get("restore_connection")
-            if isinstance(connection, sqlite3.Connection):
-                try:
-                    connection.execute("SELECT 1")
-                except sqlite3.ProgrammingError:
-                    if not changed:
-                        changed = True
-                        private_path = Path(os.readlink(f"/proc/self/fd/{descriptor}"))
-                        self._rewrite_metric_in_place(private_path, suffix="before-publish-hash")
-            return real_hash(descriptor)
+        def mismatch(descriptor):
+            size, digest = real_hash(descriptor)
+            if self.publication_seen and not renamed:
+                return size, "different digest"
+            return size, digest
+
+        def record_rename(source, target, **kwargs):
+            if source in candidate and target == self.live:
+                renamed.append(target)
+            return real_rename(source, target, **kwargs)
 
         with (
-            patch.object(
-                HistoryStore,
-                "_hash_private_publication_descriptor",
-                staticmethod(rewrite_before_publish_hash),
-            ),
+            patch.object(HistoryStore, "_hash_private_publication_descriptor", staticmethod(mismatch)),
+            patch.object(HistoryStore, "_rename_at2", staticmethod(record_rename)),
             self.assertRaises(ValueError) as refused,
         ):
-            self._import(None)
-        self.assertTrue(changed, "the pre-publish rewrite hook did not run")
-        self._assert_refused_unchanged(refused.exception, publication_seen=None)
+            self._import(lambda path, _: candidate.append(path))
+        self._assert_refused_unchanged(refused.exception)
+        self.assertTrue(candidate)
+        self.assertFalse(renamed)
 
     def test_live_file_rewritten_after_rename_is_rolled_back(self) -> None:
         real_rename = HistoryStore._rename_at2

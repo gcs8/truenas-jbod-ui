@@ -35,6 +35,7 @@ from history_service.segment_catalog import (
     hash_descriptor,
     open_regular_file,
     path_entry_exists,
+    require_unchanged,
 )
 from history_service.segment_reader import (
     MAX_HISTORY_QUERY_LIMIT,
@@ -81,6 +82,7 @@ INDEX_BUILD_MIN_RECORD_OVERHEAD_BYTES = 2
 MIB = 1024 * 1024
 # Tables whose row counts history_table_counts tracks through triggers.
 HISTORY_COUNTED_TABLES = ("slot_events", "metric_samples", "metric_rollups")
+MAX_IMPORT_COUNTED_ROWS = 20_000_000
 # How long an index build waits for exact-count scans already running before it
 # starts anyway. New exact-count requests are deferred as soon as it waits.
 INDEX_BUILD_EXACT_SCAN_DRAIN_SECONDS = 60.0
@@ -241,15 +243,53 @@ PRIVATE_COPY_SIDE_FILE_MESSAGE = (
     "staged history member, so the copy would not be read as the member that "
     "was validated. Nothing was restored and the current history was not changed."
 )
-PRIVATE_COPY_WAL_MESSAGE = (
-    "SQLite opened the private copy of the staged history member with a "
-    "write-ahead log next to it, so the copy would not be read as the member "
-    "that was validated. Nothing was restored and the current history was not changed."
-)
-# Database header bytes 18 and 19 (file format write and read versions):
-# 1 is rollback journaling, so SQLite does not start a write-ahead log itself.
-_ROLLBACK_JOURNAL_FILE_FORMAT = b"\x01\x01"
-_FILE_FORMAT_HEADER_OFFSET = 18
+
+
+class ImportCountError(ValueError):
+    """An operator-safe refusal from single-file import count admission."""
+
+
+def validated_import_counts(connection: sqlite3.Connection) -> tuple[tuple[str, int], ...]:
+    """Check stored counters without writing; return only counters a legacy import lacks."""
+    require_restorable_schema_version(int(connection.execute("PRAGMA user_version").fetchone()[0]))
+    remaining = MAX_IMPORT_COUNTED_ROWS
+    counts = {}
+    mismatch = "History import row counts do not match the stored table counts."
+    for name in HISTORY_COUNTED_TABLES:
+        table = connection.execute(
+            "SELECT type = 'table' AND rootpage > 0 FROM sqlite_master WHERE name = ? COLLATE NOCASE",
+            (name,),
+        ).fetchone()
+        if table is not None and not table[0]:
+            raise ImportCountError(mismatch)
+        count = 0  # Older releases have no rollups.
+        if table is not None:
+            # LIMIT the input, not the aggregate. One extra row proves overflow.
+            count = connection.execute(
+                f'SELECT count(*) FROM (SELECT 1 FROM "{name}" NOT INDEXED LIMIT ?)',
+                (remaining + 1,),
+            ).fetchone()[0]
+            if count > remaining:
+                raise ImportCountError(f"History import exceeds the {MAX_IMPORT_COUNTED_ROWS:,} row budget.")
+            remaining -= count
+        counts[name] = count
+    # Do not evaluate a view or generated column supplied in place of the counters.
+    definition = connection.execute(
+        "SELECT type = 'table' AND sql = ? FROM sqlite_master WHERE name = 'history_table_counts' COLLATE NOCASE",
+        ("CREATE TABLE history_table_counts " + _COUNT_TABLE_COLUMNS,),
+    ).fetchone()
+    if definition is None:
+        return tuple(counts.items())  # Startup creates the table for pre-counter releases.
+    if not definition[0]:
+        raise ImportCountError(mismatch)
+    stored = connection.execute(
+        "SELECT CASE WHEN table_name IN (?, ?, ?) THEN table_name END, "
+        "CASE WHEN typeof(row_count) = 'integer' THEN row_count END "
+        "FROM history_table_counts NOT INDEXED LIMIT ?", (*counts, len(counts) + 1),
+    ).fetchall()
+    if len(stored) == len(counts) and dict(stored) == counts:
+        return ()
+    raise ImportCountError(mismatch)
 
 
 def require_bounded_restored_timestamps(connection: sqlite3.Connection) -> None:
@@ -492,6 +532,11 @@ def _indent_sql(sql: str, spaces: int) -> str:
     return prefix + sql.replace("\n", f"\n{prefix}")
 
 
+_COUNT_TABLE_COLUMNS = """(
+    table_name TEXT PRIMARY KEY,
+    row_count INTEGER NOT NULL CHECK (row_count >= 0)
+)"""
+
 _BASE_SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS slot_state_current (
 {_SLOT_STATE_SCHEMA_COLUMNS_SQL},
@@ -582,10 +627,7 @@ CREATE TABLE IF NOT EXISTS metric_rollups (
     )
 );
 
-CREATE TABLE IF NOT EXISTS history_table_counts (
-    table_name TEXT PRIMARY KEY,
-    row_count INTEGER NOT NULL CHECK (row_count >= 0)
-);
+CREATE TABLE IF NOT EXISTS history_table_counts {_COUNT_TABLE_COLUMNS};
 
 CREATE TABLE IF NOT EXISTS history_maintenance_state (
     name TEXT PRIMARY KEY,
@@ -1965,7 +2007,10 @@ class HistoryStore:
         finally:
             os.close(descriptor)
 
-    def _initialize_schema(self, *, migration_lock_held: bool = False) -> None:
+    def _initialize_schema(
+        self, *, migration_lock_held: bool = False,
+        import_seeds: tuple[tuple[str, int], ...] | None = None,
+    ) -> None:
         with closing(self._connect(migration_lock_held=migration_lock_held)) as connection:
             # The upgrade may build identity or chronological indexes and
             # backfill large tables; keep its sorter spill on disk (#1092).
@@ -1985,7 +2030,12 @@ class HistoryStore:
             self._backfill_disk_identity_keys_once(connection)
             self._ensure_identity_indexes(connection)
             self._ensure_chronological_indexes(connection)
-            self._synchronize_table_counts(connection)
+            if import_seeds is None:
+                self._synchronize_table_counts(connection)
+            elif import_seeds:
+                connection.executemany(
+                    "INSERT INTO history_table_counts (table_name, row_count) VALUES (?, ?)", import_seeds
+                )
             connection.commit()
 
     @staticmethod
@@ -2795,6 +2845,7 @@ class HistoryStore:
         rollback_allowance: Counter[tuple[str, str, str]] | None = None,
         member_check: Callable[[sqlite3.Connection], None] | None = None,
         validated_content: tuple[int, str] | None = None,
+        import_seeds: tuple[tuple[str, int], ...] | None = None,
     ) -> None:
         source = Path(source_path)
         if not source.exists():
@@ -2832,8 +2883,7 @@ class HistoryStore:
                 if validated_content is not None:
                     # The private copy is the validated content or nothing:
                     # it is the only file checked and published (#1422).
-                    self._copy_validated_member(source, temp_fd, *validated_content)
-                    os.pwrite(temp_fd, _ROLLBACK_JOURNAL_FILE_FORMAT, _FILE_FORMAT_HEADER_OFFSET)
+                    import_seeds = self._copy_validated_member(source, temp_fd, *validated_content, import_seeds)
                 with ExitStack() as connections:
                     source_connection = (
                         connections.enter_context(closing(sqlite3.connect(str(source))))
@@ -2841,12 +2891,13 @@ class HistoryStore:
                         else None
                     )
                     restore_connection = connections.enter_context(
-                        closing(sqlite3.connect(f"/proc/self/fd/{temp_fd}"))
+                        closing(sqlite3.connect(f"file:/proc/self/fd/{temp_fd}?mode=ro&immutable=1", uri=True))
+                        if validated_content is not None else closing(sqlite3.connect(f"/proc/self/fd/{temp_fd}"))
                     )
                     if validated_content is not None:
                         self._read_private_copy_alone(restore_connection, temp_path)
-                    restore_connection.execute("PRAGMA journal_mode=MEMORY")
                     if source_connection is not None:
+                        restore_connection.execute("PRAGMA journal_mode=MEMORY")
                         source_connection.backup(restore_connection)
                     # Gate the exact bytes about to be published (#1189); a
                     # refusal leaves only the private temp copy, which the
@@ -2854,15 +2905,6 @@ class HistoryStore:
                     require_restorable_schema_version(
                         int(restore_connection.execute("PRAGMA user_version").fetchone()[0])
                     )
-                    if validated_content is not None:
-                        # Recount before the validation hash: the counters are
-                        # derived from the checked data and must be part of the
-                        # exact bytes that every later hash must match (#1449).
-                        self._recount_restored_table_counts(restore_connection)
-                        restore_connection.commit()
-                        validation_content = self._hash_private_publication_descriptor(temp_fd)
-                    else:
-                        validation_content = None
                     # An import's member checks run again on the copy that is
                     # published, not only on the file validated earlier (#1422).
                     # The timestamp bound below is not part of them, so it
@@ -2884,38 +2926,22 @@ class HistoryStore:
                         self._recount_restored_table_counts(restore_connection)
                         restore_connection.commit()
 
-                publish_content = (
-                    self._hash_private_publication_descriptor(temp_fd)
-                    if validation_content is not None
-                    else None
-                )
-                if (
-                    validation_content is not None
-                    and publish_content != validation_content
-                ):
-                    raise ValueError(VALIDATED_MEMBER_CHANGED_MESSAGE)
                 os.fchown(temp_fd, ownership_metadata.st_uid, ownership_metadata.st_gid)
                 publish_descriptor = temp_fd
                 temp_fd = None
-                if publish_content is None:
-                    self._publish_replacement(
-                        temp_path,
-                        self.file_path,
-                        temp_descriptor=publish_descriptor,
-                    )
+                if validated_content is None:
+                    self._publish_replacement(temp_path, self.file_path, temp_descriptor=publish_descriptor)
                 else:
                     self._publish_replacement(
-                        temp_path,
-                        self.file_path,
-                        temp_descriptor=publish_descriptor,
-                        expected_content=validation_content,
+                        temp_path, self.file_path, temp_descriptor=publish_descriptor,
+                        expected_content=validated_content,
                     )
                 for suffix in ("-shm", "-wal"):
                     Path(f"{self.file_path}{suffix}").unlink(missing_ok=True)
                 self._normalize_database_permissions()
                 self._journal_mode_identity = None
                 if self._initialize_enabled:
-                    self._initialize_schema(migration_lock_held=True)
+                    self._initialize_schema(migration_lock_held=True, import_seeds=import_seeds)
         finally:
             if temp_fd is not None:
                 os.close(temp_fd)
@@ -2936,6 +2962,7 @@ class HistoryStore:
         size_bytes: int,
         sha256: str,
         member_check: Callable[[sqlite3.Connection], None],
+        import_seeds: tuple[tuple[str, int], ...] | None = None,
     ) -> None:
         """Install an import's staged history member exactly as it was validated.
 
@@ -2954,6 +2981,7 @@ class HistoryStore:
                     source_path,
                     member_check=member_check,
                     validated_content=(size_bytes, sha256),
+                    import_seeds=import_seeds,
                 )
         finally:
             self._hot_summary_counts.clear()
@@ -2964,7 +2992,8 @@ class HistoryStore:
         target_descriptor: int,
         size_bytes: int,
         sha256: str,
-    ) -> None:
+        import_seeds: tuple[tuple[str, int], ...] | None,
+    ) -> tuple[tuple[str, int], ...]:
         """Copy ``source`` through one opened descriptor, hashing what is copied.
 
         Refuses unless the copied bytes have exactly the validated size and
@@ -2997,6 +3026,14 @@ class HistoryStore:
                 or digest.hexdigest() != sha256
             ):
                 raise ValueError(VALIDATED_MEMBER_CHANGED_MESSAGE)
+            if import_seeds is None:
+                # Direct restores may have only the size and hash. Count from the
+                # same opened file that produced that hash, never from a new path.
+                uri = f"file:/proc/self/fd/{descriptor}?mode=ro&immutable=1"
+                with closing(sqlite3.connect(uri, uri=True)) as connection:
+                    import_seeds = validated_import_counts(connection)
+                require_unchanged(source, descriptor, opened, changed=VALIDATED_MEMBER_CHANGED_MESSAGE)
+            return import_seeds
 
     @staticmethod
     def _hash_private_publication_descriptor(descriptor: int) -> tuple[int, str]:
@@ -3036,20 +3073,11 @@ class HistoryStore:
     ) -> None:
         """Make ``connection`` read the private copy as the one file it is.
 
-        Its header already records rollback journaling. With an exclusive lock
-        SQLite looks for a rollback journal or write-ahead log only at its
-        first read, so one appearing later is never read. A side file present
-        at that first read, or a write-ahead log SQLite opened there, refuses
-        the restore (#1422).
+        The immutable connection never replays side files or changes a WAL-mode
+        header. Refuse side files present on either side of its first read.
         """
-        connection.execute("PRAGMA locking_mode=EXCLUSIVE")
         cls._refuse_private_copy_side_files(private_path)
         connection.execute("PRAGMA schema_version").fetchone()
-        if str(connection.execute("PRAGMA journal_mode").fetchone()[0]).lower() == "wal":
-            raise ValueError(PRIVATE_COPY_WAL_MESSAGE)
-        # A rollback journal that appeared between the check above and the
-        # first read is replayed by SQLite at that read and, under the
-        # exclusive lock, stays beside the copy: check again after the read.
         cls._refuse_private_copy_side_files(private_path)
 
     @staticmethod
