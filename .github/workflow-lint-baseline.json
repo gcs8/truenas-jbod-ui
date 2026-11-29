@@ -16,12 +16,22 @@
     {
       "rule": "dangerous-triggers",
       "path": ".github/workflows/pr-labels.yml",
-      "line": 7,
+      "line": 12,
       "column": 3,
       "severity": "High",
       "confidence": "Medium",
-      "source_sha256": "8150fa236fbe0f8d22a557beebc64618f8594c5e49cd6b392aeb79e4ea1eb80c",
-      "reason": "The existing title step uses fixed label names. Approval reads a live label and runs only the helper extracted from the workflow revision against a bare object store, with no candidate checkout, import or credential in the comparison step."
+      "source_sha256": "d0c036a2f2f3f07c8c1fd71c3ef7b189dec5314f0c5d035a83342103cfc09e63",
+      "reason": "The labeler intentionally uses pull_request_target for its label-write token. It only reads the event title and number through environment variables, derives fixed label names, and calls the GitHub labels API. It never checks out or executes pull-request code. The whole workflow hash binds that safety argument, including every step, not just the trigger."
+    },
+    {
+      "rule": "dangerous-triggers",
+      "path": ".github/workflows/test-removal.yml",
+      "line": 4,
+      "column": 3,
+      "severity": "High",
+      "confidence": "Medium",
+      "source_sha256": "3e9463eebba792591ac1a99cffd4e6e59ad27beff966c66ceb4b19b318c7d34a",
+      "reason": "The admission job requires the base workflow. Its permissions are read-only. It fetches public Git objects without checkout, runs only the helper at the workflow revision, and never imports candidate tests or tools. Only the live label, source ref update and pull request head can authorize reported removals."
     },
     {
       "rule": "template-injection",

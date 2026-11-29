@@ -1,11 +1,19 @@
 name: PR type labels
 
-# Reuse the trusted metadata runner. Only the title step writes labels.
-# The admission step uses public Git objects, never a candidate checkout.
+# Applies the release-notes type label from the pull request title's
+# conventional prefix so `.github/release.yml` can categorize it. Runs in the
+# base branch context with the default token only; it never checks out or runs
+# pull request code and reads nothing but the event title and number.
 
 on:
+  # No `synchronize`: the job reads only the pull request title, so a new
+  # commit cannot change its result. Re-running it on every push produced a
+  # CANCELLED check that contributors read as a failure (#TBD).
   pull_request_target:
-    types: [opened, edited, reopened, synchronize, labeled, unlabeled]
+    types:
+      - opened
+      - edited
+      - reopened
 
 permissions:
   pull-requests: write
@@ -21,7 +29,6 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Derive and apply labels
-        if: contains(fromJSON('["opened","edited","reopened"]'), github.event.action)
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -126,33 +133,3 @@ jobs:
             fi
           done
           echo "Applied: ${want[*]}"
-
-      - name: Read current test-removal approval
-        id: removal-approval
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          set -euo pipefail
-          approved=$(gh pr view "$PR_NUMBER" --json labels --jq '[.labels[].name] | index("tests-removed-ok") != null')
-          test "$approved" = true || test "$approved" = false
-          echo "approved=$approved" >> "$GITHUB_OUTPUT"
-
-      - name: Check test removal
-        env:
-          TRUSTED_SHA: ${{ github.workflow_sha }}
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          APPROVED: ${{ steps.removal-approval.outputs.approved }}
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP"
-          git init --bare objects.git
-          cd objects.git
-          git fetch --no-tags --depth=2 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" \
-            "$TRUSTED_SHA" "refs/pull/$PR_NUMBER/merge:refs/ci/merge"
-          git show "$TRUSTED_SHA:.github/scripts/test_removal.py" > "$RUNNER_TEMP/test_removal.py"
-          options=()
-          if [[ "$APPROVED" = true ]]; then options+=(--approved); fi
-          python3 -I "$RUNNER_TEMP/test_removal.py" refs/ci/merge "$PR_HEAD" "${options[@]}"

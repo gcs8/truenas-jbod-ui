@@ -41,9 +41,12 @@ scheduled, not platform-dependent outcomes.
 
 ``compare`` lists identities present in a base inventory but missing from the
 candidate (removed or renamed tests) and those that are new. Removals fail
-unless ``--removals-approved`` is given. CI uses this dynamic comparison only
-for diagnostics. The base-owned metadata workflow decides removal approval
-without executing this script or importing candidate tests.
+unless ``--removals-approved`` is given; CI passes it only when the pull request
+carries the ``tests-removed-ok`` label. This is a guard against unnoticed
+removal, not a trust boundary: it runs in the pull request's own workflow, with
+this script and the test code from the pull request, so a pull request that
+edits ``.github/workflows/ci.yml``, this script or the test code it imports can
+switch it off. Such an edit needs the same reviewer attention as a removal.
 
 Local full runs keep using discovery (``scripts/dev_check.py --safe``); the shard
 table only serves CI. Rebalance it from a per-test timing run when a shard

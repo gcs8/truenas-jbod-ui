@@ -45,7 +45,7 @@ meaning; the gate never uses `--no-exit-codes` or a severity cutoff.
 
 ## Reviewed findings
 
-`.github/workflow-lint-baseline.json` contains three existing findings, not
+`.github/workflow-lint-baseline.json` contains four reviewed findings, not
 rule-wide ignores. Each entry requires a reason, native rule, path, one-based
 primary line and column, severity, confidence, and the SHA-256 of the complete
 workflow. Unknown fields, duplicate JSON keys or identities, malformed reports,
@@ -60,11 +60,15 @@ The current dispositions are:
   pins version 10.9.8 and disables lifecycle scripts, but is not integrity-locked.
   Its low-severity package-resolution risk remains accepted for this exact
   audit-only step. This is not described as a false positive.
-- `dangerous-triggers` in `pr-labels.yml`, line 7. The label-writing step still
-  derives labels from a fixed mapping. The test-removal step fetches Git
-  objects without credentials or checkout and runs only the helper from the
-  workflow's trusted revision. No candidate code runs in the job. The hash
-  binds this workflow; changes to the helper require source review as well.
+- `dangerous-triggers` in `pr-labels.yml`, line 12. The labeler needs its
+  intentional label-write token but never checks out or runs pull-request
+  code. The title and number enter through environment variables and label
+  names come from a fixed mapping. The full workflow hash protects that review
+  boundary. The scanner's high severity is preserved in the baseline.
+- `dangerous-triggers` in `test-removal.yml`, line 4. The read-only job
+  compares Git objects without a candidate checkout, using only the helper
+  extracted at the workflow revision. It evaluates neither candidate tests
+  nor candidate workflows. The full workflow hash binds that review.
 - `template-injection` in `publish-public-demo.yml`, line 149. This informational,
   low-confidence finding concerns a Pages URL produced by the pinned
   `deploy-pages` action. Readback is dispatch-only after deployment, not a
@@ -102,7 +106,7 @@ Messages, descriptions, URLs, source snippets and native stderr remain private;
 raw reports are not uploaded. These locations remain available in the failed
 job log after the ephemeral runner is discarded.
 Missing or malformed JSON is never treated as an empty finding set. A clean
-current gate means actionlint has no findings and zizmor has exactly the three
+current gate means actionlint has no findings and zizmor has exactly the four
 reviewed findings. It does not mean zizmor itself returned zero findings.
 
 SBOMs, signing, provenance, Scorecard, security policy files, code ownership,

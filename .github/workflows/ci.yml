@@ -312,6 +312,9 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+      # Only the label read below uses the token; no step that imports test
+      # code sees it.
+      pull-requests: read
     strategy:
       fail-fast: false
       matrix:
@@ -319,6 +322,24 @@ jobs:
     env:
       PYTHONDONTWRITEBYTECODE: "1"
     steps:
+      - name: Read test-removal approval
+        id: removal-approval
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          # Read live so adding the label and rerunning this job takes effect.
+          # This is the first step: it runs before checkout, dependency
+          # installation or any test import, so no pull-request code has run on
+          # this runner while the token is in use. That keeps the token away
+          # from test code; it does not stop a pull request editing this step.
+          approved="$(gh pr view "$PR_NUMBER" --json labels --jq '[.labels[].name] | index("tests-removed-ok") != null')"
+          test "$approved" = true || test "$approved" = false
+          echo "approved=${approved}" >> "$GITHUB_OUTPUT"
+
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -365,16 +386,21 @@ jobs:
           SHARD_JOB_RESULT: ${{ needs.python-unittest.result }}
         run: test "$SHARD_JOB_RESULT" = success
 
-      # Dynamic discovery is diagnostic only. The base workflow decides removal
-      # approval without running candidate code. Main comparisons remain advisory.
+      # A test deleted and another added keeps every candidate-only check
+      # green, so compare with the base. Pull requests fail on a removed or
+      # renamed test unless they carry `tests-removed-ok`; pushes to main only
+      # report. This is a guard against unnoticed removal, not a trust
+      # boundary: the job runs this file, scripts/run_test_shard.py and the
+      # test code as the pull request has them, so a pull request that edits
+      # them can switch it off. Review such an edit like a removal.
       - name: Compare test identities with the base
         if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
-        continue-on-error: true
+        continue-on-error: ${{ github.event_name != 'pull_request' }}
         env:
-          BEFORE_SHA: ${{ github.event.before }}
+          BASE_SHA: ${{ github.event.before }}
+          REMOVALS_APPROVED: ${{ steps.removal-approval.outputs.approved == 'true' }}
         run: |
           set -euo pipefail
-          BASE_SHA="$BEFORE_SHA"
           if [[ "$GITHUB_EVENT_NAME" = pull_request ]]; then BASE_SHA=$(git rev-parse HEAD^1); fi
           git cat-file -e "${BASE_SHA}^{commit}"
           base_dir="$RUNNER_TEMP/base-source"
@@ -391,10 +417,15 @@ jobs:
           # import path while the base's tests are imported.
           (cd "$base_dir" && "$base_python" -I "$GITHUB_WORKSPACE/scripts/run_test_shard.py" discover \
             --root "$base_dir" --output "$RUNNER_TEMP/test-identities/base.json")
+          approval=()
+          if [ "$REMOVALS_APPROVED" = true ]; then
+            approval=(--removals-approved)
+          fi
           python scripts/run_test_shard.py compare \
             --base "$RUNNER_TEMP/test-identities/base.json" \
             --candidate "$RUNNER_TEMP/test-identities/candidate.json" \
-            --summary "$GITHUB_STEP_SUMMARY"
+            --summary "$GITHUB_STEP_SUMMARY" \
+            "${approval[@]}"
 
       - name: Upload test identities
         if: always()
