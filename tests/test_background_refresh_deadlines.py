@@ -1607,6 +1607,65 @@ class ReadsDuringARunningRefreshTests(RefreshDeadlineTests):
         self.assertIs(self.exported_snapshots[0], current)
         self.assert_no_new_appliance_call()
 
+    async def test_estimate_refreshes_an_unvisited_selected_enclosure_once(self) -> None:
+        from tests.core_ses_fixtures import sesutil_map
+
+        rear = "500cccc00000111"
+        shelves = sesutil_map(("ses0", "Synthetic front", SHELF, 12, {0: "da0"}),
+                              ("ses1", "Synthetic rear", rear, 12, {0: "da1"}))
+
+        async def estimate():
+            return await call_app(self.application, "POST", "/api/export/enclosure-snapshot/estimate",
+                                  query=f"system_id={SYSTEM_ID}&enclosure_id={SHELF}",
+                                  body={"include_live_enclosures": True, "enclosure_ids": [SHELF, rear]})
+
+        self.exporter.estimate_enclosure_snapshot_export = AsyncMock(return_value={"ok": True})
+        with (patch.dict(SSH_OUTPUTS, {"sesutil map": shelves}),
+              patch.object(inventory_module, "BACKGROUND_REFRESH_DEADLINE_SECONDS", 60.0),
+              patch.object(self.service, "_background_snapshot_refresh", wraps=self.service._background_snapshot_refresh) as builds):
+            front = await self.service.get_snapshot(force_refresh=True, selected_enclosure_id=SHELF)
+            self.assertIn(rear, {option.id for option in front.enclosures})
+            self.assertNotIn(rear, self.service._cache)
+            reads = self.appliance.reads
+            self.appliance.hang_next = True
+            status, headers, _ = await asyncio.wait_for(estimate(), timeout=ANSWER_CEILING_SECONDS)
+            self.assertEqual((status, headers.get("retry-after")), (503, "2"))
+            self.assertEqual(set(self.service._snapshot_refresh_tasks), {rear})
+            refresh = self.service._snapshot_refresh_tasks[rear]
+            await asyncio.wait_for(self.appliance.hung.wait(), timeout=HANG_TIMEOUT_SECONDS)
+            status, headers, _ = await asyncio.wait_for(estimate(), timeout=ANSWER_CEILING_SECONDS)
+            self.assertEqual((status, headers.get("retry-after")), (503, "2"))
+            self.assertEqual(self.service._snapshot_refresh_tasks, {rear: refresh})
+            self.appliance.answer.set()
+            await asyncio.wait_for(refresh, timeout=HANG_TIMEOUT_SECONDS)
+            self.assertEqual(self.service._cache[rear].selected_enclosure_id, rear)
+            status, _, body = await estimate()
+            self.assertEqual(status, 200, body[:300])
+            builds.assert_awaited_once_with(rear, default_selection=False)
+            self.assertEqual(self.appliance.reads, reads + 1)
+            self.service.get_slot_smart_summaries.assert_not_awaited()
+            scopes = self.exporter.estimate_enclosure_snapshot_export.await_args.kwargs["live_enclosure_snapshots"]
+            self.assertEqual(set(scopes), {SHELF, rear})
+
+    async def test_estimate_recovers_inventory_without_saved_view_inputs(self) -> None:
+        # A snapshot carried over a settings reload may have no associated source bundle.
+        self.service._view_order_read_inputs.clear()
+        self.appliance.hang_next = True
+        query = f"system_id={SYSTEM_ID}&enclosure_id={SHELF}"
+
+        async def estimate():
+            return await call_app(self.application, "POST", "/api/export/enclosure-snapshot/estimate",
+                                  query=query, body={"include_storage_views": True})
+
+        status, headers, _ = await estimate()
+        self.assertEqual((status, headers.get("retry-after")), (503, "2"))
+        self.assertIn(SHELF, self.service._snapshot_refresh_tasks)
+        refresh = self.service._snapshot_refresh_tasks[SHELF]
+        self.appliance.answer.set()
+        await asyncio.wait_for(refresh, timeout=HANG_TIMEOUT_SECONDS)
+        status, _, body = await estimate()
+        self.assertEqual(status, 200, body[:300])
+
     async def test_export_estimate_with_no_cached_view_answers_a_retryable_busy(self) -> None:
         with patch.object(inventory_module, "BACKGROUND_REFRESH_DEADLINE_SECONDS", 60.0, create=True):
             await self.start_hung_page_refresh()

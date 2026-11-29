@@ -3227,6 +3227,15 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
                         discovered_snapshot = None
         if selected_enclosure_id is None:
             return self._canonical_default_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY, discovered_snapshot
+        self._validate_enclosure_selection(selected_enclosure_id, options)
+        return selected_enclosure_id, (
+            discovered_snapshot
+            if discovered_snapshot is not None
+            and discovered_snapshot.selected_enclosure_id == selected_enclosure_id
+            else None
+        )
+
+    def _validate_enclosure_selection(self, selected_enclosure_id: str, options: dict[str, EnclosureOption]) -> None:
         if selected_enclosure_id not in options:
             # Explicit CORE stacks are opt-in views of discovered shelves, not
             # new identities inferred from matching model names. Admit only
@@ -3249,12 +3258,6 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
                 ):
                     raise SplitEnclosureError(selected_enclosure_id, members)
                 raise UnknownEnclosureError()
-        return selected_enclosure_id, (
-            discovered_snapshot
-            if discovered_snapshot is not None
-            and discovered_snapshot.selected_enclosure_id == selected_enclosure_id
-            else None
-        )
 
     def _learn_canonical_options_from_cache(self) -> None:
         if self._canonical_enclosure_options is not None:
@@ -3828,6 +3831,7 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
         )
         active_inputs = self._opening_order_inputs_for(active_snapshot)
         if cache_only and active_inputs is None:
+            self._schedule_missing_export_inventory(active_snapshot.selected_enclosure_id)
             raise SnapshotRefreshWaitTimeout()
         # Cached, supplied and freshly built snapshots retain their own source.
         # Legacy snapshots without an association still serialize via the normal
@@ -5032,12 +5036,27 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
             return None
         return max(self._cache.values(), key=lambda snapshot: snapshot.last_updated)
 
+    def _schedule_missing_export_inventory(self, enclosure_id: str | None) -> None:
+        key = enclosure_id or self._canonical_default_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY
+        if self._snapshot_key_is_active(key):
+            return
+        options = self._canonical_enclosure_options
+        # Before discovery, one worker must learn the real options. Do not queue a task per supplied ID.
+        if options is None and (self._snapshot_discovery_lock.locked() or self._snapshot_refresh_tasks):
+            return
+        if options is not None and enclosure_id is not None:
+            self._validate_enclosure_selection(enclosure_id, options)
+        # Admit new keys before registering work, as foreground inventory does.
+        self._admit_snapshot_key(key)
+        self._schedule_background_snapshot_refresh(key, default_selection=enclosure_id is None)
+
     def cached_export_snapshot(self, enclosure_id: str | None) -> InventorySnapshot:
         key = enclosure_id or self._canonical_default_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY
         snapshot = self.peek_cached_snapshot(selected_enclosure_id=enclosure_id, exact=True)
         if (snapshot is None or key in self._snapshot_invalidated
                 or (enclosure_id is not None and snapshot.selected_enclosure_id != enclosure_id)
                 or not self._snapshot_has_trusted_topology(snapshot)):
+            self._schedule_missing_export_inventory(enclosure_id)
             raise SnapshotRefreshWaitTimeout(first_read=self._source_bundle is None and not self._cache)
         return snapshot
 
