@@ -1984,7 +1984,7 @@ function renderChecks(model) {
       const groups = check.disclosures || [];
       const hidden = new Set(groups.flatMap((group) => group.indexes));
       return check.lines.map((line, i) => hidden.has(i) ? "" : lineHtml(line)).join("")
-        + groups.map(({ indexes, summary }) => `<details><summary>${context.escapeHtml(summary)}</summary>`
+        + groups.map(({ indexes, summary }) => `<details data-topology-unread><summary>${context.escapeHtml(summary)}</summary>`
           + indexes.map((i) => lineHtml(check.lines[i])).join("") + "</details>").join("");
     };
     const finding = (check) => check.status === "critical" || check.status === "warning";

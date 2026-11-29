@@ -799,7 +799,7 @@ test("wiring checks disclose repeated reasons by subject, after individual findi
   const panel = T.renderTopology(built).match(/<section [^>]*aria-label="Wiring checks"[\s\S]*?<\/section>/)[0];
   for (const [id, count, unit] of [["lanes", 2, "cables"], ["cable-errors:not_read", 12, "PHYs"]]) {
     const row = panel.split(`data-topology-check="${id}"`)[1]?.split("</li>")[0] || "";
-    const groups = [...row.matchAll(/<details><summary>([^<]+)<\/summary>([\s\S]*?)<\/details>/g)];
+    const groups = [...row.matchAll(/<details data-topology-unread><summary>([^<]+)<\/summary>([\s\S]*?)<\/details>/g)];
     assert.equal(groups.length, 2, `${id}: a closed disclosure for each missing list`);
     for (const [index, list] of ["device", "enclosure"].entries()) {
       const group = groups.find(([, title]) => title.includes(`${list} list`));
@@ -810,7 +810,7 @@ test("wiring checks disclose repeated reasons by subject, after individual findi
       assert.doesNotMatch(details, new RegExp(`mpr${1 - index}&#39;s`));
     }
   }
-  const before = panel.slice(0, panel.indexOf("<details>"));
+  const before = panel.slice(0, panel.indexOf("<details data-topology-unread>"));
   assert.match(before, /is-critical[^]*101 invalid dword/);
   assert.match(before, /is-warning[^]*: 1 invalid dword/);
   assert.match(before, /6 passive, 1 fail, 1 missing/);
