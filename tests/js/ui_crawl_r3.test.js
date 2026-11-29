@@ -464,6 +464,82 @@ test("#1117 IDENTIFY never leaves without a live watchdog, and the ledger commit
   assert.match(stats.routeErrors.join() + stats.blocked.join(), /watchdog/);
 });
 
+test("#1131 a sweep cannot retire a bay while its browser request can still arrive", async () => {
+  const { LedLedger, sweepLedger } = req("qa/ui-crawl/ledger");
+  const { installRoutes } = req("qa/ui-crawl/transport");
+  const ledger = new LedLedger(path.join(tmpDir("pending"), "ledger.json"));
+  ledger.watchdogAlive = () => true;
+  ledger.supervisor = { alive: () => true };
+  const stats = { writes: [], routeErrors: [], blocked: [] };
+  const guard = newGuard();
+  const state = "main.led";
+  const bay = "/api/slots/5/led";
+  guard.beginState(state, { reads: [] });
+  guard.openWrites(state, ["IDENTIFY", "CLEAR"].map((action) => ({ method: "POST", path: bay, body_json: { action }, max: 3 })), [], { classes: ["led"] });
+  let handler;
+  await installRoutes({ route: async (_, fn) => { handler = fn; } }, { guard, origins: { ui: ORIGIN }, ledger, stats });
+  let lit = false;
+  let forwards = 0;
+  const send = (action, reply) => handler({
+    request: () => ({ method: () => "POST", url: () => ORIGIN + bay, postData: () => JSON.stringify({ action }),
+      headers: () => ({}) }),
+    continue: async () => { forwards++; }, abort: async () => {}, fulfill: async () => {},
+    fetch: async (options) => {
+      assert.equal(options.maxRedirects, 0);
+      assert.equal(options.maxRetries, 0);
+      forwards++;
+      return reply;
+    },
+  });
+  const ack = (active) => ({ ok: () => true, dispose: async () => {}, json: async () => ({ ok: true, slot: 5, requested_active: active }) });
+  let reads = 0;
+  const sweep = (onRead = () => {}) => sweepLedger(ledger, { settleMs: 10, fetchImpl: async (_, opts) => {
+    if (opts.method === "POST") lit = false;
+    else { reads++; onRead(); }
+    return { ok: true, json: async () => ({ identify_active: lit, slots: [{ slot: 5, identify_active: lit }] }) };
+  } });
+  const identify = Promise.withResolvers();
+  const pending = send("IDENTIFY", identify.promise);
+  assert.equal(forwards, 1);
+  const interrupted = await sweep();
+  assert.equal(interrupted.ok, false, "off before the IDENTIFY reply is not cleanup");
+  assert.equal(interrupted.remaining, 1);
+  await send("CLEAR", Promise.resolve(ack(false)));
+  assert.equal(forwards, 1, "do not forward another request ahead of the outstanding one");
+  assert.match(stats.routeErrors.join(), /pending/);
+  lit = true; // The admitted IDENTIFY finally took effect after the out-of-band CLEAR.
+  identify.resolve(ack(true));
+  await pending;
+
+  const clear = Promise.withResolvers();
+  let reordered;
+  const stale = await sweep(() => { reordered ??= send("CLEAR", clear.promise); });
+  assert.equal(forwards, 2);
+  assert.equal(stale.ok, false, "an earlier sweep cannot remove a newer pending CLEAR");
+  assert.equal(stale.remaining, 1);
+  clear.resolve(ack(false));
+  await reordered;
+  reads = 0;
+  const relit = await sweep(() => { if (reads === 2) lit = true; });
+  assert.equal(relit.ok, false, "the fresh read after settling saw the light on");
+  assert.equal(relit.remaining, 1);
+  reads = 0;
+  const unknown = await sweep(() => { if (reads === 2) lit = null; });
+  assert.equal(unknown.remaining, 1, "missing LED state is not an off confirmation");
+  reads = 0;
+  const readTimes = [];
+  const done = await sweep(() => readTimes.push(process.hrtime.bigint()));
+  assert.equal(done.ok, true);
+  assert.equal(lit, false);
+  assert.equal(done.remaining, 0);
+  assert.equal(readTimes.length, 2);
+  assert.ok(readTimes[1] - readTimes[0] >= 9_000_000n, "wait for the settle interval before final readback");
+
+  await send("IDENTIFY", Promise.resolve(ack(false)));
+  assert.match(stats.routeErrors.at(-1), /not acknowledged/);
+  assert.equal((await sweep()).remaining, 1, "a mismatched acknowledgement cannot release a lease");
+});
+
 test("#1117 the startup sweep also clears an expired lease left by a dead owner", async () => {
   const appliance = await fakeAppliance();
   const { LedLedger, sweepLedger } = req("qa/ui-crawl/ledger");
@@ -472,9 +548,21 @@ test("#1117 the startup sweep also clears an expired lease left by a dead owner"
   appliance.lit.add("6");
   // An entry written by a long-gone run (no watchdog any more).
   fs.writeFileSync(file, JSON.stringify({ armed: [{ origin: appliance.origin, path: "/api/slots/6/led", slot: "6", system_id: "sys-a", enclosure_id: null, ownerPid: 999999, armedAt: "2026-01-01T00:00:00Z", expiresAt: "2026-01-01T00:00:15Z" }] }));
-  const out = await sweepLedger(new LedLedger(file), { verifyMs: 1500, pollMs: 100 });
-  assert.equal(out.ok, true);
-  assert.equal(appliance.lit.has("6"), false);
-  assert.deepEqual(new LedLedger(file).entries(), []);
-  appliance.server.close();
+  const ledger = new LedLedger(file);
+  const options = { verifyMs: 1500, pollMs: 100, settleMs: 10 };
+  try {
+    const unknown = await sweepLedger(ledger, options);
+    assert.equal(appliance.lit.has("6"), false, "even a legacy lease gets a CLEAR");
+    assert.equal(unknown.ok, false, "the old ledger did not record any request completion");
+    assert.equal(unknown.remaining, 1);
+    // Same dead owner and expiry, but now the saved lease has an acknowledgement.
+    ledger.update({ slot: "6" }, { requestId: "acknowledged-request", pending: false });
+    appliance.lit.add("6");
+    const out = await sweepLedger(ledger, options);
+    assert.equal(out.ok, true);
+    assert.equal(appliance.lit.has("6"), false);
+    assert.deepEqual(ledger.entries(), []);
+  } finally {
+    appliance.server.close();
+  }
 });
