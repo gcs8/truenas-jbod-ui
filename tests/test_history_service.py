@@ -10452,7 +10452,7 @@ class HistoryStartupProgressTests(unittest.IsolatedAsyncioTestCase):
         self.transport.stop()
         snapshot = self._source("/api/inventory", {}, "GET", None, {}, None)
         smart = self._source("/api/slots/smart-batch", {}, "POST", None, {}, None)
-        replies = [self._inventory_refusal(), io.BytesIO(json.dumps(snapshot).encode()),
+        replies = [self._inventory_refusal(retry_after="5"), io.BytesIO(json.dumps(snapshot).encode()),
                    io.BytesIO(json.dumps(smart).encode())]
         with (
             patch("urllib.request.urlopen", side_effect=replies) as fetch,
@@ -10462,7 +10462,7 @@ class HistoryStartupProgressTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(frame["status"]["last_success_at"], frame["at"])
         self.assertIsNone(frame["status"]["last_error_kind"])
         self.assertGreater(frame["counts"]["metric_sample_count"], self.before_counts["metric_sample_count"])
-        wait.assert_awaited_once_with(2)
+        wait.assert_awaited_once_with(5)
         self.assertEqual(fetch.call_args_list[0].args[0].full_url, fetch.call_args_list[1].args[0].full_url)
 
     async def test_busy_inventory_stops_without_capturing_old_data(self):
@@ -10471,14 +10471,16 @@ class HistoryStartupProgressTests(unittest.IsolatedAsyncioTestCase):
             ([self._inventory_refusal(), self._inventory_refusal()], 2, "source_busy"),
             ([self._inventory_refusal(), self._inventory_refusal(403)], 2, "source_rejected"),
             ([self._inventory_refusal(403)], 1, "source_rejected"),
-            ([self._inventory_refusal(retry_after="60")], 1, "source_busy"),
+            ([self._inventory_refusal(502)], 1, "source_rejected"),
+            ([self._inventory_refusal(retry_after="6")], 1, "source_busy"),
             ([self._inventory_refusal(retry_after=None)], 1, "source_rejected"),
             ([self._inventory_refusal(retry_after="soon")], 1, "source_rejected"),
         ):
             with self.subTest(refusals=refusals):
                 self.collector = HistoryCollector(self.settings, self.store)
+                replies = [*refusals, AssertionError("unexpected inventory retry")]
                 with (
-                    patch("urllib.request.urlopen", side_effect=refusals) as fetch,
+                    patch("urllib.request.urlopen", side_effect=replies) as fetch,
                     patch("history_service.collector.asyncio.sleep", new_callable=AsyncMock) as wait,
                     self.assertLogs("history_service.collector", level="ERROR"),
                 ):
@@ -11217,20 +11219,23 @@ class HistoryCollectorDiagnosticsTests(unittest.TestCase):
         self.assertEqual(timed_out.exception.kind, "source_timeout")
         self.assertIn("timeout 45 s", timed_out.exception.summary)
 
+        headers = Message()
+        headers["Retry-After"] = "2"
         rejection = urllib.error.HTTPError(
-            "http://enclosure-ui:8000/api/slots",
-            500,
-            "Server Error",
-            {},
+            "/api/slots",
+            503,
+            "Service Unavailable",
+            headers,
             io.BytesIO(b"secret-token=abc"),
         )
         with patch("history_service.collector.urllib.request.urlopen", side_effect=rejection):
             with self.assertRaises(HistorySourceError) as rejected:
                 collector._fetch_json_sync("/api/slots", {}, "GET", None, {}, None)
+        self.assertIsNone(rejected.exception.retry_after_seconds)
         self.assertEqual(rejected.exception.kind, "source_rejected")
         self.assertEqual(
             rejected.exception.summary,
-            "The main UI rejected the request. (HTTP 500)",
+            "The main UI rejected the request. (HTTP 503)",
         )
         self.assertNotIn("secret-token", rejected.exception.summary)
 
