@@ -49,6 +49,7 @@
 // bay identifying. An unverified cleanup leaves the entry in the ledger and is
 // reported; callers exit non-zero.
 
+const { randomUUID } = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 
@@ -247,24 +248,38 @@ class LedLedger {
   // leaves, and only when something independent will honour it. Checked on
   // every IDENTIFY: the watchdog is alive and heartbeating now, and this
   // process's own supervisor (led-supervisor.js) is running to watch it.
-  arm(entry) {
+  arm(entry, action = "IDENTIFY") {
     if (!this.watchdogAlive()) throw new Error("no live identify watchdog for this crawler; IDENTIFY refused (#1117)");
     if (!this.supervisor || !this.supervisor.alive()) throw new Error("no running watchdog supervisor in this crawler; IDENTIFY refused (#1117)");
     const now = Date.now();
     const lease = {
-      ...entry, ownerPid: process.pid, bootId: bootId(), armedMono: monoNow(), leaseMs: this.leaseMs,
+      ...entry, action, requestId: randomUUID(), pending: true, ownerPid: process.pid, bootId: bootId(), armedMono: monoNow(), leaseMs: this.leaseMs,
       // For people only; expiry is judged on armedMono (leaseExpired).
       armedAt: new Date(now).toISOString(), expiresAt: new Date(now + this.leaseMs).toISOString(),
     };
-    this.withLock(() => {
-      const armed = this.read().filter((item) => keyOf(item) !== keyOf(entry));
-      armed.push(lease);
+    return this.withLock(() => {
+      const armed = this.read();
+      const index = armed.findIndex((item) => keyOf(item) === keyOf(entry));
+      let armedLease = lease;
+      if (index >= 0) {
+        const previous = armed[index];
+        if (!acknowledged(previous)) throw new Error("a bay LED request is pending or unacknowledged");
+        if (previous.ownerPid !== process.pid || action !== "CLEAR") throw new Error("bay already has an identify lease");
+        // Keep the original identify deadline, but invalidate any concurrent sweep's readback.
+        armedLease = { ...previous, action, requestId: lease.requestId, pending: true };
+        armed[index] = armedLease;
+      } else {
+        if (action !== "IDENTIFY") throw new Error("no identify lease for this bay");
+        armed.push(lease);
+      }
       this.write(armed);
+      return armedLease;
     });
-    return lease;
   }
 
-  disarm(match) {
+  disarm(entry) {
+    if (!acknowledged(entry)) return 0;
+    const match = { ...targetOf(entry), requestId: entry.requestId, pending: false };
     return this.withLock(() => {
       const armed = this.read();
       const kept = armed.filter((item) => !matches(item, match));
@@ -291,6 +306,10 @@ class LedLedger {
   entries() {
     return this.read();
   }
+}
+
+function acknowledged(entry) {
+  return typeof entry.requestId === "string" && entry.requestId.length > 0 && entry.pending === false;
 }
 
 function keyOf(entry) {
@@ -337,7 +356,7 @@ async function readIdentify(entry, { fetchImpl = fetch, requestMs = 60_000 } = {
     const snapshot = data.snapshot || data;
     const slot = (snapshot.slots || []).find((item) => String(item.slot) === String(entry.slot));
     if (!slot) return { seen: { missing: true } };
-    return { off: slot.identify_active !== true && slot.state !== "identify", seen: { state: slot.state, identify_active: slot.identify_active } };
+    return { off: slot.identify_active === false && slot.state !== "identify", seen: { state: slot.state, identify_active: slot.identify_active } };
   } catch (error) {
     return { seen: { error: String(error && error.message ? error.message : error).slice(0, 120) } };
   }
@@ -380,21 +399,31 @@ async function clearAndVerify(entry, { fetchImpl = fetch, attempts = 3, verifyMs
   return result;
 }
 
-// Clear and verify every armed entry (expired or not); verified ones leave
-// the ledger.
+// Clear even unacknowledged requests, but never retire their leases: neither
+// client death nor an off sample proves the server finished processing them.
 async function sweepLedger(ledger, options = {}) {
   const armed = ledger.entries();
   const results = [];
   for (const entry of armed) {
     const outcome = await clearAndVerify(entry, options);
     results.push(outcome);
-    if (outcome.verified) ledger.disarm(targetOf(entry));
+    if (!outcome.verified) continue;
+    if (!acknowledged(entry)) {
+      outcome.detail = "LED request completion unknown; lease retained";
+    } else {
+      await sleep(options.settleMs ?? 15_000);
+      const read = await readIdentify(entry, options);
+      if (read.off !== true) outcome.detail = "light not verified off after settling";
+      else if (!ledger.disarm(entry)) outcome.detail = "lease changed during cleanup";
+    }
+    outcome.verified = outcome.detail === null;
   }
-  return { at: new Date().toISOString(), armed: armed.length, results, ok: results.every((r) => r.verified), remaining: ledger.entries().length };
+  const remaining = ledger.entries().length;
+  return { at: new Date().toISOString(), armed: armed.length, results, ok: remaining === 0 && results.every((r) => r.verified), remaining };
 }
 
 module.exports = {
-  LedLedger, armedEntry, clearAndVerify, readIdentify, sweepLedger, pidAlive, targetOf, writeDurable,
-  monoNow, bootId, leaseExpired, leaseCapMs, heartbeatFresh, keyOf,
+  LedLedger, armedEntry, clearAndVerify, readIdentify, sweepLedger, pidAlive, targetOf, writeDurable, fsyncDir,
+  monoNow, bootId, leaseExpired, leaseCapMs, heartbeatFresh, keyOf, acknowledged,
   DEFAULT_LEASE_MS, MAX_LEASE_MS, MIN_LEASE_MS, HEARTBEAT_STALE_MS,
 };

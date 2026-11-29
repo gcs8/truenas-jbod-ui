@@ -101,10 +101,10 @@ class Crawler {
   constructor({
     context, cdpFactory, guard, inventory, outDir, widths, allow = [], confirmPreview = false, axeSource = null,
     axeWidths = null, tileSize = [1280, 720], baselineDir = null, budgets = {}, checkOptions = {}, fixtureMode = false,
-    downloads = false, cache = null, log = console.log, settleMs = 700, paceMs = 0, ledger = null, writeSystem = null,
+    downloads = false, cache = null, log = console.log, settleMs = 700, paceMs = 0, ledger = null, writeSystem = null, writeRecovery = null,
     renderAudit = false,
   }) {
-    Object.assign(this, { context, cdpFactory, guard, inventory, outDir, widths, allow, confirmPreview, axeSource, tileSize, baselineDir, checkOptions, fixtureMode, cache, log, settleMs, paceMs, ledger, writeSystem });
+    Object.assign(this, { context, cdpFactory, guard, inventory, outDir, widths, allow, confirmPreview, axeSource, tileSize, baselineDir, checkOptions, fixtureMode, cache, log, settleMs, paceMs, ledger, writeSystem, writeRecovery });
     this.aborted = null;
     const keys = new Set();
     for (const state of inventory.states || []) for (const key of state.covers || []) keys.add(key);
@@ -601,12 +601,12 @@ class Crawler {
         driver = this.newDriver(target);
         driver.resetState();
         const selected = await this.selectSystem(driver, state);
-        const outcome = await runState(driver, selected, { allow: this.allow, confirmPreview: this.confirmPreview });
+        const outcome = await runState(driver, selected, { allow: this.allow, confirmPreview: this.confirmPreview, writeRecovery: this.writeRecovery });
+        if (this.writeRecovery && selected.safety === "app-write-revert" && outcome.status === "revert-failed") this.aborted = "write recovery uncertain";
         record.status = outcome.status;
         Object.assign(record, { outcome });
         if (state.safety !== "read" && state.safety !== "forbidden" || outcome.status === "previewed" || outcome.status === "preview-failed") this.actuations.push({ target: target.label, ...outcome, dialogs: driver.dialogTexts });
-        // #1117: a light that read back off leaves the ledger; anything else stays for the out-of-band sweep.
-        if (state.safety === "led" && outcome.verified && this.ledger) this.ledger.disarm({ state: state.id });
+        // Only the out-of-band settled readback may release an identify lease.
         if (this.auditSpecs && outcome.status === "done") record.rendered = await this.page.evaluate(renderedKeys, this.auditSpecs).catch(() => []);
         if (outcome.status === "revert-failed") record.findings.push({ type: "revert-failed", severity: "error", text: outcome.error });
         if (driver.downloads.length) record.downloads = driver.downloads.map((file) => path.relative(this.outDir, file));

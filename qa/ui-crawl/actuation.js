@@ -135,6 +135,17 @@ async function runReverted(driver, state, options) {
       return result(state, "precheck-failed", { error: `store read before the write failed: ${errorText(error)}` });
     }
   }
+  const action = () => applyAndRevert(driver, state, options, rules, before);
+  if (state.safety === "app-write-revert" && options.writeRecovery) {
+    try { return await options.writeRecovery.run(driver, state, before, action); }
+    catch { return result(state, "revert-failed", { error: "write recovery could not be verified; nothing more may be written" }); }
+  }
+  return action();
+}
+
+async function applyAndRevert(driver, state, options, rules, before) {
+  const vars = driver.vars;
+  const semantic = state.semantic_reads || [];
   driver.guard.openWrites(state.id, rules, [], windowOptions(driver, DECLARABLE[state.safety]));
   let actError = null;
   let revertError = null;
@@ -246,4 +257,4 @@ async function runState(driver, state, options = {}) {
   return runReverted(driver, state, options);
 }
 
-module.exports = { SAFETY_CLASSES, runState, semanticDiff };
+module.exports = { SAFETY_CLASSES, runState, semanticDiff, stable };

@@ -19,16 +19,16 @@
 //     Identify time is therefore capped by the lease even while the crawler
 //     is alive but stuck;
 //   - a cleared lease whose owner is still alive stays in the ledger (the
-//     crawler disarms it after its own verified CLEAR) and is re-checked, so
+//     final sweep disarms it after settled readback) and is re-checked, so
 //     an IDENTIFY still in flight when the lease expired cannot leave the
 //     light on;
 //   - once the owner is gone, each remaining lease is cleared, re-verified
 //     after a settle period (a request the dead crawler left in flight may
-//     land late), and only then removed;
+//     land late), and only removed if the request was acknowledged;
 //   - it exits when the owner is gone and the ledger holds nothing of its
 //     owner's, writing led-watchdog.json in --out (exit 0), or after
-//     --max-life-ms with leases it could not verify off (exit 3; the runner's
-//     sweep and the next startup sweep take over).
+//     --max-life-ms with acknowledged leases it could not verify off (exit 3).
+//     An outstanding request with a lost reply stays under watch.
 //
 //   node qa/ui-crawl/led-watchdog.js --ledger FILE --owner PID --out DIR
 //        [--poll-ms 1000] [--settle-ms 15000] [--recheck-ms 5000]
@@ -36,7 +36,7 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
-const { LedLedger, clearAndVerify, readIdentify, pidAlive, targetOf, writeDurable, monoNow, bootId, leaseExpired, keyOf } = require("./ledger");
+const { LedLedger, clearAndVerify, readIdentify, pidAlive, targetOf, writeDurable, monoNow, bootId, leaseExpired, keyOf, acknowledged } = require("./ledger");
 
 function parseArgs(argv) {
   const args = { pollMs: 1000, settleMs: 15_000, recheckMs: 5000, verifyMs: 45_000, maxLifeMs: 30 * 60_000 };
@@ -109,38 +109,41 @@ async function run(args) {
         const key = keyOf(entry);
         const expired = leaseExpired(entry, { mono: now });
         const ownerGone = entry.ownerPid === args.owner ? !ownerAlive : true;
-        const last = handled.get(key);
+        const previous = handled.get(key);
+        const last = previous?.requestId === entry.requestId && previous?.pending === entry.pending ? previous : null;
+        const generation = { requestId: entry.requestId, pending: entry.pending };
         if (!expired && !ownerGone) continue;
         const reason = ownerGone ? "owner-gone" : "lease-expired";
-        if (!last) {
+        if (!last?.verified) {
           // Tell the crawler's supervisor this lease is being cleared (a slow
           // CLEAR + verify is not an overrun).
           try {
-            ledger.update(targetOf(entry), { watchdogClearingAt: new Date().toISOString() });
+            ledger.update({ ...targetOf(entry), requestId: entry.requestId }, { watchdogClearingAt: new Date().toISOString() });
           } catch {
             // the clear goes ahead regardless
           }
           const outcome = await clearAndVerify(entry, verifyOptions);
-          handled.set(key, { at: monoNow(), verified: outcome.verified });
+          handled.set(key, { ...generation, at: monoNow(), verified: outcome.verified });
           receipt.cleared.push({ slot: entry.slot, system_id: entry.system_id, enclosure_id: entry.enclosure_id, reason, verified: outcome.verified, detail: outcome.detail, at: new Date().toISOString() });
-          if (outcome.verified) ledger.update(targetOf(entry), { watchdogClearedAt: new Date().toISOString() });
+          if (outcome.verified) ledger.update({ ...targetOf(entry), requestId: entry.requestId }, { watchdogClearedAt: new Date().toISOString() });
           save();
           continue;
         }
         // Already cleared once: re-check periodically; a late IDENTIFY is cleared again.
         if (monoNow() - last.at < (ownerGone ? Math.min(args.recheckMs, args.settleMs) : args.recheckMs)) continue;
+        const readAt = monoNow();
         const read = await readIdentify(entry);
         if (read.off !== true) {
           const outcome = await clearAndVerify(entry, verifyOptions);
-          handled.set(key, { at: monoNow(), verified: outcome.verified, settledFrom: outcome.verified ? monoNow() : null });
+          handled.set(key, { ...generation, at: monoNow(), verified: outcome.verified, settledFrom: outcome.verified ? monoNow() : null });
           receipt.cleared.push({ slot: entry.slot, system_id: entry.system_id, enclosure_id: entry.enclosure_id, reason: `${reason}-again`, verified: outcome.verified, detail: outcome.detail, at: new Date().toISOString() });
           save();
           continue;
         }
         handled.set(key, { ...last, at: monoNow(), verified: true, settledFrom: last.settledFrom || last.at });
         // With the owner gone, a lease that stayed off for the settle period is done.
-        if (ownerGone && monoNow() - (last.settledFrom || last.at) >= args.settleMs) {
-          ledger.disarm(targetOf(entry));
+        if (ownerGone && acknowledged(entry) && readAt - (last.settledFrom || last.at) >= args.settleMs) {
+          ledger.disarm(entry);
           handled.delete(key);
         }
       }
@@ -155,9 +158,16 @@ async function run(args) {
           save({ ok: receipt.cleared.every((item) => item.verified || receipt.cleared.some((later) => later.slot === item.slot && later.verified)), remaining: 0, finished: new Date().toISOString() });
           return 0;
         }
+        // A dead sender cannot report whether its pending request reached the bay.
+        // Keep watching that lease rather than declaring an off sample final.
         if (monoNow() - started > args.maxLifeMs) {
-          save({ ok: false, remaining: left.length, finished: new Date().toISOString() });
-          return 3;
+          if (!left.some((entry) => entry.pending === true && entry.requestId)) {
+            save({ ok: false, remaining: left.length, finished: new Date().toISOString() });
+            return 3;
+          }
+          // Beyond the normal lifetime keep only recent diagnostics.
+          receipt.cleared = receipt.cleared.slice(-100);
+          receipt.problems = receipt.problems.slice(-100);
         }
       }
       await sleep(args.pollMs);
