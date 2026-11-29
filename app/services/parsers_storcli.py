@@ -240,7 +240,7 @@ def _collect_storcli_physical_drive_rows(response_data: dict[str, Any], *, with_
         return fallback_rows
     # With a table, the drive parser also reads a drive that only a
     # `Drive /cN/eM/sK` entry reports (#1305); the table row wins for a drive
-    # both name. The census check reads the table alone and refuses the reply.
+    # both name. Disagreement between the two lists rules out a complete census.
     table_rows = [row for row in table if isinstance(row, dict)]
     listed = {_parse_storcli_eid_slot(row.get("EID:Slt") or row.get("EID:Slt "))[2] for row in table_rows}
     entry_rows: list[Any] = []
@@ -374,48 +374,126 @@ def parse_storcli_physical_drives(
     return drives
 
 
-def storcli_physical_drive_list_complete(output: str) -> bool:
-    """True when a `/eall/sall show all J` reply is taken as the drive census (#1218).
-
-    Every controller block answered `Success`, the drive parser read at least
-    one drive record (from the `Drive Information`/`PD LIST` table or from
-    `Drive /cN/eM/sK` entries), every record names an enclosure and slot, and
-    no `Drive /cN/eM/sK` entry names a drive the records do not; a slot it
-    lists no drive in is then taken as empty. A failed or unparsed reply, one
-    with no drive record, a record without its enclosure and slot, or a
-    `Drive /cN/eM/sK` entry for a drive the records do not list proves no
-    absence. The check runs one way only (the records may list drives no such
-    entry names). With a table, the records are the table's rows: a drive only
-    a `Drive /cN/eM/sK` entry reports is still parsed (#1305), but the reply is
-    not a census. Nothing compares the records with the controller's own
-    drive count or enclosure list: a well-formed reply that leaves drives out
-    is taken as the census, as before #1218.
-    """
+def _storcli_census_blocks(output: str, scope: str) -> dict[str, dict[str, Any]] | None:
+    """Keep successful blocks by controller, never joining replies by array index."""
     try:
         payload = json.loads(output)
     except json.JSONDecodeError:
-        return False
+        return None
     controllers = payload.get("Controllers") if isinstance(payload, dict) else None
     if not isinstance(controllers, list) or not controllers:
-        return False
+        return None
+    blocks = {}
     for controller in controllers:
         status = controller.get("Command Status") if isinstance(controller, dict) else None
         response = controller.get("Response Data") if isinstance(controller, dict) else None
-        if not isinstance(status, dict) or str(status.get("Status") or "").strip().casefold() != "success":
-            return False
+        if not isinstance(status, dict) or str(status.get("Status")).strip().casefold() != "success":
+            return None
         if not isinstance(response, dict):
+            return None
+        ident = _storcli_controller_id(controller, response, 0, scope)
+        if ident in blocks or (scope != "call" and ident != scope):
+            return None
+        blocks[ident] = response
+    return blocks
+
+
+def _storcli_census_slots(rows: Any, controller: str) -> set[str] | None:
+    slots: set[str] = set()
+    if not isinstance(rows, list):
+        return None
+    for row in rows:
+        if not isinstance(row, dict):
+            return None
+        owner = row.get("Ctl", row.get("Controller"))
+        if owner is not None and controller != "call" and str(owner).lower().removeprefix("c") != controller[1:]:
+            return None
+        eid_slot = row.get("EID:Slt") or row.get("EID:Slt ")
+        if not isinstance(eid_slot, str) or not re.fullmatch(r"[0-9]+:[0-9]+", eid_slot.strip()):
+            return None
+        coordinate = _parse_storcli_eid_slot(eid_slot)[2]
+        if coordinate is None or coordinate in slots:
+            return None
+        slots.add(coordinate)
+    return slots
+
+
+def _storcli_coverage_agrees(response: dict[str, Any], controller: str, slots: set[str]) -> bool:
+    for table in ("Drive Information", "PD LIST"):
+        if table in response and _storcli_census_slots(response[table], controller) != slots:
             return False
-        # The records the drive parser reads, in either form it accepts.
-        listed = [
-            _parse_storcli_eid_slot(row.get("EID:Slt") or row.get("EID:Slt "))[2] if isinstance(row, dict) else None
-            for row in _collect_storcli_physical_drive_rows(response)
-        ]
-        named = {
-            _storcli_slot_key(detail.get("enclosure_id"), detail.get("slot"))
-            for detail in _collect_storcli_drive_details(response).values()
-        }
-        if not listed or None in listed or not named <= set(listed):
+    if "Physical Drives" in response and str(response["Physical Drives"]) != str(len(slots)):
+        return False
+    if "Enclosure LIST" not in response and "Enclosures" not in response:
+        return True
+    counts: dict[str, int] = {}
+    for coordinate in slots:
+        eid = coordinate.split(":", 1)[0]
+        counts[eid] = counts.get(eid, 0) + 1
+    enclosures = response.get("Enclosure LIST", [])
+    if enclosures == [] and str(response.get("Enclosures")) == "0":
+        return True  # Direct-attached drives need not belong to an enclosure.
+    if not isinstance(enclosures, list):
+        return False
+    seen = set()
+    for enclosure in enclosures:
+        if not isinstance(enclosure, dict):
             return False
+        eid = str(enclosure.get("EID"))
+        if not eid.isascii() or not eid.isdecimal() or eid in seen:
+            return False
+        if str(enclosure.get("PD")) != str(counts.pop(eid, 0)):
+            return False
+        seen.add(eid)
+    return not counts and ("Enclosures" not in response or str(response["Enclosures"]) == str(len(seen)))
+
+
+def storcli_physical_drive_list_complete(
+    output: str, scope: str = "call", summaries: dict[str, dict[str, dict[str, Any]] | None] | None = None,
+) -> bool:
+    """An omitted bay proves absence only if all available census evidence agrees."""
+    blocks = _storcli_census_blocks(output, scope)
+    if not blocks:
+        return False
+    evidence = {controller: [response] for controller, response in blocks.items()}
+    for owner, summary in (summaries or {}).items():
+        if scope != "call" and owner not in (scope, "call"):
+            continue
+        # An unidentified block can stand alone, but cannot join two reads.
+        if not summary or "call" in summary or "call" in blocks:
+            return False
+        if scope == "call" and not summary.keys() <= blocks.keys():
+            return False
+        if owner == "call" and not blocks.keys() <= summary.keys():
+            return False
+        for controller in blocks.keys() & summary.keys():
+            evidence[controller].append(summary[controller])
+    for controller, response in blocks.items():
+        named: set[str] = set()
+        entries: set[str] = set()
+        for key, value in response.items():
+            row_entry = re.fullmatch(r"Drive\s+/c\d+/e\d+/s\d+", key, re.IGNORECASE)
+            if not row_entry and not key.lower().startswith("drive /c"):
+                continue
+            owner, _, _, slot = _extract_storcli_drive_path(key)
+            if slot is None or owner != controller:
+                return False
+            named.add(slot)
+            # Detail sections name a slot but need not contain a drive row.
+            if not row_entry:
+                continue
+            if isinstance(value, dict) and not ("EID:Slt" in value or "EID:Slt " in value):
+                continue
+            rows = value if isinstance(value, list) else [value]
+            if slot in entries or _storcli_census_slots(rows, controller) != {slot}:
+                return False
+            entries.add(slot)
+        slots = _storcli_census_slots(_collect_storcli_physical_drive_rows(response), controller)
+        if not slots or (named and named != slots) or (entries and entries != slots):
+            return False
+        for source in evidence[controller]:
+            if not _storcli_coverage_agrees(source, controller, slots):
+                return False
     return True
 
 
