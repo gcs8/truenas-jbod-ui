@@ -77,6 +77,22 @@ class HistoryConversionTests(unittest.TestCase):
                 summary = _summary({"temperature": {"current": value}})
                 self.assertEqual(HistoryCollector._smart_summary_temperature(summary), expected)
 
+    def test_negative_lifetime_is_rejected_at_history_ingestion(self) -> None:
+        collector = object.__new__(HistoryCollector)
+        for hours in (0, 100, -1, -0.5):
+            with self.subTest(hours=hours):
+                log_check = self.assertLogs if hours < 0 else self.assertNoLogs
+                with log_check("history_service.collector", level="WARNING") as logs:
+                    samples = collector._build_metric_samples(
+                        self.SLOT, {"power_on_hours": hours, "temperature_c": -5},
+                        "2026-01-01T00:00:00+00:00", ("power_on_hours", "temperature_c"),
+                    )
+                    expected = [] if hours < 0 else [("power_on_hours", hours, None)]
+                    self.assertEqual([(s.metric_name, s.value_integer, s.value_real) for s in samples],
+                                     [*expected, ("temperature_c", -5, None)])
+                if logs is not None:
+                    self.assertIn("negative power_on_hours", logs.records[0].getMessage())
+
     def test_integer_the_store_cannot_hold_writes_no_sample(self) -> None:
         from history_service.store import HistoryStore
 
