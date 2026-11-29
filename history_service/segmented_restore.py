@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 
 from history_service.segment_catalog import (
+    PublicationLink,
     hash_descriptor,
     open_regular_file,
     path_entry_exists,
@@ -291,13 +292,17 @@ def tree_matches(path: Path, record: Any) -> bool:
         return False
 
 
-def _read_private_json(path: Path, *, invalid: str, changed: str) -> tuple[Any, dict[str, Any]]:
-    """Read a bounded private single-link JSON file and its exact record.
+def _read_private_json(
+    path: Path, *, invalid: str, changed: str, publication: PublicationLink | None = None,
+) -> tuple[Any, dict[str, Any]]:
+    """Read a bounded private JSON file and its exact record.
 
     A FIFO, device or folder put in its place is refused without waiting: it
     goes through the one bounded, non-blocking reader recovery uses (#1196).
     """
-    with open_regular_file(path, invalid=invalid, private=True) as (descriptor, before):
+    with open_regular_file(path, invalid=invalid, private=True, single_link=publication is None) as (descriptor, before):
+        if publication is not None:
+            require_unchanged(publication.temporary, descriptor, publication.published, changed=changed)
         content = read_descriptor(
             descriptor,
             before,
@@ -321,16 +326,23 @@ def _read_private_json(path: Path, *, invalid: str, changed: str) -> tuple[Any, 
     }
 
 
-def read_activation_journal(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+def read_activation_journal(
+    path: Path, *, rotation_publication: PublicationLink | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
     payload, record = _read_private_json(
         path,
         invalid="History activation journal is invalid.",
         changed="History activation journal changed while it was being read.",
+        publication=rotation_publication,
     )
     if (
         not isinstance(payload, dict)
         or not isinstance(payload.get("operation"), str)
         or payload.get("operation") not in {"rotate", "segmented-restore"}
+        or (rotation_publication is not None and (
+            payload.get("operation") != "rotate" or payload.get("phase") != "prepared"
+            or any(key in payload for key in ("new_segment", "staged_hot", "candidate_catalog"))
+        ))
         or type(payload.get("journal_version")) is not int
         or payload.get("journal_version")
         not in (

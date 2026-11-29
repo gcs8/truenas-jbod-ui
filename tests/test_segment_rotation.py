@@ -5,6 +5,7 @@ import hashlib
 import importlib
 import importlib.util
 import json
+import multiprocessing
 import os
 import sqlite3
 import stat
@@ -1781,6 +1782,138 @@ rotation.recover_pending_rotation(source=source, segments_directory=segments, ap
 
             self.assertEqual(marker_path.read_bytes(), duplicate_bytes)
             self.assertTrue(marker_path.is_file())
+
+    @unittest.skipUnless(hasattr(os, "fork"), "requires process-loss injection")
+    def test_first_publication_recovers_at_each_name_boundary(self) -> None:
+        rotation = self._rotation_module()
+        for record in ("catalog", "journal"):
+            for boundary in ("before-link", "after-link", "after-unlink", "after-directory-sync"):
+                with self.subTest(record=record, boundary=boundary), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    source, segments = root / "history.db", root / "segments"
+                    catalog = segments / "catalog.json"
+                    target = catalog if record == "catalog" else activation_pending_path(source)
+                    if record == "journal":
+                        self._create_generation_0001(source, segments)
+                    backups, status = self._create_full_backup_evidence(root)
+                    args = dict(source=source, segments_directory=segments)
+                    rotate_args = dict(**args, cutoff="2025-01-03T00:00:00+00:00",
+                                       key_id="generation-key-2", scheduled_backup_directory=backups,
+                                       scheduled_backup_status_path=status)
+
+                    def publish():
+                        real_link, real_unlink = os.link, Path.unlink
+                        staged = None
+
+                        def link(src, dst):
+                            nonlocal staged
+                            if dst == target:
+                                staged = src
+                                if boundary == "before-link":
+                                    os._exit(73)
+                            real_link(src, dst)
+                            if dst == target and boundary == "after-link":
+                                os._exit(73)
+
+                        def unlink(path, *args, **kwargs):
+                            real_unlink(path, *args, **kwargs)
+                            if path == staged and boundary == "after-unlink":
+                                os._exit(73)
+
+                        real_sync = segment_migration._fsync_directory
+
+                        def sync(directory):
+                            real_sync(directory)
+                            if staged is not None and directory == target.parent and boundary == "after-directory-sync":
+                                os._exit(73)
+
+                        with (
+                            patch.object(os, "link", link), patch.object(Path, "unlink", unlink),
+                            patch.object(segment_migration, "_fsync_directory", sync),
+                        ):
+                            if record == "catalog":
+                                self._create_generation_0001(source, segments)
+                            else:
+                                rotation.rotate_segmented_history(**rotate_args, apply=True)
+
+                    child = multiprocessing.get_context("fork").Process(target=publish)
+                    child.start()
+                    try:
+                        child.join(20)
+                        self.assertEqual(child.exitcode, 73, "publisher did not reach the boundary")
+                    finally:
+                        if child.is_alive():
+                            child.kill()
+                            child.join()
+                        child.close()
+                    prefix = ".catalog-" if record == "catalog" else ".rotation-journal-"
+                    temporaries = list(target.parent.glob(prefix + "*.json"))
+                    self.assertEqual(len(temporaries), int(boundary in {"before-link", "after-link"}))
+                    recover = (segment_migration.recover_pending_migration if record == "catalog"
+                               else rotation.recover_pending_rotation)
+                    recover(**args, apply=False)
+                    if boundary == "after-link":
+                        self.assertTrue(target.samefile(temporaries[0]))
+                        self.assertEqual(target.stat().st_nlink, 2)
+                    recover(**args, apply=True)
+                    if record == "catalog" and boundary == "before-link":
+                        self.assertFalse(catalog.exists())
+                        self.assertEqual(self._event_types(source), ["generation-1-sealed", "generation-1-hot"])
+                    else:
+                        self.assertEqual(catalog.stat().st_nlink, 1)
+                        self.assertFalse(activation_pending_path(source).exists())
+                        self.assertEqual(self._event_types(source), ["generation-1-hot"])
+                        self.assertEqual(self._event_types(segments / "segment-0001.sqlite3"), ["generation-1-sealed"])
+                        self.assertEqual(rotation.rotate_segmented_history(**rotate_args, apply=False)["generation_id"],
+                                         "generation-0002")
+                    if boundary == "after-link":
+                        self.assertFalse(temporaries[0].exists())
+
+    def test_recover_catalog_left_linked_by_earlier_finalization(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source, segments = root / "history.db", root / "segments"
+            self._create_generation_0001(source, segments)
+            catalog = segments / "catalog.json"
+            alias = segments / ".catalog-12345678.json"
+            other = segments / ".catalog-87654321.json"
+            other.write_bytes(catalog.read_bytes())  # Equal content is not the publisher's inode.
+            os.link(catalog, alias)
+            result = segment_migration.recover_pending_migration(source=source, segments_directory=segments)
+            self.assertEqual(result["recovery_state"], "published-catalog-ready-to-finalize")
+            self.assertTrue(alias.samefile(catalog))
+            segment_migration.recover_pending_migration(source=source, segments_directory=segments, apply=True)
+            self.assertFalse(alias.exists())
+            self.assertEqual(catalog.stat().st_nlink, 1)
+            self.assertEqual(other.read_bytes(), catalog.read_bytes())
+
+    def test_first_journal_sync_failure_keeps_the_prior_generation_recoverable(self) -> None:
+        rotation = self._rotation_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, segments = root / "history.db", root / "segments"
+            self._create_generation_0001(source, segments)
+            backups, status = self._create_full_backup_evidence(root)
+            journal = activation_pending_path(source)
+            sync = segment_migration._fsync_directory
+
+            def fail_after_publication(directory):
+                if directory == root and journal.exists():
+                    raise OSError("injected journal sync failure")
+                sync(directory)
+
+            with patch.object(segment_migration, "_fsync_directory", fail_after_publication):
+                with self.assertRaisesRegex(OSError, "injected journal sync failure"):
+                    rotation.rotate_segmented_history(
+                        source=source, segments_directory=segments, cutoff="2025-01-03T00:00:00+00:00",
+                        key_id="generation-key-2", scheduled_backup_directory=backups,
+                        scheduled_backup_status_path=status, apply=True,
+                    )
+            self.assertEqual(journal.stat().st_nlink, 1)
+            result = rotation.recover_pending_rotation(source=source, segments_directory=segments, apply=True)
+            self.assertEqual(result["recovery_state"], "prior-generation-restored")
+            self.assertFalse(journal.exists())
+            self.assertEqual(self._event_types(source), ["generation-1-hot"])
 
     def test_recovery_rejects_hard_linked_journal_and_preserves_both_names(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
