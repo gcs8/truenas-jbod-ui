@@ -1979,11 +1979,21 @@ function renderChecks(model) {
     if (!model.checks.length) return "";
     const words = { pass: "PASS", critical: "CRITICAL", warning: "WARNING", not_read: "NOT READ" };
     const count = (status) => model.checks.filter((check) => check.status === status).length;
-    const rows = model.checks.map((check) => `<li class="fabric-topology-check is-${context.token(check.status)}" data-topology-check="${context.escapeHtml(check.id)}"><span class="fabric-topology-check-status">${words[check.status]}</span>`
-      + `<span class="fabric-topology-check-body"><span class="fabric-topology-check-title">${context.escapeHtml(check.title)}</span>`
-      + check.lines.map((line) => `<span class="fabric-topology-check-line">${context.escapeHtml(line)}</span>`).join("")
+    const lineHtml = (text) => `<div class="fabric-topology-check-line">${context.escapeHtml(text)}</div>`;
+    const linesHtml = (check) => {
+      const groups = check.disclosures || [];
+      const hidden = new Set(groups.flatMap((group) => group.indexes));
+      return check.lines.map((line, i) => hidden.has(i) ? "" : lineHtml(line)).join("")
+        + groups.map(({ indexes, summary }) => `<details><summary>${context.escapeHtml(summary)}</summary>`
+          + indexes.map((i) => lineHtml(check.lines[i])).join("") + "</details>").join("");
+    };
+    const finding = (check) => check.status === "critical" || check.status === "warning";
+    const ordered = [...model.checks.filter(finding), ...model.checks.filter((check) => !finding(check))];
+    const rows = ordered.map((check) => `<li class="fabric-topology-check is-${context.token(check.status)}" data-topology-check="${context.escapeHtml(check.id)}"><span class="fabric-topology-check-status">${words[check.status]}</span>`
+      + `<div class="fabric-topology-check-body"><span class="fabric-topology-check-title">${context.escapeHtml(check.title)}</span>`
+      + linesHtml(check)
       + check.notes.map((line) => `<span class="fabric-topology-check-note">${context.escapeHtml(line)}</span>`).join("")
-      + "</span></li>").join("");
+      + "</div></li>").join("");
     return `<section class="fabric-topology-checks" aria-label="Wiring checks"><h3 class="fabric-topology-checks-title">Wiring checks <span class="subtle">${count("critical")} critical · ${count("warning")} warning · ${count("not_read")} not read · ${count("pass")} pass</span></h3><ul>${rows}</ul></section>`;
   }
 

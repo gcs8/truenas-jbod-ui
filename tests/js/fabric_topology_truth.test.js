@@ -785,6 +785,54 @@ function loadFullPage(T, sharedDocument, fabric, snapshot, customize = () => {},
   return { page: sandbox.window.__page, elements, click, sandbox };
 }
 
+test("wiring checks disclose repeated reasons by subject, after individual findings", () => {
+  const T = H.loadTopology();
+  const { fabric, snapshot } = structuredClone(cases.core_cascade);
+  fabric.controllers[0].mpr_lists.devices = "not_read";
+  fabric.controllers[1].mpr_lists.enclosures = "not_read";
+  for (const [index, chip] of fabric.expanders.slice(0, 2).entries()) {
+    const row = chip.phys.find((phy) => ["SAS Initiator", "Edge Expander"].includes(phy.device));
+    Object.assign(row, { counter_state: "measured", invalid_dword_count: index ? 101 : 1,
+      phy_reset_problem_count: 0, loss_of_dword_synchronization_count: 0, running_disparity_error_count: 0 });
+  }
+  const built = T.buildTopologyModel(fabric, { inventory: snapshot });
+  const panel = T.renderTopology(built).match(/<section [^>]*aria-label="Wiring checks"[\s\S]*?<\/section>/)[0];
+  for (const [id, count, unit] of [["lanes", 2, "cables"], ["cable-errors:not_read", 12, "PHYs"]]) {
+    const row = panel.split(`data-topology-check="${id}"`)[1]?.split("</li>")[0] || "";
+    const groups = [...row.matchAll(/<details><summary>([^<]+)<\/summary>([\s\S]*?)<\/details>/g)];
+    assert.equal(groups.length, 2, `${id}: a closed disclosure for each missing list`);
+    for (const [index, list] of ["device", "enclosure"].entries()) {
+      const group = groups.find(([, title]) => title.includes(`${list} list`));
+      assert.ok(group, `${id}: missing ${list} list reason`);
+      const [, summary, details] = group;
+      assert.ok(summary.includes(`${count} ${unit}`), summary);
+      assert.match(details, new RegExp(`mpr${index}&#39;s ${list}s list was not read`));
+      assert.doesNotMatch(details, new RegExp(`mpr${1 - index}&#39;s`));
+    }
+  }
+  const before = panel.slice(0, panel.indexOf("<details>"));
+  assert.match(before, /is-critical[^]*101 invalid dword/);
+  assert.match(before, /is-warning[^]*: 1 invalid dword/);
+  assert.match(before, /6 passive, 1 fail, 1 missing/);
+});
+
+test("the expander error-log time uses the Last updated format and keeps its source", () => {
+  const dom = fakeDom();
+  const T = H.loadTopology({ document: dom.document });
+  const { fabric, snapshot } = structuredClone(cases.core_cascade);
+  const chip = fabric.expanders[0];
+  const instant = "2026-01-03T03:14:15Z";
+  Object.assign(chip.phy_error_counters, { state: "available", read_at: instant });
+  snapshot.last_updated = instant;
+  const { page, elements } = loadFullPage(T, dom.document, fabric, snapshot);
+  page.state.mode = "topology";
+  page.render();
+  const local = elements.get("fabric-last-updated").textContent;
+  assert.equal(local, new Date(instant).toLocaleString());
+  const detail = T.detailFor(T.drawnModel(), { kind: "node", id: chip.id });
+  assert.ok(detail?.html.includes(`read ${local} · ${chip.phy_error_counters.source}`), `expected local time ${local} and source`);
+});
+
 test("leaving Topology through the mode buttons clears its pin, trace and search, also with no payload", () => {
   for (const variant of ["unavailable", "absent"]) {
     const dom = fakeDom();

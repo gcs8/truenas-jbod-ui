@@ -130,9 +130,12 @@ const HANDLE_KINDS = { end_device: "disk", sep: "sep", other_device: "other" };
 function listCoverage(model, id, handle) {
     const lists = model.sas.controllers.get(id)?.lists;
     const name = nodeName(model, id);
-    if (!lists) return `the payload does not say which lists of ${name} were read, so what device handle ${handle} names is ${NOT_READ}`;
+    if (!lists) return { summary: "HBA list coverage was not reported", why: `the payload does not say which lists of ${name} were read, so what device handle ${handle} names is ${NOT_READ}` };
     const unread = ["expanders", "devices", "enclosures"].filter((key) => lists[key] !== "read");
-    return unread.length ? `${name}'s ${unread.join(" and ")} ${unread.length === 1 ? "list was" : "lists were"} not read, so what device handle ${handle} names is ${NOT_READ}` : "";
+    return unread.length ? {
+      summary: `the HBA ${unread.map((key) => key.slice(0, -1)).join(" and ")} ${unread.length === 1 ? "list was" : "lists were"} not read`,
+      why: `${name}'s ${unread.join(" and ")} ${unread.length === 1 ? "list was" : "lists were"} not read, so what device handle ${handle} names is ${NOT_READ}`,
+    } : null;
   }
 
 // What a CORE HBA row's device handle names, over every record of the
@@ -160,7 +163,7 @@ function handleTarget(model, id, phy) {
     if (row.handleState === "conflict") return { state: "mismatch", row, why: `the records of ${name} disagree about what device handle ${row.handle} names` };
     if (hbas.length) return { state: "mismatch", row, why: `device handle ${row.handle} is one ${name} gives as its own` };
     const coverage = context.listCoverage(model, id, row.handle);
-    if (coverage) return { state: "mismatch", row, why: coverage };
+    if (coverage) return { state: "mismatch", row, ...coverage };
     if (row.handleState === "mismatch") return { state: "mismatch", row, why: `device handle ${row.handle} names a device of ${name}'s device list whose parent or type is not this row's` };
     // A reply the builder could not read never lets the rest name one device.
     if (row.handleState === "not_read") return { state: "mismatch", row, why: `a list of ${name} that could carry device handle ${row.handle} was not read, so what it names is ${NOT_READ}` };
@@ -196,11 +199,11 @@ function handleClash(model, link, side, phy) {
     const target = handleTarget(model, link.source, phy);
     const far = chipOfNode(model, link.target)?.id || link.target;
     if (target.state === "expander" && target.id === far) return "";
-    return target.state === "ambiguous" || target.state === "mismatch" ? target.why
-      : target.state === "rows" ? `its number is on more than one row of ${nodeName(model, link.source)}`
+    if (target.state === "ambiguous" || target.state === "mismatch") return { why: target.why, summary: target.summary };
+    return { why: target.state === "rows" ? `its number is on more than one row of ${nodeName(model, link.source)}`
       : target.state === "none" || !target.state ? `its row's device handle is ${NOT_READ}`
       : target.state === "expander" ? `its row's device handle ${target.row.handle} names ${nodeName(model, target.id)}, not this cable's far end`
-      : `its row's device handle ${target.row.handle} names no expander of this cable`;
+      : `its row's device handle ${target.row.handle} names no expander of this cable` };
   }
 
 const chipId = (model, id) => chipOfNode(model, id)?.id || id;
@@ -291,7 +294,10 @@ function memberConflicts(model, link) {
         const stray = [...ledger.roles].find((role) => !["link"].includes(role));
         if (kind || stray) found.push({ side, id, phy, why: `its row or the transport census names ${KIND_WORDS[kind] || ROLE_WORDS[stray] || "a device type whose role is not read"}, which cannot be this end of the cable` });
         else if ([...ledger.targets.keys()].some((key) => key !== other)) found.push({ side, id, phy, why: `the transport census names ${targetWords(ledger.targets)}` });
-        else if (handleClash(model, link, side, phy)) found.push({ side, id, phy, why: handleClash(model, link, side, phy) });
+        else {
+          const clash = handleClash(model, link, side, phy);
+          if (clash) found.push({ side, id, phy, ...clash });
+        }
       }
     }
     // More than one record of the link, giving different lists: no one list.
@@ -417,7 +423,7 @@ function laneSetClash(model, link) {
     }
     if (!nearHba) {
       const coverage = context.listCoverage(model, unit, farChip.handle);
-      if (coverage) return at("far", first, coverage);
+      if (coverage) return { ...at("far", first, coverage.why), summary: coverage.summary };
     }
     if (!farChip.handle || !nearOwn.size) return null;
     // Every row naming the other end, at each end, must be in the list there.
@@ -713,12 +719,17 @@ function phyOwner(model, id, phy) {
     const known = claimants.length === 1 && !reading.conflict && !bayClash && !cableClash;
     const disputed = !known && (claimants.length > 1 || reading.conflict || Boolean(bayClash) || Boolean(cableClash) || roleClash);
     const hba = model.nodeById.get(id)?.kind === "controller";
+    let summary;
+    const cause = (conflict) => {
+      summary = conflict.summary || conflict.why;
+      return conflict.why;
+    };
     const says = (role) => (role === "unknown" ? `its row says ${ledger.unknown.join(" and ")}, a device type whose role is not read`
       : role === "target" ? `the transport census names ${context.targetWords(ledger.targets)}: destination ${context.NOT_READ}`
-      : role === "handle" ? `${context.handleClash(model, cables[0].link, cables[0].side, phy)}: destination ${context.NOT_READ}`
+      : role === "handle" ? `${cause(context.handleClash(model, cables[0].link, cables[0].side, phy))}: destination ${context.NOT_READ}`
       : role === "members" ? (() => {
         const [first] = context.memberConflicts(model, cables[0].link);
-        return `the cable's members are ${context.NOT_READ} (PHY ${first.phy} at ${context.nodeName(model, first.id)}: ${first.why})`;
+        return `the cable's members are ${context.NOT_READ} (PHY ${first.phy} at ${context.nodeName(model, first.id)}: ${cause(first)})`;
       })()
       : role === "address" ? `${ambiguousBay ? "its disk port address" : "a record on it names disk port address"} ${sharedAddress}, which is reported for more than one slot, so which disk is on it is ${context.NOT_READ}`
       : role === "bay-handle" ? `its device handle ${handleBay.handle} names more than one device of ${context.nodeName(model, handleBay.controllerId)}, so which disk is on it is ${context.NOT_READ}`
@@ -736,7 +747,7 @@ function phyOwner(model, id, phy) {
     // A PHY no claimant owns and no read evidence classifies: why its role
     // is not read, where something says so.
     const note = known || disputed ? "" : evidence.has("unknown") ? `role ${context.NOT_READ}: ${says("unknown")}` : (!evidence.size || evidence.has("unread")) && ledger.unread.length ? `role ${context.NOT_READ}: ${ledger.unread[0]}` : "";
-    return { bays, cables, claimants, known, kind: known ? sole.kind : "", link: known && sole.kind === "cable" ? sole.link : null, disputed, reading, text, note, roles: evidence, targetClash: cableClash === "target" };
+    return { bays, cables, claimants, known, kind: known ? sole.kind : "", link: known && sole.kind === "cable" ? sole.link : null, disputed, reading, text, note, summary, roles: evidence, targetClash: cableClash === "target" };
   }
 
 // Every disk port address no one place identifies, over the whole payload

@@ -211,6 +211,7 @@ function wiringChecks(model, fabric) {
         complete: () => [...subjects.values()].every((subject) => subject.marked && !subject.unread) && !gaps.length,
       };
     };
+    const unreadItem = (noun, subject, reason, line) => ({ noun, subject, reason, line });
     const counted = ([one, many], count) => `${count} ${count === 1 ? one : many}`;
     // What is flagged and what is not read are two entries of one check: a
     // thing not read is never a line under a flag.
@@ -247,7 +248,21 @@ function wiringChecks(model, fabric) {
       }
       const parts = [["critical", found.filter((text) => (tierOf.get(text) || severity) === "critical")], ["warning", found.filter((text) => (tierOf.get(text) || severity) !== "critical")], ["not_read", lines]].filter(([, entries]) => entries.length);
       // The notes go with the last entry of the check.
-      parts.forEach(([status, entries], index) => model.checks.push({ id: index ? `${id}:${status}` : id, title, status, lines: entries, notes: index === parts.length - 1 ? notes : [] }));
+      parts.forEach(([status, entries], index) => {
+        const groups = new Map();
+        const lines = entries.map((item, i) => {
+          if (typeof item === "string") return item;
+          const key = JSON.stringify([item.noun, item.reason]);
+          if (!groups.has(key)) groups.set(key, { noun: item.noun, reason: item.reason, subjects: new Set(), indexes: [] });
+          const group = groups.get(key);
+          group.subjects.add(item.subject);
+          group.indexes.push(i);
+          return item.line;
+        });
+        const disclosures = [...groups.values()].filter((group) => group.indexes.length > 1)
+          .map(({ subjects, noun, reason, indexes }) => ({ summary: `Not read for ${context.plural(subjects.size, noun)}: ${reason}`, indexes }));
+        model.checks.push({ id: index ? `${id}:${status}` : id, title, status, lines, disclosures, notes: index === parts.length - 1 ? notes : [] });
+      });
       if (!parts.length) model.checks.push({ id, title, status: "pass", lines: [pass], notes });
     };
     const controllers = model.nodes.filter((entry) => entry.kind === "controller");
@@ -640,7 +655,7 @@ function wiringChecks(model, fabric) {
         const name = cableName(model, link);
         if (!link.lanes) {
           cover.unread(link.id);
-          unread.push(`${name}: lanes not reported`);
+          unread.push(unreadItem("cable", link.id, "lanes were not reported", `${name}: lanes not reported`));
           continue;
         }
         const found = [];
@@ -650,15 +665,15 @@ function wiringChecks(model, fabric) {
         const membership = context.membershipOf(link);
         if (!membership.pairs) {
           blind = true;
-          unread.push(`${name}: its ${context.plural(link.lanes.rows.length, "measured pair")} do not pair the PHYs listed at its ends one to one, so its membership is not read`);
+          unread.push(unreadItem("cable", link.id, "the reported lanes do not match the PHY pairs", `${name}: its ${context.plural(link.lanes.rows.length, "measured pair")} do not pair the PHYs listed at its ends one to one, so its membership is not read`));
         }
         for (const item of context.memberConflicts(model, link)) {
           blind = true;
-          unread.push(`${name}: PHY ${item.phy} at ${context.nodeName(model, item.id)}: ${item.why}, so which PHYs the cable uses is not read`);
+          unread.push(unreadItem("cable", link.id, item.summary || item.why, `${name}: PHY ${item.phy} at ${context.nodeName(model, item.id)}: ${item.why}, so which PHYs the cable uses is not read`));
         }
         for (const end of membership.ends.filter((item) => !item.read)) {
           blind = true;
-          unread.push(`${name}: ${link.lanes.count} lanes reported, ${end.distinct} distinct PHYs listed at ${context.nodeName(model, end.id)}${end.side === "far" ? " (far end)" : ""}${end.repeated ? ` (${end.repeated} repeated)` : ""}, so its membership is not read`);
+          unread.push(unreadItem("cable", link.id, "the PHY list does not match the lane count", `${name}: ${link.lanes.count} lanes reported, ${end.distinct} distinct PHYs listed at ${context.nodeName(model, end.id)}${end.side === "far" ? " (far end)" : ""}${end.repeated ? ` (${end.repeated} repeated)` : ""}, so its membership is not read`));
         }
         const widest = widestByBackplane.get(into(link));
         if (verified.has(link) && link.lanes.count < widest) found.push(`x${link.lanes.count} where another cable into the same backplane is x${widest}`);
@@ -670,15 +685,15 @@ function wiringChecks(model, fabric) {
         const ends = unpairedPhys(model, link);
         if (!link.lanes.targetPhys.length && link.lanes.targetBasis !== "inferred") {
           blind = true;
-          unread.push(`${name}: far end not read, so no lane is judged against both of its ends`);
+          unread.push(unreadItem("cable", link.id, "the far end was not read", `${name}: far end not read, so no lane is judged against both of its ends`));
         } else if (ends.length) {
           blind = true;
-          unread.push(`${name}: which PHY pairs with which is not read, so no lane is judged against the maximum of both of its ends`);
+          unread.push(unreadItem("cable", link.id, "the PHY pairs were not read", `${name}: which PHY pairs with which is not read, so no lane is judged against the maximum of both of its ends`));
         }
         const lost = ends.length ? 0 : link.lanes.count - link.lanes.rows.filter((lane) => lane.rate !== null && laneCap(model, link, lane) !== null).length;
         if (lost > 0) {
           blind = true;
-          unread.push(`${name}: rate or an end's maximum not read for ${context.plural(lost, "lane")}`);
+          unread.push(unreadItem("cable", link.id, "the rate or an end's maximum was not read", `${name}: rate or an end's maximum not read for ${context.plural(lost, "lane")}`));
         }
         if (link.lanes.targetBasis === "inferred") farInferred += 1;
         if (found.length) {
@@ -935,7 +950,7 @@ function wiringChecks(model, fabric) {
         for (const [side] of sides) cover.expect(`${link.id}|${side}`, `${name} at its ${side} end`);
         if (!link.lanes) {
           for (const [side] of sides) cover.unread(`${link.id}|${side}`);
-          unread.push(`${name}: lanes not reported, so the PHYs the cable uses and their counters are not read`);
+          unread.push(unreadItem("cable", link.id, "lanes were not reported", `${name}: lanes not reported, so the PHYs the cable uses and their counters are not read`));
           continue;
         }
         for (const end of cableEnds(model, link)) {
@@ -949,7 +964,7 @@ function wiringChecks(model, fabric) {
           }
           if (!end.wanted) {
             cover.unread(key);
-            unread.push(`${name}: which PHYs it uses at ${end.label} is not read`);
+            unread.push(unreadItem("cable end", key, "the cable's PHYs were not reported", `${name}: which PHYs it uses at ${end.label} is not read`));
             continue;
           }
           // The expected members are the cable's lanes, each a distinct PHY.
@@ -957,14 +972,14 @@ function wiringChecks(model, fabric) {
           const repeated = end.listed - end.phys.length;
           if (repeated > 0 || end.phys.length !== end.wanted) {
             cover.unread(key);
-            unread.push(`${name}: ${end.wanted} lanes reported, ${end.phys.length} distinct PHYs listed at ${end.label}${repeated ? ` (${repeated} repeated)` : ""}, so which PHYs the cable uses there, and their counters, are not read`);
+            unread.push(unreadItem("cable end", key, "the PHY list does not match the lane count", `${name}: ${end.wanted} lanes reported, ${end.phys.length} distinct PHYs listed at ${end.label}${repeated ? ` (${repeated} repeated)` : ""}, so which PHYs the cable uses there, and their counters, are not read`));
           }
           // Only the PHYs this cable owns are judged as its; a PHY whose
           // owner is not read is not read here, and its fault is said once.
           if (end.disputed.length) {
             cover.unread(key);
             for (const { phy, owner } of end.disputed) {
-              unread.push(`${name}: PHY ${phy} at ${end.label}: ${owner.text || `which PHYs the cable uses here is ${context.NOT_READ}`}, so its counters are not this cable's`);
+              unread.push(unreadItem("PHY", `${end.chipId}|${phy}`, owner.summary || owner.text || "the cable's PHYs were not reported", `${name}: PHY ${phy} at ${end.label}: ${owner.text || `which PHYs the cable uses here is ${context.NOT_READ}`}, so its counters are not this cable's`));
               // One physical PHY, whichever observation's cable reached it.
               disputedFaults.set(`${end.chipId}|${phy}`, { id: end.chipId, phy, owner });
             }
@@ -978,7 +993,7 @@ function wiringChecks(model, fabric) {
           }
           if (summary.unread > 0) {
             cover.unread(key);
-            unread.push(`${name}: counters not read for ${context.plural(summary.unread, "PHY")} at ${end.label}`);
+            unread.push(unreadItem("cable end", key, "PHY counters were not read", `${name}: counters not read for ${context.plural(summary.unread, "PHY")} at ${end.label}`));
           }
           cover.ok(key);
         }
@@ -996,7 +1011,7 @@ function wiringChecks(model, fabric) {
             if (!owner.claimants.length) {
               cover.expect(key, `${context.nodeName(model, view.id)}: PHY ${phy}`, "phy");
               cover.unread(key);
-              unread.push(`${context.nodeName(model, view.id)}: PHY ${phy} (${owner.text}), so it is not judged as an uplink`);
+              unread.push(unreadItem("PHY", key, owner.text, `${context.nodeName(model, view.id)}: PHY ${phy} (${owner.text}), so it is not judged as an uplink`));
             }
             continue;
           }
@@ -1012,7 +1027,7 @@ function wiringChecks(model, fabric) {
           }
           if (!reading.read) {
             cover.unread(key);
-            unread.push(`${where}: counters not read${reading.tier ? " on every observation" : ""}`);
+            unread.push(unreadItem("PHY", key, "uplink counters were not read", `${where}: counters not read${reading.tier ? " on every observation" : ""}`));
           }
           cover.ok(key);
         }
@@ -1150,7 +1165,7 @@ function wiringChecks(model, fabric) {
           if (owner.known || owner.disputed || [...owner.roles].some((role) => role !== "unread") || cover.has(key)) continue;
           cover.expect(key, `${chip.label}: PHY ${phy}`, "phy");
           cover.unread(key);
-          unread.push(`${chip.label}: PHY ${phy} (${owner.note}), so whether it is a disk port is not read`);
+          unread.push(unreadItem("PHY", key, owner.note, `${chip.label}: PHY ${phy} (${owner.note}), so whether it is a disk port is not read`));
         }
       }
       // In chip and PHY order, whatever order the census listed them in.
@@ -1159,7 +1174,7 @@ function wiringChecks(model, fabric) {
         const reading = readingOf(chip.id, phy);
         if (!reading.observations.length) {
           cover.unread(key);
-          unread.push(`${chip.label}: PHY ${phy}, a disk port the transport census lists, has no row in ${chip.kind === "controller" ? "the HBA's" : "the expander's"} PHY table, so its counters are not read`);
+          unread.push(unreadItem("PHY", key, "a disk port is missing from the PHY table", `${chip.label}: PHY ${phy}, a disk port the transport census lists, has no row in ${chip.kind === "controller" ? "the HBA's" : "the expander's"} PHY table, so its counters are not read`));
         }
       }
       for (const view of [...views, ...hbaViews]) {
@@ -1202,7 +1217,7 @@ function wiringChecks(model, fabric) {
             }
           }
           if (cover.has(key)) {
-            if (owner.disputed && !reading.tier) unread.push(`${entry.label}: PHY ${phy} (${owner.text}), so its counters are not read as a disk port's`);
+            if (owner.disputed && !reading.tier) unread.push(unreadItem("PHY", key, owner.summary || owner.text, `${entry.label}: PHY ${phy} (${owner.text}), so its counters are not read as a disk port's`));
             if (!reading.read || conflicts.has(key) || owner.disputed) cover.unread(key);
             cover.ok(key);
           }
@@ -1451,7 +1466,7 @@ function expanderRows(model, entry) {
           unreadPhys ? `${context.plural(unreadPhys, "PHY")} ${context.NOT_READ}` : ""].filter(Boolean).join("; ") || context.NOT_READ,
         warn: context.worse(...bad.map((reading) => reading.tier)),
       },
-      { label: "Error log", value: log && log.state === "available" ? `read ${log.readAt || "at a time not reported"}${log.source ? ` · ${log.source}` : ""}` : `${context.NOT_READ}${log?.reason ? ` (${log.reason})` : ""}` },
+      { label: "Error log", value: log && log.state === "available" ? `read ${log.readAt ? (model.formatTimestamp?.(log.readAt) ?? log.readAt) : "at a time not reported"}${log.source ? ` · ${log.source}` : ""}` : `${context.NOT_READ}${log?.reason ? ` (${log.reason})` : ""}` },
       ...(others.length ? [{ label: "Also read via", value: others.join("; "), warn: others.some((line) => /differ/.test(line)) }] : []),
     ];
   }

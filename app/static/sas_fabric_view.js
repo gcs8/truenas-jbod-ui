@@ -4407,6 +4407,7 @@
           expanded: state.expandedSlotLists,
           selection: currentSelectionRef(),
           inventory: state.snapshot,
+          formatTimestamp,
           enclosureHref: (id) => { const params = selectedParams({ includeMode: true }); params.set("enclosure_id", id); return `/sas-fabric?${params}`; },
           width: elements.mapPanel.clientWidth,
           // The box's height limit (78vh in the stylesheet), not rounded.
