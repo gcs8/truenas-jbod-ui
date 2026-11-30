@@ -1777,6 +1777,32 @@ class ReadsDuringARunningRefreshTests(RefreshDeadlineTests):
         self.assertNotIn(SHELF, self.service._cache)
         self.service.get_slot_smart_summaries.assert_not_awaited()
 
+    async def test_estimate_keeps_the_incomplete_refresh_note_until_inventory_recovers(self) -> None:
+        self.expire_snapshot()
+        self.expire_sources()
+        del self.service._collect_inventory_source_bundle
+        self.service.system.ssh.enabled = False
+        self.service.truenas_client.fetch_all.side_effect = ConnectionError
+        status, _, _ = await self.export("/api/export/enclosure-snapshot")
+        self.assertEqual(status, 200)
+        retained = self.exported_snapshots[-1]
+        note = retained.warnings[0]
+        self.assertIn("latest inventory refresh was incomplete", note)
+        self.service.get_slot_smart_summaries.reset_mock()
+        self.service.truenas_client.fetch_all.reset_mock()
+        status, _, body = await self.export()
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["inventory_note"], note)
+        self.assertEqual(json.loads(body)["inventory_read_at"], retained.last_updated.isoformat())
+        self.service.get_slot_smart_summaries.assert_not_awaited()
+        self.service.truenas_client.fetch_all.assert_not_awaited()
+
+        self.service._collect_inventory_source_bundle = self.appliance.collect
+        await self.service.get_snapshot(force_refresh=True, selected_enclosure_id=SHELF)
+        status, _, body = await self.export()
+        self.assertEqual(status, 200)
+        self.assertIsNone(json.loads(body)["inventory_note"])
+
     async def test_estimate_carries_the_download_readers_note_with_its_recovered_layout(self) -> None:
         layout = self.service._cache[SHELF].model_copy(update={"selected_enclosure_id": None})
         self.service.invalidate_physical_enclosure_snapshot_cache(reason="test.outage", enclosure_id=SHELF)
