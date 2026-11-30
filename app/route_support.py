@@ -10,7 +10,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
@@ -246,6 +246,7 @@ class SnapshotExportPreview:
     incomplete_inventory: bool = False
     unread_smart_bays: int = 0
     oldest_inventory: datetime | None = None
+    inventory_notes: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -419,9 +420,16 @@ async def _load_snapshot_export_source(
     preview: SnapshotExportPreview | None = None,
 ) -> tuple[InventorySnapshot, dict[str, dict[str, Any]]]:
     if preview is not None:
-        snapshot = service.cached_export_snapshot(enclosure_id)
+        snapshot, note = service.cached_export_inventory(enclosure_id)
         if not service._snapshot_has_trusted_topology(snapshot):
             preview.incomplete_inventory = True
+            # The first read during an outage has no older trusted view to retain.
+            # Explain this layout using its own source status, not unrelated warnings.
+            if not note:
+                api = snapshot.sources.get("api")
+                note = (api.message if api and api.enabled and not api.ok else None) or "Inventory discovery was incomplete."
+        if note and note not in preview.inventory_notes:
+            preview.inventory_notes.append(note)
         preview.oldest_inventory = min(preview.oldest_inventory or snapshot.last_updated, snapshot.last_updated)
         summaries = await service.cached_export_smart({slot.slot: slot for slot in snapshot.slots})
         preview.unread_smart_bays += len(snapshot.slots) - len(summaries)

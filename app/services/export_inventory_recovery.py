@@ -13,6 +13,9 @@ if TYPE_CHECKING:
     from app.services.inventory import InventoryService
 
 
+ExportInventory = tuple[InventorySnapshot, str | None]
+
+
 class ExportInventoryUnavailable(Exception):
     """An inventory refresh finished without the inputs this estimate needs."""
 
@@ -21,7 +24,7 @@ class ExportInventoryUnavailable(Exception):
 class _Outcome:
     expires_at: float
     options_sequence: int
-    layout: InventorySnapshot | None
+    inventory: ExportInventory | None
 
 
 class ExportInventoryRecoveries:
@@ -36,22 +39,22 @@ class ExportInventoryRecoveries:
             raise ExportInventoryUnavailable()
         generation = service._snapshot_topology_generation
         options_sequence = service._canonical_options_request_sequence
-        layout: InventorySnapshot | None = None
+        inventory: ExportInventory | None = None
 
         async def resolve_layout() -> None:
-            nonlocal layout
+            nonlocal inventory
             # Ask the download's inventory reader, not the SMART or render path. A
             # degraded layout can be returned to its caller without ever being cached.
-            layout, _ = await service.get_current_or_cached_snapshot(selected_enclosure_id=enclosure_id)
+            inventory = await service.get_current_or_cached_snapshot(selected_enclosure_id=enclosure_id)
 
         def finished() -> None:
             if (generation != service._snapshot_topology_generation
                     or options_sequence != service._canonical_options_request_sequence):
                 return
-            snapshot = service._peek_export_snapshot(enclosure_id)
-            if snapshot is not None and (not view_inputs or service._opening_order_inputs_for(snapshot) is not None):
+            cached = service._peek_export_inventory(enclosure_id)
+            if cached is not None and (not view_inputs or service._opening_order_inputs_for(cached[0]) is not None):
                 return
-            self.remember(enclosure_id, layout, resolved_key=key, options_sequence=options_sequence)
+            self.remember(enclosure_id, inventory, resolved_key=key, options_sequence=options_sequence)
 
         # Admit new keys before registering work, as foreground inventory does.
         service._admit_snapshot_key(key)
@@ -66,16 +69,16 @@ class ExportInventoryRecoveries:
             self._expiry.cancel()
             self._expiry = None
 
-    def remember(self, selection: str | None, layout: InventorySnapshot | None, *,
+    def remember(self, selection: str | None, inventory: ExportInventory | None, *,
                  resolved_key: str, options_sequence: int) -> None:
         # A scoped read may return an unidentified layout, never another shelf's.
-        if layout is not None and layout.selected_enclosure_id not in (None, resolved_key):
-            layout = None
-        self._entries[selection] = _Outcome(time.monotonic() + self.ttl, options_sequence, layout)
+        if inventory is not None and inventory[0].selected_enclosure_id not in (None, resolved_key):
+            inventory = None
+        self._entries[selection] = _Outcome(time.monotonic() + self.ttl, options_sequence, inventory)
         self._entries.move_to_end(selection)
         while len(self._entries) > self.max_entries:
             self._entries.popitem(last=False)
-        if layout is not None and self._expiry is None:
+        if inventory is not None and self._expiry is None:
             self._expire()
 
     def get(self, selection: str | None, options_sequence: int) -> _Outcome | None:

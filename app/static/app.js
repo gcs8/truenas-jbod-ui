@@ -8113,11 +8113,21 @@
       return;
     }
 
-    const inventoryTime = estimate.inventory_read_at ? `Inventory read at ${formatTimestamp(estimate.inventory_read_at)}.` : "";
+    let inventoryMessage = estimate.inventory_note || "";
+    if (estimate.inventory_read_at) {
+      const localTime = formatTimestamp(estimate.inventory_read_at);
+      // Delay and retained-layout notes already date their inventory in UTC.
+      // A different shelf's note must not hide the oldest inventory read time.
+      const readAt = new Date(estimate.inventory_read_at);
+      const utcTime = Number.isNaN(readAt.getTime()) ? "" : `${readAt.toISOString().slice(0, 19).replace("T", " ")} UTC`;
+      inventoryMessage = utcTime && inventoryMessage.includes(utcTime)
+        ? inventoryMessage.replaceAll(utcTime, localTime)
+        : [inventoryMessage, `Inventory read at ${localTime}.`].filter(Boolean).join(" ");
+    }
     if (estimate.partial) {
       const unread = estimate.unread_smart_bays;
       const details = [unread ? `SMART unread for ${unread} ${unread === 1 ? "bay" : "bays"}.` : "",
-        inventoryTime, estimate.selected_within_limit === false
+        inventoryMessage, estimate.selected_within_limit === false
           ? `This estimate is already over ${estimate.size_limit_label}. ${estimate.allow_oversize ? "Larger files are allowed." : "Shorten the history window or allow a larger file."}`
           : "", "Download checks the final file size."];
       exportSnapshotEstimate.innerHTML = `<p class="snapshot-export-estimate-message">Partial estimate: HTML ${escapeHtml(estimate.html_size_label)}, ZIP ${escapeHtml(estimate.zip_size_label)}. ${escapeHtml(details.filter(Boolean).join(" "))}</p>`;
@@ -8155,7 +8165,7 @@
         </div>
       </div>
       <p class="${adviceClass}">${escapeHtml(buildEstimateAdvice(estimate))}</p>
-      ${inventoryTime || estimate.inventory_note ? `<p class="snapshot-export-estimate-message">${escapeHtml(inventoryTime || estimate.inventory_note)}</p>` : ""}
+      ${inventoryMessage ? `<p class="snapshot-export-estimate-message">${escapeHtml(inventoryMessage)}</p>` : ""}
     `;
   }
 

@@ -1660,7 +1660,8 @@ class ReadsDuringARunningRefreshTests(RefreshDeadlineTests):
         cached = self.service._cache[SHELF]
         with patch.object(inventory_module, "BACKGROUND_REFRESH_DEADLINE_SECONDS", 60.0, create=True):
             await self.start_hung_page_refresh()
-            (status, headers, content), elapsed = await self.timed(self.export())
+            with patch.object(inventory_module, "SNAPSHOT_REFRESH_WAIT_SECONDS", 0):
+                (status, headers, content), elapsed = await self.timed(self.export())
             self.assertEqual(status, 200, content[:300])
             self.assertNotIn("retry-after", headers)
             self.assertLess(elapsed, ANSWER_CEILING_SECONDS)
@@ -1669,6 +1670,7 @@ class ReadsDuringARunningRefreshTests(RefreshDeadlineTests):
             self.assertEqual(len(self.exported_snapshots), 1)
             self.assertEqual(self.exported_snapshots[0].last_updated, cached.last_updated)
             self.assertEqual(payload["inventory_read_at"], cached.last_updated.isoformat())
+            self.assertEqual(payload["inventory_note"], self.service._refresh_delay_warning(cached, waited=True))
             self.assert_no_new_appliance_call()
             # An older view is never kept as the export's reusable source.
             self.assertFalse(route_support.SNAPSHOT_EXPORT_SOURCE_CACHE)
@@ -1702,6 +1704,7 @@ class ReadsDuringARunningRefreshTests(RefreshDeadlineTests):
         self.assertEqual(status, 200, content[:300])
         self.assertLess(elapsed, USER_WAIT_SECONDS)
         self.assertEqual(json.loads(content)["inventory_read_at"], current.last_updated.isoformat())
+        self.assertIsNone(json.loads(content)["inventory_note"])
         self.assertIs(self.exported_snapshots[0], current)
         self.assert_no_new_appliance_call()
 
@@ -1773,6 +1776,46 @@ class ReadsDuringARunningRefreshTests(RefreshDeadlineTests):
         self.assertEqual(self.exported_snapshots[-1].slots, downloaded.slots)
         self.assertNotIn(SHELF, self.service._cache)
         self.service.get_slot_smart_summaries.assert_not_awaited()
+
+    async def test_estimate_keeps_the_incomplete_refresh_note_until_inventory_recovers(self) -> None:
+        self.expire_snapshot()
+        self.expire_sources()
+        del self.service._collect_inventory_source_bundle
+        self.service.system.ssh.enabled = False
+        self.service.truenas_client.fetch_all.side_effect = ConnectionError
+        status, _, _ = await self.export("/api/export/enclosure-snapshot")
+        self.assertEqual(status, 200)
+        retained = self.exported_snapshots[-1]
+        note = retained.warnings[0]
+        self.assertIn("latest inventory refresh was incomplete", note)
+        self.service.get_slot_smart_summaries.reset_mock()
+        self.service.truenas_client.fetch_all.reset_mock()
+        status, _, body = await self.export()
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["inventory_note"], note)
+        self.assertEqual(json.loads(body)["inventory_read_at"], retained.last_updated.isoformat())
+        self.service.get_slot_smart_summaries.assert_not_awaited()
+        self.service.truenas_client.fetch_all.assert_not_awaited()
+
+        self.service._collect_inventory_source_bundle = self.appliance.collect
+        await self.service.get_snapshot(force_refresh=True, selected_enclosure_id=SHELF)
+        status, _, body = await self.export()
+        self.assertEqual(status, 200)
+        self.assertIsNone(json.loads(body)["inventory_note"])
+
+    async def test_estimate_carries_the_download_readers_note_with_its_recovered_layout(self) -> None:
+        layout = self.service._cache[SHELF].model_copy(update={"selected_enclosure_id": None})
+        self.service.invalidate_physical_enclosure_snapshot_cache(reason="test.outage", enclosure_id=SHELF)
+        note = "The latest inventory refresh was incomplete."
+        with patch.object(self.service, "get_current_or_cached_snapshot", return_value=(layout, note)) as read:
+            self.assertEqual((await self.export())[1].get("retry-after"), "2")
+            await self.settle()
+            status, _, body = await self.export()
+            self.assertEqual(status, 200, body[:300])
+            self.assertEqual(json.loads(body)["inventory_note"], note)
+            self.assertIs(self.exported_snapshots[-1], layout)
+            read.assert_awaited_once_with(selected_enclosure_id=SHELF)
+            self.service.get_slot_smart_summaries.assert_not_awaited()
 
     async def test_preview_recovery_does_not_relabel_a_different_shelf(self) -> None:
         other = self.service._cache[SHELF].model_copy(update={"selected_enclosure_id": "different-shelf"})
@@ -1873,6 +1916,7 @@ class ReadsDuringARunningRefreshTests(RefreshDeadlineTests):
             self.assertEqual(status, 200, body[:300])
             self.assertNotIn("retry-after", headers)
             self.assertTrue(json.loads(body)["partial"])
+            self.assertEqual(json.loads(body)["inventory_note"], "TrueNAS API could not be reached.")
             self.assertIs(self.exported_snapshots[-1], fallback)
             self.assertFalse(restored._snapshot_refresh_tasks)
             smart.assert_not_awaited()
