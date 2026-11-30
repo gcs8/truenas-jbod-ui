@@ -8,14 +8,14 @@ Previous release tag: `v0.24.0-rc.3`
 ## Scope
 
 Release branch: `release/v0.24.0-rc.4`.
-Base: `main` at `e1c1952b98d3d74108187621dde1f9c7379418f0`.
+Base: `main` at `cac8ac1dc274e3a7780e1618e11614c6421c4f0c`, including #1588.
 The tag, registry publication and deployment are outside phase A. All
-qualification runs are fresh. No results carry forward from rc.3.
-See `docs/RELEASE_CHECKLIST.md` for the prerelease requirements.
+qualification runs are fresh on the re-cut. No runtime results carry forward
+from an earlier cut. See `docs/RELEASE_CHECKLIST.md` for the prerelease requirements.
 
 Qualification outcome: **Blocked** until the required checks finish.
 
-Changelog coverage: pass (19 PRs)
+Changelog coverage: pass (20 PRs)
 
 ## Checklist evidence
 

@@ -72,6 +72,7 @@ Format (see CONTRIBUTING.md, "Changelog And Release Notes"):
   Interrupted requests kept their leases. Live identify remained disabled (#1577).
 - Recovered interrupted history catalog and rotation journal publications without
   leaving later rotations blocked by the publisher's temporary link (#1579).
+- Fixed snapshot size estimates repeatedly reporting that inventory was still refreshing after a failed appliance read. The estimate now uses the same fallback layout as the download, even after a known shelf's cached copy is dropped, and stops asking the browser to retry if inventory cannot be read (#1588).
 
 ### Performance
 

@@ -4,7 +4,7 @@ v0.24.0-rc.4 is a testing release candidate, not v0.24.0 final.
 
 ## Since v0.24.0-rc.3
 
-- Snapshot export shows a size estimate without waiting for fresh per-disk SMART reads. It identifies unread SMART data and asks you to retry if inventory for the selected enclosure has not arrived. The actual download still checks its final size.
+- Snapshot export estimates size without waiting for fresh per-disk SMART reads and identifies unread SMART data. The estimate and download use the same fallback layout if an appliance read fails. If no usable inventory is available, the dialog explains why instead of retrying indefinitely. The download still checks its exact size.
 - Storage Fabric Topology groups repeated unread wiring and disk-path checks without hiding individual findings. Expand a group to see the affected bays. The expander inspector uses the same local time format as the page, and bay port marks scale with the controllers wired to each board.
 - History retries a briefly busy inventory read and skips negative SMART power-on readings. Single-file imports check table counts and the 20-million-row limit before replacing history. Catalog and journal publication can recover from an interrupted write.
 - SSH command timeouts and SMART failures keep their failure categories. ESXi keeps unlisted bays unknown when StorCLI coverage disagrees. Backup downloads report a short transfer instead of accepting incomplete data.
