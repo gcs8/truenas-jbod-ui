@@ -277,7 +277,7 @@ class ImmutableRetentionCheckTests(unittest.TestCase):
             spec, run=runtime.run, download=runtime.download, probe=runtime.probe, fetch_json=fetch_json)
 
     def test_healthy_totals_activate_and_record_counts_only(self):
-        with tempfile.TemporaryDirectory() as temp:
+        with tempfile.TemporaryDirectory(prefix="da0-") as temp:
             root = self.make_root(temp)
             _, update = self.update(root, [self.inventory(6, 6, 2, 0), self.inventory(6, 6, 0, 0)])
             result = update()
@@ -286,9 +286,7 @@ class ImmutableRetentionCheckTests(unittest.TestCase):
             self.assertEqual(receipt["retention"]["before"]["source_disk_count"], 6)
             self.assertEqual(receipt["retention"]["after"]["unplaced_disk_count"], 0)
             self.assertEqual(result["retention"], receipt["retention"])
-            receipt_text = (root / deployment.RECEIPT_DIR_NAME / "receipt.json").read_text(encoding="utf-8")
-            self.assertNotIn("SYNTH-SERIAL", receipt_text)
-            self.assertNotIn("da0", receipt_text)
+            fixtures.assert_receipt_omits(self, root, "SYNTH-SERIAL", "da0")
 
     def test_a_busy_system_check_is_retried_instead_of_rolling_back(self):
         # Another client's system-wide check holds the per-system lock; the
