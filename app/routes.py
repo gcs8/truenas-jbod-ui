@@ -1366,6 +1366,7 @@ def build_router() -> APIRouter:
             **estimate,
             "partial": partial,
             "unread_smart_bays": preview.unread_smart_bays,
+            "inventory_note": " ".join(preview.inventory_notes) or None,
             "inventory_read_at": preview.oldest_inventory.isoformat() if preview.oldest_inventory else None,
         })
 
