@@ -285,9 +285,25 @@ test("the estimate shows the note when it was made from an older cached view", (
     "estimateCurrentPackagingMeta",
     "buildEstimateAdvice",
     "renderSnapshotExportEstimate",
-  ], { state, exportSnapshotEstimate: element, String });
+  ], { state, exportSnapshotEstimate: element, String, formatTimestamp: () => "local read time" });
   renderSnapshotExportEstimate();
   assert.match(element.innerHTML, /taking longer than usual, so this view shows the inventory read at &lt;then&gt;\./);
+
+  const estimate = state.export.estimate.data;
+  estimate.inventory_read_at = "2026-01-02T03:04:05.123456+00:00";
+  for (const partial of [false, true]) {
+    estimate.partial = partial;
+    estimate.inventory_note = "Could not reach <source>.";
+    renderSnapshotExportEstimate();
+    assert.equal(element.innerHTML.split("Could not reach &lt;source&gt;.").length - 1, 1);
+    assert.equal(element.innerHTML.split("local read time").length - 1, 1);
+
+    // The reader's delay note already dates the retained inventory to the second.
+    estimate.inventory_note = "Refresh delayed; showing inventory read at 2026-01-02 03:04:05 UTC.";
+    renderSnapshotExportEstimate();
+    assert.match(element.innerHTML, /Refresh delayed; showing inventory read at/);
+    assert.equal((element.innerHTML.match(/local read time|2026-01-02 03:04:05 UTC/g) || []).length, 1);
+  }
 });
 
 test("partial sizes name omitted inputs and leave the final size check to download", () => {
