@@ -233,6 +233,7 @@ from app.services.ssh_probe import (
     ssh_failure_reason,
 )
 from app.services import snapshot_export
+from app.services.export_inventory_recovery import ExportInventoryRecoveries, ExportInventoryUnavailable
 from app.services.slot_detail_store import SlotDetailCacheEntry, SlotDetailStore
 from app.services.smartctl_status import smartctl_exit_flags
 from app.services.supermicro_bmc import BMCInventory, SupermicroBMCService, bmc_request_url
@@ -2045,6 +2046,7 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
         self._snapshot_locks: dict[str, asyncio.Lock] = {}
         self._snapshot_activity: dict[str, int] = {}
         self._snapshot_lru: OrderedDict[str, None] = OrderedDict()
+        self._export_recoveries = ExportInventoryRecoveries(max_entries=SNAPSHOT_STATE_MAX_ENTRIES)
         self._snapshot_invalidated: set[str] = set()
         # Fences for in-flight builds (#1113): each new invalidation of a key
         # records the next sequence number; a request fails closed only on an
@@ -3835,16 +3837,26 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
             allow_stale_cache=not force_refresh,
         )
         active_inputs = self._opening_order_inputs_for(active_snapshot)
-        if cache_only and active_inputs is None:
-            self._schedule_missing_export_inventory(active_snapshot.selected_enclosure_id)
-            raise SnapshotRefreshWaitTimeout()
-        # Cached, supplied and freshly built snapshots retain their own source.
-        # Legacy snapshots without an association still serialize via the normal
-        # provider, but cannot invent inputs for optional secondary scoring.
-        source_bundle = active_inputs[0] if active_inputs is not None else await self._get_inventory_source_bundle(
-            force_refresh=force_refresh,
-            allow_stale_cache=not force_refresh,
-        )
+        if active_inputs is not None:
+            source_bundle = active_inputs[0]
+        elif cache_only:
+            key = active_snapshot.selected_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY
+            try:
+                self._schedule_missing_export_inventory(active_snapshot.selected_enclosure_id, view_inputs=True)
+            except ExportInventoryUnavailable:
+                # A settings reload can carry the exact snapshot and its source publication
+                # without the optional view-order inputs. Never substitute a different read.
+                source_bundle = self._source_bundle
+                if (source_bundle is None or self._cache.get(key) is not active_snapshot
+                        or self._snapshot_source_publications.get(key) != source_bundle.publication):
+                    raise
+            else:
+                raise SnapshotRefreshWaitTimeout()
+        else:
+            # Legacy snapshots without an association serialize via the normal provider.
+            source_bundle = await self._get_inventory_source_bundle(
+                force_refresh=force_refresh, allow_stale_cache=not force_refresh,
+            )
         inferred_profile_id = active_snapshot.selected_profile.id if active_snapshot.selected_profile else None
         storage_views = resolve_system_storage_views(
             self.system,
@@ -4927,6 +4939,7 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
         cache_keys: Iterable[str | None] | None = None,
         invalidate_source_bundle: bool = False,
     ) -> None:
+        self._export_recoveries.clear()
         if cache_keys is None:
             snapshot_keys_to_remove = self._snapshot_state_keys()
             self._canonical_enclosure_options = None
@@ -5041,26 +5054,34 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
             return None
         return max(self._cache.values(), key=lambda snapshot: snapshot.last_updated)
 
-    def _schedule_missing_export_inventory(self, enclosure_id: str | None) -> None:
+    def _schedule_missing_export_inventory(self, enclosure_id: str | None, *, view_inputs: bool = False) -> None:
         key = enclosure_id or self._canonical_default_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY
         if self._snapshot_key_is_active(key):
             return
         options = self._canonical_enclosure_options
         # Before discovery, one worker must learn the real options. Do not queue a task per supplied ID.
-        if options is None and (self._snapshot_discovery_lock.locked() or self._snapshot_refresh_tasks):
+        if options is None and (self._snapshot_discovery_lock.locked()
+                                or any(not task.done() for task in self._snapshot_refresh_tasks.values())):
             return
         if options is not None and enclosure_id is not None:
             self._validate_enclosure_selection(enclosure_id, options)
-        # Admit new keys before registering work, as foreground inventory does.
-        self._admit_snapshot_key(key)
-        self._schedule_background_snapshot_refresh(key, default_selection=enclosure_id is None)
+        self._export_recoveries.schedule(self, enclosure_id, key, view_inputs=view_inputs)
 
-    def cached_export_snapshot(self, enclosure_id: str | None) -> InventorySnapshot:
+    def _peek_export_snapshot(self, enclosure_id: str | None) -> InventorySnapshot | None:
         key = enclosure_id or self._canonical_default_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY
         snapshot = self.peek_cached_snapshot(selected_enclosure_id=enclosure_id, exact=True)
-        if (snapshot is None or key in self._snapshot_invalidated
-                or (enclosure_id is not None and snapshot.selected_enclosure_id != enclosure_id)
-                or not self._snapshot_has_trusted_topology(snapshot)):
+        if key in self._snapshot_invalidated:
+            return None
+        if snapshot is None or (enclosure_id is not None and snapshot.selected_enclosure_id != enclosure_id):
+            recent = self._export_recoveries.get(enclosure_id, self._canonical_options_request_sequence)
+            return recent.layout if recent is not None else None
+        # Download can render this exact layout with its persisted mappings even
+        # when discovery failed. Using it for a preview does not publish topology.
+        return snapshot
+
+    def cached_export_snapshot(self, enclosure_id: str | None) -> InventorySnapshot:
+        snapshot = self._peek_export_snapshot(enclosure_id)
+        if snapshot is None:
             self._schedule_missing_export_inventory(enclosure_id)
             raise SnapshotRefreshWaitTimeout(first_read=self._source_bundle is None and not self._cache)
         return snapshot
@@ -5413,26 +5434,33 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
             self._snapshot_locks[cache_key] = lock
         return lock
 
-    def _schedule_background_snapshot_refresh(self, cache_key: str, *, default_selection: bool = False) -> None:
+    def _schedule_background_snapshot_refresh(
+        self, cache_key: str, *, default_selection: bool = False, on_finished: Callable[[], None] | None = None,
+        read_layout: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
         existing = self._snapshot_refresh_tasks.get(cache_key)
         if existing is not None and not existing.done():
             return
 
-        def _unregister(abandoned: asyncio.Task[Any], *, key: str = cache_key) -> None:
-            if self._snapshot_refresh_tasks.get(key) is abandoned:
+        def _unregister(retired: asyncio.Task[Any], *, key: str = cache_key) -> None:
+            if self._snapshot_refresh_tasks.get(key) is retired:
                 self._snapshot_refresh_tasks.pop(key, None)
+                if on_finished is not None:
+                    on_finished()
 
+        if read_layout is None:
+            work = self._background_snapshot_refresh(cache_key, default_selection=default_selection)
+        else:
+            work = self._background_snapshot_refresh(cache_key, read_layout=read_layout)
         task = self._start_background_refresh(
             # The label reaches the abandonment warning: the key only through the strict formatter.
-            f"snapshot {log_identifier(cache_key)}",
-            self._background_snapshot_refresh(cache_key, default_selection=default_selection),
+            f"snapshot {log_identifier(cache_key)}", work,
             unregister=_unregister,
         )
         self._snapshot_refresh_tasks[cache_key] = task
 
         def _cleanup(completed: asyncio.Task[None], *, key: str = cache_key) -> None:
-            if self._snapshot_refresh_tasks.get(key) is completed:
-                self._snapshot_refresh_tasks.pop(key, None)
+            _unregister(completed)
             if key in self._snapshot_invalidated or key not in self._cache:
                 self._remove_snapshot_state_key(key)
             if completed.cancelled():
@@ -5443,9 +5471,15 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
 
         task.add_done_callback(_cleanup)
 
-    async def _background_snapshot_refresh(self, cache_key: str, *, default_selection: bool = False) -> None:
+    async def _background_snapshot_refresh(
+        self, cache_key: str, *, default_selection: bool = False, read_layout: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
         background_token = _snapshot_background_refresh.set(True)
         try:
+            if read_layout is not None:
+                await read_layout()
+                self._observe_background_snapshot_refresh("completed", "export-layout")
+                return
             observed_snapshot_publication = self._snapshot_published_sequence.get(cache_key, -1)
             source_task = self._schedule_background_source_bundle_refresh()
             # A shared source task that began before the invalidation which
