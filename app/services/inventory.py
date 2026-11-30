@@ -233,6 +233,7 @@ from app.services.ssh_probe import (
     ssh_failure_reason,
 )
 from app.services import snapshot_export
+from app.services.export_inventory_recovery import ExportInventoryRecoveries, ExportInventoryUnavailable
 from app.services.slot_detail_store import SlotDetailCacheEntry, SlotDetailStore
 from app.services.smartctl_status import smartctl_exit_flags
 from app.services.supermicro_bmc import BMCInventory, SupermicroBMCService, bmc_request_url
@@ -529,7 +530,6 @@ PARSED_SSH_BUNDLE_CACHE_MAX_ENTRIES = 64
 # the page with the read and omitted counts (#1307).
 QUANTASTOR_ENCLOSURE_OPTIONS_MAX_ENTRIES = 4096
 SNAPSHOT_STATE_MAX_ENTRIES = 64
-EXPORT_INVENTORY_FAILURE_BACKOFF_SECONDS = 30
 # Locate presses each open their own short SSH login, separate from the
 # inventory session (#926). Bound them per host so a burst of presses cannot
 # exceed sshd MaxStartups or trip IPS "SSH scan" rules and lock out inventory
@@ -1290,10 +1290,6 @@ class SnapshotRefreshWaitTimeout(SnapshotStateBusyError):
         )
 
 
-class ExportInventoryUnavailable(Exception):
-    """An inventory refresh finished without the inputs this estimate needs."""
-
-
 class SystemRetentionBusyError(Exception):
     """Raised when a system-wide retention check is already running for the system."""
 
@@ -2050,7 +2046,7 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
         self._snapshot_locks: dict[str, asyncio.Lock] = {}
         self._snapshot_activity: dict[str, int] = {}
         self._snapshot_lru: OrderedDict[str, None] = OrderedDict()
-        self._export_inventory_failures: OrderedDict[str, float] = OrderedDict()
+        self._export_recoveries = ExportInventoryRecoveries(max_entries=SNAPSHOT_STATE_MAX_ENTRIES)
         self._snapshot_invalidated: set[str] = set()
         # Fences for in-flight builds (#1113): each new invalidation of a key
         # records the next sequence number; a request fails closed only on an
@@ -4943,7 +4939,7 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
         cache_keys: Iterable[str | None] | None = None,
         invalidate_source_bundle: bool = False,
     ) -> None:
-        self._export_inventory_failures.clear()
+        self._export_recoveries.clear()
         if cache_keys is None:
             snapshot_keys_to_remove = self._snapshot_state_keys()
             self._canonical_enclosure_options = None
@@ -5069,32 +5065,16 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
             return
         if options is not None and enclosure_id is not None:
             self._validate_enclosure_selection(enclosure_id, options)
-        if self._export_inventory_failures.get(key, 0) > time.monotonic():
-            raise ExportInventoryUnavailable()
-        generation = self._snapshot_topology_generation
-
-        def finished() -> None:
-            if generation != self._snapshot_topology_generation:
-                return
-            snapshot = self._peek_export_snapshot(enclosure_id)
-            if snapshot is not None and (not view_inputs or self._opening_order_inputs_for(snapshot) is not None):
-                return
-            self._export_inventory_failures[key] = time.monotonic() + EXPORT_INVENTORY_FAILURE_BACKOFF_SECONDS
-            self._export_inventory_failures.move_to_end(key)
-            while len(self._export_inventory_failures) > SNAPSHOT_STATE_MAX_ENTRIES:
-                self._export_inventory_failures.popitem(last=False)
-
-        # Admit new keys before registering work, as foreground inventory does.
-        self._admit_snapshot_key(key)
-        self._schedule_background_snapshot_refresh(key, default_selection=enclosure_id is None, on_finished=finished)
+        self._export_recoveries.schedule(self, enclosure_id, key, view_inputs=view_inputs)
 
     def _peek_export_snapshot(self, enclosure_id: str | None) -> InventorySnapshot | None:
         key = enclosure_id or self._canonical_default_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY
         snapshot = self.peek_cached_snapshot(selected_enclosure_id=enclosure_id, exact=True)
-        if (snapshot is None or key in self._snapshot_invalidated
-                or (enclosure_id is not None and snapshot.selected_enclosure_id != enclosure_id)
-                or (not self._snapshot_has_trusted_topology(snapshot) and not snapshot.slots)):
+        if key in self._snapshot_invalidated:
             return None
+        if snapshot is None or (enclosure_id is not None and snapshot.selected_enclosure_id != enclosure_id):
+            recent = self._export_recoveries.get(enclosure_id, self._canonical_options_request_sequence)
+            return recent.layout if recent is not None else None
         # Download can render this exact layout with its persisted mappings even
         # when discovery failed. Using it for a preview does not publish topology.
         return snapshot
@@ -5456,6 +5436,7 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
 
     def _schedule_background_snapshot_refresh(
         self, cache_key: str, *, default_selection: bool = False, on_finished: Callable[[], None] | None = None,
+        read_layout: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         existing = self._snapshot_refresh_tasks.get(cache_key)
         if existing is not None and not existing.done():
@@ -5467,10 +5448,13 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
                 if on_finished is not None:
                     on_finished()
 
+        if read_layout is None:
+            work = self._background_snapshot_refresh(cache_key, default_selection=default_selection)
+        else:
+            work = self._background_snapshot_refresh(cache_key, read_layout=read_layout)
         task = self._start_background_refresh(
             # The label reaches the abandonment warning: the key only through the strict formatter.
-            f"snapshot {log_identifier(cache_key)}",
-            self._background_snapshot_refresh(cache_key, default_selection=default_selection),
+            f"snapshot {log_identifier(cache_key)}", work,
             unregister=_unregister,
         )
         self._snapshot_refresh_tasks[cache_key] = task
@@ -5487,9 +5471,15 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
 
         task.add_done_callback(_cleanup)
 
-    async def _background_snapshot_refresh(self, cache_key: str, *, default_selection: bool = False) -> None:
+    async def _background_snapshot_refresh(
+        self, cache_key: str, *, default_selection: bool = False, read_layout: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
         background_token = _snapshot_background_refresh.set(True)
         try:
+            if read_layout is not None:
+                await read_layout()
+                self._observe_background_snapshot_refresh("completed", "export-layout")
+                return
             observed_snapshot_publication = self._snapshot_published_sequence.get(cache_key, -1)
             source_task = self._schedule_background_source_bundle_refresh()
             # A shared source task that began before the invalidation which
