@@ -24,6 +24,16 @@
       "reason": "The labeler intentionally uses pull_request_target for its label-write token. It only reads the event title and number through environment variables, derives fixed label names, and calls the GitHub labels API. It never checks out or executes pull-request code. The whole workflow hash binds that safety argument, including every step, not just the trigger."
     },
     {
+      "rule": "dangerous-triggers",
+      "path": ".github/workflows/test-removal.yml",
+      "line": 4,
+      "column": 3,
+      "severity": "High",
+      "confidence": "Medium",
+      "source_sha256": "3e9463eebba792591ac1a99cffd4e6e59ad27beff966c66ceb4b19b318c7d34a",
+      "reason": "The admission job requires the base workflow. Its permissions are read-only. It fetches public Git objects without checkout, runs only the helper at the workflow revision, and never imports candidate tests or tools. Only the live label, source ref update and pull request head can authorize reported removals."
+    },
+    {
       "rule": "template-injection",
       "path": ".github/workflows/publish-public-demo.yml",
       "line": 149,

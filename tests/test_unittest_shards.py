@@ -657,7 +657,7 @@ class CIShardContractTests(unittest.TestCase):
             "github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')",
         )
         self.assertEqual(compare["continue-on-error"], "${{ github.event_name != 'pull_request' }}")
-        self.assertIn("github.event.pull_request.base.sha", compare["env"]["BASE_SHA"])
+        self.assertIn("git rev-parse HEAD^1", compare["run"])
         self.assertEqual(
             compare["env"]["REMOVALS_APPROVED"], "${{ steps.removal-approval.outputs.approved == 'true' }}"
         )

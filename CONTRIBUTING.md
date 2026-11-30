@@ -720,6 +720,31 @@ not ordinary pull-request checks. `PR type labels` is a labelling helper, not a
 check. If a check name changes, update branch protection and this list together
 after the new workflow has run successfully.
 
+### Trusted test-removal check
+
+`Test removal admission` runs from the base branch alongside the existing
+blocking dynamic comparison. It reads the synthetic merge and its first parent
+as Git objects, never as executable code. It compares static unittest IDs,
+including inherited test methods. Imports, helper edits and added tests need no
+label unless an ID disappears. The Python 3.12 reader requires regular source
+blobs no larger than 2,000,000 bytes. Unreadable or ambiguous declarations
+fail the check; a label does not waive that error. Test generation and application code
+run during imports can change what unittest discovers without changing a
+static ID. The dynamic comparison and the reviewer guidance above still apply.
+
+For a deliberate removal, apply `tests-removed-ok` after the latest push. A
+label left on from an earlier head does not count: remove it and reapply it.
+The trusted check uses the source branch's recorded update, not the date in
+the commit. Equal timestamps or unavailable evidence do not prove approval.
+If the merge ref does not yet match the event head, rerun the check after it
+updates; resolve any merge conflict first. Re-run the dynamic jobs to reread
+the label as before.
+
+After the base workflow lands, verify a fresh `pull_request_target` run from
+`test-removal.yml` for the current head before adding `Test removal admission`
+to branch protection. A matching check name alone does not establish its
+source. The dynamic comparison remains required before and after activation.
+
 ## High-Risk File Rules
 
 Treat these files as high-risk:

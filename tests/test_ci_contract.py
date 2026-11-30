@@ -1069,6 +1069,30 @@ class CIWorkflowContractTests(unittest.TestCase):
         self.assertNotIn("${{", gate_step["run"])
         self.assertIn('--labels "$labels"', gate_step["run"])
 
+    def test_test_removal_admission_runs_from_base_with_read_only_permissions(self) -> None:
+        workflow = yaml.safe_load(self.read(WORKFLOW_DIR / "test-removal.yml"))
+        triggers = workflow.get("on", workflow.get(True))
+        self.assertEqual(set(triggers), {"pull_request_target"})
+        self.assertEqual(triggers["pull_request_target"]["branches"], ["main"])
+        self.assertEqual(set(triggers["pull_request_target"]["types"]),
+                         {"opened", "edited", "reopened", "synchronize", "labeled", "unlabeled"})
+        self.assertEqual(workflow["permissions"], {"contents": "read", "pull-requests": "read"})
+        job = workflow["jobs"]["compare"]
+        self.assertNotIn("permissions", job)
+        self.assertNotIn("if", job)
+        self.assertNotIn("continue-on-error", job)
+        step, = job["steps"]
+        self.assertNotIn("if", step)
+        self.assertNotIn("continue-on-error", step)
+        self.assertEqual(job["name"], "Test removal admission")
+        self.assertEqual(step["env"]["TRUSTED_SHA"], "${{ github.workflow_sha }}")
+        self.assertEqual(step["env"]["PR_HEAD"], "${{ github.event.pull_request.head.sha }}")
+        self.assertNotIn("${{", step["run"])
+        self.assertNotIn("checkout", step["run"])
+        self.assertIn('git show "$TRUSTED_SHA:.github/scripts/test_removal.py"', step["run"])
+        self.assertIn('refs/pull/$PR_NUMBER/merge:refs/ci/merge', step["run"])
+        self.assertIn('refs/ci/merge "$PR_HEAD"', step["run"])
+
     def test_pr_label_workflow_never_checks_out_or_runs_pull_request_code(self) -> None:
         workflow = yaml.safe_load(self.read(WORKFLOW_DIR / "pr-labels.yml"))
         triggers = workflow.get("on", workflow.get(True, {}))

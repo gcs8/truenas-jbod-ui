@@ -397,10 +397,11 @@ jobs:
         if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
         continue-on-error: ${{ github.event_name != 'pull_request' }}
         env:
-          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          BASE_SHA: ${{ github.event.before }}
           REMOVALS_APPROVED: ${{ steps.removal-approval.outputs.approved == 'true' }}
         run: |
           set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" = pull_request ]]; then BASE_SHA=$(git rev-parse HEAD^1); fi
           git cat-file -e "${BASE_SHA}^{commit}"
           base_dir="$RUNNER_TEMP/base-source"
           git worktree add --detach "$base_dir" "$BASE_SHA"

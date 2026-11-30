@@ -105,6 +105,171 @@ def _rewrite(path: Path, **changes) -> None:
     path.write_text(json.dumps(payload), encoding="utf-8")
 
 
+class TrustedAdmissionTests(unittest.TestCase):
+    def test_base_policy_reads_git_objects_without_importing_the_candidate(self) -> None:
+        from tests.test_changelog_fragments import ScratchRepository, _git
+
+        workflow = (ROOT / ".github/workflows/test-removal.yml").read_text()
+        self.assertIn("Check test removal", workflow, "no base-owned test-removal decision")
+        policy = ROOT / ".github/scripts/test_removal.py"
+        with tempfile.TemporaryDirectory() as raw:
+            repo = ScratchRepository(Path(raw))
+            repo.write("tests/shared.py", "class Mixin:\n    def test_from_mixin(self): pass\n")
+            original = "from tests.shared import Mixin\n" + ONE_TEST + "\nclass Child(Mixin, A):\n    pass\n"
+            path = "tests/test_sample.py"
+            repo.write(path, original)
+            repo.write("tests/test_other.py", _two_tests("before_base_rename"))
+            repo.commit("original tests")
+            fork = repo.head()
+            repo.write("tests/test_other.py", _two_tests("base_only"))
+            repo.commit("new base tests")
+            base = repo.head()
+            for name, source, reason in (
+                ("ordinary-edits", "import os\n" + original + "\ndef extra_helper(): return 42\n", None),
+                ("added-decorated", original.replace("class Child", "    @unittest.skip('fixture')\n    def test_new(self): pass\n\nclass Child"), None),
+                ("deletion", None, "test_sample.A.test_x"),
+                ("rename", original.replace("test_x", "test_y"), "test_sample.A.test_x"),
+                ("inheritance", original.replace("Child(Mixin, A)", "Child(object)"), "test_sample.Child.test_x"),
+                ("shared-method", original, "test_sample.Child.test_from_mixin"),
+                ("new-class-and-module", original + "\nclass More(A): pass\n", None),
+                ("not-imported", original + "\nraise AssertionError('must not import')\n", None),
+            ):
+                with self.subTest(name=name):
+                    _git(repo.root, "checkout", "-q", "-B", "topic", fork)
+                    if source is None:
+                        (repo.root / path).unlink()
+                    else:
+                        repo.write(path, source)
+                    if name == "new-class-and-module":
+                        repo.write("tests/test_other_new.py", "import os\n" + _two_tests("extra"))
+                        repo.write("tests/fixtures/ignored.py", "not a discovery module!")
+                    if name == "shared-method":
+                        repo.write("tests/shared.py", "class Mixin: pass\n")
+                    repo.commit(name)
+                    head = repo.head()
+                    _git(repo.root, "checkout", "-q", "--detach", base)
+                    _git(repo.root, "merge", "--no-ff", "--no-edit", head)
+                    command = [sys.executable, "-I", str(policy), "HEAD", head]
+                    result = subprocess.run(command, cwd=repo.root, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, int(bool(reason)), result)
+                    if reason:
+                        self.assertIn(reason, result.stdout)
+                    self.assertNotIn("test_other", result.stdout)
+                    wrong = subprocess.run([sys.executable, "-I", str(policy), "HEAD", fork],
+                                           cwd=repo.root, capture_output=True, text=True)
+                    self.assertNotEqual(wrong.returncode, 0)
+                    self.assertIn("not the event head", wrong.stderr)
+
+    @unittest.skipUnless(sys.platform != "win32" and shutil.which("bash"), "requires a POSIX workflow shell")
+    def test_workflow_step_uses_only_the_base_helper_and_head_bound_approval(self) -> None:
+        import os
+        import yaml
+        from tests.test_changelog_fragments import ScratchRepository, _git
+
+        workflow = yaml.safe_load((ROOT / ".github/workflows/test-removal.yml").read_text())
+        shell = workflow["jobs"]["compare"]["steps"][0]["run"]
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            repo = ScratchRepository(root / "project.git")
+            policy = ".github/scripts/test_removal.py"
+            repo.write(policy, (ROOT / policy).read_bytes())
+            repo.write("tests/test_sample.py", ONE_TEST)
+            repo.commit("base tests and policy")
+            base = repo.head()
+            _git(repo.root, "checkout", "-qb", "topic")
+            repo.write(policy, "raise AssertionError('not the base helper')\n")
+            repo.write("tests/test_sample.py", ONE_TEST.replace("test_x", "test_y"))
+            repo.commit("rename test")
+            head = repo.head()
+            _git(repo.root, "checkout", "-q", "main")
+            _git(repo.root, "merge", "--no-ff", "--no-edit", head)
+            _git(repo.root, "update-ref", "refs/pull/1/merge", repo.head())
+            tools = root / "bin"
+            tools.mkdir()
+            (tools / "python3.12").symlink_to(sys.executable)
+            gh = tools / "gh"
+            gh.write_text('#!/bin/sh\ncase "$2" in */pulls/1) printf "%s" "$PR";; '
+                          '*/activity) printf "%s" "$ACTIVITY";; */events\\?*) printf "%s" "$EVENTS";; *) exit 2;; esac\n')
+            gh.chmod(0o700)
+            ref = "refs/heads/topic"
+            label = {"name": "tests-removed-ok"}
+            for name, stamp, event_head, status, reason in (
+                ("stale", "2026-01-01T00:00:00Z", head, 1, "after the latest push"),
+                ("fresh", "2026-01-03T00:00:00Z", head, 0, "test_sample.A.test_x"),
+                ("wrong", "2026-01-03T00:00:00Z", base, 1, "not the event head"),
+            ):
+                with self.subTest(name=name):
+                    runner = root / name
+                    runner.mkdir()
+                    env = {**os.environ, "PATH": str(tools) + os.pathsep + os.environ["PATH"],
+                           "RUNNER_TEMP": str(runner), "GITHUB_SERVER_URL": root.as_uri(),
+                           "GITHUB_REPOSITORY": "project", "TRUSTED_SHA": base, "PR_HEAD": event_head, "PR_NUMBER": "1",
+                           "PR": json.dumps({"head": {"ref": "topic", "sha": head, "repo": {"full_name": "project"}},
+                                             "labels": [label]}),
+                           "ACTIVITY": json.dumps([{"ref": ref, "after": head, "timestamp": "2026-01-02T00:00:00Z"}]),
+                           "EVENTS": json.dumps([[{"label": label, "created_at": stamp, "event": "labeled"}]])}
+                    result = subprocess.run(["bash", "-c", shell], env=env, text=True, capture_output=True)
+                    self.assertEqual(result.returncode, status, result)
+                    self.assertIn(reason, result.stdout + result.stderr)
+                    self.assertFalse((runner / "objects.git/tests").exists())
+
+    def test_invalid_test_sources_fail_instead_of_becoming_label_waivers(self) -> None:
+        from runpy import run_path
+
+        parse = run_path(str(ROOT / ".github/scripts/test_removal.py"))["declarations"]
+        for entry in (b"120000 blob x 30", b"160000 commit x -", b"100644 blob x 2000001"):
+            with self.subTest(entry=entry), mock.patch.object(subprocess, "check_output") as fetch:
+                with self.assertRaisesRegex(ValueError, "not a bounded regular test source"):
+                    parse("tests.test_sample", entry)
+                fetch.assert_not_called()
+        for body, error, reason in (
+            (b"class (", SyntaxError, "invalid syntax"),
+            (b"class T: pass\nclass T: pass", ValueError, "duplicate class"),
+            (b"class Example:\n def test_a(self): pass\n def test_a(self): pass", ValueError, "duplicate class or test"),
+        ):
+            with self.subTest(body=body), mock.patch.object(subprocess, "check_output", return_value=body):
+                with self.assertRaisesRegex(error, reason):
+                    parse("tests.test_sample", b"100644 blob x 30")
+
+    def test_only_a_live_label_after_the_latest_source_branch_update_approves(self) -> None:
+        from runpy import run_path
+
+        approved = run_path(str(ROOT / ".github/scripts/test_removal.py"))["fresh_approval"]
+        label = "tests-removed-ok"
+        head = "a" * 40
+        push = "2026-01-02T12:00:00Z"
+        ref = "refs/heads/topic"
+        for name, stamp, action, live, live_head, update_ref, update_after, expected in (
+            ("reapplied", "2026-01-02T12:00:01Z", "labeled", True, head, ref, head, True),
+            ("before push", "2026-01-01T12:00:00Z", "labeled", True, head, ref, head, False),
+            ("same second", push, "labeled", True, head, ref, head, False),
+            ("revoked", "2026-01-02T12:01:00Z", "unlabeled", True, head, ref, head, False),
+            ("absent", "2026-01-02T12:01:00Z", "labeled", False, head, ref, head, False),
+            ("wrong PR head", "2026-01-02T12:01:00Z", "labeled", True, "b" * 40, ref, head, False),
+            ("wrong ref", "2026-01-02T12:01:00Z", "labeled", True, head, ref + "2", head, False),
+            ("wrong push head", "2026-01-02T12:01:00Z", "labeled", True, head, ref, "b" * 40, False),
+            ("missing activity", "2026-01-02T12:01:00Z", "labeled", True, head, None, None, False),
+        ):
+            pr = {"head": {"sha": live_head, "ref": "topic", "repo": {"full_name": "fork/project"}},
+                  "labels": [{"name": label}] if live else []}
+            activity = [{"ref": update_ref, "after": update_after, "timestamp": push}] if update_ref else []
+            events = [[{"event": "unlabeled", "label": {"name": label}, "created_at": "2025-12-01T00:00:00Z"}],
+                      [{"event": action, "label": {"name": label}, "created_at": stamp}]]
+            responses = {
+                ("repos/base/project/pulls/42",): pr,
+                ("repos/fork/project/activity", "--method", "GET", "-f", f"ref={ref}", "-f", "direction=desc",
+                 "-F", "per_page=1"): activity,
+                ("repos/base/project/issues/42/events?per_page=100", "--paginate", "--slurp"): events,
+            }
+
+            def read(command):
+                self.assertEqual(command[:2], ["gh", "api"])
+                return json.dumps(responses[tuple(command[2:])]).encode()
+
+            with self.subTest(case=name), mock.patch.object(subprocess, "check_output", side_effect=read):
+                self.assertIs(approved("base/project", 42, head), expected)
+
+
 class SyntheticControlTests(unittest.TestCase):
     def test_a_discovered_test_that_no_shard_ran_fails_and_is_named(self) -> None:
         with _Tree() as tree:

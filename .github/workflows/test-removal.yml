@@ -1,0 +1,37 @@
+name: Trusted test removal
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, edited, reopened, synchronize, labeled, unlabeled]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: test-removal-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  compare:
+    name: Test removal admission
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check test removal
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TRUSTED_SHA: ${{ github.workflow_sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          git init --bare objects.git
+          cd objects.git
+          git fetch --no-tags --depth=2 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" \
+            "$TRUSTED_SHA" "refs/pull/$PR_NUMBER/merge:refs/ci/merge"
+          git show "$TRUSTED_SHA:.github/scripts/test_removal.py" > "$RUNNER_TEMP/test_removal.py"
+          python3.12 -I "$RUNNER_TEMP/test_removal.py" refs/ci/merge "$PR_HEAD" \
+            --repo "$GITHUB_REPOSITORY" --pr "$PR_NUMBER"
