@@ -31,6 +31,74 @@ Format (see CONTRIBUTING.md, "Changelog And Release Notes"):
   Highlights and Upgrade notes prepended via scripts/render_release_notes.py.
 -->
 
+## v0.24.0-rc.4 - 2026-11-29
+
+### Highlights
+
+- Snapshot export estimates no longer wait for fresh per-disk SMART.
+- Topology groups repeated unread checks and shows error-log read times in local time.
+- History validates import counts before replacing data and recovers interrupted catalog writes.
+- The container base includes the Debian zlib update.
+
+### Fixed
+
+- Kept backup downloads streaming from the same opened file descriptor while
+  verifying the delivered size and SHA-256 (#1526).
+- Added the file name and read limit to scheduled config backup status when a
+  mapping or SAS alias file exceeded its budget. Fixed a Linux SAS survey field
+  with a lone surrogate preventing the rest of Storage Fabric from loading (#1527).
+- When an SSH command times out waiting for acknowledgement, later commands on
+  that connection now report `protocol_error` instead of `internal_error`. Inventory
+  backoff starts only if every command in the batch fails with a connection error.
+  If any command succeeded, the batch does not trigger backoff (#1564).
+- History retried a busy inventory read once when the main UI requested a wait of five seconds or less. A refresh that finished during the wait no longer cost a capture (#1565).
+- Grouped repeated unread wiring checks by reason and kept individual findings
+  above them. The expander inspector now shows the error-log read time in the
+  same local format as Last updated (#1566).
+- History stopped recording negative power-on hours from SMART summaries and
+  logged why the reading was skipped. Existing samples were left unchanged (#1568).
+- Reported an incomplete transfer when a streamed backup download ended before
+  the declared byte count (#1569).
+- Stopped marking unlisted ESXi RAID-card bays empty when StorCLI drive rows, counts or enclosure coverage disagree. Observed drives remain present; unread bays show as unknown (#1570).
+- SMART reads over SSH reported the failure category from the runner instead of treating service faults as failed remote commands. Unverified sudo diagnostics no longer directed operators to change permissions (#1571).
+- Sized Topology bay port marks from the controllers wired to each board and kept
+  stacked bay columns aligned. Grouped repeated disk-path checks by reason, with
+  the affected bays available on expansion and individual findings shown first (#1572).
+- Single-file History imports now refuse mismatched table counts or more than
+  20 million tracked rows before replacing live history. Imports no longer
+  recount the published database (#1573).
+- Kept the crawler's identify lease until the bay's last LED request was
+  acknowledged and a second inventory read confirmed the light stayed off.
+  Interrupted requests kept their leases. Live identify remained disabled (#1577).
+- Recovered interrupted history catalog and rotation journal publications without
+  leaving later rotations blocked by the publisher's temporary link (#1579).
+
+### Performance
+
+- Included scoped history and empty bays in the export size estimate without
+  waiting for fresh per-disk SMART. The dialog identifies unread SMART and warns
+  when the estimate already exceeds the limit. If a selected enclosure has not
+  been read yet, the estimate starts an inventory refresh and asks the dialog to
+  retry. Simultaneous previews reuse saved disk readings without repeatedly
+  loading the slot-detail file. Downloads still check the final size (#1574).
+
+### Internal
+
+- Refreshed the pinned Python base image and CodeQL action (#1534).
+- Updated boto3 to 1.44.13 (#1535).
+- Made the UI coverage crawler wait for all in-flight requests before retiring a
+  document and report failures and settlement timeouts on the state that issued
+  them. Kept the outgoing page's declared load window open while those requests
+  settle so QuantaStor's startup storage-view refresh can finish (#1536).
+- Record the reviewed v0.23.1 public-demo digest fingerprint so the full-history secret scan stays clean (#1567).
+- Added a test that checks every registered main UI, admin and history service
+  route against its reviewed authorization policy, including read-only POST
+  exceptions and the token and origin checks on history refresh (#1576).
+- Kept a private recovery record for interrupted crawler writes and blocked
+  another live crawl until the prior value was verified. Live writes stayed off (#1578).
+- Added a base-owned check for disappearing test IDs alongside the existing
+  unittest comparison. Approval for a removal must follow the latest push (#1580).
+
 ## v0.24.0-rc.3 - 2026-11-27
 
 ### Highlights
