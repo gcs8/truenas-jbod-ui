@@ -1341,9 +1341,10 @@ def build_router() -> APIRouter:
             preview=preview,
         )
         exporter = get_snapshot_export_service()
+        partial = preview.incomplete_inventory or bool(preview.unread_smart_bays)
         with perf_stage("route.export_snapshot_estimate.build_estimate"):
             estimate = await exporter.estimate_enclosure_snapshot_export(
-                preview_missing_bays=preview.unread_smart_bays,
+                partial_preview=partial,
                 request=request,
                 snapshot=snapshot,
                 smart_summary_cache=smart_summary_cache,
@@ -1363,7 +1364,7 @@ def build_router() -> APIRouter:
             )
         return JSONResponse({
             **estimate,
-            "partial": bool(preview.unread_smart_bays),
+            "partial": partial,
             "unread_smart_bays": preview.unread_smart_bays,
             "inventory_read_at": preview.oldest_inventory.isoformat() if preview.oldest_inventory else None,
         })
