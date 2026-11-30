@@ -1092,11 +1092,11 @@ class SnapshotExportService:
         configured_hostnames: list[str] | None = None,
         packaging: str = "auto",
         allow_oversize: bool = False,
-        preview_missing_bays: int = 0,
+        partial_preview: bool = False,
     ) -> dict[str, Any]:
         with perf_stage("snapshot_export.estimate.render_html"):
             rendered = await self.build_enclosure_snapshot_html(
-                preview_missing_bays=preview_missing_bays,
+                partial_preview=partial_preview,
                 request=request,
                 snapshot=snapshot,
                 smart_summary_cache=smart_summary_cache,
@@ -1185,12 +1185,12 @@ class SnapshotExportService:
         generated_at: datetime | None = None,
         identifier_policy_label: str | None = None,
         identifier_policy_note: str | None = None,
-        preview_missing_bays: int = 0,
+        partial_preview: bool = False,
         _coordinated: bool = False,
     ) -> RenderedSnapshotExport:
         if not _coordinated:
             return await self._work_coordinator.run_deferred(
-                key_factory=lambda: (preview_missing_bays, self._build_render_work_key(
+                key_factory=lambda: (partial_preview, self._build_render_work_key(
                     snapshot=snapshot,
                     smart_summary_cache=smart_summary_cache,
                     live_enclosure_snapshots=live_enclosure_snapshots,
@@ -1239,7 +1239,7 @@ class SnapshotExportService:
                     generated_at=generated_at,
                     identifier_policy_label=identifier_policy_label,
                     identifier_policy_note=identifier_policy_note,
-                    preview_missing_bays=preview_missing_bays,
+                    partial_preview=partial_preview,
                     _coordinated=True,
                 ),
             )
@@ -1292,7 +1292,7 @@ class SnapshotExportService:
             identifier_policy_label=identifier_policy_label,
             identifier_policy_note=identifier_policy_note,
         )
-        if preview_missing_bays:
+        if partial_preview:
             render_cache_key += "|preview"
         cached_render = self._get_cached_value(self._render_cache, render_cache_key)
         if cached_render is not None:

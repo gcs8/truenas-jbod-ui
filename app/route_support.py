@@ -49,6 +49,7 @@ from app.script_json import register_script_json_filters
 from app.services.history_backend import HistoryBackendClient
 from app.services.inventory import (
     SYSTEM_RETENTION_MAX_ENCLOSURES,
+    ExportInventoryUnavailable,
     SnapshotRefreshWaitTimeout,
     SnapshotStateBusyError,
     SystemRetentionBusyError,
@@ -139,6 +140,10 @@ EXCEPTION_RESPONSES: dict[type[Exception], ErrorResponseSpec] = {
     SnapshotStateBusyError: ErrorResponseSpec(status_code=503, retry_after_seconds=1),
     # A request stopped waiting on a background refresh that is still running (#1125).
     SnapshotRefreshWaitTimeout: ErrorResponseSpec(status_code=503, retry_after_seconds=2),
+    ExportInventoryUnavailable: ErrorResponseSpec(
+        status_code=503, detail="The inventory refresh did not provide the data needed for this estimate. "
+                                "Check the appliance connection and refresh inventory.",
+    ),
     SnapshotExportBusyError: ErrorResponseSpec(status_code=503, retry_after_seconds=5),
     SystemRetentionBusyError: ErrorResponseSpec(status_code=503, retry_after_seconds=5),
     SystemRetentionTooLargeError: ErrorResponseSpec(status_code=503),
@@ -238,6 +243,7 @@ async def mapping_durability_exception_handler(
 
 @dataclass(slots=True)
 class SnapshotExportPreview:
+    incomplete_inventory: bool = False
     unread_smart_bays: int = 0
     oldest_inventory: datetime | None = None
 
@@ -414,6 +420,8 @@ async def _load_snapshot_export_source(
 ) -> tuple[InventorySnapshot, dict[str, dict[str, Any]]]:
     if preview is not None:
         snapshot = service.cached_export_snapshot(enclosure_id)
+        if not service._snapshot_has_trusted_topology(snapshot):
+            preview.incomplete_inventory = True
         preview.oldest_inventory = min(preview.oldest_inventory or snapshot.last_updated, snapshot.last_updated)
         summaries = await service.cached_export_smart({slot.slot: slot for slot in snapshot.slots})
         preview.unread_smart_bays += len(snapshot.slots) - len(summaries)

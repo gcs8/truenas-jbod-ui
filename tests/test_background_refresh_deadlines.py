@@ -1745,6 +1745,107 @@ class ReadsDuringARunningRefreshTests(RefreshDeadlineTests):
             scopes = self.exporter.estimate_enclosure_snapshot_export.await_args.kwargs["live_enclosure_snapshots"]
             self.assertEqual(set(scopes), {SHELF, rear})
 
+    async def test_failed_estimate_refresh_without_a_snapshot_stops_retrying(self) -> None:
+        self.service.invalidate_snapshot_cache(reason="test.restore", invalidate_source_bundle=True)
+        with patch.object(self.service, "_collect_inventory_source_bundle", side_effect=ConnectionError) as read:
+            status, headers, _ = await self.export()
+            self.assertEqual((status, headers.get("retry-after")), (503, "2"))
+            await self.settle()
+            self.assertFalse(self.service._snapshot_refresh_tasks)
+            for _ in range(2):
+                status, headers, body = await self.export()
+                self.assertEqual(status, 503)
+                self.assertNotIn("retry-after", headers)
+                self.assertIn("refresh", json.loads(body)["detail"].lower())
+                self.assertNotIn("still", json.loads(body)["detail"])
+                self.assertFalse(self.service._snapshot_refresh_tasks)
+            read.assert_awaited_once()
+            self.service.get_slot_smart_summaries.assert_not_awaited()
+        # A successful inventory read restores the estimate without a restart.
+        await self.service.get_snapshot(selected_enclosure_id=SHELF)
+        self.assertEqual((await self.export())[0], 200)
+
+    async def test_offline_estimate_uses_download_layout_and_restored_mapping(self) -> None:
+        # A restarted service has persisted rows, not an on-disk topology cache.
+        store_dir = self.service.slot_detail_store.file_path.parent
+        self.service.mapping_store.save_mapping(ManualMapping(system_id=SYSTEM_ID, slot=0, notes="Saved bay note"))
+        restored = build_service(store_dir, self.appliance)
+        self.registry.get_service.return_value = restored
+        restored.system.ssh.enabled = False
+        del restored._collect_inventory_source_bundle  # exercise the real collector with an offline transport
+        restored.truenas_client.fetch_all.side_effect = ConnectionError
+        query = f"system_id={SYSTEM_ID}"
+        path = "/api/export/enclosure-snapshot"
+        # As in the readiness gate, the inventory page has already read the failed sources.
+        fallback = await restored.get_snapshot()
+        self.assertFalse(restored._snapshot_has_trusted_topology(fallback))
+        self.assertEqual(fallback.slots[0].notes, "Saved bay note")
+        with patch.object(restored, "get_slot_smart_summaries", return_value=[]) as smart:
+            status, headers, body = await call_app(self.application, "POST", path + "/estimate", query=query, body={})
+            self.assertEqual(status, 200, body[:300])
+            self.assertNotIn("retry-after", headers)
+            self.assertTrue(json.loads(body)["partial"])
+            self.assertIs(self.exported_snapshots[-1], fallback)
+            self.assertFalse(restored._snapshot_refresh_tasks)
+            smart.assert_not_awaited()
+            status, _, _ = await call_app(self.application, "POST", path, query=query, body={})
+            self.assertEqual(status, 200)
+            self.assertEqual(self.exported_snapshots[-1].slots, fallback.slots)
+            smart.assert_awaited_once()
+        # Default layout never stands in for an explicitly selected shelf.
+        self.assertEqual((await self.export())[0], 503)
+        await asyncio.gather(*restored._snapshot_refresh_tasks.values())
+        status, headers, _ = await self.export()
+        self.assertEqual(status, 503)
+        self.assertNotIn("retry-after", headers)
+
+    async def test_saved_view_uses_matching_carried_source_after_refresh_failure(self) -> None:
+        disk, store = self.persisted_preview_fixture()
+        restored = build_service(store.file_path.parent, self.appliance)
+        restored.adopt_caches_from(self.service, keep_snapshots=True)
+        self.registry.get_service.return_value = restored
+        snapshot = restored._cache[SHELF]
+        render = AsyncMock(wraps=self.exporter.estimate_enclosure_snapshot_export)
+        self.exporter.estimate_enclosure_snapshot_export = render
+        self.assertIsNone(restored._opening_order_inputs_for(snapshot))
+        query = f"system_id={SYSTEM_ID}&enclosure_id={SHELF}"
+
+        async def estimate():
+            return await call_app(self.application, "POST", "/api/export/enclosure-snapshot/estimate",
+                                  query=query, body={"include_storage_views": True})
+        with patch.object(restored, "_collect_inventory_source_bundle", side_effect=ConnectionError) as read:
+            self.assertEqual((await estimate())[1].get("retry-after"), "2")
+            await asyncio.gather(*restored._snapshot_refresh_tasks.values())
+            status, _, body = await estimate()
+            self.assertEqual(status, 200, body[:300])
+            self.assertIs(self.exported_snapshots[-1], snapshot)
+            self.assertEqual(render.await_args.kwargs["smart_summary_cache"][str(disk.slot)]["power_on_hours"], 37)
+            read.assert_awaited_once()
+            # A different source publication cannot stand in for the saved view.
+            restored._snapshot_source_publications.pop(SHELF)
+            status, headers, _ = await estimate()
+            self.assertEqual(status, 503)
+            self.assertNotIn("retry-after", headers)
+
+    async def test_saved_view_missing_inputs_reports_a_finished_refresh_failure(self) -> None:
+        self.service._view_order_read_inputs.clear()
+        self.service._source_bundle = None
+        self.expire_sources()
+        query = f"system_id={SYSTEM_ID}&enclosure_id={SHELF}"
+
+        async def estimate():
+            return await call_app(self.application, "POST", "/api/export/enclosure-snapshot/estimate",
+                                  query=query, body={"include_storage_views": True})
+        with patch.object(self.service, "_collect_inventory_source_bundle", side_effect=ConnectionError):
+            self.assertEqual((await estimate())[1].get("retry-after"), "2")
+            await self.settle()
+            status, headers, _ = await estimate()
+            self.assertEqual(status, 503)
+            self.assertNotIn("retry-after", headers)
+            # Asking for only the available live enclosure still works.
+            self.assertEqual((await self.export())[0], 200)
+            self.service.get_slot_smart_summaries.assert_not_awaited()
+
     async def test_estimate_recovers_inventory_without_saved_view_inputs(self) -> None:
         # A snapshot carried over a settings reload may have no associated source bundle.
         self.service._view_order_read_inputs.clear()

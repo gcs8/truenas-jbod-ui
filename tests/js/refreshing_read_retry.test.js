@@ -238,6 +238,19 @@ test("the export estimate does not retry an error that waiting will not clear", 
   assert.match(state.export.estimate.error, /synthetic fault/);
 });
 
+test("a failed inventory refresh without Retry-After shows its reason once", async () => {
+  const state = exportEstimateState();
+  let requests = 0;
+  const { refreshSnapshotExportEstimate } = loadEstimate(state, async () => {
+    requests += 1;
+    return httpResponse(503, { detail: "The inventory refresh did not provide the data needed for this estimate." });
+  });
+  await refreshSnapshotExportEstimate();
+  assert.equal(requests, 1);
+  assert.match(state.export.estimate.error, /inventory refresh did not provide/);
+  assert.ok(!state.export.estimate.retryNote);
+});
+
 test("closing the export dialog stops the estimate's retries", async () => {
   const state = exportEstimateState();
   const dialog = { open: true };
