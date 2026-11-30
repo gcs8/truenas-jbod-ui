@@ -73,6 +73,7 @@ Format (see CONTRIBUTING.md, "Changelog And Release Notes"):
 - Recovered interrupted history catalog and rotation journal publications without
   leaving later rotations blocked by the publisher's temporary link (#1579).
 - Fixed snapshot size estimates repeatedly reporting that inventory was still refreshing after a failed appliance read. The estimate now uses the same fallback layout as the download, even after a known shelf's cached copy is dropped, and stops asking the browser to retry if inventory cannot be read (#1588).
+- Restored `inventory_note` in snapshot export estimates so the dialog explains why it used older or incomplete inventory and shows when that inventory was read (#1592).
 
 ### Performance
 
