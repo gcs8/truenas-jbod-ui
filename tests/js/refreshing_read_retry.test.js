@@ -757,6 +757,71 @@ test("a SMART batch answered 'still refreshing' is retried while its prefetch ru
   assert.equal(requests, 1);
 });
 
+// Batch reads collect several disks. A slow cold reply is not a timed-out bay,
+// and a real timeout may retry this read, never another run's batch.
+function smartBatchHarness(read, extra = {}) {
+  return load(["requestSmartBatchForSlots"], {
+    SMART_BATCH_REQUEST_MAX_CONCURRENCY: 2, sendScopedRequest: read, ...extra,
+  });
+}
+
+const batchSlots = [{ slot: 3 }, { slot: 4 }];
+const batchTimeout = () => new DOMException("batch deadline expired", "TimeoutError");
+
+test("a cold SMART batch can finish after the single-bay deadline without aborting", async () => {
+  const deadlines = [];
+  const { requestSmartBatchForSlots } = smartBatchHarness(async (_url, { signal }) => {
+    signal.throwIfAborted();
+    return { summaries: [] };
+  }, { AbortSignal: { timeout(ms) {
+    deadlines.push(ms);
+    return ms <= 30000 ? AbortSignal.abort(batchTimeout()) : AbortSignal.timeout(ms);
+  } } });
+  assert.deepEqual(await requestSmartBatchForSlots(batchSlots), { summaries: [] });
+  assert.deepEqual(deadlines, [60000]);
+});
+
+test("a timed-out SMART batch retries the same bays with a fresh signal", async () => {
+  const requests = [];
+  const { requestSmartBatchForSlots } = smartBatchHarness(async (url, options) => {
+    assert.equal(url, "/api/slots/smart-batch");
+    assert.equal(options.method, "POST");
+    requests.push(options);
+    if (requests.length === 1) throw batchTimeout();
+    return { summaries: [{ slot: 3, summary: { available: true } }] };
+  });
+  const result = await requestSmartBatchForSlots(batchSlots);
+  assert.equal(result.summaries[0].summary.available, true);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0].body, requests[1].body);
+  assert.deepEqual(JSON.parse(requests[1].body), { slots: [3, 4], max_concurrency: 2 });
+  assert.notEqual(requests[0].signal, requests[1].signal);
+});
+
+test("a SMART batch gets only one timeout retry even across a busy response", async () => {
+  const timeout = batchTimeout();
+  let reads = 0;
+  const { requestSmartBatchForSlots, waits } = smartBatchHarness(async () => {
+    reads += 1;
+    if (reads === 2) throw busy(2);
+    throw timeout;
+  });
+  await assert.rejects(requestSmartBatchForSlots(batchSlots), error => error === timeout);
+  assert.equal(reads, 3);
+  assert.deepEqual(waits, [1000, 2000]);
+});
+
+test("a SMART batch superseded during timeout backoff sends no retry", async () => {
+  const timeout = batchTimeout();
+  let reads = 0, current = true;
+  const { requestSmartBatchForSlots } = smartBatchHarness(async () => { reads += 1; throw timeout; }, {
+    waitMs: async () => { current = false; },
+  });
+  await assert.rejects(requestSmartBatchForSlots(batchSlots, () => current), error => error === timeout);
+  assert.equal(current, false, "the obsolete run reached timeout backoff");
+  assert.equal(reads, 1);
+});
+
 // Storage-view SMART (#1144 follow-up). A storage-view slot cannot be matched
 // to a disk until the inventory view exists, so with no cached view its SMART
 // read answers the retryable 503. The caller used to store that answer as the
