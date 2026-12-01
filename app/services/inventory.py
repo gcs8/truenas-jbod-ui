@@ -3160,12 +3160,11 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                 options = self._canonical_enclosure_options
                 while options is None:
                     failure = self._failed_discovery
-                    if failure is not None and (
+                    # A force bypasses an old failure, but can join a newer forced attempt.
+                    reuse_failure = failure is not None and (
                         (not force_source_refresh and utcnow() < failure.expires_at)
                         or (failure is not observed_failure and (not force_source_refresh or failure.forced))
-                    ):
-                        # Forced readers bypass an old failure but can join a newer forced attempt.
-                        self._raise_discovery_failure(failure.offline_layout, selected_enclosure_id)
+                    )
                     generation = self._snapshot_topology_generation
                     if invalidation_fence is not None:
                         # The candidate is fenced from the start of its own build.
@@ -3179,10 +3178,15 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                         source_publications.clear()
                     detail_token = _snapshot_detail_commits.set(detail_commits)
                     try:
-                        candidate = await self._build_snapshot(
-                            selected_enclosure_id=None,
-                            force_source_refresh=force_source_refresh,
-                        )
+                        if reuse_failure and failure is not None:
+                            # Build this request's offline layout from local mappings, without appliance I/O.
+                            candidate = await self._build_snapshot(
+                                selected_enclosure_id=None, source_bundle=failure.rejected_source,
+                            )
+                        else:
+                            candidate = await self._build_snapshot(
+                                selected_enclosure_id=None, force_source_refresh=force_source_refresh,
+                            )
                     finally:
                         _snapshot_detail_commits.reset(detail_token)
                     if _background_refresh_abandoned():
@@ -3190,6 +3194,8 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                         raise SnapshotStateBusyError(reason="abandoned")
                     if generation != self._snapshot_topology_generation:
                         continue
+                    if reuse_failure:
+                        self._raise_discovery_failure(candidate, selected_enclosure_id)
                     discovered_snapshot = candidate
                     trusted_topology = self._snapshot_has_trusted_topology(discovered_snapshot)
                     options = {option.id: option for option in discovered_snapshot.enclosures}
@@ -3202,8 +3208,10 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                         # can overlap a newer source read, which must remain usable.
                         if (source_publications and self._source_bundle is not None
                                 and self._source_bundle.publication == source_publications[-1]):
+                            self._failed_discovery = FailedDiscovery(
+                                self._source_bundle, self._source_bundle_until, force_source_refresh,
+                            )
                             self._source_bundle = None
-                            self._failed_discovery = FailedDiscovery(candidate, self._source_bundle_until, force_source_refresh)
                         self._raise_discovery_failure(candidate, selected_enclosure_id)
                     self._canonical_enclosure_options = options
                     self._canonical_default_enclosure_id = (

@@ -3,15 +3,19 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from typing import TYPE_CHECKING
 
 from app.models.domain import InventorySnapshot
+
+if TYPE_CHECKING:
+    from app.services.inventory_sources import InventorySourceBundle
 
 
 @dataclass(frozen=True, slots=True)
 class FailedDiscovery:
     """A completed failed attempt, not a source bundle or a publishable snapshot."""
 
-    offline_layout: InventorySnapshot
+    rejected_source: InventorySourceBundle
     expires_at: datetime
     forced: bool
 
