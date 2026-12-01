@@ -27,6 +27,8 @@ from app.models.domain import (
     SystemOption,
 )
 from app.services.inventory_registry import InventoryRegistry, SystemNotConfiguredError
+from app.services.quantastor_api import QuantastorRESTClient
+from tests.test_background_refresh_busy_routes import call_app
 from app.services.truenas_ws import TrueNASRawData, TrueNASWebsocketClient
 
 
@@ -157,6 +159,86 @@ class CorruptCacheRouteTests(unittest.TestCase):
                         fetch.assert_not_awaited()
                         self.assertEqual(payload["cache_state"], "empty")
                     self.assertEqual(cache.read_bytes(), original)
+
+
+class ColdDiscoveryRouteTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        root = Path(directory)
+        system = SystemConfig(id="pair", truenas=TrueNASConfig(platform="quantastor"))
+        self.settings = Settings(systems=[system], default_system_id=system.id, paths=PathConfig(
+            mapping_file=str(root / "mappings.json"), sas_fabric_alias_file=str(root / "aliases.json"),
+            slot_detail_cache_file=str(root / "details.json"), profile_file=str(root / "profiles.yaml"),
+        ))
+        registry = InventoryRegistry(self.settings)
+        self.service = registry.get_service(None)
+        self.fail_endpoint = "storageSystemEnum"
+        self.reads = 0
+
+        def rows(client, endpoint, params):
+            if endpoint == "storageSystemEnum":
+                self.reads += 1
+                if endpoint != self.fail_endpoint:
+                    return [{"id": key, "name": key} for key in ("left", "right")]
+            if endpoint == "physicalDiskEnum":
+                return [{"id": "disk", "storageSystemId": "left"}]
+            if endpoint == "storagePoolDeviceEnum" and endpoint != self.fail_endpoint:
+                return [{"id": "member", "storageSystemId": "left"}]
+            return []
+
+        self.enterContext(patch.object(QuantastorRESTClient, "_request_json", rows))
+        self.enterContext(patch.object(app_routes, "get_inventory_registry", return_value=registry))
+        self.enterContext(patch.object(app_routes, "get_settings", return_value=self.settings))
+        self.enterContext(patch.object(app_routes, "runtime_warnings_for", return_value=[]))
+        self.enterContext(patch.object(app_routes, "resolve_admin_launch_url", return_value=None))
+        self.enterContext(patch.object(admin_routes, "reload_app_settings", return_value=self.settings))
+
+    async def test_failed_discovery_returns_unavailable_instead_of_zero_enclosures(self):
+        reason = "Quantastor API returned an unusable response."
+        for app, path, query in (
+            (app_main.app, "/api/inventory", ""),
+            (app_main.app, "/api/inventory", "enclosure_id=left"),
+            (app_main.app, "/api/inventory", "retention_scope=system"),
+            (admin_main.app, "/api/admin/storage-views/live-enclosures", ""),
+        ):
+            with self.subTest(path=path, query=query):
+                status, _, body = await call_app(app, "GET", path, query=query)
+                self.assertEqual(status, 503)
+                reply = json.loads(body)
+                self.assertIn(reason, reply["detail"])
+                self.assertNotIn("enclosures", reply)
+
+    async def test_pages_show_the_failed_source_instead_of_an_empty_picker(self):
+        for path in ("/", "/sas-fabric"):
+            with self.subTest(path=path):
+                status, headers, body = await call_app(app_main.app, "GET", path)
+                self.assertEqual(status, 503)
+                self.assertIn("text/html", headers["content-type"])
+                self.assertIn(b"Quantastor API returned an unusable response.", body)
+                self.assertNotIn(b"No enclosures found", body)
+
+    async def test_ordinary_read_recollects_immediately_after_failed_prewarm(self):
+        await self.service.prewarm_cache()
+        self.fail_endpoint = None
+        status, _, body = await call_app(app_main.app, "GET", "/api/inventory")
+        self.assertEqual(status, 200)
+        self.assertEqual({e["id"] for e in json.loads(body)["enclosures"]}, {"left", "right"})
+        self.assertEqual(self.reads, 2)
+
+    async def test_failed_first_read_is_not_the_cached_inventory(self):
+        await call_app(app_main.app, "GET", "/api/inventory")
+        self.assertIsNone(self.service._source_bundle)
+        self.assertIsNone(self.service.peek_cached_snapshot())
+        self.assertIsNone(self.service._canonical_enclosure_options)
+
+    async def test_optional_missing_topology_keeps_discovered_enclosures(self):
+        self.fail_endpoint = "storagePoolDeviceEnum"
+        status, _, body = await call_app(app_main.app, "GET", "/api/inventory")
+        self.assertEqual(status, 200)
+        payload = json.loads(body)
+        self.assertTrue(payload["sources"]["api"]["ok"])
+        self.assertFalse(payload["platform_context"]["topology_complete"])
+        self.assertEqual({e["id"] for e in payload["enclosures"]}, {"left", "right"})
 
 
 class InventoryRegistrySelectionTests(unittest.TestCase):
