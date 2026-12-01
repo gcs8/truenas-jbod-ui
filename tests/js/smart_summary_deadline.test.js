@@ -1,6 +1,6 @@
 "use strict";
 
-// #1161: main-page SMART summary reads (single bay, saved view, batch) carry
+// #1161: main-page single-bay and saved-view SMART summary reads carry
 // the same native deadline as Storage Fabric. A read that misses it settles as
 // unavailable with a Retry button and releases its bay, instead of keeping
 // ownership with an endless Loading. qa/smart-browser-ownership.spec.js proves
@@ -22,9 +22,9 @@ function functionSource(name) {
   return match[0];
 }
 
-function deadline(source) {
-  const match = source.match(/const SMART_SUMMARY_REQUEST_TIMEOUT_MS = (\d+);/);
-  assert.ok(match, "SMART_SUMMARY_REQUEST_TIMEOUT_MS must be declared");
+function deadline(source, name = "SMART_SUMMARY_REQUEST_TIMEOUT_MS") {
+  const match = source.match(new RegExp(`const ${name} = (\\d+);`));
+  assert.ok(match, `${name} must be declared`);
   return Number(match[1]);
 }
 
@@ -36,6 +36,7 @@ function load(names, bindings = {}) {
   const context = vm.createContext({
     AbortSignal, DOMException, Math, Number, Boolean, String, Date,
     SMART_SUMMARY_REQUEST_TIMEOUT_MS: deadline(APP_SOURCE),
+    SMART_BATCH_REQUEST_TIMEOUT_MS: deadline(APP_SOURCE, "SMART_BATCH_REQUEST_TIMEOUT_MS"),
     SMART_SUMMARY_CACHE_TTL_MS: 300000,
     state: { snapshotMode: false, smartSummaries: {}, smartSummaryGeneration: 1, hoveredSlot: null, selectedSlot: null, heatmap: { enabled: false } },
     refreshHoveredTooltip: () => {},
@@ -57,9 +58,10 @@ test("main page and Storage Fabric share one SMART summary deadline", () => {
 });
 
 test("every main-page SMART summary read passes a fresh deadline signal", () => {
-  for (const name of ["ensureSmartSummary", "ensureStorageViewSmartSummary", "requestSmartBatchForSlots"]) {
+  for (const name of ["ensureSmartSummary", "ensureStorageViewSmartSummary"]) {
     assert.match(functionSource(name), /signal: smartSummaryRequestSignal\(\)/, name);
   }
+  assert.match(functionSource("requestSmartBatchForSlots"), /signal: smartSummaryRequestSignal\(SMART_BATCH_REQUEST_TIMEOUT_MS\)/);
   const context = load([]);
   const first = context.smartSummaryRequestSignal();
   const second = context.smartSummaryRequestSignal();
@@ -108,14 +110,18 @@ test("a timed-out refresh keeps the last reading; other failures are not marked 
 });
 
 test("a batch that misses its deadline settles its owned bays as timed out", () => {
-  const context = load(["applySmartPrefetchPayload", "applySmartPrefetchError"]);
+  const context = load(["applySmartPrefetchPayload", "applySmartPrefetchError", "buildSmartNoteText"]);
   const owned = { loading: true, refreshing: false, data: null, generation: 1 };
   const replaced = { loading: true, refreshing: false, data: null, generation: 1 };
   context.state.smartSummaries = { a: owned, b: { loading: true } };
   context.applySmartPrefetchError([{ slot: 0, cacheKey: "a", owner: owned }, { slot: 1, cacheKey: "b", owner: replaced }], timeoutError());
   assert.equal(context.state.smartSummaries.a.timedOut, true);
   assert.equal(context.state.smartSummaries.a.loading, false);
-  assert.match(context.state.smartSummaries.a.data.message, /did not answer within 15 s/);
+  assert.match(context.state.smartSummaries.a.data.message, /did not answer within 60 s/);
+  const previous = { refreshing: true, data: { available: true, temperature_c: 42 } };
+  context.state.smartSummaries.c = previous;
+  context.applySmartPrefetchError([{ slot: 2, cacheKey: "c", owner: previous }], timeoutError());
+  assert.match(context.buildSmartNoteText({}, context.state.smartSummaries.c), /within 60 s; showing the last reading/);
   // A newer owner is never overwritten.
   assert.deepEqual(context.state.smartSummaries.b, { loading: true });
 });

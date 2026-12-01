@@ -170,6 +170,19 @@ class DockerContextContractTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertTrue(docker_context_excludes(path, self.rules), path)
 
+    def test_image_normalizes_only_shipped_files_after_the_last_copy(self) -> None:
+        dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8").replace("\\\n", " ")
+        build, user, _ = dockerfile.partition("\nUSER app\n")
+        self.assertTrue(user, "expected the unprivileged runtime user")
+        final_setup = build.rsplit("\nCOPY ", 1)[-1]
+        chmod = re.search(r"&& chmod -R u=rwX,go=rX ([^&\n]+)", final_setup)
+        if chmod is None:
+            self.fail("normalize shipped modes after COPY and before USER app")
+        self.assertEqual(set(chmod.group(1).split()), {
+            "app", "admin_service", "history_service", "scripts", "config/config.example.yaml",
+            "requirements.txt", "requirements.lock",
+        })
+
     def test_every_dockerfile_copy_source_and_tracked_descendant_is_included(self) -> None:
         # Git lists names only. Never open runtime config, keys, or generated demos.
         tracked = subprocess.check_output(
