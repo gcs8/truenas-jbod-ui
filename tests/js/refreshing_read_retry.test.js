@@ -81,6 +81,7 @@ function load(names, context = {}) {
     // #1161: SMART summary reads carry a native deadline.
     AbortSignal,
     SMART_SUMMARY_REQUEST_TIMEOUT_MS: constantValue("SMART_SUMMARY_REQUEST_TIMEOUT_MS"),
+    SMART_BATCH_REQUEST_TIMEOUT_MS: constantValue("SMART_BATCH_REQUEST_TIMEOUT_MS"),
     ...context,
   });
   vm.runInContext(`${[...RETRY_HELPERS, ...names].map(functionSource).join("\n")}

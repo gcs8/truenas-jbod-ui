@@ -357,6 +357,7 @@ function loadSmartPrefetchHarness(options = {}) {
     String,
     console,
     SMART_SUMMARY_CACHE_TTL_MS: 30000,
+    SMART_BATCH_REQUEST_TIMEOUT_MS: 60000,
     SMART_PREFETCH_STALE_MS: 15000,
     SMART_PREFETCH_DELAY_MS: 120,
     SMART_PREFETCH_STRATEGY: options.strategy || "single",
@@ -373,6 +374,7 @@ function loadSmartPrefetchHarness(options = {}) {
     ensureSmartSummary: async () => { calls.ensure += 1; },
     requestSmartBatchForSlots: async (batch) => {
       calls.batches.push(batch.map((slot) => slot.slot));
+      if (options.batchError) throw options.batchError;
       if (options.failBatch) {
         throw new Error("smart-batch unavailable");
       }
@@ -431,6 +433,17 @@ test("a failed queued batch clears the hovered bay instead of leaving it loading
   assert.equal(entry.refreshing, false);
   assert.equal(entry.data.available, false);
   assert.equal(entry.data.message, "smart-batch unavailable");
+});
+
+test("auto prefetch does not split a batch again after its timeout retries are exhausted", async () => {
+  const h = loadSmartPrefetchHarness({ strategy: "auto", batchError: new DOMException("deadline", "TimeoutError") });
+  h.scheduleSmartPrefetch();
+  h.timers[0]();
+  await flushMicrotasks();
+  assert.deepEqual(h.calls.batches, [[1, 2]]);
+  const entries = Object.values(h.state.smartSummaries);
+  assert.equal(entries.length, 2);
+  assert.ok(entries.every(entry => entry.timedOut && !entry.loading));
 });
 
 test("a cancelled prefetch run leaves the hovered bay eligible for the next run", async () => {
