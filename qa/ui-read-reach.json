@@ -89,7 +89,7 @@
      {"method":"GET","path":"/api/admin/backups","class":"read","query":[],"bind":[],"sites":["admin_service/static/admin_backups.js#(top level)"]},
      {"method":"GET","path":"/api/admin/backups/{artifact_id}","class":"read","query":[],"bind":[],"sites":["admin_service/static/admin_backups.js#showDetails via artifactUrl"]},
      {"method":"GET","path":"/api/admin/backups/policy","class":"read","query":[],"bind":[],"sites":["admin_service/static/admin_backups.js#(top level)"]},
-     {"method":"GET","path":"/api/admin/history/orphaned","class":"read","query":[],"bind":[],"sites":["admin_service/static/admin.js#purgeOrphanedHistory","admin_service/static/admin.js#runOrphanedHistoryScan"]},
+     {"method":"GET","path":"/api/admin/history/orphaned","class":"read","query":["wait_for_preview"],"bind":[],"sites":["admin_service/static/admin.js#purgeOrphanedHistory","admin_service/static/admin.js#runOrphanedHistoryScan"]},
      {"method":"GET","path":"/api/admin/history/systems","class":"read","query":[],"bind":[],"sites":["admin_service/static/admin.js#loadHistoryRowCounts"]},
      {"method":"GET","path":"/api/admin/runtime","class":"read","query":[],"bind":[],"sites":["admin_service/static/admin.js#waitForRuntimeConvergence"]},
      {"method":"GET","path":"/api/admin/ssh-keys","class":"read","query":[],"bind":[],"sites":["admin_service/static/admin.js#loadSshKeys"]},

@@ -89,7 +89,7 @@
     {"service":"admin","method":"POST","path":"/api/admin/system-setup/demo","class":"forbidden","why":"Creates a demo system.","fingerprint":"97d6176d095be1e5401014dc"},
     {"service":"admin","method":"DELETE","path":"/api/admin/system-setup/{system_id}","class":"forbidden","why":"Deletes a system (optionally its history).","fingerprint":"4c0cc9cd79ee332019d94db2"},
     {"service":"admin","method":"POST","path":"/api/admin/history/purge-orphaned","class":"forbidden","why":"Purges history.","fingerprint":"37d49c28d98cd7887f45c7c5"},
-    {"service":"admin","method":"GET","path":"/api/admin/history/orphaned","class":"read","why":"Lists orphaned history; issues an in-memory preview token only.","fingerprint":"150328236872d499b00afe7f"},
+    {"service":"admin","method":"GET","path":"/api/admin/history/orphaned","class":"read","why":"Reports count progress or exact orphaned history; only a finished preview issues a token.","fingerprint":"6b01cb2b98f714f8947c5111"},
     {"service":"admin","method":"GET","path":"/api/admin/history/systems","class":"read","why":"Lists saved history systems.","fingerprint":"5e4eca5537558705959b65d3"},
     {"service":"admin","method":"POST","path":"/api/admin/history/adopt-removed-system","class":"forbidden","why":"Adopts history from a removed system.","fingerprint":"d64677ffbb030566d321b7fd"},
     {"service":"admin","method":"POST","path":"/api/admin/system-setup/bootstrap","class":"forbidden","why":"Creates a service account and sudo rules on the appliance.","fingerprint":"733481d99415ba210374af07"},
