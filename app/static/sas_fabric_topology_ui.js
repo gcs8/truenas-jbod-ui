@@ -2085,6 +2085,23 @@ function keepView(box, left, top, kept, page) {
     return Math.max(0, (Number(box.clientHeight) || 0) - slackOf());
   }
 
+// Limit the sticky band's travel to the space below the first tier. The SVG
+// transform includes the Fit scale or the room added to restore Actual size.
+function reserveFirstRow(box, tier) {
+    const stage = box.parentElement;
+    const matrix = box.querySelector?.(".fabric-topology-svg")?.getCTM?.();
+    if (!tier || !matrix || !stage) return;
+    const bottom = box.clientTop + matrix.f + matrix.d * (tier.y + tier.h);
+    const update = () => {
+      const visible = Math.max(0, Math.min(box.clientHeight, Math.ceil(bottom - box.scrollTop)));
+      stage.style.setProperty("--topology-first-row", `${visible}px`);
+    };
+    // Mount owns this scroll box. Page scrolling needs no handler: CSS sticks
+    // the band; only scrolling *inside* the canvas changes the reservation.
+    box.onscroll = update;
+    update();
+  }
+
 function mount(container, pageScroll = null) {
     const box = scrollBox(container);
     if (box) {
@@ -2153,6 +2170,7 @@ function mount(container, pageScroll = null) {
         if (box.scrollLeft !== left) box.scrollLeft = left;
         if (box.scrollTop !== top) box.scrollTop = top;
       }
+      reserveFirstRow(box, live.model?.tiers[0]);
       // The box's inner width differs from the width the drawing was laid
       // out for (a scroll bar came or went): lay it out once more.
       // Once per inner width while Topology is shown, so a scroll bar that comes and goes cannot loop.
