@@ -1229,6 +1229,16 @@ class CacheResult(Generic[CacheValueT]):
     cache_state: CacheState
 
 
+class InventoryDiscoveryUnavailable(Exception):
+    """No live enclosure list was read. Offline exports can still use the local layout."""
+
+    def __init__(self, snapshot: InventorySnapshot) -> None:
+        self.snapshot = snapshot
+        api = snapshot.sources.get("api")
+        reason = api.message if api and api.enabled and not api.ok else None
+        super().__init__(reason or "Inventory discovery did not provide an enclosure list.")
+
+
 class UnknownEnclosureError(Exception):
     """Raised when a request does not name a discovered enclosure option."""
 
@@ -2299,12 +2309,20 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
         force_refresh: bool = False,
         selected_enclosure_id: str | None = None,
         allow_stale_cache: bool = False,
+        *,
+        require_discovery: bool = False,
     ) -> InventorySnapshot:
-        result = await self._get_snapshot_result(
-            force_refresh=force_refresh,
-            selected_enclosure_id=selected_enclosure_id,
-            allow_stale_cache=allow_stale_cache,
-        )
+        try:
+            result = await self._get_snapshot_result(
+                force_refresh=force_refresh,
+                selected_enclosure_id=selected_enclosure_id,
+                allow_stale_cache=allow_stale_cache,
+            )
+        except InventoryDiscoveryUnavailable as exc:
+            if require_discovery:
+                raise
+            # Detail and export readers can still use local mappings without a live list.
+            return exc.snapshot
         return result.value
 
     async def get_current_or_cached_snapshot(
@@ -2322,10 +2340,14 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
         answer stands. Returns the snapshot and, for that fallback, its
         warning (also the first of the snapshot's warnings); otherwise None.
         """
-        result = await self._get_snapshot_result(
-            selected_enclosure_id=selected_enclosure_id,
-            stale_on_busy=True,
-        )
+        try:
+            result = await self._get_snapshot_result(
+                selected_enclosure_id=selected_enclosure_id,
+                stale_on_busy=True,
+            )
+        except InventoryDiscoveryUnavailable as exc:
+            # A failed live listing does not erase persisted bay mappings from a download.
+            return exc.snapshot, None
         if result.cache_state not in {"stale-hit", "trusted-fallback"}:
             return result.value, None
         # _get_snapshot_result always prepends a note to a waited fallback,
@@ -3222,11 +3244,17 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
                     trusted_topology = self._snapshot_has_trusted_topology(discovered_snapshot)
                     options = {option.id: option for option in discovered_snapshot.enclosures}
                     if not options and not trusted_topology:
-                        # The source could not be read, so there is nothing to
-                        # learn. Show this snapshot (it carries the source error)
-                        # without recording canonical options; the next request
-                        # runs discovery again instead of trusting an empty list.
-                        return SNAPSHOT_NO_ENCLOSURE_KEY, candidate
+                        # Discard only this attempt's source publication. Correlation
+                        # can overlap a newer source read, which must remain usable.
+                        if (source_publications and self._source_bundle is not None
+                                and self._source_bundle.publication == source_publications[-1]):
+                            self._source_bundle = None
+                        if selected_enclosure_id is None:
+                            self._export_recoveries.remember(
+                                None, (candidate, None), resolved_key=SNAPSHOT_NO_ENCLOSURE_KEY,
+                                options_sequence=self._canonical_options_request_sequence,
+                            )
+                        raise InventoryDiscoveryUnavailable(candidate)
                     self._canonical_enclosure_options = options
                     self._canonical_default_enclosure_id = (
                         discovered_snapshot.selected_enclosure_id
@@ -4000,6 +4028,7 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
                 force_refresh=force_refresh,
                 selected_enclosure_id=selected_enclosure_id,
                 allow_stale_cache=not force_refresh,
+                require_discovery=True,
             )
             default_snapshot = snapshot
             if selected_enclosure_id is not None:
@@ -5226,7 +5255,11 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
 
     async def _prewarm_snapshots(self) -> list[tuple[str | None, list[int]]]:
         """Warm the default and every enclosure's snapshot; return each one's bays."""
-        snapshot = await self.get_snapshot(force_refresh=True)
+        try:
+            snapshot = await self.get_snapshot(force_refresh=True, require_discovery=True)
+        except InventoryDiscoveryUnavailable:
+            # Nothing to warm here; continue prewarming the other systems.
+            return []
         enclosure_ids: list[str | None] = [None]
         seen_enclosures: set[str] = set()
         for enclosure in snapshot.enclosures:

@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Collection, Literal
 
 from fastapi import HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, ConfigDict
 
@@ -50,6 +50,7 @@ from app.services.history_backend import HistoryBackendClient
 from app.services.inventory import (
     SYSTEM_RETENTION_MAX_ENCLOSURES,
     ExportInventoryUnavailable,
+    InventoryDiscoveryUnavailable,
     SnapshotRefreshWaitTimeout,
     SnapshotStateBusyError,
     SystemRetentionBusyError,
@@ -140,6 +141,7 @@ EXCEPTION_RESPONSES: dict[type[Exception], ErrorResponseSpec] = {
     SnapshotStateBusyError: ErrorResponseSpec(status_code=503, retry_after_seconds=1),
     # A request stopped waiting on a background refresh that is still running (#1125).
     SnapshotRefreshWaitTimeout: ErrorResponseSpec(status_code=503, retry_after_seconds=2),
+    InventoryDiscoveryUnavailable: ErrorResponseSpec(status_code=503),
     ExportInventoryUnavailable: ErrorResponseSpec(
         status_code=503, detail="The inventory refresh did not provide the data needed for this estimate. "
                                 "Check the appliance connection and refresh inventory.",
@@ -168,10 +170,14 @@ def http_exception_for(exc: Exception) -> HTTPException:
 
 
 async def mapped_exception_handler(
-    _: Request,
+    request: Request,
     exc: Exception,
-) -> JSONResponse:
+) -> JSONResponse | HTMLResponse:
     spec = error_response_spec(exc)
+    if isinstance(exc, InventoryDiscoveryUnavailable) and request.scope["route"].name in {"index", "sas_fabric_view"}:
+        return templates.TemplateResponse(request, "inventory_unavailable.html", {
+            "detail": str(exc), "snapshot": exc.snapshot, "app_version": __version__,
+        }, status_code=spec.status_code)
     payload: dict[str, object] = {"ok": False, "detail": spec.detail_for(exc)}
     if isinstance(exc, SystemRetentionTooLargeError):
         # This exception proves only that the cap was exceeded, not the exact

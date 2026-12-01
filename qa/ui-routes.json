@@ -20,11 +20,11 @@
     {"service":"offline","method":"GET","path":"/static/{path:path}","class":"read","why":"Crawler-local static assets for the offline copy."}
   ],
   "routes": [
-    {"service":"ui","method":"GET","path":"/","class":"read","why":"Main page document.","fingerprint":"366c0e4dbab8847fbb7fe3e9"},
+    {"service":"ui","method":"GET","path":"/","class":"read","why":"Main page document.","fingerprint":"6cfaa06f8f4c192c9423ca2e"},
     {"service":"ui","method":"GET","path":"/api/release-status","class":"read","why":"Cached release-check status.","fingerprint":"0ed8dfbb3755df87347242eb"},
     {"service":"ui","method":"POST","path":"/api/upgrade-notice/dismiss","class":"forbidden","why":"App-local dismissal with no revert path in the UI.","fingerprint":"5f759a22f3c55f2feec478b3"},
-    {"service":"ui","method":"GET","path":"/sas-fabric","class":"read","why":"Storage Fabric page document.","fingerprint":"61b413cb0cd2c71b69a139b6"},
-    {"service":"ui","method":"GET","path":"/api/inventory","class":"read","query_classes":{"force":"appliance-load"},"why":"Cached inventory snapshot; force=true polls the appliance.","fingerprint":"ba3e80ef9476785220c37dbf"},
+    {"service":"ui","method":"GET","path":"/sas-fabric","class":"read","why":"Storage Fabric page document.","fingerprint":"ff0f0f55f19c8afcfa3880ed"},
+    {"service":"ui","method":"GET","path":"/api/inventory","class":"read","query_classes":{"force":"appliance-load"},"why":"Cached inventory snapshot; force=true polls the appliance.","fingerprint":"12f944b5f51cabbed4ade389"},
     {"service":"ui","method":"GET","path":"/api/read-ui/auth/verify","class":"forbidden","why":"Write sign-in check (an account action); the crawl never signs in.","fingerprint":"2e4155266fac5d5feaf30031"},
     {"service":"ui","method":"GET","path":"/api/sas-fabric","class":"read","query_classes":{"force":"appliance-load"},"why":"Cached Storage Fabric snapshot (also lists saved aliases); force=true polls the appliance.","fingerprint":"ad240f3f0efb8693aa8f6309"},
     {"service":"ui","method":"POST","path":"/api/sas-fabric/aliases","class":"app-write","object_keys":["object_id"],"why":"Saves or clears an enclosure/fabric alias in the app-local alias store (journaled when config backups are on). The body names the object; a write rule must bind object_id to the captured object (#1120).","fingerprint":"d590f84aae764326e644e571"},
@@ -95,7 +95,7 @@
     {"service":"admin","method":"POST","path":"/api/admin/system-setup/bootstrap","class":"forbidden","why":"Creates a service account and sudo rules on the appliance.","fingerprint":"733481d99415ba210374af07"},
     {"service":"admin","method":"POST","path":"/api/admin/system-setup/sudoers-preview","class":"read-post","why":"Renders the sudoers text the bootstrap would install; no side effects.","fingerprint":"62ddbfbebf5c8c1ec24aedab"},
     {"service":"admin","method":"GET","path":"/api/admin/storage-views/candidates","class":"appliance-load","query_classes":{"force":"appliance-load"},"why":"Builds a fresh inventory service per call, so it always reads the appliance.","fingerprint":"a09d92468536c05e1210abeb"},
-    {"service":"admin","method":"GET","path":"/api/admin/storage-views/live-enclosures","class":"appliance-load","query_classes":{"force":"appliance-load"},"why":"Builds a fresh inventory service per call, so it always reads the appliance.","fingerprint":"58d7abb7a65430777691484c"},
+    {"service":"admin","method":"GET","path":"/api/admin/storage-views/live-enclosures","class":"appliance-load","query_classes":{"force":"appliance-load"},"why":"Builds a fresh inventory service per call, so it always reads the appliance.","fingerprint":"123af73410aff3236936be55"},
     {"service":"admin","method":"POST","path":"/api/admin/profiles","class":"forbidden","why":"Saves a custom enclosure profile.","fingerprint":"03e70e17203b305493c277f8"},
     {"service":"admin","method":"DELETE","path":"/api/admin/profiles/{profile_id}","class":"forbidden","why":"Deletes a custom enclosure profile.","fingerprint":"194167257acc3f182fbbd1a7"},
     {"service":"admin","method":"GET","path":"/api/admin/backups","class":"read","why":"Backup library listing from the scheduler.","fingerprint":"73e0ec419da688624f4f7490"},

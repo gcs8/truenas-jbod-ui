@@ -28,8 +28,8 @@ from app.models.domain import (
 )
 from app.services.inventory_registry import InventoryRegistry, SystemNotConfiguredError
 from app.services.quantastor_api import QuantastorRESTClient
-from tests.test_background_refresh_busy_routes import call_app
 from app.services.truenas_ws import TrueNASRawData, TrueNASWebsocketClient
+from tests.test_background_refresh_busy_routes import call_app
 
 
 UNKNOWN_SYSTEM_ID = "retired-nas"

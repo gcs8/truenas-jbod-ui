@@ -1275,7 +1275,7 @@ def build_router(admin_settings: Any) -> APIRouter:
         registry = InventoryRegistry(settings)
         service = registry.get_service(system_id)
         try:
-            snapshot = await service.get_snapshot(force_refresh=force)
+            snapshot = await service.get_snapshot(force_refresh=force, require_discovery=True)
         except Exception as exc:  # noqa: BLE001 - surface inventory issues as an admin-side error.
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         # The order the main page uses when no order is saved. The editor needs
