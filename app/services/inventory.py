@@ -233,7 +233,7 @@ from app.services.ssh_probe import (
     ssh_failure_reason,
 )
 from app.services import snapshot_export
-from app.services.export_inventory_recovery import ExportInventoryRecoveries, ExportInventoryUnavailable
+from app.services.export_inventory_recovery import ExportInventory, ExportInventoryRecoveries, ExportInventoryUnavailable
 from app.services.slot_detail_store import SlotDetailCacheEntry, SlotDetailStore
 from app.services.smartctl_status import smartctl_exit_flags
 from app.services.supermicro_bmc import BMCInventory, SupermicroBMCService, bmc_request_url
@@ -1998,6 +1998,7 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
         self.profile_registry = profile_registry
         self.slot_detail_store = slot_detail_store
         self._cache: dict[str, InventorySnapshot] = {}
+        self._retained_inventory_notes: dict[str, str] = {}
         self._cache_until: dict[str, datetime] = {}
         # LED writes must not wait for snapshot-state admission. Keep the last
         # published, identity-checked target for each enclosure view while a
@@ -2195,6 +2196,8 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
                 }
             )
             self._cache[cache_key] = adopted_snapshot
+            if cache_key in previous._retained_inventory_notes:
+                self._retained_inventory_notes[cache_key] = previous._retained_inventory_notes[cache_key]
             self._remember_led_snapshot(cache_key, adopted_snapshot)
             self._cache_until[cache_key] = min(
                 previous._cache_until.get(cache_key, datetime.min.replace(tzinfo=timezone.utc)),
@@ -2728,7 +2731,10 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
                         # Keep the trusted facts, but answer with a copy that
                         # says this refresh failed (#1208); the cache keeps
                         # the last-good snapshot unchanged.
-                        return CacheResult(self._retained_snapshot_response(cached, snapshot), "trusted-fallback")
+                        retained = self._retained_snapshot_response(cached, snapshot)
+                        if self._cache.get(cache_key) is cached:
+                            self._retained_inventory_notes[cache_key] = retained.warnings[0]
+                        return CacheResult(retained, "trusted-fallback")
                     self._observe_inventory_snapshot_request(refresh_trigger)
                     self._remember_led_snapshot(
                         cache_key,
@@ -3063,6 +3069,7 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
                 return current, False
             raise SupersededSnapshotRefreshError()
         self._cache[cache_key] = snapshot
+        self._retained_inventory_notes.pop(cache_key, None)
         self._cache_until[cache_key] = utcnow() + timedelta(
             seconds=max(0, int(self.settings.app.snapshot_cache_ttl_seconds))
         )
@@ -3136,6 +3143,7 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
             task.add_done_callback(_finish_invalidation)
             return False
         self._cache.pop(cache_key, None)
+        self._retained_inventory_notes.pop(cache_key, None)
         self._cache_until.pop(cache_key, None)
         self._snapshot_locks.pop(cache_key, None)
         self._snapshot_refresh_tasks.pop(cache_key, None)
@@ -5067,24 +5075,31 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
             self._validate_enclosure_selection(enclosure_id, options)
         self._export_recoveries.schedule(self, enclosure_id, key, view_inputs=view_inputs)
 
-    def _peek_export_snapshot(self, enclosure_id: str | None) -> InventorySnapshot | None:
+    def _peek_export_inventory(self, enclosure_id: str | None) -> ExportInventory | None:
         key = enclosure_id or self._canonical_default_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY
         snapshot = self.peek_cached_snapshot(selected_enclosure_id=enclosure_id, exact=True)
         if key in self._snapshot_invalidated:
             return None
         if snapshot is None or (enclosure_id is not None and snapshot.selected_enclosure_id != enclosure_id):
             recent = self._export_recoveries.get(enclosure_id, self._canonical_options_request_sequence)
-            return recent.layout if recent is not None else None
+            return recent.inventory if recent is not None else None
         # Download can render this exact layout with its persisted mappings even
         # when discovery failed. Using it for a preview does not publish topology.
-        return snapshot
+        until = self._cache_until.get(key)
+        note = self._retained_inventory_notes.get(key)
+        if not note and until is not None and utcnow() >= until:
+            note = self._refresh_delay_warning(snapshot)
+        return snapshot, note
 
-    def cached_export_snapshot(self, enclosure_id: str | None) -> InventorySnapshot:
-        snapshot = self._peek_export_snapshot(enclosure_id)
-        if snapshot is None:
+    def cached_export_inventory(self, enclosure_id: str | None) -> ExportInventory:
+        inventory = self._peek_export_inventory(enclosure_id)
+        if inventory is None:
             self._schedule_missing_export_inventory(enclosure_id)
             raise SnapshotRefreshWaitTimeout(first_read=self._source_bundle is None and not self._cache)
-        return snapshot
+        return inventory
+
+    def cached_export_snapshot(self, enclosure_id: str | None) -> InventorySnapshot:
+        return self.cached_export_inventory(enclosure_id)[0]
 
     async def cached_export_smart(self, slots: dict[int, SlotView]) -> dict[str, dict[str, Any]]:
         """Read this layout's identified disks, without joining or scheduling a SMART read."""

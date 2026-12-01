@@ -997,6 +997,8 @@ class PublicDocsContractTests(unittest.TestCase):
             "RELEASE_WRAP_0.24.0-rc.2.md",
             "RELEASE_NOTES_0.24.0-rc.3.md",
             "RELEASE_WRAP_0.24.0-rc.3.md",
+            "RELEASE_NOTES_0.24.0-rc.4.md",
+            "RELEASE_WRAP_0.24.0-rc.4.md",
         }
         unlinked = [
             path.name
