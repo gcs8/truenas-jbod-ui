@@ -396,9 +396,27 @@ for (const kind of ["live", "saved", "batch", "fabric"]) {
   test(`${kind} pending timeout releases ownership for a later request`, async ({ page }) => {
     test.setTimeout(25000);
     const http = await open(page, { fabric: kind === "fabric" });
-    if (kind === "batch") await startBatch(page);
-    else if (kind !== "fabric") await startSlot(page, kind === "saved");
-    await expect.poll(() => http.pending.length).toBe(1);
+    if (kind === "batch") {
+      // Expire each request only after it reaches the route. The unit test
+      // checks the production deadline without adding two minutes to CI.
+      await page.evaluate(() => {
+        const timeout = AbortSignal.timeout.bind(AbortSignal);
+        AbortSignal.timeout = ms => {
+          if (ms !== 60000) return timeout(ms);
+          const controller = new AbortController();
+          window.expireBatch = () => controller.abort(new DOMException("batch deadline", "TimeoutError"));
+          return controller.signal;
+        };
+      });
+      await startBatch(page);
+      for (const attempt of [1, 2]) {
+        await expect.poll(() => http.pending.length).toBe(attempt);
+        await page.evaluate(() => window.expireBatch());
+      }
+    } else {
+      if (kind !== "fabric") await startSlot(page, kind === "saved");
+      await expect.poll(() => http.pending.length).toBe(1);
+    }
     await expect.poll(() => page.evaluate(fabric => fabric
       ? Object.keys(smartTest.state.smartRequests).length === 0
       : Object.values(smartTest.state.smartSummaries).every(entry => !entry.loading && !entry.refreshing), kind === "fabric"), { timeout: 19000 }).toBe(true);
@@ -407,8 +425,9 @@ for (const kind of ["live", "saved", "batch", "fabric"]) {
     if (kind === "fabric") await page.evaluate(() => smartTest.render());
     else if (kind === "batch") await startBatch(page);
     else await startSlot(page, kind === "saved");
-    await expect.poll(() => http.pending.length).toBe(2);
-    await settle(http.pending[1], 32);
+    const laterRequest = kind === "batch" ? 2 : 1;
+    await expect.poll(() => http.pending.length).toBe(laterRequest + 1);
+    await settle(http.pending[laterRequest], 32);
     if (kind === "fabric") await expect.poll(() => page.evaluate(() => smartTest.smartSummaryForSlot(0)?.temperature_c)).toBe(32);
     else await expect.poll(() => cachedTemperatures(page)).toContain(32);
     expect(http.errors).toEqual([]);
