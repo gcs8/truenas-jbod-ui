@@ -13810,9 +13810,7 @@ class InventoryServiceSnapshotStateBoundsTests(unittest.IsolatedAsyncioTestCase)
                 self.assertIs(snapshot, unreachable)
                 self.assertNotIn(requested, service._snapshot_state_keys())
             self.assertIsNone(service._canonical_enclosure_options)
-            self.assertEqual(
-                service._snapshot_state_keys(), {inventory_module.SNAPSHOT_NO_ENCLOSURE_KEY}
-            )
+            self.assertEqual(service._snapshot_state_keys(), set())
 
     async def test_unknown_ids_fail_before_request_keyed_state_or_build(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

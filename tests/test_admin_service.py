@@ -4733,7 +4733,7 @@ class AdminSudoPreviewRouteTests(unittest.TestCase):
         self.assertEqual(payload["enclosures"][0]["label"], "Front 24 Bay")
         self.assertEqual(payload["enclosures"][0]["profile_id"], "supermicro-ssg-6048r-front-24")
         self.assertEqual(payload["enclosures"][0]["profile_label"], "Supermicro SSG-6048R Front 24")
-        service.get_snapshot.assert_awaited_once_with(force_refresh=False)
+        service.get_snapshot.assert_awaited_once_with(force_refresh=False, require_discovery=True)
 
     def test_live_enclosures_route_returns_the_automatic_view_order(self) -> None:
         route = next(route for route in admin_app.routes if route.path == "/api/admin/storage-views/live-enclosures")

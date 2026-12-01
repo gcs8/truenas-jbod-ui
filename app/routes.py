@@ -424,6 +424,7 @@ def build_router() -> APIRouter:
                 service.get_snapshot(
                     selected_enclosure_id=page_enclosure_id,
                     allow_stale_cache=True,
+                    require_discovery=True,
                 ),
             )
 
@@ -455,6 +456,7 @@ def build_router() -> APIRouter:
                 snapshot = await service.get_snapshot(
                     selected_enclosure_id=default_enclosure_id,
                     allow_stale_cache=True,
+                    require_discovery=True,
                 )
                 storage_view_runtime = await service.get_storage_view_runtime(
                     selected_enclosure_id=default_enclosure_id,
@@ -533,6 +535,7 @@ def build_router() -> APIRouter:
         snapshot = await service.get_snapshot(
             selected_enclosure_id=enclosure_id,
             allow_stale_cache=True,
+            require_discovery=True,
         )
         fabric = await service.get_sas_fabric_snapshot(
             selected_enclosure_id=snapshot.selected_enclosure_id or enclosure_id,
@@ -590,6 +593,7 @@ def build_router() -> APIRouter:
                     force_refresh=force,
                     selected_enclosure_id=enclosure_id,
                     allow_stale_cache=not force,
+                    require_discovery=True,
                 )
             retention = None
         payload = snapshot.model_dump(mode="json")

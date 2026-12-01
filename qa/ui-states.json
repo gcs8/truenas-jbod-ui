@@ -576,6 +576,8 @@
     }
   ],
   "ignored_controls": [
+    {"key": "#inventory-retry", "reason": "Failed-discovery document only. The live crawl requires discovered scopes and must not induce an outage. ColdDiscoveryRouteTests exercises retry by an ordinary read."},
+    {"key": "[data-inventory-other-system]", "reason": "Alternate-system navigation on the failed-discovery document. The live crawl cannot target an undiscovered list or follow a link to another scope; checked by ColdDiscoveryRouteTests."},
     {"key": "textarea\"\"@app/static/app.js", "reason": "Off-screen clipboard helper created and removed inside the Copy handler; covered through [data-copy]."},
     {"key": "select\"\"@app/static/sas_fabric_view.js", "reason": "Hidden, inert measuring copy of a Storage Fabric header select (aria-hidden, tabindex -1, visibility hidden), created and removed inside selectCardRoom to size the header grid; the real selects are covered as #fabric-system-select and #fabric-enclosure-select."}
   ],

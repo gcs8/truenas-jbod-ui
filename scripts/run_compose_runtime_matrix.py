@@ -1107,27 +1107,36 @@ def _verify_pencil_cycle(
         raise RuntimeError("alias clear readback failed")
 
 
-def _verify_unread_mapping(base: str) -> None:
-    query = "system_id=matrix-unread"
-    inventory = json.loads(_require_status(f"{base}/api/inventory?{query}", 200, authenticated=True))
-    if inventory.get("selected_system_id") != "matrix-unread":
+def _verify_unread_mapping(base: str, *, system_id: str = "matrix-unread") -> None:
+    query = urllib.parse.urlencode({"system_id": system_id})
+    failure = json.loads(_require_status(f"{base}/api/inventory?{query}", 503, authenticated=True))
+    if failure.get("error") != "inventory_discovery_unavailable" or failure.get("selected_system_id") != system_id:
         raise RuntimeError("Unread mapping source is unavailable; paired refusal check cannot run.")
-    slot = inventory["slots"][0]
-    revision = slot["mapping_revision"]
     export_url = f"{base}/api/mappings/export?{query}"
     before = json.loads(_require_status(export_url, 200, authenticated=True))
-    response = json.loads(_require_status(
-        f"{base}/api/slots/0/mapping?{query}", 409, method="POST",
-        payload={"expected_revision": revision, "notes": "Unread source must refuse",
-                 "clear_identify_after_save": False}, authenticated=True, origin=base,
-    ))
+    if before.get("system_id") != system_id or before.get("mappings") != []:
+        raise RuntimeError("Unread mapping source does not match the empty fixture.")
+
+    def refuse(revision: str) -> str:
+        response = json.loads(_require_status(
+            f"{base}/api/slots/0/mapping?{query}", 409, method="POST",
+            payload={"expected_revision": revision, "notes": "Unread source must refuse",
+                     "clear_identify_after_save": False}, authenticated=True, origin=base,
+        ))
+        current = response.get("current_revision")
+        if (response.get("error") != "mapping_disk_unverifiable" or not isinstance(current, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", current)):
+            raise RuntimeError("Unread mapping source refusal contract failed.")
+        return current
+
+    # Failed live inventory has no bays to take the editor revision from. Fetch it
+    # from the specific refusal, then prove even that current revision cannot save.
+    current = refuse("0" * 64)
+    if refuse(current) != current:
+        raise RuntimeError("Unread mapping revision changed during the refusal check.")
     after = json.loads(_require_status(export_url, 200, authenticated=True))
-    if (response.get("error") != "mapping_disk_unverifiable"
-            or response.get("current_revision") != revision
-            or slot.get("presence_known") is not False
-            or before.get("revision") != after.get("revision")
-            or before.get("mappings") != [] or after.get("mappings") != []):
-        raise RuntimeError("Unread mapping source refusal contract failed.")
+    if before.get("revision") != after.get("revision") or after.get("mappings") != []:
+        raise RuntimeError("Unread mapping source refusal changed stored mappings.")
 
 
 def _verify_mapping_cycle(

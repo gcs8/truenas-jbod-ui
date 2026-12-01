@@ -10496,6 +10496,53 @@ class HistoryStartupProgressTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(frame["counts"], self.before_counts)
                 self.assertEqual(frame["records"], self.before_records)
 
+    async def test_unavailable_default_inventory_still_records_the_healthy_system(self):
+        self.transport.stop()
+        registry = [{"id": "system-a"}, {"id": "system-b"}]
+        failure = {"ok": False, "error": "inventory_discovery_unavailable",
+                   "selected_system_id": "system-a", "systems": registry}
+        inventory_reads = []
+
+        def urlopen(request, timeout):
+            url = urllib.parse.urlsplit(request.full_url)
+            params = dict(urllib.parse.parse_qsl(url.query))
+            if url.path == "/api/inventory":
+                system = params.get("system_id")
+                inventory_reads.append(system)
+                if system in (None, "system-a"):
+                    raise urllib.error.HTTPError(url.path, 503, "unavailable", Message(),
+                                                 io.BytesIO(json.dumps(failure).encode()))
+            reply = self._source(url.path, params, request.method, request.data, {}, timeout)
+            return io.BytesIO(json.dumps(reply).encode())
+
+        with patch("urllib.request.urlopen", side_effect=urlopen):
+            await self.collector.run_once(force_fast=True, force_slow=True, include_due_intervals=False)
+        self.assertEqual(inventory_reads, [None, "system-b"])
+        status = self.collector.status()
+        self.assertEqual([(row["system_id"], row["reason"]) for row in status["last_skipped_scopes"]],
+                         [("system-a", "inventory_unavailable")])
+        self.assertEqual([stage["system_id"] for stage in status["collection_stage_timings"]
+                          if stage["stage"] == "db.slot_state"], ["system-b"])
+        self.assertEqual(self._records()["system-a"], self.before_records["system-a"])
+        self.assertGreater(self.store.counts()["metric_sample_count"], self.before_counts["metric_sample_count"])
+        self.assertEqual(self.collector.degraded_reason(),
+                         "Some history inventory scopes were unavailable; collection was partial.")
+
+    async def test_unrelated_or_malformed_root_refusal_is_not_a_fleet_census(self):
+        self.transport.stop()
+        failure = {"ok": False, "error": "inventory_discovery_unavailable", "selected_system_id": "system-a",
+                   "systems": [{"id": "system-a"}, {"id": "system-b"}]}
+        for changes in ({"error": "other"}, {"systems": [{"id": "system-b"}]},
+                        {"systems": [{"id": "system-a"}, None]}, {"ok": True}):
+            with self.subTest(changes=changes):
+                body = io.BytesIO(json.dumps({**failure, **changes}).encode())
+                refusal = urllib.error.HTTPError("/api/inventory", 503, "unavailable", Message(), body)
+                with (patch("urllib.request.urlopen", side_effect=refusal) as fetch,
+                      self.assertRaises(HistorySourceError) as caught):
+                    await self.collector._enumerate_scopes(force_inventory=False)
+                self.assertEqual(caught.exception.kind, "source_rejected")
+                fetch.assert_called_once()
+
     async def test_untrusted_startup_root_retries_full_fleet_and_collects_healthy_sibling(self):
         self.untrusted_systems = {"system-a"}
         frames = await self._background_passes(2)

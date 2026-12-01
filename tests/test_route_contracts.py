@@ -1551,7 +1551,7 @@ class RouteContractTests(unittest.TestCase):
         # The system scope is admitted before its snapshot is built, so a
         # refused request never refreshes; the plain scope is unchanged.
         service.get_snapshot.assert_awaited_once_with(
-            force_refresh=False, selected_enclosure_id=None, allow_stale_cache=True,
+            force_refresh=False, selected_enclosure_id=None, allow_stale_cache=True, require_discovery=True,
         )
         service.get_snapshot_with_system_retention.assert_awaited_once_with(
             force_refresh=False, selected_enclosure_id=None,
