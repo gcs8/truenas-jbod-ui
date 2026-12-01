@@ -60,6 +60,9 @@ class ReadCache {
 function cacheable(method, url) {
   if (!url.pathname.startsWith("/api/")) return false;
   if (url.pathname === "/api/release-status" || url.pathname.startsWith("/api/export/")) return false;
+  // A later poll must reach the server; neither progress nor a one-use purge
+  // proof is a reusable crawl response.
+  if (url.pathname === "/api/admin/history/orphaned") return false;
   if (method === "GET") return true;
   return method === "POST" && /\/smart-batch$|^\/api\/history\/scopes\/bundle$/.test(url.pathname);
 }

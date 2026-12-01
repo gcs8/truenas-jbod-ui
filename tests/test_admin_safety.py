@@ -3,6 +3,7 @@ import asyncio
 import json
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -86,6 +87,81 @@ class PurgeProofTests(unittest.TestCase):
     def run_with_store(self, coroutine):
         with patch("admin_service.routes.reload_app_settings", return_value=self.settings), patch("admin_service.routes.get_history_store", return_value=self.store):
             return asyncio.run(coroutine)
+
+    def test_cold_listing_returns_progress_then_the_exact_completed_scan(self):
+        self.seed("removed-one")
+        release, counted = threading.Event(), threading.Event()
+        exact = self.store.list_history_system_summaries
+
+        def blocked():
+            release.wait(5)
+            result = exact()
+            counted.set()
+            return result
+
+        async def scenario():
+            with patch.object(self.store, "list_history_system_summaries", side_effect=blocked) as scan:
+                try:
+                    pending = await asyncio.gather(self.preview(), self.preview())
+                    for response in pending:
+                        self.assertEqual(response.status_code, 202, "the list must settle before the scan")
+                        payload = json.loads(response.body)
+                        self.assertEqual(response.headers["Cache-Control"], "no-store")
+                        self.assertEqual(payload["status"], "counting")
+                        self.assertGreaterEqual(payload["elapsed_seconds"], 0)
+                        self.assertNotIn("orphaned_systems", payload)
+                        self.assertNotIn("purge_preview_token", payload)
+                finally:
+                    release.set()
+                # A different request can collect a scan that finished with no waiter.
+                self.assertTrue(await asyncio.to_thread(counted.wait, 5))
+                response = await self.preview()
+                async with asyncio.timeout(5):
+                    while response.status_code == 202:
+                        await asyncio.sleep(0.01)
+                        response = await self.preview()
+                ready = json.loads(response.body)
+                self.assertEqual(scan.call_count, 1)
+                self.assertEqual([(s["system_id"], s["total_rows"]) for s in ready["orphaned_systems"]], [("removed-one", 1)])
+                self.seed("removed-one")
+                fresh = json.loads((await self.preview(wait_for_preview=True)).body)
+                self.assertEqual(fresh["orphaned_systems"][0]["total_rows"], 2)
+                with self.assertRaisesRegex(HTTPException, "Preview again"):
+                    await self.purge({"preview_token": ready["purge_preview_token"], "confirm_irreversible": True})
+                result = await self.purge({"preview_token": fresh["purge_preview_token"], "confirm_irreversible": True})
+                self.assertEqual(json.loads(result.body)["summary"]["total_rows"], 2)
+                self.assertEqual(json.loads((await self.preview()).body)["orphaned_systems"], [])
+
+        self.run_with_store(scenario())
+
+    def test_deferred_failure_is_reported_without_a_proof_and_next_read_recovers(self):
+        release = threading.Event()
+        calls = 0
+
+        def scan():
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                release.wait(5)
+                raise RuntimeError("synthetic read failure")
+            return []
+
+        async def scenario():
+            with patch.object(self.store, "list_history_system_summaries", side_effect=scan):
+                try:
+                    self.assertEqual((await self.preview()).status_code, 202)
+                finally:
+                    release.set()
+                with self.assertRaises(HTTPException) as rejected:
+                    async with asyncio.timeout(5):
+                        while (await self.preview()).status_code == 202:
+                            await asyncio.sleep(0.01)
+                self.assertEqual(rejected.exception.status_code, 500)
+                self.assertEqual(rejected.exception.detail, "Unable to inspect orphaned history; see admin logs.")
+                self.assertEqual(json.loads((await self.preview()).body)["orphaned_systems"], [])
+                self.assertEqual(calls, 2)
+
+        self.run_with_store(scenario())
 
     def test_purge_requires_preview_proof(self):
         self.seed("removed-one")
