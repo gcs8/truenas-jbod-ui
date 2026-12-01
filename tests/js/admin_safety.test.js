@@ -73,6 +73,25 @@ test("adoption with a successful empty rescan replaces stale rows and clears sca
   assert.equal(state.orphanedHistoryError, false);
   assert.equal(state.selectedHistoryAdoptSourceId, "");
 });
+test("counting is not empty history or a purge proof; one read-only retry refreshes the controls", async () => {
+  const state = {orphanedHistory: [], systems: [{id: "current"}]};
+  const elements = {historyAdoptButton: {}, historyAdoptSourceSelect: {}, historyAdoptResult: {}, historyPurgeOrphanedButton: {}};
+  let retry, calls = 0;
+  const api = load(["loadOrphanedHistory", "startOrphanedHistoryScan", "runOrphanedHistoryScan", "renderHistoryMaintenance"], {
+    state, elements, escapeHtml: String, setBanner() {}, setTimeout(fn) { retry = fn; return 1; },
+    fetchJson: async () => ++calls === 1 ? {status: "counting", elapsed_seconds: 12} : {orphaned_systems: [{system_id: "removed", total_rows: 4}]},
+  });
+  await api.loadOrphanedHistory();
+  assert.match(elements.historyAdoptResult.textContent, /still counting.*12/i);
+  assert.doesNotMatch(elements.historyAdoptSourceSelect.innerHTML, /no removed-system/i);
+  assert.equal(elements.historyPurgeOrphanedButton.disabled, true);
+  assert.equal(elements.historyAdoptButton.disabled, true);
+  assert.equal(typeof retry, "function");
+  await retry();
+  assert.equal(calls, 2);
+  assert.equal(elements.historyPurgeOrphanedButton.disabled, false);
+  assert.equal(elements.historyAdoptButton.disabled, false);
+});
 test("empty purge preview disables deletion without asking for confirmation", async () => {
   const elements = {historyPurgeOrphanedButton: {}, historyPurgeOrphanedResult: {}};
   let confirms = 0;
@@ -95,7 +114,7 @@ test("orphaned-history preview, purge and adopt scans use the long history maint
   await load(["purgeOrphanedHistory"], {state: {}, elements, fetchJson, window: {confirm: () => true}, loadOrphanedHistory: async () => {}, setBanner() {}, HISTORY_MAINTENANCE_TIMEOUT_MS: timeoutMs}).purgeOrphanedHistory();
   await load(["loadOrphanedHistory", "startOrphanedHistoryScan", "runOrphanedHistoryScan"], {state: {}, elements: {}, fetchJson, renderHistoryMaintenance() {}, setBanner() {}, HISTORY_MAINTENANCE_TIMEOUT_MS: timeoutMs}).loadOrphanedHistory();
   assert.deepEqual(calls.map((call) => `${call.method} ${call.url}`), [
-    "GET /api/admin/history/orphaned", "POST /api/admin/history/purge-orphaned", "GET /api/admin/history/orphaned",
+    "GET /api/admin/history/orphaned?wait_for_preview=true", "POST /api/admin/history/purge-orphaned", "GET /api/admin/history/orphaned",
   ]);
   for (const call of calls) assert.equal(call.timeoutMs, timeoutMs, `${call.method} ${call.url}`);
 });

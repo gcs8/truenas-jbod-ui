@@ -34,6 +34,8 @@
   // releases its bay (#1161). Storage Fabric uses the same deadline
   // (sas_fabric_view.js); tests/js/smart_summary_deadline.test.js keeps them equal.
   const SMART_SUMMARY_REQUEST_TIMEOUT_MS = 15000;
+  // A cold batch can need several rounds of disk reads, unlike a single bay.
+  const SMART_BATCH_REQUEST_TIMEOUT_MS = 60000;
 
   const SNAPSHOT_CACHE_TTL_SECONDS = positiveSeconds(refreshTiming.snapshotCacheTtlSeconds, 10);
   const SOURCE_BUNDLE_CACHE_TTL_SECONDS = positiveSeconds(refreshTiming.sourceBundleCacheTtlSeconds, 60);
@@ -4519,17 +4521,17 @@
 
   // Each attempt gets its own native deadline: a hung read must not keep
   // ownership of its bay (#1161). Wall-clock steps do not end it early.
-  function smartSummaryRequestSignal() {
-    return AbortSignal.timeout(SMART_SUMMARY_REQUEST_TIMEOUT_MS);
+  function smartSummaryRequestSignal(timeoutMs = SMART_SUMMARY_REQUEST_TIMEOUT_MS) {
+    return AbortSignal.timeout(timeoutMs);
   }
 
   function isSmartSummaryTimeout(error) {
     return error?.name === "TimeoutError";
   }
 
-  function smartSummaryFailureMessage(error) {
+  function smartSummaryFailureMessage(error, timeoutMs = SMART_SUMMARY_REQUEST_TIMEOUT_MS) {
     if (isSmartSummaryTimeout(error)) {
-      return `SMART did not answer within ${Math.round(SMART_SUMMARY_REQUEST_TIMEOUT_MS / 1000)} s, so its details are unavailable.`;
+      return `SMART did not answer within ${Math.round(timeoutMs / 1000)} s, so its details are unavailable.`;
     }
     return error?.message || String(error);
   }
@@ -4599,16 +4601,27 @@
   }
 
   async function requestSmartBatchForSlots(slots, isCurrent = () => true) {
-    // A batch answered "still refreshing" is retried while its prefetch run
-    // is current; the bays keep showing Loading meanwhile (#1144).
-    return retryBusyRead(() => sendScopedRequest("/api/slots/smart-batch", {
+    const read = () => sendScopedRequest("/api/slots/smart-batch", {
       method: "POST",
-      signal: smartSummaryRequestSignal(),
+      signal: smartSummaryRequestSignal(SMART_BATCH_REQUEST_TIMEOUT_MS),
       body: JSON.stringify({
         slots: slots.map((slot) => slot.slot),
         max_concurrency: Math.min(SMART_BATCH_REQUEST_MAX_CONCURRENCY, slots.length),
       }),
-    }), { isCurrent });
+    });
+    // One timeout retry per batch, independent of the existing 503 budget.
+    let retriedTimeout = false;
+    return retryBusyRead(async () => {
+      try {
+        return await read();
+      } catch (error) {
+        if (!isSmartSummaryTimeout(error) || retriedTimeout || !isCurrent()) throw error;
+        retriedTimeout = true;
+        await waitMs(1000);
+        if (!isCurrent()) throw error;
+        return read();
+      }
+    }, { isCurrent });
   }
 
   function applySmartPrefetchPayload(slots, payload, outcome = {}) {
@@ -4621,14 +4634,14 @@
         data: summaries.get(slot) || owner.data || { available: false, message: "SMART prefetch returned no data for this slot." },
         requestedAt: Date.now(),
         generation: owner.generation,
-        ...(outcome.timedOut ? { timedOut: true } : {}),
+        ...(outcome.timedOut ? { timedOut: true, timeoutMs: SMART_BATCH_REQUEST_TIMEOUT_MS } : {}),
       };
     });
   }
 
   function applySmartPrefetchError(slots, error) {
     applySmartPrefetchPayload(slots, { summaries: slots.map(({ slot, owner }) => ({
-      slot, summary: owner.data || { available: false, message: smartSummaryFailureMessage(error) },
+      slot, summary: owner.data || { available: false, message: smartSummaryFailureMessage(error, SMART_BATCH_REQUEST_TIMEOUT_MS) },
     })) }, { timedOut: isSmartSummaryTimeout(error) });
   }
 
@@ -4719,7 +4732,8 @@
           applySmartPrefetchPayload(slots, payload);
           updateSmartPrefetchViews();
         } catch (error) {
-          if (SMART_PREFETCH_STRATEGY === "single") {
+          // An exhausted timeout retry must not start another round as chunks.
+          if (SMART_PREFETCH_STRATEGY === "single" || isSmartSummaryTimeout(error)) {
             if (runToken !== state.smartPrefetchToken || scopeKey !== state.smartPrefetchScopeKey) {
               return;
             }
@@ -9453,7 +9467,7 @@
     const retryNote = (smartEntry?.loading || smartEntry?.refreshing) ? smartEntry.retryNote : null;
     // A refresh that missed its deadline keeps the last reading (#1161).
     const staleTimeoutNote = smartEntry?.timedOut && smartEntry.data?.available !== false
-      ? `SMART did not answer within ${Math.round(SMART_SUMMARY_REQUEST_TIMEOUT_MS / 1000)} s; showing the last reading.`
+      ? `SMART did not answer within ${Math.round((smartEntry.timeoutMs ?? SMART_SUMMARY_REQUEST_TIMEOUT_MS) / 1000)} s; showing the last reading.`
       : null;
     return [retryNote, staleTimeoutNote, smartMessage, ledControlNote, ataVolumeCounterNote, lowHourAnnualizedNote, enduranceEstimateNote].filter(Boolean).join(" ");
   }

@@ -30,6 +30,13 @@ function guard() {
   return g;
 }
 
+test("orphaned history polling bypasses the crawl cache for counting state and one-use proofs", () => {
+  const {cacheable} = require(path.join(root, "qa/ui-crawl/transport"));
+  assert.equal(cacheable("GET", new URL("/api/inventory", ORIGIN)), true);
+  assert.equal(cacheable("GET", new URL("/api/admin/history/orphaned", ORIGIN)), false);
+  assert.equal(cacheable("GET", new URL("/api/admin/history/orphaned?wait_for_preview=true", ORIGIN)), false);
+});
+
 test("guard admits reads and aborts foreign origins, writes and forced refreshes", () => {
   const g = guard();
   assert.equal(g.admit({ method: "GET", url: `${ORIGIN}/api/inventory?system_id=a` }).allowed, true);
