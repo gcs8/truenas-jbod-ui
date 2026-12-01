@@ -299,6 +299,7 @@ const SMART_PREFETCH_FUNCTIONS = [
   "currentSmartPrefetchScopeKey",
   "runSmartPrefetch",
   "shouldUseSingleSmartPrefetchRequest",
+  "busyReadRetryDelayMs",
   "applySmartPrefetchPayload",
   "applySmartPrefetchError",
   "isSmartSummaryTimeout",
