@@ -4,6 +4,7 @@ import asyncio
 import json
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -222,8 +223,97 @@ class ColdDiscoveryRouteTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn(b'href="?system_id=pair"', body)
 
     async def test_ordinary_read_recollects_immediately_after_failed_prewarm(self):
+        self.settings.app.source_bundle_cache_ttl_seconds = 0
         await self.service.prewarm_cache()
         self.fail_endpoint = None
+        status, _, body = await call_app(app_main.app, "GET", "/api/inventory")
+        self.assertEqual(status, 200)
+        self.assertEqual({e["id"] for e in json.loads(body)["enclosures"]}, {"left", "right"})
+        self.assertEqual(self.reads, 2)
+
+    async def test_root_failure_names_configured_systems_without_publishing_inventory(self):
+        self.settings.systems.append(SystemConfig(id="alternate", label="Alternate"))
+        status, _, body = await call_app(app_main.app, "GET", "/api/inventory")
+        self.assertEqual(status, 503)
+        payload = json.loads(body)
+        self.assertEqual(payload["error"], "inventory_discovery_unavailable")
+        self.assertEqual(payload["selected_system_id"], "pair")
+        self.assertEqual([option["id"] for option in payload.get("systems", [])], ["pair", "alternate"])
+        self.assertNotIn("enclosures", payload)
+        self.assertNotIn("slots", payload)
+
+    async def test_failed_reads_reuse_one_attempt_per_source_window(self):
+        now = datetime.now(timezone.utc)
+        ttl = 17
+        self.settings.app.source_bundle_cache_ttl_seconds = ttl
+        with patch("app.services.inventory.utcnow", side_effect=lambda: now):
+            for elapsed, expected_reads in ((0, 1), (0, 1), (ttl - 1, 1), (1, 2), (0, 2)):
+                now += timedelta(seconds=elapsed)
+                status, _, body = await call_app(app_main.app, "GET", "/api/inventory")
+                self.assertEqual(status, 503)
+                self.assertEqual(json.loads(body)["error"], "inventory_discovery_unavailable")
+                self.assertEqual(self.reads, expected_reads)
+                self.assertIsNone(self.service.peek_cached_snapshot())
+            self.fail_endpoint = None
+            now += timedelta(seconds=ttl)
+            status, _, body = await call_app(app_main.app, "GET", "/api/inventory")
+            self.assertEqual(status, 200)
+            self.assertEqual({e["id"] for e in json.loads(body)["enclosures"]}, {"left", "right"})
+            self.assertEqual(self.reads, 3)
+
+    async def test_concurrent_failed_discovery_shares_one_appliance_read(self):
+        arrived = asyncio.Event()
+        readers = 0
+
+        class DiscoveryLock(asyncio.Lock):
+            async def acquire(lock):
+                nonlocal readers
+                readers += 1
+                if readers == 5:
+                    arrived.set()
+                return await super().acquire()
+
+        collect = self.service._collect_inventory_source_bundle
+
+        async def collect_after_all_arrive():
+            await asyncio.wait_for(arrived.wait(), timeout=5)
+            return await collect()
+
+        with (patch.object(self.service, "_snapshot_discovery_lock", DiscoveryLock()),
+              patch.object(self.service, "_collect_inventory_source_bundle", collect_after_all_arrive)):
+            replies = await asyncio.gather(*(call_app(app_main.app, "GET", "/api/inventory") for _ in range(5)))
+        for status, _, body in replies:
+            self.assertEqual(status, 503)
+            self.assertEqual(json.loads(body)["error"], "inventory_discovery_unavailable")
+        self.assertEqual(self.reads, 1)
+        self.fail_endpoint = None
+        status, _, body = await call_app(app_main.app, "GET", "/api/inventory", query="force=true")
+        self.assertEqual(status, 200)
+        self.assertEqual({e["id"] for e in json.loads(body)["enclosures"]}, {"left", "right"})
+        self.assertEqual(self.reads, 2)
+
+    async def test_older_failed_discovery_leaves_newer_source_publication_usable(self):
+        built, release = asyncio.Event(), asyncio.Event()
+        build = self.service._build_snapshot
+
+        async def hold_failed_candidate(*args, **kwargs):
+            candidate = await build(*args, **kwargs)
+            built.set()
+            await release.wait()
+            return candidate
+
+        with patch.object(self.service, "_build_snapshot", hold_failed_candidate):
+            failing = asyncio.create_task(call_app(app_main.app, "GET", "/api/inventory"))
+            try:
+                await asyncio.wait_for(built.wait(), timeout=5)
+                self.fail_endpoint = None
+                newer = await self.service._get_inventory_source_bundle(force_refresh=True)
+            finally:
+                release.set()
+                status, _, body = await failing
+        self.assertEqual(status, 503)
+        self.assertEqual(json.loads(body)["selected_system_id"], "pair")
+        self.assertIs(self.service._source_bundle, newer)
         status, _, body = await call_app(app_main.app, "GET", "/api/inventory")
         self.assertEqual(status, 200)
         self.assertEqual({e["id"] for e in json.loads(body)["enclosures"]}, {"left", "right"})
