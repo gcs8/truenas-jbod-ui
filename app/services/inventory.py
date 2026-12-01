@@ -19,7 +19,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar, copy_context
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
-from typing import Any, Generic, Iterable, Literal, TypeVar
+from typing import Any, Generic, Iterable, Literal, NoReturn, TypeVar
 from urllib.parse import urlsplit
 from urllib.request import Request as UrllibRequest
 
@@ -234,6 +234,7 @@ from app.services.ssh_probe import (
 )
 from app.services import snapshot_export
 from app.services.export_inventory_recovery import ExportInventory, ExportInventoryRecoveries, ExportInventoryUnavailable
+from app.services.inventory_snapshot_reads import FailedDiscovery, InventoryDiscoveryUnavailable, InventorySnapshotReadMixin
 from app.services.slot_detail_store import SlotDetailCacheEntry, SlotDetailStore
 from app.services.smartctl_status import smartctl_exit_flags
 from app.services.supermicro_bmc import BMCInventory, SupermicroBMCService, bmc_request_url
@@ -1971,7 +1972,7 @@ def slot_detail_collection_binding(system: SystemConfig) -> str:
     return f"sha256:{digest[:32]}"
 
 
-class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
+class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixin, DiskSyncStatusMixin):
     # Class defaults keep partially built services (tests, adapters) readable.
     _smp_counter_capability: str | None = None
     _smp_counter_checked_at = 0.0
@@ -2040,6 +2041,7 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
         self._smart_operation_semaphore = asyncio.Semaphore(self._smart_operation_limit)
         self._core_grid_reservation_lock = asyncio.Lock()
         self._source_bundle: InventorySourceBundle | None = None
+        self._failed_discovery: FailedDiscovery | None = None
         self._source_bundle_generation = 0
         self._source_bundle_published_sequence = 0
         self._sg_ses_device_cache_generation = 0
@@ -2293,44 +2295,6 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
             platform=str(labels["platform"]),
             cache_state=cache_state,
         )
-
-    async def get_snapshot(
-        self,
-        force_refresh: bool = False,
-        selected_enclosure_id: str | None = None,
-        allow_stale_cache: bool = False,
-    ) -> InventorySnapshot:
-        result = await self._get_snapshot_result(
-            force_refresh=force_refresh,
-            selected_enclosure_id=selected_enclosure_id,
-            allow_stale_cache=allow_stale_cache,
-        )
-        return result.value
-
-    async def get_current_or_cached_snapshot(
-        self,
-        selected_enclosure_id: str | None = None,
-    ) -> tuple[InventorySnapshot, str | None]:
-        """A current snapshot, or the cached one while a refresh runs (#1144).
-
-        For reads that want current data but must not dead-end on a running
-        background refresh, such as the snapshot export and its size estimate.
-        The read is the strict one: an expired view is rebuilt as before. Only
-        when that read waits its user bound behind a running refresh is the
-        cached view served instead, even if it has expired, with a warning
-        that says when it was read. With no cached view the retryable busy
-        answer stands. Returns the snapshot and, for that fallback, its
-        warning (also the first of the snapshot's warnings); otherwise None.
-        """
-        result = await self._get_snapshot_result(
-            selected_enclosure_id=selected_enclosure_id,
-            stale_on_busy=True,
-        )
-        if result.cache_state not in {"stale-hit", "trusted-fallback"}:
-            return result.value, None
-        # _get_snapshot_result always prepends a note to a waited fallback,
-        # and a view kept past an incomplete refresh always carries one (#1208).
-        return result.value, result.value.warnings[0]
 
     @staticmethod
     def _retained_snapshot_response(retained: InventorySnapshot, attempt: InventorySnapshot) -> InventorySnapshot:
@@ -3191,9 +3155,16 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
         options = self._canonical_enclosure_options
         discovered_snapshot: InventorySnapshot | None = None
         if options is None:
+            observed_failure = self._failed_discovery
             async with self._wait_for_snapshot_state(self._snapshot_discovery_lock):
                 options = self._canonical_enclosure_options
                 while options is None:
+                    failure = self._failed_discovery
+                    # A force bypasses an old failure, but can join a newer forced attempt.
+                    reuse_failure = failure is not None and (
+                        (not force_source_refresh and utcnow() < failure.expires_at)
+                        or (failure is not observed_failure and (not force_source_refresh or failure.forced))
+                    )
                     generation = self._snapshot_topology_generation
                     if invalidation_fence is not None:
                         # The candidate is fenced from the start of its own build.
@@ -3207,10 +3178,15 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
                         source_publications.clear()
                     detail_token = _snapshot_detail_commits.set(detail_commits)
                     try:
-                        candidate = await self._build_snapshot(
-                            selected_enclosure_id=None,
-                            force_source_refresh=force_source_refresh,
-                        )
+                        if reuse_failure and failure is not None:
+                            # Build this request's offline layout from local mappings, without appliance I/O.
+                            candidate = await self._build_snapshot(
+                                selected_enclosure_id=None, source_bundle=failure.rejected_source,
+                            )
+                        else:
+                            candidate = await self._build_snapshot(
+                                selected_enclosure_id=None, force_source_refresh=force_source_refresh,
+                            )
                     finally:
                         _snapshot_detail_commits.reset(detail_token)
                     if _background_refresh_abandoned():
@@ -3218,15 +3194,25 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
                         raise SnapshotStateBusyError(reason="abandoned")
                     if generation != self._snapshot_topology_generation:
                         continue
+                    if reuse_failure:
+                        self._raise_discovery_failure(candidate, selected_enclosure_id)
                     discovered_snapshot = candidate
                     trusted_topology = self._snapshot_has_trusted_topology(discovered_snapshot)
                     options = {option.id: option for option in discovered_snapshot.enclosures}
                     if not options and not trusted_topology:
-                        # The source could not be read, so there is nothing to
-                        # learn. Show this snapshot (it carries the source error)
-                        # without recording canonical options; the next request
-                        # runs discovery again instead of trusting an empty list.
-                        return SNAPSHOT_NO_ENCLOSURE_KEY, candidate
+                        api = candidate.sources.get("api")
+                        if not (api and api.enabled and not api.ok):
+                            # Optional enrichment can be incomplete despite a successful API read.
+                            return SNAPSHOT_NO_ENCLOSURE_KEY, candidate
+                        # Discard only this attempt's source publication. Correlation
+                        # can overlap a newer source read, which must remain usable.
+                        if (source_publications and self._source_bundle is not None
+                                and self._source_bundle.publication == source_publications[-1]):
+                            self._failed_discovery = FailedDiscovery(
+                                self._source_bundle, self._source_bundle_until, force_source_refresh,
+                            )
+                            self._source_bundle = None
+                        self._raise_discovery_failure(candidate, selected_enclosure_id)
                     self._canonical_enclosure_options = options
                     self._canonical_default_enclosure_id = (
                         discovered_snapshot.selected_enclosure_id
@@ -3249,6 +3235,15 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
             and discovered_snapshot.selected_enclosure_id == selected_enclosure_id
             else None
         )
+
+    def _raise_discovery_failure(self, layout: InventorySnapshot, selected_enclosure_id: str | None) -> NoReturn:
+        if selected_enclosure_id is None:
+            self._export_recoveries.remember(
+                None, (layout, None), resolved_key=SNAPSHOT_NO_ENCLOSURE_KEY,
+                options_sequence=self._canonical_options_request_sequence,
+            )
+        # Do not cache an exception: its traceback retains the caller and failed build.
+        raise InventoryDiscoveryUnavailable(layout)
 
     def _validate_enclosure_selection(self, selected_enclosure_id: str, options: dict[str, EnclosureOption]) -> None:
         if selected_enclosure_id not in options:
@@ -4000,6 +3995,7 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
                 force_refresh=force_refresh,
                 selected_enclosure_id=selected_enclosure_id,
                 allow_stale_cache=not force_refresh,
+                require_discovery=True,
             )
             default_snapshot = snapshot
             if selected_enclosure_id is not None:
@@ -4948,6 +4944,7 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
         invalidate_source_bundle: bool = False,
     ) -> None:
         self._export_recoveries.clear()
+        self._failed_discovery = None
         if cache_keys is None:
             snapshot_keys_to_remove = self._snapshot_state_keys()
             self._canonical_enclosure_options = None
@@ -5226,7 +5223,11 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
 
     async def _prewarm_snapshots(self) -> list[tuple[str | None, list[int]]]:
         """Warm the default and every enclosure's snapshot; return each one's bays."""
-        snapshot = await self.get_snapshot(force_refresh=True)
+        try:
+            snapshot = await self.get_snapshot(force_refresh=True, require_discovery=True)
+        except InventoryDiscoveryUnavailable:
+            # Nothing to warm here; continue prewarming the other systems.
+            return []
         enclosure_ids: list[str | None] = [None]
         seen_enclosures: set[str] = set()
         for enclosure in snapshot.enclosures:
@@ -5332,6 +5333,7 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
                 sg_cache_generation=self._sg_ses_device_cache_generation,
             )
             self._source_bundle = bundle
+            self._failed_discovery = None
             self._background_refresh_abandoned_at = None
             self._source_bundle_until = utcnow() + timedelta(
                 seconds=max(0, int(self.settings.app.source_bundle_cache_ttl_seconds))

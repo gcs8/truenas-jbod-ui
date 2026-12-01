@@ -11,6 +11,7 @@ code, a timeout, an exception class name). The raw text stays in the logs.
 from __future__ import annotations
 
 import errno
+import json
 import re
 
 MAX_DIAGNOSTIC_SUMMARY_CHARS = 160
@@ -117,6 +118,9 @@ class HistorySourceError(RuntimeError):
     ) -> None:
         super().__init__(message)
         self.kind = kind
+        # Only a recognized root-inventory rejection carries a configured registry.
+        self.unavailable_system: str | None = None
+        self.other_systems: list[dict[str, str]] = []
         # The HTTP status of a rejected request, so callers can tell a route
         # the main UI does not have (404/405) from a real failure.
         self.status_code = status_code
@@ -150,6 +154,31 @@ class HistorySourceError(RuntimeError):
             detail=f"HTTP {int(status_code)}",
             status_code=int(status_code),
         )
+
+    def read_unavailable_registry(self, body: str) -> None:
+        if self.status_code != 503 or self.kind != "source_rejected":
+            return
+        try:
+            payload = json.loads(body)
+        except (ValueError, RecursionError):
+            return
+        if (not isinstance(payload, dict) or payload.get("ok") is not False
+                or payload.get("error") != "inventory_discovery_unavailable"):
+            return
+        selected = payload.get("selected_system_id")
+        systems = payload.get("systems")
+        if not isinstance(selected, str) or not selected or not isinstance(systems, list):
+            return
+        ids: dict[str, None] = {}
+        for item in systems:
+            key = item.get("id") if isinstance(item, dict) else None
+            if not isinstance(key, str) or not key or key.strip() != key or key in ids:
+                return
+            ids[key] = None
+        if selected not in ids:
+            return
+        self.unavailable_system = selected
+        self.other_systems = [{"id": key} for key in ids if key != selected]
 
     @classmethod
     def bad_payload(cls, message: str) -> "HistorySourceError":

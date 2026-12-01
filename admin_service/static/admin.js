@@ -106,6 +106,8 @@
     haNodesLoading: false,
     orphanedHistory: [],
     orphanedHistoryLoading: false,
+    orphanedHistoryCounting: false,
+    orphanedHistoryRetry: null,
     orphanedHistoryPromise: null,
     orphanedHistoryQueued: null,
     selectedHistoryAdoptSourceId: "",
@@ -1387,7 +1389,9 @@
 
     if (sourceSelect) {
       sourceSelect.innerHTML = "";
-      if (!orphanedSystems.length) {
+      if (state.orphanedHistoryCounting) {
+        sourceSelect.innerHTML = '<option value="">Counting removed-system history...</option>';
+      } else if (!orphanedSystems.length) {
         sourceSelect.innerHTML = state.orphanedHistoryError
           ? '<option value="">History scan unavailable</option>'
           : '<option value="">No removed-system history found</option>';
@@ -1405,7 +1409,7 @@
         }).join("");
         sourceSelect.value = currentSourceId;
       }
-      sourceSelect.disabled = state.orphanedHistoryLoading || Boolean(state.historyAdoptPending) || !orphanedSystems.length;
+      sourceSelect.disabled = state.orphanedHistoryCounting || state.orphanedHistoryLoading || Boolean(state.historyAdoptPending) || !orphanedSystems.length;
     }
 
     if (targetSelect) {
@@ -1428,7 +1432,7 @@
     }
 
     if (adoptButton) {
-      adoptButton.disabled = state.orphanedHistoryLoading || Boolean(state.historyAdoptPending)
+      adoptButton.disabled = state.orphanedHistoryCounting || state.orphanedHistoryLoading || Boolean(state.historyAdoptPending)
         || Boolean(state.orphanedHistoryError) || !orphanedSystems.length || !savedSystems.length;
     }
   }
@@ -7548,7 +7552,7 @@
       elements.historyPurgeOrphanedResult.textContent = "Scanning for orphaned history rows...";
     }
     try {
-      const preview = await fetchJson("/api/admin/history/orphaned", { timeoutMs: HISTORY_MAINTENANCE_TIMEOUT_MS });
+      const preview = await fetchJson("/api/admin/history/orphaned?wait_for_preview=true", { timeoutMs: HISTORY_MAINTENANCE_TIMEOUT_MS });
       if (!Array.isArray(preview.orphaned_systems) || !preview.purge_preview_token) {
         throw new Error("History preview is unavailable. Retry before purging.");
       }
@@ -7593,7 +7597,7 @@
     } finally {
       state.historyPurgePending = false;
       if (elements.historyPurgeOrphanedButton) {
-        elements.historyPurgeOrphanedButton.disabled = emptyPreview || Boolean(state.sessionStopped);
+        elements.historyPurgeOrphanedButton.disabled = emptyPreview || Boolean(state.orphanedHistoryCounting) || Boolean(state.sessionStopped);
       }
     }
   }
@@ -7628,15 +7632,29 @@
   }
 
   async function runOrphanedHistoryScan({ quiet = false, render = true } = {}) {
+    clearTimeout(state.orphanedHistoryRetry);
+    state.orphanedHistoryRetry = null;
     state.orphanedHistoryLoading = true;
     if (elements.historyAdoptButton) {
       elements.historyAdoptButton.disabled = true;
     }
-    if (elements.historyAdoptResult) {
+    if (elements.historyAdoptResult && !state.orphanedHistoryCounting) {
       elements.historyAdoptResult.textContent = "Scanning for removed-system history that can be adopted...";
     }
     try {
       const payload = await fetchJson("/api/admin/history/orphaned", { timeoutMs: HISTORY_MAINTENANCE_TIMEOUT_MS });
+      if (payload.status === "counting") {
+        state.orphanedHistoryCounting = true;
+        if (elements.historyAdoptResult) {
+          elements.historyAdoptResult.textContent = `Still counting removed-system history (${payload.elapsed_seconds}s elapsed). You can keep using Admin.`;
+        }
+        if (elements.historyPurgeOrphanedButton) elements.historyPurgeOrphanedButton.disabled = true;
+        state.orphanedHistoryRetry = setTimeout(() => {
+          if (!state.sessionStopped) return loadOrphanedHistory({ quiet: true, render });
+        }, 5000);
+        return;
+      }
+      state.orphanedHistoryCounting = false;
       if (!Array.isArray(payload.orphaned_systems)) throw new Error("Invalid history source response. Retry the scan.");
       state.orphanedHistory = payload.orphaned_systems;
       state.orphanedHistoryError = false;
@@ -7652,6 +7670,7 @@
         renderHistoryMaintenance();
       }
     } catch (error) {
+      state.orphanedHistoryCounting = false;
       state.orphanedHistoryError = true;
       if (elements.historyAdoptResult) {
         elements.historyAdoptResult.textContent = `Unable to inspect removed-system history: ${error.message || error}`;

@@ -1853,7 +1853,7 @@ class ReadsDuringARunningRefreshTests(RefreshDeadlineTests):
                 options = {"packaging": "html"}
                 route_support.SNAPSHOT_EXPORT_SOURCE_CACHE.clear()
                 with (patch.object(app_routes, "get_snapshot_export_service", return_value=exporter),
-                      patch.object(service, "get_slot_smart_summaries", return_value=[]) as smart,
+                      patch.object(service, "get_slot_smart_summaries", wraps=service.get_slot_smart_summaries) as smart,
                       patch.object(exporter, "estimate_enclosure_snapshot_export",
                                    wraps=exporter.estimate_enclosure_snapshot_export) as estimate,
                       patch.object(exporter, "build_enclosure_snapshot_export",

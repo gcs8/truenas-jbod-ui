@@ -2395,51 +2395,44 @@ class HistoryCollector:
         self._scope_enumeration_complete = not cached_root_only
         self._unreadable_scopes = []
         root_started = time.perf_counter()
-        root_snapshot = await self._fetch_inventory(force=force_inventory)
+        root_snapshot = None
+        try:
+            root_snapshot = await self._fetch_inventory(force=force_inventory)
+        except HistorySourceError as exc:
+            if cached_root_only or exc.unavailable_system is None:
+                raise
+            system_id = exc.unavailable_system
+            self._scope_enumeration_complete = False
+            self._clear_pending_topology_changes_for_system(system_id)
+            self._unreadable_scopes.append(self._skip_entry("inventory_unavailable", system_id=system_id))
+            systems = exc.other_systems
+        else:
+            systems = root_snapshot.get("systems") or [{
+                "id": root_snapshot.get("selected_system_id") or "default",
+                "label": root_snapshot.get("selected_system_label"),
+            }]
         self._record_collection_stage(
             "inventory.root",
             time.perf_counter() - root_started,
             inventory_forced=force_inventory,
             cached_root_only=cached_root_only,
         )
-        systems = root_snapshot.get("systems") or []
-        if not systems:
-            systems = [
-                {
-                    "id": root_snapshot.get("selected_system_id") or "default",
-                    "label": root_snapshot.get("selected_system_label"),
-                }
-            ]
-
         scopes: list[ScopeSnapshot] = []
         seen: set[tuple[str, str | None]] = set()
         if cached_root_only:
+            assert root_snapshot is not None  # A failed root-only read propagated above.
             root_system_id = normalize_text(root_snapshot.get("selected_system_id"))
             if not root_system_id and systems:
                 root_system_id = normalize_text(systems[0].get("id"))
             root_system_id = root_system_id or "default"
             selected_enclosure_id = normalize_text(root_snapshot.get("selected_enclosure_id"))
             root_enclosure_label = normalize_text(root_snapshot.get("selected_enclosure_label"))
-            if selected_enclosure_id:
-                scopes.append(
-                    ScopeSnapshot(
-                        system_id=root_system_id,
-                        system_label=normalize_text(root_snapshot.get("selected_system_label")),
-                        enclosure_id=selected_enclosure_id,
-                        enclosure_label=root_enclosure_label,
-                        snapshot=root_snapshot,
-                    )
-                )
-            else:
-                scopes.append(
-                    ScopeSnapshot(
-                        system_id=root_system_id,
-                        system_label=normalize_text(root_snapshot.get("selected_system_label")),
-                        enclosure_id=None,
-                        enclosure_label=None,
-                        snapshot=root_snapshot,
-                    )
-                )
+            scopes.append(ScopeSnapshot(
+                system_id=root_system_id, system_label=normalize_text(root_snapshot.get("selected_system_label")),
+                enclosure_id=selected_enclosure_id,
+                enclosure_label=root_enclosure_label if selected_enclosure_id else None,
+                snapshot=root_snapshot,
+            ))
             self._record_collection_stage(
                 "inventory.cached_root_scope",
                 0.0,
@@ -2957,11 +2950,14 @@ class HistoryCollector:
                 payload = json.load(response)
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")
-            raise HistorySourceError.rejected(
+            failure = HistorySourceError.rejected(
                 f"{method} {url} failed with HTTP {exc.code}: {detail}",
                 status_code=exc.code,
                 retry_after=exc.headers.get("Retry-After") if method == "GET" and path == "/api/inventory" else None,
-            ) from exc
+            )
+            if method == "GET" and path == "/api/inventory" and not (params.get("system_id") or params.get("enclosure_id")):
+                failure.read_unavailable_registry(detail)
+            raise failure from exc
         except urllib.error.URLError as exc:
             raise HistorySourceError.unreachable(f"{method} {url} failed: {exc.reason}") from exc
         except TimeoutError as exc:

@@ -225,6 +225,9 @@ def lifecycle_probe(directory, schedule):
 
     def inventory_gate(ports):
         if schedule == "legacy" and generation == target:
+            # A previous failed read no longer poisons a recovered source. Keep
+            # the source unavailable to exercise the real failed-clear guard.
+            stop_source()
             return
         real_inventory_gate(ports)
 
@@ -254,6 +257,16 @@ def lifecycle_probe(directory, schedule):
                                     image="sha256:" + "a" * 64, ports=ports, source_commit="b" * 40)
             except RuntimeError as exc:
                 error = str(exc)
+            if schedule == "legacy" and generation == target and error is not None:
+                # Page readiness now refuses before DELETE. Independently replay the
+                # saved clear revision to keep the offline write guard under test.
+                saved = next(r for r in requests if r["method"] == "POST" and r["status"] == 200
+                             and r["path"] == "/api/slots/0/mapping")
+                slot = next(s for s in saved["body"]["snapshot"]["slots"] if s["slot"] == 0)
+                query = urllib.parse.parse_qsl(saved["query"]) + [("expected_revision", slot["mapping_clear_revision"])]
+                origin = os.environ["APP_PUBLIC_ORIGIN"]
+                request(f"{origin}{saved['path']}?{urllib.parse.urlencode(query)}", method="DELETE",
+                        authenticated=True, origin=origin, actor="negative-control")
         path = root / "data/slot_mappings.json"
         return {"error": error, "events": events, "requests": requests, "history": history,
                 "store": json.loads(path.read_bytes()) if path.exists() else None}
@@ -277,18 +290,23 @@ class ComposeRuntimeReadinessIntegrationTests(unittest.TestCase):
     def test_cold_history_cache_is_replaced_by_forced_inventory_before_clear(self):
         observed = self.run_probe("cached")
         self.assertIsNone(observed["error"], observed["error"])
-        self.assertIn({"generation": 2, "result": "HistorySourceError", "kind": "source_error_reply",
-                       "stage": "scope_enumeration"}, observed["history"])
+        self.assertIn({"generation": 2, "result": "HistorySourceError", "kind": "source_rejected",
+                       "stage": "inventory_read"}, observed["history"])
         cold = next(r for r in observed["requests"] if r["generation"] == 2 and r["actor"] == "history")
-        self.assertIs(cold["body"]["sources"]["api"]["ok"], False)
-        self.assertIsNone(cold["body"]["selected_enclosure_id"])
+        self.assertEqual(cold["status"], 503)
+        self.assertEqual(cold["body"]["error"], "inventory_discovery_unavailable")
+        self.assertNotIn("enclosures", cold["body"])
         self.assertEqual([r["status"] for r in observed["requests"] if r["method"] == "DELETE"], [200])
         self.assertEqual(observed["store"]["slot_mappings"], {})
 
     def test_legacy_readiness_leaves_real_503_and_saved_mapping_unchanged(self):
         observed = self.run_probe("legacy")
         self.assertIn("expected 200, got 503", observed["error"])
-        clear = next(r for r in observed["requests"] if r["method"] == "DELETE")
+        self.assertTrue(any(r["actor"] == "matrix" and r["generation"] == 2 and r["method"] == "GET"
+                            and r["path"] in {"", "/"} and r["status"] == 503 for r in observed["requests"]))
+        self.assertFalse(any(r["actor"] == "matrix" and r["method"] == "DELETE" for r in observed["requests"]))
+        clear = next(r for r in observed["requests"] if r["method"] == "DELETE" and r["actor"] == "negative-control")
+        self.assertEqual(clear["status"], 503)
         self.assertEqual(clear["body"], {"ok": False, "detail": "Unable to resolve selected enclosure layout."})
         self.assertEqual(len(observed["store"]["slot_mappings"]), 1)
         self.assertEqual(next(iter(observed["store"]["slot_mappings"].values()))["notes"], "Matrix ui-history")
@@ -306,7 +324,7 @@ class ComposeRuntimeReadinessIntegrationTests(unittest.TestCase):
                     key: observed[key] for key in ("error", "events", "history")}, indent=2))
                 self.assertEqual(observed["store"]["slot_mappings"], {})
                 mutations = [r for r in observed["requests"] if r["path"] == "/api/slots/0/mapping"]
-                self.assertEqual([r["status"] for r in mutations], [409, 200, 200])
+                self.assertEqual([r["status"] for r in mutations], [409, 409, 200, 200])
                 self.assertEqual(observed["history"], [{"generation": n, "result": "ok"} for n in range(3)])
                 for generation in range(3):
                     events = [name for number, name in observed["events"] if number == generation]

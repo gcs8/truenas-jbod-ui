@@ -4,6 +4,7 @@ import asyncio
 import json
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -27,7 +28,9 @@ from app.models.domain import (
     SystemOption,
 )
 from app.services.inventory_registry import InventoryRegistry, SystemNotConfiguredError
+from app.services.quantastor_api import QuantastorRESTClient
 from app.services.truenas_ws import TrueNASRawData, TrueNASWebsocketClient
+from tests.test_background_refresh_busy_routes import call_app
 
 
 UNKNOWN_SYSTEM_ID = "retired-nas"
@@ -157,6 +160,192 @@ class CorruptCacheRouteTests(unittest.TestCase):
                         fetch.assert_not_awaited()
                         self.assertEqual(payload["cache_state"], "empty")
                     self.assertEqual(cache.read_bytes(), original)
+
+
+class ColdDiscoveryRouteTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        root = Path(directory)
+        system = SystemConfig(id="pair", truenas=TrueNASConfig(platform="quantastor"))
+        self.settings = Settings(systems=[system], default_system_id=system.id, paths=PathConfig(
+            mapping_file=str(root / "mappings.json"), sas_fabric_alias_file=str(root / "aliases.json"),
+            slot_detail_cache_file=str(root / "details.json"), profile_file=str(root / "profiles.yaml"),
+        ))
+        registry = InventoryRegistry(self.settings)
+        self.service = registry.get_service(None)
+        self.fail_endpoint = "storageSystemEnum"
+        self.reads = 0
+
+        def rows(client, endpoint, params):
+            if endpoint == "storageSystemEnum":
+                self.reads += 1
+                if endpoint != self.fail_endpoint:
+                    return [{"id": key, "name": key} for key in ("left", "right")]
+            if endpoint == "physicalDiskEnum":
+                return [{"id": "disk", "storageSystemId": "left"}]
+            if endpoint == "storagePoolDeviceEnum" and endpoint != self.fail_endpoint:
+                return [{"id": "member", "storageSystemId": "left"}]
+            return []
+
+        self.enterContext(patch.object(QuantastorRESTClient, "_request_json", rows))
+        self.enterContext(patch.object(app_routes, "get_inventory_registry", return_value=registry))
+        self.enterContext(patch.object(app_routes, "get_settings", return_value=self.settings))
+        self.enterContext(patch.object(app_routes, "runtime_warnings_for", return_value=[]))
+        self.enterContext(patch.object(app_routes, "resolve_admin_launch_url", return_value=None))
+        self.enterContext(patch.object(admin_routes, "reload_app_settings", return_value=self.settings))
+
+    async def test_failed_discovery_returns_unavailable_instead_of_zero_enclosures(self):
+        reason = "Quantastor API returned an unusable response."
+        for app, path, query in (
+            (app_main.app, "/api/inventory", ""),
+            (app_main.app, "/api/inventory", "enclosure_id=left"),
+            (app_main.app, "/api/inventory", "retention_scope=system"),
+            (admin_main.app, "/api/admin/storage-views/live-enclosures", ""),
+        ):
+            with self.subTest(path=path, query=query):
+                status, _, body = await call_app(app, "GET", path, query=query)
+                self.assertEqual(status, 503)
+                reply = json.loads(body)
+                self.assertIn(reason, reply["detail"])
+                self.assertNotIn("enclosures", reply)
+
+    async def test_pages_show_the_failed_source_instead_of_an_empty_picker(self):
+        self.settings.systems.append(SystemConfig(id="alternate", label="Alternate"))
+        for path in ("/", "/sas-fabric"):
+            with self.subTest(path=path):
+                status, headers, body = await call_app(app_main.app, "GET", path)
+                self.assertEqual(status, 503)
+                self.assertIn("text/html", headers["content-type"])
+                self.assertIn(b"Quantastor API returned an unusable response.", body)
+                self.assertNotIn(b"No enclosures found", body)
+                self.assertIn(b'href="">Retry inventory</a>', body)
+                self.assertIn(b'href="?system_id=alternate">Open Alternate</a>', body)
+                self.assertNotIn(b'href="?system_id=pair"', body)
+
+    async def test_ordinary_read_recollects_immediately_after_failed_prewarm(self):
+        self.settings.app.source_bundle_cache_ttl_seconds = 0
+        await self.service.prewarm_cache()
+        self.fail_endpoint = None
+        status, _, body = await call_app(app_main.app, "GET", "/api/inventory")
+        self.assertEqual(status, 200)
+        self.assertEqual({e["id"] for e in json.loads(body)["enclosures"]}, {"left", "right"})
+        self.assertEqual(self.reads, 2)
+
+    async def test_root_failure_names_configured_systems_without_publishing_inventory(self):
+        self.settings.systems.append(SystemConfig(id="alternate", label="Alternate"))
+        status, _, body = await call_app(app_main.app, "GET", "/api/inventory")
+        self.assertEqual(status, 503)
+        payload = json.loads(body)
+        self.assertEqual(payload["error"], "inventory_discovery_unavailable")
+        self.assertEqual(payload["selected_system_id"], "pair")
+        self.assertEqual([option["id"] for option in payload.get("systems", [])], ["pair", "alternate"])
+        self.assertNotIn("enclosures", payload)
+        self.assertNotIn("slots", payload)
+
+    async def test_failed_reads_reuse_one_attempt_per_source_window(self):
+        now = datetime.now(timezone.utc)
+        ttl = 17
+        self.settings.app.source_bundle_cache_ttl_seconds = ttl
+        with patch("app.services.inventory.utcnow", side_effect=lambda: now):
+            for elapsed, expected_reads in ((0, 1), (0, 1), (ttl - 1, 1), (1, 2), (0, 2)):
+                now += timedelta(seconds=elapsed)
+                status, _, body = await call_app(app_main.app, "GET", "/api/inventory")
+                self.assertEqual(status, 503)
+                self.assertEqual(json.loads(body)["error"], "inventory_discovery_unavailable")
+                self.assertEqual(self.reads, expected_reads)
+                self.assertIsNone(self.service.peek_cached_snapshot())
+            self.fail_endpoint = None
+            now += timedelta(seconds=ttl)
+            status, _, body = await call_app(app_main.app, "GET", "/api/inventory")
+            self.assertEqual(status, 200)
+            self.assertEqual({e["id"] for e in json.loads(body)["enclosures"]}, {"left", "right"})
+            self.assertEqual(self.reads, 3)
+
+    async def test_concurrent_failed_discovery_shares_one_appliance_read(self):
+        await self._assert_failed_readers_share_one_attempt(query="")
+
+    async def test_concurrent_forced_readers_join_a_running_forced_attempt(self):
+        await self._assert_failed_readers_share_one_attempt(query="force=true")
+
+    async def _assert_failed_readers_share_one_attempt(self, query):
+        arrived = asyncio.Event()
+        readers = 0
+
+        class DiscoveryLock(asyncio.Lock):
+            async def acquire(lock):
+                nonlocal readers
+                readers += 1
+                if readers == 5:
+                    arrived.set()
+                return await super().acquire()
+
+        collect = self.service._collect_inventory_source_bundle
+        collecting = asyncio.Event()
+
+        async def collect_after_all_arrive():
+            collecting.set()
+            await asyncio.wait_for(arrived.wait(), timeout=5)
+            return await collect()
+
+        async def read_inventory(index):
+            if index:
+                await asyncio.wait_for(collecting.wait(), timeout=5)
+            return await call_app(app_main.app, "GET", "/api/inventory", query=query)
+
+        with (patch.object(self.service, "_snapshot_discovery_lock", DiscoveryLock()),
+              patch.object(self.service, "_collect_inventory_source_bundle", collect_after_all_arrive)):
+            replies = await asyncio.gather(*(read_inventory(index) for index in range(5)))
+        for status, _, body in replies:
+            self.assertEqual(status, 503)
+            self.assertEqual(json.loads(body)["error"], "inventory_discovery_unavailable")
+        self.assertEqual(self.reads, 1)
+        self.fail_endpoint = None
+        status, _, body = await call_app(app_main.app, "GET", "/api/inventory", query="force=true")
+        self.assertEqual(status, 200)
+        self.assertEqual({e["id"] for e in json.loads(body)["enclosures"]}, {"left", "right"})
+        self.assertEqual(self.reads, 2)
+
+    async def test_older_failed_discovery_leaves_newer_source_publication_usable(self):
+        built, release = asyncio.Event(), asyncio.Event()
+        build = self.service._build_snapshot
+
+        async def hold_failed_candidate(*args, **kwargs):
+            candidate = await build(*args, **kwargs)
+            built.set()
+            await release.wait()
+            return candidate
+
+        with patch.object(self.service, "_build_snapshot", hold_failed_candidate):
+            failing = asyncio.create_task(call_app(app_main.app, "GET", "/api/inventory"))
+            try:
+                await asyncio.wait_for(built.wait(), timeout=5)
+                self.fail_endpoint = None
+                newer = await self.service._get_inventory_source_bundle(force_refresh=True)
+            finally:
+                release.set()
+                status, _, body = await failing
+        self.assertEqual(status, 503)
+        self.assertEqual(json.loads(body)["selected_system_id"], "pair")
+        self.assertIs(self.service._source_bundle, newer)
+        status, _, body = await call_app(app_main.app, "GET", "/api/inventory")
+        self.assertEqual(status, 200)
+        self.assertEqual({e["id"] for e in json.loads(body)["enclosures"]}, {"left", "right"})
+        self.assertEqual(self.reads, 2)
+
+    async def test_failed_first_read_is_not_the_cached_inventory(self):
+        await call_app(app_main.app, "GET", "/api/inventory")
+        self.assertIsNone(self.service._source_bundle)
+        self.assertIsNone(self.service.peek_cached_snapshot())
+        self.assertIsNone(self.service._canonical_enclosure_options)
+
+    async def test_optional_missing_topology_keeps_discovered_enclosures(self):
+        self.fail_endpoint = "storagePoolDeviceEnum"
+        status, _, body = await call_app(app_main.app, "GET", "/api/inventory")
+        self.assertEqual(status, 200)
+        payload = json.loads(body)
+        self.assertTrue(payload["sources"]["api"]["ok"])
+        self.assertFalse(payload["platform_context"]["topology_complete"])
+        self.assertEqual({e["id"] for e in payload["enclosures"]}, {"left", "right"})
 
 
 class InventoryRegistrySelectionTests(unittest.TestCase):

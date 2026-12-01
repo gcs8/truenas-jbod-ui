@@ -36,8 +36,12 @@ COPY scripts/query_segmented_history.py /app/scripts/query_segmented_history.py
 COPY scripts/seal_history_segment.py /app/scripts/seal_history_segment.py
 COPY config/config.example.yaml /app/config/config.example.yaml
 
+# The scheduler can run as a different UID with no DAC override. Normalize only
+# shipped files, not runtime state, secrets, or the deployment's fence mount.
 RUN groupadd --gid "$APP_GID" app \
     && useradd --uid "$APP_UID" --gid app --no-create-home --shell /usr/sbin/nologin app \
+    && chmod -R u=rwX,go=rX app admin_service history_service scripts \
+        config/config.example.yaml requirements.txt requirements.lock \
     && mkdir -p /app/config /app/data /app/history /app/logs /run/ssh \
     && chown -R app:app /app /run/ssh
 

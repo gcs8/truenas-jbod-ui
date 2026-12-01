@@ -859,7 +859,17 @@ jobs:
           set -euo pipefail
           docker run -d --name upgrade-smoke-registry -p 127.0.0.1:5000:5000 \
             registry:2@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
-          docker build --build-arg SOURCE_COMMIT="$GITHUB_SHA" -t "$CANDIDATE_IMAGE" .
+          # Build once, from an owner-only checkout rather than the runner's usual 022.
+          context=$(mktemp -d "$RUNNER_TEMP/build-context.XXXXXX")
+          trap 'rm -rf -- "$context"' EXIT
+          (umask 077; git checkout-index --all --prefix="$context/")
+          test "$(stat -c %a "$context/app/writer_fence.py")" = 600
+          test "$(stat -c %a "$context/app/services")" = 700
+          docker build --build-arg SOURCE_COMMIT="$GITHUB_SHA" -t "$CANDIDATE_IMAGE" "$context"
+          # Start through the real entrypoint as neither the image owner nor its group.
+          docker run --rm --network none --read-only --cap-drop ALL --user 65534:65534 \
+            "$CANDIDATE_IMAGE" find app admin_service history_service scripts \
+              config/config.example.yaml requirements.txt requirements.lock -type f -exec cat '{}' + >/dev/null
           docker push "$CANDIDATE_IMAGE"
           docker image rm "$CANDIDATE_IMAGE"
 

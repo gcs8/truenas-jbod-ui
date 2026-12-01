@@ -157,17 +157,17 @@ def probe(mode, directory):
 
         error = None
         with (
-            # The original smoke fixture predates the dedicated unread pair.
-            # Keep its direct real-bay refusal control, not a success-cycle claim.
-            patch.object(matrix, "_verify_unread_mapping") if mode == "unread" else contextlib.nullcontext(),
             patch.object(matrix, "_request", side_effect=asgi_request),
             patch.object(matrix, "_restart_ui", side_effect=restart),
             patch.object(matrix, "_read_app_owned_json", side_effect=lambda p: json.loads(p.read_bytes())),
             patch.object(matrix, "_read_app_owned_metadata", side_effect=lambda p: (os.getuid(), os.getgid(), p.stat().st_mode, p.stat().st_size)),
         ):
             try:
-                matrix._verify_mapping_cycle(root, matrix.VARIANTS[0], matrix.Ports(19080, 19081, 19082), (),
-                                             expected_owner=(os.getuid(), os.getgid()))
+                if mode == "unread":
+                    matrix._verify_unread_mapping(os.environ["APP_PUBLIC_ORIGIN"], system_id=settings.default_system_id)
+                else:
+                    matrix._verify_mapping_cycle(root, matrix.VARIANTS[0], matrix.Ports(19080, 19081, 19082), (),
+                                                 expected_owner=(os.getuid(), os.getgid()))
             except RuntimeError as exc:
                 error = str(exc)
             if mode == "unread":
@@ -189,15 +189,18 @@ class ComposeRuntimeOccupancyTests(unittest.TestCase):
 
     def test_smoke_fixture_matrix_request_refuses_unread_bay_without_mutation(self):
         result = self.run_probe("unread")
-        post = next(item for item in result["requests"] if item["method"] == "POST")
+        self.assertIsNone(result["error"], result["error"])
+        probe, post = [item for item in result["requests"] if item["method"] == "POST"]
+        self.assertEqual(probe["body"]["current_revision"], post["payload"]["expected_revision"])
         self.assertEqual(post["status"], 409)
         self.assertEqual(post["body"]["error"], "mapping_disk_unverifiable")
         self.assertEqual(post["body"]["current_revision"], post["payload"]["expected_revision"])
-        self.assertEqual(post["payload"]["notes"], "Matrix ui-only")
+        self.assertEqual(post["payload"]["notes"], "Unread source must refuse")
         self.assertIs(post["payload"]["clear_identify_after_save"], False)
-        self.assertEqual(result["snapshots"][0]["slots"][0]["mapping_revision"],
-                         result["snapshots"][-1]["slots"][0]["mapping_revision"])
-        self.assertIs(result["snapshots"][0]["slots"][0]["presence_known"], False)
+        self.assertTrue(result["snapshots"])
+        for snapshot in result["snapshots"]:
+            self.assertEqual(snapshot["error"], "inventory_discovery_unavailable")
+            self.assertNotIn("slots", snapshot)
         self.assertIsNone(result["store"])
         self.assertEqual(result["restarts"], [])
 
@@ -207,7 +210,7 @@ class ComposeRuntimeOccupancyTests(unittest.TestCase):
         self.assertEqual(result["snapshots"][0]["slots"][0]["state"], "empty")
         self.assertIsNot(result["snapshots"][0]["slots"][0].get("presence_known"), False)
         mutations = [item for item in result["requests"] if item["method"] in {"POST", "DELETE"}]
-        self.assertEqual([item["status"] for item in mutations], [409, 200, 200])
+        self.assertEqual([item["status"] for item in mutations], [409, 409, 200, 200])
         self.assertEqual(mutations[0]["body"]["error"], "mapping_disk_unverifiable")
         self.assertEqual(len(result["restarts"]), 1)
         mapping = next(iter(result["restarts"][0]["slot_mappings"].values()))

@@ -7,6 +7,7 @@ import secrets
 import sys
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -127,54 +128,80 @@ from app.services.tls_context import host_uses_tls  # noqa: F401  (kept importab
 HISTORY_SCAN_CONCURRENCY = 2
 
 
-class HistorySummaryScans:
-    """One shared history-summary scan per history generation.
+# Give a warm list one round trip. A slow scan is collected by later GETs.
+HISTORY_LIST_WAIT_SECONDS = 0.5
+HISTORY_LIST_RESULT_SECONDS = 60
 
-    On production-sized history a scan takes minutes and cannot be cancelled
-    once it is in a worker thread, so every page load starting its own scan
-    filled the default executor and stalled unrelated admin requests. Callers
-    join the scan in flight; a history change bumps the generation so later
-    callers never join a scan that may predate it. Results are not kept after a
-    scan finishes, so purge proofs are always taken from a scan that started
-    after the last change.
-    """
+
+@dataclass
+class _SummaryScan:
+    task: asyncio.Task[list[dict[str, Any]]]
+    started: float
+    deferred: bool = False
+    finished: float | None = None
+
+
+class HistorySummaryScans:
+    """Share running scans. Only the passive listing can reuse a deferred result."""
 
     def __init__(self, concurrency: int = HISTORY_SCAN_CONCURRENCY) -> None:
         self.concurrency = concurrency
-        self.generation = 0
         self._loop: asyncio.AbstractEventLoop | None = None
-        self._inflight: tuple[int, asyncio.Task[list[dict[str, Any]]]] | None = None
+        self._current: _SummaryScan | None = None
         self._limit: asyncio.Semaphore | None = None
 
     def history_changed(self) -> None:
-        self.generation += 1
+        # An old worker can finish, but cannot publish into the new generation.
+        self._current = None
 
-    async def scan(self) -> list[dict[str, Any]]:
+    def _acquire(self, *, listing: bool = False) -> _SummaryScan:
         loop = asyncio.get_running_loop()
         if self._loop is not loop:
-            self._loop, self._inflight = loop, None
+            self._loop, self._current = loop, None
             self._limit = asyncio.Semaphore(self.concurrency)
-        inflight = self._inflight
-        if inflight is None or inflight[0] != self.generation or inflight[1].done():
-            history_store = get_history_store()
-            limit = self._limit
+        current = self._current
+        if current is not None:
+            if not current.task.done():
+                return current
+            if listing and current.deferred and (
+                current.finished is None or loop.time() - current.finished < HISTORY_LIST_RESULT_SECONDS
+            ):
+                return current
+        limit = self._limit
+        assert limit is not None
 
-            async def run_scan() -> list[dict[str, Any]]:
-                async with limit:
-                    return await asyncio.to_thread(history_store.list_history_system_summaries)
+        async def run_scan() -> list[dict[str, Any]]:
+            async with limit:
+                return await asyncio.to_thread(lambda: get_history_store().list_history_system_summaries())
 
-            entry = (self.generation, loop.create_task(run_scan()))
-            self._inflight = inflight = entry
+        entry = _SummaryScan(loop.create_task(run_scan()), loop.time())
+        self._current = entry
 
-            def clear(done: asyncio.Task[Any]) -> None:
-                if self._inflight is entry:
-                    self._inflight = None
-                if not done.cancelled():
-                    done.exception()  # retrieved so a failure with no waiter is not logged as unhandled
+        def finished(done: asyncio.Task[Any]) -> None:
+            entry.finished = loop.time()
+            if not done.cancelled():
+                done.exception()  # retrieved even if every waiter disconnected
 
-            entry[1].add_done_callback(clear)
-        # A waiter that goes away must not cancel the scan other callers share.
-        return list(await asyncio.shield(inflight[1]))
+        entry.task.add_done_callback(finished)
+        return entry
+
+    async def scan(self) -> list[dict[str, Any]]:
+        # Explicit previews and adoption never use a completed listing result.
+        return list(await asyncio.shield(self._acquire().task))
+
+    async def list_or_progress(self) -> tuple[list[dict[str, Any]] | None, int]:
+        entry = self._acquire(listing=True)
+        if not entry.deferred and not entry.task.done():
+            # wait() does not cancel the worker at timeout or on disconnect.
+            await asyncio.wait([entry.task], timeout=HISTORY_LIST_WAIT_SECONDS)
+        if entry is not self._current:
+            return None, 0  # a mutation invalidated this scan while the request waited
+        if not entry.task.done():
+            entry.deferred = True
+            return None, int(asyncio.get_running_loop().time() - entry.started)
+        if entry.task.exception() is not None and self._current is entry:
+            self._current = None  # report a deferred failure once, then allow retry
+        return entry.task.result(), 0
 
 
 def build_router(admin_settings: Any) -> APIRouter:
@@ -1061,11 +1088,20 @@ def build_router(admin_settings: Any) -> APIRouter:
         )
 
     @router.get("/api/admin/history/orphaned")
-    async def list_orphaned_history() -> JSONResponse:
+    async def list_orphaned_history(wait_for_preview: bool = False) -> JSONResponse:
         settings = reload_app_settings()
         valid_system_ids = [system.id for system in settings.systems]
         try:
-            orphaned_systems = without_system_ids(await scan_history_summaries(), valid_system_ids)
+            if wait_for_preview:
+                summaries = await scan_history_summaries()
+            else:
+                summaries, elapsed = await summary_scans.list_or_progress()
+                if summaries is None:
+                    return JSONResponse(
+                        {"status": "counting", "elapsed_seconds": elapsed}, status_code=202,
+                        headers={"Retry-After": "5", "Cache-Control": "no-store"},
+                    )
+            orphaned_systems = without_system_ids(summaries, valid_system_ids)
         except Exception as exc:  # noqa: BLE001 - surface maintenance failures directly in admin.
             logger.exception("Unable to inspect orphaned history")
             raise HTTPException(status_code=500, detail="Unable to inspect orphaned history; see admin logs.") from exc
@@ -1084,7 +1120,8 @@ def build_router(admin_settings: Any) -> APIRouter:
                 "orphaned_systems": orphaned_systems,
                 "valid_system_ids": valid_system_ids,
                 "purge_preview_token": token,
-            }
+            },
+            headers={"Cache-Control": "no-store"},
         )
 
     @router.get("/api/admin/history/systems")
@@ -1275,7 +1312,7 @@ def build_router(admin_settings: Any) -> APIRouter:
         registry = InventoryRegistry(settings)
         service = registry.get_service(system_id)
         try:
-            snapshot = await service.get_snapshot(force_refresh=force)
+            snapshot = await service.get_snapshot(force_refresh=force, require_discovery=True)
         except Exception as exc:  # noqa: BLE001 - surface inventory issues as an admin-side error.
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         # The order the main page uses when no order is saved. The editor needs
