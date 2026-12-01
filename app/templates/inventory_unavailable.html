@@ -6,9 +6,9 @@
     <p class="eyebrow">{{ snapshot.selected_system_label or snapshot.selected_system_id }}</p>
     <h1>Inventory unavailable</h1>
     <p>{{ detail }}</p>
-    <a class="button" href="">Retry inventory</a>
+    <a id="inventory-retry" class="button" href="">Retry inventory</a>
     {% for system in snapshot.systems if system.id != snapshot.selected_system_id %}
-      <a class="button secondary" href="?system_id={{ system.id | urlencode }}">Open {{ system.label }}</a>
+      <a data-inventory-other-system class="button secondary" href="?system_id={{ system.id | urlencode }}">Open {{ system.label }}</a>
     {% endfor %}
   </section>
 </main>

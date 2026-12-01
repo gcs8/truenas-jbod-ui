@@ -234,6 +234,7 @@ from app.services.ssh_probe import (
 )
 from app.services import snapshot_export
 from app.services.export_inventory_recovery import ExportInventory, ExportInventoryRecoveries, ExportInventoryUnavailable
+from app.services.inventory_snapshot_reads import InventoryDiscoveryUnavailable, InventorySnapshotReadMixin
 from app.services.slot_detail_store import SlotDetailCacheEntry, SlotDetailStore
 from app.services.smartctl_status import smartctl_exit_flags
 from app.services.supermicro_bmc import BMCInventory, SupermicroBMCService, bmc_request_url
@@ -1229,16 +1230,6 @@ class CacheResult(Generic[CacheValueT]):
     cache_state: CacheState
 
 
-class InventoryDiscoveryUnavailable(Exception):
-    """No live enclosure list was read. Offline exports can still use the local layout."""
-
-    def __init__(self, snapshot: InventorySnapshot) -> None:
-        self.snapshot = snapshot
-        api = snapshot.sources.get("api")
-        reason = api.message if api and api.enabled and not api.ok else None
-        super().__init__(reason or "Inventory discovery did not provide an enclosure list.")
-
-
 class UnknownEnclosureError(Exception):
     """Raised when a request does not name a discovered enclosure option."""
 
@@ -1981,7 +1972,7 @@ def slot_detail_collection_binding(system: SystemConfig) -> str:
     return f"sha256:{digest[:32]}"
 
 
-class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
+class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixin, DiskSyncStatusMixin):
     # Class defaults keep partially built services (tests, adapters) readable.
     _smp_counter_capability: str | None = None
     _smp_counter_checked_at = 0.0
@@ -2303,56 +2294,6 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
             platform=str(labels["platform"]),
             cache_state=cache_state,
         )
-
-    async def get_snapshot(
-        self,
-        force_refresh: bool = False,
-        selected_enclosure_id: str | None = None,
-        allow_stale_cache: bool = False,
-        *,
-        require_discovery: bool = False,
-    ) -> InventorySnapshot:
-        try:
-            result = await self._get_snapshot_result(
-                force_refresh=force_refresh,
-                selected_enclosure_id=selected_enclosure_id,
-                allow_stale_cache=allow_stale_cache,
-            )
-        except InventoryDiscoveryUnavailable as exc:
-            if require_discovery:
-                raise
-            # Detail and export readers can still use local mappings without a live list.
-            return exc.snapshot
-        return result.value
-
-    async def get_current_or_cached_snapshot(
-        self,
-        selected_enclosure_id: str | None = None,
-    ) -> tuple[InventorySnapshot, str | None]:
-        """A current snapshot, or the cached one while a refresh runs (#1144).
-
-        For reads that want current data but must not dead-end on a running
-        background refresh, such as the snapshot export and its size estimate.
-        The read is the strict one: an expired view is rebuilt as before. Only
-        when that read waits its user bound behind a running refresh is the
-        cached view served instead, even if it has expired, with a warning
-        that says when it was read. With no cached view the retryable busy
-        answer stands. Returns the snapshot and, for that fallback, its
-        warning (also the first of the snapshot's warnings); otherwise None.
-        """
-        try:
-            result = await self._get_snapshot_result(
-                selected_enclosure_id=selected_enclosure_id,
-                stale_on_busy=True,
-            )
-        except InventoryDiscoveryUnavailable as exc:
-            # A failed live listing does not erase persisted bay mappings from a download.
-            return exc.snapshot, None
-        if result.cache_state not in {"stale-hit", "trusted-fallback"}:
-            return result.value, None
-        # _get_snapshot_result always prepends a note to a waited fallback,
-        # and a view kept past an incomplete refresh always carries one (#1208).
-        return result.value, result.value.warnings[0]
 
     @staticmethod
     def _retained_snapshot_response(retained: InventorySnapshot, attempt: InventorySnapshot) -> InventorySnapshot:
@@ -3244,6 +3185,10 @@ class InventoryService(InventorySourceCollectionMixin, DiskSyncStatusMixin):
                     trusted_topology = self._snapshot_has_trusted_topology(discovered_snapshot)
                     options = {option.id: option for option in discovered_snapshot.enclosures}
                     if not options and not trusted_topology:
+                        api = candidate.sources.get("api")
+                        if not (api and api.enabled and not api.ok):
+                            # Optional enrichment can be incomplete despite a successful API read.
+                            return SNAPSHOT_NO_ENCLOSURE_KEY, candidate
                         # Discard only this attempt's source publication. Correlation
                         # can overlap a newer source read, which must remain usable.
                         if (source_publications and self._source_bundle is not None

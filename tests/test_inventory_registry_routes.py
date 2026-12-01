@@ -209,6 +209,7 @@ class ColdDiscoveryRouteTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("enclosures", reply)
 
     async def test_pages_show_the_failed_source_instead_of_an_empty_picker(self):
+        self.settings.systems.append(SystemConfig(id="alternate", label="Alternate"))
         for path in ("/", "/sas-fabric"):
             with self.subTest(path=path):
                 status, headers, body = await call_app(app_main.app, "GET", path)
@@ -216,6 +217,9 @@ class ColdDiscoveryRouteTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("text/html", headers["content-type"])
                 self.assertIn(b"Quantastor API returned an unusable response.", body)
                 self.assertNotIn(b"No enclosures found", body)
+                self.assertIn(b'href="">Retry inventory</a>', body)
+                self.assertIn(b'href="?system_id=alternate">Open Alternate</a>', body)
+                self.assertNotIn(b'href="?system_id=pair"', body)
 
     async def test_ordinary_read_recollects_immediately_after_failed_prewarm(self):
         await self.service.prewarm_cache()

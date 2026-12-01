@@ -179,6 +179,8 @@ async def mapped_exception_handler(
             "detail": str(exc), "snapshot": exc.snapshot, "app_version": __version__,
         }, status_code=spec.status_code)
     payload: dict[str, object] = {"ok": False, "detail": spec.detail_for(exc)}
+    if isinstance(exc, InventoryDiscoveryUnavailable):
+        payload.update(error="inventory_discovery_unavailable", selected_system_id=exc.snapshot.selected_system_id)
     if isinstance(exc, SystemRetentionTooLargeError):
         # This exception proves only that the cap was exceeded, not the exact
         # option count. Publish a bounded lower bound rather than invent one.

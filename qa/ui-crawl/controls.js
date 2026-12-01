@@ -47,6 +47,7 @@ const GENERIC_CLASSES = new Set([
 const UI_SOURCES = {
   templates: [
     "app/templates/index.html",
+    "app/templates/inventory_unavailable.html",
     "app/templates/sas_fabric.html",
     "app/templates/base.html",
     "admin_service/templates/index.html",
