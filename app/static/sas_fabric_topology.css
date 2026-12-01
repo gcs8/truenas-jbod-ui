@@ -228,6 +228,13 @@ body.fabric-topology-mode .fabric-page-shell {
   line-height: var(--topology-trace-line);
 }
 
+/* Fit already has a top margin inside the SVG. Keep the trace below the
+   fitted drawing so it cannot cover that margin or the first row as the
+   drawing enters the viewport. Actual size keeps its sticky trace. */
+.fabric-topology-scroll:has(> .is-fitted) + .fabric-topology-trace {
+  bottom: auto;
+}
+
 .fabric-topology-trace > *,
 .fabric-topology-trace-measure > * {
   grid-area: 1 / 1;

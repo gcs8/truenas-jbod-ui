@@ -556,3 +556,45 @@ for (const viewport of [{ width: 390, height: 844 }, { width: 1241, height: 900 
     expect(errors).toEqual([]);
   });
 }
+
+for (const viewport of [{ width: 1600, height: 1000 }, { width: 3840, height: 2160 }]) {
+  test(`pinned Topology Fit leaves the host labels clear at ${viewport.width} px (#1595)`, async ({ page }) => {
+    await page.setViewportSize(viewport);
+    const errors = await routeSynthetic(page, fixture.fabricHtml);
+    await page.goto(`${ORIGIN}/?mode=topology`);
+    const host = page.locator(".topo-node.kind-host");
+    await host.click();
+    await expect(host).toHaveClass(/is-pinned/);
+    await page.locator("[data-topology-fit='fit']").click();
+    await expect(page.locator(".fabric-topology-svg.is-fitted")).toBeVisible();
+    await expect(host).toHaveClass(/is-pinned/);
+    const stage = page.locator(".fabric-topology-stage");
+    // Leave enough page above the drawing to scroll its first row into view,
+    // independent of the amount of evidence above this particular fixture.
+    await page.addStyleTag({ content: "body { padding-block-start: 100vh; }" });
+    await stage.evaluate((element) => window.scrollBy(0, element.getBoundingClientRect().top - innerHeight + 40));
+    const geometry = await stage.evaluate((element) => {
+      const rect = (selector) => element.querySelector(selector).getBoundingClientRect();
+      const canvas = rect(".fabric-topology-scroll");
+      const band = rect("[data-topology-trace]");
+      const tier = rect(".topo-tier-label");
+      const title = rect(".kind-host .topo-node-title");
+      const gap = (label) => label.top - (band.top < label.bottom ? Math.max(canvas.top, band.bottom) : canvas.top);
+      return { width: innerWidth, visibleStage: innerHeight - element.getBoundingClientRect().top,
+        tierGap: gap(tier), titleGap: gap(title) };
+    });
+    if (SCREENSHOT_DIR) {
+      fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
+      const clip = await stage.evaluate((element) => {
+        const rect = element.getBoundingClientRect();
+        return { x: rect.left + scrollX, y: rect.top + scrollY, width: rect.width, height: 144 };
+      });
+      await page.screenshot({ fullPage: true, clip, path: path.join(SCREENSHOT_DIR, `topology-pinned-fit-${viewport.width}.png`) });
+    }
+    expect(geometry.width).toBe(viewport.width);
+    expect(geometry.visibleStage).toBeCloseTo(40, 0);
+    expect(geometry.tierGap, JSON.stringify(geometry)).toBeGreaterThanOrEqual(4);
+    expect(geometry.titleGap, JSON.stringify(geometry)).toBeGreaterThanOrEqual(4);
+    expect(errors).toEqual([]);
+  });
+}
