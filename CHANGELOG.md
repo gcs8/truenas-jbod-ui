@@ -31,6 +31,39 @@ Format (see CONTRIBUTING.md, "Changelog And Release Notes"):
   Highlights and Upgrade notes prepended via scripts/render_release_notes.py.
 -->
 
+## v0.24.0-rc.5 - 2026-12-01
+
+### Highlights
+
+- Inventory explains failed first reads without interrupting History collection for healthy systems.
+- Cold SMART batches get a longer deadline and one retry. Admin stays responsive while orphaned History is counted.
+- Topology keeps its trace and pin band clear of the first row, and builds from restrictive checkouts retain readable application files.
+
+### Upgrade notes
+
+- No configuration or backup migration is required when upgrading from rc.4. Use the immutable-image update helper, retain operator overrides, and reload open Admin and Storage Fabric tabs.
+
+### Fixed
+
+- Fixed backup scheduler startup when the image was built from a checkout made
+  with `umask 077`. The image now grants read access to shipped application files
+  without changing permissions on runtime data or secrets (#1601).
+- Gave grid SMART batches up to 60 seconds to collect cold disk readings and retried a timed-out batch once while its view was still current. Individual bay reads kept their 15-second deadline (#1602).
+- Report a failed initial enclosure read as unavailable instead of showing an empty
+  system. History still collects healthy systems, and ordinary readers share one
+  failed appliance read per source-cache window. A forced refresh retries early;
+  saved bay mappings remain available for offline copies (#1604).
+- Kept the Storage Fabric trace and pin text at the window bottom in Fit and
+  Actual size without covering the first row as it scrolls into view (#1605).
+
+### Performance
+
+- Admin showed progress instead of waiting for a cold orphaned-history count. The cleanup list updated when counting finished, and purge still required an exact preview (#1603).
+
+### Internal
+
+- Updated immutable-upgrade receipt tests to distinguish temporary fixture paths from device names and health details that must not be recorded (#1590).
+
 ## v0.24.0-rc.4 - 2026-11-29
 
 ### Highlights
