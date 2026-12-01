@@ -1198,11 +1198,7 @@ test("the trace band's reserved height is the whole band at every breakpoint, un
   const css = topologyCss();
   const sizing = pinBoxSizing([ROOT_CSS, css]);
   const band = cssRule(css, ".fabric-topology .fabric-topology-trace");
-  const bandRules = cssRules(css).filter((rule) => rule.selectors.some((selector) => /\.fabric-topology-trace$/.test(selector)));
-  // Fit overrides only the sticky inset. Any additional declaration in that
-  // rule (including padding or a border) must still fail this sizing guard.
-  const sizingRules = bandRules.filter((rule) => !/^\s*bottom\s*:[^;]+;\s*$/.test(rule.body));
-  assert.equal(sizingRules.length, 1, "one rule sizes the band, at every width");
+  assert.equal(cssRules(css).filter((rule) => rule.selectors.some((selector) => /\.fabric-topology-trace$/.test(selector))).length, 1, "one rule sizes the band, at every width");
   // The reserved height is the floor under the held one.
   const minHeight = /^max\((var\(--[\w-]+\)), /.exec(declared(band, "min-height")[0] || "")?.[1];
   assert.ok(minHeight, "the band reserves a height");

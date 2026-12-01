@@ -70,12 +70,11 @@ body.fabric-topology-mode .fabric-page-shell {
   overflow-wrap: anywhere;
 }
 
-/* The drawing's box, the trace band and the footer: the band's containing
-   block. A sticky band moves only inside it, so it never rises over the
-   parts, legend, notices or Fit above the drawing (#1378); until the drawing
-   reaches the window's bottom edge the band stays in its own place. Same
-   column and spacing as the view, so nothing moves. */
+/* Sticky stops at the stage's content edge. Reserve the visible first row
+   there so the band cannot rise over its labels or the controls above it.
+   The canvas extends back into that padding; the drawing does not move. */
 .fabric-topology-stage {
+  padding-block-start: var(--topology-first-row, 0px);
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 8px;
@@ -203,8 +202,8 @@ body.fabric-topology-mode .fabric-page-shell {
   gap: 6px 12px;
 }
 
-/* The trace line sits below the drawing, so its wrapping never moves it,
-   and sticks to the window's bottom edge so it is read without scrolling.
+/* Below the drawing in normal flow, the band sticks to the window bottom
+   in both Fit and Actual size once there is room below the first row.
    The band is held as tall as the tallest sentence this drawing can show
    at its width (measured once by the script, below), so the idle hint,
    "Tracing" and "Pinned" take the same band, which never grows over the
@@ -226,13 +225,6 @@ body.fabric-topology-mode .fabric-page-shell {
   border-top: 1px solid var(--panel-border);
   background: var(--surface);
   line-height: var(--topology-trace-line);
-}
-
-/* Fit already has a top margin inside the SVG. Keep the trace below the
-   fitted drawing so it cannot cover that margin or the first row as the
-   drawing enters the viewport. Actual size keeps its sticky trace. */
-.fabric-topology-scroll:has(> .is-fitted) + .fabric-topology-trace {
-  bottom: auto;
 }
 
 .fabric-topology-trace > *,
@@ -272,6 +264,7 @@ body.fabric-topology-mode .fabric-page-shell {
 }
 
 .fabric-topology-scroll {
+  margin-block-start: calc(0px - var(--topology-first-row, 0px));
   max-width: 100%;
   max-height: 78vh;
   overflow: auto;

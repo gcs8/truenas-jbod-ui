@@ -531,7 +531,10 @@ for (const viewport of [{ width: 390, height: 844 }, { width: 1241, height: 900 
     const fit = page.locator("[data-topology-fit]");
     await expect(fit).toBeVisible();
     await expect(page.locator("[data-topology-trace]")).toBeVisible();
-    const geometry = await fit.evaluate((button) => {
+    // A width correction can replace the controls on open. Hit-test the current
+    // button and band in the same frame, not a handle to the previous button.
+    const geometry = await page.evaluate(() => {
+      const button = document.querySelector("[data-topology-fit]");
       const band = document.querySelector("[data-topology-trace]").getBoundingClientRect();
       const rect = button.getBoundingClientRect();
       const x = rect.left + rect.width / 2;
@@ -550,6 +553,7 @@ for (const viewport of [{ width: 390, height: 844 }, { width: 1241, height: 900 
     });
     const detail = JSON.stringify(geometry);
     expect(geometry.window.width, "actual viewport width").toBe(viewport.width);
+    expect(geometry.fit.right, `Fit has a rendered box ${detail}`).toBeGreaterThan(geometry.fit.left);
     expect(geometry.overlap, `the band covers none of Fit ${detail}`).toBe(0);
     if (geometry.inWindow) expect(geometry.hitsFit, `a click at Fit's centre reaches Fit ${detail}`).toBe(true);
     await capture(page, page.locator(".fabric-topology"), `topology-fit-clear-${viewport.width}`);
@@ -557,44 +561,105 @@ for (const viewport of [{ width: 390, height: 844 }, { width: 1241, height: 900 
   });
 }
 
-for (const viewport of [{ width: 1600, height: 1000 }, { width: 3840, height: 2160 }]) {
-  test(`pinned Topology Fit leaves the host labels clear at ${viewport.width} px (#1595)`, async ({ page }) => {
-    await page.setViewportSize(viewport);
-    const errors = await routeSynthetic(page, fixture.fabricHtml);
-    await page.goto(`${ORIGIN}/?mode=topology`);
-    const host = page.locator(".topo-node.kind-host");
-    await host.click();
-    await expect(host).toHaveClass(/is-pinned/);
-    await page.locator("[data-topology-fit='fit']").click();
-    await expect(page.locator(".fabric-topology-svg.is-fitted")).toBeVisible();
-    await expect(host).toHaveClass(/is-pinned/);
-    const stage = page.locator(".fabric-topology-stage");
-    // Leave enough page above the drawing to scroll its first row into view,
-    // independent of the amount of evidence above this particular fixture.
-    await page.addStyleTag({ content: "body { padding-block-start: 100vh; }" });
-    await stage.evaluate((element) => window.scrollBy(0, element.getBoundingClientRect().top - innerHeight + 40));
-    const geometry = await stage.evaluate((element) => {
-      const rect = (selector) => element.querySelector(selector).getBoundingClientRect();
-      const canvas = rect(".fabric-topology-scroll");
-      const band = rect("[data-topology-trace]");
-      const tier = rect(".topo-tier-label");
-      const title = rect(".kind-host .topo-node-title");
-      const gap = (label) => label.top - (band.top < label.bottom ? Math.max(canvas.top, band.bottom) : canvas.top);
-      return { width: innerWidth, visibleStage: innerHeight - element.getBoundingClientRect().top,
-        tierGap: gap(tier), titleGap: gap(title) };
-    });
-    if (SCREENSHOT_DIR) {
-      fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
-      const clip = await stage.evaluate((element) => {
-        const rect = element.getBoundingClientRect();
-        return { x: rect.left + scrollX, y: rect.top + scrollY, width: rect.width, height: 144 };
+async function openPinnedTopology(page, viewport) {
+  await page.setViewportSize(viewport);
+  const errors = await routeSynthetic(page, fixture.fabricHtml);
+  await page.goto(`${ORIGIN}/?mode=topology`);
+  const host = page.locator(".topo-node.kind-host");
+  await host.click();
+  await expect(host).toHaveClass(/is-pinned/);
+  return errors;
+}
+
+for (const viewport of [{ width: 1600, height: 1000 }, { width: 1920, height: 1080 }]) {
+  test(`pinned Topology trace stays at the window bottom in Actual size and immediately after Fit at ${viewport.width} px (#1595)`, async ({ page }) => {
+    const errors = await openPinnedTopology(page, viewport);
+    for (const mode of ["Actual size", "Fit"]) {
+      if (mode === "Fit") await page.locator("[data-topology-fit='fit']").click();
+      await expect(page.locator(".fabric-topology-svg.is-fitted")).toHaveCount(mode === "Fit" ? 1 : 0);
+      const band = page.locator("[data-topology-trace]");
+      await expect(band).toContainText("Pinned");
+      // Read the boxes in place: scrolling the band into view would mask the regression.
+      const geometry = await page.evaluate(() => {
+        const element = document.querySelector("[data-topology-trace]");
+        const canvas = document.querySelector(".fabric-topology-scroll").getBoundingClientRect();
+        const { top, bottom, height } = element.getBoundingClientRect();
+        return { top, bottom, height, canvasTop: canvas.top, canvasBottom: canvas.bottom,
+          position: getComputedStyle(element).position, windowHeight: innerHeight };
       });
-      await page.screenshot({ fullPage: true, clip, path: path.join(SCREENSHOT_DIR, `topology-pinned-fit-${viewport.width}.png`) });
+      if (SCREENSHOT_DIR) {
+        fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
+        await page.screenshot({ path: path.join(SCREENSHOT_DIR, `topology-rest-${mode}-${viewport.width}.png`) });
+      }
+      const detail = `${mode}: ${JSON.stringify(geometry)}`;
+      expect(geometry.canvasTop, detail).toBeLessThan(geometry.windowHeight);
+      expect(geometry.canvasBottom, detail).toBeGreaterThan(geometry.windowHeight);
+      expect(geometry.position, detail).toBe("sticky");
+      expect(geometry.height, detail).toBeGreaterThan(0);
+      expect(geometry.top, detail).toBeGreaterThanOrEqual(0);
+      expect(geometry.bottom, detail).toBeCloseTo(geometry.windowHeight, 0);
     }
-    expect(geometry.width).toBe(viewport.width);
-    expect(geometry.visibleStage).toBeCloseTo(40, 0);
-    expect(geometry.tierGap, JSON.stringify(geometry)).toBeGreaterThanOrEqual(4);
-    expect(geometry.titleGap, JSON.stringify(geometry)).toBeGreaterThanOrEqual(4);
     expect(errors).toEqual([]);
   });
 }
+
+for (const viewport of [{ width: 1600, height: 1000 }, { width: 3840, height: 2160 }]) {
+  for (const mode of ["Fit", "Actual size"]) {
+    test(`pinned Topology ${mode} leaves the host labels clear at ${viewport.width} px (#1595)`, async ({ page }) => {
+      const errors = await openPinnedTopology(page, viewport);
+      if (mode === "Fit") await page.locator("[data-topology-fit='fit']").click();
+      await expect(page.locator(".fabric-topology-svg.is-fitted")).toHaveCount(mode === "Fit" ? 1 : 0);
+      await expect(page.locator(".topo-node.kind-host")).toHaveClass(/is-pinned/);
+      const stage = page.locator(".fabric-topology-stage");
+      // Leave room above the fixture to bring the same portion of the drawing into view.
+      await page.addStyleTag({ content: "body { padding-block-start: 100vh; }" });
+      for (const visible of [65, 40]) {
+        await stage.evaluate((el, px) => window.scrollBy(0, el.getBoundingClientRect().top - innerHeight + px), visible);
+        const geometry = await stage.evaluate((element) => {
+          const rect = (selector) => element.querySelector(selector).getBoundingClientRect();
+          const canvas = rect(".fabric-topology-scroll");
+          const band = rect("[data-topology-trace]");
+          const tier = rect(".topo-tier-label");
+          const title = rect(".kind-host .topo-node-title");
+          const gap = (label) => label.top - (band.top < label.bottom ? Math.max(canvas.top, band.bottom) : canvas.top);
+          return { width: innerWidth, visibleStage: innerHeight - element.getBoundingClientRect().top,
+            visibleLabels: Math.max(tier.top, title.top) < innerHeight,
+            tierGap: gap(tier), titleGap: gap(title) };
+        });
+        if (SCREENSHOT_DIR && visible === 40) {
+          fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
+          const clip = await stage.evaluate((element) => {
+            const rect = element.getBoundingClientRect();
+            return { x: rect.left + scrollX, y: rect.top + scrollY, width: rect.width, height: 144 };
+          });
+          await page.screenshot({ fullPage: true, clip, path: path.join(SCREENSHOT_DIR, `topology-entry-${mode}-${viewport.width}.png`) });
+        }
+        expect(geometry.width).toBe(viewport.width);
+        expect(geometry.visibleStage).toBeCloseTo(visible, 0);
+        expect(geometry.visibleLabels, JSON.stringify(geometry)).toBe(true);
+        expect.soft(geometry.tierGap, JSON.stringify(geometry)).toBeGreaterThanOrEqual(4);
+        expect.soft(geometry.titleGap, JSON.stringify(geometry)).toBeGreaterThanOrEqual(4);
+      }
+      expect(errors).toEqual([]);
+    });
+  }
+}
+
+test("the pinned Topology trace sticks again when Actual size scrolls past the first row (#1595)", async ({ page }) => {
+  const errors = await openPinnedTopology(page, { width: 1600, height: 640 });
+  await page.addStyleTag({ content: "body { padding-block-start: 100vh; }" });
+  const canvas = page.locator(".fabric-topology-scroll");
+  await canvas.evaluate((el) => {
+    window.scrollBy(0, el.getBoundingClientRect().top - innerHeight + 65);
+    el.scrollTop = el.scrollHeight;
+  });
+  const geometry = await canvas.evaluate((el) => ({
+    hostBottom: el.querySelector(".kind-host").getBoundingClientRect().bottom,
+    canvasTop: el.getBoundingClientRect().top,
+  }));
+  expect(geometry.hostBottom).toBeLessThan(geometry.canvasTop);
+  expect(640 - geometry.canvasTop).toBeCloseTo(65, 0);
+  const band = page.locator("[data-topology-trace]");
+  await expect.poll(() => band.evaluate((el) => el.getBoundingClientRect().bottom)).toBeCloseTo(640, 0);
+  expect(errors).toEqual([]);
+});
