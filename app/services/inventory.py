@@ -19,7 +19,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar, copy_context
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
-from typing import Any, Generic, Iterable, Literal, TypeVar
+from typing import Any, Generic, Iterable, Literal, NoReturn, TypeVar
 from urllib.parse import urlsplit
 from urllib.request import Request as UrllibRequest
 
@@ -234,7 +234,7 @@ from app.services.ssh_probe import (
 )
 from app.services import snapshot_export
 from app.services.export_inventory_recovery import ExportInventory, ExportInventoryRecoveries, ExportInventoryUnavailable
-from app.services.inventory_snapshot_reads import InventoryDiscoveryUnavailable, InventorySnapshotReadMixin
+from app.services.inventory_snapshot_reads import FailedDiscovery, InventoryDiscoveryUnavailable, InventorySnapshotReadMixin
 from app.services.slot_detail_store import SlotDetailCacheEntry, SlotDetailStore
 from app.services.smartctl_status import smartctl_exit_flags
 from app.services.supermicro_bmc import BMCInventory, SupermicroBMCService, bmc_request_url
@@ -2041,6 +2041,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         self._smart_operation_semaphore = asyncio.Semaphore(self._smart_operation_limit)
         self._core_grid_reservation_lock = asyncio.Lock()
         self._source_bundle: InventorySourceBundle | None = None
+        self._failed_discovery: FailedDiscovery | None = None
         self._source_bundle_generation = 0
         self._source_bundle_published_sequence = 0
         self._sg_ses_device_cache_generation = 0
@@ -3154,9 +3155,17 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         options = self._canonical_enclosure_options
         discovered_snapshot: InventorySnapshot | None = None
         if options is None:
+            observed_failure = self._failed_discovery
             async with self._wait_for_snapshot_state(self._snapshot_discovery_lock):
                 options = self._canonical_enclosure_options
                 while options is None:
+                    failure = self._failed_discovery
+                    if failure is not None and (
+                        (not force_source_refresh and utcnow() < failure.expires_at)
+                        or (failure is not observed_failure and (not force_source_refresh or failure.forced))
+                    ):
+                        # Forced readers bypass an old failure but can join a newer forced attempt.
+                        self._raise_discovery_failure(failure.offline_layout, selected_enclosure_id)
                     generation = self._snapshot_topology_generation
                     if invalidation_fence is not None:
                         # The candidate is fenced from the start of its own build.
@@ -3194,12 +3203,8 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                         if (source_publications and self._source_bundle is not None
                                 and self._source_bundle.publication == source_publications[-1]):
                             self._source_bundle = None
-                        if selected_enclosure_id is None:
-                            self._export_recoveries.remember(
-                                None, (candidate, None), resolved_key=SNAPSHOT_NO_ENCLOSURE_KEY,
-                                options_sequence=self._canonical_options_request_sequence,
-                            )
-                        raise InventoryDiscoveryUnavailable(candidate)
+                            self._failed_discovery = FailedDiscovery(candidate, self._source_bundle_until, force_source_refresh)
+                        self._raise_discovery_failure(candidate, selected_enclosure_id)
                     self._canonical_enclosure_options = options
                     self._canonical_default_enclosure_id = (
                         discovered_snapshot.selected_enclosure_id
@@ -3222,6 +3227,15 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             and discovered_snapshot.selected_enclosure_id == selected_enclosure_id
             else None
         )
+
+    def _raise_discovery_failure(self, layout: InventorySnapshot, selected_enclosure_id: str | None) -> NoReturn:
+        if selected_enclosure_id is None:
+            self._export_recoveries.remember(
+                None, (layout, None), resolved_key=SNAPSHOT_NO_ENCLOSURE_KEY,
+                options_sequence=self._canonical_options_request_sequence,
+            )
+        # Do not cache an exception: its traceback retains the caller and failed build.
+        raise InventoryDiscoveryUnavailable(layout)
 
     def _validate_enclosure_selection(self, selected_enclosure_id: str, options: dict[str, EnclosureOption]) -> None:
         if selected_enclosure_id not in options:
@@ -4922,6 +4936,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         invalidate_source_bundle: bool = False,
     ) -> None:
         self._export_recoveries.clear()
+        self._failed_discovery = None
         if cache_keys is None:
             snapshot_keys_to_remove = self._snapshot_state_keys()
             self._canonical_enclosure_options = None
@@ -5310,6 +5325,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                 sg_cache_generation=self._sg_ses_device_cache_generation,
             )
             self._source_bundle = bundle
+            self._failed_discovery = None
             self._background_refresh_abandoned_at = None
             self._source_bundle_until = utcnow() + timedelta(
                 seconds=max(0, int(self.settings.app.source_bundle_cache_ttl_seconds))

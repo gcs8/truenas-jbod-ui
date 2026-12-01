@@ -10528,6 +10528,21 @@ class HistoryStartupProgressTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.collector.degraded_reason(),
                          "Some history inventory scopes were unavailable; collection was partial.")
 
+    async def test_unrelated_or_malformed_root_refusal_is_not_a_fleet_census(self):
+        self.transport.stop()
+        failure = {"ok": False, "error": "inventory_discovery_unavailable", "selected_system_id": "system-a",
+                   "systems": [{"id": "system-a"}, {"id": "system-b"}]}
+        for changes in ({"error": "other"}, {"systems": [{"id": "system-b"}]},
+                        {"systems": [{"id": "system-a"}, None]}, {"ok": True}):
+            with self.subTest(changes=changes):
+                body = io.BytesIO(json.dumps({**failure, **changes}).encode())
+                refusal = urllib.error.HTTPError("/api/inventory", 503, "unavailable", Message(), body)
+                with (patch("urllib.request.urlopen", side_effect=refusal) as fetch,
+                      self.assertRaises(HistorySourceError) as caught):
+                    await self.collector._enumerate_scopes(force_inventory=False)
+                self.assertEqual(caught.exception.kind, "source_rejected")
+                fetch.assert_called_once()
+
     async def test_untrusted_startup_root_retries_full_fleet_and_collects_healthy_sibling(self):
         self.untrusted_systems = {"system-a"}
         frames = await self._background_passes(2)

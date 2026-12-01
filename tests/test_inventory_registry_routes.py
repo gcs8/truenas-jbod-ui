@@ -262,6 +262,12 @@ class ColdDiscoveryRouteTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.reads, 3)
 
     async def test_concurrent_failed_discovery_shares_one_appliance_read(self):
+        await self._assert_failed_readers_share_one_attempt(query="")
+
+    async def test_concurrent_forced_readers_join_a_running_forced_attempt(self):
+        await self._assert_failed_readers_share_one_attempt(query="force=true")
+
+    async def _assert_failed_readers_share_one_attempt(self, query):
         arrived = asyncio.Event()
         readers = 0
 
@@ -274,14 +280,21 @@ class ColdDiscoveryRouteTests(unittest.IsolatedAsyncioTestCase):
                 return await super().acquire()
 
         collect = self.service._collect_inventory_source_bundle
+        collecting = asyncio.Event()
 
         async def collect_after_all_arrive():
+            collecting.set()
             await asyncio.wait_for(arrived.wait(), timeout=5)
             return await collect()
 
+        async def read_inventory(index):
+            if index:
+                await asyncio.wait_for(collecting.wait(), timeout=5)
+            return await call_app(app_main.app, "GET", "/api/inventory", query=query)
+
         with (patch.object(self.service, "_snapshot_discovery_lock", DiscoveryLock()),
               patch.object(self.service, "_collect_inventory_source_bundle", collect_after_all_arrive)):
-            replies = await asyncio.gather(*(call_app(app_main.app, "GET", "/api/inventory") for _ in range(5)))
+            replies = await asyncio.gather(*(read_inventory(index) for index in range(5)))
         for status, _, body in replies:
             self.assertEqual(status, 503)
             self.assertEqual(json.loads(body)["error"], "inventory_discovery_unavailable")

@@ -174,13 +174,17 @@ async def mapped_exception_handler(
     exc: Exception,
 ) -> JSONResponse | HTMLResponse:
     spec = error_response_spec(exc)
-    if isinstance(exc, InventoryDiscoveryUnavailable) and request.scope["route"].name in {"index", "sas_fabric_view"}:
+    if (isinstance(exc, InventoryDiscoveryUnavailable)
+            and getattr(request.scope.get("route"), "name", None) in {"index", "sas_fabric_view"}):
         return templates.TemplateResponse(request, "inventory_unavailable.html", {
             "detail": str(exc), "snapshot": exc.snapshot, "app_version": __version__,
         }, status_code=spec.status_code)
     payload: dict[str, object] = {"ok": False, "detail": spec.detail_for(exc)}
     if isinstance(exc, InventoryDiscoveryUnavailable):
-        payload.update(error="inventory_discovery_unavailable", selected_system_id=exc.snapshot.selected_system_id)
+        payload.update(
+            error="inventory_discovery_unavailable", selected_system_id=exc.snapshot.selected_system_id,
+            systems=[option.model_dump(mode="json") for option in exc.snapshot.systems],
+        )
     if isinstance(exc, SystemRetentionTooLargeError):
         # This exception proves only that the cap was exceeded, not the exact
         # option count. Publish a bounded lower bound rather than invent one.

@@ -1,7 +1,19 @@
 """Choose between a live enclosure list and the offline layout a detail reader can use."""
 from __future__ import annotations
 
+from dataclasses import dataclass
+from datetime import datetime
+
 from app.models.domain import InventorySnapshot
+
+
+@dataclass(frozen=True, slots=True)
+class FailedDiscovery:
+    """A completed failed attempt, not a source bundle or a publishable snapshot."""
+
+    offline_layout: InventorySnapshot
+    expires_at: datetime
+    forced: bool
 
 
 class InventoryDiscoveryUnavailable(Exception):
