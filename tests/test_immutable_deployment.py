@@ -70,6 +70,19 @@ def tearDownModule() -> None:
     SYSTEM_TEMP_AS_ROOT_CHAIN.stop()
 
 
+def assert_receipt_omits(case: unittest.TestCase, root: Path, *sentinels: str) -> None:
+    receipt = deployment.validate_receipt(root)
+    # The fixture directory can contain a sentinel. Exclude only these exact
+    # Compose paths; check every other key and value, including service data.
+    config_files = [str(root / "compose.yaml"), str(root / "docker-compose.nonroot.yml")]
+    for service in [*receipt["previous_services"], *receipt["result"]["services"]]:
+        case.assertEqual(service.pop("working_dir"), str(root))
+        case.assertEqual(service.pop("config_files"), config_files)
+    text = json.dumps(receipt)
+    for sentinel in sentinels:
+        case.assertNotIn(sentinel, text)
+
+
 class FakeRuntime:
     def __init__(
         self,
@@ -1055,7 +1068,7 @@ class ImmutableDeploymentTests(unittest.TestCase):
         return runtime, update, reads
 
     def assert_durable_non_pass_without_rollback(self, answers: list[object], expected: dict[str, object]) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
+        with tempfile.TemporaryDirectory(prefix="SYNTH-2026-01-02-") as temp_dir:
             root = self.make_root(temp_dir)
             runtime, update, reads = self.durable_update(root, answers)
 
@@ -1076,9 +1089,7 @@ class ImmutableDeploymentTests(unittest.TestCase):
             self.assertEqual(sum(1 for command in runtime.commands if "up" in command), 1)
             self.assertIn(f"JBOD_UI_IMAGE={NEW_DIGEST}", (root / ".env").read_text())
             self.assertEqual(reads, [self.HISTORY_HEALTH_URL])
-            receipt_text = (root / deployment.RECEIPT_DIR_NAME / "receipt.json").read_text(encoding="utf-8")
-            self.assertNotIn("2026-01-02", receipt_text)
-            self.assertNotIn("SYNTH", receipt_text)
+            assert_receipt_omits(self, root, "2026-01-02", "SYNTH")
 
             # verify re-reads the same durable state and keeps reporting the non-pass.
             answers.append(self.history_health(
@@ -1129,7 +1140,7 @@ class ImmutableDeploymentTests(unittest.TestCase):
         # A failed collection pass against an unreachable appliance is degraded
         # (HTTP 200) but says nothing about the local store; it must still pass.
         degraded = self.history_health(detail="SYNTH appliance unreachable")
-        with tempfile.TemporaryDirectory() as temp_dir:
+        with tempfile.TemporaryDirectory(prefix="SYNTH-degraded-") as temp_dir:
             root = self.make_root(temp_dir)
             runtime, update, _ = self.durable_update(root, [degraded])
 
@@ -1137,9 +1148,7 @@ class ImmutableDeploymentTests(unittest.TestCase):
 
             self.assertEqual(result["durable_state"]["state"], "intact")
             self.assertEqual(runtime.active_image_id, NEW_IMAGE_ID)
-            receipt_text = (root / deployment.RECEIPT_DIR_NAME / "receipt.json").read_text(encoding="utf-8")
-            self.assertNotIn("SYNTH", receipt_text)
-            self.assertNotIn("degraded", receipt_text)
+            assert_receipt_omits(self, root, "SYNTH", "degraded")
 
     def test_recovery_required_history_is_a_distinct_non_pass(self) -> None:
         self.assert_durable_non_pass_without_rollback(
