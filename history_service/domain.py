@@ -234,6 +234,7 @@ class SlotStateRecord:
     # Not a stored column: False when the inventory read no occupancy for the
     # bay (#1218). The collector then keeps the bay's last recorded row.
     presence_known: bool = field(default=True, compare=False)
+    metric_observations_json: str = field(default="{}", compare=False)
 
     def __post_init__(self) -> None:
         if self.disk_identity_key is None:

@@ -100,13 +100,13 @@ class HistoryConversionTests(unittest.TestCase):
         too_large = _summary({"power_on_time": {"hours": 2**63},
                               "nvme_smart_health_information_log": {"data_units_written": 2**63 // 512_000 + 1}})
         self.assertEqual((too_large["power_on_hours"] is not None, too_large["bytes_written"] is not None), (True, True))
-        largest = {"power_on_hours": 2**63 - 1, "bytes_read": 0, "temperature_c": -5, "annualized_bytes_written": None}
+        largest = {"power_on_hours": 2**63 - 1, "bytes_read": 2**63 - 1, "temperature_c": -5, "annualized_bytes_written": None}
         samples = HistoryCollector._build_metric_samples(
             object.__new__(HistoryCollector), self.SLOT, {**too_large, **largest},
             "2026-01-01T00:00:00+00:00", (*SLOW_METRIC_FIELDS, "temperature_c"),
         )
         self.assertEqual(sorted((sample.metric_name, sample.value_integer) for sample in samples),
-                         [("bytes_read", 0), ("power_on_hours", 2**63 - 1), ("temperature_c", -5)])
+                         [("bytes_read", 2**63 - 1), ("temperature_c", -5)])
         rejected = HistoryCollector._build_metric_samples(
             object.__new__(HistoryCollector), self.SLOT, too_large, "2026-01-01T00:00:00+00:00", SLOW_METRIC_FIELDS,
         )

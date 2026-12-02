@@ -29,6 +29,7 @@ from history_service.hot_summary_counts import (
     sqlite_order,
 )
 from history_service.operation_bounds import validate_store_scope_request
+from history_service.metric_observations import apply_observations
 from history_service.segment_catalog import (
     MIGRATION_PENDING_MARKER,
     activation_pending_path,
@@ -420,6 +421,7 @@ SLOT_STATE_COLUMNS: tuple[tuple[str, str, bool], ...] = (
     ("multipath_passive_controllers", "TEXT", True),
     ("multipath_failed_controllers", "TEXT", True),
     ("last_seen_at", "TEXT NOT NULL", False),
+    ("metric_observations_json", "TEXT NOT NULL DEFAULT '{}'", True),
 )
 SLOT_STATE_COLUMN_NAMES = tuple(
     name for name, _definition, _optional in SLOT_STATE_COLUMNS
@@ -3335,11 +3337,13 @@ class HistoryStore:
             ],
         )
 
-    def insert_metric_samples(self, samples: list[MetricSample]) -> None:
-        if not samples:
+    def insert_metric_samples(self, samples: list[MetricSample], *,
+                              observation_updates: list[tuple[str, str, str, int]] | None = None) -> None:
+        if not samples and not observation_updates:
             return
-        self._execute_write(
-            lambda connection: connection.executemany(
+
+        def apply(connection: sqlite3.Connection) -> None:
+            connection.executemany(
                 """
                 INSERT INTO metric_samples (
                     observed_at,
@@ -3390,7 +3394,13 @@ class HistoryStore:
                     for item in samples
                 ],
             )
-        )
+            if observation_updates:
+                connection.executemany(
+                    "UPDATE slot_state_current SET metric_observations_json = json_patch(metric_observations_json, ?) "
+                    "WHERE system_id = ? AND enclosure_key = ? AND slot = ?", observation_updates,
+                )
+
+        self._execute_write(apply)
 
     def maintain_retention(
         self,
@@ -4170,13 +4180,13 @@ class HistoryStore:
             )
             disk_history["followed"] = bool(disk_history["prior_home_count"])
 
-        return {
+        return apply_observations({
             "events": events,
             "metrics": metrics,
             "sample_counts": sample_counts,
             "latest_values": latest_values,
             "disk_history": disk_history,
-        }
+        }, current.metric_observations_json if current else None)
 
     @staticmethod
     def _metric_rows_to_payload(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
@@ -4316,6 +4326,7 @@ class HistoryStore:
             placeholders = ", ".join("?" for _ in slot_numbers)
             where_clauses.append(f"slot IN ({placeholders})")
             parameters.extend(slot_numbers)
+        observations = {}
         with closing(self._connect()) as connection:
             # Coverage and samples describe one SQLite read snapshot.
             connection.execute("BEGIN")
@@ -4334,9 +4345,14 @@ class HistoryStore:
                 rollup_where.append(f"metric_name IN ({', '.join('?' for _ in metric_limits)})")
                 rollup_parameters.extend(metric_limits)
                 for row in connection.execute(
-                    f"SELECT slot, metric_name FROM metric_rollups WHERE {' AND '.join(rollup_where)} "
-                    "GROUP BY slot, metric_name", rollup_parameters,
+                    f"SELECT slot, metric_name, NULL AS markers FROM metric_rollups WHERE {' AND '.join(rollup_where)} "
+                    "GROUP BY slot, metric_name UNION ALL "
+                    f"SELECT slot, NULL, metric_observations_json FROM slot_state_current WHERE {' AND '.join(where_clauses)} "
+                    "AND metric_observations_json != '{}'", [*rollup_parameters, *parameters],
                 ).fetchall():
+                    if row["markers"]:
+                        observations[int(row["slot"])] = row["markers"]
+                        continue
                     coverage = payload_by_slot[int(row["slot"])]["coverage"]["metrics"]
                     if coverage[row["metric_name"]] != "truncated":
                         coverage[row["metric_name"]] = "unknown"
@@ -4431,6 +4447,7 @@ class HistoryStore:
                 samples = metrics.setdefault(metric_name, [])
                 payload["sample_counts"][metric_name] = len(samples)
                 payload["latest_values"][metric_name] = samples[0]["value"] if samples else None
+            apply_observations(payload, observations.get(slot))
 
         return payload_by_slot
 

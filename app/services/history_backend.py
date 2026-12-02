@@ -178,6 +178,7 @@ class HistoryBackendClient:
             "events": payload.get("events", []),
             "sample_counts": payload.get("sample_counts", {}),
             "latest_values": payload.get("latest_values", {}),
+            **({"metric_observations": payload["metric_observations"]} if payload.get("metric_observations") else {}),
             "disk_history": payload.get("disk_history", {}),
         }
 

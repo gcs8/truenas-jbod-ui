@@ -101,6 +101,59 @@ class SmartMetricFailureTests(unittest.TestCase):
 
         return fetch
 
+    def test_latest_metric_observation_is_not_a_lifetime_sample(self) -> None:
+        from history_service.segment_reader import SegmentedHistoryReader
+
+        self.collector._enumerate_scopes = AsyncMock(return_value=[self.healthy])
+        metric = "power_on_hours"
+        path = self.temp_dir / "history.db"
+        limits = {metric: 8, "temperature_c": 8}
+        since = isoformat_utc(utcnow() - timedelta(hours=1))
+        for i, (fields, state) in enumerate((
+            ({metric: 1200}, None),
+            ({metric: None, "unread_fields": [metric, "power_on_days"]}, "refused"),
+            ({}, "absent"),
+            ({metric: -1}, "invalid"),
+            ({metric: 2**40}, "invalid"),
+            ({"available": False, "unavailable_reason": "refused"}, "refused"),
+            ({metric: 0}, None),
+        )):
+            with self.subTest(state=state, pass_number=i):
+                self.collector._fetch_smart_summaries = AsyncMock(return_value={
+                    0: {"available": True, "temperature_c": 30, **fields},
+                })
+                asyncio.run(self.collector.run_once(force_fast=True, force_slow=True, include_due_intervals=False))
+                for reader in (HistoryStore(str(path)), SegmentedHistoryReader(hot_path=path, segment_paths=[])):
+                    single = reader.get_slot_history_bundle("healthy-system", "enc-a", 0, metric_limits=limits)
+                    bulk = reader.list_scope_history("healthy-system", "enc-a", slots=[0], metric_limits=limits, since=since)[0]
+                    for payload in (single, bulk):
+                        self.assertEqual(payload["latest_values"][metric], None if state else fields[metric])
+                        self.assertEqual([s["value"] for s in payload["metrics"][metric]], [0, 1200] if i == 6 else [1200])
+                        marker = payload.get("metric_observations", {}).get(metric)
+                        if state:
+                            self.assertEqual(marker["state"], state)
+                            self.assertGreater(marker["observed_at"], payload["metrics"][metric][0]["observed_at"])
+                        else:
+                            self.assertIsNone(marker)
+                    self.assertEqual(single.get("metric_observations"), bulk.get("metric_observations"))
+                self.assertEqual(self.collector.status().get("invalid_power_on_hours_count"), sum(n <= i for n in (3, 4)))
+
+    def test_a_rejected_request_and_an_omitted_bay_are_not_device_absence(self) -> None:
+        self.collector._enumerate_scopes = AsyncMock(return_value=[self.healthy])
+        limits = {"power_on_hours": 8, "temperature_c": 8}
+        def collect(result, *, slow=True):
+            self.collector._fetch_smart_summaries = AsyncMock(side_effect=[result])
+            asyncio.run(self.collector.run_once(force_fast=True, force_slow=slow, include_due_intervals=False))
+        collect(_summary())
+        with self.assertRaises(HistorySourceError):
+            collect(HistorySourceError.rejected("synthetic denial", status_code=403))
+        collect({}, slow=False)
+        bundle = self.store.get_slot_history_bundle("healthy-system", "enc-a", 0, metric_limits=limits)
+        self.assertEqual(bundle["latest_values"], dict.fromkeys(limits))
+        self.assertEqual(bundle["metric_observations"]["power_on_hours"]["state"], "refused")
+        self.assertEqual(bundle["metric_observations"]["temperature_c"]["state"], "unavailable")
+        self.assertEqual(bundle["sample_counts"], dict.fromkeys(limits, 1))
+
     def test_total_smart_failure_is_not_recorded_as_success(self) -> None:
         self.collector._enumerate_scopes = AsyncMock(return_value=[self.failing])  # type: ignore[method-assign]
         self.collector._fetch_smart_summaries = AsyncMock(  # type: ignore[method-assign]

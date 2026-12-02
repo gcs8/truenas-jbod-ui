@@ -198,6 +198,7 @@ HISTORY_DIAGNOSTIC_STATUS_FIELDS = (
     "last_retention_error_kind",
     "last_retention_skip_reason",
     "last_retention_skip_until",
+    "invalid_power_on_hours_count",
     "last_retention_ran_without_backup",
     "last_backup_error",
     "last_backup_error_kind",
@@ -975,6 +976,7 @@ async def scope_slot_history(
                     "metrics": payload.get("metrics", {}),
                     "sample_counts": payload.get("sample_counts", {}),
                     "latest_values": payload.get("latest_values", {}),
+                    **({"metric_observations": payload["metric_observations"]} if payload.get("metric_observations") else {}),
                 }
                 for slot, payload in histories.items()
             },

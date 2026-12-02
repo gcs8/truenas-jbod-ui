@@ -297,6 +297,18 @@ class ReleasedSchemaUpgradeTests(unittest.TestCase):
             self.assertNotIn("gptid", _columns(connection, "metric_samples"))
             self.assertNotIn("disk_identity_key", _columns(connection, "slot_state_current"))
 
+    def test_released_store_gains_empty_observation_state_without_changing_samples(self) -> None:
+        path = self._database("observations", "v0.24.0-rc.5", stamp_like_release=True)
+        with closing(sqlite3.connect(path)) as conn:
+            self.assertNotIn("metric_observations_json", _columns(conn, "slot_state_current"))
+        for _ in range(2):
+            store = HistoryStore(str(path))
+            self.assertEqual(store.counts()["metric_sample_count"], SLOTS * SAMPLES_PER_SLOT)
+            with closing(sqlite3.connect(path)) as conn:
+                self.assertIn("metric_observations_json", _columns(conn, "slot_state_current"))
+                self.assertEqual(conn.execute("SELECT DISTINCT metric_observations_json FROM slot_state_current").fetchall(), [("{}",)])
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], CURRENT_SCHEMA_VERSION)
+
     def test_every_released_schema_upgrades_and_reopens_idempotently(self) -> None:
         cases = [(release, False) for release in RELEASED_SCHEMAS] + [("v0.22.2", True)]
         for release, stamped in cases:

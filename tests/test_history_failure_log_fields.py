@@ -174,7 +174,7 @@ class HistoryFailureLogFieldTests(unittest.IsolatedAsyncioTestCase):
             holder.commit()
             holder.execute("BEGIN EXCLUSIVE")
 
-            def write_against_lock(samples):
+            def write_against_lock(samples, *, observation_updates):
                 with closing(sqlite3.connect(locked_path, timeout=0)) as writer:
                     writer.execute("INSERT INTO sample (value) VALUES (1)")
 

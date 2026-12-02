@@ -10,7 +10,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field, PrivateAttr, ValidationError, field_validator
 
-from app.models.domain import utcnow
+from app.models.domain import SmartSummaryView, utcnow
 from app.services.atomic_write import write_atomically
 from app.services.json_state_budget import BudgetedJsonSource, JsonStateFileRefused
 
@@ -63,6 +63,33 @@ class SlotDetailCacheEntry(BaseModel):
         if isinstance(value, Mapping):
             return {key: item for key, item in value.items() if key not in MAPPING_OWNED_SLOT_FIELDS}
         return value
+
+
+def unavailable_smart_fields(summary: SmartSummaryView, previous: SlotDetailCacheEntry | None,
+                             stable_fields: tuple[str, ...]) -> tuple[dict[str, Any], str | None, bool]:
+    """Keep the last reading's date separate from the start of this outage."""
+    fields = dict(previous.smart_fields) if previous else {}
+    updated = previous.smart_updated_at if previous else None
+    if previous and fields and not updated and not fields.get("unavailable_since"):
+        updated = previous.updated_at
+    since = fields.get("unavailable_since") or utcnow().isoformat()
+    summary.unavailable_since = since
+    refused = sorted(set(summary.unread_fields).intersection(stable_fields))
+    for name in refused:
+        fields.pop(name, None)
+    if refused:
+        fields["unread_fields"] = refused
+    elif "unread_fields" in fields:
+        del fields["unread_fields"]
+    retained = any(fields.get(name) is not None for name in stable_fields)
+    reason = summary.unavailable_reason or "unavailable"
+    summary.unavailable_reason = reason
+    why = {"absent": "The device reported no SMART counters.", "refused": "The SMART read was refused.",
+           "unavailable": "SMART could not be read."}[reason]
+    fields.update(available=retained, unavailable_since=since, unavailable_reason=reason,
+                  message=f"{why} Unavailable since {since}." +
+                          (f" Showing last known readings from {updated}." if retained else ""))
+    return fields, updated, retained
 
 
 class SlotDetailStore:

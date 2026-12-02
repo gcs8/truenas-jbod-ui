@@ -1736,7 +1736,8 @@ class SnapshotExportService:
                 for metric_name, samples in metrics.items()
             }
             exported_payload["latest_values"] = {
-                metric_name: self._history_sample_value(samples[-1]) if samples else None
+                metric_name: self._history_sample_value(samples[-1])
+                if samples and metric_name not in (payload.get("metric_observations") or {}) else None
                 for metric_name, samples in metrics.items()
             }
             prepared_cache[cache_key] = exported_payload
