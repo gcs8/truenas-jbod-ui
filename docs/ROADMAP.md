@@ -11,17 +11,17 @@ are historical records, not active scope.
 
 ## Next lane
 
-Development continues on `main` after the `v0.23.0` tag. The next lane should
-stay practical and incremental:
+Development continues on `main` after the `v0.24.0` tag. The next version has
+not been assigned. The next cycle should stay practical and incremental:
 
 - keep richer platform-native Storage Fabric enrichment in small validated
   slices
 - keep weaker SAS/backplane/platform inferences visibly labeled instead of
   turning them into fake certainty
 
-Open work is tracked in the GitHub issue list. Every merged change adds a
-fragment under `changelog.d/`; the release cut writes those, together with the
-entries already under `## Unreleased`, into `CHANGELOG.md`.
+Open work is tracked in the GitHub issue list. Record changes that need release
+notes in `changelog.d/`. The next release collects those fragments into
+`CHANGELOG.md`; there is no separate `Unreleased` section to reopen.
 
 ## Guiding principle
 
