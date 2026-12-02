@@ -6,9 +6,18 @@ from datetime import datetime
 from typing import TYPE_CHECKING
 
 from app.models.domain import InventorySnapshot
+from app.services.parsers import ParsedSSHData, canonicalize_ssh_command
 
 if TYPE_CHECKING:
     from app.services.inventory_sources import InventorySourceBundle
+
+
+def ssh_disk_list_read(platform: str, outputs: dict[str, str], parsed: ParsedSSHData) -> bool:
+    """Check successful reads, not all command failures or the number of disks returned."""
+    if platform == "esxi" and (parsed.esxi_storcli_physical_drives or any(parsed.esxi_storcli_drive_lists.values())):
+        return True  # StorCLI can list physical drives independently of esxcli.
+    disk_command = "lsblk -OJ" if platform == "linux" else "esxcli storage core device list"
+    return any(canonicalize_ssh_command(command) == disk_command for command in outputs)
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,8 +42,15 @@ def discovery_failure_reason(snapshot: InventorySnapshot) -> str | None:
     else:
         source, label = "api", "API"
     status = snapshot.sources.get(source)
-    if status and status.enabled and not status.ok and not (source == "ssh" and status.required_ok is True):
-        return status.message or f"{label} inventory discovery failed."
+    if status and status.enabled:
+        if source == "ssh" and status.disk_list_read is not None:
+            if status.disk_list_read:
+                return None
+            # A successful diagnostic is not a disk list. Don't report its success message as the error.
+            if status.ok or status.required_ok:
+                return "SSH did not return a disk inventory list."
+        if not status.ok:
+            return status.message or f"{label} inventory discovery failed."
     return None
 
 

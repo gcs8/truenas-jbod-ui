@@ -385,6 +385,8 @@ class SourceStatus(BaseModel):
     # so the bay map is complete although `ok` is False. None, and left out of
     # the JSON, where nothing assessed it.
     required_ok: bool | None = Field(default=None, exclude_if=lambda value: value is None)
+    # Internal discovery evidence. A disk list can answer even when the bay map is incomplete.
+    disk_list_read: bool | None = Field(default=None, exclude=True)
 
 
 class SystemOption(BaseModel):

@@ -235,7 +235,7 @@ from app.services.ssh_probe import (
 from app.services import snapshot_export
 from app.services.export_inventory_recovery import ExportInventory, ExportInventoryRecoveries, ExportInventoryUnavailable
 from app.services.inventory_snapshot_reads import (
-    FailedDiscovery, InventoryDiscoveryUnavailable, InventorySnapshotReadMixin, discovery_failure_reason,
+    FailedDiscovery, InventoryDiscoveryUnavailable, InventorySnapshotReadMixin, discovery_failure_reason, ssh_disk_list_read,
 )
 from app.services.slot_detail_store import SlotDetailCacheEntry, SlotDetailStore
 from app.services.smartctl_status import smartctl_exit_flags
@@ -8252,6 +8252,9 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                     source_bundle,
                     selected_enclosure_id,
                 )
+            platform = self.system.truenas.platform
+            if platform in {"linux", "esxi"} and "ssh" in sources:
+                sources["ssh"].disk_list_read = ssh_disk_list_read(platform, source_bundle.ssh_outputs, ssh_data)
             for warning in ssh_data.warnings:
                 if warning not in warnings:
                     warnings.append(warning)

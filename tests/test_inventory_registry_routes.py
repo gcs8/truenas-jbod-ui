@@ -446,6 +446,69 @@ class NonApiDiscoveryRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(status["ok"])
         self.assertTrue(status["required_ok"])
 
+    async def test_linux_disk_survives_failed_configured_ses_page(self):
+        _, ssh, _ = self.configure("linux")
+        ssh.side_effect = None
+        ssh.return_value = [
+            SSHCommandResult("/usr/bin/lsblk -OJ", ok=True, stdout=json.dumps({
+                "blockdevices": [{"name": "sda", "type": "disk", "serial": "SYNTHETIC-DISK"}],
+            })),
+            SSHCommandResult("sg_ses -p ec /dev/sg0", ok=False, exit_code=1),
+        ]
+        status, _, body = await call_app(app_main.app, "GET", "/api/inventory")
+        self.assertEqual(status, 200)
+        inventory = json.loads(body)
+        self.assertEqual(inventory["summary"]["source_disk_count"], 1)
+        self.assertFalse(inventory["sources"]["ssh"]["ok"])
+        self.assertFalse(inventory["sources"]["ssh"]["required_ok"])  # The bay map is still incomplete.
+        self.assertTrue(any("SG SES enclosure status" in warning for warning in inventory["warnings"]))
+        status, _, body = await call_app(admin_main.app, "GET", "/api/admin/storage-views/candidates")
+        self.assertEqual(status, 200)
+        self.assertEqual([disk["serial"] for disk in json.loads(body)["candidates"]], ["SYNTHETIC-DISK"])
+
+    async def test_esxi_empty_device_list_survives_failed_unknown_command(self):
+        _, ssh, _ = self.configure("esxi")
+        ssh.side_effect = None
+        ssh.return_value = [SSHCommandResult("esxcli storage core device list", ok=True, stdout=""),
+                            SSHCommandResult("other-read", ok=False, exit_code=1)]
+        self.assertFalse((await self.assert_empty_recovery("ssh"))["ok"])
+
+    async def test_esxi_physical_drive_list_survives_failed_device_command(self):
+        _, ssh, _ = self.configure("esxi")
+        ssh.side_effect = None
+        output = json.dumps({"Controllers": [{"Command Status": {"Status": "Success"}, "Response Data": {
+            "PD LIST": [{"EID:Slt": "13:0", "DID": 0, "State": "Onln", "Model": "Synthetic"}],
+        }}]})
+        ssh.return_value = [SSHCommandResult("esxcli storage core device list", ok=False, exit_code=1),
+                            SSHCommandResult("storcli /c0/eall/sall show all J", ok=True, stdout=output)]
+        status, _, body = await call_app(app_main.app, "GET", "/api/inventory")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["summary"]["source_disk_count"], 1)
+
+    async def test_unrelated_ssh_success_does_not_establish_an_empty_disk_list(self):
+        for platform in ("linux", "esxi"):
+            with self.subTest(platform=platform):
+                _, ssh, _ = self.configure(platform)
+                ssh.side_effect = None
+                ssh.return_value = [SSHCommandResult("other-read", ok=True, stdout="ok")]
+                status, _, body = await call_app(app_main.app, "GET", "/api/inventory")
+                self.assertEqual(status, 503)
+                self.assertEqual(json.loads(body)["error"], "inventory_discovery_unavailable")
+
+    async def test_truenas_disk_list_survives_failed_enclosure_and_ssh_reads(self):
+        for platform in ("core", "scale"):
+            with self.subTest(platform=platform):
+                service, _, _ = self.configure(platform)
+                raw = TrueNASRawData(enclosures=[], disks=[{"name": "da0", "serial": "SYNTHETIC-DISK"}],
+                                     pools=[], disk_temperatures={}, smart_test_results=[], enclosure_query_failed=True)
+                with patch.object(service.truenas_client, "fetch_all", return_value=raw):
+                    status, _, body = await call_app(app_main.app, "GET", "/api/inventory")
+                self.assertEqual(status, 200)
+                inventory = json.loads(body)
+                self.assertEqual(inventory["summary"]["source_disk_count"], 1)
+                self.assertFalse(inventory["sources"]["api"]["ok"])
+                self.assertEqual([slot["serial"] for slot in inventory["slots"]], ["SYNTHETIC-DISK"])
+
     async def test_bmc_requires_a_drive_read_not_just_reachable_system_metadata(self):
         service, _, redfish = self.configure("ipmi")
 
