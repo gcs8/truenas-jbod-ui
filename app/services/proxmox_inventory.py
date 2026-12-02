@@ -103,6 +103,13 @@ def build_snapshot(
             )
         )
     retention = build_disk_retention_accounting(source_disks=member.disks if member else [], slots=slots)
+    disk_census = member.disk_census if member else "not_read"
+    if disk_census == "observed":
+        inventory_status = "available"
+    elif disk_census == "partial":
+        inventory_status = "partial"
+    else:
+        inventory_status = "unavailable"
     context = {
         "member": member.name if member else None,
         "members": [
@@ -115,9 +122,9 @@ def build_snapshot(
             for m in members
         ],
         "storage_definitions": cluster.storage if cluster else None,
-        "disk_census": member.disk_census if member else "not_read",
+        "disk_census": disk_census,
         "san": member.san if member else "not_read",
-        "topology_complete": cluster is not None and (not member or member.disk_census == "observed"),
+        "topology_complete": disk_census == "observed",
     }
     sections = [
         {
@@ -165,7 +172,7 @@ def build_snapshot(
         capabilities={
             "inventory": PlatformCapability(
                 label="Local disk inventory",
-                status="available" if context["topology_complete"] else "partial",
+                status=inventory_status,
                 summary="Member disk list and whole-disk health from the Proxmox API.",
                 sources=["api"],
             )

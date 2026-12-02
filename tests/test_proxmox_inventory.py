@@ -1,11 +1,13 @@
 """Synthetic cluster replay. No HTTP listener, resolver or appliance required."""
 
 import hashlib
+import http.client
 import io
 import json
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest.mock import Mock, patch
 
 from app.config import PathConfig, Settings, SystemConfig, TrueNASConfig
@@ -61,9 +63,10 @@ class ProxmoxInventoryTests(unittest.IsolatedAsyncioTestCase):
             ),
         )
         self.service = InventoryRegistry(settings).get_service(None)
-        self.client = self.service.truenas_client
-        assert isinstance(self.client, pve.ProxmoxClient)
-        self.responses = {
+        client = self.service.truenas_client
+        assert isinstance(client, pve.ProxmoxClient)
+        self.client = client
+        self.responses: dict[str, Any] = {
             "/cluster/resources": [dict(type="node", node=n, status="online") for n in MEMBERS],
             "/storage": [dict(storage="paper-store", type="dir", private="never-project")],
         }
@@ -148,6 +151,8 @@ class ProxmoxInventoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("denied", " ".join(snap.warnings))
         peer = await self.service.get_snapshot(selected_enclosure_id="virtual-system:proxmox:velvet-kite")
         self.assertEqual(peer.platform_context["disk_census"], "unavailable")
+        self.assertEqual(peer.capabilities["inventory"].status, "unavailable")
+        self.assertEqual(snap.capabilities["inventory"].status, "available")
         self.assertNotIn("/nodes/velvet-kite/disks/smart?disk=%2Fdev%2Fnvme7n4&healthonly=1", self.sent)
 
     async def test_unknown_locality_and_failed_health_are_not_guessed(self):
@@ -162,8 +167,15 @@ class ProxmoxInventoryTests(unittest.IsolatedAsyncioTestCase):
         }
         snap = await self.service.get_snapshot(selected_enclosure_id="virtual-system:proxmox:paper-moon")
         self.assertEqual(snap.platform_context["disk_census"], "partial")
+        self.assertEqual(snap.capabilities["inventory"].status, "partial")
         self.assertEqual([slot.state.value for slot in snap.slots], ["fault"])
         self.assertFalse(any("sdz&" in route or "nvme9n2&" in route for route in self.sent))
+
+    async def test_observed_empty_member_inventory_is_available(self):
+        self.responses["/nodes/paper-moon/disks/list?skipsmart=1"] = []
+        snap = await self.service.get_snapshot(selected_enclosure_id="virtual-system:proxmox:paper-moon")
+        self.assertEqual(snap.summary.disk_count, 0)
+        self.assertEqual(snap.capabilities["inventory"].status, "available")
 
     async def test_authentication_and_redirect_stop_before_any_followup(self):
         for code, reason in ((401, "authentication"), (302, "redirect")):
@@ -172,6 +184,7 @@ class ProxmoxInventoryTests(unittest.IsolatedAsyncioTestCase):
                 self.responses["/cluster/resources"] = code
                 snap = await self.service.get_snapshot(force_refresh=True)
                 self.assertFalse(snap.sources["api"].ok)
+                self.assertEqual(snap.capabilities["inventory"].status, "unavailable")
                 self.assertIn(reason, snap.sources["api"].message)
                 self.assertEqual(self.sent, ["/cluster/resources"])
 
@@ -199,12 +212,75 @@ class ProxmoxInventoryTests(unittest.IsolatedAsyncioTestCase):
             self.client.get("/nodes/paper-moon/storage/paper/content", "synthetic-value", timeout=1)
         self.assertEqual(self.sent, [])
 
+    def test_slow_socket_reads_share_the_collection_deadline(self):
+        # Exercise HTTPResponse itself, including its internal reads for chunk framing.
+        self.client.config.timeout_seconds = 600
+        fixed_body = b'{"data": []}' + b" " * 64
+        for framing, body in (
+            (f"Content-Length: {len(fixed_body)}".encode(), fixed_body),
+            (b"Transfer-Encoding: chunked", b"c;" + b"a" * 400 + b'\r\n{"data": []}\r\n0\r\n\r\n'),
+        ):
+            with self.subTest(framing=framing):
+                clock = Mock()
+                clock.monotonic.return_value = 0
+                sock = Mock()
+                sock.getpeercert.return_value = LEAF
+                headers = b"HTTP/1.1 200 OK\r\nConnection: close\r\n" + framing + b"\r\n\r\n"
+                pieces = iter([headers, *(bytes([byte]) for byte in body)])
+
+                class Stream(io.RawIOBase):
+                    def readable(self):
+                        return True
+
+                    def readinto(self, buf):
+                        piece = next(pieces, b"")
+                        if piece != headers:
+                            timeout = sock.gettimeout()
+                            clock.monotonic.return_value += min(7, timeout)
+                            if timeout < 7:
+                                raise TimeoutError
+                        buf[:len(piece)] = piece
+                        return len(piece)
+
+                sock.makefile.return_value = io.BufferedReader(Stream())
+                sock.gettimeout.return_value = 10
+                sock.settimeout.side_effect = lambda value: setattr(sock.gettimeout, "return_value", value)
+                conn = http.client.HTTPConnection("fixture.invalid")
+                conn.connect = lambda: setattr(conn, "sock", sock)
+                with patch.object(pve, "HTTPSConnection", return_value=conn), patch.object(pve, "time", clock):
+                    with self.assertRaisesRegex(pve.ReadFailure, "timed out"):
+                        self.client.collect()
+                self.assertEqual(clock.monotonic(), 300)
+                self.assertTrue(sock.makefile.return_value.closed)
+                sock.sendall.assert_called_once()
+
+    def test_response_body_size_boundary(self):
+        route = "/storage"
+        overhead = len(json.dumps({"data": ""}).encode())
+        for extra in (0, 1):
+            with self.subTest(extra=extra):
+                value = "x" * (pve.MAX_BODY - overhead + extra)
+                self.responses[route] = value
+                if extra:
+                    with self.assertRaisesRegex(pve.ReadFailure, "response too large"):
+                        self.client.get(route, "synthetic-value", timeout=10)
+                else:
+                    self.assertEqual(self.client.get(route, "synthetic-value", timeout=10), value)
+
     def test_deferred_san_reader_501_is_not_an_empty_path_census(self):
         reader = Mock(side_effect=pve.ReadFailure.from_status(501))
         data = self.client.collect(san_reader=reader)
         self.assertEqual([m.san for m in data.members], ["unsupported", "unsupported"])
         self.assertTrue(all(len(m.disks) == 1 for m in data.members))
         self.assertFalse(any("/san/" in route for route in self.sent))
+
+    def test_unexpected_san_reader_error_is_local_to_that_member(self):
+        reader = Mock(side_effect=[RuntimeError("private hook detail"), "observed"])
+        cluster = self.client.collect(san_reader=reader)
+        self.assertEqual([m.san for m in cluster.members], ["unavailable", "observed"])
+        self.assertTrue(all(m.disk_census == "observed" for m in cluster.members))
+        self.assertNotIn("private hook detail", repr(cluster))
+        self.assertCountEqual(self.sent, self.responses)
 
     def test_setup_round_trip_and_unsafe_configs(self):
         payload = SystemSetupRequest(

@@ -29,6 +29,9 @@ permissions. Do not grant mutation or guest permissions to fill a gap.
 | `/nodes/{node}/disks/smart?disk=…&healthonly=1` | Health for an admitted member device; no attributes, self-test or health read on a SAN path. |
 | `/storage` | Configured storage names and types. A definition is not proof of availability or backing. |
 
+The Proxmox API SMART health read may wake idle disks, so choose a refresh interval
+that fits your disk standby policy.
+
 The member selector shows disks in a virtual list, not a shelf or HA pair.
 Device names are member-local. Missing, denied and unread health are not a
 pass. An unread member does not remove a readable peer. Only qualified whole

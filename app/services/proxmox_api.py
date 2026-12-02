@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import http.client
+import io
 import json
 import os
 import re
@@ -11,6 +12,7 @@ import ssl
 import stat
 import time
 from collections.abc import Callable
+from contextlib import closing
 from dataclasses import dataclass, field
 from urllib.parse import urlencode, urlsplit
 
@@ -121,12 +123,58 @@ def proxmox_request_destination(config: TrueNASConfig) -> tuple[str, str | None]
     return f"https://{authority}/api2/json", config.tls_server_name or url.hostname
 
 
+def _remaining(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ReadFailure("timed out")
+    return remaining
+
+
+class _DeadlineReader(io.RawIOBase):
+    """Re-arm the socket for each receive, including HTTP header and chunk framing reads."""
+
+    def __init__(self, stream, sock, timeout: float, deadline: float):
+        self.stream = stream
+        self.sock = sock
+        self.timeout = timeout
+        self.deadline = deadline
+
+    def readable(self):
+        return True
+
+    def readinto(self, buf):
+        self.sock.settimeout(min(self.timeout, _remaining(self.deadline)))
+        # A buffered readinto() can issue multiple receives with the same timeout.
+        return self.stream.readinto1(buf)
+
+    def close(self):
+        try:
+            self.stream.close()
+        finally:
+            super().close()
+
+
+def _response_class(timeout: float, deadline: float) -> type[http.client.HTTPResponse]:
+    class DeadlineResponse(http.client.HTTPResponse):
+        def __init__(self, sock, *args, **kwargs):
+            super().__init__(sock, *args, **kwargs)
+            # Keep the socket file's own reference even for Connection: close responses.
+            self.fp = io.BufferedReader(_DeadlineReader(self.fp, sock, timeout, deadline))
+
+    return DeadlineResponse
+
+
 class ProxmoxClient:
     def __init__(self, config: TrueNASConfig):
         self.config = config
 
-    def get(self, route: str, secret: str, *, timeout: float, context: ssl.SSLContext | None = None):
+    def get(
+        self, route: str, secret: str, *, timeout: float, context: ssl.SSLContext | None = None,
+        deadline: float | None = None,
+    ):
         allow_get(route)
+        if deadline is None:
+            deadline = time.monotonic() + timeout
         config = self.config
         base, server_name = proxmox_request_destination(config)
         url = urlsplit(base)
@@ -134,33 +182,40 @@ class ProxmoxClient:
         conn = HTTPSConnection(
             url.hostname,
             port=url.port,
-            timeout=timeout,
+            timeout=min(timeout, _remaining(deadline)),
             context=context or build_tls_client_context(config),
             server_hostname=server_name,
         )
+        conn.response_class = _response_class(timeout, deadline)
         try:
             conn.connect()
             cert = conn.sock.getpeercert(binary_form=True)
             if not cert or hashlib.sha256(cert).hexdigest() != config.tls_leaf_sha256:
                 raise ReadFailure("certificate pin mismatch")
+            conn.sock.settimeout(min(timeout, _remaining(deadline)))
             conn.auto_open = False  # only this authenticated socket may receive the token
             conn.request(
                 "GET",
                 "/api2/json" + route,
                 headers={"Authorization": f"PVEAPIToken={config.token_id}={secret}"},
             )
-            response = conn.getresponse()
-            if response.status != 200:
-                raise ReadFailure.from_status(response.status)
-            body = response.read(MAX_BODY + 1)
-            if len(body) > MAX_BODY:
-                raise ReadFailure("response too large")
+            with closing(conn.getresponse()) as response:
+                if response.status != 200:
+                    raise ReadFailure.from_status(response.status)
+                body = bytearray()
+                while chunk := response.read(min(64 * 1024, MAX_BODY + 1 - len(body))):
+                    body.extend(chunk)
+                    if len(body) > MAX_BODY:
+                        raise ReadFailure("response too large")
+                _remaining(deadline)
             payload = json.loads(body)
             if not isinstance(payload, dict) or "data" not in payload:
                 raise ReadFailure("invalid response")
             return payload["data"]
         except ssl.SSLCertVerificationError:
             raise ReadFailure("certificate verification failed") from None
+        except TimeoutError:
+            raise ReadFailure("timed out") from None
         except (OSError, http.client.HTTPException):
             raise ReadFailure("unavailable") from None
         except (ValueError, RecursionError):
@@ -169,6 +224,11 @@ class ProxmoxClient:
             conn.close()
 
     def collect(self, *, san_reader: SanCoverageReader | None = None) -> Cluster:
+        """Collect local inventory. SAN hooks must raise only ReadFailure with a safe reason.
+
+        Any other hook exception marks that member's SAN coverage unavailable without
+        exposing the exception text or interrupting the rest of the collection.
+        """
         config = self.config
         context = build_tls_client_context(config)
         assert config.token_secret_file is not None
@@ -176,10 +236,7 @@ class ProxmoxClient:
         deadline = time.monotonic() + min(max(1, config.timeout_seconds), 300)
 
         def get(route):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise ReadFailure("timed out")
-            return self.get(route, secret, timeout=min(remaining, 10), context=context)
+            return self.get(route, secret, timeout=10, context=context, deadline=deadline)
 
         cluster = Cluster()
         names = set()
@@ -226,6 +283,8 @@ class ProxmoxClient:
                     member.san = san_reader(member.name)
                 except ReadFailure as exc:
                     member.san = str(exc)
+                except Exception:
+                    member.san = "unavailable"
         return cluster
 
     @staticmethod
