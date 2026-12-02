@@ -30,7 +30,9 @@ permissions. Do not grant mutation or guest permissions to fill a gap.
 | `/storage` | Configured storage names and types. A definition is not proof of availability or backing. |
 
 The Proxmox API SMART health read may wake idle disks, so choose a refresh interval
-that fits your disk standby policy.
+that fits your disk standby policy. Selections and forced refreshes within 30 seconds
+of a completed cluster read reuse that read and its original timestamp. If the
+read was invalidated, the server returns a retryable busy response instead.
 
 The member selector shows disks in a virtual list, not a shelf or HA pair.
 Device names are member-local. Missing, denied and unread health are not a

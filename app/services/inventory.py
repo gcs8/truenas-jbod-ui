@@ -2170,6 +2170,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             # filters bays), so they must be collected again.
             return
         self._source_bundle = previous._source_bundle
+        self._proxmox_read_window = previous._proxmox_read_window
         self._source_bundle_published_sequence = previous._source_bundle_published_sequence
         self._sg_ses_device_cache_generation = previous._sg_ses_device_cache_generation
         self._source_bundle_until = min(
@@ -2459,10 +2460,13 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         )
         required_source_publication = minimum_source_publication
         if required_source_publication is None and force_refresh and refresh_sources:
-            required_source_publication = SourcePublication(
-                sequence=observed_source_publication.sequence + 1,
-                sg_cache_generation=observed_source_publication.sg_cache_generation + 1,
-            )
+            if self._proxmox_read_cooling_down():
+                required_source_publication = SourcePublication(sequence=self._proxmox_read_window[1])
+            else:
+                required_source_publication = SourcePublication(
+                    sequence=observed_source_publication.sequence + 1,
+                    sg_cache_generation=observed_source_publication.sg_cache_generation + 1,
+                )
         source_publications: list[SourcePublication] = []
         discovery_detail_commits: list[Callable[[Callable[[], bool]], Awaitable[None]]] = []
         discovery_fence: list[int] = []
@@ -3820,11 +3824,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             allow_stale_cache=not force_refresh,
         )
         if self.system.truenas.platform == "proxmox":
-            # Member choices already came from the cluster. There are no chassis
-            # layouts to score and a cache-only export must not start a new read.
-            order = [f"enclosure:{item.id}" for item in active_snapshot.enclosures] if include_view_order else []
-            return StorageViewRuntimePayload(system_id=self.system.id, system_label=self.system.label or self.system.id,
-                                             views=[], view_order=order, default_selection=order[0] if order else None)
+            return proxmox_inventory.view_runtime(self.system, active_snapshot, include_view_order)
         active_inputs = self._opening_order_inputs_for(active_snapshot)
         if active_inputs is not None:
             source_bundle = active_inputs[0]
@@ -5293,7 +5293,10 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                 self._observe_inventory_source_bundle_request("hit-after-wait")
                 return CacheResult(self._source_bundle, "hit-after-wait")
             now = utcnow()
-            if not force_refresh and self._source_bundle is not None and now < self._source_bundle_until:
+            reuse_cluster = self._reuse_proxmox_cluster_read()  # under the per-system source lock
+            if self._source_bundle is not None and (
+                reuse_cluster or (not force_refresh and now < self._source_bundle_until)
+            ):
                 add_perf_metadata(inventory_source_cache="hit-after-wait", system_id=self.system.id)
                 self._observe_inventory_source_bundle_request("hit-after-wait")
                 return CacheResult(self._source_bundle, "hit-after-wait")

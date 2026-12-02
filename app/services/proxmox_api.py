@@ -14,6 +14,7 @@ import time
 from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from urllib.parse import urlencode, urlsplit
 
 from app.config import TrueNASConfig
@@ -27,6 +28,8 @@ DEVICE = r"(?:sd[a-z]{1,4}|nvme[0-9]{1,5}n[0-9]{1,8})"
 MAX_BODY = 4 * 1024 * 1024
 MAX_MEMBERS = 64
 MAX_DISKS = 512
+# One cluster read can wake disks on every member. Space even forced reads apart.
+MIN_CLUSTER_REFRESH_SECONDS = 30
 
 
 def allow_get(route: str) -> None:
@@ -96,6 +99,7 @@ class Cluster:
     members: list[Member] = field(default_factory=list)
     storage: list[dict[str, str]] | None = None
     warnings: list[str] = field(default_factory=list)
+    read_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
 
 # TODO(#1612): a separately qualified member reader can report SAN coverage.

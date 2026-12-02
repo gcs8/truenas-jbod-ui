@@ -58,7 +58,7 @@ from app.services.parsers import (
     fixed_device_sg_ses_reads,
     normalize_text,
 )
-from app.services.proxmox_api import Cluster, ReadFailure
+from app.services.proxmox_api import MIN_CLUSTER_REFRESH_SECONDS, Cluster, ReadFailure
 from app.services.sas_fabric import (
     CORE_DMIDECODE_SLOT_OPTIONAL_COMMAND,
     CORE_MPR_DMESG_EVENTS_COMMAND,
@@ -1345,6 +1345,22 @@ class InventorySourceCollectionMixin:
             commands.append(CORE_MPR_SYSCTL_LOCATION_COMMAND)
         return commands
 
+    # Monotonic end of the cooldown and the only source publication it can reuse.
+    _proxmox_read_window = (0.0, 0)
+
+    def _proxmox_read_cooling_down(self) -> bool:
+        until, sequence = self._proxmox_read_window
+        return sequence > 0 and time.monotonic() < until
+
+    def _reuse_proxmox_cluster_read(self) -> bool:
+        if not self._proxmox_read_cooling_down():
+            return False
+        bundle = self._source_bundle
+        if bundle is None or bundle.publication.sequence != self._proxmox_read_window[1]:
+            # The last attempt was invalidated or abandoned. Don't resurrect an old read.
+            raise _facade.SnapshotStateBusyError(reason="proxmox-read-cooldown")
+        return True
+
     async def _collect_inventory_source_bundle(self) -> InventorySourceBundle:
         if self.system.truenas.platform == "proxmox":
             cluster = None
@@ -1357,10 +1373,16 @@ class InventorySourceCollectionMixin:
                 warnings = [message]
             else:
                 warnings = cluster.warnings
-                message = "Proxmox API inventory partially read." if warnings else "Proxmox API inventory read."
+                message = "Proxmox API member list read."
+            finally:
+                # The per-system source lock is still held. Even cancellation waits for
+                # the worker to finish; space the next read from completion, not start.
+                self._proxmox_read_window = (
+                    time.monotonic() + MIN_CLUSTER_REFRESH_SECONDS, self._source_bundle_published_sequence + 1,
+                )
             return InventorySourceBundle(
                 raw_data=TrueNASRawData([], [], [], {}, []), ssh_outputs={}, ssh_collected=False,
-                warnings=warnings, sources={"api": SourceStatus(enabled=True, ok=not warnings, message=message),
+                warnings=warnings, sources={"api": SourceStatus(enabled=True, ok=cluster is not None, message=message),
                                            "ssh": SourceStatus(enabled=False, ok=True),
                                            "bmc": SourceStatus(enabled=False, ok=True)},
                 scale_ses_data=ParsedSSHData(), quantastor_ses_data=ParsedSSHData(), proxmox=cluster,

@@ -1,10 +1,12 @@
 """Synthetic cluster replay. No HTTP listener, resolver or appliance required."""
 
+import asyncio
 import hashlib
 import http.client
 import io
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -13,8 +15,10 @@ from unittest.mock import Mock, patch
 from app.config import PathConfig, Settings, SystemConfig, TrueNASConfig
 from app.models.domain import SystemSetupRequest
 from app.services import proxmox_api as pve
+from app.services.inventory import SnapshotStateBusyError
 from app.services.inventory_registry import InventoryRegistry
 from app.services.system_setup import SystemSetupService
+from history_service.collector import HistoryCollector
 
 
 LEAF = b"invented certificate bytes"
@@ -142,6 +146,60 @@ class ProxmoxInventoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((total.source_disk_count, total.rendered_unique_disk_count), (2, 2))
         self.assertCountEqual(self.sent, self.responses.keys())
 
+    async def test_history_trust_follows_each_members_census(self):
+        self.responses["/storage"] = 403
+        self.responses["/nodes/paper-moon/disks/smart?disk=%2Fdev%2Fnvme7n4&healthonly=1"] = 503
+        self.responses["/nodes/velvet-kite/disks/list?skipsmart=1"] = 403
+        observed = await self.service.get_snapshot()
+        denied = await self.service.get_snapshot(selected_enclosure_id="virtual-system:proxmox:velvet-kite")
+        self.assertTrue(any("Storage definitions: denied" in w for w in observed.warnings))
+        self.assertIsNone(observed.slots[0].health)
+        self.assertIsNone(HistoryCollector._scope_skip_reason(observed.model_dump()))
+        self.assertEqual(HistoryCollector._scope_skip_reason(denied.model_dump()), "api_untrusted")
+
+    async def test_default_selection_uses_readable_member_even_when_sorted_second(self):
+        self.responses["/nodes/paper-moon/disks/list?skipsmart=1"] = 503
+        snap = await self.service.get_snapshot(require_discovery=True)
+        first, second = [item.id for item in snap.enclosures]
+        self.assertEqual(snap.selected_enclosure_id, second)
+        explicit = await self.service.get_snapshot(selected_enclosure_id=first)
+        for selection in (snap, explicit):
+            runtime = await self.service.get_storage_view_runtime(snapshot=selection, cache_only=True)
+            self.assertEqual(runtime.view_order, [f"enclosure:{first}", f"enclosure:{second}"])
+            self.assertEqual(runtime.default_selection, f"enclosure:{second}")
+        self.assertEqual(explicit.selected_enclosure_id, first)
+
+    async def test_forced_member_refreshes_share_a_rate_limited_cluster_read(self):
+        self.service.settings.app.source_bundle_cache_ttl_seconds = 0
+        self.service.settings.app.snapshot_cache_ttl_seconds = 0
+        scopes = [f"virtual-system:proxmox:{name}" for name in MEMBERS]
+        with patch("app.services.inventory_sources.time", wraps=time) as clock:
+            clock.monotonic.return_value = 100.0
+            first = await self.service.get_snapshot(force_refresh=True, require_discovery=True)
+            self.assertCountEqual(self.sent, self.responses)
+            self.sent.clear()
+            self.responses["/nodes/velvet-kite/disks/list?skipsmart=1"][0]["serial"] = "INVENTED-NEW"
+            clock.monotonic.return_value = 129.9
+            for scope in scopes:
+                reused = await self.service.get_snapshot(force_refresh=True, selected_enclosure_id=scope)
+                self.assertEqual(reused.selected_enclosure_id, scope)
+                self.assertEqual(self.sent, [])
+                self.assertEqual(reused.last_updated, first.last_updated)
+            clock.monotonic.return_value = 130.0
+            updated = await asyncio.gather(*(
+                self.service.get_snapshot(force_refresh=True, selected_enclosure_id=scope) for scope in scopes
+            ))
+            self.assertCountEqual(self.sent, self.responses)
+            self.assertEqual(updated[1].slots[0].serial, "INVENTED-NEW")
+
+    async def test_cooldown_never_reuses_invalidated_inventory(self):
+        await self.service.get_snapshot(force_refresh=True)
+        self.service.invalidate_snapshot_cache(reason="test", invalidate_source_bundle=True)
+        self.sent.clear()
+        with self.assertRaises(SnapshotStateBusyError):
+            await self.service.get_snapshot(force_refresh=True)
+        self.assertEqual(self.sent, [])
+
     async def test_partial_member_retains_peer_and_denied_smart_is_not_healthy(self):
         self.responses["/nodes/velvet-kite/disks/list?skipsmart=1"] = 503
         self.responses["/nodes/paper-moon/disks/smart?disk=%2Fdev%2Fnvme7n4&healthonly=1"] = 403
@@ -154,6 +212,22 @@ class ProxmoxInventoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(peer.capabilities["inventory"].status, "unavailable")
         self.assertEqual(snap.capabilities["inventory"].status, "available")
         self.assertNotIn("/nodes/velvet-kite/disks/smart?disk=%2Fdev%2Fnvme7n4&healthonly=1", self.sent)
+
+    async def test_aborted_cluster_read_cannot_serve_an_older_publication_as_fresh(self):
+        clock = self.enterContext(patch("app.services.inventory_sources.time", wraps=time))
+        clock.monotonic.return_value = 100.0
+        await self.service.get_snapshot(force_refresh=True)
+        clock.monotonic.return_value = 130.0
+        with patch.object(self.client, "collect", side_effect=asyncio.CancelledError):
+            with self.assertRaises(asyncio.CancelledError):
+                await self.service.get_snapshot(force_refresh=True)
+        self.sent.clear()
+        with self.assertRaises(SnapshotStateBusyError):
+            await self.service.get_snapshot(force_refresh=True)
+        self.assertEqual(self.sent, [])
+        clock.monotonic.return_value = 160.0
+        await self.service.get_snapshot(force_refresh=True)
+        self.assertCountEqual(self.sent, self.responses)
 
     async def test_unknown_locality_and_failed_health_are_not_guessed(self):
         self.responses["/nodes/paper-moon/disks/list?skipsmart=1"].extend(
@@ -168,6 +242,7 @@ class ProxmoxInventoryTests(unittest.IsolatedAsyncioTestCase):
         snap = await self.service.get_snapshot(selected_enclosure_id="virtual-system:proxmox:paper-moon")
         self.assertEqual(snap.platform_context["disk_census"], "partial")
         self.assertEqual(snap.capabilities["inventory"].status, "partial")
+        self.assertEqual(HistoryCollector._scope_skip_reason(snap.model_dump()), "api_untrusted")
         self.assertEqual([slot.state.value for slot in snap.slots], ["fault"])
         self.assertFalse(any("sdz&" in route or "nvme9n2&" in route for route in self.sent))
 
@@ -175,10 +250,13 @@ class ProxmoxInventoryTests(unittest.IsolatedAsyncioTestCase):
         self.responses["/nodes/paper-moon/disks/list?skipsmart=1"] = []
         snap = await self.service.get_snapshot(selected_enclosure_id="virtual-system:proxmox:paper-moon")
         self.assertEqual(snap.summary.disk_count, 0)
+        self.assertIsNone(HistoryCollector._scope_skip_reason(snap.model_dump()))
         self.assertEqual(snap.capabilities["inventory"].status, "available")
 
     async def test_authentication_and_redirect_stop_before_any_followup(self):
-        for code, reason in ((401, "authentication"), (302, "redirect")):
+        clock = self.enterContext(patch("app.services.inventory_sources.time", wraps=time))
+        for started, (code, reason) in enumerate(((401, "authentication"), (302, "redirect"))):
+            clock.monotonic.return_value = started * pve.MIN_CLUSTER_REFRESH_SECONDS
             with self.subTest(code=code):
                 self.sent.clear()
                 self.responses["/cluster/resources"] = code

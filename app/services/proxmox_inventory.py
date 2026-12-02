@@ -12,7 +12,9 @@ from app.models.domain import (
     SlotView,
     SmartSummaryView,
     SourceStatus,
+    StorageViewRuntimePayload,
     SystemOption,
+    utcnow,
 )
 from app.services.inventory_accounting import build_disk_retention_accounting
 from app.services.parsers import format_bytes
@@ -40,6 +42,17 @@ def member_view(member: Member) -> EnclosureOption:
     )
 
 
+def view_runtime(system: SystemConfig, snapshot: InventorySnapshot, include_view_order: bool) -> StorageViewRuntimePayload:
+    # Options and the preferred readable member belong to this snapshot, including on cache-only exports.
+    order = [f"enclosure:{item.id}" for item in snapshot.enclosures] if include_view_order else []
+    default_id = snapshot.platform_context.get("default_enclosure_id")
+    default = f"enclosure:{default_id}" if default_id else None
+    return StorageViewRuntimePayload(
+        system_id=system.id, system_label=system.label or system.id, views=[], view_order=order,
+        default_selection=default if default in order else None,
+    )
+
+
 def smart_summary(slot: SlotView) -> SmartSummaryView:
     return SmartSummaryView(
         available=slot.health not in (None, "UNKNOWN", "SMART Disabled"),
@@ -58,9 +71,8 @@ def build_snapshot(
 ) -> InventorySnapshot:
     members = cluster.members if cluster else []
     options = [member_view(m) for m in members]
-    member = next((m for m in members if member_id(m.name) == selection), None)
-    if member is None and members:
-        member = next((m for m in members if m.disk_census == "observed"), members[0])
+    preferred = next((m for m in members if m.disk_census == "observed"), members[0] if members else None)
+    member = next((m for m in members if member_id(m.name) == selection), preferred)
     selected = member_view(member) if member else None
     slots = []
     for index, disk in enumerate(member.disks if member else []):
@@ -110,7 +122,14 @@ def build_snapshot(
         inventory_status = "partial"
     else:
         inventory_status = "unavailable"
+    if member is not None:
+        # History trusts the selected member's census, not optional enrichment or a peer's read.
+        sources = {
+            **sources,
+            "api": SourceStatus(enabled=True, ok=disk_census == "observed", message=f"Member disk census: {disk_census}."),
+        }
     context = {
+        "default_enclosure_id": member_id(preferred.name) if preferred else None,
         "member": member.name if member else None,
         "members": [
             {
@@ -150,6 +169,7 @@ def build_snapshot(
         "sections": sections,
     }
     return InventorySnapshot(
+        last_updated=cluster.read_at if cluster is not None else utcnow(),
         slots=slots,
         enclosures=options,
         layout_slot_count=len(slots),
