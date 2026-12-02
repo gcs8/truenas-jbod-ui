@@ -132,6 +132,7 @@ SHARDS: dict[str, tuple[str, ...]] = {
         "test_process_secrets",
         "test_profile_builder",
         "test_prometheus_alert_rules",
+        "test_proxmox_inventory",
         "test_public_demo_provenance",
         "test_public_screenshots",
         "test_qa_script_credentials",
