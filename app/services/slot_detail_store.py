@@ -6,7 +6,7 @@ import threading
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, PrivateAttr, ValidationError, field_validator
 
@@ -38,6 +38,8 @@ class SlotDetailCacheEntry(BaseModel):
     # to the pre-#521 shape so an existing file loads unchanged.
     smart_updated_at: str | None = None
     smart_stale: bool = False
+    unavailable_since: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    unavailable_reason: Literal["absent", "refused", "unavailable"] | None = Field(default=None, exclude_if=lambda v: v is None)
     # Whether the most recently published view of this bay carried no strong
     # identifier (#525). The entry itself is kept as historical evidence, but a
     # reader that has no slot view to gate on must not serve it while this is
@@ -65,31 +67,34 @@ class SlotDetailCacheEntry(BaseModel):
         return value
 
 
-def unavailable_smart_fields(summary: SmartSummaryView, previous: SlotDetailCacheEntry | None,
-                             stable_fields: tuple[str, ...]) -> tuple[dict[str, Any], str | None, bool]:
-    """Keep the last reading's date separate from the start of this outage."""
-    fields = dict(previous.smart_fields) if previous else {}
-    updated = previous.smart_updated_at if previous else None
-    if previous and fields and not updated and not fields.get("unavailable_since"):
-        updated = previous.updated_at
-    since = fields.get("unavailable_since") or utcnow().isoformat()
-    summary.unavailable_since = since
-    refused = sorted(set(summary.unread_fields).intersection(stable_fields))
-    for name in refused:
-        fields.pop(name, None)
-    if refused:
-        fields["unread_fields"] = refused
-    elif "unread_fields" in fields:
-        del fields["unread_fields"]
-    retained = any(fields.get(name) is not None for name in stable_fields)
-    reason = summary.unavailable_reason or "unavailable"
-    summary.unavailable_reason = reason
-    why = {"absent": "The device reported no SMART counters.", "refused": "The SMART read was refused.",
-           "unavailable": "SMART could not be read."}[reason]
-    fields.update(available=retained, unavailable_since=since, unavailable_reason=reason,
-                  message=f"{why} Unavailable since {since}." +
-                          (f" Showing last known readings from {updated}." if retained else ""))
-    return fields, updated, retained
+    def record_unavailable(self, summary: SmartSummaryView, previous: SlotDetailCacheEntry | None,
+                           stable_fields: tuple[str, ...]) -> None:
+        """Keep the measurement dictionary and its date separate from the outage."""
+        fields = dict(previous.smart_fields) if previous else {}
+        self.unavailable_since = (previous.unavailable_since if previous else None) or utcnow().isoformat()
+        self.unavailable_reason = summary.unavailable_reason or "unavailable"
+        summary.unavailable_reason, summary.unavailable_since = self.unavailable_reason, self.unavailable_since
+        refused = sorted(set(summary.unread_fields).intersection(stable_fields))
+        for name in refused:
+            fields.pop(name, None)
+        if refused:
+            fields["unread_fields"] = refused
+        else:
+            fields.pop("unread_fields", None)
+        self.smart_stale = any(fields.get(name) is not None for name in stable_fields)
+        self.smart_fields = {**fields, "available": self.smart_stale}
+        if self.smart_stale and previous:
+            self.smart_updated_at = previous.smart_updated_at or previous.updated_at
+
+    def saved_smart_fields(self) -> dict[str, Any]:
+        if not self.unavailable_since:
+            return self.smart_fields
+        reason = {"absent": "The device did not report SMART counters.", "refused": "The SMART read was refused."}
+        note = f"{reason.get(self.unavailable_reason, 'SMART could not be read.')} Unavailable since {self.unavailable_since}."
+        if self.smart_stale and self.smart_updated_at:
+            note += f" Showing last known readings from {self.smart_updated_at}."
+        return {**self.smart_fields, "unavailable_since": self.unavailable_since,
+                "unavailable_reason": self.unavailable_reason, "message": note}
 
 
 class SlotDetailStore:

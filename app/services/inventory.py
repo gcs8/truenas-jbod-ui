@@ -236,7 +236,7 @@ from app.services.ssh_probe import (
 from app.services import snapshot_export
 from app.services.export_inventory_recovery import ExportInventory, ExportInventoryRecoveries, ExportInventoryUnavailable
 from app.services.inventory_snapshot_reads import FailedDiscovery, InventoryDiscoveryUnavailable, InventorySnapshotReadMixin
-from app.services.slot_detail_store import SlotDetailCacheEntry, SlotDetailStore, unavailable_smart_fields
+from app.services.slot_detail_store import SlotDetailCacheEntry, SlotDetailStore
 from app.services.smartctl_status import smartctl_exit_flags
 from app.services.supermicro_bmc import BMCInventory, SupermicroBMCService, bmc_request_url
 from app.services.supermicro_bmc import _normalize_bmc_host as normalize_bmc_host
@@ -5862,7 +5862,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             return None
         return self._merge_smart_summary(
             slot_view,
-            self._stored_smart_summary(entry.smart_fields),
+            self._stored_smart_summary(entry.saved_smart_fields()),
         )
 
     def _build_slot_detail_entry(
@@ -5906,52 +5906,41 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             else:
                 slot_fields[field_name] = value
 
-        smart_fields: dict[str, Any] = {}
-        smart_updated_at: str | None = None
-        smart_stale = False
+        entry = SlotDetailCacheEntry(system_id=self.system.id, enclosure_id=slot_view.enclosure_id, slot=slot_view.slot,
+                                     identifiers=identifiers, slot_fields=slot_fields,
+                                     collection_binding=slot_detail_collection_binding(self.system))
         if smart_summary is not None and (smart_summary.unavailable_reason or smart_summary.available is False):
-            previous = self._previous_slot_detail_entry(
-                slot_view, loaded_entries=loaded_entries, current_identifiers=set(identifiers),
-            )
-            smart_fields, smart_updated_at, smart_stale = unavailable_smart_fields(smart_summary, previous, STABLE_SMART_DETAIL_FIELDS)
-        elif smart_summary is not None:
-            for field_name in STABLE_SMART_DETAIL_FIELDS:
-                value = getattr(smart_summary, field_name)
-                if self._slot_detail_field_missing(value):
-                    continue
-                smart_fields[field_name] = value
-            # Preserve explicit per-field refusals alongside successful reads.
+            if slot_occupancy(slot_view) != "present":
+                return None
+            store = self.slot_detail_store
+            previous = store.get_entry(self.system.id, slot_view.enclosure_id, slot_view.slot, loaded_entries=loaded_entries) if store else None
+            if previous and (not self._slot_detail_entry_is_bound_here(previous) or not self._slot_detail_entry_matches(
+                slot_view, previous, current_identifiers=set(identifiers),
+            )):
+                return None  # A failed read cannot replace another disk's saved row.
+            entry.record_unavailable(smart_summary, previous, STABLE_SMART_DETAIL_FIELDS)
+            return entry
+        if smart_summary is not None:
+            for name in STABLE_SMART_DETAIL_FIELDS:
+                value = getattr(smart_summary, name)
+                if not self._slot_detail_field_missing(value):
+                    entry.smart_fields[name] = value
             refused = sorted(name for name in STABLE_SMART_DETAIL_FIELDS
                              if name in smart_summary.unread_fields and getattr(smart_summary, name) is None)
             if refused:
-                smart_fields["unread_fields"] = refused
-            if smart_fields:
-                smart_fields["available"] = smart_summary.available
-                smart_updated_at = utcnow().isoformat()
-        if not smart_fields:
-            # Inventory-only refresh: keep this disk's prior SMART fields and date.
-            previous = self._previous_slot_detail_entry(
-                slot_view, loaded_entries=loaded_entries, current_identifiers=set(identifiers),
-            )
-            if previous is not None and previous.smart_fields:
-                smart_fields = dict(previous.smart_fields)
-                smart_updated_at = previous.smart_updated_at or previous.updated_at
-                smart_stale = True
-
-        if not slot_fields and not smart_fields:
-            return None
-
-        return SlotDetailCacheEntry(
-            system_id=self.system.id,
-            enclosure_id=slot_view.enclosure_id,
-            slot=slot_view.slot,
-            identifiers=identifiers,
-            slot_fields=slot_fields,
-            smart_fields=smart_fields,
-            smart_updated_at=smart_updated_at,
-            smart_stale=smart_stale,
-            collection_binding=slot_detail_collection_binding(self.system),
-        )
+                entry.smart_fields["unread_fields"] = refused
+            if entry.smart_fields:
+                entry.smart_fields["available"] = smart_summary.available
+                entry.smart_updated_at = utcnow().isoformat()
+                return entry
+        # An inventory-only refresh carries both the readings and their provenance.
+        previous = self._previous_slot_detail_entry(slot_view, loaded_entries=loaded_entries, current_identifiers=set(identifiers))
+        if previous and previous.smart_fields:
+            entry.smart_fields = dict(previous.smart_fields)
+            entry.smart_updated_at = previous.smart_updated_at or (None if previous.unavailable_since else previous.updated_at)
+            entry.smart_stale = previous.smart_stale if previous.unavailable_since else True
+            entry.unavailable_reason, entry.unavailable_since = previous.unavailable_reason, previous.unavailable_since
+        return entry if slot_fields or entry.smart_fields else None
 
     def _previous_slot_detail_entry(
         self, slot_view: SlotView, *,
@@ -6834,7 +6823,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             persisted = None
             if entry is not None and entry.smart_fields:
                 try:
-                    persisted = self._stored_smart_summary(entry.smart_fields)
+                    persisted = self._stored_smart_summary(entry.saved_smart_fields())
                 except (TypeError, ValueError):
                     pass
             if persisted is not None:
@@ -12215,7 +12204,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                     else ""
                 ),
             )
-            fallback.unavailable_reason = "absent"
+            fallback.unavailable_reason = "refused" if summary.unread_fields else "absent"
             fallback.unread_fields = summary.unread_fields
             return fallback
         return summary

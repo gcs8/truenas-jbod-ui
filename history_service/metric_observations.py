@@ -13,6 +13,11 @@ MAX_POWER_ON_HOURS = 876_600
 STATES = ("absent", "refused", "invalid", "unavailable")
 
 
+def valid_lifetime(value: Any) -> bool:
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and 0 <= value <= MAX_POWER_ON_HOURS and (not isinstance(value, float) or value.is_integer()))
+
+
 def build_metric_samples(slot_record: SlotStateRecord, summary: dict[str, Any], observed_at: str,
                          field_names: tuple[str, ...], *, states: dict | None = None,
                          logger: logging.Logger) -> list[MetricSample]:
@@ -28,10 +33,7 @@ def build_metric_samples(slot_record: SlotStateRecord, summary: dict[str, Any], 
             state = reason if reason in STATES else "unavailable"
         elif value is None:
             state = "absent"
-        elif field_name == "power_on_hours" and (
-            isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= MAX_POWER_ON_HOURS
-            or (isinstance(value, float) and not value.is_integer())
-        ):
+        elif field_name == "power_on_hours" and not valid_lifetime(value):
             state = "invalid"
             if isinstance(value, (int, float)) and value < 0:
                 logger.warning("Skipping negative power_on_hours for system %s, enclosure %s, slot %s",
@@ -75,8 +77,12 @@ def build_metric_samples(slot_record: SlotStateRecord, summary: dict[str, Any], 
 
 def apply_observations(payload: dict, encoded: str | None) -> dict:
     """Do not promote a retained sample over a later non-reading."""
+    current = {}
+    lifetime = payload["latest_values"].get("power_on_hours")
+    if lifetime is not None and not valid_lifetime(lifetime):
+        current["power_on_hours"] = {"state": "invalid", "observed_at": payload["metrics"]["power_on_hours"][0]["observed_at"]}
+        payload["latest_values"]["power_on_hours"] = None  # Leave the historical sample intact.
     if encoded and encoded != "{}":
-        current = {}
         for name, marker in json.loads(encoded).items():
             if name not in payload["latest_values"]:
                 continue
@@ -85,6 +91,6 @@ def apply_observations(payload: dict, encoded: str | None) -> dict:
                 continue
             current[name] = marker
             payload["latest_values"][name] = None
-        if current:
-            payload["metric_observations"] = current
+    if current:
+        payload["metric_observations"] = current
     return payload

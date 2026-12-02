@@ -309,6 +309,18 @@ class ReleasedSchemaUpgradeTests(unittest.TestCase):
                 self.assertEqual(conn.execute("SELECT DISTINCT metric_observations_json FROM slot_state_current").fetchall(), [("{}",)])
                 self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], CURRENT_SCHEMA_VERSION)
 
+    def test_legacy_negative_lifetime_is_retained_but_never_reported_as_current(self) -> None:
+        path = self._database("negative", "v0.24.0-rc.5", stamp_like_release=True)
+        with closing(sqlite3.connect(path)) as conn:
+            conn.execute("UPDATE metric_samples SET metric_name='power_on_hours', value_integer=-1 "
+                         "WHERE slot=0 AND metric_name='bytes_read'")
+            conn.commit()
+        store = HistoryStore(str(path))
+        bundle = store.get_slot_history_bundle("archive-core", "enc-a", 0, metric_limits={"power_on_hours": 2})
+        self.assertEqual(bundle["metrics"]["power_on_hours"][0]["value"], -1)
+        self.assertIsNone(bundle["latest_values"]["power_on_hours"])
+        self.assertEqual(bundle["metric_observations"]["power_on_hours"]["state"], "invalid")
+
     def test_every_released_schema_upgrades_and_reopens_idempotently(self) -> None:
         cases = [(release, False) for release in RELEASED_SCHEMAS] + [("v0.22.2", True)]
         for release, stamped in cases:
