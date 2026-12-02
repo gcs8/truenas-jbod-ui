@@ -5,9 +5,12 @@ Use this page when a new release is out. The main UI header shows
 
 ## Before you start
 
-Find the target tag on the
-[releases page](https://github.com/gcs8/truenas-jbod-ui/releases) and read its
-upgrade notes. Record what you are running now, so you can go back:
+For [v0.24.0](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.0.md),
+review the writer-fence mount, `APP_SERVICE_ROLE` and the backup-format change
+before upgrading a v0.23.x installation. The release notes list which custom
+settings and older backups need attention. The latest *published* release is
+listed on the [releases page](https://github.com/gcs8/truenas-jbod-ui/releases).
+Record what you are running now, so you can go back:
 
 ```bash
 docker compose images

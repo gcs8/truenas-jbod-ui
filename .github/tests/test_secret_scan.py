@@ -165,6 +165,38 @@ class NativeHistoryTests(unittest.TestCase):
             self.assertIn(b"REDACTED", result.stdout + result.stderr)
         return result.returncode, findings
 
+    def test_generated_demo_manifest_is_clean_but_same_file_credential_is_detected(self):
+        from scripts import public_demo_source_parity as parity
+
+        source = Path("app/secret_files.py")
+        (self.repo / source).parent.mkdir()
+        (self.repo / source).write_bytes(b"# Synthetic demo source\n")
+        self.git("add", source.as_posix())
+        self.git("commit", "-m", "Synthetic source")
+        with (
+            patch.object(parity, "PUBLIC_DEMO_INPUT_PATHS", (source,)),
+            patch.object(parity, "inject_visible_build_identity", return_value=""),
+        ):
+            html = parity.add_source_parity_manifest(
+                "", source_root=self.repo, source_revision=self.git("rev-parse", "HEAD")
+            )
+        path = Path("public-demo/index.html")
+        artifact = self.repo / path
+        artifact.parent.mkdir()
+        artifact.write_text(html, encoding="utf-8")
+        self.git("add", path.as_posix())
+        self.git("commit", "-m", "Generated manifest")
+        status, rows = self.native()
+        self.assertEqual((status, [row["RuleID"] for row in rows]), (0, []))
+
+        with artifact.open("a", encoding="utf-8") as stream:
+            stream.write('api_key = "' + self.secret + '"\n')
+        self.git("commit", "-am", "Synthetic unrelated credential")
+        status, rows = self.native()
+        self.assertEqual(status, 1)
+        self.assertEqual([(row["File"], row["RuleID"], row["StartLine"]) for row in rows],
+                         [(path.as_posix(), "generic-api-key", 2)])
+
     def test_deleted_secret_in_pr_ancestry_is_detected_and_fully_redacted(self):
         self.commit("clean\n")
         self.git("checkout", "-b", "pull-request")

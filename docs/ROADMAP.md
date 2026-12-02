@@ -1,9 +1,8 @@
 # Roadmap
 
-`v0.23.0` is the latest published release, published on 2026-09-09. See the
-[GitHub release](https://github.com/gcs8/truenas-jbod-ui/releases/tag/v0.23.0),
-[`docs/RELEASE_NOTES_0.23.0.md`](./RELEASE_NOTES_0.23.0.md), and
-`CHANGELOG.md` for what shipped.
+See the [releases page](https://github.com/gcs8/truenas-jbod-ui/releases) for the
+latest published release. The [v0.24.0 release notes](./RELEASE_NOTES_0.24.0.md)
+and `CHANGELOG.md` explain what changed and what to check before upgrading.
 
 The milestone-by-milestone history from `v0.2` through `v0.22.2`, including the
 older execution plans it links, lives in
@@ -12,17 +11,17 @@ are historical records, not active scope.
 
 ## Next lane
 
-Development continues on `main` after the `v0.23.0` tag. The next lane should
-stay practical and incremental:
+Development continues on `main` after the `v0.24.0` tag. The next version has
+not been assigned. The next cycle should stay practical and incremental:
 
 - keep richer platform-native Storage Fabric enrichment in small validated
   slices
 - keep weaker SAS/backplane/platform inferences visibly labeled instead of
   turning them into fake certainty
 
-Open work is tracked in the GitHub issue list. Every merged change adds a
-fragment under `changelog.d/`; the release cut writes those, together with the
-entries already under `## Unreleased`, into `CHANGELOG.md`.
+Open work is tracked in the GitHub issue list. Record changes that need release
+notes in `changelog.d/`. The next release collects those fragments into
+`CHANGELOG.md`; there is no separate `Unreleased` section to reopen.
 
 ## Guiding principle
 

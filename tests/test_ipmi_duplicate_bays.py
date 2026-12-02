@@ -8,6 +8,7 @@ whatever order the BMC listed the drives in. Synthetic records only.
 """
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -94,6 +95,7 @@ class DuplicateBmcBayTests(unittest.TestCase):
                 self.assertTrue(bays[1].led_supported)
                 self.assertEqual(bays[1].raw_status.get("bmc_physical_index"), 1)
 
+    @unittest.skipUnless(hasattr(os, "fchmod"), "persisting a mapping requires POSIX descriptor modes")
     def test_unmatched_saved_mapping_does_not_fall_back_to_the_shared_bay_hint(self):
         for order in ((SHELF_A_DRIVE, SHELF_B_DRIVE), (SHELF_B_DRIVE, SHELF_A_DRIVE)):
             with self.subTest(first=order[0].serial):
@@ -104,6 +106,7 @@ class DuplicateBmcBayTests(unittest.TestCase):
                 for key in BMC_COORDINATE_KEYS:
                     self.assertIsNone(bays[0].raw_status.get(key), key)
 
+    @unittest.skipUnless(hasattr(os, "fchmod"), "persisting a mapping requires POSIX descriptor modes")
     def test_saved_mapping_names_one_of_the_duplicates_regardless_of_order(self):
         for order in ((SHELF_A_DRIVE, SHELF_B_DRIVE), (SHELF_B_DRIVE, SHELF_A_DRIVE)):
             with self.subTest(first=order[0].serial):
