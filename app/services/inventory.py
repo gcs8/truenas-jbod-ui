@@ -148,10 +148,8 @@ from app.services.sas_fabric import (
     CORE_PCICONF_LV_OPTIONAL_COMMAND,  # noqa: F401
     SAS_FABRIC_CANONICAL_ALIAS_SOURCE,
     build_core_mprutil_unit_commands,  # noqa: F401
-    attach_fabric_disk_ownership,
     build_sas_fabric_snapshot,
-    fabric_disk_ownership,
-    fabric_path_evidence,
+    populate_core_observed_paths,
     storage_node_legacy_alias_ids,
 )
 from app.services.core_expander_counters import (
@@ -8489,13 +8487,9 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             summary=summary,
         )
         if self.system.truenas.platform == "core":
-            # This build's own API disk ownership, and a digest of the CAM and
-            # mprutil replies it read, ride on its snapshot object and are freed
-            # with it; never serialized, never a later bundle's (#1471).
-            attach_fabric_disk_ownership(snapshot, fabric_disk_ownership(
-                (disk.lookup_keys for disk in source_disks),
-                path_evidence=fabric_path_evidence(source_bundle.ssh_outputs),
-            ))
+            populate_core_observed_paths(
+                snapshot, (disk.lookup_keys for disk in source_disks), source_bundle.ssh_outputs, ssh_data,
+            )
         # Do not admit a read that crossed invalidation, even when the ordinary
         # producer later rejects its candidate before publication.
         if (read_generation == self._snapshot_topology_generation
