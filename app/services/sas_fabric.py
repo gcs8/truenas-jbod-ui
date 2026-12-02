@@ -13,6 +13,7 @@ from app.config import SystemConfig
 from app.models.domain import (
     InventorySnapshot,
     MultipathMember,
+    ObservedBayPaths,
     SasFabricAlias,
     SasFabricLink,
     SasFabricNode,
@@ -516,7 +517,7 @@ def _build_core_mpr_fabric_snapshot(context: SasFabricBuildContext) -> SasFabric
     ownership = snapshot_fabric_disk_ownership(snapshot)
     path_evidence_read = _snapshot_path_evidence_read(ownership, normalized_outputs)
     members_by_slot = _core_path_members(
-        snapshot.slots, cam_devices, ownership, known_controllers=unit_controller_names,
+        snapshot.slots, cam_devices.controllers, ownership, known_controllers=unit_controller_names,
         path_evidence_read=path_evidence_read,
     )
     if members_by_slot.limit_reached:
@@ -2404,9 +2405,24 @@ def _apply_path_limits(result: _CorePathMembers, known_controllers: set[str]) ->
         result[slot] = kept
 
 
+def populate_core_observed_paths(
+    snapshot: InventorySnapshot, controllers: Mapping[str, str], ownership: FabricDiskOwnership,
+) -> None:
+    """Publish direct path observations from the same read that built the bays."""
+    paths = _core_path_members(snapshot.slots, controllers, ownership, direct_only=True)
+    for slot in snapshot.slots:
+        members = paths.get(slot.slot, [])
+        limited = slot.slot in paths.path_limited or slot.slot in paths.ownership_limited or any(
+            id(member) in paths.not_read_reasons for member in members
+        )
+        if members or limited:
+            slot.observed_paths = ObservedBayPaths(members=members, limited=limited)
+
+
 def _core_path_members(
-    slots: list[SlotView], cam_devices: Any, ownership: FabricDiskOwnership | None = None,
+    slots: list[SlotView], controllers: Mapping[str, str], ownership: FabricDiskOwnership | None = None,
     *, known_controllers: set[str] | frozenset[str] = frozenset(), path_evidence_read: bool = True,
+    direct_only: bool = False,
 ) -> _CorePathMembers:
     """Use the inventory's shared-bay rule when no geom lists the disk's paths.
 
@@ -2441,6 +2457,8 @@ def _core_path_members(
                     owners[key] = conflicting_owner
     result = _CorePathMembers()
     for slot in slots:
+        if direct_only and slot.multipath:
+            continue  # Named providers keep their own membership in inventory.
         if slot.multipath and slot.multipath.members:
             projected = []
             for member in slot.multipath.members:
@@ -2490,7 +2508,7 @@ def _core_path_members(
                 continue
             member = MultipathMember(
                 device_name=name,
-                controller_label=_core_controller_name(cam_devices.controllers.get(name.lower())) if path_evidence_read else None,
+                controller_label=_core_controller_name(controllers.get(name.lower())) if path_evidence_read else None,
                 state="unknown" if in_use is None else "active" if name == in_use else "standby",
             )
             if not path_evidence_read:

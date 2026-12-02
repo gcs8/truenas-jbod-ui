@@ -101,6 +101,26 @@ for (const [label, source] of SOURCES) {
 
 const LIVE_SOURCE = SOURCES[0][1];
 
+test("CORE direct paths do not imply a named provider or a complete path count", () => {
+  const multipathContext = { innerHTML: "" };
+  const sandbox = vm.createContext({ currentPlatform: () => "core", multipathContext, state: {} });
+  vm.runInContext(["escapeHtml", "renderMultipathContext"].map((name) => functionSource(LIVE_SOURCE, name)).join("\n"), sandbox);
+  for (const snapshotMode of [false, true]) {
+    sandbox.state.snapshotMode = snapshotMode;
+    for (const count of [0, 1, 2]) {
+      const slot = { present: true, multipath: null };
+      if (count) slot.observed_paths = { source: "core_ses", members: Array(count).fill({}), limited: false };
+      sandbox.renderMultipathContext(slot);
+      assert.match(multipathContext.innerHTML, /GEOM provider not read/i);
+      if (count) assert.match(multipathContext.innerHTML, new RegExp(`Observed paths: ${count}\\b`));
+      else assert.match(multipathContext.innerHTML, /paths not read/i);
+      assert.doesNotMatch(multipathContext.innerHTML, /single path|healthy|degraded/i);
+    }
+    sandbox.renderMultipathContext({ present: true, observed_paths: { members: [{}, {}], limited: true } });
+    assert.match(multipathContext.innerHTML, /limit/i);
+  }
+});
+
 function loadLiveSlotTileRenderer(source) {
   const sandbox = vm.createContext({});
   const script = [

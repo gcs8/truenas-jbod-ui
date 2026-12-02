@@ -9996,6 +9996,14 @@
 
     const multipath = slot.multipath;
     if (!multipath) {
+      if (currentPlatform() === "core") {
+        const paths = slot.observed_paths;
+        const count = paths?.members?.length;
+        const observations = count ? `Observed paths: ${count}.` : "Direct paths not read.";
+        const limit = paths?.limited ? " Path evidence limited." : "";
+        multipathContext.innerHTML = `<div class="warning-item muted">${escapeHtml(observations)} GEOM provider not read.${limit}</div>`;
+        return;
+      }
       const message = state.snapshotMode
         ? "This disk had a single path when the copy was saved."
         : "This disk has a single path.";

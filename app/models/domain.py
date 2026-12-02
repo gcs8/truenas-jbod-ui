@@ -153,6 +153,18 @@ class MultipathMember(BaseModel):
     controller_label: str | None = None
 
 
+class ObservedBayPaths(BaseModel):
+    """Direct paths to this occupant, not a provider or a census of all paths.
+
+    SES supplies bay membership, CAM supplies controller labels when read,
+    and active/standby describe observed pool usage, not GEOM failover health.
+    """
+
+    source: str = "core_ses"
+    members: list[MultipathMember]
+    limited: bool = False
+
+
 class MultipathView(BaseModel):
     name: str
     device_name: str
@@ -344,6 +356,7 @@ class SlotView(BaseModel):
     topology_label: str | None = None
     health: str | None = None
     multipath: MultipathView | None = None
+    observed_paths: ObservedBayPaths | None = Field(default=None, exclude_if=lambda value: value is None)
     temperature_c: int | None = None
     last_smart_test_type: str | None = None
     last_smart_test_status: str | None = None

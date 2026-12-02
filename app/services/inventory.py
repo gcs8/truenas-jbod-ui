@@ -151,6 +151,7 @@ from app.services.sas_fabric import (
     build_sas_fabric_snapshot,
     fabric_disk_ownership,
     fabric_path_evidence,
+    populate_core_observed_paths,
     storage_node_legacy_alias_ids,
 )
 from app.services.core_expander_counters import (
@@ -8496,10 +8497,12 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             # This build's own API disk ownership, and a digest of the CAM and
             # mprutil replies it read, ride on its snapshot object and are freed
             # with it; never serialized, never a later bundle's (#1471).
-            attach_fabric_disk_ownership(snapshot, fabric_disk_ownership(
+            ownership = fabric_disk_ownership(
                 (disk.lookup_keys for disk in source_disks),
                 path_evidence=fabric_path_evidence(source_bundle.ssh_outputs),
-            ))
+            )
+            attach_fabric_disk_ownership(snapshot, ownership)
+            populate_core_observed_paths(snapshot, ssh_data.camcontrol_controllers, ownership)
         # Do not admit a read that crossed invalidation, even when the ordinary
         # producer later rejects its candidate before publication.
         if (read_generation == self._snapshot_topology_generation
