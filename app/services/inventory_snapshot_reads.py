@@ -57,8 +57,9 @@ def discovery_failure_reason(snapshot: InventorySnapshot) -> str | None:
 class InventoryDiscoveryUnavailable(Exception):
     """No live enclosure list was read. Offline exports can still use the local layout."""
 
-    def __init__(self, snapshot: InventorySnapshot) -> None:
+    def __init__(self, snapshot: InventorySnapshot, *, retry_after_seconds: int) -> None:
         self.snapshot = snapshot
+        self.retry_after_seconds = retry_after_seconds
         super().__init__(discovery_failure_reason(snapshot) or "Inventory discovery did not provide an enclosure list.")
 
     def is_other_layout(self, enclosure_id: str | None) -> bool:

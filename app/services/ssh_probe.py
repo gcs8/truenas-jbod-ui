@@ -25,10 +25,12 @@ from app.config import SSHConfig
 from app.log_limiter import RepeatedLogLimiter
 from app.services.core_expander_counters import SMP_MAX_OUTPUT_BYTES_PER_COMMAND, mask_smp_identity, smp_output_key
 from app.services.smartctl_status import (
+    SmartctlSudoFailure,
     smartctl_device_path,
     smartctl_exit_failed,
     smartctl_exit_flags,
     smartctl_reports_failing,
+    smartctl_sudo_refusal,
 )
 
 logger = logging.getLogger(__name__)
@@ -326,6 +328,9 @@ def ssh_failure_reason(result: SSHCommandResult) -> str:
     local_failure = getattr(result, "local_failure", None)
     if isinstance(local_failure, SSHLocalFailure):
         return local_failure.reason
+    if smartctl_device_path(result.command) is not None:
+        # A disk can report permission errors too. Only the runner classifies sudo.
+        return result.smartctl_sudo_failure or classify_ssh_command_failure(exit_code=result.exit_code)
     return classify_ssh_command_failure(exit_code=result.exit_code, stderr=result.stderr)
 
 
@@ -544,6 +549,8 @@ class SSHCommandResult:
     exit_code: int | None = None
     # Set only by local code: the result did not come from a remote exit.
     local_failure: SSHLocalFailure | None = None
+    # A refusal from the remote sudo process, with a real remote exit status.
+    smartctl_sudo_failure: SmartctlSudoFailure | None = None
 
 
 CommandPlanner = Callable[[list[SSHCommandResult]], Iterable[str]]
@@ -1065,24 +1072,21 @@ class SSHProbe:
             summary.suffix(),
         )
 
-    def _forget_logged_exit(self, command: str, safe_command: str) -> None:
+    def _forget_logged_exit(self, device_path: str | None, safe_command: str) -> None:
         # A clean exit ends the logged condition: the next failure, or the next
         # failing SMART status on this device path (perhaps a replaced disk),
         # logs again instead of counting as a repeat of the old one.
         SSH_COMMAND_FAILURE_LOG.forget((self.config.host, self.config.port, safe_command))
-        device_path = smartctl_device_path(command)
         if device_path is not None:
             SMARTCTL_STATUS_LOG.forget((self.config.host, self.config.port, device_path))
 
     def _log_nonzero_exit(
         self,
-        command: str,
+        result: SSHCommandResult,
         safe_command: str,
-        exit_code: int,
-        *,
-        stderr: str = "",
+        device_path: str | None,
     ) -> None:
-        device_path = smartctl_device_path(command)
+        exit_code = result.exit_code
         if device_path is not None and not smartctl_exit_failed(exit_code):
             # smartctl read the device; the set bits are SMART data that the
             # SMART result keeps (smartctl_exit_status/smartctl_status_flags).
@@ -1101,7 +1105,7 @@ class SSHProbe:
             return
         summary = SSH_COMMAND_FAILURE_LOG.admit((self.config.host, self.config.port, safe_command), exit_code)
         if summary is not None:
-            reason = classify_ssh_command_failure(exit_code=exit_code, stderr=stderr)
+            reason = ssh_failure_reason(result)
             logger.warning(
                 "SSH command failed: %s (exit=%s reason=%s)%s",
                 safe_command,
@@ -1249,6 +1253,11 @@ class SSHProbe:
         safe_command = redact_ssh_command(command)
         logger.debug("Running SSH command: %s", safe_command)
         effective_command, sudo_password = self._prepare_command(command)
+        device_path = smartctl_device_path(command)
+        sudo_smartctl = device_path is not None and command.startswith("sudo -n ")
+        if sudo_smartctl:
+            # Set sudo's locale outside sudo; its command and sudoers grant stay unchanged.
+            effective_command = f"env LC_ALL=C {effective_command}"
         if stdin_data is not None and sudo_password:
             return self._failure_result(
                 command,
@@ -1311,18 +1320,15 @@ class SSHProbe:
                     _cancel.cancelled.wait(min(0.01, max(0, deadline.until - time.monotonic())))
             output = output_bytes.decode("utf-8", errors="replace")
             error = error_bytes.decode("utf-8", errors="replace")
-            ok = exit_code == 0
-            if ok:
-                self._forget_logged_exit(command, safe_command)
-            else:
-                self._log_nonzero_exit(command, safe_command, exit_code, stderr=error)
-            return SSHCommandResult(
-                command=command,
-                ok=ok,
-                stdout=output,
-                stderr=error,
-                exit_code=exit_code,
+            result = SSHCommandResult(
+                command=command, ok=exit_code == 0, stdout=output, stderr=error, exit_code=exit_code,
+                smartctl_sudo_failure=smartctl_sudo_refusal(exit_code, output, error) if sudo_smartctl else None,
             )
+            if result.ok:
+                self._forget_logged_exit(device_path, safe_command)
+            else:
+                self._log_nonzero_exit(result, safe_command, device_path)
+            return result
         except Exception as exc:
             _cancel.check()
             effective_error = (
