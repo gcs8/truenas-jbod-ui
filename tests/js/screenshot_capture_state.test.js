@@ -130,6 +130,7 @@ test("normalizer fails if a blur handler restores interactive focus after two fr
     global.requestAnimationFrame = priorAnimationFrame;
   }
 });
+
 for (const axis of ["scrollX", "scrollY"]) {
   test(`normalizer rejects ${axis} drift on the second frame`, async (t) => {
     const priorDocument = global.document;
