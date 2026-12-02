@@ -6,6 +6,7 @@ import hashlib
 import ipaddress
 import json
 import logging
+import math
 import re
 import shlex
 import ssl
@@ -3242,7 +3243,9 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                 options_sequence=self._canonical_options_request_sequence,
             )
         # Do not cache an exception: its traceback retains the caller and failed build.
-        raise InventoryDiscoveryUnavailable(layout)
+        failure = self._failed_discovery
+        remaining = (failure.expires_at - utcnow()).total_seconds() if failure is not None else 0
+        raise InventoryDiscoveryUnavailable(layout, retry_after_seconds=max(0, math.ceil(remaining)))
 
     def _validate_enclosure_selection(self, selected_enclosure_id: str, options: dict[str, EnclosureOption]) -> None:
         if selected_enclosure_id not in options:
