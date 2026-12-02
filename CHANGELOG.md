@@ -31,6 +31,60 @@ Format (see CONTRIBUTING.md, "Changelog And Release Notes"):
   Highlights and Upgrade notes prepended via scripts/render_release_notes.py.
 -->
 
+## v0.24.0 - 2026-12-01
+
+### Highlights
+
+- Storage Fabric adds Topology with search, path tracing and pinning. It labels incomplete evidence and shows SAS counters where the source supplies them.
+- Inventory preserves the last trustworthy view during refresh and explains unavailable data instead of showing a false empty system. Healthy systems keep recording History.
+- Scheduled configuration and FULL backups, encrypted `tar.zst` export, and stronger restore checks give operators a regular backup and recovery path.
+- Updated Compose files add a writer fence and split the TrueNAS call budget across services. Review custom deployments before upgrading.
+
+### Upgrade notes
+
+- If upgrading from v0.23.x, take and verify an encrypted FULL backup, save the previous image digest and review the [upgrade notes](docs/RELEASE_NOTES_0.24.0.md#before-upgrading-from-v023x) before updating a custom Compose deployment.
+- Older versions cannot restore newly encrypted `tar.zst` exports. Enable `BACKUP_FULL_ARCHIVE_FORMAT=7z` before exporting if rollback needs the earlier archive format. Refs #611.
+- v0.24.0 ships the rc.5 application and deployment inputs with only the version changed. Upgrading from rc.5 needs no new configuration or data migration.
+
+### Fixed
+
+- Fixed a race between smooth scrolling and full-page public demo screenshots that moved the Slot Details panel between captures (#1619).
+- Separated source paths from their SHA-256 digests in new public demo manifests
+  so the secret scan no longer mistook a source fingerprint for a credential (#1620).
+
+## v0.24.0-rc.5 - 2026-12-01
+
+### Highlights
+
+- Inventory explains failed first reads without interrupting History collection for healthy systems.
+- Cold SMART batches get a longer deadline and one retry. Admin stays responsive while orphaned History is counted.
+- Topology keeps its trace and pin band clear of the first row, and builds from restrictive checkouts retain readable application files.
+
+### Upgrade notes
+
+- No configuration or backup migration is required when upgrading from rc.4. Use the immutable-image update helper, retain operator overrides, and reload open Admin and Storage Fabric tabs.
+
+### Fixed
+
+- Fixed backup scheduler startup when the image was built from a checkout made
+  with `umask 077`. The image now grants read access to shipped application files
+  without changing permissions on runtime data or secrets (#1601).
+- Gave grid SMART batches up to 60 seconds to collect cold disk readings and retried a timed-out batch once while its view was still current. Individual bay reads kept their 15-second deadline (#1602).
+- Report a failed initial enclosure read as unavailable instead of showing an empty
+  system. History still collects healthy systems, and ordinary readers share one
+  failed appliance read per source-cache window. A forced refresh retries early;
+  saved bay mappings remain available for offline copies (#1604).
+- Kept the Storage Fabric trace and pin text at the window bottom in Fit and
+  Actual size without covering the first row as it scrolls into view (#1605).
+
+### Performance
+
+- Admin showed progress instead of waiting for a cold orphaned-history count. The cleanup list updated when counting finished, and purge still required an exact preview (#1603).
+
+### Internal
+
+- Updated immutable-upgrade receipt tests to distinguish temporary fixture paths from device names and health details that must not be recorded (#1590).
+
 ## v0.24.0-rc.4 - 2026-11-29
 
 ### Highlights

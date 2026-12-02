@@ -26,15 +26,21 @@ class ReleaseStatusTests(unittest.TestCase):
         roadmap = (repository / "docs" / "ROADMAP.md").read_text(encoding="utf-8")
         wiki_home = (repository / "wiki" / "Home.md").read_text(encoding="utf-8")
         release_notes = (repository / "docs" / "RELEASE_NOTES_0.23.0.md").read_text(encoding="utf-8")
-        beta_notes = (repository / "docs" / "RELEASE_NOTES_0.24.0-rc.4.md").read_text(encoding="utf-8")
+        final_notes = (repository / "docs" / "RELEASE_NOTES_0.24.0.md").read_text(encoding="utf-8")
+        rc_notes = (repository / "docs" / "RELEASE_NOTES_0.24.0-rc.5.md").read_text(encoding="utf-8")
 
         from app import __version__
 
-        self.assertEqual(__version__, "0.24.0-rc.4")
-        self.assertEqual(package["version"], "0.24.0-rc.4")
-        self.assertEqual(package_lock["version"], "0.24.0-rc.4")
-        self.assertEqual(package_lock["packages"][""]["version"], "0.24.0-rc.4")
-        self.assertIn("# Release Notes - v0.24.0-rc.4", beta_notes)
+        self.assertEqual(__version__, "0.24.0")
+        self.assertEqual(package["version"], __version__)
+        self.assertEqual(package_lock["version"], __version__)
+        self.assertEqual(package_lock["packages"][""]["version"], __version__)
+        self.assertIn("# Release Notes - v0.24.0\n", final_notes)
+        self.assertIn("## Before upgrading from v0.23.x", final_notes)
+        self.assertLess(changelog.index("## v0.24.0 - "), changelog.index("## v0.24.0-rc.5"))
+        self.assertIn("# Release Notes - v0.24.0-rc.5", rc_notes)
+        self.assertIn("## v0.24.0-rc.5 - 2026-12-01", changelog)
+        self.assertLess(changelog.index("## v0.24.0-rc.5"), changelog.index("## v0.24.0-rc.4"))
         self.assertIn("## v0.24.0-rc.4 - 2026-11-29", changelog)
         self.assertLess(changelog.index("## v0.24.0-rc.4"), changelog.index("## v0.24.0-rc.3"))
         self.assertIn("## v0.24.0-rc.3 - 2026-11-27", changelog)
@@ -69,17 +75,15 @@ class ReleaseStatusTests(unittest.TestCase):
         self.assertIn("Private deployment qualification remains unverified", release_notes)
         self.assertNotIn("tag remains blocked", release_notes)
 
-        self.assertIn("`v0.23.0` is the latest published release", roadmap)
-        self.assertIn("2026-09-09", roadmap)
-        self.assertIn("https://github.com/gcs8/truenas-jbod-ui/releases/tag/v0.23.0", roadmap)
+        self.assertIn("latest published release", roadmap)
+        self.assertIn("https://github.com/gcs8/truenas-jbod-ui/releases)", roadmap)
+        self.assertIn("./RELEASE_NOTES_0.24.0.md", roadmap)
         self.assertIn("docs/archive/ROADMAP_HISTORY.md", roadmap)
         self.assertNotIn("v0.22.2` is the latest published release", roadmap)
 
-        release_url = "https://github.com/gcs8/truenas-jbod-ui/releases/tag/v0.23.0"
+        release_notes_url = "https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.0.md"
         normalized_wiki_home = " ".join(wiki_home.split())
-        self.assertIn("`v0.23.0` is the latest published release", wiki_home)
-        self.assertIn("2026-09-09", wiki_home)
-        self.assertIn(release_url, wiki_home)
+        self.assertIn(release_notes_url, wiki_home)
         self.assertIn("beginner installation remains pinned to `v0.22.2`", normalized_wiki_home)
         self.assertNotIn("`v0.22.2` is the latest published release", wiki_home)
 
