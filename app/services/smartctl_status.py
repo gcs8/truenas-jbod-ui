@@ -10,7 +10,33 @@ as a failed SSH command (#1171).
 from __future__ import annotations
 
 import posixpath
+import re
 import shlex
+from typing import Literal
+
+SmartctlSudoFailure = Literal["sudo_denied", "sudo_password_required"]
+
+_SUDO_POLICY_REFUSAL = re.compile(
+    r"(?:sudo: )?(?:(?:sorry, )?user \S+ is not allowed to execute .+|"
+    r"\S+ is not in the sudoers file(?:\..*)?|(?:sorry, )?user \S+ may not run sudo on .+)"
+)
+
+
+def smartctl_sudo_refusal(exit_code: int, stdout: str, stderr: str) -> SmartctlSudoFailure | None:
+    """Recognize C-locale sudo diagnostics, not smartctl's own exit bit 0."""
+    if exit_code != 1 or (stdout and not stdout.isspace()) or len(stderr) > 4096:
+        return None
+    for line in stderr.lower().splitlines():
+        line = line.strip()
+        if line in {
+            "sudo: a password is required", "sudo: no password was provided",
+            "sudo: no tty present and no askpass program specified",
+        } or line.startswith("sudo: a terminal is required to read the password;"):
+            return "sudo_password_required"
+        if line == "sudo: sorry, you must have a tty to run sudo" or _SUDO_POLICY_REFUSAL.fullmatch(line):
+            return "sudo_denied"
+    return None
+
 
 SMARTCTL_EXIT_BITS: tuple[tuple[int, str], ...] = (
     (0, "command_line_error"),
