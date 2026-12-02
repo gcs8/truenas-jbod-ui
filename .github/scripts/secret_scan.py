@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import io
 import json
 import os
 import re
+import socket
 import subprocess
 import tarfile
 import tempfile
+import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -95,12 +99,38 @@ def extract_binary(data: bytes) -> bytes:
     return binary
 
 
+class DownloadError(ValueError):
+    """Only fixed reason codes or numeric HTTP statuses may reach the install log."""
+
+
 def download(name: str, digest: str) -> bytes:
-    with urllib.request.urlopen(f"{RELEASE_URL}/{name}", timeout=60) as response:
-        data = response.read(64 * 1024 * 1024 + 1)
-    if len(data) > 64 * 1024 * 1024 or hashlib.sha256(data).hexdigest() != digest:
-        raise ValueError("download integrity failure")
-    return data
+    limit = 64 * 1024 * 1024
+    retry_delays = iter((1, 2))
+    while True:
+        try:
+            with urllib.request.urlopen(f"{RELEASE_URL}/{name}", timeout=60) as response:
+                data = response.read(limit + 1)
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            reason = f"http_{exc.code:d}"
+            transient = exc.code in {408, 429, 500, 502, 503, 504}
+        except (OSError, http.client.HTTPException) as exc:
+            cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+            reason = "network_error"
+            transient = isinstance(cause, (TimeoutError, ConnectionError, http.client.IncompleteRead)) or (
+                isinstance(cause, socket.gaierror) and cause.errno == socket.EAI_AGAIN
+            )
+        else:
+            if len(data) > limit:
+                raise DownloadError("download_too_large")
+            if hashlib.sha256(data).hexdigest() != digest:
+                raise DownloadError("checksum_mismatch")
+            return data
+
+        delay = next(retry_delays, None)
+        if not transient or delay is None:
+            raise DownloadError(reason)
+        time.sleep(delay)
 
 
 def install(directory: Path) -> None:
@@ -207,6 +237,9 @@ def main() -> int:
             install(args.directory)
             return 0
         return scan(args.binary.resolve(), args.repo.resolve(), args.ignore)
+    except DownloadError as exc:
+        print(json.dumps({"status": "scanner_error", "version": VERSION, "reason": str(exc)}))
+        return 2
     except (OSError, ValueError, tarfile.TarError, subprocess.SubprocessError):
         print(json.dumps({"status": "scanner_error", "version": VERSION}))
         return 2

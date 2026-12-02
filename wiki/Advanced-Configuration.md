@@ -296,7 +296,11 @@ stay warm.
 
 `source_bundle_cache_ttl_seconds` controls how long the heavier API/SSH source
 payload stays warm. Leave this at least as high as the snapshot cache on
-appliances with low SSH `MaxStartups` limits.
+appliances with low SSH `MaxStartups` limits. If the first inventory read fails,
+ordinary reads reuse that failure for the rest of the source-cache window. The
+inventory API and inventory pages return HTTP 503 with the reason and a
+`Retry-After` header: the seconds left before a retry can make a new attempt,
+rounded up. A value of `0` means the client can retry immediately.
 
 `smart_cache_ttl_seconds` controls selected-slot SMART detail reuse.
 

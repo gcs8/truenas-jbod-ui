@@ -5,7 +5,9 @@ import base64
 import hashlib
 import inspect
 import json
+import os
 import re
+import runpy
 import secrets
 import shlex
 import stat
@@ -89,7 +91,6 @@ from app.services.ssh_probe import SSHCommandResult
 from app.services.snapshot_export import PackagedSnapshotExport, SnapshotExportBusyError
 from app.services.system_setup import PRESERVE_SECRET_SENTINEL
 from history_service.config import HistorySettings
-from history_service.main import app as history_app
 from history_service.store import HistoryStore
 from history_service.system_backup import FileBackupArtifact
 from app.services.truenas_ws import TrueNASRawData
@@ -1020,6 +1021,20 @@ class BackupImportRequestLimitTests(unittest.TestCase):
 
 
 class MainAppBoundaryTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        # History opens SQLite while registering its routes. Keep both the store
+        # and SQLite scratch private without caching a temporary app in sys.modules.
+        root = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
+        settings = HistorySettings(sqlite_path=str(root / "history.db"))
+        with (
+            patch("history_service.config.get_history_settings", return_value=settings),
+            patch.dict(os.environ, SQLITE_TMPDIR=str(root)),
+            patch("app.logging_config.configure_service_logging"),
+        ):
+            source = Path(__file__).resolve().parents[1] / "history_service" / "main.py"
+            cls.history_app = runpy.run_path(str(source))["app"]
+
     def setUp(self) -> None:
         SNAPSHOT_EXPORT_SOURCE_CACHE.clear()
         ADMIN_PROBE_CACHE.clear()
@@ -1186,7 +1201,7 @@ class MainAppBoundaryTests(unittest.TestCase):
         self.assertNotIn("/api/system-setup/ssh-keys/generate", paths)
 
     def test_history_service_does_not_expose_backup_mutation_routes(self) -> None:
-        paths = {route.path for route in history_app.routes}
+        paths = {route.path for route in self.history_app.routes}
 
         self.assertNotIn("/api/system/backup/export", paths)
         self.assertNotIn("/api/system/backup/import", paths)
@@ -1964,7 +1979,7 @@ class MainAppBoundaryTests(unittest.TestCase):
 
     def test_admin_and_history_services_expose_livez(self) -> None:
         admin_paths = {route.path for route in admin_app.routes}
-        history_paths = {route.path for route in history_app.routes}
+        history_paths = {route.path for route in self.history_app.routes}
 
         self.assertIn("/livez", admin_paths)
         self.assertIn("/livez", history_paths)
@@ -2196,7 +2211,7 @@ class MainAppBoundaryTests(unittest.TestCase):
 
     def test_admin_and_history_livez_report_shared_version(self) -> None:
         admin_route = next(route for route in admin_app.routes if route.path == "/livez")
-        history_route = next(route for route in history_app.routes if route.path == "/livez")
+        history_route = next(route for route in self.history_app.routes if route.path == "/livez")
 
         admin_response = asyncio.run(admin_route.endpoint())
         history_response = asyncio.run(history_route.endpoint())
@@ -2205,7 +2220,7 @@ class MainAppBoundaryTests(unittest.TestCase):
         self.assertEqual(json.loads(history_response.body)["version"], __version__)
 
     def test_history_service_uses_shared_app_version(self) -> None:
-        self.assertEqual(history_app.version, __version__)
+        self.assertEqual(self.history_app.version, __version__)
 
     def test_main_app_healthz_serializes_sources_without_dumping_cached_snapshot(self) -> None:
         cases = (
