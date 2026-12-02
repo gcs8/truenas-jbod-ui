@@ -11328,6 +11328,7 @@
   }
 
   function applyStorageViewRuntime(payload) {
+    const hadViewBay = state.selectedStorageViewRuntimeId && selectedSasFabricTrace()?.kind === "bay";
     const previousSmartKeys = (state.storageViewsRuntime?.views || []).flatMap((view) => (view.slots || []).map((slot) => getStorageViewSmartCacheKey(view, slot))).sort().join("\n");
     state.storageViewsRuntime = payload || {
       system_id: state.selectedSystemId || state.snapshot.selected_system_id || null,
@@ -11338,6 +11339,9 @@
     if (previousSmartKeys !== nextSmartKeys) invalidateSmartRequests();
     pruneSmartSummaryCache();
     ensureStorageViewRuntimeSelection();
+    // The old bay can still exist in the fabric after the selected view slot
+    // moves or loses its mapping. Keep explicit path and node picks independent.
+    if (hadViewBay) state.sasFabric.selectedTraceId = defaultSasFabricTraceId();
   }
 
   async function fetchStorageViewRuntime(force = false, quiet = true) {
