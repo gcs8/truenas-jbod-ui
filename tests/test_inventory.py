@@ -6,6 +6,7 @@ import copy
 import itertools
 import inspect
 import json
+import logging
 import tempfile
 import threading
 import time
@@ -24154,15 +24155,15 @@ class BackgroundSnapshotRefreshSupersessionTests(unittest.IsolatedAsyncioTestCas
                 service = self.service()
                 follow = getattr(self, follow_name)
                 with patch.dict("os.environ", {"METRICS_ENABLED": "true"}, clear=False), \
-                        patch.object(inventory_module.logger, "exception") as error_log, \
-                        patch.object(inventory_module.logger, "debug") as debug_log:
+                        self.assertLogs(inventory_module.logger, level="DEBUG") as logs:
                     before = self.background_refresh_outcomes(service)
                     stale_a = await self.overtake_during_detail_save(service, lambda: follow(service))
                     after = self.background_refresh_outcomes(service)
 
-                # The ERROR from the issue: "Background snapshot refresh failed for shelf-a".
-                error_log.assert_not_called()
-                self.assertTrue(any("superseded" in str(call.args[0]) for call in debug_log.call_args_list))
+                self.assertFalse(any(record.levelno >= logging.ERROR for record in logs.records), logs.output)
+                self.assertEqual([(record.levelname, record.getMessage()) for record in logs.records
+                                  if "Background snapshot refresh was superseded" in record.getMessage()], [
+                    ("DEBUG", "Background snapshot refresh was superseded (reason=newer-topology).")])
                 key = ("superseded", "newer-topology")
                 self.assertEqual(after.get(key, 0) - before.get(key, 0), 1)
                 # The overtaken candidate was not published; the public value stays.
@@ -24216,12 +24217,12 @@ class BackgroundSnapshotRefreshSupersessionTests(unittest.IsolatedAsyncioTestCas
         service._get_snapshot_result = AsyncMock(
             side_effect=inventory_module.SnapshotStateBusyError(reason="detail-owner-conflict"))
         with patch.dict("os.environ", {"METRICS_ENABLED": "true"}, clear=False), \
-                patch.object(inventory_module.logger, "exception") as error_log:
+                self.assertLogs(inventory_module.logger, level="ERROR") as logs:
             before = self.background_refresh_outcomes(service)
             await service._background_snapshot_refresh("shelf-a")
             after = self.background_refresh_outcomes(service)
-        error_log.assert_called_once()
-        self.assertIn("detail-owner-conflict", error_log.call_args.args[0] % error_log.call_args.args[1:])
+        self.assertEqual([(record.levelname, record.getMessage()) for record in logs.records], [
+            ("ERROR", "Background snapshot refresh failed (reason=detail-owner-conflict).")])
         key = ("busy", "detail-owner-conflict")
         self.assertEqual(after.get(key, 0) - before.get(key, 0), 1)
         # The public 503 text is unchanged.

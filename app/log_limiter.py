@@ -26,11 +26,11 @@ class SuppressedRepeats:
     first: float | None = None
     last: float | None = None
 
-    def suffix(self) -> str:
+    def suffix(self, noun: str = "identical message") -> str:
         if not self.count:
             return ""
         return (
-            f" ({self.count} identical {'message' if self.count == 1 else 'messages'} suppressed, "
+            f" ({self.count} {noun}{'s' if self.count != 1 else ''} suppressed, "
             f"first {_utc(self.first)}, last {_utc(self.last)})"
         )
 
