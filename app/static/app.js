@@ -10001,7 +10001,8 @@
         const count = paths?.members?.length;
         const observations = count ? `Observed paths: ${count}.` : "Direct paths not read.";
         const limit = paths?.limited ? " Path evidence limited." : "";
-        multipathContext.innerHTML = `<div class="warning-item muted">${escapeHtml(observations)} GEOM provider not read.${limit}</div>`;
+        const provider = state.snapshotMode ? "GEOM provider not read when the copy was saved." : "GEOM provider not read.";
+        multipathContext.innerHTML = `<div class="warning-item muted">${escapeHtml(observations)} ${provider}${limit}</div>`;
         return;
       }
       const message = state.snapshotMode

@@ -112,6 +112,7 @@ test("CORE direct paths do not imply a named provider or a complete path count",
       if (count) slot.observed_paths = { source: "core_ses", members: Array(count).fill({}), limited: false };
       sandbox.renderMultipathContext(slot);
       assert.match(multipathContext.innerHTML, /GEOM provider not read/i);
+      assert.equal(multipathContext.innerHTML.includes("when the copy was saved"), snapshotMode);
       if (count) assert.match(multipathContext.innerHTML, new RegExp(`Observed paths: ${count}\\b`));
       else assert.match(multipathContext.innerHTML, /paths not read/i);
       assert.doesNotMatch(multipathContext.innerHTML, /single path|healthy|degraded/i);
