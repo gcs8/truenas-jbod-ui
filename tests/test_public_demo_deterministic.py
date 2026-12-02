@@ -173,7 +173,12 @@ class DeterministicPublicDemoContractTests(unittest.TestCase):
             source_root = temp_root / "source"
             demo_dir = temp_root / "public-demo"
             demo_dir.mkdir(parents=True)
-            shutil.copy2(ROOT / "public-demo/index.html", demo_dir / "index.html")
+            artifact = ROOT / "public-demo/index.html"
+            shutil.copy2(artifact, demo_dir / "index.html")
+            versions = re.findall(r'id="snapshot-app-version">v([^<]+)<', artifact.read_text(encoding="utf-8"))
+            self.assertEqual(len(set(versions)), 1, versions)
+            artifact_version = versions[0]
+            drift_version = next(value for value in ("0.0.0", "0.0.1", "0.0.2") if value not in {artifact_version, __version__})
             shutil.copy2(ROOT / "public-demo/.nojekyll", demo_dir / ".nojekyll")
             for relative_path in module.PUBLIC_DEMO_INPUT_PATHS:
                 target = source_root / relative_path
@@ -181,13 +186,13 @@ class DeterministicPublicDemoContractTests(unittest.TestCase):
                 shutil.copy2(ROOT / relative_path, target)
             version_file = source_root / "app/__init__.py"
             version_file.write_text(
-                version_file.read_text(encoding="utf-8").replace(__version__, "0.23.1"),
+                version_file.read_text(encoding="utf-8").replace(__version__, drift_version),
                 encoding="utf-8",
             )
             result = run_checker(demo_dir, source_root=source_root)
 
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("artifact app version 0.23.0 does not match source 0.23.1", result.stderr)
+        self.assertIn(f"artifact app version {artifact_version} does not match source {drift_version}", result.stderr)
 
     def test_shared_input_graph_is_complete_and_unique(self) -> None:
         module = importlib.import_module("scripts.public_demo_inputs")

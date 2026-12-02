@@ -555,7 +555,8 @@ def _git(repository: Path, *args: str) -> str:
 def _write(repository: Path, relative: str, content: str) -> None:
     path = repository / relative
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(content, encoding="utf-8")
+    # The validator compares committed bytes, including the fixture's line endings.
+    path.write_bytes(content.encode("utf-8"))
 
 
 def _commit(repository: Path, message: str) -> None:

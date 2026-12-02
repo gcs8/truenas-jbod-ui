@@ -1,9 +1,8 @@
 # Roadmap
 
-`v0.23.0` is the latest published release, published on 2026-09-09. See the
-[GitHub release](https://github.com/gcs8/truenas-jbod-ui/releases/tag/v0.23.0),
-[`docs/RELEASE_NOTES_0.23.0.md`](./RELEASE_NOTES_0.23.0.md), and
-`CHANGELOG.md` for what shipped.
+See the [releases page](https://github.com/gcs8/truenas-jbod-ui/releases) for the
+latest published release. The [v0.24.0 release notes](./RELEASE_NOTES_0.24.0.md)
+and `CHANGELOG.md` explain what changed and what to check before upgrading.
 
 The milestone-by-milestone history from `v0.2` through `v0.22.2`, including the
 older execution plans it links, lives in
