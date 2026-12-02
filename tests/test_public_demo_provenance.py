@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import re
 import subprocess
 import sys
@@ -16,6 +17,7 @@ from scripts.public_demo_source_parity import (
     OFFLINE_IMAGE_INPUTS,
     SOURCE_PARITY_SCHEMA,
     add_source_parity_manifest,
+    manifest_source_digests,
     parse_manifest,
     recorded_source_revision_errors,
 )
@@ -57,6 +59,11 @@ class PublicDemoProvenanceTests(unittest.TestCase):
         manifest, artifact_html, errors = parse_manifest(rendered)
 
         self.assertEqual(errors, [])
+        self.assertEqual(manifest["schema"], 4)
+        self.assertEqual(manifest["sources"], [
+            {"path": path.as_posix(), "sha256": hashlib.sha256((ROOT / path).read_bytes()).hexdigest()}
+            for path in PUBLIC_DEMO_INPUT_PATHS
+        ])
         self.assertEqual(manifest["source_revision"], SOURCE_REVISION)
         self.assertRegex(manifest["build_id"], r"^[0-9a-f]{64}$")
         self.assertNotEqual(manifest["build_id"], SOURCE_REVISION)
@@ -64,6 +71,18 @@ class PublicDemoProvenanceTests(unittest.TestCase):
         self.assertIn(SOURCE_REVISION, artifact_html)
         self.assertIn("Build ID", artifact_html)
         self.assertIn(manifest["build_id"], artifact_html)
+
+    def test_sources_representation_is_schema_bound_and_unambiguous(self) -> None:
+        row = {"path": "a.py", "sha256": "a" * 64}
+        old = {row["path"]: row["sha256"]}
+        self.assertEqual(manifest_source_digests({"schema": 3, "sources": old}), old)
+        self.assertEqual(manifest_source_digests({"schema": 4, "sources": [row]}), old)
+        for schema, sources in (
+            (3, [row]), (4, old), (4, [row, row]), (4, [{**row, "path": "z.py"}, row]),
+            (4, [{"path": "a.py"}]), (4, [{**row, "extra": True}]), (4, [{**row, "path": []}]),
+        ):
+            with self.subTest(schema=schema, sources=sources):
+                self.assertIsNone(manifest_source_digests({"schema": schema, "sources": sources}))
 
     def test_build_id_is_deterministic_and_revision_bound(self) -> None:
         first = add_source_parity_manifest(

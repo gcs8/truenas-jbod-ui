@@ -191,13 +191,15 @@ class CurrentSourceDemoArtifactTests(unittest.TestCase):
         # negative control cannot pass merely because its bytes changed.
         from scripts.public_demo_source_parity import (
             SOURCE_PARITY_PREFIX, SOURCE_PARITY_SUFFIX, parse_manifest,
-            sha256_text, source_output_digest,
+            manifest_source_digests, sha256_text, source_output_digest,
         )
 
         manifest, body, errors = parse_manifest(html)
         self.assertEqual(errors, [])
         manifest["artifact_sha256"] = sha256_text(body)
-        manifest["source_output_sha256"] = source_output_digest(manifest["sources"], body)
+        digests = manifest_source_digests(manifest)
+        self.assertIsNotNone(digests)
+        manifest["source_output_sha256"] = source_output_digest(digests, body)
         self.artifact.write_text(
             SOURCE_PARITY_PREFIX + json.dumps(manifest, sort_keys=True, separators=(",", ":"))
             + SOURCE_PARITY_SUFFIX + body,
