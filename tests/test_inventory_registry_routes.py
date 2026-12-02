@@ -247,13 +247,17 @@ class ColdDiscoveryRouteTests(unittest.IsolatedAsyncioTestCase):
         ttl = 17
         self.settings.app.source_bundle_cache_ttl_seconds = ttl
         with patch("app.services.inventory.utcnow", side_effect=lambda: now):
-            for elapsed, expected_reads in ((0, 1), (0, 1), (ttl - 1, 1), (1, 2), (0, 2)):
+            for elapsed, expected_reads, retry_after in ((0, 1, ttl), (4.5, 1, 13), (12, 1, 1), (0.5, 2, ttl)):
                 now += timedelta(seconds=elapsed)
-                status, _, body = await call_app(app_main.app, "GET", "/api/inventory")
-                self.assertEqual(status, 503)
-                self.assertEqual(json.loads(body)["error"], "inventory_discovery_unavailable")
-                self.assertEqual(self.reads, expected_reads)
-                self.assertIsNone(self.service.peek_cached_snapshot())
+                for path in ("/api/inventory", "/", "/sas-fabric"):
+                    with self.subTest(elapsed=elapsed, path=path):
+                        status, headers, body = await call_app(app_main.app, "GET", path)
+                        self.assertEqual(status, 503)
+                        if path == "/api/inventory":
+                            self.assertEqual(json.loads(body)["error"], "inventory_discovery_unavailable")
+                        self.assertEqual(headers.get("retry-after"), str(retry_after))
+                        self.assertEqual(self.reads, expected_reads)
+                        self.assertIsNone(self.service.peek_cached_snapshot())
             self.fail_endpoint = None
             now += timedelta(seconds=ttl)
             status, _, body = await call_app(app_main.app, "GET", "/api/inventory")
@@ -323,8 +327,9 @@ class ColdDiscoveryRouteTests(unittest.IsolatedAsyncioTestCase):
                 newer = await self.service._get_inventory_source_bundle(force_refresh=True)
             finally:
                 release.set()
-                status, _, body = await failing
+                status, headers, body = await failing
         self.assertEqual(status, 503)
+        self.assertEqual(headers.get("retry-after"), "0")
         self.assertEqual(json.loads(body)["selected_system_id"], "pair")
         self.assertIs(self.service._source_bundle, newer)
         status, _, body = await call_app(app_main.app, "GET", "/api/inventory")

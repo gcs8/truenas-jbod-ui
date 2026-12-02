@@ -23,8 +23,9 @@ class FailedDiscovery:
 class InventoryDiscoveryUnavailable(Exception):
     """No live enclosure list was read. Offline exports can still use the local layout."""
 
-    def __init__(self, snapshot: InventorySnapshot) -> None:
+    def __init__(self, snapshot: InventorySnapshot, *, retry_after_seconds: int) -> None:
         self.snapshot = snapshot
+        self.retry_after_seconds = retry_after_seconds
         api = snapshot.sources.get("api")
         reason = api.message if api and api.enabled and not api.ok else None
         super().__init__(reason or "Inventory discovery did not provide an enclosure list.")

@@ -120,10 +120,11 @@ class ErrorResponseSpec:
     detail: str | None = None
     retry_after_seconds: int | None = None
 
-    def headers(self) -> dict[str, str] | None:
-        if self.retry_after_seconds is None:
+    def headers_for(self, exc: Exception) -> dict[str, str] | None:
+        seconds = exc.retry_after_seconds if isinstance(exc, InventoryDiscoveryUnavailable) else self.retry_after_seconds
+        if seconds is None:
             return None
-        return {"Retry-After": str(self.retry_after_seconds)}
+        return {"Retry-After": str(seconds)}
 
     def detail_for(self, exc: Exception) -> str:
         return self.detail if self.detail is not None else str(exc)
@@ -165,7 +166,7 @@ def http_exception_for(exc: Exception) -> HTTPException:
     return HTTPException(
         status_code=spec.status_code,
         detail=spec.detail_for(exc),
-        headers=spec.headers(),
+        headers=spec.headers_for(exc),
     )
 
 
@@ -178,7 +179,7 @@ async def mapped_exception_handler(
             and getattr(request.scope.get("route"), "name", None) in {"index", "sas_fabric_view"}):
         return templates.TemplateResponse(request, "inventory_unavailable.html", {
             "detail": str(exc), "snapshot": exc.snapshot, "app_version": __version__,
-        }, status_code=spec.status_code)
+        }, status_code=spec.status_code, headers=spec.headers_for(exc))
     payload: dict[str, object] = {"ok": False, "detail": spec.detail_for(exc)}
     if isinstance(exc, InventoryDiscoveryUnavailable):
         payload.update(
@@ -202,7 +203,7 @@ async def mapped_exception_handler(
     return JSONResponse(
         payload,
         status_code=spec.status_code,
-        headers=spec.headers(),
+        headers=spec.headers_for(exc),
     )
 
 
