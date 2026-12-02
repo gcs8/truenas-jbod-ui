@@ -1,10 +1,10 @@
 # Public screenshot exact-byte review
 
-[Tooling qualification](https://github.com/gcs8/truenas-jbod-ui/actions/runs/46800217458) and [release capture](https://github.com/gcs8/truenas-jbod-ui/actions/runs/46800450961) each captured both images twice with byte-identical results. The release capture checked out `9ce459e300427f2db9256bf34d30eb954bfbf232` and used the pinned Playwright `v1.65.1-jammy` container, `file://`, UTC, a 1920 × 1080 viewport, and reduced motion. The font probes reported Liberation Sans and WenQuanYi Zen Hei Mono. Both downloaded pairs matched the candidate PNGs, and `sha256sums.txt` verified.
+[Tooling qualification](https://github.com/gcs8/truenas-jbod-ui/actions/runs/46800217458) and the [release recapture](https://github.com/gcs8/truenas-jbod-ui/actions/runs/46812626417) each captured both images twice with byte-identical results. The recapture checked out `6676fd832ff3205b50da3de5674e6324f08fd415` and used the pinned Playwright `v1.65.1-jammy` container, `file://`, UTC, a 1920 × 1080 viewport, and reduced motion. The font probes reported Liberation Sans and WenQuanYi Zen Hei Mono. Both downloaded pairs matched the candidate PNGs and the checked-in PNG copies; `sha256sums.txt` verified. The HTML now records a source revision on `main`; the captured PNG bytes did not change.
 
-Source revision: `3ffa86af68178aaa1b55e99034bb04b255b19fd9`
+Source revision: `c1f369e668dfa4c3c2326707e96760abdb6d3516`
 
-Source artifact SHA-256: `8bdbc1bb860f6db7f52db904aa180725df55425173ea139b60411eba6006a183`
+Source artifact SHA-256: `304982faf68af91fa582cb20a946397b798091bfb8573e3bdd090fb4e9dd6a07`
 
 | Image | Dimensions | Bytes | SHA-256 | Pixel review |
 |---|---:|---:|---|---|
