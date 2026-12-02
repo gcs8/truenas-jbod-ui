@@ -25,7 +25,7 @@ from app.models.domain import (
 )
 from app.services.core_expander_counters import KeptCounterRead
 from app.services.parsers import (
-    bay_peer_devices, canonicalize_ssh_command, normalize_device_name, normalize_text, parse_camcontrol_devlist,
+    ParsedSSHData, bay_peer_devices, canonicalize_ssh_command, normalize_device_name, normalize_text, parse_camcontrol_devlist,
 )
 from app.services.sas_fabric_parsers import (
     CORE_MPRUTIL_UNIT_SUBCOMMANDS as CORE_MPRUTIL_UNIT_SUBCOMMANDS,
@@ -2406,7 +2406,10 @@ def _apply_path_limits(result: _CorePathMembers, known_controllers: set[str]) ->
 
 
 def populate_core_observed_paths(
-    snapshot: InventorySnapshot, controllers: Mapping[str, str], ownership: FabricDiskOwnership, *, path_evidence_read: bool,
+    snapshot: InventorySnapshot,
+    disk_keys: Iterable[Iterable[str]],
+    ssh_outputs: Mapping[str, str | None],
+    ssh_data: ParsedSSHData,
 ) -> None:
     """Publish direct path observations from the same read that built the bays.
 
@@ -2414,7 +2417,14 @@ def populate_core_observed_paths(
     projection emits. Named-provider members and graph-only MPR controllers
     do not consume the direct observations' budget.
     """
-    paths = _core_path_members(snapshot.slots, controllers, ownership, direct_only=True, path_evidence_read=path_evidence_read)
+    # Bind the private ownership index and CAM/MPR digest to this snapshot, never a later bundle.
+    ownership = fabric_disk_ownership(disk_keys, path_evidence=fabric_path_evidence(ssh_outputs))
+    attach_fabric_disk_ownership(snapshot, ownership)
+    snapshot.geom_provider_read = ssh_data.gmultipath_read
+    paths = _core_path_members(
+        snapshot.slots, ssh_data.camcontrol_controllers, ownership,
+        direct_only=True, path_evidence_read=ssh_data.camcontrol_devlist_read,
+    )
     for slot in snapshot.slots:
         members = paths.get(slot.slot, [])
         limited = (
