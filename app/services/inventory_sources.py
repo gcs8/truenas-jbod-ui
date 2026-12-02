@@ -58,6 +58,7 @@ from app.services.parsers import (
     fixed_device_sg_ses_reads,
     normalize_text,
 )
+from app.services.proxmox_api import Cluster, ReadFailure
 from app.services.sas_fabric import (
     CORE_DMIDECODE_SLOT_OPTIONAL_COMMAND,
     CORE_MPR_DMESG_EVENTS_COMMAND,
@@ -73,7 +74,7 @@ from app.services.ssh_probe import (
     ssh_failure_reason,
 )
 from app.services.supermicro_bmc import BMCInventory
-from app.services.tls_context import certificate_verification_failure_reason
+from app.services.tls_context import TlsTrustConfigurationError, certificate_verification_failure_reason
 from app.services.truenas_ws import LocalServiceError, TrueNASAPIBusyError, TrueNASRawData, log_failure
 
 # The same logger object as ``app.services.inventory.logger``.
@@ -291,6 +292,7 @@ class InventorySourceBundle:
     bmc_inventory: BMCInventory | None = None
     parsed_ssh_data_by_enclosure: dict[str, ParsedSSHData] = field(default_factory=dict)
     publication: SourcePublication = field(default_factory=SourcePublication, repr=False, compare=False)
+    proxmox: Cluster | None = None
 
 # --- Names that stay in app.services.inventory, looked up there at each use ---
 
@@ -1344,6 +1346,25 @@ class InventorySourceCollectionMixin:
         return commands
 
     async def _collect_inventory_source_bundle(self) -> InventorySourceBundle:
+        if self.system.truenas.platform == "proxmox":
+            cluster = None
+            try:
+                worker = asyncio.get_running_loop().run_in_executor(None, copy_context().run, self.truenas_client.collect)
+                cluster = await _drain_inventory_worker(worker)
+            except (ReadFailure, TlsTrustConfigurationError) as exc:
+                reason = str(exc) if isinstance(exc, ReadFailure) else "invalid TLS trust configuration"
+                message = f"Proxmox API: {reason}."
+                warnings = [message]
+            else:
+                warnings = cluster.warnings
+                message = "Proxmox API inventory partially read." if warnings else "Proxmox API inventory read."
+            return InventorySourceBundle(
+                raw_data=TrueNASRawData([], [], [], {}, []), ssh_outputs={}, ssh_collected=False,
+                warnings=warnings, sources={"api": SourceStatus(enabled=True, ok=not warnings, message=message),
+                                           "ssh": SourceStatus(enabled=False, ok=True),
+                                           "bmc": SourceStatus(enabled=False, ok=True)},
+                scale_ses_data=ParsedSSHData(), quantastor_ses_data=ParsedSSHData(), proxmox=cluster,
+            )
         warnings: list[str] = []
         api_enabled = self.system.truenas.platform not in {"linux", "esxi", "ipmi"}
         bmc_enabled = bool(self.system.bmc.enabled and self.bmc_service is not None)

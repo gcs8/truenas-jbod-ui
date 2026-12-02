@@ -6,6 +6,7 @@ from app.config import Settings, SystemConfig
 from app.services.inventory import InventoryService
 from app.services.mapping_store import MappingStore
 from app.services.profile_registry import ProfileRegistry
+from app.services.proxmox_api import ProxmoxClient
 from app.services.quantastor_api import QuantastorRESTClient
 from app.services.sas_fabric_alias_store import SasFabricAliasStore
 from app.services.ssh_probe import SSHProbe
@@ -107,7 +108,9 @@ class InventoryRegistry:
         system = self.get_system(system_id)
         service = self._services.get(system.id)
         if service is None:
-            if system.truenas.platform == "quantastor":
+            if system.truenas.platform == "proxmox":
+                api_client = ProxmoxClient(system.truenas)
+            elif system.truenas.platform == "quantastor":
                 api_client = QuantastorRESTClient(system.truenas)
             else:
                 api_client = TrueNASWebsocketClient(system.truenas, system_id=system.id)

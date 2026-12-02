@@ -12,6 +12,7 @@ import types
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, Literal, Union, get_args, get_origin
+from urllib.parse import urlsplit
 from weakref import WeakValueDictionary
 
 import yaml
@@ -205,7 +206,10 @@ class TrueNASConfig(BaseModel):
     api_key: str = ""
     api_user: str = ""
     api_password: str = ""
-    platform: Literal["core", "scale", "linux", "quantastor", "esxi", "ipmi"] = "core"
+    platform: Literal["core", "scale", "linux", "quantastor", "esxi", "ipmi", "proxmox"] = "core"
+    token_id: str | None = None
+    token_secret_file: str | None = None
+    tls_leaf_sha256: str | None = None
     # Wire protocol for the middleware websocket. "ddp" is the legacy
     # /websocket endpoint every CORE and SCALE release exposes; "jsonrpc" is
     # the JSON-RPC 2.0 API that SCALE 25.04+ documents as supported and that
@@ -229,6 +233,25 @@ class TrueNASConfig(BaseModel):
     max_concurrent_calls: int | None = Field(
         default=None, ge=1, le=TRUENAS_MIDDLEWARE_SOFT_CALL_LIMIT,
     )
+
+    @model_validator(mode="after")
+    def validate_proxmox_connection(self) -> "TrueNASConfig":
+        if self.platform != "proxmox":
+            return self
+        url = urlsplit(self.host)
+        if (url.scheme != "https" or not url.hostname or url.username is not None or url.password is not None
+                or url.path not in ("", "/") or url.query or url.fragment or url.port == 0 or not self.verify_ssl):
+            raise ValueError("Proxmox requires a verified HTTPS origin without a path or credentials.")
+        if not re.fullmatch(r"[a-zA-Z0-9_.-]+@[a-zA-Z0-9_.-]+![a-zA-Z0-9_.-]+", self.token_id or ""):
+            raise ValueError("Proxmox requires a token ID in user@realm!token form.")
+        if not re.fullmatch(r"[0-9a-f]{64}", self.tls_leaf_sha256 or ""):
+            raise ValueError("Proxmox requires a lowercase SHA-256 leaf certificate fingerprint.")
+        # A form must never turn an arbitrary mounted file into an HTTP credential.
+        if self.token_secret_file != f"/run/secrets/proxmox-{self.tls_leaf_sha256}":
+            raise ValueError("Mount the token secret as /run/secrets/proxmox-<leaf fingerprint>.")
+        if self.api_key or self.api_password or self.api_user:
+            raise ValueError("Proxmox accepts only a token ID and mounted token secret.")
+        return self
 
     @field_validator("max_concurrent_calls", mode="before")
     @classmethod
@@ -644,6 +667,15 @@ class SystemConfig(BaseModel):
     # False means the user deleted those views; none are generated (#953).
     auto_storage_views: bool = True
     view_order: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_proxmox_inventory_only(self) -> "SystemConfig":
+        if self.truenas.platform == "proxmox" and (
+            self.ssh.enabled or self.ssh.ha_enabled or self.ssh.ha_nodes or self.bmc.enabled
+            or self.default_profile_id or self.enclosure_profiles or self.storage_views
+        ):
+            raise ValueError("Proxmox uses API-only member views without SSH, HA pairs, BMC or chassis layouts.")
+        return self
 
     @field_validator("view_order", mode="before")
     @classmethod

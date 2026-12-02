@@ -1,3 +1,8 @@
+#admin-section-systems:not(:has(#setup-platform option[value="proxmox"]:checked)) .proxmox-only,
+#admin-section-systems:has(#setup-platform option[value="proxmox"]:checked) .proxmox-hide {
+  display: none;
+}
+
 :root {
   color-scheme: dark;
   --bg: #081018;

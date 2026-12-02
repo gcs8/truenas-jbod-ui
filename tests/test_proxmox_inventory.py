@@ -1,0 +1,237 @@
+"""Synthetic cluster replay. No HTTP listener, resolver or appliance required."""
+
+import hashlib
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from app.config import PathConfig, Settings, SystemConfig, TrueNASConfig
+from app.models.domain import SystemSetupRequest
+from app.services import proxmox_api as pve
+from app.services.inventory_registry import InventoryRegistry
+from app.services.system_setup import SystemSetupService
+
+
+LEAF = b"invented certificate bytes"
+PIN = hashlib.sha256(LEAF).hexdigest()
+ID = "viewer@pve!inventory"
+CONFIG = dict(
+    platform="proxmox",
+    host="https://fixture.invalid:8006",
+    verify_ssl=True,
+    token_id=ID,
+    tls_leaf_sha256=PIN,
+    token_secret_file=f"/run/secrets/proxmox-{PIN}",
+)
+MEMBERS = ["paper-moon", "velvet-kite"]
+DISK = "/dev/nvme7n4"
+
+
+class MountedTokenTests(unittest.TestCase):
+    def test_only_a_bounded_regular_single_line_is_accepted(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "token"
+            path.write_bytes(b"synthetic-value\n")
+            self.assertEqual(pve.read_token_secret(str(path)), "synthetic-value")
+            link = path.with_name("link")
+            link.symlink_to(path)
+            for refused in (link, path.parent, path.with_name("missing")):
+                with self.assertRaises(pve.ReadFailure):
+                    pve.read_token_secret(str(refused))
+            for body in (b"", b"one\ntwo", b"x" * 2048):
+                path.write_bytes(body)
+                with self.assertRaises(pve.ReadFailure):
+                    pve.read_token_secret(str(path))
+
+
+class ProxmoxInventoryTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        system = SystemConfig(id="paper-cluster", truenas=TrueNASConfig.model_validate(CONFIG))
+        settings = Settings(
+            default_system_id=system.id,
+            systems=[system],
+            paths=PathConfig(
+                mapping_file=str(root / "map.json"),
+                slot_detail_cache_file=str(root / "details.json"),
+                sas_fabric_alias_file=str(root / "aliases.json"),
+            ),
+        )
+        self.service = InventoryRegistry(settings).get_service(None)
+        self.client = self.service.truenas_client
+        assert isinstance(self.client, pve.ProxmoxClient)
+        self.responses = {
+            "/cluster/resources": [dict(type="node", node=n, status="online") for n in MEMBERS],
+            "/storage": [dict(storage="paper-store", type="dir", private="never-project")],
+        }
+        for index, node in enumerate(MEMBERS):
+            prefix = f"/nodes/{node}"
+            self.responses[prefix + "/status"] = {"uptime": 720, "private": "never-project"}
+            self.responses[prefix + "/disks/list?skipsmart=1"] = [
+                dict(
+                    devpath=DISK,
+                    type="nvme",
+                    transport="nvme",
+                    serial=f"INVENTED-{index}",
+                    model="Synthetic disk",
+                    wwn=f"0xdead00000000000{index}",
+                    size=4096,
+                    health="IGNORED",
+                ),
+                dict(devpath="/dev/sdx", transport="fc", type="hdd"),
+                dict(devpath="/dev/mapper/invented", type="multipath"),
+            ]
+            self.responses[prefix + "/disks/smart?disk=%2Fdev%2Fnvme7n4&healthonly=1"] = {"health": "PASSED"}
+        self.sent = []
+        self.cert = LEAF
+
+        def connect(*args, **kwargs):
+            conn = Mock()
+            conn.sock.getpeercert.return_value = self.cert
+
+            def request(method, target, *, headers):
+                self.assertEqual(method, "GET")
+                self.assertEqual(headers["Authorization"], f"PVEAPIToken={ID}=synthetic-value")
+                self.assertTrue(target.startswith("/api2/json/"))
+                route = target.removeprefix("/api2/json")
+                self.sent.append(route)
+                data = self.responses[route]
+                response = Mock()
+                response.status = data if type(data) is int else 200
+                response.read.side_effect = io.BytesIO(json.dumps({"data": data}).encode()).read
+                conn.getresponse.return_value = response
+
+            conn.request.side_effect = request
+            return conn
+
+        self.enterContext(patch.object(pve, "HTTPSConnection", side_effect=connect))
+        self.enterContext(patch.object(pve, "read_token_secret", return_value="synthetic-value"))
+        self.root = root
+
+    async def test_cluster_enrolled_once_member_views_and_health(self):
+        first = await self.service.get_snapshot(require_discovery=True)
+        views = {item.name: item.id for item in first.enclosures}
+        self.assertEqual(set(views), set(MEMBERS))
+        self.assertTrue(all(item.kind == "virtual" for item in first.enclosures))
+        for index, member in enumerate(MEMBERS):
+            snap = await self.service.get_snapshot(selected_enclosure_id=views[member])
+            self.assertIsNone(snap.selected_profile)
+            self.assertEqual((snap.summary.disk_count, snap.summary.enclosure_count), (1, 0))
+            (slot,) = snap.slots
+            self.assertEqual(
+                (slot.serial, slot.logical_unit_id, slot.health),
+                (f"INVENTED-{index}", f"0xdead00000000000{index}", "PASSED"),
+            )
+            self.assertFalse(slot.led_supported or slot.mapping_supported or slot.physical_location_known)
+            self.assertEqual(snap.platform_context["san"], "not_read")
+            self.assertNotIn("never-project", snap.model_dump_json())
+            health = await self.service.get_slot_smart_summary(slot.slot, selected_enclosure_id=views[member])
+            self.assertEqual(health.smart_health_status, "PASSED")
+        runtime = await self.service.get_storage_view_runtime(snapshot=first, cache_only=True)
+        self.assertCountEqual(runtime.view_order, ["enclosure:" + scope for scope in views.values()])
+        self.assertFalse(runtime.views)
+        fabric = await self.service.get_sas_fabric_snapshot()
+        self.assertFalse(fabric.available or fabric.enclosures or fabric.paths)
+        total = await self.service.get_system_disk_retention(snapshot=first)
+        self.assertEqual((total.source_disk_count, total.rendered_unique_disk_count), (2, 2))
+        self.assertCountEqual(self.sent, self.responses.keys())
+
+    async def test_partial_member_retains_peer_and_denied_smart_is_not_healthy(self):
+        self.responses["/nodes/velvet-kite/disks/list?skipsmart=1"] = 503
+        self.responses["/nodes/paper-moon/disks/smart?disk=%2Fdev%2Fnvme7n4&healthonly=1"] = 403
+        snap = await self.service.get_snapshot()
+        self.assertEqual(len(snap.slots), 1)
+        self.assertIsNone(snap.slots[0].health)
+        self.assertIn("denied", " ".join(snap.warnings))
+        peer = await self.service.get_snapshot(selected_enclosure_id="virtual-system:proxmox:velvet-kite")
+        self.assertEqual(peer.platform_context["disk_census"], "unavailable")
+        self.assertNotIn("/nodes/velvet-kite/disks/smart?disk=%2Fdev%2Fnvme7n4&healthonly=1", self.sent)
+
+    async def test_unknown_locality_and_failed_health_are_not_guessed(self):
+        self.responses["/nodes/paper-moon/disks/list?skipsmart=1"].extend(
+            [
+                dict(devpath="/dev/sdz", type="ssd"),
+                dict(devpath="/dev/nvme9n2", transport="nvme-tcp", type="nvme"),
+            ]
+        )
+        self.responses["/nodes/paper-moon/disks/smart?disk=%2Fdev%2Fnvme7n4&healthonly=1"] = {
+            "health": "FAILED!"
+        }
+        snap = await self.service.get_snapshot(selected_enclosure_id="virtual-system:proxmox:paper-moon")
+        self.assertEqual(snap.platform_context["disk_census"], "partial")
+        self.assertEqual([slot.state.value for slot in snap.slots], ["fault"])
+        self.assertFalse(any("sdz&" in route or "nvme9n2&" in route for route in self.sent))
+
+    async def test_authentication_and_redirect_stop_before_any_followup(self):
+        for code, reason in ((401, "authentication"), (302, "redirect")):
+            with self.subTest(code=code):
+                self.sent.clear()
+                self.responses["/cluster/resources"] = code
+                snap = await self.service.get_snapshot(force_refresh=True)
+                self.assertFalse(snap.sources["api"].ok)
+                self.assertIn(reason, snap.sources["api"].message)
+                self.assertEqual(self.sent, ["/cluster/resources"])
+
+    async def test_mismatched_leaf_sends_no_header(self):
+        self.cert = b"other synthetic certificate"
+        snap = await self.service.get_snapshot()
+        self.assertFalse(snap.sources["api"].ok)
+        self.assertEqual(self.sent, [])
+
+    def test_denied_routes_do_not_reach_transport(self):
+        for route in (
+            "/nodes/paper-moon/storage",
+            "/nodes/paper-moon/storage/paper/status",
+            "/nodes/paper-moon/storage/paper/content",
+            "/nodes/paper-moon/san/luns",
+            "/nodes/paper-moon/disks/list",
+            "/nodes/paper-moon/disks/list?skipsmart=0",
+            "/nodes/paper-moon/disks/smart?disk=%2Fdev%2Fsda1&healthonly=1",
+            "/nodes/../status",
+            "/storage?content=images",
+        ):
+            with self.subTest(route=route), self.assertRaises(ValueError):
+                self.client.get(route, "synthetic-value", timeout=1)
+        with self.assertRaisesRegex(ValueError, "activate storage"):
+            self.client.get("/nodes/paper-moon/storage/paper/content", "synthetic-value", timeout=1)
+        self.assertEqual(self.sent, [])
+
+    def test_deferred_san_reader_501_is_not_an_empty_path_census(self):
+        reader = Mock(side_effect=pve.ReadFailure.from_status(501))
+        data = self.client.collect(san_reader=reader)
+        self.assertEqual([m.san for m in data.members], ["unsupported", "unsupported"])
+        self.assertTrue(all(len(m.disks) == 1 for m in data.members))
+        self.assertFalse(any("/san/" in route for route in self.sent))
+
+    def test_setup_round_trip_and_unsafe_configs(self):
+        payload = SystemSetupRequest(
+            label="Paper cluster",
+            truenas_host=CONFIG["host"],
+            **{k: v for k, v in CONFIG.items() if k != "host"},
+        )
+        path = self.root / "settings.yaml"
+        system, _ = SystemSetupService(str(path)).save_system(payload)
+        self.assertEqual(system.truenas.token_secret_file, CONFIG["token_secret_file"])
+        self.assertNotIn("synthetic-value", path.read_text())
+        self.assertFalse(system.ssh.enabled or system.bmc.enabled)
+        for field, value in [
+            ("host", "http://fixture.invalid"),
+            ("verify_ssl", False),
+            ("token_secret_file", "/unrelated"),
+            ("tls_leaf_sha256", "short"),
+            ("token_id", "invalid"),
+            ("api_key", "inline"),
+        ]:
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                TrueNASConfig(**{**CONFIG, field: value})
+        for override in (
+            {"ssh": {"enabled": True}},
+            {"bmc": {"enabled": True}},
+            {"default_profile_id": "physical"},
+        ):
+            with self.subTest(override=override), self.assertRaises(ValueError):
+                SystemConfig(truenas=TrueNASConfig.model_validate(CONFIG), **override)
+        self.assertNotEqual(SystemConfig().truenas.platform, "proxmox")

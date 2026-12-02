@@ -175,7 +175,7 @@ def build_tls_client_context(config: TrueNASConfig) -> ssl.SSLContext | None:
     return context
 
 
-class _HostnameOverrideHTTPSConnection(http.client.HTTPSConnection):
+class HostnameOverrideHTTPSConnection(http.client.HTTPSConnection):
     def __init__(self, host: str, *args, server_hostname: str | None = None, **kwargs) -> None:
         super().__init__(host, *args, **kwargs)
         self._server_hostname_override = server_hostname
@@ -204,7 +204,7 @@ class _HostnameOverrideHTTPSHandler(urllib.request.HTTPSHandler):
 
     def https_open(self, req):  # type: ignore[override]
         return self.do_open(
-            lambda host, **kwargs: _HostnameOverrideHTTPSConnection(
+            lambda host, **kwargs: HostnameOverrideHTTPSConnection(
                 host,
                 server_hostname=self._server_hostname,
                 **kwargs,

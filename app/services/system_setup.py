@@ -163,6 +163,12 @@ _PLATFORM_SETUP_REQUIREMENTS: dict[str, dict[str, object]] = {
         ),
         "guidance": "",
     },
+    "proxmox": {
+        "summary": "Reads each cluster member's local disks and SMART health. No bays or drive lights.",
+        "required": ("A verified HTTPS address, leaf certificate fingerprint and a read-only token with its secret mounted as a file.",),
+        "optional": (),
+        "guidance": "Add the cluster once. The disk list offers a separate view for each member.",
+    },
     "quantastor": {
         "summary": "Reads storage systems and disks through the QuantaStor REST API. SSH to a node adds shared disk-shelf detail and SMART data.",
         "required": (
@@ -267,7 +273,7 @@ def default_ssh_commands_for_platform(platform: str) -> list[str]:
             "/opt/lsi/storcli64/storcli64 /c0/vall show all J",
             "/opt/lsi/storcli64/storcli64 /c0/eall/sall show all J",
         ]
-    if normalized == "ipmi":
+    if normalized in {"ipmi", "proxmox"}:
         return []
     return list(SSHConfig().commands)
 
@@ -809,6 +815,9 @@ class SystemSetupService:
                     existing_system.truenas.api_password if existing_system is not None else None,
                 ),
                 "platform": payload.platform,
+                "token_id": payload.token_id if payload.platform == "proxmox" else None,
+                "token_secret_file": payload.token_secret_file if payload.platform == "proxmox" else None,
+                "tls_leaf_sha256": payload.tls_leaf_sha256 if payload.platform == "proxmox" else None,
                 "verify_ssl": payload.verify_ssl,
                 "tls_ca_bundle_path": tls_ca_bundle_path,
                 "tls_server_name": tls_server_name,

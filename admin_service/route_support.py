@@ -813,6 +813,8 @@ def serialize_systems(settings: Settings) -> list[dict[str, Any]]:
             "api_key": "",
             "api_key_configured": bool(system.truenas.api_key),
             "api_user": system.truenas.api_user,
+            **({"token_id": system.truenas.token_id, "tls_leaf_sha256": system.truenas.tls_leaf_sha256}
+               if system.truenas.platform == "proxmox" else {}),
             "api_password": "",
             "api_password_configured": bool(system.truenas.api_password),
             "verify_ssl": bool(system.truenas.verify_ssl),
@@ -1183,7 +1185,7 @@ def serialize_platform_defaults() -> dict[str, dict[str, object]]:
             "ssh_commands": default_ssh_commands_for_platform(platform),
             "requirements": setup_requirements_for_platform(platform),
         }
-        for platform in ("core", "scale", "linux", "quantastor", "esxi", "ipmi")
+        for platform in ("core", "scale", "linux", "quantastor", "esxi", "ipmi", "proxmox")
     }
 
 
