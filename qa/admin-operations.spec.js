@@ -107,6 +107,23 @@ test.describe("admin sidecar smoke", () => {
     await expect(page.locator("#debug-packaging")).toHaveValue("7z");
   });
 
+  test("Proxmox cluster setup shows the token ID and pin, not host access or bay controls", async ({ page }) => {
+    await gotoAdmin(page);
+    for (const width of [1440, 3840]) {
+      await page.setViewportSize({ width, height: 1080 });
+      await page.locator("#setup-platform").selectOption("proxmox");
+      await expect(page.getByLabel("Read-only token ID")).toBeVisible();
+      await expect(page.getByLabel(/Leaf certificate SHA-256/)).toBeVisible();
+      await expect(page.locator("#setup-create-button")).toBeVisible();
+      for (const id of ["setup-api-key", "setup-api-password", "setup-ssh-enabled", "setup-bmc-enabled", "setup-profile"]) {
+        await expect(page.locator(`#${id}`)).toBeHidden();
+      }
+      await page.locator("#setup-platform").selectOption("core");
+      await expect(page.locator("#setup-proxmox-token-id")).toBeHidden();
+      await expect(page.locator("#setup-api-key")).toBeVisible();
+    }
+  });
+
   test("ESXi setup guidance disables the Linux bootstrap path", async ({ page }) => {
     await gotoAdmin(page);
 
