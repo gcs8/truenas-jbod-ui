@@ -333,6 +333,8 @@ class InventorySourceCollectionMixin:
       ``_fetch_scale_ses_overlay``, ``_quantastor_reported_host_warnings``,
       ``_scale_expected_ses_missing_failure``, ``_should_probe_unifi_gpio_debug``,
       and on the class ``_local_failure_sentence``;
+    - Proxmox read admission: ``_source_bundle`` and ``_source_bundle_published_sequence``
+      from the host, and the per-instance ``_proxmox_read_window`` set after each cluster read;
     - state, initialized by the host's constructor: ``_esxi_storcli_swapped``,
       ``_smp_counter_capability``, ``_smp_counter_checked_at``,
       ``_smp_counter_last_read``, ``_smp_counter_reads``,
