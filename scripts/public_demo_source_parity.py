@@ -20,7 +20,7 @@ if str(ROOT) not in sys.path:
 from scripts.public_demo_inputs import PUBLIC_DEMO_INPUT_PATHS  # noqa: E402
 
 
-SOURCE_PARITY_SCHEMA = 3
+SOURCE_PARITY_SCHEMA = 4
 SOURCE_PARITY_PREFIX = "<!-- public-demo-source-parity "
 SOURCE_PARITY_SUFFIX = " -->\n"
 SOURCE_REVISION_PATTERN = re.compile(r"^[0-9a-f]{40}$")
@@ -90,10 +90,28 @@ def add_source_parity_manifest(
         "schema": SOURCE_PARITY_SCHEMA,
         "source_revision": source_revision,
         "source_output_sha256": source_output_digest(digests, html),
-        "sources": digests,
+        "sources": [{"path": path, "sha256": digest} for path, digest in sorted(digests.items())],
     }
     payload = json.dumps(manifest, sort_keys=True, separators=(",", ":"))
     return f"{SOURCE_PARITY_PREFIX}{payload}{SOURCE_PARITY_SUFFIX}{html}"
+
+
+def manifest_source_digests(manifest: dict[str, Any]) -> dict[str, str] | None:
+    sources = manifest.get("sources")
+    # Recorded schema-3 artifacts keep their original map and build identity.
+    if manifest.get("schema") == 3 and isinstance(sources, dict):
+        return sources
+    if manifest.get("schema") != 4 or not isinstance(sources, list):
+        return None
+    digests: dict[str, str] = {}
+    for entry in sources:
+        if not isinstance(entry, dict) or entry.keys() != {"path", "sha256"}:
+            return None
+        path, digest = entry["path"], entry["sha256"]
+        if not isinstance(path, str) or not isinstance(digest, str) or path in digests:
+            return None
+        digests[path] = digest
+    return digests if list(digests) == sorted(digests) else None
 
 
 def check_source_parity_manifest(
@@ -118,9 +136,9 @@ def check_source_parity_manifest(
         errors.append(f"unsupported public demo source parity schema: {manifest.get('schema')!r}")
 
     expected_paths = tuple(path.as_posix() for path in input_paths)
-    declared_sources = manifest.get("sources")
-    if not isinstance(declared_sources, dict):
-        errors.append("invalid public demo source parity source map")
+    declared_sources = manifest_source_digests(manifest)
+    if declared_sources is None:
+        errors.append("invalid public demo source parity sources")
         declared_sources = {}
     elif tuple(sorted(declared_sources)) != tuple(sorted(expected_paths)):
         errors.append("public demo source parity input set mismatch")
@@ -371,8 +389,8 @@ def recorded_source_integrity(html: str, *, source_root: Path) -> tuple[list[str
         match.group(1)
         for match in DECLARED_INPUT_PATTERN.finditer(declaration.decode("utf-8", errors="replace"))
     }
-    recorded_sources = manifest.get("sources")
-    if not isinstance(recorded_sources, dict) or set(recorded_sources) != declared:
+    recorded_sources = manifest_source_digests(manifest)
+    if recorded_sources is None or set(recorded_sources) != declared:
         return ["public demo source parity input set mismatch at the source revision"], None
     input_paths: list[Path] = []
     for key in sorted(declared):

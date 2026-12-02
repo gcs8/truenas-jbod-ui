@@ -229,13 +229,18 @@ class DeterministicPublicDemoContractTests(unittest.TestCase):
             source_root = temp_root / "source"
             demo_dir = temp_root / "public-demo"
             demo_dir.mkdir(parents=True)
-            shutil.copy2(ROOT / "public-demo/index.html", demo_dir / "index.html")
+            subprocess.run(
+                [sys.executable, "scripts/build_public_demo.py", "--output", str(demo_dir / "index.html")],
+                cwd=ROOT, check=True, capture_output=True,
+            )
             shutil.copy2(ROOT / "public-demo/.nojekyll", demo_dir / ".nojekyll")
             for relative_path in input_paths:
                 target = source_root / relative_path
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(ROOT / relative_path, target)
 
+            clean = run_checker(demo_dir, source_root=source_root)
+            self.assertEqual(clean.returncode, 0, clean.stderr)
             for relative_path in input_paths:
                 changed = source_root / relative_path
                 original = changed.read_bytes()
