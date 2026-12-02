@@ -2226,22 +2226,28 @@ def _extract_sg_ses_enclosure_name(output: str) -> str | None:
                 if vendor.strip() and product.strip():
                     return " ".join((vendor + " " + product + " " + revision).split())
             continue
-        # sg_ses prints the SCSI inquiry fields (8, 16 and 4 bytes) as
-        # padded columns. Also accept compact vendor/product/revision rows.
-        if len(stripped) > 64 or lowered.startswith(ignored_prefixes):
+        # Keep the first inquiry, but let an explicit primary descriptor win.
+        if candidate is not None or len(stripped) > 64 or lowered.startswith(ignored_prefixes):
             continue
         columns = re.split(r"\s{2,}", stripped)
         if len(columns) == 1:
             columns = stripped.split()
             if len(columns) != 3 or not any(c.isdigit() for c in columns[-1]):
                 continue
-        if len(columns) not in (2, 3) or len(columns[1]) > 16:
+        if len(columns) not in (2, 3):
             continue
-        vendor = columns[0]
-        if (re.fullmatch(r"[\w][\w .&+-]*", vendor) and any(c.isalpha() for c in vendor)
-                and vendor.lower().split()[0] not in {"elapsed", "time", "timestamp", "duration", "real", "user", "sys"}
-                and (len(columns) == 2 or re.fullmatch(r"[\w.-]{1,4}", columns[2]))):
-            candidate = " ".join(columns)
+        vendor, product = columns[:2]
+        if len(vendor) > 8 or len(product) > 16 or not stripped.isascii():
+            continue
+        if not re.fullmatch(r"[\w][\w .&+-]*", vendor) or not any(c.isalpha() for c in vendor):
+            continue
+        if len(columns) == 3:
+            if not re.fullmatch(r"[\w.-]{1,4}", columns[2]):
+                continue
+        elif stripped != f"{vendor:8}  {product}":
+            # Without a revision, require the sg_ses vendor column's padding.
+            continue
+        candidate = normalize_text(" ".join(columns))
 
     return candidate
 

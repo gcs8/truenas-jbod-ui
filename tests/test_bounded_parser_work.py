@@ -675,16 +675,16 @@ class SesPreCountWorkTests(BoundedWorkAssertions):
         self.assertEqual(enclosure.enclosure_name, "ACME JBOD-24 0001")
 
         slot_bracket = parse_sg_ses_join_filter(
-            "  ACME      JBOD-24      0001\nSlot01   [x\n  ACME  OtherShelf  0002\n" + output.split("\n", 1)[1],
+            "Slot01   [x\n  ACME  OtherShelf  0002\n" + output.split("\n", 1)[1],
             "sg_ses join /dev/sg7",
         )
         not_slot_bracket = parse_sg_ses_join_filter(
-            "  ACME      JBOD-24      0001\nSlot01[x\n  ACME  OtherShelf  0002\n" + output.split("\n", 1)[1],
+            "Slot01[x\n  ACME  OtherShelf  0002\n" + output.split("\n", 1)[1],
             "sg_ses join /dev/sg7",
         )
 
         assert isinstance(slot_bracket, parsers.SESMapEnclosure) and isinstance(not_slot_bracket, parsers.SESMapEnclosure)
-        self.assertEqual(slot_bracket.enclosure_name, "ACME JBOD-24 0001")
+        self.assertIsNone(slot_bracket.enclosure_name)
         self.assertEqual(not_slot_bracket.enclosure_name, "ACME OtherShelf 0002")
 
 
