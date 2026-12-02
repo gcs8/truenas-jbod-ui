@@ -46,6 +46,12 @@ Format (see CONTRIBUTING.md, "Changelog And Release Notes"):
 - Older versions cannot restore newly encrypted `tar.zst` exports. Enable `BACKUP_FULL_ARCHIVE_FORMAT=7z` before exporting if rollback needs the earlier archive format. Refs #611.
 - v0.24.0 ships the rc.5 application and deployment inputs with only the version changed. Upgrading from rc.5 needs no new configuration or data migration.
 
+### Fixed
+
+- Fixed a race between smooth scrolling and full-page public demo screenshots that moved the Slot Details panel between captures (#1619).
+- Separated source paths from their SHA-256 digests in new public demo manifests
+  so the secret scan no longer mistook a source fingerprint for a credential (#1620).
+
 ## v0.24.0-rc.5 - 2026-12-01
 
 ### Highlights
