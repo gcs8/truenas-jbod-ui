@@ -148,10 +148,8 @@ from app.services.sas_fabric import (
     CORE_PCICONF_LV_OPTIONAL_COMMAND,  # noqa: F401
     SAS_FABRIC_CANONICAL_ALIAS_SOURCE,
     build_core_mprutil_unit_commands,  # noqa: F401
-    attach_fabric_disk_ownership,
     build_sas_fabric_snapshot,
-    fabric_disk_ownership,
-    fabric_path_evidence,
+    populate_core_observed_paths,
     storage_node_legacy_alias_ids,
 )
 from app.services.core_expander_counters import (
@@ -230,7 +228,6 @@ from app.services.ssh_probe import (
     SSHLocalFailure,
     SSHProbe,
     SSHSession,
-    classify_ssh_command_failure,
     ssh_failure_reason,
 )
 from app.services import snapshot_export
@@ -7871,33 +7868,27 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
 
     def _smartctl_ssh_failure(self, result: SSHCommandResult, device_path: str) -> SmartSshFailure:
         device = _public_device_path(device_path)
-        exit_status = result.exit_code
-        if result.local_failure is not None:
-            kind = result.local_failure.reason
-            exit_status = None  # The runner's synthetic status is not a remote exit.
-            if kind == SSH_INTERNAL_ERROR_REASON:
-                message = SMART_INTERNAL_ERROR_MESSAGE
-            # Only a runner with independent evidence can report a sudo refusal.
-            elif kind == "sudo_denied":
-                user = normalize_text(self.system.ssh.user) or "the SSH service account"
-                message = (
-                    f"{device}: The SSH user {user} is not allowed to run smartctl on {device}. "
-                    "Re-run the SSH access setup in the admin console to fix the sudo permissions."
-                )
-            elif kind == "sudo_password_required":
-                message = (
-                    f"{device}: smartctl needs a sudo password on this host. "
-                    "Re-run the SSH access setup in the admin console to fix the sudo permissions."
-                )
-            else:
-                message = SSH_LOCAL_FAILURE_SENTENCES.get(kind) or f"SMART data collection over SSH failed ({kind})."
+        exit_status = None if result.local_failure is not None else result.exit_code
+        kind = ssh_failure_reason(result)
+        if kind == "sudo_denied":
+            user = normalize_text(self.system.ssh.user) or "the SSH service account"
+            message = (
+                f"{device}: The SSH user {user} is not allowed to run smartctl on {device}. "
+                "Re-run the SSH access setup in the admin console to fix the sudo permissions."
+            )
+        elif kind == "sudo_password_required":
+            message = (
+                f"{device}: smartctl needs a sudo password on this host. "
+                "Re-run the SSH access setup in the admin console to fix the sudo permissions."
+            )
+        elif kind == SSH_INTERNAL_ERROR_REASON:
+            message = SMART_INTERNAL_ERROR_MESSAGE
+        elif result.local_failure is not None:
+            message = SSH_LOCAL_FAILURE_SENTENCES.get(kind) or f"SMART data collection over SSH failed ({kind})."
+        elif kind == SSH_COMMAND_FAILURE_REASON and not (result.stderr.strip() or result.stdout.strip()):
+            kind, message = "no_output", f"{device}: Unknown SSH smartctl error."
         else:
-            # sudo and smartctl can both exit 1. Neither the exit nor diagnostic
-            # wording identifies a sudo refusal. Use structural exit facts only.
-            kind = classify_ssh_command_failure(exit_code=exit_status)
             message = SMART_SSH_REMOTE_FAILURE_MESSAGE
-            if kind == SSH_COMMAND_FAILURE_REASON and not (result.stderr.strip() or result.stdout.strip()):
-                kind, message = "no_output", f"{device}: Unknown SSH smartctl error."
         return SmartSshFailure(message, kind=kind, public_message=message, exit_status=exit_status)
 
     def _smartctl_binary_candidates(self) -> tuple[str, ...]:
@@ -8496,13 +8487,9 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             summary=summary,
         )
         if self.system.truenas.platform == "core":
-            # This build's own API disk ownership, and a digest of the CAM and
-            # mprutil replies it read, ride on its snapshot object and are freed
-            # with it; never serialized, never a later bundle's (#1471).
-            attach_fabric_disk_ownership(snapshot, fabric_disk_ownership(
-                (disk.lookup_keys for disk in source_disks),
-                path_evidence=fabric_path_evidence(source_bundle.ssh_outputs),
-            ))
+            populate_core_observed_paths(
+                snapshot, (disk.lookup_keys for disk in source_disks), source_bundle.ssh_outputs, ssh_data,
+            )
         # Do not admit a read that crossed invalidation, even when the ordinary
         # producer later rejects its candidate before publication.
         if (read_generation == self._snapshot_topology_generation

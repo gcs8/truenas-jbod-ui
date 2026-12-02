@@ -73,6 +73,7 @@ from app.services.truenas_ws import (
     normalize_disk_inventory_rows,
 )
 from tests.test_snapshot_export import FakeHistoryBackend, build_request
+from tests.test_ssh_probe import MemorySSHWire
 from tests.test_storage_view_smart_batch import _runtime as storage_view_runtime
 
 
@@ -846,6 +847,41 @@ class FailureOriginTests(_InventoryFixture):
                     summary = await service.get_slot_smart_summary(0, selected_enclosure_id="synthetic-enclosure")
                 self.assertEqual(summary.message, expected)
                 self.assertTrue(logs.matching(f"SMART SSH collection failed ({log_fields})"), logs.text())
+                self.assertNotIn(PRIVATE_MARKER, summary.model_dump_json())
+                self.assertNotIn(PRIVATE_MARKER, logs.text())
+
+    async def test_smart_remote_sudo_refusals_reach_the_slot_summary(self) -> None:
+        hint = "Re-run the SSH access setup in the admin console to fix the sudo permissions."
+        denied = f"/dev/sda: The SSH user svcuser is not allowed to run smartctl on /dev/sda. {hint}"
+        password = f"/dev/sda: smartctl needs a sudo password on this host. {hint}"
+        generic = "SMART data collection over SSH failed."
+        cases = (
+            (1, "sudo: a password is required", "sudo_password_required", password),
+            (1, "sudo: no tty present and no askpass program specified", "sudo_password_required", password),
+            (1, "sudo: a terminal is required to read the password; either use the -S option to read from "
+                "standard input or configure an askpass helper", "sudo_password_required", password),
+            (1, "sudo: no password was provided", "sudo_password_required", password),
+            (1, "sudo: sorry, you must have a tty to run sudo", "sudo_denied", denied),
+            (1, f"Sorry, user {PRIVATE_MARKER} may not run sudo on this system.", "sudo_denied", denied),
+            (1, f"Sorry, user {PRIVATE_MARKER} is not allowed to execute 'smartctl' as root.", "sudo_denied", denied),
+            (1, f"{PRIVATE_MARKER} is not in the sudoers file.  This incident will be reported.", "sudo_denied", denied),
+            (1, "", "no_output", "/dev/sda: Unknown SSH smartctl error."),
+            (1, f"smartctl: not allowed to execute {PRIVATE_MARKER}", "ssh_command_failed", generic),
+            (2, f"smartctl: open device: {PRIVATE_MARKER}: No such device", "ssh_command_failed", generic),
+            (2, "sudo: a password is required", "ssh_command_failed", generic),
+        )
+        for status, diagnostic, kind, expected in cases:
+            with self.subTest(status=status, diagnostic=diagnostic):
+                service = self._smart_service(platform="linux", ssh_enabled=True)
+                probe = service.ssh_probe = SSHProbe(service.system.ssh)
+                wire = MemorySSHWire(lambda ch, _: MemorySSHWire.feed(
+                    ch, error=diagnostic.encode(), eof=True, status=status,
+                ))
+                self.addCleanup(wire.close)
+                with patch.object(probe, "_client", return_value=wire.client), _RecordedLogs() as logs:
+                    summary = await service.get_slot_smart_summary(0, selected_enclosure_id="synthetic-enclosure")
+                self.assertEqual(summary.message, expected)
+                self.assertTrue(logs.matching(f"SMART SSH collection failed (kind={kind}, exit_status={status})"))
                 self.assertNotIn(PRIVATE_MARKER, summary.model_dump_json())
                 self.assertNotIn(PRIVATE_MARKER, logs.text())
 
