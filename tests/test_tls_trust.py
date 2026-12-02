@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import ssl
 import tempfile
 import threading
@@ -410,6 +411,7 @@ class TLSCertificateValidityWindowTests(unittest.TestCase):
         create_connection.assert_not_called()
 
 
+@unittest.skipUnless(os.name == "posix", "Admin startup requires POSIX flock for segmented history migration")
 class SavedTLSBundleStatusRouteTests(unittest.TestCase):
     """#954: admin re-checks a saved bundle on load and returns the real failure reason."""
 
