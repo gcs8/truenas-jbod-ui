@@ -202,6 +202,36 @@ test("#1118 a revert that leaves the store semantically different is a revert fa
   assert.deepEqual(unread.calls, ["capture"], "nothing is written when the store cannot be read first");
 });
 
+for (const fail of [false, true]) {
+  test(`#1584 no mutation admitted clears the intent, step failure=${fail}`, async (t) => {
+    const { runState } = req("qa/ui-crawl/actuation");
+    const { WriteRecovery } = req("qa/ui-crawl/write-recovery");
+    const { file } = writeRun(t, "notes");
+    const recovery = new WriteRecovery(ORIGIN);
+    recovery.file = file("intent");
+    const driver = fakeDriver();
+    const refresh = { method: "GET", path: "/api/inventory", force: true };
+    const state = { ...NOTES_STATE, writes: [...NOTES_STATE.writes, refresh] };
+    const steps = driver.runSteps;
+    driver.runSteps = async (s) => {
+      if (s !== state.steps) return steps(s);
+      assert.equal(recovery.pending(), true);
+      if (fail) {
+        assert.equal(driver.guard.admit({ method: "GET", url: `${ORIGIN}/api/inventory?system_id=sys-a&enclosure_id=enc-1&force=true` }).allowed, true);
+        throw Error("could not click");
+      }
+    };
+    const result = await runState(driver, state, { allow: ["app-write-revert"], writeRecovery: recovery });
+    assert.equal(result.status, fail ? "failed" : "no-write");
+    if (fail) {
+      assert.equal(result.error, "could not click");
+      assert.deepEqual(result.admitted.map((entry) => entry.cls), ["appliance-load"]);
+    }
+    assert.deepEqual(driver.calls, ["capture"], "no revert request");
+    assert.equal(recovery.pending(), false);
+  });
+}
+
 const writeChild = path.join(__dirname, "fixtures", "ui_crawl_write_child.js");
 function writeRun(t, kind) {
   const dir = tmpDir("write");
@@ -261,6 +291,45 @@ for (const kind of ["notes", "alias"]) {
     assert.deepEqual(fs.readFileSync(file("reads"), "utf8").trim().split("\n"), [expected, expected, expected]);
   });
 }
+
+test("#1584 signal fences the next state before waiting and sweeps after the revert", (t) => {
+  const { file, run, json } = writeRun(t, "notes");
+  const child = run(writeChild, "notes", "stop-order", "SIGTERM");
+  assert.equal(child.status, 143, child.stderr);
+  assert.deepEqual(fs.readFileSync(file("events"), "utf8").trim().split("\n"), ["commit", "revert", "sweep"]);
+  assert.equal(json("receipt.json").writeCleanup.ok, true);
+});
+
+test("#1585 restart requests the drawer but verifies the physical mapping scope", (t) => {
+  const { file, json, run, restart, prior, ui } = writeRun(t, "notes");
+  const drawer = "enc-a::dell-md1280-drawer-top-42";
+  assert.equal(run(writeChild, "notes", "commit", "SIGKILL", drawer).signal, "SIGKILL");
+  assert.equal(json(".tnj-crawl-write.json").enclosure, drawer);
+  fs.writeFileSync(file("store.json"), JSON.stringify(prior));
+  for (const returned of ["enc-other", null, drawer, "enc-a"]) {
+    fs.writeFileSync(file("mapping-scope"), JSON.stringify(returned));
+    const ok = returned === "enc-a";
+    assert.equal(restart("--verify-write-recovery").status, ok ? 0 : 3, `readback: ${returned}`);
+    assert.equal(fs.existsSync(file(".tnj-crawl-write.json")), !ok);
+  }
+  const url = new URL("/api/mappings/export", ui);
+  url.search = new URLSearchParams({ system_id: "sys-a", enclosure_id: drawer });
+  assert.deepEqual(fs.readFileSync(file("reads"), "utf8").trim().split("\n"), Array(4).fill(`GET ${url}`));
+});
+
+test("#1585 compound shelf IDs retain all but one recognized drawer suffix", (t) => {
+  const { run, restart, file, prior } = writeRun(t, "notes");
+  const suffix = "::dell-md1280-drawer-bottom-42";
+  for (const [drawer, physical] of [[`shelf:${suffix}`, "shelf:"], ["shelf::other", "shelf::other"],
+    [`shelf${suffix}${suffix}`, `shelf${suffix}${suffix}`]]) {
+    assert.equal(run(writeChild, "notes", "commit", "SIGKILL", drawer).signal, "SIGKILL");
+    fs.writeFileSync(file("store.json"), JSON.stringify(prior));
+    fs.writeFileSync(file("mapping-scope"), JSON.stringify("shelf"));
+    assert.equal(restart("--verify-write-recovery").status, 3);
+    fs.writeFileSync(file("mapping-scope"), JSON.stringify(physical));
+    assert.equal(restart("--verify-write-recovery").status, 0, drawer);
+  }
+});
 
 test("#1130 signal during a write whose readback differs retains the intent", (t) => {
   const { file, json, run, restart } = writeRun(t, "notes");

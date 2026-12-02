@@ -558,7 +558,16 @@ and heartbeating, and a supervisor thread in the crawler
 crawler turns its lights off itself and the run fails. The crawler also clears and verifies
 on SIGTERM/SIGINT/SIGHUP, after a browser disconnect, at exit, at the start of
 the next run, and with `--led-sweep`. Keep the ledger outside the run's `--out`
-and reuse it across runs. Disk sync previews must show and dismiss their
+and reuse it across runs. A busy response that the application marks as not
+sent still fails the state. The lease can clear only after CLEAR and settled
+off readback. A gateway error, timeout or lost reply does not prove that the
+press finished. After owner death the watchdog keeps trying for a bounded
+recovery period, then exits nonzero with any unresolved leases intact. Before
+using `--led-sweep --quiesced-led-request UUID`, independently establish that
+the dead owner's exact request cannot still reach the bay. Use its request ID
+from the ledger. The command clears and verifies that bay only; other leases
+still block the crawl. Never delete the ledger to lift the hold.
+Disk sync previews must show and dismiss their
 confirmation and send nothing.
 
 Exit status is derived from the evidence, never from the absence of a bad row:

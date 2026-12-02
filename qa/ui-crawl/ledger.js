@@ -277,9 +277,9 @@ class LedLedger {
     });
   }
 
-  disarm(entry) {
-    if (!acknowledged(entry)) return 0;
-    const match = { ...targetOf(entry), requestId: entry.requestId, pending: false };
+  disarm(entry, quiescedRequest) {
+    if (!acknowledged(entry) && !operatorQuiesced(entry, quiescedRequest)) return 0;
+    const match = { ...targetOf(entry), ownerPid: entry.ownerPid, requestId: entry.requestId, pending: entry.pending };
     return this.withLock(() => {
       const armed = this.read();
       const kept = armed.filter((item) => !matches(item, match));
@@ -310,6 +310,11 @@ class LedLedger {
 
 function acknowledged(entry) {
   return typeof entry.requestId === "string" && entry.requestId.length > 0 && entry.pending === false;
+}
+
+function operatorQuiesced(entry, requestId) {
+  return typeof requestId === "string" && requestId.length > 0 && entry.requestId === requestId && entry.pending === true &&
+    Number.isSafeInteger(entry.ownerPid) && entry.ownerPid > 0 && !pidAlive(entry.ownerPid);
 }
 
 function keyOf(entry) {
@@ -399,22 +404,27 @@ async function clearAndVerify(entry, { fetchImpl = fetch, attempts = 3, verifyMs
   return result;
 }
 
-// Clear even unacknowledged requests, but never retire their leases: neither
-// client death nor an off sample proves the server finished processing them.
+// An off sample alone never retires an unacknowledged request. Only an
+// operator who independently established quiescence can reconcile that generation.
 async function sweepLedger(ledger, options = {}) {
   const armed = ledger.entries();
   const results = [];
-  for (const entry of armed) {
+  const manual = options.quiescedRequest !== undefined;
+  const selected = manual ? armed.filter((entry) => operatorQuiesced(entry, options.quiescedRequest)) : armed;
+  if (manual && selected.length !== 1) {
+    return { ok: false, armed: armed.length, remaining: armed.length, results, error: "no unique pending generation with a dead owner" };
+  }
+  for (const entry of selected) {
     const outcome = await clearAndVerify(entry, options);
     results.push(outcome);
     if (!outcome.verified) continue;
-    if (!acknowledged(entry)) {
+    if (!acknowledged(entry) && !manual) {
       outcome.detail = "LED request completion unknown; lease retained";
     } else {
       await sleep(options.settleMs ?? 15_000);
       const read = await readIdentify(entry, options);
       if (read.off !== true) outcome.detail = "light not verified off after settling";
-      else if (!ledger.disarm(entry)) outcome.detail = "lease changed during cleanup";
+      else if (!ledger.disarm(entry, options.quiescedRequest)) outcome.detail = "lease changed during cleanup";
     }
     outcome.verified = outcome.detail === null;
   }

@@ -158,8 +158,7 @@ async function applyAndRevert(driver, state, options, rules, before) {
     } catch (error) {
       actError = error;
     }
-    const wrote = driver.guard.window.admitted.length > 0;
-    if (wrote) {
+    if (driver.guard.window.admitted.some((entry) => entry.cls !== "appliance-load")) {
       const attempts = 1 + (options.revertRetries ?? 2);
       for (let attempt = 1; attempt <= attempts && !reverted; attempt += 1) {
         try {
@@ -176,8 +175,8 @@ async function applyAndRevert(driver, state, options, rules, before) {
     trailing = trailingReads(driver.guard.window);
     admitted = driver.guard.closeWrites();
   }
-  if (admitted.length === 0) {
-    return result(state, actError ? "failed" : "no-write", { error: errorText(actError), admitted });
+  if (admitted.every((entry) => entry.cls === "appliance-load")) {
+    return result(state, actError ? "failed" : "no-write", { error: errorText(actError), admitted, wrote: false });
   }
   // The writes' own follow-up refreshes (a save's forced inventory read, then
   // the forced storage-view read sent when it answers) can land after the
