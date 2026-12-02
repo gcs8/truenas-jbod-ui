@@ -210,6 +210,47 @@ class SSHCommandExitLoggingTests(unittest.TestCase):
         finally:
             wire.close()
 
+    def test_sudo_smartctl_classification_on_localized_json_and_text_reads(self) -> None:
+        for options in ("-x -j", "-d scsi -x"):
+            with self.subTest(options=options):
+                command = f"sudo -n /usr/sbin/smartctl {options} /dev/sda"
+
+                def respond(channel, invocation):
+                    # Model sudo's message catalog on a non-English login.
+                    diagnostic = (
+                        "sudo: a password is required" if invocation.startswith("env LC_ALL=C sudo ")
+                        else "sudo: un mot de passe est requis"
+                    )
+                    MemorySSHWire.feed(channel, error=diagnostic.encode(), eof=True, status=1)
+
+                wire = MemorySSHWire(respond)
+                self.addCleanup(wire.close)
+                with self.assertLogs("app.services.ssh_probe", level="WARNING") as logs:
+                    result = self.probe._run_single_command(wire.client, command)
+                self.assertEqual(ssh_probe.ssh_failure_reason(result), "sudo_password_required")
+                self.assertIsNone(result.local_failure)
+                self.assertEqual(result.exit_code, 1)
+                self.assertIn("reason=sudo_password_required", logs.output[0])
+
+    def test_smartctl_nonzero_output_and_unproven_refusals_stay_remote(self) -> None:
+        refusal = "sudo: a password is required"
+        policy = "sudo: user synthetic is not allowed to execute 'smartctl' as root."
+        for code, out, err in (
+            (8, SMART_JSON, refusal), (1, SMART_JSON, refusal), (2, "", refusal),
+            (1, "", "smartctl: open device: Permission denied"),
+            (1, "", "smartctl: diagnostic quotes " + policy),
+            (1, "", "x" * 8192 + "\n" + policy),
+        ):
+            with self.subTest(code=code, has_output=bool(out), prefix=err[:25]):
+                wire = MemorySSHWire(lambda ch, _: MemorySSHWire.feed(
+                    ch, out.encode(), err.encode(), eof=True, status=code,
+                ))
+                self.addCleanup(wire.close)
+                result = self.probe._run_single_command(wire.client, "sudo -n smartctl -x -j /dev/sda")
+                self.assertEqual(result.stdout, out)
+                self.assertEqual(result.exit_code, code)
+                self.assertEqual(ssh_probe.ssh_failure_reason(result), "ssh_command_failed")
+
     def test_smartctl_status_bits_are_not_logged_as_command_failures(self) -> None:
         command = "sudo -n /usr/sbin/smartctl -x -j /dev/sda"
         with self.assertLogs("app.services.ssh_probe", level="DEBUG") as logs:
