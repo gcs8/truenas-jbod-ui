@@ -2406,14 +2406,20 @@ def _apply_path_limits(result: _CorePathMembers, known_controllers: set[str]) ->
 
 
 def populate_core_observed_paths(
-    snapshot: InventorySnapshot, controllers: Mapping[str, str], ownership: FabricDiskOwnership,
+    snapshot: InventorySnapshot, controllers: Mapping[str, str], ownership: FabricDiskOwnership, *, path_evidence_read: bool,
 ) -> None:
-    """Publish direct path observations from the same read that built the bays."""
-    paths = _core_path_members(snapshot.slots, controllers, ownership, direct_only=True)
+    """Publish direct path observations from the same read that built the bays.
+
+    Apply the same path limits as Storage Fabric, but budget only what this
+    projection emits. Named-provider members and graph-only MPR controllers
+    do not consume the direct observations' budget.
+    """
+    paths = _core_path_members(snapshot.slots, controllers, ownership, direct_only=True, path_evidence_read=path_evidence_read)
     for slot in snapshot.slots:
         members = paths.get(slot.slot, [])
-        limited = slot.slot in paths.path_limited or slot.slot in paths.ownership_limited or any(
-            id(member) in paths.not_read_reasons for member in members
+        limited = (
+            slot.slot in paths.path_limited or slot.slot in paths.ownership_limited or slot.slot in paths.evidence_unread_bays
+            or any(id(member) in paths.not_read_reasons for member in members)
         )
         if members or limited:
             slot.observed_paths = ObservedBayPaths(members=members, limited=limited)

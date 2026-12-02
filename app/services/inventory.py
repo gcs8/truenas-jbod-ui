@@ -8502,7 +8502,10 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                 path_evidence=fabric_path_evidence(source_bundle.ssh_outputs),
             )
             attach_fabric_disk_ownership(snapshot, ownership)
-            populate_core_observed_paths(snapshot, ssh_data.camcontrol_controllers, ownership)
+            snapshot.geom_provider_read = ssh_data.gmultipath_read
+            populate_core_observed_paths(
+                snapshot, ssh_data.camcontrol_controllers, ownership, path_evidence_read=ssh_data.camcontrol_devlist_read,
+            )
         # Do not admit a read that crossed invalidation, even when the ordinary
         # producer later rejects its candidate before publication.
         if (read_generation == self._snapshot_topology_generation

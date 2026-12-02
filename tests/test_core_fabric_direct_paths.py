@@ -166,6 +166,20 @@ class CoreFabricDirectPathTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(members, [(m["device_name"], m["controller"], m["state"]) for m in bay.metrics["path_states"]])
         self.assertEqual(len({eid for row in bay.metrics["mpr_devices"] for eid in row["expander_ids"]}), 2)
 
+    async def test_geom_provider_read_tracks_the_command_result_even_without_a_named_provider(self):
+        _system, snapshot, _outputs = await self.fixture()
+        self.assertIs(snapshot.model_dump(mode="json").get("geom_provider_read"), False)
+        service = self.inventory_service
+        results = service.ssh_probe.run_planned_commands.return_value
+        for ok in (True, False):
+            with self.subTest(ok=ok):
+                service.ssh_probe.run_planned_commands.return_value = [*results, SSHCommandResult(
+                    command="sudo -n gmultipath list", ok=ok, stdout="", exit_code=0 if ok else 1,
+                )]
+                rebuilt = await service.get_snapshot(force_refresh=True)
+                self.assertIsNone(rebuilt.slots[0].multipath)
+                self.assertIs(rebuilt.model_dump(mode="json")["geom_provider_read"], ok)
+
     async def test_inventory_paths_keep_unread_usage_and_controller_unknown(self):
         _system, _snapshot, _outputs = await self.fixture()
         service = self.inventory_service
@@ -180,6 +194,7 @@ class CoreFabricDirectPathTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(observed)
         self.assertEqual([(m.device_name, m.controller_label, m.state) for m in observed.members],
                          [("da3", None, "unknown"), ("da11", None, "unknown")])
+        self.assertTrue(observed.limited)
         self.assertIsNone(rebuilt.slots[0].multipath)
 
     async def test_pool_uses_peer_path_instead_of_api_preferred_device(self):

@@ -480,6 +480,8 @@ class InventorySnapshot(BaseModel):
     selected_system_id: str | None = None
     selected_system_label: str | None = None
     selected_system_platform: str | None = None
+    # CORE only: a successful gmultipath listing, even when it returned no providers.
+    geom_provider_read: bool | None = Field(default=None, exclude_if=lambda value: value is None)
     selected_enclosure_id: str | None = None
     selected_enclosure_label: str | None = None
     selected_enclosure_name: str | None = None

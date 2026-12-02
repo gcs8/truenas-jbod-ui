@@ -9996,18 +9996,20 @@
 
     const multipath = slot.multipath;
     if (!multipath) {
+      let message = state.snapshotMode
+        ? "This disk had a single path when the copy was saved."
+        : "This disk has a single path.";
       if (currentPlatform() === "core") {
         const paths = slot.observed_paths;
         const count = paths?.members?.length;
-        const observations = count ? `Observed paths: ${count}.` : "Direct paths not read.";
-        const limit = paths?.limited ? " Path evidence limited." : "";
-        const provider = state.snapshotMode ? "GEOM provider not read when the copy was saved." : "GEOM provider not read.";
-        multipathContext.innerHTML = `<div class="warning-item muted">${escapeHtml(observations)} ${provider}${limit}</div>`;
-        return;
+        if (count !== 1) message = count ? `Observed paths: ${count}.` : "Direct paths not read.";
+        const read = state.snapshot?.geom_provider_read;
+        const provider = read === true ? "No named GEOM provider reported"
+          : read === false ? "GEOM provider not read" : "GEOM provider read status unknown";
+        const when = state.snapshotMode && count !== 1 ? " when the copy was saved" : "";
+        message += ` ${provider}${when}.`;
+        if (paths?.limited) message += " Path evidence limited.";
       }
-      const message = state.snapshotMode
-        ? "This disk had a single path when the copy was saved."
-        : "This disk has a single path.";
       multipathContext.innerHTML = `<div class="warning-item muted">${escapeHtml(message)}</div>`;
       return;
     }
