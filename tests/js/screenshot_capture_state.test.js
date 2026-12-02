@@ -5,12 +5,32 @@ const test = require("node:test");
 
 const { normalizeCaptureState } = require("../../scripts/screenshot_capture_state.js");
 
+// Page.evaluate runs against these browser globals in the existing fixtures.
+// Start away from the origin, as after clicking an offscreen control.
+test.beforeEach((t) => {
+  const priorWindow = global.window;
+  global.window = {
+    scrollX: 7, scrollY: 102,
+    scrollTo({ left, top, behavior }) {
+      assert.equal(behavior, "instant");
+      this.scrollX = left;
+      this.scrollY = top;
+    },
+  };
+  t.after(() => { global.window = priorWindow; });
+});
+
 test("normalizer moves the pointer away, blurs focus, and waits two frames", async () => {
   const events = [];
   const activeElement = {
     blur() {
       events.push("blur");
     },
+  };
+  const scrollTo = window.scrollTo.bind(window);
+  window.scrollTo = (options) => {
+    events.push(`scroll:${options.left},${options.top}`);
+    scrollTo(options);
   };
   const priorDocument = global.document;
   const priorAnimationFrame = global.requestAnimationFrame;
@@ -47,7 +67,7 @@ test("normalizer moves the pointer away, blurs focus, and waits two frames", asy
     global.requestAnimationFrame = priorAnimationFrame;
   }
 
-  assert.deepEqual(events, ["move:0,0", "blur", "frame", "frame", "hover-check"]);
+  assert.deepEqual(events, ["move:0,0", "blur", "scroll:0,0", "frame", "frame", "hover-check"]);
 });
 
 test("normalizer fails if an interactive element remains hovered", async () => {
@@ -110,3 +130,21 @@ test("normalizer fails if a blur handler restores interactive focus after two fr
     global.requestAnimationFrame = priorAnimationFrame;
   }
 });
+for (const axis of ["scrollX", "scrollY"]) {
+  test(`normalizer rejects ${axis} drift on the second frame`, async (t) => {
+    const priorDocument = global.document;
+    const priorFrame = global.requestAnimationFrame;
+    t.after(() => {
+      global.document = priorDocument;
+      global.requestAnimationFrame = priorFrame;
+    });
+    global.document = { activeElement: null, querySelectorAll: () => [] };
+    let frames = 0;
+    global.requestAnimationFrame = (callback) => setImmediate(() => {
+      if (++frames === 2) window[axis] = 2;
+      callback();
+    });
+    const page = { mouse: { async move() {} }, evaluate: (callback) => callback() };
+    await assert.rejects(normalizeCaptureState(page), /scroll position/);
+  });
+}
