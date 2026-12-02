@@ -2174,6 +2174,70 @@ ses0:
 
         self.assertEqual(parsed, [])
 
+    def test_sg_ses_timing_lines_are_not_inquiry_headers(self) -> None:
+        slot = "Slot00 [0,0]  Element type: Array device slot\n  status: OK\n"
+        inquiry = "  TESTCO    SAS3x28           0001\n"
+        elapsed = "Elapsed time: 0.012 seconds\n"
+        timestamp = "[2001-02-03T04:05:06Z]\n"
+        for header, expected in (
+            (inquiry, "TESTCO SAS3x28 0001"),
+            ("TESTCO SAS3x28 0001\n", "TESTCO SAS3x28 0001"),
+            (timestamp + inquiry + elapsed, "TESTCO SAS3x28 0001"),
+            (elapsed + timestamp, None),
+            ("0.012  seconds\n2001-02-03  04:05:06\nreal  0m0.012s\n", None),
+        ):
+            with self.subTest(header=header):
+                enclosure = parse_sg_ses_join_filter(header + slot, "sg_ses join /dev/sg7")
+                assert isinstance(enclosure, SESMapEnclosure)
+                self.assertEqual(enclosure.enclosure_name, expected)
+                self.assertEqual(enclosure.profile_id, parsers.SCALE_SSG_REAR_12_PROFILE_ID if expected else None)
+
+    def test_sg_ses_model_uses_configuration_or_inquiry_for_the_same_device(self) -> None:
+        def status_page(status):
+            return ("Elapsed time: 0.012 seconds\nEnclosure Status diagnostic page:\n"
+                    "  Element type: Array device slot, subenclosure id: 0\n    Element 0 descriptor:\n"
+                    f"      Predicted failure=0, Disabled=0, Swap=0, status: {status}\n")
+
+        outputs = {
+            "sg_ses -p ec /dev/sg7": status_page("OK"),
+            "sg_ses -p ec /dev/sg8": status_page("Not installed"),
+            "sg_ses --page=0x1 /dev/sg8": (
+                "Elapsed time: 0.015 seconds\nConfiguration diagnostic page:\n  enclosure descriptor list\n"
+                "    Subenclosure identifier: 0 [primary]\n"
+                "      enclosure vendor: TESTCO    product: SAS3x28           rev: 0002\n"
+                "    Subenclosure identifier: 1\n"
+                "      enclosure vendor: TESTCO    product: Secondary        rev: 0003\n"
+            ),
+            "lsscsi -g": ("[0:0:1:0] enclosu TESTCO Generic 0004 - /dev/sg8\n"
+                          "[0:0:2:0] enclosu TESTCO SAS3x40 0001 - /dev/sg7\n"),
+        }
+        # A replay can include the configuration descriptor in the page text.
+        config_page = outputs["sg_ses --page=0x1 /dev/sg8"]
+        inline = parse_sg_ses_enclosure_status(config_page + outputs["sg_ses -p ec /dev/sg8"])
+        assert isinstance(inline, SESMapEnclosure)
+        self.assertEqual(inline.enclosure_name, "TESTCO SAS3x28 0002")
+
+        raw = outputs.copy()
+        parsed = parse_ssh_outputs(outputs, 24, None)
+        self.assertEqual(outputs, raw)
+        self.assertEqual({e.ses_device: (e.enclosure_name, e.profile_id, list(e.slots), e.slots[0].present)
+                          for e in parsed.ses_enclosures}, {
+            "/dev/sg7": ("TESTCO SAS3x40 0001", parsers.SCALE_SSG_FRONT_24_PROFILE_ID, [0], True),
+            "/dev/sg8": ("TESTCO SAS3x28 0002", parsers.SCALE_SSG_REAR_12_PROFILE_ID, [0], False),
+        })
+
+    def test_sg_ses_missing_primary_model_does_not_borrow_a_disk_or_secondary_model(self) -> None:
+        outputs = {
+            "sg_ses --join --filter /dev/sg7": "[00:00:01]\nSlot00 [0,0]  Element type: Array device slot\n  status: OK",
+            "sg_ses -p cf /dev/sg7": ("Configuration diagnostic page:\n    Subenclosure identifier: 1\n"
+                                      "      enclosure vendor: TESTCO    product: SAS3x28           rev: 0001"),
+            "lsscsi -g": ("[0:0:1:0] disk TESTCO SAS3x28 0001 /dev/sda /dev/sg7\n"
+                          "[0:0:2:0] enclosu TESTCO SAS3x40 0001 - /dev/sg8"),
+        }
+        enclosure, = parse_ssh_outputs(outputs, 12, None).ses_enclosures
+        self.assertIsNone(enclosure.enclosure_name)
+        self.assertIsNone(enclosure.profile_id)
+
     def test_parse_sg_ses_aes_ignores_warning_preamble_for_enclosure_name(self) -> None:
         output = """
 warning: diagnostic page was retried
