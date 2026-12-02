@@ -31,6 +31,21 @@ Format (see CONTRIBUTING.md, "Changelog And Release Notes"):
   Highlights and Upgrade notes prepended via scripts/render_release_notes.py.
 -->
 
+## v0.24.0 - 2026-12-01
+
+### Highlights
+
+- Storage Fabric adds Topology with search, path tracing and pinning. It labels incomplete evidence and shows SAS counters where the source supplies them.
+- Inventory preserves the last trustworthy view during refresh and explains unavailable data instead of showing a false empty system. Healthy systems keep recording History.
+- Scheduled configuration and FULL backups, encrypted `tar.zst` export, and stronger restore checks give operators a regular backup and recovery path.
+- Updated Compose files add a writer fence and split the TrueNAS call budget across services. Review custom deployments before upgrading.
+
+### Upgrade notes
+
+- If upgrading from v0.23.x, take and verify an encrypted FULL backup, save the previous image digest and review the [upgrade notes](docs/RELEASE_NOTES_0.24.0.md#before-upgrading-from-v023x) before updating a custom Compose deployment.
+- Older versions cannot restore newly encrypted `tar.zst` exports. Enable `BACKUP_FULL_ARCHIVE_FORMAT=7z` before exporting if rollback needs the earlier archive format. Refs #611.
+- v0.24.0 ships the rc.5 application and deployment inputs with only the version changed. Upgrading from rc.5 needs no new configuration or data migration.
+
 ## v0.24.0-rc.5 - 2026-12-01
 
 ### Highlights

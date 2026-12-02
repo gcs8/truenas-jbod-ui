@@ -20,11 +20,12 @@ Identify LEDs are available only on supported, configured paths.
 [[Visual Tour|Visual-Tour]] shows the interface with synthetic sample data.
 [[Troubleshooting]] covers missing disks, slots, and history.
 
-`v0.23.0` is the latest published release, dated 2026-09-09. See the
-[GitHub release](https://github.com/gcs8/truenas-jbod-ui/releases/tag/v0.23.0)
-for release-specific details. The beginner installation remains pinned to
-`v0.22.2`; follow [[Quick Start|Quick-Start]] so its Compose file and image tag
-stay matched until the newer installation path completes lifecycle qualification.
+For v0.24.0, see the
+[release notes](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.0.md)
+and [[Upgrading]] before changing an existing deployment. The beginner
+installation remains pinned to `v0.22.2`; follow [[Quick Start|Quick-Start]] so
+its Compose file and image tag stay matched until the newer installation path
+completes lifecycle qualification.
 
 ## What runs
 
