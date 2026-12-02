@@ -2192,16 +2192,16 @@ ses0:
                 self.assertEqual(enclosure.profile_id, parsers.SCALE_SSG_REAR_12_PROFILE_ID if expected else None)
 
     def test_sg_ses_keeps_the_first_inquiry_and_ignores_timing(self) -> None:
-        inquiry = "  HGST  H4060-J  2033"
+        inquiry = "  HGST  Shelf-J  2033"
         took = "Command took  0.012 s"
         runtime = "Runtime  12 ms"
         for lines, expected in (
-            ([inquiry, took], "HGST H4060-J 2033"),
-            ([inquiry, runtime], "HGST H4060-J 2033"),
-            ([took, runtime, inquiry], "HGST H4060-J 2033"),
+            ([inquiry, took], "HGST Shelf-J 2033"),
+            ([inquiry, runtime], "HGST Shelf-J 2033"),
+            ([took, runtime, inquiry], "HGST Shelf-J 2033"),
             ([took], None),
             ([runtime], None),
-            ([inquiry, "  ACME  OtherShelf  0002"], "HGST H4060-J 2033"),
+            ([inquiry, "  ACME  OtherShelf  0002"], "HGST Shelf-J 2033"),
         ):
             with self.subTest(lines=lines):
                 output = "\n".join([*lines, "Slot00 [0,0]  Element type: Array device slot", "  status: OK"])
