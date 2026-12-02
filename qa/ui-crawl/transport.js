@@ -104,13 +104,15 @@ async function installRoutes(context, { guard, origins, fixture = null, local = 
         if (cache) cache.clear();
       }
       if (lease) {
-        // Handoff to the browser is not an acknowledgement. Record the application's
-        // reply before the browser can send its next action. Never replay or redirect.
-        const response = await route.fetch({ maxRedirects: 0, maxRetries: 0, timeout: 60_000 });
+        // Bind both IDENTIFY and CLEAR to the durable lease generation. The
+        // application serializes one generation for the bay, so a delayed
+        // IDENTIFY is refused or runs before this generation's CLEAR.
+        const forwarded = JSON.stringify({ ...JSON.parse(body), lease_generation: lease.generation });
+        const response = await route.fetch({ maxRedirects: 0, maxRetries: 0, timeout: 60_000, postData: forwarded });
         try {
           const ack = response.ok() && await response.json();
-          if (ack?.ok !== true || String(ack.slot) !== lease.slot || ack.requested_active !== (lease.action === "IDENTIFY")) {
-            throw new Error("LED request not acknowledged; lease retained");
+          if (ack?.ok !== true || String(ack.slot) !== lease.slot || ack.requested_active !== (lease.action === "IDENTIFY") || ack.lease_generation !== lease.generation) {
+            throw new Error("LED request not acknowledged for its lease generation; lease retained");
           }
           ledger.update({ requestId: lease.requestId }, { pending: false });
           return await route.fulfill({ response });

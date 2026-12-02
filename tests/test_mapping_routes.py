@@ -6,6 +6,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
 from fastapi import HTTPException
@@ -498,6 +499,117 @@ class MappingImportRouteTests(unittest.TestCase):
         service.schedule_led_snapshot_refresh.assert_called_once_with(
             enclosure_id="enc-a::dell-md1280-drawer-top-42"
         )
+
+    def test_led_lease_generation_orders_clear_after_identify_and_rejects_stale_identify(self) -> None:
+        route: Any = next(
+            route
+            for route in app_main.app.routes
+            if getattr(route, "path", "") == "/api/slots/{slot}/led"
+            and "POST" in (getattr(route, "methods", None) or set())
+        )
+        service = Mock()
+        service.system.id = "system-generation"
+        service.system.truenas.platform = "core"
+        service.schedule_led_snapshot_refresh = Mock()
+        registry = Mock()
+        registry.get_service.return_value = service
+        generation = "11111111-1111-4111-8111-111111111111"
+        state = {"active": False}
+        calls: list[str] = []
+
+        async def scenario() -> tuple[dict[str, object], dict[str, object], HTTPException, HTTPException]:
+            identify_started = asyncio.Event()
+            release_identify = asyncio.Event()
+
+            async def set_slot_led(
+                _slot: int,
+                action: LedAction,
+                *,
+                selected_enclosure_id: str | None,
+                invalidate_snapshot: bool,
+            ) -> dict[str, object]:
+                del selected_enclosure_id, invalidate_snapshot
+                calls.append(f"{action.value}:start")
+                if action == LedAction.identify:
+                    identify_started.set()
+                    await release_identify.wait()
+                    state["active"] = True
+                else:
+                    state["active"] = False
+                calls.append(f"{action.value}:done")
+                return {
+                    "slot": 2,
+                    "slot_label": "02",
+                    "requested_active": action == LedAction.identify,
+                    "identify_active": state["active"],
+                    "confirmed": True,
+                    "readback_supported": True,
+                    "paths": [],
+                }
+
+            service.set_slot_led = set_slot_led
+            identify = asyncio.create_task(route.endpoint(
+                slot=2,
+                payload=LedRequest(action=LedAction.identify, lease_generation=generation),
+                system_id="system-generation",
+                enclosure_id="enc-generation",
+            ))
+            await identify_started.wait()
+            clear = asyncio.create_task(route.endpoint(
+                slot=2,
+                payload=LedRequest(action=LedAction.clear, lease_generation=generation),
+                system_id="system-generation",
+                enclosure_id="enc-generation",
+            ))
+            await asyncio.sleep(0)
+            self.assertFalse(clear.done(), "CLEAR must wait for this generation's in-flight IDENTIFY")
+            release_identify.set()
+            identify_response, clear_response = await asyncio.gather(identify, clear)
+
+            with self.assertRaises(HTTPException) as stale:
+                await route.endpoint(
+                    slot=2,
+                    payload=LedRequest(action=LedAction.identify, lease_generation=generation),
+                    system_id="system-generation",
+                    enclosure_id="enc-generation",
+                )
+
+            reordered_generation = "22222222-2222-4222-8222-222222222222"
+            await route.endpoint(
+                slot=3,
+                payload=LedRequest(action=LedAction.clear, lease_generation=reordered_generation),
+                system_id="system-generation",
+                enclosure_id="enc-generation",
+            )
+            with self.assertRaises(HTTPException) as reordered:
+                await route.endpoint(
+                    slot=3,
+                    payload=LedRequest(action=LedAction.identify, lease_generation=reordered_generation),
+                    system_id="system-generation",
+                    enclosure_id="enc-generation",
+                )
+            return (
+                json.loads(identify_response.body),
+                json.loads(clear_response.body),
+                stale.exception,
+                reordered.exception,
+            )
+
+        with (
+            patch.object(app_routes, "get_inventory_registry", return_value=registry),
+            patch.object(app_routes, "add_perf_metadata"),
+        ):
+            identify_body, clear_body, stale, reordered = asyncio.run(scenario())
+
+        self.assertEqual(calls[:4], ["IDENTIFY:start", "IDENTIFY:done", "CLEAR:start", "CLEAR:done"])
+        self.assertFalse(state["active"], "the delayed identify must not relight the bay after cleanup")
+        self.assertEqual(identify_body["lease_generation"], generation)
+        self.assertEqual(clear_body["lease_generation"], generation)
+        self.assertEqual(stale.status_code, 409)
+        self.assertEqual(stale.headers, {"X-LED-Dispatch": "not-started"})
+        self.assertEqual(reordered.status_code, 409)
+        self.assertEqual(reordered.headers, {"X-LED-Dispatch": "not-started"})
+        self.assertEqual(calls.count("IDENTIFY:start"), 1, "stale generations never reach the LED backend")
 
     def test_led_refusal_logs_the_bay_and_reason(self) -> None:
         route = next(

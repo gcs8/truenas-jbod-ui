@@ -13,6 +13,7 @@ from datetime import (
     timezone,  # noqa: F401  (kept importable here)
 )
 from typing import Any, Literal
+from uuid import UUID
 
 from fastapi import (
     APIRouter,
@@ -310,8 +311,79 @@ SMART_BATCH_TLS_TRUST_DETAIL = (
 )
 
 
+class _LedLeaseGenerationGate:
+    """Serialize crawler identify/clear calls for one durable lease generation."""
+
+    MAX_TARGETS = 4096
+
+    def __init__(self) -> None:
+        self._targets: dict[tuple[str, str | None, int], dict[str, Any]] = {}
+
+    @staticmethod
+    def _refusal(detail: str, *, status_code: int = 409) -> HTTPException:
+        return HTTPException(
+            status_code=status_code,
+            detail=detail,
+            headers={"X-LED-Dispatch": "not-started"},
+        )
+
+    def _target(self, key: tuple[str, str | None, int]) -> dict[str, Any]:
+        target = self._targets.get(key)
+        if target is not None:
+            return target
+        if len(self._targets) >= self.MAX_TARGETS:
+            raise self._refusal(
+                "Locate-light lease generation capacity is full; restart after confirming all lights are off.",
+                status_code=503,
+            )
+        target = {
+            "lock": asyncio.Lock(),
+            "active": None,
+            "retired": None,
+        }
+        self._targets[key] = target
+        return target
+
+    async def run(
+        self,
+        *,
+        key: tuple[str, str | None, int],
+        generation: UUID | None,
+        action: LedAction,
+        operation: Any,
+    ) -> Any:
+        if generation is None:
+            return await operation()
+        generation_text = str(generation)
+        target = self._target(key)
+        async with target["lock"]:
+            if action == LedAction.identify:
+                if generation_text == target["retired"]:
+                    raise self._refusal(
+                        "This locate-light lease generation was already cleared."
+                    )
+                if target["active"] not in {None, generation_text}:
+                    raise self._refusal(
+                        "Another locate-light lease generation is active for this bay."
+                    )
+                target["active"] = generation_text
+            elif action == LedAction.clear:
+                if target["active"] not in {None, generation_text}:
+                    raise self._refusal(
+                        "This clear does not match the active locate-light lease generation."
+                    )
+                target["retired"] = generation_text
+                target["active"] = None
+            else:
+                raise self._refusal(
+                    "Lease generations apply only to identify and clear actions."
+                )
+            return await operation()
+
+
 def build_router() -> APIRouter:
     router = APIRouter()
+    led_lease_generations = _LedLeaseGenerationGate()
 
     def route_service(
         system_id: str | None,
@@ -706,12 +778,23 @@ def build_router() -> APIRouter:
             )
             raise HTTPException(status_code=404, detail=f"Slot {slot} is outside the configured layout.")
         add_perf_metadata(system_id=service.system.id, platform=service.system.truenas.platform, slot=slot, enclosure_id=enclosure_id)
-        try:
-            result = await service.set_slot_led(
+
+        async def apply_led_action() -> dict[str, Any]:
+            return await service.set_slot_led(
                 slot,
                 payload.action,
                 selected_enclosure_id=enclosure_id,
                 invalidate_snapshot=False,
+            )
+
+        raw_generation = getattr(payload, "lease_generation", None)
+        lease_generation = raw_generation if isinstance(raw_generation, UUID) else None
+        try:
+            result = await led_lease_generations.run(
+                key=(service.system.id, enclosure_id, slot),
+                generation=lease_generation,
+                action=payload.action,
+                operation=apply_led_action,
             )
         except LedSessionBusyError as exc:
             logger.info(
@@ -737,14 +820,15 @@ def build_router() -> APIRouter:
                 detail=_authorized_action_failure_detail(exc, operation="Locate light action"),
             ) from exc
         service.schedule_led_snapshot_refresh(enclosure_id=enclosure_id)
-        return JSONResponse(
-            {
-                "ok": True,
-                "system_id": service.system.id,
-                "enclosure_id": enclosure_id,
-                **result,
-            }
-        )
+        response = {
+            "ok": True,
+            "system_id": service.system.id,
+            "enclosure_id": enclosure_id,
+            **result,
+        }
+        if lease_generation is not None:
+            response["lease_generation"] = str(lease_generation)
+        return JSONResponse(response)
 
     @router.post(
         "/api/systems/{system_id}/disk-inventory-sync",
