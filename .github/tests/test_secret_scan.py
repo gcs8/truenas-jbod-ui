@@ -10,7 +10,9 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
+import urllib.error
 from contextlib import redirect_stdout
+from email.message import Message
 from pathlib import Path
 from unittest.mock import patch
 
@@ -117,6 +119,60 @@ class IgnorePolicyTests(unittest.TestCase):
                 ):
                     with redirect_stdout(io.StringIO()):
                         self.assertEqual(self.scan.scan(root / "gitleaks", root, ignore), 2)
+
+
+class ScannerDownloadTests(unittest.TestCase):
+    def setUp(self):
+        self.scan = load_helper()
+        self.sleep = self.enterContext(patch("time.sleep"))
+        self.urlopen = self.enterContext(patch("urllib.request.urlopen"))
+
+    @staticmethod
+    def http_error(code):
+        return urllib.error.HTTPError("private-url", code, "private reason", Message(), None)
+
+    def assert_install_fails(self, reason):
+        with tempfile.TemporaryDirectory() as raw:
+            directory = Path(raw) / "tools"
+            output = io.StringIO()
+            with patch("sys.argv", ["secret_scan", "install", str(directory)]), redirect_stdout(output):
+                self.assertEqual(self.scan.main(), 2)
+            self.assertFalse(directory.exists())
+            self.assertEqual(json.loads(output.getvalue()), {
+                "status": "scanner_error", "version": self.scan.VERSION, "reason": reason,
+            })
+
+    def test_transient_failure_retries_the_same_pinned_download(self):
+        data = b"synthetic archive"
+        self.urlopen.side_effect = [urllib.error.URLError(TimeoutError()), io.BytesIO(data)]
+        digest = self.scan.hashlib.sha256(data).hexdigest()
+        self.assertEqual(self.scan.download(self.scan.ARCHIVE_NAME, digest), data)
+        self.assertEqual(self.urlopen.call_count, 2)
+        self.assertEqual(self.urlopen.call_args_list[0], self.urlopen.call_args_list[1])
+        self.sleep.assert_called_once_with(1)
+
+    def test_persistent_unavailability_stops_after_backoff(self):
+        self.urlopen.side_effect = self.http_error(503)
+        self.assert_install_fails("http_503")
+        self.assertEqual(self.urlopen.call_count, 3)
+        self.assertEqual([call.args for call in self.sleep.call_args_list], [(1,), (2,)])
+
+    def test_permanent_http_error_is_not_retried(self):
+        self.urlopen.side_effect = self.http_error(404)
+        self.assert_install_fails("http_404")
+        self.urlopen.assert_called_once()
+        self.sleep.assert_not_called()
+
+    def test_checksum_mismatch_is_terminal_even_after_a_transport_retry(self):
+        for transient in (False, True):
+            with self.subTest(transient=transient):
+                self.urlopen.reset_mock()
+                self.sleep.reset_mock()
+                failures = [self.http_error(502)] if transient else []
+                self.urlopen.side_effect = [*failures, io.BytesIO(b"wrong manifest")]
+                self.assert_install_fails("checksum_mismatch")
+                self.assertEqual(self.urlopen.call_count, len(failures) + 1)
+                self.assertEqual(self.sleep.call_count, len(failures))
 
 
 class NativeHistoryTests(unittest.TestCase):
