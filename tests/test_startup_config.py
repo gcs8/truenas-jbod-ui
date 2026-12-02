@@ -373,7 +373,7 @@ class PlainConfigurationErrorTests(_LoaderTestCase):
         self.assertEqual(
             str(captured.exception),
             f"Configuration error: systems[0].truenas.platform in {Path(config_path)} must be one of "
-            "core, scale, linux, quantastor, esxi, ipmi.",
+            "core, scale, linux, quantastor, esxi, ipmi, proxmox.",
         )
         self.assertNotIn("errors.pydantic.dev", str(captured.exception))
 
