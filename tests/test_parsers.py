@@ -2184,7 +2184,7 @@ ses0:
             ("TESTCO SAS3x28 0001\n", "TESTCO SAS3x28 0001"),
             (timestamp + inquiry + elapsed, "TESTCO SAS3x28 0001"),
             (elapsed + timestamp, None),
-            ("0.012  seconds\n2001-02-03  04:05:06\nreal  0m0.012s\n", None),
+            ("\n".join(("0.012  seconds", "2001-02-03  04:05:06", "real  0m0.012s", "")), None),
         ):
             with self.subTest(header=header):
                 enclosure = parse_sg_ses_join_filter(header + slot, "sg_ses join /dev/sg7")
