@@ -58,7 +58,7 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--rollback", action="store_true", help="Restore the retained v1 database and remove the cataloged generation.")
+    mode.add_argument("--rollback", action="store_true", help="Restore the retained v1 database and quarantine the retired generation.")
     mode.add_argument(
         "--recover-rollback",
         action="store_true",
