@@ -79,13 +79,13 @@ bcrypt==5.0.0 \
     --hash=sha256:f8429e1c410b4073944f03bd778a9e066e7fad723564a52ff91841d278dfc822 \
     --hash=sha256:fc746432b951e92b58317af8e0ca746efe93e66555f1b40888865ef5bf56446b
     # via paramiko
-boto3==1.44.13 \
-    --hash=sha256:879de3341ade5abc796bb5835130882f97a041f24f2bc4ee9bc1febd57cb2552 \
-    --hash=sha256:c3080e768d338da01228bdb937708a856a1f01d1a31d2ceaf5286a8f647e0624
+boto3==1.44.17 \
+    --hash=sha256:80d1c0e1df3194d3c4ef1cddec3eaa9a1cb05ac8b3d71f4551ee817334c6ca3a \
+    --hash=sha256:ecd7ced3f141b2cbab6cfcf57184f6e4c1ce80983df2c0a89af6bf7902934caf
     # via -r requirements.txt
-botocore==1.44.13 \
-    --hash=sha256:9d7944b8c7f66c775756ae2ec26a4b903fa5c6f0aad1b58bf0d89e0a85913425 \
-    --hash=sha256:9e5684e0cccc012ac2eb6db0bbf89617af3f369251aa89b02193789007c043d3
+botocore==1.44.17 \
+    --hash=sha256:3e1356f17ab45d2db18a34bfbf0a7830cd7997c30ef6e54d760d3eec58f49fcf \
+    --hash=sha256:baea5535b4dbfd2fadfaefcfadffa55846f6884f6284f489787b874c97f0a89d
     # via
     #   boto3
     #   s3transfer
