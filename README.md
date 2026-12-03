@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/images/logo.svg" width="96" height="96" alt="JBOD enclosure with one highlighted drive sled">
+</p>
+
 # TrueNAS JBOD Enclosure UI
 
 TrueNAS JBOD Enclosure UI is a Docker application for seeing disks in their
