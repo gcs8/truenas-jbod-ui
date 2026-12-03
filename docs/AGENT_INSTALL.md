@@ -18,8 +18,11 @@ Ask the user for:
 - Which components to start: Main UI only, history, admin, or the backup
   scheduler. Ask whether to leave SSH off (recommended) or add read-only
   enrichment after the base install is healthy.
+- How to choose the image:
+  - **Pin this release (recommended).** Resolve the newest stable release and write its digest to `.env`; update only when the user asks.
+  - **Always follow the newest release.** Set `JBOD_UI_IMAGE=ghcr.io/gcs8/truenas-jbod-ui:latest` only if the user explicitly chooses it. Any `docker compose pull` can fetch a different image without review, and the next start can run it, even if the image is bad or tampered with.
 
-Show the release pin, services, bind addresses, and planned changes without
+Show the image choice, services, bind addresses, and planned changes without
 secrets. Get approval before creating files, provisioning a key/user, or
 starting a service. If the folder contains an install, do not overwrite it.
 Use the update procedure instead and confirm its separate scope.
@@ -51,7 +54,7 @@ Use the update procedure instead and confirm its separate scope.
   or retrying. Never retry with broader privileges, wider binds, or weaker TLS
   or SSH checks.
 
-## 2. Check Docker and prepare the files
+## 2. Check Docker, resolve the release, and prepare the files
 
 Run these manual version checks on the approved Docker host:
 
@@ -65,6 +68,38 @@ Expect Docker client and server versions and Compose v2 or later. Prefer the
 If Docker is missing, the daemon is unreachable, or the platform is untested,
 stop and ask. Do not install Docker or change group membership yourself.
 
+Use GitHub CLI to resolve the newest stable release. Run this in a Bash shell:
+
+```bash
+release_tag=$(gh release view --repo gcs8/truenas-jbod-ui \
+  --json tagName,isDraft,isPrerelease \
+  --jq 'select(.isDraft == false and .isPrerelease == false) | .tagName')
+[[ "$release_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+release_revision=$(gh api "repos/gcs8/truenas-jbod-ui/commits/$release_tag" --jq .sha)
+[[ "$release_revision" =~ ^[0-9a-f]{40}$ ]]
+```
+
+Stop if any command fails or returns no stable tag or full revision. Use this
+release for the setup files in either image mode. If the user explicitly chose
+`latest`, skip the digest lookup below. Otherwise, resolve the registry image
+without starting a container:
+
+```bash
+docker buildx imagetools inspect "ghcr.io/gcs8/truenas-jbod-ui:$release_tag"
+gh run list --repo gcs8/truenas-jbod-ui --workflow publish-ghcr.yml \
+  --commit "$release_revision" --event release --json conclusion,headSha,url
+```
+
+Read the top-level `Digest:` (`sha256:` followed by 64 lowercase hexadecimal
+digits), not a digest under `Manifests:`. Open the successful release run for
+that exact revision. Compare the full image reference and source revision with
+**Immutable manifest digest** in the job summary, as described in the project's
+[immutable GHCR runbook](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/IMMUTABLE_GHCR_DEPLOYMENT.md#pick-an-image-reference).
+If the release notes or wrap also record a digest, require that to match too.
+Stop and ask if any value differs or you cannot verify the published record.
+Show the tag and verified digest to the user for approval. Keep them fixed for
+this operation, even if a newer release appears.
+
 Prefer the [setup builder, when available](https://github.com/gcs8/truenas-jbod-ui/issues/501).
 Ask the user to generate a package for the approved release with placeholders
 for secrets. Check its release, services and binds, then unpack it in the new
@@ -75,14 +110,15 @@ preview and explicit confirmation over hand-editing an existing configuration.
 For the manual path, create a private folder on the Docker host using the
 user's approved location. Enter it before running the following commands.
 Set the private umask before creating any files, and stop on any failed download.
-Use the same published tag for the Compose file, templates, and image.
+Download all three files from the approved release tag, not a branch. Run
+this block in the same Bash shell so it uses the verified `release_tag`.
 
 ```bash
 umask 077
 mkdir -p config/ssh data history/backups/long-term logs
-curl -fsSL -o compose.yaml https://raw.githubusercontent.com/gcs8/truenas-jbod-ui/v0.24.0/docker-compose.yml
-curl -fsSL -o .env.example https://raw.githubusercontent.com/gcs8/truenas-jbod-ui/v0.24.0/.env.example
-curl -fsSL -o config/config.yaml https://raw.githubusercontent.com/gcs8/truenas-jbod-ui/v0.24.0/config/config.example.yaml
+curl -fsSL -o compose.yaml "https://raw.githubusercontent.com/gcs8/truenas-jbod-ui/$release_tag/docker-compose.yml"
+curl -fsSL -o .env.example "https://raw.githubusercontent.com/gcs8/truenas-jbod-ui/$release_tag/.env.example"
+curl -fsSL -o config/config.yaml "https://raw.githubusercontent.com/gcs8/truenas-jbod-ui/$release_tag/config/config.example.yaml"
 cp .env.example .env
 chmod 600 .env
 ```
@@ -95,8 +131,16 @@ Never copy credentials into YAML.
 
 ## 3. Set the connection and components in `.env`
 
-1. Pin `JBOD_UI_IMAGE` to `ghcr.io/gcs8/truenas-jbod-ui:v0.24.0` for the
-   files above. Replace the example in `TRUENAS_HOST` with the approved base
+1. Set `JBOD_UI_IMAGE` in `.env` before any pull or start, even when using a
+   setup package. For the recommended pin, use the following form and replace
+   `<verified-digest>` with the 64 hexadecimal characters from step 2:
+
+   ```dotenv
+   JBOD_UI_IMAGE=ghcr.io/gcs8/truenas-jbod-ui@sha256:<verified-digest>
+   ```
+
+   Use `:latest` instead only for the explicit choice in step 1. Replace the
+   example in `TRUENAS_HOST` with the approved base
    HTTPS URL, without an API path. Set `TRUENAS_PLATFORM` to `core` or `scale`.
    Use the [CORE](https://github.com/gcs8/truenas-jbod-ui/blob/main/wiki/TrueNAS-CORE-Setup.md)
    or [SCALE](https://github.com/gcs8/truenas-jbod-ui/blob/main/wiki/TrueNAS-SCALE-Setup.md)
@@ -134,10 +178,14 @@ Run these checks, stopping at the first unexpected result:
 ```bash
 docker compose config --quiet
 docker compose config --services
+docker compose config --images
 ```
 
 Expect the first command to exit zero without errors and the second to list
-`enclosure-ui` plus exactly the approved long-running services. Do not use a
+`enclosure-ui` plus exactly the approved long-running services. Every image
+listed by the third must be the approved digest reference, or the `:latest`
+reference only if the user explicitly chose it. Stop on any unexpected image;
+check for an environment override without disclosing values. Do not use a
 plain `docker compose config` dump: it can include credentials. Then run:
 
 ```bash
@@ -153,7 +201,8 @@ local route. Do not edit port mappings to make a check pass.
    selected service to be `Up` and `healthy`, with no unexpected service.
 2. Run `curl -i http://localhost:8080/livez` and
    `curl -i http://localhost:8080/healthz`. Expect HTTP 200 and JSON `status: ok`
-   for each, and the approved release version in `/livez`. If `/healthz` says
+   for each, and record the version from `/livez`. For a digest pin, it must
+   match the approved release. If `/healthz` says
    `Waiting for the first inventory`, open the UI before deciding readiness.
    HTTP 200 with `status: degraded` is not a pass.
 3. Open the Main UI in a browser. Select the approved system and confirm the
@@ -174,8 +223,11 @@ local route. Do not edit port mappings to make a check pass.
    outside the tail if needed. Expect no authentication, TLS, or startup
    errors from this start. A sanitized summary is enough; do not paste logs.
 
-Report the release, service health, readiness status, enclosure check,
-optional-service reachability, and whether authentication/TLS checks passed.
+Report the user's image choice (digest pin or `latest`), the installed version,
+and the short digest if verified. With `latest`, do not infer the running
+digest from the tag's current registry value. Also report service health,
+readiness, the enclosure check, optional-service reachability, and whether
+authentication and TLS checks passed.
 Mark anything you could not check as unverified. Do not call the install healthy
 until all applicable checks pass.
 
@@ -189,11 +241,16 @@ upgrades and rollback. Do not infer live hardware compatibility from fixtures.
 1. Ask for approval of the target release, maintenance window, backup and
    rollback plan. Read [Upgrading](https://github.com/gcs8/truenas-jbod-ui/blob/main/wiki/Upgrading.md)
    and the [target release notes](https://github.com/gcs8/truenas-jbod-ui/releases).
-   Run `docker compose images` and record the current tag or digest. Keep a
+   Run `docker compose images`. Inspect the running containers' image IDs with
+   `docker image inspect` and record each image's full `RepoDigests` reference.
+   Stop if you cannot verify the previous release and digest. Do not use
+   `:latest` or a version tag as the rollback identity. Keep a
    verified private backup of the app data, `.env`, secret files, and exact
    Compose files. Stop if compatibility or recoverability is unknown.
-2. For a normal image-only update, change just `JBOD_UI_IMAGE` to the approved
-   tag or digest. Keep the Compose files, binds, auth, and settings. Ensure
+2. For a pinned image-only update, repeat the stable release lookup and digest
+   verification in step 2. Change just `JBOD_UI_IMAGE` to the newly approved
+   digest reference. Keep `:latest` only if the user confirms that choice and
+   approves this pull. Keep the Compose files, binds, auth, and settings. Ensure
    `.env` selects only the services approved to start now; do not wake dormant
    admin or the one-shot backup worker. Follow release-specific instructions
    if the new release requires a Compose change. Run the checks and startup
@@ -202,9 +259,9 @@ upgrades and rollback. Do not infer live hardware compatibility from fixtures.
    predecessor can read the current data or the user approves restoring a
    verified compatible backup. For an approved compatible image-only rollback,
    run `docker compose down` with the same project and selected components,
-   restore the previous `JBOD_UI_IMAGE`, and repeat step 4. Confirm the previous
-   image is running. An image rollback does not roll back durable data. For
-   incompatible history, use [history rollback](https://github.com/gcs8/truenas-jbod-ui/blob/main/wiki/History-Maintenance-and-Recovery.md#roll-back-after-an-incompatible-history-change).
+   restore `JBOD_UI_IMAGE` to the previous digest reference, and repeat step 4.
+   Confirm the previous image is running. An image rollback does not roll back
+   durable data. For incompatible history, use [history rollback](https://github.com/gcs8/truenas-jbod-ui/blob/main/wiki/History-Maintenance-and-Recovery.md#roll-back-after-an-incompatible-history-change).
 
 ## 6. Uninstall without losing data
 

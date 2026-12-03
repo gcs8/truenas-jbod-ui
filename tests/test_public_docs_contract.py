@@ -961,6 +961,24 @@ class PublicDocsContractTests(unittest.TestCase):
             with self.subTest(source=source):
                 self.assertIn(link, (ROOT / source).read_text(encoding="utf-8"))
 
+    def test_agent_install_resolves_a_stable_release_before_pinning_its_image(self) -> None:
+        guide = (ROOT / "docs/AGENT_INSTALL.md").read_text(encoding="utf-8")
+        for required in (
+            "gh release view --repo gcs8/truenas-jbod-ui",
+            "gh run list --repo gcs8/truenas-jbod-ui --workflow publish-ghcr.yml",
+            'docker buildx imagetools inspect "ghcr.io/gcs8/truenas-jbod-ui:$release_tag"',
+            'JBOD_UI_IMAGE=ghcr.io/gcs8/truenas-jbod-ui@sha256:<verified-digest>',
+            "docker compose config --images",
+        ):
+            self.assertIn(required, guide)
+        self.assertEqual(guide.count("JBOD_UI_IMAGE=ghcr.io/gcs8/truenas-jbod-ui:latest"), 1)
+        self.assertIn("Always follow the newest release.** Set `JBOD_UI_IMAGE=", guide)
+        self.assertIn("only if the user explicitly chooses it", guide)
+        self.assertIn("even if the image is bad or tampered with", guide)
+        self.assertNotRegex(guide, r"ghcr\.io/gcs8/truenas-jbod-ui:v\d")
+        self.assertNotRegex(guide, r"ghcr\.io/gcs8/truenas-jbod-ui@sha256:[0-9a-f]{64}")
+        self.assertNotRegex(guide, r"raw\.githubusercontent\.com/gcs8/truenas-jbod-ui/(?:main|v\d)/")
+
     def test_llms_discovery_lists_the_install_references(self) -> None:
         llms = (ROOT / "public-demo/llms.txt").read_text(encoding="utf-8")
         self.assertEqual(llms.splitlines()[0], "# TrueNAS JBOD Enclosure UI")
