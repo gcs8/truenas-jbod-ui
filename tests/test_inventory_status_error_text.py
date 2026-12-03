@@ -17,7 +17,7 @@ from email.message import Message
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.error import HTTPError, URLError
-from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import paramiko
 from fastapi import HTTPException, Request
@@ -1245,7 +1245,6 @@ class FailureOriginTests(_InventoryFixture):
         )
         locator_service = self._service(bmc_error=TrueNASAPIError(PRIVATE_MARKER))
         assert locator_service.bmc_service is not None
-        locator_service.require_bootstrap_writes = Mock(return_value=None)
         locator_service.bmc_service.set_uid_active.side_effect = bmc_error
         registry.get_service.return_value = locator_service
         locator_route = self._route("/api/system-locator", "POST")
@@ -1853,7 +1852,6 @@ class WrappedLocalFaultTests(_InventoryFixture):
     async def _locator_post(self, error: BaseException) -> tuple[HTTPException, _RecordedLogs]:
         service = self._service(bmc_error=TrueNASAPIError("synthetic"))
         assert service.bmc_service is not None
-        service.require_bootstrap_writes = Mock(return_value=None)
         service.bmc_service.set_uid_active.side_effect = error
         registry = MagicMock()
         registry.get_service.return_value = service

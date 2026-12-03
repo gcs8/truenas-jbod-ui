@@ -364,12 +364,14 @@ for (const phase of ["read", "preview"]) {
 }
 
 for (const status of ["available", "unavailable", "unknown"]) {
- test(`bootstrap grant ${status} controls appliance writes but not mappings`, async ({page}) => {
+ test(`bootstrap grant ${status} gates sudo writes but not off-only cleanup`, async ({page}) => {
   await page.addInitScript(status => {
     Object.defineProperty(window, "APP_BOOTSTRAP", {configurable:true, set(value) {
       const snapshot = value.snapshot;
       snapshot.selected_system_platform = snapshot.systems[0].platform = "core";
       snapshot.sources.ssh.enabled = snapshot.slots[0].led_supported = true;
+      snapshot.slots[0].led_backend = "ssh";
+      delete snapshot.capabilities.write_rules_installed;
       if (status !== "unknown") snapshot.capabilities.write_rules_installed = {
         status, summary: status === "available" ? "Write grants installed." : "Read-only. Rerun service-account bootstrap with write permissions.",
       };
@@ -378,7 +380,11 @@ for (const status of ["available", "unavailable", "unknown"]) {
     }});
   }, status);
   const errors = await openFixture(page);
-  for (const selector of ['[data-led-action="IDENTIFY"]', '[data-led-action="CLEAR"]', '[data-disk-inventory-sync-mode="full"]', '[data-disk-inventory-sync-mode="multipath"]', '[name="clear_identify_after_save"]']) {
+  for (const selector of ['[data-led-action="CLEAR"]', '[name="clear_identify_after_save"]']) {
+    await expect(page.locator(selector)).toBeVisible();
+    await expect(page.locator(selector)).toBeEnabled();
+  }
+  for (const selector of ['[data-led-action="IDENTIFY"]', '[data-disk-inventory-sync-mode="full"]', '[data-disk-inventory-sync-mode="multipath"]']) {
     const control = page.locator(selector);
     await expect(control).toBeVisible();
     if (status === "available") await expect(control).toBeEnabled();
@@ -761,7 +767,7 @@ for (const dirty of [false, true]) {
       serial: dirty ? h.original.mapping.serial : null,
       device_name: dirty ? h.original.mapping.device_name : null,
       gptid: dirty ? h.original.mapping.gptid : null,
-      notes: "Synthetic notes-only edit", clear_identify_after_save: false,
+      notes: "Synthetic notes-only edit", clear_identify_after_save: true,
     });
     expect.soft(result.conflict).toBe(dirty);
     expect.soft(result.unchanged).toBe(dirty);

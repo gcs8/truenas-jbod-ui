@@ -504,9 +504,9 @@
         </div>
         <div class="detail-panel-actions">
           <button class="button secondary small hidden" id="history-toggle-button" aria-controls="detail-history-panel" aria-expanded="false" type="button">History</button>
-          <fieldset disabled id="detail-led-controls" class="detail-led-controls hidden" aria-label="Locate light" aria-describedby="bootstrap-write-notice">
-            <button class="button small" data-led-action="IDENTIFY">Locate light on</button>
-            <button class="button secondary small" data-led-action="CLEAR">Locate light off</button>
+          <fieldset id="detail-led-controls" class="detail-led-controls hidden" aria-label="Locate light" aria-describedby="bootstrap-write-notice">
+            <button class="button small" data-led-action="IDENTIFY" disabled>Locate light on</button>
+            <button class="button secondary small" data-led-action="CLEAR" disabled>Locate light off</button>
           </fieldset>
         </div>
       </div>
@@ -663,7 +663,7 @@
               <textarea name="notes" rows="3" maxlength="256" placeholder="Note (optional)"></textarea>
             </label>
             <label class="toggle compact">
-              <input type="checkbox" name="clear_identify_after_save" aria-describedby="bootstrap-write-notice" checked disabled>
+              <input type="checkbox" name="clear_identify_after_save" checked>
               <span>Turn off the locate light after saving</span>
             </label>
             <div class="button-row">

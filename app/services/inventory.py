@@ -6009,6 +6009,8 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             return len(value) == 0
         return False
 
+    SUDO_LED_BACKENDS = frozenset({"ssh", "scale_sg_ses", "quantastor_sg_ses"})
+
     def require_bootstrap_writes(self) -> None:
         capability = write_capability(self.settings.config_file, self.system)
         if capability.status != "available":
@@ -6037,6 +6039,11 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                 or f"LED control is not available for slot {slot:02d} on this system."
             )
 
+        async def dispatch_sudo_led() -> dict[str, Any]:
+            if action != LedAction.clear:
+                await asyncio.to_thread(self.require_bootstrap_writes)
+            return await self._set_slot_led_over_ssh(slot_view, action)
+
         requested_active = self._locate_action_state(action)
         confirmation: dict[str, Any] = {
             "identify_active": None,
@@ -6056,7 +6063,11 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                 )
                 if slot_view.ssh_ses_device and slot_view.ssh_ses_element_id is not None:
                     try:
-                        confirmation = await self._set_slot_led_over_ssh(slot_view, action)
+                        confirmation = await dispatch_sudo_led()
+                    except BootstrapWritesUnavailable as exc:
+                        raise BootstrapWritesUnavailable(
+                            f"The TrueNAS API attempt failed. SSH fallback unavailable: {exc}", not_dispatched=False,
+                        ) from exc
                     except LedSessionBusyError as exc:
                         exc.not_dispatched = False  # The API attempt preceded this fallback.
                         raise
@@ -6067,9 +6078,9 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                     slot_view, device="truenas-api", element=api_slot_number,
                     action=action, exit_status=0, started=started,
                 )
-        elif slot_view.led_backend in {"ssh", "scale_sg_ses", "quantastor_sg_ses"}:
+        elif slot_view.led_backend in self.SUDO_LED_BACKENDS:
             try:
-                confirmation = await self._set_slot_led_over_ssh(slot_view, action)
+                confirmation = await dispatch_sudo_led()
             except LedTargetMovedError:
                 # The remembered device now answers for another shelf. Drop the
                 # target and reread this enclosure so the next press uses the
@@ -8444,7 +8455,9 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         )
         grant = await asyncio.to_thread(write_capability, self.settings.config_file, self.system)
         capabilities["write_rules_installed"] = grant
-        if grant.status != "available" and capabilities["identify"].status == "available":
+        identify_backends = {bay.led_backend for bay in slots if bay.led_supported}
+        if (grant.status != "available" and capabilities["identify"].status == "available"
+                and identify_backends and identify_backends <= self.SUDO_LED_BACKENDS):
             capabilities["identify"] = capabilities["identify"].model_copy(update={"status": "unavailable", "summary": grant.summary})
         snapshot = InventorySnapshot(
             slots=slots,

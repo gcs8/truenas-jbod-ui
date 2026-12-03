@@ -71,6 +71,7 @@ const FUNCTION_NAMES = [
   "diskInventorySyncModeSpec",
   "diskInventorySyncModeAvailability",
   "bootstrapWriteReason",
+  "ledBootstrapWriteReason",
   "renderDiskInventorySyncControls",
   "diskInventorySyncConfirmText",
   "handleDiskInventorySyncClick",

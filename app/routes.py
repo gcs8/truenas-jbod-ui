@@ -926,8 +926,6 @@ def build_router() -> APIRouter:
             raise HTTPException(status_code=404, detail=f"Slot {slot} is outside the configured layout.")
         add_perf_metadata(system_id=service.system.id, platform=service.system.truenas.platform, slot=slot, enclosure_id=enclosure_id)
 
-        await require_appliance_writes(service, led=True)
-
         async def apply_led_action() -> dict[str, Any]:
             return await service.set_slot_led(
                 slot,
@@ -955,6 +953,8 @@ def build_router() -> APIRouter:
                 or not any(bay.slot == slot for bay in snapshot.slots)
             ):
                 raise led_lease_generations._refusal("Unknown locate-light enclosure or bay.", status_code=404)
+            if any(bay.slot == slot and bay.led_backend in InventoryService.SUDO_LED_BACKENDS for bay in snapshot.slots):
+                await require_appliance_writes(service, led=True)
             issued_boot_epoch = await led_lease_generations.issue(
                 key=lease_key,
                 generation=lease_generation,
@@ -979,6 +979,9 @@ def build_router() -> APIRouter:
                 operation=apply_led_action,
                 caller=caller,
             )
+        except BootstrapWritesUnavailable as exc:
+            raise HTTPException(status_code=409, detail=str(exc),
+                                headers={"X-LED-Dispatch": "not-started"} if exc.not_dispatched else None) from exc
         except LedSessionBusyError as exc:
             logger.info(
                 "Locate light busy system=%s bay %s action=%s",
@@ -1078,7 +1081,6 @@ def build_router() -> APIRouter:
             system_id,
             locator_active=payload.active,
         )
-        await require_appliance_writes(service)
         try:
             return await service.set_system_locator(payload.active)
         except TrueNASAPIError as exc:
@@ -1099,8 +1101,6 @@ def build_router() -> APIRouter:
     ) -> JSONResponse:
         registry = get_inventory_registry()
         service = registry.get_service(system_id)
-        if payload.clear_identify_after_save:
-            await require_appliance_writes(service, led=True)
         await ensure_slot_bounds(slot, service, enclosure_id)
         add_perf_metadata(system_id=service.system.id, platform=service.system.truenas.platform, slot=slot, enclosure_id=enclosure_id)
         mapping_payload = {

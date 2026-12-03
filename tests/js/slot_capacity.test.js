@@ -41,9 +41,9 @@ function detailHarness(storageSlot = null, snapshotMode = false, grant) {
     innerHTML: "", querySelector() { return null; } });
   const grid = node();
   const ledGroup = node();
-  const ledButtons = [{}, {}];
+  const ledButtons = ["IDENTIFY", "CLEAR"].map(ledAction => ({dataset: {ledAction}}));
   const view = storageSlot ? { id: "synthetic-view", label: "Synthetic view" } : null;
-  const names = ["bootstrapWriteReason", "renderLiveSlotDetail", "renderDetail", "kvRow", "kvRowIfMeaningful", "isEmptyBay"];
+  const names = ["bootstrapWriteReason", "ledBootstrapWriteReason", "renderLiveSlotDetail", "renderDetail", "kvRow", "kvRowIfMeaningful", "isEmptyBay"];
   const api = load(names, {
     state: { snapshotMode, snapshot: { selected_system_id: "a", capabilities: { write_rules_installed: grant } }, selectedSystemId: "a", selectedSlot: 0, history: { panelOpen: false } },
     detailEmpty: node(), detailContent: node(), detailSecondary: node(), detailLedControls: ledGroup,
@@ -58,12 +58,17 @@ function detailHarness(storageSlot = null, snapshotMode = false, grant) {
   return { api, grid, ledGroup, ledButtons };
 }
 
-test("locate controls stay visible but disabled without proven write grants", () => {
+test("only sudo locate-on controls require the bootstrap grant", () => {
   for (const grant of [undefined, { status: "unavailable", summary: "Read-only. Rerun bootstrap." }, { status: "available" }]) {
-    const { api, ledGroup } = detailHarness(null, false, grant);
-    api.renderLiveSlotDetail({ ...unknown, led_supported: true });
-    assert.equal(ledGroup.disabled, grant?.status !== "available");
-    if (ledGroup.disabled) assert.match(ledGroup.title, /bootstrap/i);
+    for (const backend of ["ssh", "scale_sg_ses", "quantastor_sg_ses", "api", "unifi_fault", "supermicro_bmc"]) {
+      const { api, ledGroup, ledButtons: [on, off] } = detailHarness(null, false, grant);
+      api.renderLiveSlotDetail({ ...unknown, led_supported: true, led_backend: backend });
+      const needsGrant = ["ssh", "scale_sg_ses", "quantastor_sg_ses"].includes(backend);
+      assert.ok(!ledGroup.disabled, "the fieldset must not block off-only cleanup");
+      assert.equal(off.disabled, false);
+      assert.equal(on.disabled, needsGrant && grant?.status !== "available");
+      if (on.disabled) assert.match(on.title, /bootstrap/i);
+    }
   }
 });
 

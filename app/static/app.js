@@ -9647,8 +9647,6 @@
     detailContent.classList.remove("hidden");
     detailSecondary.classList.remove("hidden");
     detailLedControls.classList.toggle("hidden", !showLedControls);
-    detailLedControls.title = bootstrapWriteReason();
-    detailLedControls.disabled = Boolean(detailLedControls.title);
     renderMappingEditorForSlot(slot);
     detailSlotTitle.textContent = detailTitle;
     detailStatePill.textContent = stateLabel(slot);
@@ -9741,7 +9739,9 @@
 
     syncMappingFormForSlot(slot);
     ledButtons.forEach((button) => {
-      button.disabled = state.snapshotMode || !slot.led_supported;
+      const reason = ledBootstrapWriteReason(slot, button.dataset.ledAction);
+      button.disabled = state.snapshotMode || !slot.led_supported || Boolean(reason);
+      button.title = reason;
     });
     syncWritePolicyControls();
     renderHistoryPanel();
@@ -11655,7 +11655,7 @@
       reportStorageViewActionMismatch();
       return;
     }
-    const grantReason = bootstrapWriteReason();
+    const grantReason = ledBootstrapWriteReason(slot, action);
     if (grantReason) {
       setStatus(grantReason, "error");
       return;
@@ -11818,6 +11818,11 @@
     }
   }
 
+  function ledBootstrapWriteReason(slot, action) {
+    return action !== "CLEAR" && ["ssh", "scale_sg_ses", "quantastor_sg_ses"].includes(slot.led_backend)
+      ? bootstrapWriteReason() : "";
+  }
+
   function bootstrapWriteReason() {
     const snapshot = state.snapshot;
     const grant = snapshot?.selected_system_id && snapshot.selected_system_id === state.selectedSystemId
@@ -11866,8 +11871,9 @@
     const showGroup = !state.snapshotMode && diskInventorySyncPlatformSupported(platform);
     const notice = document.getElementById("bootstrap-write-notice");
     if (notice) {
-      const reason = !state.snapshotMode && (showGroup || state.snapshot?.slots?.some(slot => slot.led_supported))
-        ? bootstrapWriteReason() : "";
+      const sudoControls = (showGroup && state.snapshot?.sources?.ssh?.enabled)
+        || state.snapshot?.slots?.some(slot => slot.led_supported && ledBootstrapWriteReason(slot, "IDENTIFY"));
+      const reason = !state.snapshotMode && sudoControls ? bootstrapWriteReason() : "";
       notice.textContent = reason;
       notice.classList.toggle("hidden", !reason);
     }
@@ -12426,12 +12432,7 @@
 
   function setMappingFormEnabled(enabled) {
     mappingForm.querySelectorAll("input, textarea, button").forEach((element) => {
-      const grantReason = element.name === "clear_identify_after_save" ? bootstrapWriteReason() : "";
-      element.disabled = !enabled || Boolean(grantReason);
-      if (element.name === "clear_identify_after_save") {
-        element.title = grantReason;
-        if (grantReason) element.checked = false;
-      }
+      element.disabled = !enabled;
     });
     prefillMappingButton.disabled = !enabled;
     syncWritePolicyControls();
