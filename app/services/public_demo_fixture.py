@@ -32,6 +32,7 @@ from app.models.domain import (
     MultipathMember,
     MultipathView,
     PlatformCapability,
+    SasFabricLink,
     SasFabricNode,
     SasFabricSnapshot,
     SasFabricTrace,
@@ -429,6 +430,18 @@ def validate_public_demo_fixture_privacy(fixture: PublicDemoFixture) -> None:
         raise ValueError("public demo fixture contains a non-synthetic serial")
 
 
+def _demo_fabric_link(source: str, target: str, kind: str, slots: list[int], *,
+                      state: str | None = None, slot: int | None = None) -> SasFabricLink:
+    suffix = "" if slot is None else f":{slot}"
+    return SasFabricLink(id=f"{kind}:{source}->{target}{suffix}", source=source, target=target,
+                         kind=kind, status=state, slot=slot, related_slots=slots)
+
+
+def _demo_member_device(slot: PublicDemoSlot, index: int) -> str:
+    disk = (slot.serial or "").removeprefix("DEMO-SN-").lower()
+    return f"demo-path-{disk}-{index}"
+
+
 def build_public_demo_sas_fabric(
     *,
     fixture: DemoScope | None = None,
@@ -446,7 +459,7 @@ def build_public_demo_sas_fabric(
     seed = source.enclosure.storage_fabric
     if seed is None:
         return None
-    slot_states = {slot.slot: slot.state for slot in source.slots}
+    slots_by_number = {slot.slot: slot for slot in source.slots}
 
     nodes: list[SasFabricNode] = [
         SasFabricNode(
@@ -462,6 +475,21 @@ def build_public_demo_sas_fabric(
     enclosures: list[dict[str, Any]] = []
     paths: list[dict[str, Any]] = []
     traces: list[SasFabricTrace] = []
+    links: list[SasFabricLink] = []
+    # As in the live CORE producer, the selected enclosure owns one bay:<n>
+    # trace per inventory slot, including bays without observed paths.
+    bays: dict[int, SasFabricTrace] = {}
+    for slot in source.slots:
+        bay_id = f"bay:{slot.slot}"
+        label = f"Bay {slot.slot:02d}"
+        nodes.append(SasFabricNode(id=bay_id, kind="bay", label=label, slot=slot.slot,
+                                   status=slot.state.value, related_slots=[slot.slot]))
+        bays[slot.slot] = SasFabricTrace(
+            id=bay_id, label=label, kind="bay", node_ids=["host", bay_id], slots=[slot.slot],
+            metrics={"device_name": slot.device_name, "pool_name": slot.pool_name,
+                     "vdev_name": slot.vdev_name, "path_states": []},
+            evidence=["Owner-approved hardware mirror"],
+        )
 
     for controller in seed.controllers:
         controller_id = f"controller:{controller.id}"
@@ -525,9 +553,15 @@ def build_public_demo_sas_fabric(
                 "related_slots": controller_slots,
             }
         )
+        host_link = _demo_fabric_link("host", controller_id, "host-controller", controller_slots)
+        links.append(host_link)
         for path in controller.paths:
             path_id = f"path:{controller.id}:{path.id}"
             path_slots = path.slot_numbers
+            nodes.append(SasFabricNode(id=path_id, kind="path", label=path.label, status=path.state,
+                                       controller_id=controller_id, related_slots=path_slots))
+            path_link = _demo_fabric_link(controller_id, path_id, "controller-path", path_slots, state=path.state)
+            links.append(path_link)
             paths.append(
                 {
                     "id": path_id,
@@ -544,13 +578,27 @@ def build_public_demo_sas_fabric(
                     label=f"{controller.label} / {path.label}",
                     display_label=f"{controller.label} / {path.label}",
                     kind="path",
-                    node_ids=[controller_id, enclosure_id],
+                    node_ids=["host", controller_id, path_id, enclosure_id],
+                    link_ids=[host_link.id, path_link.id],
                     slots=path_slots,
                     metrics={"state": path.state, "count": len(path_slots)},
                     evidence=["Owner-approved hardware mirror"],
                 )
             )
             for slot_number in path_slots:
+                slot = slots_by_number[slot_number]
+                bay = bays[slot_number]
+                bay_link = _demo_fabric_link(path_id, bay.id, "path-bay", [slot_number],
+                                            state=path.state, slot=slot_number)
+                links.append(bay_link)
+                bay.node_ids.extend([controller_id, path_id, enclosure_id])
+                bay.link_ids.extend([host_link.id, path_link.id, bay_link.id])
+                # The fixture validates slot.controllers in this same controller order.
+                members = bay.metrics["path_states"]
+                members.append({
+                    "controller": controller.id, "state": path.state,
+                    "device_name": _demo_member_device(slot, len(members)),
+                })
                 traces.append(
                     SasFabricTrace(
                         id=f"bay:{controller.id}:{slot_number}",
@@ -560,12 +608,13 @@ def build_public_demo_sas_fabric(
                         slots=[slot_number],
                         metrics={
                             "state": path.state,
-                            "occupied": slot_states.get(slot_number) != SlotState.empty,
+                            "occupied": slot.state != SlotState.empty,
                         },
                         evidence=["Owner-approved hardware mirror"],
                     )
                 )
 
+    traces.extend(bays.values())
     traces.sort(key=lambda trace: (trace.kind != "path", trace.id))
     return SasFabricSnapshot(
         available=True,
@@ -578,6 +627,7 @@ def build_public_demo_sas_fabric(
         snapshot_cache_state="hit",
         source_cache_state="hit",
         nodes=nodes,
+        links=links,
         traces=traces,
         controllers=controllers,
         expanders=[],
@@ -828,7 +878,7 @@ def _slot_view(
     fabric = fixture.enclosure.storage_fabric
     member_states = {i: path.state.upper() for i, c in enumerate(fabric.controllers if fabric else [])
                      for path in c.paths if source.slot in path.slot_numbers}
-    members = [MultipathMember(device_name=f"demo-path-{disk}-{n}", controller_label=f"demo-hba-{controller}",
+    members = [MultipathMember(device_name=_demo_member_device(source, n), controller_label=f"demo-hba-{controller}",
                                state=member_states.get(controller, "PASSIVE" if n else "ACTIVE"))
                for n, controller in enumerate(source.controllers)]
     return SlotView(

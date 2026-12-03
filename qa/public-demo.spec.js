@@ -190,7 +190,12 @@ test("public demo static artifact is explorable without a live backend", async (
     await expect(page.locator("#sas-fabric-lanes .status-passive")).toHaveCount(1);
     await expect(page.locator("#sas-fabric-lanes .status-fail, #sas-fabric-lanes .status-failed")).toHaveCount(0);
   }
-  const fabricLayouts = page.locator("#sas-fabric-lanes .sas-fabric-bay-layout");
+  const fabricLayouts = page.locator("#sas-fabric-lanes .sas-fabric-lane:not(.sas-fabric-inventory-lane) .sas-fabric-bay-layout");
+  if (multi) {
+    const inventory = page.locator("#sas-fabric-lanes .sas-fabric-inventory-lane");
+    await expect(inventory.locator('button[data-sas-fabric-slot="58"]')).toBeVisible();
+    await expect(inventory.locator('button[data-sas-fabric-slot="57"]')).toHaveCount(0);
+  }
   await expect(fabricLayouts).toHaveCount(2);
   const firstLayout = fabricLayouts.first();
   await expect(firstLayout.locator(".sas-fabric-bay-row")).toHaveCount(4);
@@ -232,6 +237,16 @@ test("public demo static artifact is explorable without a live backend", async (
   await expect(page.locator("#slot-grid .slot-tile.selected")).toHaveCount(0);
   await expect(page.locator("#detail-empty")).toContainText("Select a slot tile");
   await page.locator('#slot-grid .slot-tile[data-slot="57"]').click();
+  if (multi) {
+    const inspector = page.locator("#sas-fabric-inspector-body");
+    await expect(page.locator("#sas-fabric-inspector-title")).toHaveText("Selected Bay");
+    await expect(inspector.getByText("Bay 57", { exact: true }).and(inspector.locator(".kv-value"))).toHaveCount(1);
+    await expect(inspector.locator(".sas-fabric-state-row")).toHaveCount(2);
+    for (const [controller, state] of [["demo-hba-0", "passive"], ["demo-hba-1", "active"]]) {
+      await expect(inspector.locator(`.sas-fabric-state-row.status-${state} span`)).toHaveText(controller);
+      await expect(page.locator(`#sas-fabric-lanes [data-sas-fabric-node="controller:${controller}"]`)).toHaveClass(/is-related/);
+    }
+  }
   await expect(page.locator("#detail-kv-grid")).toContainText(multi ? "SAMSUNG MZILT3T8HALS/007" : "Demo Flash SSD 4TB");
   await expect(page.locator("#detail-kv-grid")).toContainText("DEMO-SN-CORE-0057");
   await expect(page.locator("#detail-kv-grid")).toContainText("mirror-8");

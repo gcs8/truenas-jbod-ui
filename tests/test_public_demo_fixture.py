@@ -572,6 +572,37 @@ class PublicDemoFixtureTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValidationError):
                 PublicDemoFixture.model_validate(candidate)
 
+    def test_canonical_bay_traces_combine_only_the_bays_own_members(self) -> None:
+        bundle = build_public_demo_snapshot_bundle()
+        fabric = bundle.sas_fabric
+        assert fabric is not None
+        traces = {trace.id: trace for trace in fabric.traces}
+        self.assertEqual(len(traces), len(fabric.traces))
+        nodes = {node.id for node in fabric.nodes}
+        links = {link.id: link for link in fabric.links}
+        for slot in bundle.primary_snapshot.slots:
+            with self.subTest(slot=slot.slot):
+                bay = f"bay:{slot.slot}"
+                self.assertTrue(bay in traces, f"missing canonical trace for {bay}")
+                trace = traces[bay]
+                self.assertEqual((trace.kind, trace.slots), ("bay", [slot.slot]))
+                self.assertEqual(trace.metrics["device_name"], slot.device_name)
+                self.assertEqual(trace.metrics["pool_name"], slot.pool_name)
+                self.assertEqual(trace.metrics["vdev_name"], slot.vdev_name)
+                members = slot.multipath.members if slot.multipath else []
+                self.assertEqual(trace.metrics["path_states"], [
+                    {"controller": m.controller_label, "state": (m.state or "unknown").lower(), "device_name": m.device_name}
+                    for m in members
+                ])
+                self.assertEqual({i for i in trace.node_ids if i.startswith("controller:")},
+                                 {f"controller:{m.controller_label}" for m in members})
+                own_paths = {p["id"] for p in fabric.paths if slot.slot in p["slots"]}
+                self.assertEqual({i for i in trace.node_ids if i.startswith("path:")}, own_paths)
+                self.assertTrue({"host", bay} <= set(trace.node_ids) <= nodes)
+                self.assertEqual({links[i].source for i in trace.link_ids if links[i].target == bay}, own_paths)
+        self.assertIn("bay:demo-hba-0:57", traces)
+        self.assertIn("bay:demo-hba-1:57", traces)
+
     def test_top_loader_path_states_agree_in_bays_and_fabric(self) -> None:
         bundle = build_public_demo_snapshot_bundle()
         bays = {s.slot: sorted(m.state or "" for m in s.multipath.members) for s in bundle.primary_snapshot.slots if s.multipath}
@@ -702,7 +733,7 @@ class PublicDemoFixtureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(lane_one), 45)
 
         kinds = {node["kind"] for node in payload["nodes"]}
-        self.assertEqual(kinds, {"host", "controller", "ses-enclosure"})
+        self.assertEqual(kinds, {"host", "controller", "path", "ses-enclosure", "bay"})
         self.assertEqual(
             sorted(trace["kind"] for trace in payload["traces"] if trace["kind"] != "bay"),
             ["path", "path", "path"],

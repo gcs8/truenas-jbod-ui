@@ -65,8 +65,14 @@ test("the generated public demo embeds a frozen fabric payload that lights the b
 
   assert.ok(
     payload.traces.some((trace) => trace.id === "bay:demo-hba-1:57"),
-    "the capture clicks bay 57, so its bay trace must exist"
+    "the per-controller bay observation is retained"
   );
+  const bay = payload.traces.find(trace => trace.id === "bay:57");
+  assert.ok(bay, "clicking a bay looks up its unqualified trace ID");
+  assert.deepEqual(bay.slots, [57]);
+  assert.deepEqual(bay.node_ids.filter(id => id.startsWith("controller:")), ["controller:demo-hba-0", "controller:demo-hba-1"]);
+  assert.deepEqual(bay.metrics.path_states.map(row => [row.controller, row.state]),
+    [["demo-hba-0", "passive"], ["demo-hba-1", "active"]]);
 });
 
 test("the generated demo ships the layout-shaped grid renderer", { skip: DEMO_SKIP }, () => {
