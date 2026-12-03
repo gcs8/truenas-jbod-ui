@@ -248,6 +248,8 @@
     setupBootstrapServiceHome: document.getElementById("setup-bootstrap-service-home"),
     setupBootstrapServiceHomeField: document.getElementById("setup-bootstrap-service-home-field"),
     setupBootstrapInstallSudo: document.getElementById("setup-bootstrap-install-sudo"),
+    setupBootstrapAllowWrites: document.getElementById("setup-bootstrap-allow-writes"),
+    setupBootstrapWriteNote: document.getElementById("setup-bootstrap-write-note"),
     setupBootstrapButton: document.getElementById("setup-bootstrap-button"),
     setupBootstrapResult: document.getElementById("setup-bootstrap-result"),
     setupBootstrapSudoersName: document.getElementById("setup-bootstrap-sudoers-name"),
@@ -4394,6 +4396,9 @@
       platform: elements.setupPlatform?.value || "core",
       service_user: elements.setupSshUser?.value?.trim() || recommendedSshUserForPlatform(elements.setupPlatform?.value || "core"),
       install_sudo_rules: bootstrapEnabled && Boolean(elements.setupBootstrapInstallSudo?.checked),
+      allow_write_commands: bootstrapEnabled
+        && Boolean(elements.setupBootstrapInstallSudo?.checked)
+        && Boolean(elements.setupBootstrapAllowWrites?.checked),
       ...(bootstrapEnabled
         ? collectBootstrapSudoCommandPayload()
         : { sudo_commands: [], ssh_commands_source_system_id: null }),
@@ -4413,11 +4418,19 @@
     const filename = String(preview.filename || `truenas-jbod-ui-${serviceUser}`).trim();
     const detail = String(preview.detail || "").trim();
     const content = String(preview.content || "").trimEnd();
+    const droppedCommandNames = Array.isArray(preview.dropped_command_names)
+      ? preview.dropped_command_names
+        .map((name) => String(name || "").trim())
+        .filter((name, index, names) => /^[A-Za-z0-9._+-]{1,64}$/.test(name) && names.indexOf(name) === index)
+      : [];
+    const baseDetail = detail
+      || "This is the exact command-limited permission update bootstrap would apply for the final service account.";
+    const droppedDetail = droppedCommandNames.length
+      ? ` Unrecognized custom sudo commands were omitted: ${droppedCommandNames.join(", ")}.`
+      : "";
 
     elements.setupBootstrapSudoersName.textContent = filename;
-    elements.setupBootstrapSudoersDetail.textContent =
-      detail
-      || "This is the exact command-limited permission update bootstrap would apply for the final service account.";
+    elements.setupBootstrapSudoersDetail.textContent = `${baseDetail}${droppedDetail}`;
     elements.setupBootstrapSudoersPreview.textContent =
       content || "# No sudoers preview available.\n";
   }
@@ -4760,6 +4773,9 @@
     if (!bootstrapSupported && elements.setupBootstrapInstallSudo) {
       elements.setupBootstrapInstallSudo.checked = false;
     }
+    if (!bootstrapSupported && elements.setupBootstrapAllowWrites) {
+      elements.setupBootstrapAllowWrites.checked = false;
+    }
     const bootstrapEnabled = bootstrapEnabledForSession();
     if (elements.setupBootstrapEnabled) {
       elements.setupBootstrapEnabled.disabled = !sshEnabled || !bootstrapSupported;
@@ -4771,6 +4787,19 @@
     document.querySelectorAll("[data-bootstrap-field]").forEach((field) => {
       field.disabled = !bootstrapEnabled;
     });
+    const installReadCommands = bootstrapEnabled && Boolean(elements.setupBootstrapInstallSudo?.checked);
+    if (elements.setupBootstrapAllowWrites) {
+      if (!installReadCommands) {
+        elements.setupBootstrapAllowWrites.checked = false;
+      }
+      elements.setupBootstrapAllowWrites.disabled = !installReadCommands;
+    }
+    const allowWriteCommands = installReadCommands && Boolean(elements.setupBootstrapAllowWrites?.checked);
+    if (elements.setupBootstrapWriteNote) {
+      elements.setupBootstrapWriteNote.textContent = allowWriteCommands
+        ? "The appliance will allow the app's command-limited identify-light and disk-inventory actions."
+        : "Without this permission, identify-light and other write actions will be refused by the appliance. Read-only commands are granted by default.";
+    }
     if (elements.setupBootstrapFields) {
       elements.setupBootstrapFields.classList.toggle("is-disabled", sshEnabled && !bootstrapEnabled);
     }
@@ -4785,6 +4814,12 @@
           : "VMware ESXi does not use the one-time Linux service-account bootstrap. Save the SSH host, root or key-based auth, and read-only runtime commands directly instead.";
       } else if (!bootstrapEnabled) {
         elements.setupBootstrapResult.textContent = "Bootstrap is off by default for saved systems. Enable it only when you intend to run one-time service-account setup.";
+      } else if (!installReadCommands) {
+        elements.setupBootstrapResult.textContent = "The account key will be installed without command permissions. Actions that need sudo will be refused by the appliance.";
+      } else if (allowWriteCommands) {
+        elements.setupBootstrapResult.textContent = "Read commands will be granted, and the appliance will allow command-limited identify-light and TrueNAS disk-inventory actions.";
+      } else {
+        elements.setupBootstrapResult.textContent = "Read commands will be granted. Without the write opt-in, identify-light and other write actions will be refused by the appliance.";
       }
     }
   }
@@ -5231,6 +5266,9 @@
     if (elements.setupBootstrapInstallSudo) {
       elements.setupBootstrapInstallSudo.checked = true;
     }
+    if (elements.setupBootstrapAllowWrites) {
+      elements.setupBootstrapAllowWrites.checked = false;
+    }
     if (elements.setupTlsCaFile) {
       elements.setupTlsCaFile.value = "";
     }
@@ -5404,6 +5442,12 @@
     }
     if (elements.setupBootstrapEnabled) {
       elements.setupBootstrapEnabled.checked = false;
+    }
+    if (elements.setupBootstrapInstallSudo) {
+      elements.setupBootstrapInstallSudo.checked = true;
+    }
+    if (elements.setupBootstrapAllowWrites) {
+      elements.setupBootstrapAllowWrites.checked = false;
     }
     if (elements.setupBootstrapPassword) {
       elements.setupBootstrapPassword.value = "";
@@ -5823,6 +5867,10 @@
         ? elements.setupBootstrapServiceHome?.value?.trim() || null
         : null,
       install_sudo_rules: Boolean(elements.setupBootstrapInstallSudo?.checked),
+      allow_write_commands: Boolean(
+        elements.setupBootstrapInstallSudo?.checked
+        && elements.setupBootstrapAllowWrites?.checked
+      ),
       ...collectBootstrapSudoCommandPayload(),
       ...resolveBootstrapServiceKey(),
     };
@@ -6207,11 +6255,18 @@
     // when the requested sudo policy is unverified. That is not a refusal.
     return Boolean(result && typeof result.ok === "boolean" && result.host === submitted.host
       && result.platform === submitted.platform && result.service_user === submitted.service_user
-      && typeof result.sudo_rules_installed === "boolean" && isNonEmptyString(result.key_source)
+      && typeof result.sudo_rules_installed === "boolean"
+      && typeof result.write_rules_installed === "boolean"
+      && isNonEmptyString(result.key_source)
       && isNonEmptyString(result.detail)
       && (result.authorized_keys_path === null || isNonEmptyString(result.authorized_keys_path))
       && result.ok === (!submitted.install_sudo_rules || result.sudo_rules_installed)
-      && (!result.sudo_rules_installed || submitted.install_sudo_rules));
+      && (!result.sudo_rules_installed || submitted.install_sudo_rules)
+      && result.write_rules_installed === Boolean(
+        submitted.install_sudo_rules
+        && submitted.allow_write_commands
+        && result.sudo_rules_installed
+      ));
   }
 
   function validGeneratedKeyResult(result, name) {
@@ -7924,7 +7979,10 @@
         const sudoState = result.sudo_rules_installed
           ? `Permissions: ${result.permission_target || result.sudoers_path || "installed"}.`
           : "Permission update skipped.";
-        elements.setupBootstrapResult.textContent = `${result.detail || `Provisioned ${result.service_user || payload.service_user}.`} ${sudoState}`;
+        const writeState = result.write_rules_installed
+          ? "Identify-light and TrueNAS disk-inventory write actions were granted."
+          : "Identify-light and other write actions were not granted and will be refused by the appliance.";
+        elements.setupBootstrapResult.textContent = `${result.detail || `Provisioned ${result.service_user || payload.service_user}.`} ${sudoState} ${writeState}`;
       }
       if (elements.setupResult) {
         elements.setupResult.textContent = `User ${result.service_user || payload.service_user} is ready. Press Save to keep these settings.`;
@@ -8828,6 +8886,11 @@
       scheduleSudoersPreviewRefresh();
     });
     elements.setupBootstrapInstallSudo?.addEventListener("change", () => {
+      syncBootstrapFields();
+      scheduleSudoersPreviewRefresh();
+    });
+    elements.setupBootstrapAllowWrites?.addEventListener("change", () => {
+      syncBootstrapFields();
       scheduleSudoersPreviewRefresh();
     });
     elements.setupSshCommands?.addEventListener("input", () => {

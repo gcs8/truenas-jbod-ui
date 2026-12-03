@@ -158,6 +158,7 @@ test("bootstrap and sudoers preview payloads carry the saved-command handle whil
     setupPlatform: { value: "scale" },
     setupSshUser: { value: "jbodmap" },
     setupBootstrapInstallSudo: { checked: true },
+    setupBootstrapAllowWrites: { checked: false },
   };
   const {
     loadSshCommandState,
@@ -194,6 +195,7 @@ test("bootstrap and sudoers preview payloads carry the saved-command handle whil
     platform: "scale",
     service_user: "jbodmap",
     install_sudo_rules: true,
+    allow_write_commands: false,
     sudo_commands: [],
     ssh_commands_source_system_id: "source-system",
   });

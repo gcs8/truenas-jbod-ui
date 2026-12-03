@@ -7,6 +7,7 @@ const test = require("node:test");
 const vm = require("node:vm");
 
 const SOURCE = fs.readFileSync(path.resolve(__dirname, "../../admin_service/static/admin.js"), "utf8");
+const TEMPLATE = fs.readFileSync(path.resolve(__dirname, "../../admin_service/templates/index.html"), "utf8");
 const BMC_GUIDANCE = "This system is managed through its BMC. No host login is needed.";
 
 // Extract entire declarations, not the condition or message being asserted.
@@ -30,6 +31,8 @@ function fixture(platform, { ssh = true, enabled = true, forceEnabled = false, s
     setupBootstrapServiceHomeField: hideable(),
     setupBootstrapEnabled: { checked: enabled },
     setupBootstrapInstallSudo: field(),
+    setupBootstrapAllowWrites: { ...field(), checked: false },
+    setupBootstrapWriteNote: field(),
     setupBootstrapFields: field(),
     setupBootstrapResult: field(),
     setupBootstrapSudoersPreview: field(),
@@ -71,6 +74,8 @@ for (const platform of ["ipmi", "esxi"]) {
       assert.equal(elements.setupBootstrapEnabled.checked, false);
       assert.equal(elements.setupBootstrapEnabled.disabled, true);
       assert.equal(elements.setupBootstrapInstallSudo.checked, false);
+      assert.equal(elements.setupBootstrapAllowWrites.checked, false);
+      assert.equal(elements.setupBootstrapAllowWrites.disabled, true);
       assert.ok(fields.every((field) => field.disabled));
       if (platform === "ipmi") {
         assert.equal(elements.setupBootstrapResult.textContent, BMC_GUIDANCE);
@@ -113,18 +118,23 @@ for (const platform of ["linux", "core", "scale", "quantastor"]) {
     assert.equal(elements.setupBootstrapEnabled.disabled, false);
     assert.equal(elements.setupBootstrapEnabled.checked, true);
     assert.equal(elements.setupBootstrapInstallSudo.checked, true);
+    assert.equal(elements.setupBootstrapAllowWrites.checked, false);
+    assert.equal(elements.setupBootstrapAllowWrites.disabled, false);
+    assert.match(elements.setupBootstrapResult.textContent, /write actions will be refused by the appliance/i);
     assert.ok(fields.every((field) => !field.disabled));
     await context.refreshSudoersPreview();
     assert.equal(requests.length, 1);
     assert.equal(requests[0].url, "/api/admin/system-setup/sudoers-preview");
     assert.equal(requests[0].payload.platform, platform);
     assert.equal(requests[0].payload.install_sudo_rules, true);
+    assert.equal(requests[0].payload.allow_write_commands, false);
     assert.equal(elements.setupBootstrapSudoersPreview.textContent, "# synthetic permissions");
     const payload = context.collectBootstrapPayload();
     assert.equal(payload.platform, platform);
     assert.equal(payload.host, "192.0.2.44");
     assert.equal(payload.service_user, "synthetic-service");
     assert.equal(payload.install_sudo_rules, true);
+    assert.equal(payload.allow_write_commands, false);
     assert.equal(payload.timeout_seconds, 15);
   });
 
@@ -138,6 +148,26 @@ for (const platform of ["linux", "core", "scale", "quantastor"]) {
     assert.equal(requests.length, 0);
     assert.match(elements.setupBootstrapSudoersPreview.textContent, platform === "core" ? /CORE midclt/ : /command-limited sudoers/);
     assert.throws(() => context.collectBootstrapPayload(), /Enable One-Time Bootstrap/);
+  });
+}
+
+test("the setup page has one unchecked write opt-in with accurate refusal copy", () => {
+  assert.match(TEMPLATE, /id="setup-bootstrap-allow-writes"[^>]*type="checkbox"/);
+  assert.doesNotMatch(TEMPLATE, /id="setup-bootstrap-allow-writes"[^>]*\schecked(?:\s|>)/);
+  assert.match(TEMPLATE, /Allow identify lights and TrueNAS disk inventory sync/);
+  assert.match(TEMPLATE, /Without this permission, identify-light and other write actions will be refused by the appliance/);
+  assert.doesNotMatch(TEMPLATE, /Write controls stay unavailable unless this permission is installed/);
+});
+
+for (const platform of ["linux", "core", "scale", "quantastor"]) {
+  test(`${platform}: the single write opt-in reaches both preview and bootstrap payloads`, async () => {
+    const { context, elements, requests } = fixture(platform);
+    elements.setupBootstrapAllowWrites.checked = true;
+    context.syncBootstrapFields();
+    await context.refreshSudoersPreview();
+    assert.equal(requests[0].payload.allow_write_commands, true);
+    assert.equal(context.collectBootstrapPayload().allow_write_commands, true);
+    assert.match(elements.setupBootstrapResult.textContent, /appliance will allow.*identify-light/i);
   });
 }
 

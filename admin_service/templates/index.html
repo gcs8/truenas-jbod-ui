@@ -678,8 +678,15 @@
                 </label>
                 <label class="toggle">
                   <input id="setup-bootstrap-install-sudo" data-ssh-field data-bootstrap-field type="checkbox" checked>
-                  <span>Allow only the commands this app needs</span>
+                  <span>Allow the read-only commands this app needs</span>
                 </label>
+                <label class="toggle">
+                  <input id="setup-bootstrap-allow-writes" data-ssh-field data-bootstrap-field type="checkbox" aria-describedby="setup-bootstrap-write-note">
+                  <span>Allow identify lights and TrueNAS disk inventory sync</span>
+                </label>
+                <p id="setup-bootstrap-write-note" class="subtle action-note field-span">
+                  Off by default. Without this permission, identify-light and other write actions will be refused by the appliance. This adds only the app's command-limited LED and disk inventory actions.
+                </p>
               </div>
               <p class="subtle action-note">
                 These details are used once and never saved. Leave the SSH password fields above blank if the new user should use only its key.

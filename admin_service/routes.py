@@ -1273,6 +1273,7 @@ def build_router(admin_settings: Any) -> APIRouter:
                 payload.service_user,
                 payload.platform,
                 install_sudo_rules=payload.install_sudo_rules,
+                allow_write_commands=payload.allow_write_commands,
                 requested_commands=payload.sudo_commands,
             )
         except ValueError as exc:

@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, patch
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
 
+import admin_service.services.account_bootstrap as account_bootstrap
 from admin_service.services.account_bootstrap import (
     SMARTCTL_SUDO_COMMANDS,
     SUDO_COMMANDS_BY_PLATFORM,
@@ -159,8 +160,39 @@ class ServiceAccountBootstrapServiceTests(unittest.TestCase):
             self.assertEqual(FakeProbe.last_config.password, "bootstrap-secret")
             self.assertEqual(FakeProbe.last_command, "/bin/sh -s")
             self.assertIn("midclt call user.update", str(FakeProbe.last_stdin))
+            self.assertNotIn("disk.sync_all", str(FakeProbe.last_stdin))
+            self.assertNotIn("sesutil ^locate", str(FakeProbe.last_stdin))
+            self.assertFalse(result["write_rules_installed"])
             self.assertIn("not written to config.yaml", str(result["detail"]))
             self.assertEqual(result["permission_target"], "/etc/sudoers.d/truenas-jbod-ui-jbodmap")
+
+    def test_write_opt_in_is_forwarded_to_the_policy_and_reported(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_file = Path(temp_dir) / "config" / "config.yaml"
+            config_file.parent.mkdir(parents=True, exist_ok=True)
+            generated_key = SSHKeyManager(str(config_file)).generate_keypair("id_truenas")
+            service = self.make_service(config_file)
+
+            result = service.bootstrap_service_account(
+                SystemSetupBootstrapRequest(
+                    platform="scale",
+                    host="host.example.test",
+                    bootstrap_user="root",
+                    bootstrap_password="synthetic-password",
+                    service_user="jbodmap",
+                    service_key_name=generated_key["name"],
+                    allow_write_commands=True,
+                )
+            )
+
+            script = str(FakeProbe.last_stdin)
+            for write in (
+                account_bootstrap.LINUX_SG_SES_SUDO_COMMANDS[3],
+                account_bootstrap.LINUX_SG_SES_SUDO_COMMANDS[4],
+                account_bootstrap.SCALE_MIDCLT_DISK_SYNC_SUDO_COMMANDS[0],
+            ):
+                self.assertIn(write, script)
+            self.assertTrue(result["write_rules_installed"])
 
     def test_bootstrap_derives_known_hosts_path_instead_of_using_request_value(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -250,7 +282,8 @@ class ServiceAccountBootstrapServiceTests(unittest.TestCase):
         self.assertIn("/usr/sbin/sesutil map", content)
         self.assertIn("/usr/sbin/mprutil show adapters", content)
         self.assertIn("/usr/sbin/mprutil ^-u [0-9]+ show expanders$", content)
-        self.assertIn("/usr/sbin/sesutil ^locate -u /dev/ses[0-9]+ [0-9]+ on$", content)
+        self.assertNotIn("/usr/sbin/sesutil ^locate -u /dev/ses[0-9]+ [0-9]+ on$", content)
+        self.assertNotIn("/usr/sbin/sesutil ^locate -u /dev/ses[0-9]+ [0-9]+ off$", content)
         self.assertIn("/usr/local/sbin/dmidecode -t slot", content)
         self.assertIn("/usr/bin/tail -n 4000 /var/log/messages", content)
         self.assertIn("jbodmap ALL=(root) NOPASSWD: JBODMAP_CORE_CMDS", content)
@@ -335,11 +368,11 @@ class ServiceAccountBootstrapServiceTests(unittest.TestCase):
         self.assertIn("/usr/bin/sg_ses ^-p aes /dev/sg[0-9]+$", content)
         self.assertIn("/usr/bin/sg_ses ^-p ec /dev/sg[0-9]+$", content)
         self.assertIn("/usr/bin/sg_ses ^--join --filter /dev/sg[0-9]+$", content)
-        self.assertIn(
+        self.assertNotIn(
             "/usr/bin/sg_ses ^--dev-slot-num=[0-9]+ --set=ident /dev/sg[0-9]+$",
             content,
         )
-        self.assertIn(
+        self.assertNotIn(
             "/usr/bin/sg_ses ^--dev-slot-num=[0-9]+ --clear=ident /dev/sg[0-9]+$",
             content,
         )
@@ -348,6 +381,197 @@ class ServiceAccountBootstrapServiceTests(unittest.TestCase):
             content,
         )
         self.assertNotIn("sudo -n", content)
+
+    def test_read_and_write_grant_sets_are_exact_and_disjoint(self) -> None:
+        expected_writes = {
+            "core": (
+                *account_bootstrap.CORE_SESUTIL_LOCATE_SUDO_COMMANDS,
+                account_bootstrap.CORE_MIDCLT_DISK_SYNC_SUDO_COMMANDS[0],
+                account_bootstrap.CORE_MIDCLT_DISK_SYNC_SUDO_COMMANDS[1],
+            ),
+            "scale": (
+                account_bootstrap.LINUX_SG_SES_SUDO_COMMANDS[3],
+                account_bootstrap.LINUX_SG_SES_SUDO_COMMANDS[4],
+                account_bootstrap.SCALE_MIDCLT_DISK_SYNC_SUDO_COMMANDS[0],
+            ),
+            "linux": (
+                account_bootstrap.LINUX_SG_SES_SUDO_COMMANDS[3],
+                account_bootstrap.LINUX_SG_SES_SUDO_COMMANDS[4],
+            ),
+            "quantastor": (
+                account_bootstrap.LINUX_SG_SES_SUDO_COMMANDS[3],
+                account_bootstrap.LINUX_SG_SES_SUDO_COMMANDS[4],
+            ),
+            "esxi": (),
+        }
+        expected_reads = {
+            "core": (
+                "/usr/sbin/sesutil map",
+                "/usr/sbin/sesutil show",
+                "/sbin/camcontrol devlist -v",
+                *account_bootstrap.CORE_SMARTCTL_SUDO_COMMANDS,
+                *account_bootstrap.CORE_MPRUTIL_SUDO_COMMANDS,
+                *account_bootstrap.CORE_DMIDECODE_SUDO_COMMANDS,
+                *account_bootstrap.CORE_MESSAGES_SUDO_COMMANDS,
+                *account_bootstrap.CORE_SMP_PHY_ERROR_LOG_SUDO_COMMANDS,
+                account_bootstrap.CORE_MIDCLT_DISK_SYNC_SUDO_COMMANDS[2],
+            ),
+            "scale": (
+                *account_bootstrap.LINUX_SG_SES_SUDO_COMMANDS[:3],
+                *account_bootstrap.SMARTCTL_SUDO_COMMANDS,
+                account_bootstrap.SCALE_MIDCLT_DISK_SYNC_SUDO_COMMANDS[1],
+            ),
+            "linux": (
+                "/usr/sbin/mdadm --detail --scan",
+                *account_bootstrap.LINUX_SG_SES_SUDO_COMMANDS[:3],
+                *account_bootstrap.SMARTCTL_SUDO_COMMANDS,
+                *account_bootstrap.LINUX_NVME_SUDO_COMMANDS,
+            ),
+            "quantastor": (
+                *account_bootstrap.LINUX_SG_SES_SUDO_COMMANDS[:3],
+                *account_bootstrap.SMARTCTL_SUDO_COMMANDS,
+            ),
+            "esxi": (),
+        }
+
+        self.assertEqual(account_bootstrap.READ_SUDO_COMMANDS_BY_PLATFORM, expected_reads)
+        self.assertEqual(account_bootstrap.WRITE_SUDO_COMMANDS_BY_PLATFORM, expected_writes)
+        for platform in expected_reads:
+            with self.subTest(platform=platform):
+                self.assertFalse(set(expected_reads[platform]) & set(expected_writes[platform]))
+
+    def test_default_policy_is_read_only_and_one_opt_in_adds_only_known_writes(self) -> None:
+        for platform in ("core", "scale", "linux", "quantastor"):
+            with self.subTest(platform=platform):
+                reads = account_bootstrap.READ_SUDO_COMMANDS_BY_PLATFORM[platform]
+                writes = account_bootstrap.WRITE_SUDO_COMMANDS_BY_PLATFORM[platform]
+                self.assertEqual(
+                    ServiceAccountBootstrapService._resolve_sudo_commands(platform),
+                    reads,
+                )
+                self.assertEqual(
+                    ServiceAccountBootstrapService._resolve_sudo_commands(
+                        platform,
+                        allow_write_commands=True,
+                    ),
+                    ServiceAccountBootstrapService._dedupe_commands((*reads, *writes)),
+                )
+
+    def test_requested_write_commands_are_removed_without_the_opt_in(self) -> None:
+        requested = [
+            "sudo -n /usr/bin/sg_ses -p aes /dev/sg7",
+            "sudo -n /usr/bin/sg_ses --dev-slot-num=7 --set=ident /dev/sg7",
+            "sudo -n /usr/bin/sg_ses --dev-slot-num=7 --clear=ident /dev/sg7",
+        ]
+        read_only = ServiceAccountBootstrapService._resolve_sudo_commands("scale", requested)
+        opted_in = ServiceAccountBootstrapService._resolve_sudo_commands(
+            "scale",
+            requested,
+            allow_write_commands=True,
+        )
+
+        self.assertIn(account_bootstrap.LINUX_SG_SES_SUDO_COMMANDS[0], read_only)
+        for write in account_bootstrap.WRITE_SUDO_COMMANDS_BY_PLATFORM["scale"]:
+            self.assertNotIn(write, read_only)
+            self.assertIn(write, opted_in)
+
+    def test_requested_write_variants_are_removed_on_every_platform(self) -> None:
+        write_variants = [
+            "sudo -n /usr/bin/midclt call disk.multipath_sync",
+            "sudo -n /usr/local/bin/midclt call disk.sync_all",
+            "sudo -n /usr/bin/sg_ses --dev-slot-num 3 --set ident /dev/sg2",
+            "sudo -n /usr/bin/sg_ses --index=3 --set=locate /dev/sg2",
+            "sudo -n /usr/bin/sg_ses --index 3 --clear locate /dev/sg2",
+            "sudo -n /usr/bin/sg_ses -S ident /dev/sg2",
+            "sudo -n /usr/bin/sg_ses -C ident /dev/sg2",
+            "sudo -n /usr/bin/sg_ses --cl=ident /dev/sg2",
+            "sudo -n /usr/bin/sg_ses --control --page=2 --data=00 /dev/sg2",
+            "sudo -n /usr/bin/sg_ses --nickname=synthetic /dev/sg2",
+            "sudo -n /usr/bin/sg_ses",
+            "sudo -n /usr/bin/sg_ses '*'",
+            "sudo -n /usr/bin/sg_ses '^.*$'",
+            "sudo -n /usr/sbin/sesutil locate /dev/ses0 3 on",
+            "sudo -n /usr/sbin/sesutil fault /dev/ses0 3 on",
+            "sudo -n /usr/sbin/sesutil",
+            "sudo -n /usr/bin/midclt -t 60 call disk.sync_all",
+            "sudo -n /usr/bin/midclt",
+            "sudo -n ALL",
+            "sudo -n /bin/sh -c 'touch /tmp/synthetic-write'",
+        ]
+        normalized_variants = {
+            ServiceAccountBootstrapService._normalize_requested_sudo_command(command)
+            for command in write_variants
+        }
+        self.assertNotIn(None, normalized_variants)
+
+        for platform in ("core", "scale", "linux", "quantastor"):
+            with self.subTest(platform=platform):
+                read_only = ServiceAccountBootstrapService._resolve_sudo_commands(
+                    platform,
+                    write_variants,
+                )
+                opted_in = ServiceAccountBootstrapService._resolve_sudo_commands(
+                    platform,
+                    write_variants,
+                    allow_write_commands=True,
+                )
+                for command in normalized_variants:
+                    self.assertNotIn(command, read_only)
+                    if command not in account_bootstrap.WRITE_SUDO_COMMANDS_BY_PLATFORM[platform]:
+                        self.assertNotIn(command, opted_in)
+                for canonical_write in account_bootstrap.WRITE_SUDO_COMMANDS_BY_PLATFORM[platform]:
+                    self.assertNotIn(canonical_write, read_only)
+                    self.assertIn(canonical_write, opted_in)
+
+    def test_preview_reports_only_names_of_unrecognized_custom_sudo_commands(self) -> None:
+        marker = "synthetic-argument-must-not-leak"
+        preview = ServiceAccountBootstrapService.build_sudoers_preview(
+            "jbodmap",
+            "scale",
+            requested_commands=[
+                f"sudo -n /usr/bin/custom-reader --label {marker}",
+                f"sudo -n /bin/sh -c 'printf {marker}'",
+                "sudo -n /usr/bin/custom-reader --other ignored",
+                "sudo -n /usr/bin/sg_ses -p aes /dev/sg7",
+            ],
+        )
+
+        self.assertEqual(preview["dropped_command_names"], ["custom-reader", "sh"])
+        self.assertNotIn(marker, json.dumps(preview))
+        content = preview["content"]
+        self.assertIsInstance(content, str)
+        assert isinstance(content, str)
+        self.assertIn(account_bootstrap.LINUX_SG_SES_SUDO_COMMANDS[0], content)
+
+    def test_sudoers_rendering_has_no_write_grants_until_opted_in(self) -> None:
+        read_only = ServiceAccountBootstrapService._build_sudoers_content("jbodmap", "scale")
+        opted_in = ServiceAccountBootstrapService._build_sudoers_content(
+            "jbodmap",
+            "scale",
+            allow_write_commands=True,
+        )
+
+        for read in account_bootstrap.READ_SUDO_COMMANDS_BY_PLATFORM["scale"]:
+            self.assertIn(read, read_only)
+        for write in account_bootstrap.WRITE_SUDO_COMMANDS_BY_PLATFORM["scale"]:
+            self.assertNotIn(write, read_only)
+            self.assertIn(write, opted_in)
+        for rendered in (read_only, opted_in):
+            self.assertNotIn("NOPASSWD: ALL", rendered)
+            self.assertIn("NOPASSWD: JBODMAP_SCALE_CMDS", rendered)
+
+    def test_bootstrap_request_default_is_migration_neutral_read_only(self) -> None:
+        payload = SystemSetupBootstrapRequest(
+            platform="scale",
+            host="host.example.test",
+            bootstrap_user="root",
+            bootstrap_password="synthetic-password",
+            service_user="jbodmap",
+            service_public_key="ssh-ed25519 synthetic",
+        )
+
+        self.assertFalse(payload.allow_write_commands)
+        self.assertNotIn("allow_write_commands", SSHConfig().model_dump())
 
     def test_saved_sudo_commands_for_system_returns_only_saved_sudo_lines(self) -> None:
         settings = Settings(
@@ -398,8 +622,8 @@ class ServiceAccountBootstrapServiceTests(unittest.TestCase):
 
         content = ServiceAccountBootstrapService._build_sudoers_content("jbodmap", "scale", saved)
 
-        self.assertIn("/usr/sbin/smartctl -a /dev/sda", content)
-        self.assertNotIn("/usr/bin/sg_ses -p aes /dev/sg*", content)
+        self.assertNotIn("/usr/sbin/smartctl -a /dev/sda", content)
+        self.assertIn("/usr/sbin/smartctl ^-x /dev/", content)
         self.assertNotIn("sudo -n", content)
 
 
@@ -1318,24 +1542,32 @@ class BootstrapSudoGrantContractTests(unittest.IsolatedAsyncioTestCase):
             }
         return sudo_commands
 
-    async def test_bootstrap_grants_cover_every_sudo_run_platform_command(self) -> None:
+    async def test_every_sudo_run_command_is_classified_as_read_or_write(self) -> None:
         for platform in self.platforms:
             with self.subTest(platform=platform):
-                grants = SUDO_COMMANDS_BY_PLATFORM[platform]
-                ungranted = sorted(
-                    command
-                    for command in await self.collect_sudo_commands(platform)
-                    if not grant_covers(platform, grants, command)
-                )
+                reads = account_bootstrap.READ_SUDO_COMMANDS_BY_PLATFORM[platform]
+                writes = account_bootstrap.WRITE_SUDO_COMMANDS_BY_PLATFORM[platform]
+                wrongly_classified: list[str] = []
+                for command in await self.collect_sudo_commands(platform):
+                    classes = sum(
+                        (
+                            grant_covers(platform, reads, command),
+                            grant_covers(platform, writes, command),
+                        )
+                    )
+                    if classes != 1:
+                        wrongly_classified.append(command)
                 self.assertEqual(
-                    ungranted,
+                    wrongly_classified,
                     [],
-                    f"{platform} bootstrap sudo grants do not cover: " + ", ".join(ungranted),
+                    f"{platform} sudo commands must have exactly one read/write class: "
+                    + ", ".join(wrongly_classified),
                 )
 
     async def test_supplemental_grants_cover_device_specific_platform_commands(self) -> None:
         # Commands built per device never appear in an operator's saved command
-        # list, so they have to survive the supplemental merge too.
+        # list, so they have to survive the supplemental merge too. Write
+        # commands appear only in the opted-in policy.
         for platform in self.platforms:
             with self.subTest(platform=platform):
                 sudo_commands = await self.collect_sudo_commands(platform)
@@ -1344,28 +1576,50 @@ class BootstrapSudoGrantContractTests(unittest.IsolatedAsyncioTestCase):
                     for command in sudo_commands
                     if "smartctl -d " not in command
                 ]
-                grants = ServiceAccountBootstrapService._resolve_sudo_commands(
+                read_only = ServiceAccountBootstrapService._resolve_sudo_commands(
                     platform,
                     requested_commands,
+                )
+                opted_in = ServiceAccountBootstrapService._resolve_sudo_commands(
+                    platform,
+                    requested_commands,
+                    allow_write_commands=True,
                 )
                 ungranted = sorted(
                     command
                     for command in sudo_commands
-                    if not grant_covers(platform, grants, command)
+                    if not grant_covers(platform, opted_in, command)
                 )
                 self.assertEqual(
                     ungranted,
                     [],
                     f"{platform} supplemental sudo grants do not cover: " + ", ".join(ungranted),
                 )
+                write_commands = {
+                    command
+                    for command in sudo_commands
+                    if grant_covers(
+                        platform,
+                        account_bootstrap.WRITE_SUDO_COMMANDS_BY_PLATFORM[platform],
+                        command,
+                    )
+                }
+                self.assertTrue(write_commands, f"no {platform} write command was exercised")
+                self.assertTrue(
+                    all(not grant_covers(platform, read_only, command) for command in write_commands),
+                    f"{platform} read-only supplemental policy admitted a write command",
+                )
 
     def test_no_grant_uses_a_glob_that_can_cross_arguments(self) -> None:
         # Sudo joins argv with spaces before matching a glob, so `*` can match
         # extra arguments. Every argument pattern must be an anchored regex or
         # an exact command.
-        from admin_service.services.account_bootstrap import SUPPLEMENTAL_SUDO_COMMANDS_BY_PLATFORM
-
-        for source in (SUDO_COMMANDS_BY_PLATFORM, SUPPLEMENTAL_SUDO_COMMANDS_BY_PLATFORM):
+        for source in (
+            account_bootstrap.READ_SUDO_COMMANDS_BY_PLATFORM,
+            account_bootstrap.SUPPLEMENTAL_READ_SUDO_COMMANDS_BY_PLATFORM,
+            account_bootstrap.WRITE_SUDO_COMMANDS_BY_PLATFORM,
+            account_bootstrap.SUPPLEMENTAL_WRITE_SUDO_COMMANDS_BY_PLATFORM,
+        ):
             for platform, grants in source.items():
                 for grant in grants:
                     with self.subTest(platform=platform, grant=grant):
@@ -1408,11 +1662,18 @@ class BootstrapSudoGrantContractTests(unittest.IsolatedAsyncioTestCase):
                 ),
             ),
         }
-        from admin_service.services.account_bootstrap import SUPPLEMENTAL_SUDO_COMMANDS_BY_PLATFORM
-
         for platform, (allowed, refused) in cases.items():
-            for source in (SUDO_COMMANDS_BY_PLATFORM, SUPPLEMENTAL_SUDO_COMMANDS_BY_PLATFORM):
-                grants = source[platform]
+            for read_source, write_source in (
+                (
+                    account_bootstrap.READ_SUDO_COMMANDS_BY_PLATFORM,
+                    account_bootstrap.WRITE_SUDO_COMMANDS_BY_PLATFORM,
+                ),
+                (
+                    account_bootstrap.SUPPLEMENTAL_READ_SUDO_COMMANDS_BY_PLATFORM,
+                    account_bootstrap.SUPPLEMENTAL_WRITE_SUDO_COMMANDS_BY_PLATFORM,
+                ),
+            ):
+                grants = (*read_source[platform], *write_source[platform])
                 for command in allowed:
                     with self.subTest(platform=platform, allowed=command):
                         self.assertTrue(any(sudoers_grant_matches(grant, command) for grant in grants))
@@ -1434,7 +1695,10 @@ class BootstrapSudoGrantContractTests(unittest.IsolatedAsyncioTestCase):
         )
         for platform in ("scale", "linux", "quantastor"):
             with self.subTest(platform=platform):
-                grants = SUDO_COMMANDS_BY_PLATFORM[platform]
+                grants = (
+                    *account_bootstrap.READ_SUDO_COMMANDS_BY_PLATFORM[platform],
+                    *account_bootstrap.WRITE_SUDO_COMMANDS_BY_PLATFORM[platform],
+                )
                 self.assertFalse(
                     any(sudoers_grant_matches(grant, injected) for grant in grants),
                     f"{platform} grants admitted trailing sg_ses control options",
@@ -1969,7 +2233,7 @@ class BootstrapPolicyAdmissionTests(unittest.TestCase):
         )
 
     @staticmethod
-    def payload(platform, *, commands=(), install=True):
+    def payload(platform, *, commands=(), install=True, allow_writes=False):
         return SystemSetupBootstrapRequest(
             platform=platform,
             host="host.example.test",
@@ -1978,6 +2242,7 @@ class BootstrapPolicyAdmissionTests(unittest.TestCase):
             service_public_key="ssh-ed25519 placeholder",
             sudo_commands=list(commands),
             install_sudo_rules=install,
+            allow_write_commands=allow_writes,
         )
 
     def assert_bootstrap_refused(self, payload, message):
@@ -2047,15 +2312,21 @@ class BootstrapPolicyAdmissionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "No command-limited sudo policy"):
                 self.service._build_core_midclt_user_update_payload([])
 
-    def assert_preview_matches_recorded_script(self, platform, commands):
+    def assert_preview_matches_recorded_script(self, platform, commands, *, allow_writes=False):
         preview = self.service.build_sudoers_preview(
-            "jbodmap", platform, requested_commands=commands
+            "jbodmap",
+            platform,
+            requested_commands=commands,
+            allow_write_commands=allow_writes,
         )
         self.assertTrue(preview["enabled"])
         assert isinstance(preview["content"], str)
         self.assertNotIn("NOPASSWD: ALL", preview["content"])
-        result = self.service.bootstrap_service_account(self.payload(platform, commands=commands))
+        result = self.service.bootstrap_service_account(
+            self.payload(platform, commands=commands, allow_writes=allow_writes)
+        )
         self.assertTrue(result["ok"])
+        self.assertEqual(result["write_rules_installed"], allow_writes)
         self.assertEqual(FakeProbe.last_command, "/bin/sh -s")
         assert isinstance(FakeProbe.last_stdin, str)
         if platform == "core":
@@ -2066,7 +2337,13 @@ class BootstrapPolicyAdmissionTests(unittest.TestCase):
             self.assertTrue(decoded["sudo_nopasswd"])
             self.assertEqual(
                 decoded["sudo_commands"],
-                list(self.service._resolve_sudo_commands(platform, commands)),
+                list(
+                    self.service._resolve_sudo_commands(
+                        platform,
+                        commands,
+                        allow_write_commands=allow_writes,
+                    )
+                ),
             )
         else:
             self.assertIn(preview["content"], FakeProbe.last_stdin)
@@ -2075,22 +2352,40 @@ class BootstrapPolicyAdmissionTests(unittest.TestCase):
     def test_supported_defaults_match_preview_and_recorded_execution(self):
         for platform in self.platforms:
             for commands in ([], [" ", "sudo -n", "/usr/bin/id"]):
-                with self.subTest(platform=platform, commands=commands):
-                    self.assertEqual(
-                        self.service._resolve_sudo_commands(platform, commands),
-                        SUDO_COMMANDS_BY_PLATFORM[platform],
-                    )
-                    self.assert_preview_matches_recorded_script(platform, commands)
+                for allow_writes in (False, True):
+                    with self.subTest(
+                        platform=platform,
+                        commands=commands,
+                        allow_writes=allow_writes,
+                    ):
+                        expected = SUDO_COMMANDS_BY_PLATFORM[platform]
+                        if allow_writes:
+                            expected = self.service._dedupe_commands(
+                                (*expected, *account_bootstrap.WRITE_SUDO_COMMANDS_BY_PLATFORM[platform])
+                            )
+                        self.assertEqual(
+                            self.service._resolve_sudo_commands(
+                                platform,
+                                commands,
+                                allow_write_commands=allow_writes,
+                            ),
+                            expected,
+                        )
+                        self.assert_preview_matches_recorded_script(
+                            platform,
+                            commands,
+                            allow_writes=allow_writes,
+                        )
 
-    def test_custom_commands_keep_normalization_supplements_and_preview_parity(self):
+    def test_unknown_custom_commands_are_dropped_with_preview_parity(self):
         for platform in self.platforms:
             with self.subTest(platform=platform):
                 self.assertEqual(
                     self.service._resolve_sudo_commands(platform, self.custom_commands),
-                    ("/usr/bin/id", *SUPPLEMENTAL_SUDO_COMMANDS_BY_PLATFORM[platform]),
+                    SUPPLEMENTAL_SUDO_COMMANDS_BY_PLATFORM[platform],
                 )
                 self.assert_preview_matches_recorded_script(platform, self.custom_commands)
-                # A nonempty custom policy does not require platform defaults.
+                # A nonempty request still receives the platform's bounded read supplements.
                 with patch.dict(SUDO_COMMANDS_BY_PLATFORM, {platform: ()}):
                     self.assert_preview_matches_recorded_script(platform, self.custom_commands)
 
