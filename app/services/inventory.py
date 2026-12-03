@@ -152,6 +152,7 @@ from app.services.sas_fabric import (
     populate_core_observed_paths,
     storage_node_legacy_alias_ids,
 )
+from app.services.disk_placement import index_disks_by_sas
 from app.services.core_expander_counters import (
     CAPABILITY_DENIED,  # noqa: F401
     CAPABILITY_GRANTED,  # noqa: F401
@@ -178,7 +179,8 @@ from app.services.quantastor_cli import build_quantastor_cli_invocation
 from app.services import proxmox_inventory
 from app.services.proxmox_api import ProxmoxClient, proxmox_request_destination
 from app.services.quantastor_api import QuantastorRESTClient, quantastor_request_destination
-from app.services.placement_index import AMBIGUOUS
+from app.services.placement_index import AMBIGUOUS, AliasClaims
+from app.services.platform_pool_members import build_esxi_topology_members, build_linux_topology_members
 from app.services.quantastor_placement import quantastor_bay_claims
 from app.services.parsers import (
     CORE_ZPOOL_STATUS_BY_DEVICE_OPTIONAL_COMMAND,  # noqa: F401
@@ -867,35 +869,6 @@ def build_lunid_aliases(value: str | None, platform: str) -> set[str]:
 def lunid_alias_tier_sets(value: str | None, platform: str) -> tuple[set[str], set[str]]:
     exact, shifted = build_lunid_alias_tiers(value, platform)
     return ({exact} if exact else set()), shifted
-
-
-def index_disks_by_sas(
-    entries: Iterable[tuple["DiskRecord", set[str], set[str]]],
-) -> dict[str, "DiskRecord"]:
-    """
-    Build the SAS-address lookup with exact identities ranked above shifted
-    aliases.
-
-    Shifted aliases exist because some SATA backplanes report AES addresses a
-    hex count or two away from the disk lunid. Same-batch disks can carry
-    near-sequential lunids, so one disk's shifted alias may land on a
-    neighbor's identity; letting the last writer win would map a slot to the
-    wrong disk. Exact identities always win, and shifted aliases claimed by
-    more than one disk are dropped instead of guessed.
-    """
-    exact_index: dict[str, DiskRecord] = {}
-    shifted_index: dict[str, DiskRecord | None] = {}
-    for disk, exact_aliases, shifted_aliases in entries:
-        for alias in exact_aliases:
-            exact_index[alias] = disk
-        for alias in shifted_aliases:
-            if alias in shifted_index and shifted_index[alias] is not disk:
-                shifted_index[alias] = None
-            else:
-                shifted_index[alias] = disk
-    index = {alias: disk for alias, disk in shifted_index.items() if disk is not None}
-    index.update(exact_index)
-    return index
 
 
 def resolve_persistent_id(*candidates: str | None) -> tuple[str | None, str | None]:
@@ -10878,7 +10851,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             if normalize_value_text(system_row.get("id"))
         }
 
-        members: dict[str, ZpoolMember] = {}
+        members: AliasClaims[ZpoolMember] = AliasClaims()
         several_nodes = self._quantastor_has_several_nodes(raw_data)
         for device in raw_data.pool_devices:
             # Bays here are the selected node's: another node's device path, or one
@@ -10929,7 +10902,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                 if foreign_paths and field_name == "devicePath":
                     continue
                 for key in normalize_lookup_keys(normalize_value_text(device.get(field_name))):
-                    members[key] = member
+                    members.add(key, id(device), member)
             physical_disk_obj = device.get("physicalDiskObj")
             if isinstance(physical_disk_obj, dict):
                 for field_name in ("id", "serialNumber", "scsiId", "devicePath", "altDevicePath"):
@@ -10937,9 +10910,9 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                         continue
                     value = physical_disk_obj.get(field_name)
                     for key in normalize_lookup_keys(str(value) if value is not None else None):
-                        members[key] = member
+                        members.add(key, id(device), member)
 
-        return members
+        return members.unique()
 
     @staticmethod
     def _quantastor_pool_owner_label(pool: dict[str, Any], system_index: dict[str, str | None]) -> str | None:
@@ -15060,134 +15033,8 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             return 1
         return 0
 
-    @staticmethod
-    def _build_linux_topology_members(disk_records: list[DiskRecord]) -> dict[str, ZpoolMember]:
-        members: dict[str, ZpoolMember] = {}
-        for disk in disk_records:
-            top_array_name = normalize_text(disk.raw.get("top_array_name"))
-            top_mountpoint = normalize_text(disk.raw.get("top_mountpoint"))
-            role = normalize_text(disk.raw.get("top_role")) or "data"
-            if not top_array_name and not top_mountpoint:
-                continue
-            pool_name = normalize_text(disk.pool_name) or top_mountpoint or top_array_name or "linux"
-            topology_parts = [pool_name]
-            if top_array_name and top_array_name != pool_name:
-                topology_parts.append(top_array_name)
-            topology_parts.append(role)
-            topology_label = " > ".join(filter(None, topology_parts))
-            member = ZpoolMember(
-                pool_name=pool_name,
-                vdev_class=role,
-                vdev_name=top_array_name or pool_name or disk.device_name,
-                topology_label=topology_label,
-                health=disk.health,
-                raw_name=disk.device_name or "",
-                raw_path=f"/dev/{disk.path_device_name or disk.device_name}" if (disk.path_device_name or disk.device_name) else None,
-            )
-            for value in (disk.device_name, disk.path_device_name, disk.identifier, *disk.smart_devices):
-                for key in normalize_lookup_keys(value):
-                    members[key] = member
-        return members
-
-    @staticmethod
-    def _build_esxi_topology_members(disk_records: list[DiskRecord]) -> dict[str, ZpoolMember]:
-        members: dict[str, ZpoolMember] = {}
-        key_counts: Counter[str] = Counter()
-        for disk in disk_records:
-            slot_key = normalize_text(disk.raw.get("storcli_slot")) or normalize_text(disk.device_name)
-            storcli_state = normalize_text(
-                disk.raw.get("storcli_state")
-                or (
-                    disk.raw.get("storcli_physical_drive", {}).get("state")
-                    if isinstance(disk.raw.get("storcli_physical_drive"), dict)
-                    else None
-                )
-            )
-            is_jbod_member = (storcli_state or "").upper() == "JBOD" and not normalize_text(
-                " + ".join(disk.raw.get("virtual_drive_names") or [])
-                if isinstance(disk.raw.get("virtual_drive_names"), list)
-                else None
-            )
-            if is_jbod_member:
-                pool_name = normalize_text(disk.pool_name) or "ESXi local JBOD"
-                topology_label = " > ".join(
-                    filter(
-                        None,
-                        [
-                            "ESXi local Enc",
-                            f"slot {slot_key}" if slot_key else None,
-                            "direct disk",
-                        ],
-                    )
-                )
-                vdev_class = "JBOD"
-            else:
-                pool_name = normalize_text(disk.pool_name) or "ESXi local RAID"
-                raw_raid_levels = disk.raw.get("virtual_drive_raid_levels")
-                raid_levels = [
-                    level
-                    for level in dict.fromkeys(
-                        normalize_value_text(value)
-                        for value in (
-                            raw_raid_levels
-                            if isinstance(raw_raid_levels, list)
-                            else []
-                        )
-                    )
-                    if level and level.upper() not in {"NA", "N/A", "JBOD"}
-                ]
-                fallback_raid_level = normalize_text(disk.raw.get("esxi_raid_level"))
-                if (
-                    not raid_levels
-                    and fallback_raid_level
-                    and fallback_raid_level.upper() not in {"NA", "N/A", "JBOD"}
-                ):
-                    raid_levels.append(fallback_raid_level)
-                raid_label = " + ".join(raid_levels) if raid_levels else "RAID"
-                topology_label = " > ".join(
-                    filter(
-                        None,
-                        [
-                            pool_name,
-                            f"{raid_label} member",
-                            f"slot {slot_key}" if slot_key else None,
-                        ],
-                    )
-                )
-                vdev_class = (
-                    re.sub(r"[^a-z0-9]+", "", raid_levels[0].lower())
-                    if len(raid_levels) == 1
-                    else "raid"
-                )
-            member = ZpoolMember(
-                pool_name=pool_name,
-                vdev_class=vdev_class,
-                vdev_name=slot_key or disk.device_name,
-                topology_label=topology_label,
-                health=disk.health,
-                raw_name=disk.device_name or "",
-                raw_path=None,
-            )
-            disk_keys: set[str] = set()
-            for value in (
-                disk.device_name,
-                disk.serial,
-                disk.identifier,
-                disk.raw.get("connector_name"),
-                disk.raw.get("connected_port"),
-                disk.raw.get("storcli_slot"),
-                disk.raw.get("storcli_controller_slot"),
-            ):
-                disk_keys.update(normalize_lookup_keys(str(value) if value is not None else None))
-            for key in disk_keys:
-                members[key] = member
-                key_counts[key] += 1
-        # Same policy as ESXi physical placement (#1213): a key claimed by more
-        # than one disk, such as a controller-local `13:0` slot repeated on a
-        # second controller, would hand one disk the other's pool and health.
-        # Drop it so lookup falls through to the disk's own serial or
-        # controller-qualified key instead of whichever row was listed last.
-        return {key: member for key, member in members.items() if key_counts[key] == 1}
+    _build_linux_topology_members = staticmethod(build_linux_topology_members)
+    _build_esxi_topology_members = staticmethod(build_esxi_topology_members)
 
     def _build_disk_records(
         self,
