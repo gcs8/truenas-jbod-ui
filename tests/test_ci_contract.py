@@ -509,7 +509,8 @@ class CIWorkflowContractTests(unittest.TestCase):
         # Also count main's workflow-lint checkout and Python setup, plus the
         # secret-scan checkout and Python setup (#1513).
         # Release fixture QA uses checkout plus the Python and Node setup actions.
-        self.assertEqual(action_count, 60)
+        # Successful setup-builder browser QA also uploads its synthetic PNGs.
+        self.assertEqual(action_count, 61)
         self.assertEqual(unpinned, [])
         self.assertEqual(uncommented, [])
 
