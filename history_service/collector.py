@@ -2055,6 +2055,8 @@ class HistoryCollector:
 
     @staticmethod
     def _has_stable_disk_identity(previous: SlotStateRecord, current: SlotStateRecord) -> bool:
+        if previous.present != current.present:
+            return False
         for field_name in DISK_IDENTITY_FIELDS:
             if getattr(previous, field_name) != getattr(current, field_name):
                 return False

@@ -16,7 +16,7 @@ STATES = ("absent", "refused", "invalid", "unavailable")
 
 # Keep the base schema and release-era slot upserts unchanged. The trigger also
 # runs for older binaries: replacing a disk must never inherit its predecessor's markers.
-DISK_IDENTITY_FIELDS = ("present", "serial", "model", "gptid", "logical_unit_id", "disk_identity_key")
+DISK_IDENTITY_FIELDS = ("serial", "model", "gptid", "logical_unit_id", "disk_identity_key")
 
 
 def has_observation_column(connection: sqlite3.Connection) -> bool:
@@ -30,10 +30,11 @@ def prepare_observation_write(connection: sqlite3.Connection) -> None:
     connection.execute("BEGIN IMMEDIATE")
     if not has_observation_column(connection):
         connection.execute("ALTER TABLE slot_state_current ADD COLUMN metric_observations_json TEXT NOT NULL DEFAULT '{}'")
-    changed = " OR ".join(f"OLD.{name} IS NOT NEW.{name}" for name in DISK_IDENTITY_FIELDS)
+    fields = ("present", *DISK_IDENTITY_FIELDS)
+    changed = " OR ".join(f"OLD.{name} IS NOT NEW.{name}" for name in fields)
     connection.execute(f"""
         CREATE TRIGGER IF NOT EXISTS clear_replaced_disk_observations
-        AFTER UPDATE OF {', '.join(DISK_IDENTITY_FIELDS)} ON slot_state_current
+        AFTER UPDATE OF {', '.join(fields)} ON slot_state_current
         WHEN NEW.metric_observations_json != '{{}}' AND ({changed})
         BEGIN
             UPDATE slot_state_current SET metric_observations_json = '{{}}' WHERE rowid = NEW.rowid;
