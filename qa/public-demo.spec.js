@@ -92,6 +92,38 @@ for (const [width, height] of currentSourceDemo ? [[1280, 720], [1920, 1080]] : 
   });
 }
 
+if (currentSourceDemo) {
+  // History can return to the map's fragment after another shelf was chosen.
+  // The saved map belongs to the CORE top-loader alone, so it must not open then.
+  test("browser Back never opens the saved map over another shelf", async ({ page }) => {
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    await page.goto(pathToFileURL(resolvePublicDemoArtifact()).href);
+    const enclosures = page.locator("#enclosure-select");
+    const fabricPage = page.locator("#demo-storage-fabric");
+    const enclosurePage = page.locator("body > .app-shell");
+    const open = page.locator("#demo-open-fabric");
+    await page.locator("#sas-fabric-toggle-button").click();
+    await open.click();
+    await expect(fabricPage).toBeVisible();
+    await page.locator("#fabric-back-button").click();
+    await expect(enclosurePage).toBeVisible();
+    await enclosures.selectOption("enclosure:demo-core-front");
+    await page.goBack();
+    await expect(enclosures).toHaveValue("enclosure:demo-core-front");
+    await expect(fabricPage).toBeHidden();
+    await expect(enclosurePage).toBeVisible();
+    await expect(open).toBeHidden();
+    // The top-loader's map still opens from its own button afterwards.
+    await enclosures.selectOption("enclosure:demo-enclosure-60");
+    if (!await page.locator("#sas-fabric-panel").isVisible()) await page.locator("#sas-fabric-toggle-button").click();
+    await open.click();
+    await expect(fabricPage).toBeVisible();
+    await expect(enclosurePage).toBeHidden();
+    expect(errors).toEqual([]);
+  });
+}
+
 async function startPagesServer(artifactPath) {
   const payload = fs.readFileSync(artifactPath);
   const requests = [];
