@@ -392,11 +392,10 @@ class UserRefreshDuringARunningRefreshTests(RefreshDeadlineTests):
         current = self.service._cache[SHELF]
         self.assertGreater(self.service._snapshot_published_sequence[SHELF], published_before)
         self.assertGreaterEqual(current.last_updated.replace(tzinfo=current.last_updated.tzinfo or timezone.utc), pressed_at)
-        self.assertNotIn(LATE_MARKER, current.warnings)
-        # The running refresh's read, then one read for this Refresh: no
-        # concurrent second read, and the call budget held throughout.
+        self.assertIn(LATE_MARKER, current.warnings)
+        # Only the setup and the running refresh read the appliance.
         await self.settle()
-        self.assertEqual(self.appliance.reads, 3)
+        self.assertEqual(self.appliance.reads, 2)
         self.assertEqual(self.appliance.limiter.active, 0)
         self.assert_budget_respected()
 
@@ -1361,7 +1360,11 @@ class StartupPrewarmTests(RefreshDeadlineTests):
                 timeout=HANG_TIMEOUT_SECONDS,
             )
         self.assertTrue(any("did not finish" in line for line in logs.output), logs.output)
-        self.assertFalse(warm.done(), "the prewarm's read should still be running")
+        # Abandonment releases the prewarm caller, even if the worker cannot stop.
+        done, _ = await asyncio.wait({warm}, timeout=USER_WAIT_SECONDS)
+        self.assertIn(warm, done)
+        workers = tuple(service._background_refresh_workers)
+        self.assertTrue(workers)
 
         # A request while the abandoned prewarm still runs is still bounded.
         status, headers, content = await asyncio.wait_for(
@@ -1371,9 +1374,11 @@ class StartupPrewarmTests(RefreshDeadlineTests):
         self.assertEqual(status, 503, content[:300])
         self.assertIn("retry-after", headers)
 
-        # The read answers late. The prewarm ends quietly and publishes nothing.
+        # The detached worker answers late and publishes nothing.
+        self.assertIsNone(warm.result())
         self.appliance.answer.set()
-        self.assertIsNone(await asyncio.wait_for(warm, timeout=HANG_TIMEOUT_SECONDS))
+        _, pending = await asyncio.wait(workers, timeout=HANG_TIMEOUT_SECONDS)
+        self.assertFalse(pending)
         self.assertFalse(service._cache)
         self.assertIsNone(service._source_bundle)
         self.assertFalse(service._background_refresh_workers)
@@ -1735,13 +1740,17 @@ class ReadsDuringARunningRefreshTests(RefreshDeadlineTests):
             self.assertEqual(set(self.service._snapshot_refresh_tasks), {rear})
             refresh = self.service._snapshot_refresh_tasks[rear]
             await asyncio.wait_for(self.appliance.hung.wait(), timeout=HANG_TIMEOUT_SECONDS)
-            status, headers, _ = await asyncio.wait_for(estimate(), timeout=ANSWER_CEILING_SECONDS)
-            self.assertEqual((status, headers.get("retry-after")), (503, "2"))
+            cancelled = asyncio.create_task(estimate())
+            follower = asyncio.create_task(estimate())
+            done, _ = await asyncio.wait({cancelled, follower}, timeout=2 * USER_WAIT_SECONDS)
+            self.assertFalse(done, "the estimate did not join the selected enclosure's recovery")
+            cancelled.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await cancelled
             self.assertEqual(self.service._snapshot_refresh_tasks, {rear: refresh})
             self.appliance.answer.set()
-            await asyncio.wait_for(refresh, timeout=HANG_TIMEOUT_SECONDS)
+            status, _, body = await asyncio.wait_for(follower, timeout=ANSWER_CEILING_SECONDS)
             self.assertEqual(self.service._cache[rear].selected_enclosure_id, rear)
-            status, _, body = await estimate()
             self.assertEqual(status, 200, body[:300])
             builds.assert_awaited_once_with(selected_enclosure_id=rear)
             self.assertEqual(self.appliance.reads, reads + 1)
@@ -2047,6 +2056,50 @@ class ReadsDuringARunningRefreshTests(RefreshDeadlineTests):
             "storage-views": call_app(self.application, "GET", "/api/storage-views", query=query),
             "smart-batch": call_app(self.application, "POST", "/api/slots/smart-batch", query=query, body={"slots": [0]}),
         }
+
+    async def start_missing_shelf_refresh(self):
+        self.service.invalidate_physical_enclosure_snapshot_cache(
+            reason="test.refresh", enclosure_id=SHELF, invalidate_source_bundle=True,
+        )
+        self.appliance.hang_next = True
+        self.service._schedule_background_snapshot_refresh(SHELF)
+        await asyncio.wait_for(self.appliance.hung.wait(), timeout=HANG_TIMEOUT_SECONDS)
+        self.assertNotIn(SHELF, self.service._cache)
+
+    async def test_missing_scoped_reads_share_the_running_shelf_publication(self) -> None:
+        self.patch_history_backend()
+        with patch.object(inventory_module, "BACKGROUND_REFRESH_DEADLINE_SECONDS", 60.0):
+            await self.start_missing_shelf_refresh()
+            requests = {**self.scoped_reads(), **{"view-" + k: v for k, v in self.storage_view_reads().items()},
+                        "estimate": self.export()}
+            followers = {name: asyncio.create_task(request) for name, request in requests.items()}
+            done, _ = await asyncio.wait(followers.values(), timeout=2 * USER_WAIT_SECONDS)
+            self.assertEqual([name for name, task in followers.items() if task in done], [])
+            self.assert_no_new_appliance_call()
+            self.appliance.answer.set()
+            await asyncio.wait_for(asyncio.gather(*followers.values()), timeout=ANSWER_CEILING_SECONDS)
+            for name, task in followers.items():
+                with self.subTest(route=name):
+                    status, headers, body = task.result()
+                    self.assertEqual(status, 200, body[:300])
+                    self.assertNotIn("retry-after", headers)
+            self.assertIn(LATE_MARKER, json.loads(followers["inventory"].result()[2])["warnings"])
+            self.assertIs(self.exported_snapshots[-1], self.service._cache[SHELF])
+            self.assertEqual(json.loads(followers["smart-batch"].result()[2])["layout_bounds"], "verified")
+            self.assert_no_new_appliance_call()
+
+    async def test_unfinished_shelf_publication_answers_all_waiters_with_retry_after(self) -> None:
+        self.appliance.ignore_cancellation = True
+        await self.start_missing_shelf_refresh()
+        self.patch_history_backend()
+        requests = [self.export(), *self.scoped_reads().values(), *self.storage_view_reads().values(),
+                    call_app(self.application, "GET", "/api/inventory",
+                             query=f"system_id={SYSTEM_ID}&enclosure_id={SHELF}&force=true")]
+        responses = await asyncio.wait_for(asyncio.gather(*requests), timeout=ANSWER_CEILING_SECONDS)
+        for status, headers, body in responses:
+            self.assertEqual((status, headers.get("retry-after")), (503, "2"), body[:300])
+        self.assertFalse(self.appliance.answer.is_set())
+        self.assert_no_new_appliance_call()
 
     async def test_scoped_reads_with_an_expired_view_answer_from_it(self) -> None:
         with patch.object(inventory_module, "BACKGROUND_REFRESH_DEADLINE_SECONDS", 60.0, create=True):

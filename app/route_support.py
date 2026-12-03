@@ -59,6 +59,7 @@ from app.services.inventory import (
     UnknownEnclosureError,
     public_smart_failure_message,
 )
+from app.services.inventory_refresh_waits import SnapshotRefreshJoinTimeout
 from app.services.inventory_registry import InventoryRegistry, SystemNotConfiguredError
 from app.services.ssh_probe import SSH_CONNECTION_IDLE_SECONDS
 from app.services.mapping_store import (
@@ -433,7 +434,7 @@ async def _load_snapshot_export_source(
     preview: SnapshotExportPreview | None = None,
 ) -> tuple[InventorySnapshot, dict[str, dict[str, Any]]]:
     if preview is not None:
-        snapshot, note = service.cached_export_inventory(enclosure_id)
+        snapshot, note = await service.cached_export_inventory(enclosure_id, view_inputs=payload.include_storage_views)
         if not service._snapshot_has_trusted_topology(snapshot):
             preview.incomplete_inventory = True
             # The first read during an outage has no older trusted view to retain.
@@ -954,7 +955,8 @@ async def resolve_read_layout_slots(
     try:
         return await resolve_layout_slots(service, selected_enclosure_id), "verified"
     except HTTPException as exc:
-        if exc.status_code != 503:
+        # A joined read that timed out is retryable, not an unknown layout.
+        if exc.status_code != 503 or isinstance(exc.__cause__, SnapshotRefreshJoinTimeout):
             raise
         return None, "unavailable"
 

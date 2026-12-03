@@ -2320,7 +2320,7 @@ class MainAppBoundaryTests(unittest.TestCase):
         fake_service = MagicMock()
         fake_service.system.id = "archive-core"
         fake_service.system.truenas.platform = "core"
-        fake_service.cached_export_inventory.return_value = (snapshot, None)
+        fake_service.cached_export_inventory = AsyncMock(return_value=(snapshot, None))
         fake_service.cached_export_smart = AsyncMock(return_value={"0": {"available": True}})
         fake_service.get_current_or_cached_snapshot = AsyncMock(return_value=(snapshot, None))
         fake_service.get_slot_smart_summaries = AsyncMock(
@@ -2346,7 +2346,7 @@ class MainAppBoundaryTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200)
         fake_service.get_slot_smart_summaries.assert_not_awaited()
-        fake_service.cached_export_inventory.assert_called_once_with("front")
+        fake_service.cached_export_inventory.assert_awaited_once_with("front", view_inputs=False)
         self.assertEqual(json.loads(response.body)["unread_smart_bays"], 1)
 
     def test_snapshot_export_download_reuses_estimate_source_inputs_when_packaging_changes(self) -> None:
@@ -2367,7 +2367,7 @@ class MainAppBoundaryTests(unittest.TestCase):
             "bmc": {"host": "bmc206.route.invalid"},
         }
         fake_service.system.model_dump.return_value = source_config
-        fake_service.cached_export_inventory.return_value = (snapshot, None)
+        fake_service.cached_export_inventory = AsyncMock(return_value=(snapshot, None))
         fake_service.cached_export_smart = AsyncMock(return_value={"0": {"available": True}})
         fake_service.get_current_or_cached_snapshot = AsyncMock(return_value=(snapshot, None))
         fake_service.get_slot_smart_summaries = AsyncMock(
