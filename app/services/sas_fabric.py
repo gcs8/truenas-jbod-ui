@@ -23,7 +23,7 @@ from app.models.domain import (
     SlotView,
     slot_occupancy,
 )
-from app.services.core_expander_counters import KeptCounterRead
+from app.services.core_expander_counters import KeptCounterRead, ReadKey
 from app.services.parsers import (
     ParsedSSHData, bay_peer_devices, canonicalize_ssh_command, normalize_device_name, normalize_text, parse_camcontrol_devlist,
 )
@@ -193,7 +193,7 @@ class SasFabricBuildContext:
     # Kept counter readings by (unit, expander SAS address): decoded rows
     # with their UTC read time, shown until the expander is due for its next
     # read (#1088 review).
-    expander_counter_reads: Mapping[tuple[int, str], KeptCounterRead] | None = None
+    expander_counter_reads: Mapping[ReadKey, KeptCounterRead] | None = None
 
 
 class SasFabricBuilder(Protocol):
@@ -244,7 +244,7 @@ def _build_sas_fabric_context(
     command_failures: list[dict[str, Any]] | None = None,
     aliases: list[SasFabricAlias] | None = None,
     expander_counter_capability: str | None = None,
-    expander_counter_reads: Mapping[tuple[int, str], KeptCounterRead] | None = None,
+    expander_counter_reads: Mapping[ReadKey, KeptCounterRead] | None = None,
 ) -> SasFabricBuildContext:
     return SasFabricBuildContext(
         system=system,
@@ -290,7 +290,7 @@ def build_sas_fabric_snapshot(
     command_failures: list[dict[str, Any]] | None = None,
     aliases: list[SasFabricAlias] | None = None,
     expander_counter_capability: str | None = None,
-    expander_counter_reads: Mapping[tuple[int, str], KeptCounterRead] | None = None,
+    expander_counter_reads: Mapping[ReadKey, KeptCounterRead] | None = None,
 ) -> SasFabricSnapshot:
     if system.truenas.platform == "proxmox":
         return SasFabricSnapshot(available=False, system_id=system.id, system_label=system.label,
