@@ -834,13 +834,50 @@ test("layout work is counted and bounded: above the threshold the polish steps a
     assert.match(notice, /crossing gaps/);
     assert.match(notice, /order/);
     assert.match(notice, /every device and every line is drawn/i);
-    // The stated bound: 30 million counted steps at 4096 lines (one ordering
-    // pass and one routing pass; the full polish would count about 257 million).
-    assert.ok(model.work.total <= 30e6, `${hbas} HBAs: ${model.work.total} work units at 4096 lines`);
+    // One ordering pass and one routing pass, without scoring track pairs.
+    assert.ok(model.work.total <= 200 * lines.length, `${hbas} HBAs: ${model.work.total} work units at 4096 lines`);
     const html = T.renderTopology(model, {});
     assert.equal((html.match(/<polyline class="topo-link /g) || []).length, 4096);
   }
 });
+
+// Count rendered identities, not just rows that survived model construction.
+for (const [shape, devices] of [["tier-skipping", 508], ["tier-skipping", 2048], ["dense", 12], ["dense", 30], ["dense", 1024]]) {
+  test(`routing and markup budgets keep every device and line: ${shape} ${devices}`, () => {
+    const fabric = H.coreFabric();
+    const hbas = Array.from({ length: shape === "dense" ? 16 : 1 }, (_, i) => H.addController(fabric, `mpr${i}`));
+    if (shape === "tier-skipping") {
+      H.addExpander(fabric, "mpr0", 0xa0, 1, hbas[0].id);
+      for (let i = 0; i < devices; i++) {
+        const shelf = H.addEnclosure(fabric, "mpr0", i, `Shelf ${i}`, null);
+        fabric.links.push(H.link(hbas[0].id, shelf.id, "controller-enclosure"));
+      }
+    } else {
+      for (let i = 0; i < devices; i++) {
+        const chip = H.addExpander(fabric, "mpr0", 0xa000 + i, 1, null);
+        for (const hba of hbas) fabric.links.push(H.link(hba.id, chip.id, "controller-expander"));
+      }
+    }
+    const T = H.loadTopology();
+    const model = T.buildTopologyModel(fabric, { width: 1920 });
+    const n = fabric.links.length;
+    const fullyRouted = shape === "dense" && devices === 12;
+    // Small but tangled: keep normal routes, bound just the crossing markup.
+    // Large/busy gaps: no pairwise track scoring or repeated obstacle scans.
+    if (!fullyRouted) {
+      assert.ok(model.work.trackCosts <= n, `${model.work.trackCosts} track comparisons`);
+      assert.ok((model.work.corridorWork || 0) <= n, `${model.work.corridorWork} corridor steps`);
+    }
+    assert.ok(model.work.total <= (fullyRouted ? 2200000 : 200 * n), `${model.work.total} work units for ${n} lines`);
+    const html = T.renderTopology(model, {});
+    assert.ok(Buffer.byteLength(html) <= 12000 + 3000 * (n + devices), `${Buffer.byteLength(html)} bytes for ${n} lines`);
+    assert.match(html, /drawing was simplified/i);
+    if (fullyRouted) assert.match(html, /crossing gaps were omitted/);
+    assert.deepEqual([...html.matchAll(/data-topo-node="([^"]+)"/g)].map(m => m[1]).sort(), fabric.nodes.map(v => v.id).sort());
+    assert.deepEqual([...html.matchAll(/<polyline class="topo-link [^>]*data-topo-link="([^"]+)"/g)].map(m => m[1].replaceAll("&gt;", ">")).sort(), fabric.links.map(v => v.id).sort());
+    for (const line of model.links) assert.ok(line.points?.every(([x, y]) => Number.isFinite(y) && x >= 0 && x <= model.width), line.id);
+  });
+}
 
 // ---- crossings: the redrawn piece runs through the centre for every pattern ---
 
