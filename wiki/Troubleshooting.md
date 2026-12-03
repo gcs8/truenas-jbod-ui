@@ -352,7 +352,7 @@ Check whether:
 
 ## The history button is missing
 
-The UI reports “History is off (not listed in COMPOSE_PROFILES)” when the
+The UI reports `History is off (not listed in COMPOSE_PROFILES)` when the
 Compose service name is missing and `.env` does not select it. If you want
 history, add `history` to the list. If it is already listed, check the service:
 
