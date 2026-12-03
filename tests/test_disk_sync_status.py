@@ -244,7 +244,8 @@ class DiskSyncStatusTests(unittest.IsolatedAsyncioTestCase):
                      if getattr(route, "path", "") == "/api/systems/{system_id}/disk-inventory-sync"
                      and "POST" in getattr(route, "methods", set()))
         registry = SimpleNamespace(has_system=lambda _id: True, get_service=lambda _id: self.service)
-        with patch.object(routes, "get_inventory_registry", return_value=registry), patch.object(routes, "add_perf_metadata"):
+        with (patch.object(routes, "get_inventory_registry", return_value=registry), patch.object(routes, "add_perf_metadata"),
+              patch.object(self.service, "require_bootstrap_writes", return_value=None)):
             response = await route.endpoint(system_id="sync-contract", payload=DiskInventorySyncRequest(mode="full", confirm=True))
         body = json.loads(response.body)
         self.assertEqual(body["state"], "SUCCESS")

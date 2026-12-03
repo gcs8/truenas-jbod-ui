@@ -10,6 +10,8 @@ const helperText = fs.readFileSync(path.join(__dirname, "refresh_races.test.js")
 const helpers = vm.createContext({ assert });
 vm.runInContext(helperText.slice(helperText.indexOf("function functionSource("), helperText.indexOf("function loadFunction(")), helpers);
 function load(names, context) {
+  // These tests exercise scope and completion after grant admission.
+  context.ledBootstrapWriteReason = () => "";
   vm.createContext(context);
   vm.runInContext(names.map(name => helpers.functionSource(source, name)).join("\n"), context);
   return context;

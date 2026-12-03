@@ -235,6 +235,20 @@ commands; upgrading does not change a policy already installed on a host. Do
 not split these blocks into partial SMART and SES files or add command
 wildcards. Linux-like policies must pass `visudo -cf` before installation.
 
+The UI checks the bootstrap result before turning on a bay light over SSH/sudo
+or running TrueNAS disk inventory sync. Older
+installs, including hand-installed sudo rules, have no verified result. To
+enable the controls, rerun service-account bootstrap in Admin with **Allow
+identify lights and TrueNAS disk inventory sync** selected, then refresh
+inventory. Bootstrap each configured SSH target for the service account.
+Changing the SSH user or port requires a matching bootstrap result. This
+does not change the UI sign-in policy.
+TrueNAS API, UniFi NVR and BMC light controls use their existing backend checks,
+not this sudo receipt. If the TrueNAS API attempt fails, switching on the light
+via SSH fallback still requires a verified receipt. Turning a light off, including
+after a mapping save, does not require the receipt; the target, authorization,
+lease and backend checks still apply. Local mappings and aliases need no sudo grants.
+
 Anchored command regexes require sudo 1.9.10 or newer. On older hosts, enumerate
 exact per-device commands instead of replacing an argument regex with `*`.
 TrueNAS CORE stores its list through middleware, so inspect the generated

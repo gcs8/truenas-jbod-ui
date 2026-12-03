@@ -36,16 +36,18 @@ function load(names, overrides = {}) {
   return sandbox.api;
 }
 
-function detailHarness(storageSlot = null, snapshotMode = false) {
+function detailHarness(storageSlot = null, snapshotMode = false, grant) {
   const node = () => ({ classList: { add() {}, remove() {}, toggle() {} },
     innerHTML: "", querySelector() { return null; } });
   const grid = node();
+  const ledGroup = node();
+  const ledButtons = ["IDENTIFY", "CLEAR"].map(ledAction => ({dataset: {ledAction}}));
   const view = storageSlot ? { id: "synthetic-view", label: "Synthetic view" } : null;
-  const names = ["renderLiveSlotDetail", "renderDetail", "kvRow", "kvRowIfMeaningful", "isEmptyBay"];
+  const names = ["bootstrapWriteReason", "ledBootstrapWriteReason", "renderLiveSlotDetail", "renderDetail", "kvRow", "kvRowIfMeaningful", "isEmptyBay"];
   const api = load(names, {
-    state: { snapshotMode, selectedSlot: 0, history: { panelOpen: false } },
-    detailEmpty: node(), detailContent: node(), detailSecondary: node(), detailLedControls: node(),
-    detailSlotTitle: node(), detailStatePill: node(), detailKvGrid: grid, ledButtons: [],
+    state: { snapshotMode, snapshot: { selected_system_id: "a", capabilities: { write_rules_installed: grant } }, selectedSystemId: "a", selectedSlot: 0, history: { panelOpen: false } },
+    detailEmpty: node(), detailContent: node(), detailSecondary: node(), detailLedControls: ledGroup,
+    detailSlotTitle: node(), detailStatePill: node(), detailKvGrid: grid, ledButtons,
     mappingEmpty: node(), mappingForm: node(),
     getSelectedStorageViewRuntime: () => view,
     getSelectedStorageViewRuntimeSlot: () => storageSlot,
@@ -53,8 +55,22 @@ function detailHarness(storageSlot = null, snapshotMode = false) {
     getSlotById: () => unknown,
     currentPlatform: () => "core",
   });
-  return { api, grid };
+  return { api, grid, ledGroup, ledButtons };
 }
+
+test("only sudo locate-on controls require the bootstrap grant", () => {
+  for (const grant of [undefined, { status: "unavailable", summary: "Read-only. Rerun bootstrap." }, { status: "available" }]) {
+    for (const backend of ["ssh", "scale_sg_ses", "quantastor_sg_ses", "api", "unifi_fault", "supermicro_bmc"]) {
+      const { api, ledGroup, ledButtons: [on, off] } = detailHarness(null, false, grant);
+      api.renderLiveSlotDetail({ ...unknown, led_supported: true, led_backend: backend });
+      const needsGrant = ["ssh", "scale_sg_ses", "quantastor_sg_ses"].includes(backend);
+      assert.ok(!ledGroup.disabled, "the fieldset must not block off-only cleanup");
+      assert.equal(off.disabled, false);
+      assert.equal(on.disabled, needsGrant && grant?.status !== "available");
+      if (on.disabled) assert.match(on.title, /bootstrap/i);
+    }
+  }
+});
 
 function row(html, label) {
   return html.match(new RegExp(`<div class="kv-label">${label}</div>\\s*<div class="kv-value"[^>]*>([^<]*)`))?.[1];

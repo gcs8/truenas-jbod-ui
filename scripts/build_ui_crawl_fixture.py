@@ -24,7 +24,7 @@ from markupsafe import Markup  # noqa: E402
 
 from app import __version__  # noqa: E402
 from app.config import Settings  # noqa: E402
-from app.models.domain import InventorySnapshot  # noqa: E402
+from app.models.domain import InventorySnapshot, PlatformCapability  # noqa: E402
 from app.services.public_demo_fixture import (  # noqa: E402
     PublicDemoHistoryBackend,
     build_public_demo_html,
@@ -65,7 +65,12 @@ def live_snapshot(bundle, *, platform: str | None = None, ssh: bool = False):
         slot.model_copy(update={"led_supported": True, "mapping_revision": f"synthetic-{slot.slot}", "mapping_clear_revision": f"synthetic-{slot.slot}"})
         for slot in snapshot.slots
     ]
-    update = {"slots": slots}
+    update = {"slots": slots, "capabilities": {
+        **snapshot.capabilities,
+        "write_rules_installed": PlatformCapability(
+            label="Appliance writes", status="available", summary="Synthetic opted-in host."
+        ),
+    }}
     if platform:
         update["selected_system_platform"] = platform
     if ssh:
