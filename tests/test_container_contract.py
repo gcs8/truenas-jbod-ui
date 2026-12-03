@@ -1366,6 +1366,50 @@ class ContainerResourceContractTests(unittest.TestCase):
         self.assertIn("segment directory uses exact mode `0750`", backup_guide)
         self.assertIn("segments and `catalog.json` use exact mode `0640`", backup_guide)
 
+    def _compose_for_service_render(self) -> list[str]:
+        binary = os.environ.get("COMPOSE_BINARY") or shutil.which("docker-compose")
+        if binary:
+            return [binary]
+        if shutil.which("docker"):
+            return ["docker", "compose"]
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            self.fail("CI must render the Compose service sets")
+        self.skipTest("Docker Compose unavailable")
+
+    def test_all_service_shutdown_commands_include_services_started_by_name(self) -> None:
+        # Extract the actual standalone shell commands and inline code spans, not
+        # explanatory prose. Never execute down: render its selected model instead.
+        guides = ("wiki/Quick-Start.md", "wiki/Troubleshooting.md", "wiki/Docker-and-GHCR-Deployment.md",
+                  "wiki/Backup-Restore-and-Debug-Bundles.md", "wiki/History-Maintenance-and-Recovery.md",
+                  "wiki/Upgrading.md", "docs/SEGMENTED_HISTORY_V2.md", "scripts/README.md")
+        commands = set()
+        for guide in guides:
+            text = (REPO_ROOT / guide).read_text(encoding="utf-8")
+            snippets = re.findall(r"`([^`\n]+)`", text) + text.splitlines()
+            shutdowns = {s.strip() for s in snippets if re.fullmatch(
+                r"(?:COMPOSE_PROFILES=\S+ )?docker compose (?:[^`]* )?(?:down|stop)(?: [^`]+)?", s.strip())}
+            shutdowns.discard("docker compose stop enclosure-history")  # Deliberate single-service operation.
+            self.assertTrue(shutdowns, guide)
+            commands.update(shutdowns)
+        compose = self._compose_for_service_render()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            shutil.copyfile(REPO_ROOT / "docker-compose.yml", root / "compose.yaml")
+            shutil.copyfile(REPO_ROOT / "docker-compose.secrets.yml", root / "docker-compose.secrets.yml")
+            expected = yaml.safe_load((root / "compose.yaml").read_text())["services"]
+            for command in commands:
+                argv = shlex.split(command)
+                start = argv.index("docker")
+                assignments = dict(token.split("=", 1) for token in argv[:start])
+                for saved in ("", "history"):
+                    with self.subTest(command=command, saved=saved):
+                        (root / ".env").write_text(f"COMPOSE_PROFILES={saved}\n", encoding="utf-8")
+                        self.assertEqual(argv[-1], "down")  # No --volumes or service restriction.
+                        result = subprocess.run(compose + argv[start + 2:-1] + ["config", "--services"], cwd=root, text=True,
+                                                env={"PATH": os.environ["PATH"], "HOME": directory, **assignments},
+                                                capture_output=True, timeout=30, check=True)
+                        self.assertCountEqual(result.stdout.splitlines(), expected)
+
     def test_env_example_selects_exactly_the_documented_compose_services(self) -> None:
         from itertools import combinations
 
@@ -1375,24 +1419,24 @@ class ContainerResourceContractTests(unittest.TestCase):
         profiles = ("history", "admin", "backup", "backup-scheduler")
         for profile in profiles:
             self.assertIn(f"#   {profile} ", example)
-        binary = os.environ.get("COMPOSE_BINARY") or shutil.which("docker-compose")
-        compose = [binary] if binary else ["docker", "compose"]
-        if not binary and not shutil.which("docker"):
-            if os.environ.get("GITHUB_ACTIONS") == "true":
-                self.fail("CI must render the Compose service sets")
-            self.skipTest("Docker Compose unavailable")
+        compose = self._compose_for_service_render()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             shutil.copyfile(REPO_ROOT / "docker-compose.yml", root / "compose.yaml")
+            # Verbatim copy, then explicit assignments (including empty), then shell overrides.
+            cases: list[tuple[str, dict[str, str], tuple[str, ...]]] = [(example, {}, ())]
             for size in range(len(profiles) + 1):
                 for selected in combinations(profiles, size):
-                    with self.subTest(profiles=selected):
-                        contents = example.replace(setting, "COMPOSE_PROFILES=" + ",".join(selected)) if selected else example
-                        (root / ".env").write_text(contents, encoding="utf-8")
-                        result = subprocess.run(compose + ["config", "--services"], cwd=root, capture_output=True,
-                                                text=True, timeout=30, env={"PATH": os.environ["PATH"], "HOME": directory})
-                        self.assertEqual(result.returncode, 0, result.stderr)
-                        self.assertCountEqual(result.stdout.splitlines(), ["enclosure-ui", *(f"enclosure-{p}" for p in selected)])
+                    cases.append((example.replace(setting, "COMPOSE_PROFILES=" + ",".join(selected)), {}, selected))
+            for saved in ("", "history"):
+                cases.append((example.replace(setting, f"COMPOSE_PROFILES={saved}"), {"COMPOSE_PROFILES": "admin"}, ("admin",)))
+            for contents, shell, selected in cases:
+                with self.subTest(profiles=selected, shell=shell, verbatim=contents == example):
+                    (root / ".env").write_text(contents, encoding="utf-8")
+                    result = subprocess.run(compose + ["config", "--services"], cwd=root, capture_output=True,
+                                            text=True, timeout=30, env={"PATH": os.environ["PATH"], "HOME": directory, **shell})
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertCountEqual(result.stdout.splitlines(), ["enclosure-ui", *(f"enclosure-{p}" for p in selected)])
 
     def test_real_compose_merge_preserves_backup_group_and_runtime_identity(self) -> None:
         # Config rendering is daemon-free. Never load operator .env/config or start services.

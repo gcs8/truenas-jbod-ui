@@ -60,7 +60,8 @@ docker compose up -d
 ```
 
 This first-install example pairs the v0.24.0 Compose file and image. Later
-image-only updates preserve the existing compatible Compose file.
+image-only updates preserve the existing compatible Compose file. For immutable
+pins, fetch Compose at the image's source commit and use its registry digest.
 
 Open:
 
@@ -157,9 +158,15 @@ This compatibility path applies only to the top-level single-system process
 variables. It does not externalize saved multi-system or BMC credentials from
 `config/config.yaml`. Keep that file and admin-generated backups protected.
 
-To roll back, stop the stack, omit `docker-compose.secrets.yml`, restore the
-matching direct values in `.env`, confirm `chmod 600 .env`, and recreate the
-same profiles. The base Compose file is unchanged by the overlay.
+To roll back, stop the project with its secrets overlay still selected:
+
+```bash
+COMPOSE_PROFILES='*' docker compose -f compose.yaml -f docker-compose.secrets.yml down
+```
+
+Then omit `docker-compose.secrets.yml`, restore the matching direct values in
+`.env`, confirm `chmod 600 .env`, and recreate your usual services. The base
+Compose file is unchanged by the overlay.
 
 ## What stays on your host
 
@@ -222,11 +229,10 @@ part of a routine upgrade.
 Rolling back is the update procedure with the previous pin. Record the tag or
 digest you are on before every update: `docker compose images`.
 
-1. Stop the stack: `docker compose down` with the same ordered `-f` files and
-   profiles you start it with.
+1. Stop the stack: `COMPOSE_PROFILES='*' docker compose down` with the same project name and ordered `-f` files you start it with.
 2. Set `JBOD_UI_IMAGE` in `.env` back to the recorded tag or digest.
 3. `docker compose pull` and `docker compose up -d`, again with the same files
-   and profiles.
+   and your normal `.env` profile selection.
 4. Check `docker compose ps` and each enabled service's `/healthz`.
 
 Keep the Compose files, configuration, origins, and bind addresses you were
@@ -236,7 +242,7 @@ Durable data is not rolled back with the image. Configuration and mappings
 under `./config` and `./data`, and the history database under `./history`, stay
 as the newer version left them; a newer on-disk history schema is not reverted
 by starting an older image. If the older release cannot open the newer
-database, stop the stack and restore the history database from a scheduled
+database, stop the stack as in step 1 and restore the history database from a scheduled
 backup as described in
 [[Backup, Restore, and Debug Bundles|Backup-Restore-and-Debug-Bundles]] before
 starting it again. Ownership and modes applied to bind mounts by a hardening

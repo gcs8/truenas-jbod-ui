@@ -31,6 +31,9 @@ curl -fsSL \
   https://raw.githubusercontent.com/gcs8/truenas-jbod-ui/v0.24.0/docker-compose.yml
 ```
 
+For immutable pins, fetch the Compose file at the image's source commit and set
+`JBOD_UI_IMAGE` to its registry digest instead of the release tag.
+
 ## 3. Add your TrueNAS connection
 
 Create `.env` with the URL and API key for your system:
@@ -108,7 +111,8 @@ docker compose pull
 docker compose up -d
 ```
 
-To preview the selected services without starting anything, run `docker compose config --services`.
+A shell `COMPOSE_PROFILES` setting takes precedence over `.env`. Run `unset COMPOSE_PROFILES`
+to use the file, then `docker compose config --services` to check the selection.
 History listens on `127.0.0.1:8081` by default. Future updates use the same `.env`.
 
 ## Optional admin UI
@@ -161,15 +165,18 @@ Review release compatibility notes and keep a verified backup before updating.
 
 ## Stop or remove the containers
 
-Keep `COMPOSE_PROFILES` in `.env` until after shutdown so Compose includes all
-selected services. To turn off just one, stop it first (for example,
+To turn off just one component, stop it first (for example,
 `docker compose stop enclosure-history`), then remove its name from the list.
 Editing the list alone does not stop a running container.
 
-Stop the app without deleting its saved files:
+To stop the whole project, run the command below from the deployment folder
+with the same project name and Compose files used at startup. The wildcard
+includes services started by name, such as a one-time admin session, even if
+`.env` does not list them. It applies only to this command. It removes the
+project's service containers without deleting saved data:
 
 ```bash
-docker compose down
+COMPOSE_PROFILES='*' docker compose down
 ```
 
 Remove the app folder only when you also want to delete its configuration,

@@ -185,7 +185,7 @@ A deployment with a `0600` catalog or segments needs one bounded permission repa
 before adopting a separate backup UID. This is explicit non-root setup, not a
 requirement for root-owned state with the root-compatible base and root backup.
 
-1. Run `docker compose down`.
+1. Run `COMPOSE_PROFILES='*' docker compose down`.
 2. Verify that the history root, `history.db`, `segments/catalog.json`, and cataloged `segment-*.sqlite3` paths point to the intended directories and regular files.
 3. Set the history root owner to `APP_UID:APP_GID` and mode `0770`.
 4. Set the writable `history.db` owner and group to the same identity and mode `0660`.

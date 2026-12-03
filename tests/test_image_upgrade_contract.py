@@ -2772,7 +2772,7 @@ class UpgradeScenarioContractTests(unittest.TestCase):
         section = guide.split("## A non-root container gets permission denied", 1)[1].split("\n## ", 1)[0]
         block = section.split("```bash\n", 1)[1].split("```", 1)[0].splitlines()
         # The documented block is: down, the preparation, then up with the overlay.
-        self.assertEqual(block[0], "docker compose down")
+        self.assertEqual(block[0], "COMPOSE_PROFILES='*' docker compose down")
         self.assertEqual(block[-1], "docker compose -f docker-compose.yml -f docker-compose.nonroot.yml up -d")
         self.assertEqual(tuple(block[1:-1]), smoke.HARDENED_OWNERSHIP_PREP)
         self.assertEqual(smoke.HARDENED_FILES, ("docker-compose.yml", "docker-compose.nonroot.yml"))

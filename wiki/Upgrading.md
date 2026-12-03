@@ -25,7 +25,8 @@ Either:
 - if you run the backup scheduler, open **Backups** in the admin UI, press
   **Back up now** on the full backup, then **Keep** on the new copy so cleanup
   never deletes it; or
-- stop the stack and copy `config`, `data` and `history`.
+- stop the stack with `COMPOSE_PROFILES='*' docker compose down` using your usual Compose files.
+  Stop any other writers before copying `config`, `data` and `history`.
 
 Also keep your `.env` and every Compose file you start the stack with. The
 history service's own daily copy under `./history/backups` can be up to a day

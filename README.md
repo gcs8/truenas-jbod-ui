@@ -82,15 +82,15 @@ the controls available in that service. Do not publish the ports directly to
 the Internet. Browser mutations must come from the same origin automatically.
 Built-in authentication and explicit public-origin settings are optional.
 
-For a slower walkthrough with health checks and troubleshooting, use the
-[Quick Start guide](wiki/Quick-Start.md).
+See [Quick Start](wiki/Quick-Start.md) for health checks and troubleshooting.
+For immutable pins, fetch Compose by source commit and use the matching image digest.
 
 ## Update
 
 Change `JBOD_UI_IMAGE` in the existing `.env` to the target release tag or
 immutable digest, then run `docker compose pull` and `docker compose up -d`.
 Keep your existing Compose files, including the same ordered `-f` overlays.
-Compose reads the optional components from `COMPOSE_PROFILES` in `.env`.
+Compose reads `COMPOSE_PROFILES` from `.env` unless the shell sets it.
 
 See the [update and rollback steps](wiki/Quick-Start.md#update). Optional
 hardening is separate from an image update; retain any hardening already chosen.

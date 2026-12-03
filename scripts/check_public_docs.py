@@ -28,6 +28,7 @@ COPY_SOURCE_PATTERN = re.compile(r"(?:^|\n)\s*cp\s+(?P<path>[^\s'\"]+)", re.MULT
 COMPOSE_FILE_PATTERN = re.compile(r"docker\s+compose\s+-f\s+(?P<path>[^\s'\"]+)")
 DOCUMENT_PATHS = (Path("README.md"), *tuple(sorted(Path("wiki").glob("*.md"))))
 PROCEDURAL_ENV_KEYS = {
+    "COMPOSE_PROFILES",  # Compose CLI selection; commented out in the shipped .env.example.
     "PATH",
     "PYTHONPATH",
     "PYTHONHASHSEED",
