@@ -123,6 +123,17 @@ The raw Uvicorn access log is disabled to avoid duplicate records with unnormali
 
 For an unhandled exception, the service writes an `http_request_error` record at `ERROR` immediately before the completion record. This error record contains the stack trace and the same request ID as the `500` response. The completion record remains free of stack traces.
 
+## Inventory refresh waits
+
+Pressing Refresh while a background refresh is running uses its result, even if the appliance read started before the press. Refresh allows the longer of five seconds and the worker's remaining time, but never more than 300 seconds from the first join. This does not extend the worker's publication deadline.
+
+Check `truenas_jbod_ui_inventory_background_snapshot_refreshes_total` alongside the main UI log:
+
+- `outcome="busy", reason="wait-timeout"`: the snapshot worker stopped waiting for a shared source read. The log says `Background snapshot refresh failed (reason=wait-timeout)`. This is not proof of an appliance outage.
+- `outcome="source-unavailable", reason="source-refresh-failed"`: the source worker finished without a bundle. Check the source refresh log for the failure.
+
+History classifies the HTTP response, not these worker labels. An inventory 503 with an integer `Retry-After` remains `source_busy`, including when the joined refresh failed or produced no snapshot. History retries once when the delay is at most five seconds. A timeout waiting for the main UI itself is `source_timeout`.
+
 ## History collection failures
 
 When a background history collection pass fails, the history sidecar logs `History collection pass failed` with `event=history_collection_failed` and these fields:

@@ -10496,7 +10496,7 @@ class HistoryStartupProgressTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(frame["status"]["last_error_kind"], kind)
                 if kind == "source_busy":
                     self.assertEqual(frame["status"]["last_error_summary"],
-                                     "The main UI is busy refreshing inventory. (HTTP 503)")
+                                     "Inventory is temporarily unavailable from the main UI. (HTTP 503)")
                 self.assertEqual(frame["status"]["background_consecutive_failures"], 1)
                 self.assertIsNone(frame["status"]["last_success_at"])
                 self.assertEqual(frame["counts"], self.before_counts)
