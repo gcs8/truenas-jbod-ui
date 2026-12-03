@@ -233,7 +233,7 @@ function segmentsOf(links) {
     return { horizontals, verticals, others };
   }
 
-function meetingPairs(segments, work) {
+function* meetingPairs(segments, work) {
     const events = [];
     for (const segment of segments.verticals) {
       const [top, bottom] = [Math.min(segment.a[1], segment.b[1]), Math.max(segment.a[1], segment.b[1])];
@@ -243,7 +243,6 @@ function meetingPairs(segments, work) {
     events.sort((left, right) => left.y - right.y || left.kind - right.kind);
     tick(work, "crossingWork", events.length * Math.max(1, Math.ceil(Math.log2(events.length + 1))));
     const active = [];
-    const pairs = [];
     const xOf = (segment) => segment.a[0];
     for (const event of events) {
       const { segment } = event;
@@ -260,11 +259,10 @@ function meetingPairs(segments, work) {
         const [left, right] = [Math.min(segment.a[0], segment.b[0]), Math.max(segment.a[0], segment.b[0])];
         for (let index = lowerBound(active, left, xOf); index < active.length && xOf(active[index]) <= right; index += 1) {
           tick(work, "crossingWork");
-          if (active[index].link !== segment.link) pairs.push([segment, active[index]]);
+          if (active[index].link !== segment.link) yield [segment, active[index]];
         }
       }
     }
-    return pairs;
   }
 
 function countCrossings(links, work) {
@@ -288,15 +286,21 @@ function countCrossings(links, work) {
     return count;
   }
 
+const MAX_CROSSING_MARKS = 512;
+
 function crossingMarks(links, work) {
     const marks = [];
-    const pairs = meetingPairs(segmentsOf(links), work).sort(([h1, v1], [h2, v2]) => h1.order - h2.order || v1.order - v2.order);
-    for (const [{ link: under, a, b }, { link: over, a: c, b: d }] of pairs) {
+    for (const [horizontal, vertical] of meetingPairs(segmentsOf(links), work)) {
+      const { link: under, a, b } = horizontal;
+      const { link: over, a: c, b: d } = vertical;
       const [left, right] = [Math.min(a[0], b[0]), Math.max(a[0], b[0])];
       const [top, bottom] = [Math.min(c[1], d[1]), Math.max(c[1], d[1])];
-      if (c[0] > left + 1 && c[0] < right - 1 && a[1] > top + 1 && a[1] < bottom - 1) marks.push({ x: c[0], y: a[1], over: over.id, under: under.id });
+      if (c[0] > left + 1 && c[0] < right - 1 && a[1] > top + 1 && a[1] < bottom - 1) {
+        if (marks.length === MAX_CROSSING_MARKS) return null;
+        marks.push({ x: c[0], y: a[1], over: over.id, under: under.id, h: horizontal.order, v: vertical.order });
+      }
     }
-    return marks;
+    return marks.sort((a, b) => a.h - b.h || a.v - b.v).map(({ h, v, ...mark }) => mark);
   }
 
 function orderCandidates(rows, links, rowIndex, work, sweeps = 8) {
@@ -453,6 +457,22 @@ function routeLinks(model, rows, links, rowIndex, width) {
     const straight = Boolean(model.physical?.stacked);
     const drops = new Map();
     rows.forEach((row, r) => {
+      if (model.simplified) {
+        // Each arrival owns a slice of the child edge, wide enough for its
+        // label (the incoming widths were reserved when sizing the child).
+        for (const item of row.items) {
+          const into = arrivals.get(item.id) || [];
+          const needed = into.reduce((sum, link) => sum + linkWidth(link) + 12, 0);
+          let left = centreOf(item) - needed / 2;
+          for (const link of into) {
+            const slice = linkWidth(link) + 12;
+            drops.set(link, left + slice / 2);
+            left += slice;
+          }
+          tick(work, "dropWork", 1 + 2 * into.length);
+        }
+        return;
+      }
       const exitXs = exitsInto[r];
       // The drops placed so far in this gap, sorted by x, and the widest half label.
       const taken = [];
@@ -535,7 +555,7 @@ function routeLinks(model, rows, links, rowIndex, width) {
     rows.forEach((row, r) => {
       row.band = null;
       if (!row.bandLines) return;
-      const avoid = spans
+      const avoid = model.simplified ? [] : spans
         .filter((span) => (span.skip && span.from < r && span.to > r) || (span.up && span.from < r))
         .flatMap((span) => (span.up ? [width - context.MARGIN - 4] : [exits.get(span.link), drops.get(span.link)]));
       const fits = (x) => x + row.bandW <= width - context.MARGIN && avoid.every((v) => v < x - 16 || v > x + row.bandW + 16);
@@ -546,14 +566,25 @@ function routeLinks(model, rows, links, rowIndex, width) {
     // Corridors for links that skip rows: a free x through every row and label
     // band in between, 10 px from every other vertical there.
     const corridors = [];
+    // Outside all boxes, bands and drop labels. One new lane per skipped
+    // tier link needs no search and never hides a device behind its route.
+    let outer = width + (model.simplified ? links.reduce((w, link) => Math.max(w, linkWidth(link) / 2), 0) : 0);
+    let usedOuter = false;
     const dropsInto = rows.map(() => []);
     for (const link of links) dropsInto[rowIndex.get(link.target)]?.push(drops.get(link));
     const verticalsIn = (r) => [...(exitsInto[r] || []), ...(dropsInto[r] || [])];
     for (const span of spans) {
       if (!span.skip && !span.up) continue;
+      if (model.simplified) {
+        outer += context.TRACK;
+        span.corridor = outer;
+        usedOuter = true;
+        tick(work, "corridorWork");
+        continue;
+      }
       const exit = exits.get(span.link);
       const drop = drops.get(span.link);
-      const top = span.up ? span.from + 1 : span.from + 1;
+      const top = span.from + 1;
       const bottom = span.up ? rows.length : span.to;
       const blocked = [];
       for (let r = top; r < bottom; r += 1) {
@@ -577,13 +608,22 @@ function routeLinks(model, rows, links, rowIndex, width) {
       };
       // Straight down under the drop or the exit when that is free: one bend fewer.
       let x = span.up ? null : [drop, exit].find(free) ?? null;
-      for (let step = 0; step <= width && x === null; step += 2) {
-        for (const candidate of [target - step, target + step]) {
-          if (free(candidate)) {
-            x = candidate;
-            break;
-          }
+      // Visit each free interval once, not every two pixels across a shelf.
+      if (x === null) {
+        let left = context.LEFT + 4;
+        const right = width - 4;
+        const consider = (end) => {
+          if (left > end) return;
+          const candidate = Math.min(end, Math.max(left, target));
+          if (x === null || Math.abs(candidate - target) < Math.abs(x - target)) x = candidate;
+        };
+        tick(work, "corridorWork", blocked.length * (1 + Math.ceil(Math.log2(blocked.length + 1))));
+        for (const [start, end] of blocked.sort((a, b) => a[0] - b[0])) {
+          consider(Math.min(start, right));
+          left = Math.max(left, end);
+          if (left > right) break;
         }
+        consider(right);
       }
       span.corridor = x === null ? width - 4 : x;
       corridors.push({ x: span.corridor, top, bottom });
@@ -592,6 +632,11 @@ function routeLinks(model, rows, links, rowIndex, width) {
     rows.forEach((row, r) => {
       const gap = gaps[r];
       if (!gap.horizontals.length) return;
+      if (model.simplified) {
+        gap.horizontals.forEach(({ span, part }, i) => { span[part] = gap.trackTop + i * context.TRACK; });
+        tick(work, "trackWork", gap.horizontals.length);
+        return;
+      }
       const ends = gap.horizontals.map((piece) => {
         const { span, part } = piece;
         const into = part === "first" ? exits.get(span.link) : span.corridor;
@@ -651,6 +696,7 @@ function routeLinks(model, rows, links, rowIndex, width) {
       const h = linkHeight(link);
       link.labelBox = { x: drop - w / 2, y: child.y - context.LABEL_CLEAR - h, w, h };
     }
+    if (usedOuter) model.width = outer + context.MARGIN;
     return height;
   }
 
@@ -1171,11 +1217,19 @@ function layoutModel(model, options = {}) {
     // The order that keeps every parent over its children wins; then the one
     // with the fewest crossings; then the shortest sideways runs.
     const byId = new Map(rows.flatMap((row) => row.items.map((item) => [item.id, item])));
-    // A drawing with more lines than SIMPLIFY_ABOVE skips the polish: one
-    // ordering pass instead of the candidate-order search, and no crossing
-    // gaps. Every device and every line is still drawn, and the page says so.
-    const lines = links.filter((link) => !link.bundle).length;
-    model.simplified = lines > context.SIMPLIFY_ABOVE;
+    // Count bundle lines as well. Even below the drawing-wide limit, one
+    // crowded gap can account for almost all the pairwise track comparisons.
+    const lines = links.length;
+    const tracksPerGap = new Map();
+    const addTrack = (gap) => tracksPerGap.set(gap, (tracksPerGap.get(gap) || 0) + 1);
+    for (const link of links) {
+      const from = rowIndex.get(link.source);
+      const to = rowIndex.get(link.target);
+      if (from === undefined || to === undefined) continue;
+      addTrack(from + 1);
+      if (to !== from + 1) addTrack(to);
+    }
+    model.simplified = lines > context.SIMPLIFY_ABOVE || [...tracksPerGap.values()].some((n) => n > context.SIMPLIFY_ABOVE / 2);
     // The order drawn last time for this scope is tried first and kept on a
     // tie, so expanding a shelf does not reorder the drawing under the operator.
     // Its ranks are read once per tier.
@@ -1247,11 +1301,16 @@ function layoutModel(model, options = {}) {
     if (model.simplified) {
       model.crossings = null;
       model.crossingMarks = [];
-      model.notices.push(`The drawing was simplified because of its size (${lines} lines, more than ${context.SIMPLIFY_ABOVE}): every device and every line is drawn, `
-        + "but two steps were skipped: the search for the row order with the fewest crossings (the rows keep one ordering pass) and the crossing gaps.");
+      model.notices.push(`The drawing was simplified because of its size (${lines} lines): every device and every line is drawn, `
+        + "with one row order, simpler routes and no crossing gaps.");
     } else {
       model.crossings = countCrossings(links, model.work);
       model.crossingMarks = crossingMarks(links, model.work);
+      if (!model.crossingMarks) {
+        model.simplified = true;
+        model.crossingMarks = [];
+        model.notices.push(`The drawing was simplified: all ${model.crossings} crossing gaps were omitted. Every device and every line is drawn.`);
+      }
     }
     model.bands = [];
     model.tiers.forEach((tier, index) => {
