@@ -25,7 +25,7 @@ from history_service.segment_catalog import (
 )
 from history_service.hot_summary_counts import SUMMARY_TABLE_KEYS, HotSystemSummaryCounts, sqlite_order
 from history_service.operation_bounds import validate_store_scope_request
-from history_service.metric_observations import apply_observations
+from history_service.metric_observations import apply_observations, has_observation_column
 from history_service.segment_sealer import HISTORY_TABLE_TIMESTAMPS
 
 MAX_SEGMENTS_PER_QUERY = 32
@@ -1421,13 +1421,11 @@ class SegmentedHistoryReader:
         observations = {}
         for path in (self.hot_path, *reversed(self._selected_segment_paths(since=since))):
             with self._query_connection(path) as connection:
-                if path == self.hot_path and metric_limits:
-                    columns = {row[1] for row in connection.execute("PRAGMA table_info(slot_state_current)").fetchall()}
-                    if "metric_observations_json" in columns:
-                        observations.update(connection.execute(
-                            "SELECT slot, metric_observations_json FROM slot_state_current "
-                            f"WHERE {' AND '.join(where_clauses)} AND metric_observations_json != '{{}}'", parameters,
-                        ).fetchall())
+                if path == self.hot_path and metric_limits and has_observation_column(connection):
+                    observations.update(connection.execute(
+                        "SELECT slot, metric_observations_json FROM slot_state_current "
+                        f"WHERE {' AND '.join(where_clauses)} AND metric_observations_json != '{{}}'", parameters,
+                    ).fetchall())
                 if not requested_slots:
                     rows = connection.execute(
                         """

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import sqlite3
 from typing import Any
 
 from history_service.domain import MetricSample, SlotStateRecord
@@ -11,6 +12,33 @@ from history_service.domain import MetricSample, SlotStateRecord
 # A century of continuous operation is a generous ceiling for a physical disk.
 MAX_POWER_ON_HOURS = 876_600
 STATES = ("absent", "refused", "invalid", "unavailable")
+
+
+# Keep the base schema and release-era slot upserts unchanged. The trigger also
+# runs for older binaries: replacing a disk must never inherit its predecessor's markers.
+DISK_IDENTITY_FIELDS = ("present", "serial", "model", "gptid", "logical_unit_id", "disk_identity_key")
+
+
+def has_observation_column(connection: sqlite3.Connection) -> bool:
+    return any(row[1] == "metric_observations_json"
+               for row in connection.execute("PRAGMA table_info(slot_state_current)").fetchall())
+
+
+def prepare_observation_write(connection: sqlite3.Connection) -> None:
+    # SQLite DDL doesn't begin a transaction implicitly. Serialize the first
+    # writers and roll back the schema along with a failed observation batch.
+    connection.execute("BEGIN IMMEDIATE")
+    if not has_observation_column(connection):
+        connection.execute("ALTER TABLE slot_state_current ADD COLUMN metric_observations_json TEXT NOT NULL DEFAULT '{}'")
+    changed = " OR ".join(f"OLD.{name} IS NOT NEW.{name}" for name in DISK_IDENTITY_FIELDS)
+    connection.execute(f"""
+        CREATE TRIGGER IF NOT EXISTS clear_replaced_disk_observations
+        AFTER UPDATE OF {', '.join(DISK_IDENTITY_FIELDS)} ON slot_state_current
+        WHEN NEW.metric_observations_json != '{{}}' AND ({changed})
+        BEGIN
+            UPDATE slot_state_current SET metric_observations_json = '{{}}' WHERE rowid = NEW.rowid;
+        END
+    """)
 
 
 def valid_lifetime(value: Any) -> bool:

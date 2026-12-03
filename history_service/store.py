@@ -29,7 +29,7 @@ from history_service.hot_summary_counts import (
     sqlite_order,
 )
 from history_service.operation_bounds import validate_store_scope_request
-from history_service.metric_observations import apply_observations
+from history_service.metric_observations import apply_observations, has_observation_column, prepare_observation_write
 from history_service.segment_catalog import (
     MIGRATION_PENDING_MARKER,
     activation_pending_path,
@@ -421,7 +421,6 @@ SLOT_STATE_COLUMNS: tuple[tuple[str, str, bool], ...] = (
     ("multipath_passive_controllers", "TEXT", True),
     ("multipath_failed_controllers", "TEXT", True),
     ("last_seen_at", "TEXT NOT NULL", False),
-    ("metric_observations_json", "TEXT NOT NULL DEFAULT '{}'", True),
 )
 SLOT_STATE_COLUMN_NAMES = tuple(
     name for name, _definition, _optional in SLOT_STATE_COLUMNS
@@ -459,21 +458,27 @@ SLOT_STATE_UPSERT_SQL = f"""
 {_SLOT_STATE_UPSERT_UPDATE_SQL}
             """
 
-_SLOT_STATE_ADOPTION_COLUMNS_SQL = ",\n".join(
-    f"                        {name}" for name in SLOT_STATE_COLUMN_NAMES
-)
-_SLOT_STATE_ADOPTION_PROJECTION_SQL = ",\n".join(
-    f"                        {projection}" for projection in SLOT_STATE_ADOPTION_PROJECTION
-)
-SLOT_STATE_ADOPTION_SQL = f"""
+
+def _slot_state_adoption_sql(*extra_columns: str) -> str:
+    columns = ",\n".join(
+        f"                        {name}" for name in (*SLOT_STATE_COLUMN_NAMES, *extra_columns)
+    )
+    projection = ",\n".join(
+        f"                        {name}" for name in (*SLOT_STATE_ADOPTION_PROJECTION, *extra_columns)
+    )
+    return f"""
                     INSERT OR IGNORE INTO slot_state_current (
-{_SLOT_STATE_ADOPTION_COLUMNS_SQL}
+{columns}
                     )
                     SELECT
-{_SLOT_STATE_ADOPTION_PROJECTION_SQL}
+{projection}
                     FROM slot_state_current
                     WHERE system_id = ?
                     """
+
+
+SLOT_STATE_ADOPTION_SQL = _slot_state_adoption_sql()
+SLOT_STATE_ADOPTION_WITH_MARKERS_SQL = _slot_state_adoption_sql("metric_observations_json")
 
 
 def _slot_state_record_values(record: SlotStateRecord, observed_at: str) -> tuple[Any, ...]:
@@ -3343,6 +3348,8 @@ class HistoryStore:
             return
 
         def apply(connection: sqlite3.Connection) -> None:
+            if observation_updates:
+                prepare_observation_write(connection)
             connection.executemany(
                 """
                 INSERT INTO metric_samples (
@@ -4344,12 +4351,17 @@ class HistoryStore:
             if metric_limits:
                 rollup_where.append(f"metric_name IN ({', '.join('?' for _ in metric_limits)})")
                 rollup_parameters.extend(metric_limits)
-                for row in connection.execute(
+                coverage_sql = (
                     f"SELECT slot, metric_name, NULL AS markers FROM metric_rollups WHERE {' AND '.join(rollup_where)} "
-                    "GROUP BY slot, metric_name UNION ALL "
-                    f"SELECT slot, NULL, metric_observations_json FROM slot_state_current WHERE {' AND '.join(where_clauses)} "
-                    "AND metric_observations_json != '{}'", [*rollup_parameters, *parameters],
-                ).fetchall():
+                    "GROUP BY slot, metric_name"
+                )
+                if has_observation_column(connection):
+                    coverage_sql += (
+                        " UNION ALL SELECT slot, NULL, metric_observations_json FROM slot_state_current "
+                        f"WHERE {' AND '.join(where_clauses)} AND metric_observations_json != '{{}}'"
+                    )
+                    rollup_parameters.extend(parameters)
+                for row in connection.execute(coverage_sql, rollup_parameters).fetchall():
                     if row["markers"]:
                         observations[int(row["slot"])] = row["markers"]
                         continue
@@ -4716,7 +4728,7 @@ class HistoryStore:
             )
             inserted_slot_count = int(
                 connection.execute(
-                    SLOT_STATE_ADOPTION_SQL,
+                    SLOT_STATE_ADOPTION_WITH_MARKERS_SQL if has_observation_column(connection) else SLOT_STATE_ADOPTION_SQL,
                     (
                         normalized_target_id,
                         normalized_target_label,
@@ -5458,6 +5470,8 @@ class HistoryStore:
             for column_name in SLOT_STATE_COLUMN_NAMES
             if column_name != "last_seen_at"
         }
+        if "metric_observations_json" in row.keys():
+            values["metric_observations_json"] = row["metric_observations_json"]
         for column_name in ("system_id", "enclosure_key", "slot_label"):
             values[column_name] = str(values[column_name])
         values["slot"] = int(values["slot"])

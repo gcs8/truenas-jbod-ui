@@ -20,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from history_service.config import HistorySettings
-from history_service.metric_observations import build_metric_samples
+from history_service.metric_observations import DISK_IDENTITY_FIELDS, build_metric_samples
 from history_service.diagnostics import (
     RETENTION_FAILURE_SENTENCES,
     RETENTION_RAN_WITHOUT_BACKUP,
@@ -1951,8 +1951,6 @@ class HistoryCollector:
                 if previous is None:
                     continue
                 record = replace(previous, state=record.state, identify_active=record.identify_active)
-            if previous and previous.metric_observations_json != "{}" and self._has_stable_disk_identity(previous, record):
-                record = replace(record, metric_observations_json=previous.metric_observations_json)
             if self._should_backfill_extended_state(previous, record):
                 updates.append(SlotStateUpdate(record=record, observed_at=observed_at))
                 continue
@@ -2057,9 +2055,7 @@ class HistoryCollector:
 
     @staticmethod
     def _has_stable_disk_identity(previous: SlotStateRecord, current: SlotStateRecord) -> bool:
-        if previous.present != current.present:
-            return False
-        for field_name in ("serial", "model", "gptid", "logical_unit_id", "disk_identity_key"):
+        for field_name in DISK_IDENTITY_FIELDS:
             if getattr(previous, field_name) != getattr(current, field_name):
                 return False
         return True

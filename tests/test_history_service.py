@@ -974,7 +974,6 @@ class HistoryStoreTests(unittest.TestCase):
             ("multipath_passive_controllers", "TEXT", True),
             ("multipath_failed_controllers", "TEXT", True),
             ("last_seen_at", "TEXT NOT NULL", False),
-            ("metric_observations_json", "TEXT NOT NULL DEFAULT '{}'", True),
         )
         expected_names = tuple(name for name, _definition, _optional in expected_columns)
         expected_optional_columns = {

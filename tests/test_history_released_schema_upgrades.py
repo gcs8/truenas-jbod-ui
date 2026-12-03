@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import json
 import os
 import sqlite3
 import subprocess
@@ -31,6 +32,7 @@ import tempfile
 import textwrap
 import unittest
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from history_service.startup import HistorySchemaVersionError
@@ -297,20 +299,46 @@ class ReleasedSchemaUpgradeTests(unittest.TestCase):
             self.assertNotIn("gptid", _columns(connection, "metric_samples"))
             self.assertNotIn("disk_identity_key", _columns(connection, "slot_state_current"))
 
-    def test_released_store_gains_empty_observation_state_without_changing_samples(self) -> None:
-        path = self._database("observations", "v0.24.0-rc.5", stamp_like_release=True)
+    def test_observation_storage_is_lazy_atomic_and_compatible_with_released_writes(self) -> None:
+        from history_service.segment_reader import SegmentedHistoryReader
+
+        path = self._database("observations", "v0.24.0", stamp_like_release=True)
+        key = ("archive-core", "enc-a", 0)
+        limits = {"power_on_hours": 2}
+        now = datetime.now(timezone.utc)
+        since = (now - timedelta(hours=2)).isoformat()
+        marker = {"power_on_hours": {"state": "refused", "observed_at": now.isoformat()}}
+        store = HistoryStore(str(path))
         with closing(sqlite3.connect(path)) as conn:
+            for reader in (store, SegmentedHistoryReader(hot_path=path, segment_paths=[])):
+                single = reader.get_slot_history_bundle(*key, metric_limits=limits)
+                batch = reader.list_scope_history(*key[:2], slots=[0], metric_limits=limits, since=since)
+                for payload in (single, batch[0]):
+                    self.assertNotIn("metric_observations", payload)
             self.assertNotIn("metric_observations_json", _columns(conn, "slot_state_current"))
-        for _ in range(2):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "malformed JSON"):
+                store.insert_metric_samples([], observation_updates=[("bad JSON", *key)])
+            self.assertNotIn("metric_observations_json", _columns(conn, "slot_state_current"))
+            store.insert_metric_samples([], observation_updates=[(json.dumps(marker), *key)])
+            self.assertIn("metric_observations_json", _columns(conn, "slot_state_current"))
+            conn.executescript((FIXTURES / "v0.24.0.sql").read_text())
+            # A rolled-back writer names only the columns known to its release.
+            conn.execute("UPDATE slot_state_current SET health = 'ok' WHERE slot = 0")
+            conn.commit()
             store = HistoryStore(str(path))
+            self.assertEqual(store.get_slot_history_bundle(*key, metric_limits=limits)["metric_observations"], marker)
+            store.adopt_system_history("archive-core", "adopted")
+            key = ("adopted", "enc-a", 0)
+            self.assertEqual(store.get_slot_history_bundle(*key, metric_limits=limits)["metric_observations"], marker)
+            conn.execute("UPDATE slot_state_current SET serial = 'replacement' WHERE slot = 0")
+            conn.commit()
+            self.assertNotIn("metric_observations", store.get_slot_history_bundle(*key, metric_limits=limits))
             self.assertEqual(store.counts()["metric_sample_count"], SLOTS * SAMPLES_PER_SLOT)
-            with closing(sqlite3.connect(path)) as conn:
-                self.assertIn("metric_observations_json", _columns(conn, "slot_state_current"))
-                self.assertEqual(conn.execute("SELECT DISTINCT metric_observations_json FROM slot_state_current").fetchall(), [("{}",)])
-                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], CURRENT_SCHEMA_VERSION)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], CURRENT_SCHEMA_VERSION)
+            self.assertEqual(conn.execute("PRAGMA quick_check").fetchone()[0], "ok")
 
     def test_legacy_negative_lifetime_is_retained_but_never_reported_as_current(self) -> None:
-        path = self._database("negative", "v0.24.0-rc.5", stamp_like_release=True)
+        path = self._database("negative", "v0.24.0", stamp_like_release=True)
         with closing(sqlite3.connect(path)) as conn:
             conn.execute("UPDATE metric_samples SET metric_name='power_on_hours', value_integer=-1 "
                          "WHERE slot=0 AND metric_name='bytes_read'")
