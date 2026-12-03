@@ -174,6 +174,8 @@ from app.services.core_expander_counters import (
 )
 from app.services.sas_fabric_alias_store import SasFabricAliasStore
 from app.services.quantastor_cli import build_quantastor_cli_invocation
+from app.services import proxmox_inventory
+from app.services.proxmox_api import ProxmoxClient, proxmox_request_destination
 from app.services.quantastor_api import QuantastorRESTClient, quantastor_request_destination
 from app.services.parsers import (
     CORE_ZPOOL_STATUS_BY_DEVICE_OPTIONAL_COMMAND,  # noqa: F401
@@ -1911,6 +1913,7 @@ def collection_destination_plan(system: SystemConfig) -> CollectionDestinationPl
     # The request bases and TLS server names come from the functions the API
     # client and the BMC service build their own requests with.
     request_destination = (
+        proxmox_request_destination if platform == "proxmox" else
         quantastor_request_destination if platform == "quantastor" else truenas_session_destination
     )
     try:
@@ -1982,7 +1985,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         self,
         settings: Settings,
         system: SystemConfig,
-        truenas_client: TrueNASWebsocketClient | QuantastorRESTClient,
+        truenas_client: TrueNASWebsocketClient | QuantastorRESTClient | ProxmoxClient,
         ssh_probe: SSHProbe,
         bmc_service: SupermicroBMCService | None,
         mapping_store: MappingStore,
@@ -2168,6 +2171,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             # filters bays), so they must be collected again.
             return
         self._source_bundle = previous._source_bundle
+        self._proxmox_read_window = previous._proxmox_read_window
         self._source_bundle_published_sequence = previous._source_bundle_published_sequence
         self._sg_ses_device_cache_generation = previous._sg_ses_device_cache_generation
         self._source_bundle_until = min(
@@ -2295,31 +2299,6 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             system_id=str(labels["system_id"]),
             platform=str(labels["platform"]),
             cache_state=cache_state,
-        )
-
-    @staticmethod
-    def _retained_snapshot_response(retained: InventorySnapshot, attempt: InventorySnapshot) -> InventorySnapshot:
-        """A response copy of ``retained`` that discloses the incomplete ``attempt`` (#1208).
-
-        The slots and their read time stay those of the trusted snapshot. The
-        attempt's source status replaces the old one, and its warnings follow
-        a first warning that says the view is retained and when it was read.
-        ``retained`` itself is not changed.
-        """
-        read_at = retained.last_updated
-        if read_at.tzinfo is None:
-            read_at = read_at.replace(tzinfo=timezone.utc)
-        read_at_text = read_at.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-        warning = (
-            "The latest inventory refresh was incomplete, so this view keeps the inventory "
-            f"read at {read_at_text}. Source status is from the latest refresh."
-        )
-        warnings = [warning]
-        for item in (*attempt.warnings, *retained.warnings):
-            if item not in warnings:
-                warnings.append(item)
-        return retained.model_copy(
-            update={"warnings": warnings, "sources": {**retained.sources, **attempt.sources}}
         )
 
     async def _get_snapshot_result(
@@ -2482,10 +2461,13 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         )
         required_source_publication = minimum_source_publication
         if required_source_publication is None and force_refresh and refresh_sources:
-            required_source_publication = SourcePublication(
-                sequence=observed_source_publication.sequence + 1,
-                sg_cache_generation=observed_source_publication.sg_cache_generation + 1,
-            )
+            if self._proxmox_read_cooling_down():
+                required_source_publication = SourcePublication(sequence=self._proxmox_read_window[1])
+            else:
+                required_source_publication = SourcePublication(
+                    sequence=observed_source_publication.sequence + 1,
+                    sg_cache_generation=observed_source_publication.sg_cache_generation + 1,
+                )
         source_publications: list[SourcePublication] = []
         discovery_detail_commits: list[Callable[[Callable[[], bool]], Awaitable[None]]] = []
         discovery_fence: list[int] = []
@@ -3844,6 +3826,8 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             allow_stale_cache=not force_refresh,
             require_discovery=require_discovery,
         )
+        if self.system.truenas.platform == "proxmox":
+            return proxmox_inventory.view_runtime(self.system, active_snapshot, include_view_order)
         active_inputs = self._opening_order_inputs_for(active_snapshot)
         if active_inputs is not None:
             source_bundle = active_inputs[0]
@@ -4077,6 +4061,16 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                 force_source_refresh=False,
             )
             snapshots.append(result.value)
+        if self.system.truenas.platform == "proxmox":
+            cluster = source_bundle.proxmox
+            if cluster is None or any(m.disk_census != "observed" for m in cluster.members):
+                raise LocalServiceError("Cluster-wide retention is unavailable with an incomplete Proxmox disk census.")
+            return build_disk_retention_accounting(
+                source_disks=[d for member in cluster.members for d in member.disks],
+                source_scopes=[member.name for member in cluster.members for _ in member.disks],
+                slots=[s for snap in snapshots for s in snap.slots],
+                slot_scopes=[snap.selected_enclosure_name for snap in snapshots for _ in snap.slots],
+            )
         runtime = await self.get_storage_view_runtime(
             snapshot=default_snapshot,
             tolerate_hidden_view_targets=True,
@@ -5166,6 +5160,8 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
     def _empty_export_smart_summary(self, slot: SlotView) -> SmartSummaryView | None:
         # Mirror the download's local answers. A conflicting device target is not proof of an empty bay.
         platform = self.system.truenas.platform
+        if platform == "proxmox":
+            return proxmox_inventory.smart_summary(slot)
         if self._smart_candidate_devices(slot, own_node_paths_only=platform == "quantastor"):
             return None
         if platform == "quantastor":
@@ -5300,7 +5296,10 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                 self._observe_inventory_source_bundle_request("hit-after-wait")
                 return CacheResult(self._source_bundle, "hit-after-wait")
             now = utcnow()
-            if not force_refresh and self._source_bundle is not None and now < self._source_bundle_until:
+            reuse_cluster = self._reuse_proxmox_cluster_read()  # under the per-system source lock
+            if self._source_bundle is not None and (
+                reuse_cluster or (not force_refresh and now < self._source_bundle_until)
+            ):
                 add_perf_metadata(inventory_source_cache="hit-after-wait", system_id=self.system.id)
                 self._observe_inventory_source_bundle_request("hit-after-wait")
                 return CacheResult(self._source_bundle, "hit-after-wait")
@@ -5560,7 +5559,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
     @staticmethod
     def _snapshot_has_trusted_topology(snapshot: InventorySnapshot) -> bool:
         platform = (snapshot.selected_system_platform or "").lower()
-        if platform == "quantastor":
+        if platform in {"quantastor", "proxmox"}:
             return snapshot.platform_context.get("topology_complete") is not False
         return discovery_failure_reason(snapshot) is None
 
@@ -7099,6 +7098,8 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         generation_token = expected_generation or self._smart_cache_generation_token(cache_key)
         if not self._smart_request_is_current(cache_key, generation_token):
             return self._replaced_disk_smart_summary()
+        if self.system.truenas.platform == "proxmox":
+            return proxmox_inventory.smart_summary(slot_view)
         candidates = list(cache_key[4])
         self._evict_expired_smart_cache_entries()
         cache_until = self._smart_cache_until.get(cache_key, datetime.min.replace(tzinfo=timezone.utc))
@@ -8235,6 +8236,9 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         source_publications = _snapshot_build_source_publications.get()
         if source_publications is not None:
             source_publications.append(source_bundle.publication)
+        if self.system.truenas.platform == "proxmox":
+            return proxmox_inventory.build_snapshot(self.settings, self.system, source_bundle.proxmox,
+                                                    source_bundle.sources, source_bundle.warnings, selected_enclosure_id)
         warnings = list(source_bundle.warnings)
         sources = {
             key: value.model_copy(deep=True)

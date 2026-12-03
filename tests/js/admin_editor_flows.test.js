@@ -718,7 +718,7 @@ function generatedViewState() {
   };
 }
 
-function collectPayloadFor(state) {
+function collectPayloadFor(state, fieldOverrides = {}) {
   const collectSecretSource = sourceBetween(
     "  function collectSecretField",
     "\n  function renderHistoryMaintenance"
@@ -734,6 +734,7 @@ function collectPayloadFor(state) {
     setupTruenasHost: { value: "https://core.example.test" },
     setupSshEnabled: { checked: false },
     setupSshKeyMode: { value: "none" },
+    ...fieldOverrides,
   });
   const { collectSetupPayload } = loadFunctions(
     [collectSecretSource, collectSetupSource],
@@ -759,6 +760,22 @@ function collectPayloadFor(state) {
   );
   return JSON.parse(JSON.stringify(collectSetupPayload()));
 }
+
+test("Proxmox enrollment sends only token-file credentials and no chassis or SSH", () => {
+  const pin = "ac".repeat(32);
+  const payload = collectPayloadFor(generatedViewState(), {
+    setupPlatform: { value: "proxmox" }, setupProxmoxToken: { value: "viewer@pve!inventory" },
+    setupProxmoxPin: { value: pin }, setupSshEnabled: { checked: true }, setupBmcEnabled: { checked: true },
+  });
+  assert.equal(payload.token_id, "viewer@pve!inventory");
+  assert.equal(payload.token_secret_file, null);
+  assert.equal(payload.tls_leaf_sha256, pin);
+  assert.equal(payload.verify_ssl, true);
+  assert.equal(payload.api_password, null);
+  assert.equal(payload.ssh_enabled, false);
+  assert.equal(payload.bmc_enabled, false);
+  assert.deepEqual(payload.storage_views, []);
+});
 
 test("saving an untouched generated Primary Chassis sends no storage views", () => {
   const payload = collectPayloadFor(generatedViewState());

@@ -345,6 +345,7 @@ WINDOWS_EXCLUSIONS = (
             "tests.test_perf_harness_readiness",
             "tests.test_private_qa_restore",
             "tests.test_process_secrets",
+            "tests.test_proxmox_inventory",
             "tests.test_public_demo_fixture",
             "tests.test_public_demo_provenance",
             "tests.test_qa_script_credentials",
