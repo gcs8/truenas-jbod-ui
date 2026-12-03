@@ -42,7 +42,7 @@ from __future__ import annotations
 
 from collections.abc import Hashable, Iterable
 from dataclasses import dataclass
-from typing import Any, Generic, Literal, TypeVar
+from typing import Any, Generic, Literal, TypeVar, cast
 
 T = TypeVar("T")
 
@@ -162,3 +162,16 @@ class PlacementIndex(Generic[T]):
             if resolution.state == UNIQUE:
                 admitted[key] = resolution.value  # type: ignore[assignment]
         return admitted
+
+
+class AliasClaims(Generic[T]):
+    """String aliases for a single lookup table, scoped to this builder."""
+
+    def __init__(self) -> None:
+        self._index: PlacementIndex[T] = PlacementIndex()
+
+    def add(self, key: str, claimant: Hashable, value: T, rank: int = 0) -> None:
+        self._index.add(None, key, claimant, value, rank)
+
+    def unique(self) -> dict[str, T]:
+        return cast(dict[str, T], self._index.unique(None))

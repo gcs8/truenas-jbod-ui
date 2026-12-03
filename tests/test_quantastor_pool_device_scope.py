@@ -352,6 +352,13 @@ class QuantastorPoolDeviceLookupGuards(unittest.TestCase):
                 )
                 self.assertEqual([bay[:5] for bay in _bays(service, raw)], expected)
 
+    def test_shared_pool_alias_does_not_attach_the_last_members_topology(self):
+        disks, pools, rows = self._two_disks(row_fields=lambda _: {"physicalDiskScsiId": "shared-scsi"})
+        for order in (rows, rows[::-1]):
+            members = _service()._build_quantastor_topology_members(_raw(disks=disks, pools=pools, pool_devices=order), "node-a")
+            self.assertNotIn("shared-scsi", members)
+            self.assertEqual([members[f"ser-{n}"].pool_name for n in range(2)], ["POOL-0", "POOL-1"])
+
     def test_a_pool_serial_that_differs_only_in_case_keeps_its_row(self) -> None:
         disks, pools, rows = self._two_disks(row_fields=lambda n: {"physicalDiskSerialNumber": f"ser-{n}"})
         self._assert_own_rows(disks, pools, rows)

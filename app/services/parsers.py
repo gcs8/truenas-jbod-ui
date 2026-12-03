@@ -13,6 +13,7 @@ from app.config import normalize_text  # noqa: F401 - re-exported for parser cal
 from app.config import normalize_value_text  # noqa: F401 - kept importable from parsers
 from app.services.core_expander_counters import smp_output_key
 from app.services.ses_merge_index import ShelfIdentityIndex
+from app.services.placement_index import AliasClaims
 from app.services.ses_presence import (
     DescriptorPresence, Presence, SOURCE_STRENGTH as SES_EVIDENCE_SOURCE_STRENGTH, reduce_presence,
 )
@@ -3332,7 +3333,7 @@ def extract_enclosure_slot_candidates(
 
 
 def parse_zpool_status(output: str) -> dict[str, ZpoolMember]:
-    members: dict[str, ZpoolMember] = {}
+    members: AliasClaims[ZpoolMember] = AliasClaims()
     current_pool: str | None = None
     current_class = "data"
     in_config = False
@@ -3415,9 +3416,9 @@ def parse_zpool_status(output: str) -> dict[str, ZpoolMember]:
             raw_path=name if name.startswith("/dev/") else None,
         )
         for key in normalize_lookup_keys(name):
-            members[key] = member
+            members.add(key, id(member), member)
 
-    return members
+    return members.unique()
 
 
 def parse_zpool_pool_states(output: str) -> dict[str, str]:
@@ -3451,7 +3452,7 @@ def parse_pool_query_topology(pools: list[dict[str, Any]]) -> dict[str, ZpoolMem
     and calibration much more informative on systems where `enclosure.query` is empty.
     """
 
-    members: dict[str, ZpoolMember] = {}
+    members: AliasClaims[ZpoolMember] = AliasClaims()
     class_names = {
         "data": "data",
         "cache": "cache",
@@ -3496,7 +3497,7 @@ def parse_pool_query_topology(pools: list[dict[str, Any]]) -> dict[str, ZpoolMem
             )
             for candidate in (path, device, disk, str(guid) if guid is not None else None):
                 for key in normalize_lookup_keys(candidate):
-                    members[key] = member
+                    members.add(key, id(member), member)
             return
 
         for child in children:
@@ -3532,7 +3533,7 @@ def parse_pool_query_topology(pools: list[dict[str, Any]]) -> dict[str, ZpoolMem
                     if is_composite:
                         composite_vdev_index += 1
 
-    return members
+    return members.unique()
 
 
 def parse_smart_test_results(results: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:

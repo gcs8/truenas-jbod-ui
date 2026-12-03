@@ -214,6 +214,16 @@ scbus13 on mpr1 bus 0:
         )
         self.assertEqual(same_row.peer_devices, {"da0": ["ada0"], "ada0": ["da0"]})
 
+    def test_conflicting_pool_paths_have_no_owner_in_either_parser(self):
+        pools = [{"name": name, "topology": {"data": [{"type": "DISK", "path": "/dev/da0", "disk": disk}]}}
+                 for name, disk in (("first", "da8"), ("second", "da9"))]
+        blocks = [f"pool: {p['name']}\nconfig:\n  {p['name']} ONLINE\n    /dev/da0 ONLINE\n" for p in pools]
+        for step in (1, -1):
+            api = parse_pool_query_topology(pools[::step])
+            self.assertNotIn("da0", api)
+            self.assertEqual({k: api[k].pool_name for k in ("da8", "da9")}, {"da8": "first", "da9": "second"})
+            self.assertNotIn("da0", parse_zpool_status("\n".join(blocks[::step])))
+
     def test_parse_pool_query_topology_groups_spares_by_pool(self) -> None:
         parsed = parse_pool_query_topology(
             [
