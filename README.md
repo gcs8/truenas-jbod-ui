@@ -54,10 +54,10 @@ You need Docker Compose, the URL of your TrueNAS system, and a TrueNAS API key.
 ```bash
 mkdir -p /docker-local/truenas-jbod-ui && cd /docker-local/truenas-jbod-ui
 
-curl -fsSL -o compose.yaml https://raw.githubusercontent.com/gcs8/truenas-jbod-ui/v0.22.2/docker-compose.yml
+curl -fsSL -o compose.yaml https://raw.githubusercontent.com/gcs8/truenas-jbod-ui/v0.24.0/docker-compose.yml
 
 cat > .env <<'EOF'
-JBOD_UI_IMAGE=ghcr.io/gcs8/truenas-jbod-ui:v0.22.2
+JBOD_UI_IMAGE=ghcr.io/gcs8/truenas-jbod-ui:v0.24.0
 TRUENAS_HOST=https://truenas.example.test
 TRUENAS_API_KEY=replace-with-your-api-key
 TRUENAS_PLATFORM=core
@@ -110,8 +110,8 @@ List `admin` only if you want each `up` to start it. For an occasional setup
 session, leave it out and run `docker compose up -d enclosure-admin` by name.
 Leave `backup` out for a host timer that runs the one-shot worker by name.
 
-The backup scheduler and Backups page are not in a released deployment yet. In a
-current-source checkout using its matching image and Compose file, the [`backup-scheduler` profile](wiki/Backup-Restore-and-Debug-Bundles.md#automatic-backup-archive-and-remote-targets)
+The v0.24.0 Compose file and image include the backup scheduler and the admin
+Backups page. The [`backup-scheduler` profile](wiki/Backup-Restore-and-Debug-Bundles.md#automatic-backup-archive-and-remote-targets)
 is off by default; add `backup-scheduler` to `COMPOSE_PROFILES` in `.env`. It creates encrypted config
 backups after changes and scheduled full backups only after you enable those two classes in the backup policy; it can then copy them to filesystem,
 FTP/FTPS, SFTP, SMB, NFS, or S3. The admin

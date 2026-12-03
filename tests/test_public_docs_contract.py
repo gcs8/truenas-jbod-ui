@@ -876,11 +876,11 @@ class PublicDocsContractTests(unittest.TestCase):
             with self.subTest(marker=marker):
                 self.assertIn(marker, architecture)
         self.assertIn("NFS overlay", architecture)
-        self.assertIn("current-source", normalized_backup)
+        self.assertIn("v0.24.0", normalized_backup)
         self.assertIn("v0.22.2", backup)
         self.assertIn("v0.23.0", backup)
         self.assertIn("image-only update cannot add", normalized_backup)
-        self.assertIn("source checkout's `docker-compose.yml`", normalized_backup)
+        self.assertIn("matching `docker-compose.backup-nfs.yml`", normalized_backup)
         self.assertIn("beginner install's `compose.yaml`", normalized_backup)
 
     def test_readme_is_a_short_human_facing_entry_point(self) -> None:
@@ -923,8 +923,7 @@ class PublicDocsContractTests(unittest.TestCase):
 
         for required in (
             "add `backup-scheduler` to `COMPOSE_PROFILES` in `.env`",
-            "The backup scheduler and Backups page are not in a released deployment yet",
-            "current-source checkout using its matching image and Compose file",
+            "The v0.24.0 Compose file and image include the backup scheduler and the admin Backups page",
             "only after you enable those two classes in the backup policy",
             "[Backups page](wiki/Backup-Restore-and-Debug-Bundles.md#editing-from-the-admin-backups-page)",
             "[`docker-compose.backup-nfs.yml`](wiki/Backup-Restore-and-Debug-Bundles.md#nfs-targets)",

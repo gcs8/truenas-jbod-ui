@@ -88,11 +88,9 @@ the scheduler also keeps both backup classes off until policy enables one.
 All services use the same published image. You still need local persistent
 folders for configuration and data.
 
-> **Backup scheduler: current-source checkout only.** The scheduler command
-> above needs the source checkout's `docker-compose.yml` (add
-> `-f docker-compose.yml` if a `compose.yaml` is also present). The beginner
-> install's `compose.yaml` is the v0.22.2 base file, which has no scheduler
-> service, and an image-only update cannot add one. See
+> The v0.24.0 Compose file includes the backup scheduler. An older deployment
+> that kept its v0.22.2 Compose file does not gain this service by updating
+> the image alone. See
 > [[Backup, Restore and Debug Bundles|Backup-Restore-and-Debug-Bundles#automatic-backup-archive-and-remote-targets]].
 
 ## Persistent folders

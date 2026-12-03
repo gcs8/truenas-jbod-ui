@@ -377,6 +377,8 @@ class ContainerResourceContractTests(unittest.TestCase):
         self.assertNotIn("owned by `10001:10001`", troubleshooting)
 
     def test_published_install_guides_stay_on_v0222_until_v0230_is_published(self) -> None:
+        # Keep the historical test ID; advance both first-install pins together.
+        release = "v0.24.0"
         for relative_path in (
             "README.md",
             "wiki/Quick-Start.md",
@@ -385,10 +387,10 @@ class ContainerResourceContractTests(unittest.TestCase):
             guide = (REPO_ROOT / relative_path).read_text(encoding="utf-8")
             with self.subTest(guide=relative_path):
                 self.assertIn(
-                    "https://raw.githubusercontent.com/gcs8/truenas-jbod-ui/v0.22.2/docker-compose.yml",
+                    f"https://raw.githubusercontent.com/gcs8/truenas-jbod-ui/{release}/docker-compose.yml",
                     guide,
                 )
-                self.assertIn("ghcr.io/gcs8/truenas-jbod-ui:v0.22.2", guide)
+                self.assertIn(f"JBOD_UI_IMAGE=ghcr.io/gcs8/truenas-jbod-ui:{release}", guide)
                 self.assertNotIn("ghcr.io/gcs8/truenas-jbod-ui:v0.23.0", guide)
 
         deployment_guide = (REPO_ROOT / "wiki/Docker-and-GHCR-Deployment.md").read_text(
