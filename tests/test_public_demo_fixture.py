@@ -670,7 +670,17 @@ class PublicDemoFixtureTests(unittest.IsolatedAsyncioTestCase):
         payload = build_public_demo_sas_fabric()
         cables = [edge for edge in payload.links if edge.kind in {"controller-expander", "expander-expander"}]
         self.assertCountEqual([edge.kind for edge in cables], ["controller-expander"] * 2 + ["expander-expander"] * 2)
+        expected = {s.slot: bool(s.device_name) for s in load_public_demo_fixture().scope().slots}
+        self.assertEqual({n.slot: n.metrics.get("present") for n in payload.nodes if n.kind == "bay"}, expected)
+        endpoints = {n.id: n for n in payload.nodes}
         for cable in cables:
+            source, target = endpoints[cable.source], endpoints[cable.target]
+            hba = source.kind == "controller"
+            for lane in cable.reported_lanes.lanes:
+                upstream = next(r for r in source.raw["phy_rows" if hba else "phys"] if r["phy"] == lane.source_phy)
+                downstream = next(r for r in target.raw["phys"] if r["phy"] == lane.target_phy)
+                self.assertEqual(upstream.get("device_handle" if hba else "dev_handle"), target.raw["dev_handle"])
+                self.assertEqual(downstream.get("dev_handle"), upstream["controller_handle"] if hba else source.raw["dev_handle"])
             self.assertEqual(cable.reported_lanes.lane_count, 8)
             self.assertEqual(len(set(cable.reported_lanes.source_phys)), 8)
             self.assertEqual(len(set(cable.reported_lanes.target_phys)), 8)

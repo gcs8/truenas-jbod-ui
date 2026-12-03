@@ -96,7 +96,7 @@ def build_wiring_snapshot(source, wiring: DemoWiring) -> SasFabricSnapshot:
         enclosures.append({"id": key, "logical_id": logical, "related_slots": bays})
         for n in bays:
             bay = node(f"bay:{n}", "bay", f"Bay {n:02d}", slot=n, related_slots=[n],
-                       metrics={"device_name": source.slots[n].device_name})
+                       metrics={"device_name": source.slots[n].device_name, "present": source.slots[n].device_name is not None})
             bay_nodes[n].extend([key, bay])
             bay_links[n].append(edge(key, bay, "enclosure-bay", slot=n))
 
@@ -140,11 +140,20 @@ def build_wiring_snapshot(source, wiring: DemoWiring) -> SasFabricSnapshot:
             raw["sas_level"] = 1 + parent.get("sas_level", 0)
             nodes[xid].raw["sas_level"] = raw["sas_level"]
             parent_phys = parent["phy_rows" if chip.parent is None else "phys"]
+            parent_handle = "0080" if chip.parent is None else parent["dev_handle"]
+            raw["parent"] = parent_handle
             for a, b in chip.lanes:
-                parent_phys.append({"phy": a, "remote_phy": b, "device": "SMP Target", "dev_handle": raw["dev_handle"]})
-                raw["phys"].append({"phy": b, "remote_phy": a, "device": "SAS Initiator" if chip.parent is None else "SMP Target"})
+                row = {"phy": a, "remote_phy": b, "device": "SMP Target"}
+                if chip.parent is None:
+                    row.update(controller_handle=parent_handle, device_handle=raw["dev_handle"])
+                else:
+                    row["dev_handle"] = raw["dev_handle"]
+                parent_phys.append(row)
+                raw["phys"].append({"phy": b, "remote_phy": a, "dev_handle": parent_handle,
+                                    "device": "SAS Initiator" if chip.parent is None else "SMP Target"})
             cable = edge(parent["id"], xid, "controller-expander" if chip.parent is None else "expander-expander",
                          reported_lanes={"basis": "reciprocal_reported_phy_rows", "lane_count": len(chip.lanes),
+                                         "source_sas_address": parent["sas_address"], "attached_sas_address": raw["sas_address"],
                                          "source_phys": [a for a, _ in chip.lanes], "target_phys": [b for _, b in chip.lanes],
                                          "lanes": [{"source_phy": a, "target_phy": b} for a, b in chip.lanes]})
             chain_nodes, chain_links = ancestors[chip.parent] if chip.parent is not None else ([], [])
