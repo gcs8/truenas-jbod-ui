@@ -98,12 +98,13 @@ class ConfigExampleCoverageTests(unittest.TestCase):
                 SystemConfig.model_validate(system)
 
         platforms = {system["truenas"]["platform"] for system in systems.values()}
-        self.assertEqual(platforms, {"core", "scale", "linux", "quantastor", "esxi", "ipmi"})
+        self.assertEqual(platforms, {"core", "scale", "linux", "quantastor", "esxi", "ipmi", "proxmox"})
         self.assertTrue(any(system.get("bmc", {}).get("enabled") for system in systems.values()))
         self.assertTrue(any(system.get("storage_views") for system in systems.values()))
         self.assertTrue(any(system.get("ssh", {}).get("ha_nodes") for system in systems.values()))
-        # The beginner path never demonstrates verified TLS in a system block.
-        self.assertFalse(any(system["truenas"].get("verify_ssl") for system in systems.values()))
+        # Only the token-only cluster source requires verified TLS and a leaf pin.
+        for system in systems.values():
+            self.assertEqual(bool(system["truenas"].get("verify_ssl")), system["truenas"]["platform"] == "proxmox")
 
     def test_example_uses_documentation_hosts_and_no_stale_version_wording(self) -> None:
         self.assertNotIn("v0.2+", self.text)

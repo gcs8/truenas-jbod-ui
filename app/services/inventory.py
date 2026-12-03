@@ -174,6 +174,8 @@ from app.services.core_expander_counters import (
 )
 from app.services.sas_fabric_alias_store import SasFabricAliasStore
 from app.services.quantastor_cli import build_quantastor_cli_invocation
+from app.services import proxmox_inventory
+from app.services.proxmox_api import ProxmoxClient, proxmox_request_destination
 from app.services.quantastor_api import QuantastorRESTClient, quantastor_request_destination
 from app.services.parsers import (
     CORE_ZPOOL_STATUS_BY_DEVICE_OPTIONAL_COMMAND,  # noqa: F401
@@ -235,7 +237,9 @@ from app.services.export_inventory_recovery import ExportInventory, ExportInvent
 from app.services.inventory_refresh_waits import (
     SnapshotRefreshWaitTimeout, SnapshotStateBusyError, _await_retained, _BackgroundRefreshTicket, await_background_refresh,
 )
-from app.services.inventory_snapshot_reads import FailedDiscovery, InventoryDiscoveryUnavailable, InventorySnapshotReadMixin
+from app.services.inventory_snapshot_reads import (
+    FailedDiscovery, InventoryDiscoveryUnavailable, InventorySnapshotReadMixin, discovery_failure_reason, ssh_disk_list_read,
+)
 from app.services.slot_detail_store import SlotDetailCacheEntry, SlotDetailStore
 from app.services.smartctl_status import smartctl_exit_flags
 from app.services.supermicro_bmc import BMCInventory, SupermicroBMCService, bmc_request_url
@@ -447,6 +451,7 @@ class LedSessionBusyError(TrueNASAPIError):
     """Every locate-light SSH slot for the host is in use; the press may be retried."""
 
     retryable = True
+    not_dispatched = False
 
 
 class LedTargetMovedError(TrueNASAPIError):
@@ -1862,6 +1867,7 @@ def collection_destination_plan(system: SystemConfig) -> CollectionDestinationPl
     # The request bases and TLS server names come from the functions the API
     # client and the BMC service build their own requests with.
     request_destination = (
+        proxmox_request_destination if platform == "proxmox" else
         quantastor_request_destination if platform == "quantastor" else truenas_session_destination
     )
     try:
@@ -1933,7 +1939,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         self,
         settings: Settings,
         system: SystemConfig,
-        truenas_client: TrueNASWebsocketClient | QuantastorRESTClient,
+        truenas_client: TrueNASWebsocketClient | QuantastorRESTClient | ProxmoxClient,
         ssh_probe: SSHProbe,
         bmc_service: SupermicroBMCService | None,
         mapping_store: MappingStore,
@@ -2119,6 +2125,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             # filters bays), so they must be collected again.
             return
         self._source_bundle = previous._source_bundle
+        self._proxmox_read_window = previous._proxmox_read_window
         self._source_bundle_published_sequence = previous._source_bundle_published_sequence
         self._sg_ses_device_cache_generation = previous._sg_ses_device_cache_generation
         self._source_bundle_until = min(
@@ -2246,31 +2253,6 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             system_id=str(labels["system_id"]),
             platform=str(labels["platform"]),
             cache_state=cache_state,
-        )
-
-    @staticmethod
-    def _retained_snapshot_response(retained: InventorySnapshot, attempt: InventorySnapshot) -> InventorySnapshot:
-        """A response copy of ``retained`` that discloses the incomplete ``attempt`` (#1208).
-
-        The slots and their read time stay those of the trusted snapshot. The
-        attempt's source status replaces the old one, and its warnings follow
-        a first warning that says the view is retained and when it was read.
-        ``retained`` itself is not changed.
-        """
-        read_at = retained.last_updated
-        if read_at.tzinfo is None:
-            read_at = read_at.replace(tzinfo=timezone.utc)
-        read_at_text = read_at.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-        warning = (
-            "The latest inventory refresh was incomplete, so this view keeps the inventory "
-            f"read at {read_at_text}. Source status is from the latest refresh."
-        )
-        warnings = [warning]
-        for item in (*attempt.warnings, *retained.warnings):
-            if item not in warnings:
-                warnings.append(item)
-        return retained.model_copy(
-            update={"warnings": warnings, "sources": {**retained.sources, **attempt.sources}}
         )
 
     async def _get_snapshot_result(
@@ -2474,10 +2456,13 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         )
         required_source_publication = minimum_source_publication
         if required_source_publication is None and force_refresh and refresh_sources:
-            required_source_publication = SourcePublication(
-                sequence=observed_source_publication.sequence + 1,
-                sg_cache_generation=observed_source_publication.sg_cache_generation + 1,
-            )
+            if self._proxmox_read_cooling_down():
+                required_source_publication = SourcePublication(sequence=self._proxmox_read_window[1])
+            else:
+                required_source_publication = SourcePublication(
+                    sequence=observed_source_publication.sequence + 1,
+                    sg_cache_generation=observed_source_publication.sg_cache_generation + 1,
+                )
         source_publications: list[SourcePublication] = []
         discovery_detail_commits: list[Callable[[Callable[[], bool]], Awaitable[None]]] = []
         discovery_fence: list[int] = []
@@ -3192,11 +3177,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                     discovered_snapshot = candidate
                     trusted_topology = self._snapshot_has_trusted_topology(discovered_snapshot)
                     options = {option.id: option for option in discovered_snapshot.enclosures}
-                    if not options and not trusted_topology:
-                        api = candidate.sources.get("api")
-                        if not (api and api.enabled and not api.ok):
-                            # Optional enrichment can be incomplete despite a successful API read.
-                            return SNAPSHOT_NO_ENCLOSURE_KEY, candidate
+                    if discovery_failure_reason(candidate):
                         # Discard only this attempt's source publication. Correlation
                         # can overlap a newer source read, which must remain usable.
                         if (source_publications and self._source_bundle is not None
@@ -3206,6 +3187,9 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                             )
                             self._source_bundle = None
                         self._raise_discovery_failure(candidate, selected_enclosure_id)
+                    if not options and not trusted_topology:
+                        # Optional enrichment can be incomplete despite a successful discovery.
+                        return SNAPSHOT_NO_ENCLOSURE_KEY, candidate
                     self._canonical_enclosure_options = options
                     self._canonical_default_enclosure_id = (
                         discovered_snapshot.selected_enclosure_id
@@ -3232,7 +3216,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
     def _raise_discovery_failure(self, layout: InventorySnapshot, selected_enclosure_id: str | None) -> NoReturn:
         if selected_enclosure_id is None:
             self._export_recoveries.remember(
-                None, (layout, None), resolved_key=SNAPSHOT_NO_ENCLOSURE_KEY,
+                None, (layout, None), resolved_key=layout.selected_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY,
                 options_sequence=self._canonical_options_request_sequence,
             )
         # Do not cache an exception: its traceback retains the caller and failed build.
@@ -3534,10 +3518,6 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         selected_enclosure_id: str | None = None,
         target_system_id: str | None = None,
     ) -> list[dict[str, Any]]:
-        source_bundle = await self._get_inventory_source_bundle(
-            force_refresh=force_refresh,
-            allow_stale_cache=not force_refresh,
-        )
         candidate_enclosure_id = (
             target_system_id
             if self.system.truenas.platform == "quantastor" and target_system_id
@@ -3546,6 +3526,11 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         snapshot = await self.get_snapshot(
             force_refresh=force_refresh,
             selected_enclosure_id=candidate_enclosure_id,
+            allow_stale_cache=not force_refresh,
+            require_discovery=True,
+        )
+        inputs = self._opening_order_inputs_for(snapshot)
+        source_bundle = inputs[0] if inputs is not None else await self._get_inventory_source_bundle(
             allow_stale_cache=not force_refresh,
         )
         candidates = self._build_storage_view_candidate_payloads(source_bundle, snapshot)
@@ -3813,6 +3798,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         force_refresh: bool = False,
         selected_enclosure_id: str | None = None,
         snapshot: InventorySnapshot | None = None,
+        require_discovery: bool = False,
         tolerate_hidden_view_targets: bool = False,
         include_view_order: bool = True,
         ignore_saved_view_order: bool = False,
@@ -3833,7 +3819,10 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             force_refresh=force_refresh,
             selected_enclosure_id=selected_enclosure_id,
             allow_stale_cache=not force_refresh,
+            require_discovery=require_discovery,
         )
+        if self.system.truenas.platform == "proxmox":
+            return proxmox_inventory.view_runtime(self.system, active_snapshot, include_view_order)
         active_inputs = self._opening_order_inputs_for(active_snapshot)
         if active_inputs is not None:
             source_bundle = active_inputs[0]
@@ -4067,6 +4056,16 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                 force_source_refresh=False,
             )
             snapshots.append(result.value)
+        if self.system.truenas.platform == "proxmox":
+            cluster = source_bundle.proxmox
+            if cluster is None or any(m.disk_census != "observed" for m in cluster.members):
+                raise LocalServiceError("Cluster-wide retention is unavailable with an incomplete Proxmox disk census.")
+            return build_disk_retention_accounting(
+                source_disks=[d for member in cluster.members for d in member.disks],
+                source_scopes=[member.name for member in cluster.members for _ in member.disks],
+                slots=[s for snap in snapshots for s in snap.slots],
+                slot_scopes=[snap.selected_enclosure_name for snap in snapshots for _ in snap.slots],
+            )
         runtime = await self.get_storage_view_runtime(
             snapshot=default_snapshot,
             tolerate_hidden_view_targets=True,
@@ -5160,6 +5159,8 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
     def _empty_export_smart_summary(self, slot: SlotView) -> SmartSummaryView | None:
         # Mirror the download's local answers. A conflicting device target is not proof of an empty bay.
         platform = self.system.truenas.platform
+        if platform == "proxmox":
+            return proxmox_inventory.smart_summary(slot)
         if self._smart_candidate_devices(slot, own_node_paths_only=platform == "quantastor"):
             return None
         if platform == "quantastor":
@@ -5294,7 +5295,10 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                 self._observe_inventory_source_bundle_request("hit-after-wait")
                 return CacheResult(self._source_bundle, "hit-after-wait")
             now = utcnow()
-            if not force_refresh and self._source_bundle is not None and now < self._source_bundle_until:
+            reuse_cluster = self._reuse_proxmox_cluster_read()  # under the per-system source lock
+            if self._source_bundle is not None and (
+                reuse_cluster or (not force_refresh and now < self._source_bundle_until)
+            ):
                 add_perf_metadata(inventory_source_cache="hit-after-wait", system_id=self.system.id)
                 self._observe_inventory_source_bundle_request("hit-after-wait")
                 return CacheResult(self._source_bundle, "hit-after-wait")
@@ -5554,13 +5558,9 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
     @staticmethod
     def _snapshot_has_trusted_topology(snapshot: InventorySnapshot) -> bool:
         platform = (snapshot.selected_system_platform or "").lower()
-        if platform == "quantastor":
+        if platform in {"quantastor", "proxmox"}:
             return snapshot.platform_context.get("topology_complete") is not False
-        if platform in {"core", "scale"}:
-            api_status = snapshot.sources.get("api")
-            if api_status and api_status.enabled and not api_status.ok and not snapshot.enclosures:
-                return False
-        return True
+        return discovery_failure_reason(snapshot) is None
 
     def _schedule_background_smart_refresh(self, cache_key: SmartCacheKey, slot_view: SlotView) -> None:
         existing = self._smart_refresh_tasks.get(cache_key)
@@ -6090,7 +6090,11 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                     action=action, exit_status="error", started=started,
                 )
                 if slot_view.ssh_ses_device and slot_view.ssh_ses_element_id is not None:
-                    confirmation = await self._set_slot_led_over_ssh(slot_view, action)
+                    try:
+                        confirmation = await self._set_slot_led_over_ssh(slot_view, action)
+                    except LedSessionBusyError as exc:
+                        exc.not_dispatched = False  # The API attempt preceded this fallback.
+                        raise
                 else:
                     raise
             else:
@@ -7093,6 +7097,8 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         generation_token = expected_generation or self._smart_cache_generation_token(cache_key)
         if not self._smart_request_is_current(cache_key, generation_token):
             return self._replaced_disk_smart_summary()
+        if self.system.truenas.platform == "proxmox":
+            return proxmox_inventory.smart_summary(slot_view)
         candidates = list(cache_key[4])
         self._evict_expired_smart_cache_entries()
         cache_until = self._smart_cache_until.get(cache_key, datetime.min.replace(tzinfo=timezone.utc))
@@ -8229,6 +8235,9 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         source_publications = _snapshot_build_source_publications.get()
         if source_publications is not None:
             source_publications.append(source_bundle.publication)
+        if self.system.truenas.platform == "proxmox":
+            return proxmox_inventory.build_snapshot(self.settings, self.system, source_bundle.proxmox,
+                                                    source_bundle.sources, source_bundle.warnings, selected_enclosure_id)
         warnings = list(source_bundle.warnings)
         sources = {
             key: value.model_copy(deep=True)
@@ -8245,6 +8254,9 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                     source_bundle,
                     selected_enclosure_id,
                 )
+            platform = self.system.truenas.platform
+            if platform in {"linux", "esxi"} and "ssh" in sources:
+                sources["ssh"].disk_list_read = ssh_disk_list_read(platform, source_bundle.ssh_outputs, ssh_data)
             for warning in ssh_data.warnings:
                 if warning not in warnings:
                     warnings.append(warning)
@@ -16543,7 +16555,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         paths: list[dict[str, Any]] = []
         sg_action = "--set=ident" if requested_active else "--clear=ident"
         acted_on_another_path = False
-        for target_host, host_targets in by_host.items():
+        for host_index, (target_host, host_targets) in enumerate(by_host.items()):
             # Keep every required path, including failed/unread paths. Omitting
             # one could turn a single off readback into a false global off.
             host_paths = [
@@ -16610,7 +16622,9 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                         f"{exc} The other enclosure path also failed.", reason="; ".join(failures)
                     ) from exc
                 raise
-            except LedSessionBusyError:
+            except LedSessionBusyError as exc:
+                if host_index:
+                    exc.not_dispatched = False  # An earlier path may have switched the bay.
                 raise
             except TrueNASAPIError as exc:
                 # An ordinary preflight failure leaves this host untouched,
@@ -16744,9 +16758,9 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         try:
             await asyncio.wait_for(admission.acquire(), timeout=LED_SSH_ADMISSION_WAIT_SECONDS)
         except TimeoutError as exc:
-            raise LedSessionBusyError(
-                "Other locate-light requests to this system are still running. Try again in a moment."
-            ) from exc
+            busy = LedSessionBusyError("Other locate-light requests to this system are still running. Try again in a moment.")
+            busy.not_dispatched = True  # No SSH session was opened for this attempt.
+            raise busy from exc
         try:
             session = probe.open_session()
             results: list[tuple[SSHCommandResult, float]] = []

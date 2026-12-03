@@ -109,6 +109,23 @@ async function openFixture(page, { platformBindings = false, beforeCandidate = n
   await expect(page.locator('[data-storage-view-id="view-b"]')).toBeVisible();
   return pending;
 }
+test("an unavailable candidate list does not paint an empty-list message", async ({ page }) => {
+  const pending = await openFixture(page);
+  await pending.initialCandidate.respond({ ok: false, detail: "SSH diagnostics collection timed out." }, 503);
+  const panel = page.locator(".storage-view-candidate-panel");
+  await expect(panel).toContainText("SSH diagnostics collection timed out.");
+  await expect(panel).not.toContainText("No unassigned drives");
+  const list = page.locator("#setup-storage-view-candidates-list");
+  expect(await list.evaluate(node => getComputedStyle(node, "::before").content)).not.toMatch(/no .*candidates/i);
+  await expect(page.locator("#setup-storage-view-candidates-add-all-button")).toBeDisabled();
+  const before = pending.candidates.length;
+  await page.locator("#setup-storage-view-candidates-refresh-button").click();
+  const retry = await newTargetCandidate(pending, before, "system-a", "node-a");
+  await retry.respond({ ok: true, system_id: "system-a", candidates: [] });
+  await expect(panel).toContainText("No unassigned drives");
+  await expect(panel).not.toContainText("timed out");
+});
+
 async function save(page, pending) {
   const index = pending.saves.length;
   await page.locator("#setup-create-button").click();

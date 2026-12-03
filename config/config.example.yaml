@@ -77,7 +77,12 @@ truenas:
   # Username and password login for platforms without API keys (Quantastor).
   api_user: ""
   api_password: ""
-  # core, scale, linux, quantastor, esxi, or ipmi. See the systems examples below.
+  # Proxmox only. The endpoint/token/pin-bound file contains the secret, never
+  # the YAML. See docs/PROXMOX_VE.md for the derived path.
+  token_id: null
+  token_secret_file: null
+  tls_leaf_sha256: null
+  # core, scale, linux, quantastor, esxi, ipmi, or proxmox. See systems below.
   platform: core
   # Middleware wire protocol. ddp is the legacy /websocket endpoint that every
   # CORE and SCALE release exposes; jsonrpc is the JSON-RPC 2.0 API that SCALE
@@ -432,6 +437,18 @@ admin:
 #     # For HA systems the app avoids SSHing to the shared API endpoint and uses
 #     # the node hosts, so follow-up probes land on the node that can see the
 #     # local SES, CLI, and smartctl context.
+#
+#   - id: example-cluster
+#     label: Proxmox VE cluster
+#     truenas:
+#       platform: proxmox
+#       host: https://cluster.example.test
+#       verify_ssl: true
+#       # Replace the synthetic pin, calculate the binding path as documented in
+#       # docs/PROXMOX_VE.md, and mount the matching token file.
+#       token_id: viewer@pve!inventory
+#       tls_leaf_sha256: abbacafeabbacafeabbacafeabbacafeabbacafeabbacafeabbacafeabbacafe
+#       token_secret_file: /run/secrets/proxmox-v1-24e89d5f94b3b69c337a8e3fedc166d47376457835514b425f11b0053ea6a076
 
 layout:
   # Fallback grid when no enclosure profile matches: 60 bays as 4 rows of 15.

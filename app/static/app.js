@@ -1242,7 +1242,9 @@
         profileId: null,
         profileLabel: null,
         eyebrow: `${systemLabel} / All disks`,
-        summary: "Disks on this system, numbered in the order TrueNAS lists them. Positions here are not physical bays.",
+        summary: state.snapshot.selected_system_platform === "proxmox"
+          ? "Local disks on this cluster member. Positions here are not physical bays."
+          : "Disks on this system, numbered in the order TrueNAS lists them. Positions here are not physical bays.",
         enclosureTitle: enclosureLabel,
         edgeLabel: "Not a physical layout",
         faceStyle: "generic",
@@ -10258,6 +10260,7 @@
     const key = String(platform || "core").toLowerCase();
     if (key === "core" || key === "scale") return "TrueNAS API";
     if (key === "quantastor") return "QuantaStor API";
+    if (key === "proxmox") return "Proxmox VE API";
     if (key === "esxi") return "ESXi API";
     return null;
   }
@@ -10508,6 +10511,7 @@
       "storcli-slot": "SSH (StorCLI)",
       ubntstorage: "SSH (UniFi storage)",
       "system-inventory": "disk list",
+      "proxmox-api": "Proxmox VE disk list",
       synthetic_fixture: "demo data",
       manual: "saved assignment",
       import: "imported assignment",
@@ -11339,6 +11343,7 @@
   }
 
   function applyStorageViewRuntime(payload) {
+    const hadViewBay = state.selectedStorageViewRuntimeId && selectedSasFabricTrace()?.kind === "bay";
     const previousSmartKeys = (state.storageViewsRuntime?.views || []).flatMap((view) => (view.slots || []).map((slot) => getStorageViewSmartCacheKey(view, slot))).sort().join("\n");
     state.storageViewsRuntime = payload || {
       system_id: state.selectedSystemId || state.snapshot.selected_system_id || null,
@@ -11349,6 +11354,9 @@
     if (previousSmartKeys !== nextSmartKeys) invalidateSmartRequests();
     pruneSmartSummaryCache();
     ensureStorageViewRuntimeSelection();
+    // The old bay can still exist in the fabric after the selected view slot
+    // moves or loses its mapping. Keep explicit path and node picks independent.
+    if (hadViewBay) state.sasFabric.selectedTraceId = defaultSasFabricTraceId();
   }
 
   async function fetchStorageViewRuntime(force = false, quiet = true) {
@@ -11953,8 +11961,6 @@
         }
       }
       if (!statusOwner.superseded && !rows.includes(statusOwner)) rows.push(statusOwner);
-      // Evicted owners must not reappear after a delayed observation or refresh.
-      if (rows.length > 8) rows.splice(0, rows.length - 8).forEach((row) => { row.superseded = true; });
       if (systemId === (state.selectedSystemId || state.snapshot?.selected_system_id)) renderDiskInventorySyncStatuses();
     };
     const releaseAdmission = () => {
@@ -12034,6 +12040,21 @@
       window.clearInterval(progressTimerId);
       releaseAdmission();
       if (observations.get(observationKey) === owner) observations.delete(observationKey);
+      // Limit finished history, not outstanding requests or watched jobs. A
+      // late completion gets a fresh place in history, but cannot revive a superseded job.
+      const rows = state.diskInventorySync.statuses;
+      const index = rows.indexOf(owner);
+      if (index !== -1) {
+        owner.finished = true;
+        rows.splice(index, 1);
+        rows.push(owner);
+        const finished = rows.filter(row => row.finished);
+        if (finished.length > 8) {
+          const oldest = finished[0];
+          rows.splice(rows.indexOf(oldest), 1);
+          if (oldest.systemId === (state.selectedSystemId || state.snapshot?.selected_system_id)) renderDiskInventorySyncStatuses();
+        }
+      }
     }
   }
 

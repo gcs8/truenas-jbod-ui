@@ -34,6 +34,7 @@ from typing import Any, get_args
 
 import yaml
 
+from app.config import validate_settings_document
 from app.config_errors import ConfigurationError
 from history_service.backup_archive.policy import (
     ENV_POLICY_OVERRIDES,
@@ -443,6 +444,10 @@ def apply_editor_change(
         except ConfigurationError as exc:
             raise PolicyEditError(list(exc.problems)) from None
         document["backups"] = section
+        try:
+            validate_settings_document(document, source=str(path))
+        except ConfigurationError as exc:
+            raise PolicyEditError(list(exc.problems)) from None
         _write_atomically(path, document)
     if record_change is not None:
         subject = f"config={'on' if policy.config.enabled else 'off'} full={'on' if policy.full.enabled else 'off'} targets={len(policy.targets)}"

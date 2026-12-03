@@ -70,6 +70,7 @@ from app.config import (
     _normalize_systems,
     get_settings,
     load_settings,
+    validate_settings_document,
 )
 from app.models.domain import ManualMapping, SasFabricAlias
 from app.services.json_state_budget import (
@@ -2860,7 +2861,9 @@ class SystemBackupService:
                     *(merged_config.get("profiles") or []),
                     *(inspected_profiles or []),
                 ]
-            inspected_settings = _normalize_systems(Settings.model_validate(merged_config))
+            inspected_settings = _normalize_systems(
+                validate_settings_document(merged_config, source="backup configuration")
+            )
             profile_registry = ProfileRegistry(inspected_settings)
             system_count = len(inspected_settings.systems)
             storage_view_count = sum(
@@ -4272,7 +4275,7 @@ class SystemBackupService:
 
     @classmethod
     def _validate_config_member(cls, content: bytes) -> None:
-        Settings.model_validate(cls._load_yaml_mapping(content))
+        validate_settings_document(cls._load_yaml_mapping(content), source="backup config.yaml")
 
     @classmethod
     def _validate_runtime_overrides_member(cls, content: bytes) -> None:
