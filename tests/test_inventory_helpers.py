@@ -898,6 +898,18 @@ class InventoryHelpersTests(unittest.TestCase):
         self.assertIs(index["5000c5003e8252fe"], disk_a)
         self.assertIs(index["5000c5003e825304"], disk_b)
 
+    def test_linux_pool_alias_claimed_by_separate_disks_is_withheld(self):
+        disks = [self._make_disk_record(name, "") for name in ("sda", "sdb")]
+        for disk in disks:
+            assert disk.device_name is not None
+            disk.smart_devices = [disk.device_name, "shared-path"]
+            disk.raw["top_array_name"] = f"array-{disk.device_name}"
+        for order in (disks, disks[::-1]):
+            members = InventoryService._build_linux_topology_members(order)
+            self.assertNotIn("shared-path", members)
+            self.assertEqual(members["sda"].pool_name, "array-sda")
+            self.assertEqual(members["sdb"].pool_name, "array-sdb")
+
     def test_index_disks_by_sas_keeps_all_aliases_for_a_single_disk(self) -> None:
         disk = self._make_disk_record("sdaa", "5000c5003e8253a7")
 
