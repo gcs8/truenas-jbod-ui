@@ -645,13 +645,18 @@ rules, a bounded command shape would look like:
 midclt call user.update USER_ID '{"sudo":true,"sudo_nopasswd":false,"sudo_commands":["/usr/bin/sg_ses ^-p aes /dev/sg[0-9]+$","/usr/bin/sg_ses ^-p ec /dev/sg[0-9]+$","/usr/bin/sg_ses ^--join --filter /dev/sg[0-9]+$","/usr/bin/sg_ses ^--dev-slot-num=[0-9]+ --set=ident /dev/sg[0-9]+$","/usr/bin/sg_ses ^--dev-slot-num=[0-9]+ --clear=ident /dev/sg[0-9]+$","/usr/bin/midclt call disk.sync_all","/usr/bin/midclt ^call core\\.get_jobs \\[\\[\\\"id\\\"\\,\\\"=\\\"\\,[0-9]+\\]\\]$"]}'
 ```
 
+This is the write-enabled shape. The default read-only policy omits the two
+`sg_ses` identify entries and `disk.sync_all`, while retaining the bounded
+`core.get_jobs` poll.
+
 Do not grant the bare `/usr/bin/sg_ses` executable or use a trailing `/dev/sg*`
 argument glob. Sudo globs can consume spaces and trailing options; keep the
 anchored argument regexes above or enumerate exact device commands.
 
-The two `/usr/bin/midclt` entries are only needed if you want the **Full disk
-sync** action from the enclosure header on SCALE; see "Disk Inventory Sync
-Grants" below.
+The `/usr/bin/midclt call disk.sync_all` entry is needed only when the write
+opt-in enables **Full disk sync** on SCALE. The bounded `core.get_jobs` poll is
+read-only and stays in the default policy; see "Disk Inventory Sync Grants"
+below.
 
 ### Example SCALE SSH Commands
 
@@ -743,17 +748,21 @@ temperature thresholds.
 
 The enclosure header's **TrueNAS disk inventory** actions (issue #357) ask the
 TrueNAS middleware to re-read its disk table over the same SSH channel used for
-`sesutil` and `sg_ses`. They need these exact-argument sudo entries; the admin
-bootstrap seeds them for CORE and SCALE:
+`sesutil` and `sg_ses`. The bounded `core.get_jobs` polling entries are part of
+the default read-only policy. The admin bootstrap adds the
+`disk.multipath_sync` and `disk.sync_all` write entries only when the single
+write opt-in is selected:
 
 ```text
-# CORE (the bracket classes avoid TrueNAS escaping the POSIX regex backslashes)
+# CORE write opt-in (the bracket classes avoid TrueNAS escaping POSIX regex backslashes)
 /usr/local/bin/midclt call disk.multipath_sync
 /usr/local/bin/midclt call disk.sync_all
+# CORE default read-only poll
 /usr/local/bin/midclt ^call core[.]get_jobs [[][[]"id","=",[0-9]+[]][]]$
 
-# SCALE
+# SCALE write opt-in
 /usr/bin/midclt call disk.sync_all
+# SCALE default read-only poll
 /usr/bin/midclt ^call core[.]get_jobs [[][[]"id","=",[0-9]+[]][]]$
 ```
 
