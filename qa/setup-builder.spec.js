@@ -29,6 +29,7 @@ for (const [width, advanced] of [[390, false], [390, true], [1920, false], [1920
     context.on('request', r => { if (r.url() !== url) requests.push(r.url()); });
     await context.setOffline(true);
     await page.goto(url);
+    await expect(page.getByRole('radio', {name:'Trust the certificate it shows the first time (recommended)', exact:true})).toBeChecked();
     await capture('connection');
     await expect(page.getByLabel('Docker host bind address')).not.toBeVisible();
     await page.getByRole('button', {name:'Download setup.zip'}).click();
@@ -45,11 +46,14 @@ for (const [width, advanced] of [[390, false], [390, true], [1920, false], [1920
       await page.keyboard.press('Enter');
       await page.locator('#admin').check(); await page.locator('#backup').check();
       await page.locator('#ssh').check(); await page.locator('#sshUser').fill('reader');
-      await page.locator('#trust').selectOption('file');
+      await page.getByRole('radio', {name:'I have my own certificate authority file (advanced)'}).check();
       await page.locator('#access').selectOption('lan');
       await expect(page.locator('#basic')).toBeChecked();
       await page.locator('#password').fill('synthetic example');
-      await page.locator('#updates').selectOption('latest');
+      await page.getByRole('radio', {name:'Always follow the newest release'}).check();
+      for (const label of await page.locator('.radio-choice span').all()) {
+        expect(await label.evaluate(n => n.scrollWidth <= n.clientWidth + 1)).toBe(true);
+      }
       await expect(page.locator('#updateHelp')).toContainText('without review');
       await capture('advanced');
       await page.getByRole('button', {name:'Preview files'}).click();

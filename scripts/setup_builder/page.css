@@ -113,7 +113,7 @@ hr {
 label {
   display: block;
 }
-input:not([type=checkbox]),select {
+input:not([type=checkbox]):not([type=radio]),select {
   font: inherit;
   width: 100%;
   color: var(--text);
@@ -204,6 +204,19 @@ ol li {
 #preview pre {
   max-height: 330px;
   overflow: auto;
+}
+.radio-choice {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: 8px;
+  cursor: pointer;
+}
+.radio-choice input {
+  width: 1.15rem;
+  height: 1.15rem;
+  margin: .2rem 0 0;
+  accent-color: var(--accent);
 }
 [hidden] {
   display: none!important;

@@ -8,19 +8,20 @@
   for (const [id, name] of Object.entries(m.profiles)) el('profile').add(new Option(name, id));
   const form = document.querySelector('form');
   for (const [key, value] of Object.entries(initial)) {
-    if (typeof value === 'boolean') el(key).checked = value; else el(key).value = value;
+    if (el(key).type === 'radio') form.elements.namedItem(key).value = value;
+    else if (typeof value === 'boolean') el(key).checked = value; else el(key).value = value;
   }
   // Inline explanations belong to their fields, including those revealed by the Advanced disclosure.
   for (const label of form.querySelectorAll('label')) {
     const control = label.control, help = label.nextElementSibling;
-    if (control && help?.tagName === 'P') {
+    if (control && control.type !== 'radio' && help?.tagName === 'P') {
       help.id ||= `${control.id}Help`; control.setAttribute('aria-describedby', help.id);
     }
   }
   const random = crypto.getRandomValues(new Uint8Array(32));
   const historyToken = Array.from(random, n => n.toString(16).padStart(2, '0')).join('');
   const read = () => Object.fromEntries(Object.entries(initial).map(([key, value]) =>
-    [key, typeof value === 'boolean' ? el(key).checked : el(key).value]));
+    [key, el(key).type === 'radio' ? form.elements.namedItem(key).value : typeof value === 'boolean' ? el(key).checked : el(key).value]));
   function sync() {
     const o = read(), only = SetupPackage.sshOnly(o.platform);
     el('apiUserRow').hidden = o.platform !== 'quantastor'; el('keyRow').hidden = only;
@@ -102,7 +103,7 @@
   form.addEventListener('submit', e => { e.preventDefault(); act(true); });
   form.addEventListener('input', e => {
     if ((e.target === el('access') && el('access').value === 'lan') || (e.target === el('admin') && el('admin').checked)) el('basic').checked = true;
-    if (e.target === el('trust') && el('trust').value === 'file') el('advanced').open = true;
+    if (e.target.name === 'trust' && e.target.value === 'file') el('advanced').open = true;
     clearError(); sync();
   });
   el('advanced').addEventListener('toggle', () => { el('accessControls').hidden = !(read().access === 'lan' || read().admin || read().basic || el('advanced').open); });
