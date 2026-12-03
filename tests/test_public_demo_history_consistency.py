@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class PublicDemoHistoryConsistencyTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.fixture = load_public_demo_fixture(ROOT / "tests/fixtures/public_demo/public_demo.json")
+        self.fixture = load_public_demo_fixture(ROOT / "tests/fixtures/public_demo/public_demo.json").scope()
         self.slot = next(slot for slot in self.fixture.slots if slot.slot == 57)
         self.history = _history_payload(
             self.fixture,

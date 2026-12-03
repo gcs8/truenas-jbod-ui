@@ -4,8 +4,11 @@
 self-contained snapshot built from `tests/fixtures/public_demo/public_demo.json`
 and the source graph in `scripts/public_demo_inputs.py`.
 
-The fixture is synthetic. The build does not read app configuration, credentials,
-history databases, caches, logs, or live systems.
+For the next stable build, the project owner chose to mirror a real deployment's
+chassis geometry, drive models, capacities, vdev layout and known path wiring.
+Every identifier, name, serial, address and telemetry value is synthetic. Built-in
+profiles stand in for unconfirmed chassis faces. The build does not read app
+configuration, credentials, history databases, caches, logs or live systems.
 
 ## Build
 
