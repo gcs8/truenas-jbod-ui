@@ -726,6 +726,13 @@ planted, a missing module or import error, a test file that does not load or
 runs no test, a run that reports no test count, and any failure from test or
 harness code (a fixture, a hook, an exception a test's own code throws), even
 beside an assertion that failed, fail it.
+`Disposable release fixtures (advisory)` runs on relevant same-repository PRs,
+nightly on `main`, and on manual dispatch. Each run uses a GitHub-hosted
+`ubuntu-latest` VM with its own Docker daemon. Fork PRs do not run the job.
+The job builds once, shares one running matrix variant with the browser and
+perf checks and has a 25-minute cap. It adds no dependency to required checks.
+See the [release checklist](docs/RELEASE_CHECKLIST.md) for what it does not test.
+
 Publish workflows are release gates,
 not ordinary pull-request checks. `PR type labels` is a labelling helper, not a
 check. If a check name changes, update branch protection and this list together

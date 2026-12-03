@@ -51,6 +51,8 @@ MATRIX_CONTAINER_NAMES = {
 SYNTHETIC_BACKUP_PASSPHRASE = "synthetic-compose-matrix-backup-passphrase"
 SCHEDULER_WAIT_SECONDS = 90
 COMMAND_TIMEOUT_SECONDS = 300
+DIAGNOSTIC_TIMEOUT_SECONDS = 30
+CLEANUP_TIMEOUT_SECONDS = 90
 MAPPING_WAIT_SECONDS = 30
 SUCCESS_MARKER = (
     "compose_runtime_matrix=ok variants=8 ui_alias_cycles=5 "
@@ -151,6 +153,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ui-port", type=int, required=True)
     parser.add_argument("--history-port", type=int, required=True)
     parser.add_argument("--admin-port", type=int, required=True)
+    parser.add_argument("--release-fixture-checks", action="store_true",
+                        help="Run the offline restore browser checks and both perf harnesses on the fixture stack.")
     parser.add_argument("--ack", required=True)
     return parser.parse_args()
 
@@ -268,20 +272,24 @@ def _run(
     command: Sequence[str],
     *,
     capture_output: bool = False,
+    check: bool = True,
+    timeout: int | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    if timeout is None:
+        timeout = COMMAND_TIMEOUT_SECONDS
     try:
         return subprocess.run(
             list(command),
-            check=True,
+            check=check,
             env=_child_environment(),
             capture_output=capture_output,
             text=True,
-            timeout=COMMAND_TIMEOUT_SECONDS,
+            timeout=timeout,
         )
     except subprocess.TimeoutExpired:
         # Commands and their output can contain local paths or credentials.
         raise RuntimeError(
-            f"Matrix command exceeded its {COMMAND_TIMEOUT_SECONDS}-second deadline."
+            f"Matrix command exceeded its {timeout}-second deadline."
         ) from None
 
 
@@ -1357,12 +1365,19 @@ def _verify_admin_initial_setup(root: Path, prefix: Sequence[str], ports: Ports)
 
 
 def _safe_diagnostics(prefix: Sequence[str]) -> None:
-    subprocess.run((*prefix, "ps", "--all"), check=False, env=_child_environment())
-    subprocess.run(
-        (*prefix, "logs", "--no-color", "--timestamps", "--tail", "200"),
-        check=False,
-        env=_child_environment(),
-    )
+    failures = []
+    for args in (("ps", "--all"), ("logs", "--no-color", "--timestamps", "--tail", "200")):
+        try:
+            result = _run((*prefix, *args), check=False, timeout=DIAGNOSTIC_TIMEOUT_SECONDS)
+        except RuntimeError as exc:
+            failures.append(f"{args[0]}: {exc}")
+        except OSError:
+            failures.append(f"{args[0]}: could not start command")
+        else:
+            if result.returncode:
+                failures.append(f"{args[0]}: exit {result.returncode}")
+    if failures:
+        raise RuntimeError("; ".join(failures))
 
 
 def _assert_compose_resources_removed(project: str) -> None:
@@ -1418,11 +1433,7 @@ def _cleanup_after_run(step: Callable[[], None], description: str) -> bool:
 def _remove_runtime_root(runtime_root: Path, *, require_empty: bool = False) -> None:
     if require_empty and runtime_root.exists() and next(runtime_root.iterdir(), None) is not None:
         raise RuntimeError(f"Compose matrix recovery configuration retained at {runtime_root}")
-    cleanup = subprocess.run(
-        ("sudo", "rm", "-rf", str(runtime_root)),
-        check=False,
-        env=_child_environment(),
-    )
+    cleanup = _run(("sudo", "rm", "-rf", str(runtime_root)), check=False, timeout=CLEANUP_TIMEOUT_SECONDS)
     if cleanup.returncode != 0 or runtime_root.exists():
         raise RuntimeError("Compose matrix runtime-root cleanup failed.")
 
@@ -1430,8 +1441,8 @@ def _remove_runtime_root(runtime_root: Path, *, require_empty: bool = False) -> 
 def _cleanup_variant(prefix: Sequence[str], root: Path) -> None:
     down_error: BaseException | None = None
     try:
-        result = subprocess.run((*prefix, "down", "--volumes", "--remove-orphans"),
-                                check=False, env=_child_environment())
+        result = _run((*prefix, "down", "--volumes", "--remove-orphans"),
+                      check=False, timeout=CLEANUP_TIMEOUT_SECONDS)
         if result.returncode != 0:
             raise RuntimeError("Compose matrix variant cleanup failed.")
     except BaseException as error:
@@ -1599,6 +1610,16 @@ def _verify_runtime_contract(
         raise RuntimeError("Compose runtime service set contract mismatch.")
 
 
+def _run_release_fixture_checks(root: Path, ports: Ports) -> None:
+    # Reuse the restore drill's exact offline spec selection and private output
+    # handling, not its backup, import, live-browser or appliance transports.
+    from scripts.run_private_qa_restore import _run_browser_and_perf
+
+    with tempfile.TemporaryDirectory(dir=root, prefix="fixture-checks-") as directory:
+        _run_browser_and_perf(ROOT, ports, AUTH_USERNAME, AUTH_PASSWORD, Path(directory),
+                              live_read_only=False, fixture_app_perf=True)
+
+
 def _run_variant(
     runtime_root: Path,
     variant: Variant,
@@ -1608,6 +1629,7 @@ def _run_variant(
     image: str,
     ports: Ports,
     source_commit: str,
+    release_fixture_checks: bool = False,
 ) -> None:
     root = runtime_root / variant.name
     prefix = _compose_prefix(root, variant)
@@ -1673,6 +1695,9 @@ def _run_variant(
                 _verify_scheduler_disabled(prefix)
         final_services = (*variant.services, "enclosure-ui") if variant.admin_initial_setup else variant.services
         _verify_runtime_contract(prefix, model, final_services, source_commit)
+        if release_fixture_checks and variant.name == "ui-history-admin":
+            _run_release_fixture_checks(root, ports)
+            print("release_fixture_checks=ok offline_browser=pass app_perf=pass history_perf=pass", flush=True)
         print(
             json.dumps(
                 {
@@ -1731,6 +1756,7 @@ def main() -> int:
                 image=args.image,
                 ports=ports,
                 source_commit=args.source_commit,
+                release_fixture_checks=args.release_fixture_checks,
             )
     finally:
         _cleanup_after_run(

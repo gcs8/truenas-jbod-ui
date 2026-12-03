@@ -1,0 +1,113 @@
+name: Release fixture QA
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'app/**'
+      - 'admin_service/**'
+      - 'history_service/**'
+      - 'docker-compose*.yml'
+      - 'Dockerfile'
+      - '.dockerignore'
+      - 'requirements*'
+      - 'package*.json'
+      - 'playwright.config.js'
+      - 'qa/private-restore.spec.js'
+      - 'qa/admin-operations.spec.js'
+      - 'config/**'
+      - 'scripts/run_compose_runtime_matrix.py'
+      - 'scripts/run_private_qa_restore.py'
+      - 'scripts/run_perf_harness.py'
+      - 'scripts/run_history_perf_harness.py'
+      - 'scripts/prepare_nonroot_bind_mounts.py'
+      - 'tests/fixtures/ci-smoke-config.yaml'
+      - 'tests/fixtures/compose-runtime-*'
+      - 'tests/test_compose_runtime*.py'
+      - 'tests/test_private_qa_restore.py'
+      - 'tests/test_ci_contract.py'
+      - '.github/workflows/release-fixtures.yml'
+  workflow_dispatch:
+  schedule:
+    - cron: '17 6 * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  release-fixtures:
+    name: Disposable release fixtures (advisory)
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'schedule' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    concurrency:
+      group: release-fixtures-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - name: Check out fixture source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.12'
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Prepare disposable tools and build the image once
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          scratch=$(mktemp -d "$RUNNER_TEMP/release-fixtures.XXXXXXXX")
+          export DOCKER_CONFIG="$scratch/docker-config"
+          mkdir "$DOCKER_CONFIG"
+          docker_local() {
+            env -u DOCKER_CONTEXT -u BUILDX_BUILDER -u DOCKER_TLS_VERIFY -u DOCKER_CERT_PATH \
+              docker --host unix:///var/run/docker.sock "$@"
+          }
+          swarm=$(docker_local info --format '{{.Swarm.LocalNodeState}}')
+          test "$swarm" = inactive
+          containers=$(docker_local container ls --all --quiet)
+          test -z "$containers"
+          python3 -m pip install --require-hashes -r requirements.lock
+          google-chrome --version
+          npm ci --ignore-scripts --no-audit
+          revision=$(git rev-parse HEAD)
+          tag="local/release-fixtures:$revision"
+          docker_local build --builder default --tag "$tag" --build-arg "SOURCE_COMMIT=$revision" .
+          docker_local image inspect --format '{{.Id}}' "$tag" > "$scratch/iid"
+          printf 'QA_SCRATCH=%s\n' "$scratch" >> "$GITHUB_ENV"
+
+      - name: Run all fixture variants and release harnesses
+        shell: bash
+        env:
+          PLAYWRIGHT_BROWSER_CHANNEL: chrome
+        run: |
+          set -euo pipefail
+          umask 077
+          image=$(<"$QA_SCRATCH/iid")
+          revision=$(git rev-parse HEAD)
+          if python3 scripts/run_compose_runtime_matrix.py --compose docker-compose.yml \
+            --config-fixture tests/fixtures/ci-smoke-config.yaml --source-commit "$revision" --image "$image" \
+            --scratch-root "$QA_SCRATCH" --runtime-root "$QA_SCRATCH/matrix" \
+            --ui-port 19080 --history-port 19081 --admin-port 19082 \
+            --ack I_APPROVE_DISPOSABLE_COMPOSE_QA --release-fixture-checks >"$QA_SCRATCH/matrix.log" 2>&1; then
+            :
+          else
+            rc=$?
+            # Show the fixture assertion and traceback locations, not Docker logs or argv.
+            grep -E '^  File ".*/scripts/[a-z_]+\.py", line [0-9]+, in [a-z_]+$|^(RuntimeError|ValueError|QaRestoreError|scripts\.run_private_qa_restore\.QaRestoreError):' "$QA_SCRATCH/matrix.log" >&2 || :
+            exit "$rc"
+          fi
+          grep -F 'compose_runtime_matrix=ok variants=8 ' "$QA_SCRATCH/matrix.log"
+          grep -Fx 'release_fixture_checks=ok offline_browser=pass app_perf=pass history_perf=pass' "$QA_SCRATCH/matrix.log"
+          test ! -e "$QA_SCRATCH/matrix"
