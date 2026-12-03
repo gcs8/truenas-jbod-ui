@@ -175,6 +175,20 @@ test("control: the current enabled preview renders its success", async () => {
   assert.equal(view.elements.setupBootstrapSudoersName.textContent, "synthetic-current");
 });
 
+test("the preview lists only names of unrecognized custom sudo commands", async () => {
+  const view = fixture();
+  const current = view.context.refreshSudoersPreview();
+  view.requests[0].reply.resolve({
+    filename: "synthetic-current",
+    detail: "Only bounded reads are included.",
+    content: "CURRENT-PERMISSIONS",
+    dropped_command_names: ["custom-reader", "sh"],
+  });
+  await current;
+  assert.match(view.detail(), /Unrecognized custom sudo commands were omitted: custom-reader, sh\./);
+  assert.doesNotMatch(view.detail(), /--label|synthetic-argument/);
+});
+
 test("control: the current enabled preview renders its error", async () => {
   const view = fixture();
   const current = view.context.refreshSudoersPreview();

@@ -731,6 +731,7 @@ class ServiceAccountBootstrapService:
                 "path_candidates": [],
                 "detail": IPMI_BOOTSTRAP_UNSUPPORTED_DETAIL,
                 "content": f"# {IPMI_BOOTSTRAP_UNSUPPORTED_DETAIL}\n",
+                "dropped_command_names": [],
             }
         if platform == "esxi":
             return {
@@ -742,6 +743,7 @@ class ServiceAccountBootstrapService:
                     "# VMware ESXi does not use the Linux sudoers/bootstrap flow.\n"
                     "# Keep the saved SSH credentials or key directly on the system entry instead.\n"
                 ),
+                "dropped_command_names": [],
             }
         if not install_sudo_rules:
             if platform == "core":
@@ -754,6 +756,7 @@ class ServiceAccountBootstrapService:
                         "the middleware user.update permission command."
                     ),
                     "content": "# CORE midclt permission update disabled for this bootstrap run.\n",
+                    "dropped_command_names": [],
                 }
             return {
                 "enabled": False,
@@ -764,11 +767,16 @@ class ServiceAccountBootstrapService:
                     "for the final service account."
                 ),
                 "content": "# Sudo rules disabled for this bootstrap run.\n",
+                "dropped_command_names": [],
             }
         if any(cls._sudo_command_contains_credentials(command) for command in requested_commands or ()):
             raise ValueError(
                 "Sudoers preview cannot display commands with credential-shaped arguments."
             )
+        dropped_command_names = cls._dropped_requested_sudo_command_names(
+            platform,
+            requested_commands,
+        )
         if platform == "core":
             return {
                 "enabled": True,
@@ -781,10 +789,11 @@ class ServiceAccountBootstrapService:
                     + (
                         "Read commands plus the opted-in identify and disk inventory write commands are included."
                         if allow_write_commands
-                        else "Only read commands are included; write controls stay unavailable."
+                        else "Only read commands are included; write actions are not granted."
                     )
                 ),
                 "write_commands_included": allow_write_commands,
+                "dropped_command_names": dropped_command_names,
                 "content": cls._build_core_midclt_user_update_command(
                     "USER_ID",
                     requested_commands=requested_commands,
@@ -803,10 +812,11 @@ class ServiceAccountBootstrapService:
                 + (
                     "Read commands plus the opted-in identify and disk inventory write commands are included."
                     if allow_write_commands
-                    else "Only read commands are included; write controls stay unavailable."
+                    else "Only read commands are included; write actions are not granted."
                 )
             ),
             "write_commands_included": allow_write_commands,
+            "dropped_command_names": dropped_command_names,
             "content": cls._build_sudoers_content(
                 service_user,
                 platform,
@@ -948,6 +958,32 @@ class ServiceAccountBootstrapService:
         if not commands:
             raise ValueError("No command-limited sudo policy is available for this platform.")
         return commands
+
+    @classmethod
+    def _dropped_requested_sudo_command_names(
+        cls,
+        platform: str,
+        requested_commands: list[str] | tuple[str, ...] | None,
+    ) -> list[str]:
+        """Return basename-only labels for requested commands the policy omitted."""
+
+        allowed_commands = set(READ_SUDO_COMMANDS_BY_PLATFORM.get(platform, ()))
+        allowed_commands.update(WRITE_SUDO_COMMANDS_BY_PLATFORM.get(platform, ()))
+        names: list[str] = []
+        for command in cls._normalize_requested_sudo_commands(requested_commands or ()):
+            if command in allowed_commands:
+                continue
+            try:
+                tokens = shlex.split(command)
+            except ValueError:
+                tokens = command.split()
+            if not tokens:
+                continue
+            name = Path(tokens[0]).name
+            if not re.fullmatch(r"[A-Za-z0-9._+-]{1,64}", name) or name in names:
+                continue
+            names.append(name)
+        return names
 
     @classmethod
     def _normalize_requested_sudo_commands(cls, commands: list[str] | tuple[str, ...]) -> tuple[str, ...]:

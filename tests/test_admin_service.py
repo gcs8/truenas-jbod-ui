@@ -4937,6 +4937,7 @@ class AdminSudoPreviewRouteTests(unittest.TestCase):
                         "sudo -n /usr/bin/sg_ses -p aes /dev/sg26",
                         "sudo -n /usr/bin/sg_ses -p ec /dev/sg37",
                         "sudo -n /usr/bin/sg_ses --join --filter /dev/sg26",
+                        "sudo -n /usr/bin/custom-reader --label synthetic-preview-marker",
                     ],
                 )
             )
@@ -4957,6 +4958,8 @@ class AdminSudoPreviewRouteTests(unittest.TestCase):
         self.assertNotIn("--clear=ident", payload["content"])
         self.assertNotIn("disk.sync_all", payload["content"])
         self.assertNotIn("/usr/sbin/zpool status -gP", payload["content"])
+        self.assertEqual(payload["dropped_command_names"], ["custom-reader"])
+        self.assertNotIn("synthetic-preview-marker", json.dumps(payload))
 
     def test_sudoers_preview_route_adds_write_commands_only_on_opt_in(self) -> None:
         route = next(route for route in admin_app.routes if route.path == "/api/admin/system-setup/sudoers-preview")

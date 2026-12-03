@@ -523,6 +523,26 @@ class ServiceAccountBootstrapServiceTests(unittest.TestCase):
                     self.assertNotIn(canonical_write, read_only)
                     self.assertIn(canonical_write, opted_in)
 
+    def test_preview_reports_only_names_of_unrecognized_custom_sudo_commands(self) -> None:
+        marker = "synthetic-argument-must-not-leak"
+        preview = ServiceAccountBootstrapService.build_sudoers_preview(
+            "jbodmap",
+            "scale",
+            requested_commands=[
+                f"sudo -n /usr/bin/custom-reader --label {marker}",
+                f"sudo -n /bin/sh -c 'printf {marker}'",
+                "sudo -n /usr/bin/custom-reader --other ignored",
+                "sudo -n /usr/bin/sg_ses -p aes /dev/sg7",
+            ],
+        )
+
+        self.assertEqual(preview["dropped_command_names"], ["custom-reader", "sh"])
+        self.assertNotIn(marker, json.dumps(preview))
+        content = preview["content"]
+        self.assertIsInstance(content, str)
+        assert isinstance(content, str)
+        self.assertIn(account_bootstrap.LINUX_SG_SES_SUDO_COMMANDS[0], content)
+
     def test_sudoers_rendering_has_no_write_grants_until_opted_in(self) -> None:
         read_only = ServiceAccountBootstrapService._build_sudoers_content("jbodmap", "scale")
         opted_in = ServiceAccountBootstrapService._build_sudoers_content(
@@ -2213,7 +2233,7 @@ class BootstrapPolicyAdmissionTests(unittest.TestCase):
         )
 
     @staticmethod
-    def payload(platform, *, commands=(), install=True):
+    def payload(platform, *, commands=(), install=True, allow_writes=False):
         return SystemSetupBootstrapRequest(
             platform=platform,
             host="host.example.test",
@@ -2222,6 +2242,7 @@ class BootstrapPolicyAdmissionTests(unittest.TestCase):
             service_public_key="ssh-ed25519 placeholder",
             sudo_commands=list(commands),
             install_sudo_rules=install,
+            allow_write_commands=allow_writes,
         )
 
     def assert_bootstrap_refused(self, payload, message):
@@ -2291,15 +2312,21 @@ class BootstrapPolicyAdmissionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "No command-limited sudo policy"):
                 self.service._build_core_midclt_user_update_payload([])
 
-    def assert_preview_matches_recorded_script(self, platform, commands):
+    def assert_preview_matches_recorded_script(self, platform, commands, *, allow_writes=False):
         preview = self.service.build_sudoers_preview(
-            "jbodmap", platform, requested_commands=commands
+            "jbodmap",
+            platform,
+            requested_commands=commands,
+            allow_write_commands=allow_writes,
         )
         self.assertTrue(preview["enabled"])
         assert isinstance(preview["content"], str)
         self.assertNotIn("NOPASSWD: ALL", preview["content"])
-        result = self.service.bootstrap_service_account(self.payload(platform, commands=commands))
+        result = self.service.bootstrap_service_account(
+            self.payload(platform, commands=commands, allow_writes=allow_writes)
+        )
         self.assertTrue(result["ok"])
+        self.assertEqual(result["write_rules_installed"], allow_writes)
         self.assertEqual(FakeProbe.last_command, "/bin/sh -s")
         assert isinstance(FakeProbe.last_stdin, str)
         if platform == "core":
@@ -2310,7 +2337,13 @@ class BootstrapPolicyAdmissionTests(unittest.TestCase):
             self.assertTrue(decoded["sudo_nopasswd"])
             self.assertEqual(
                 decoded["sudo_commands"],
-                list(self.service._resolve_sudo_commands(platform, commands)),
+                list(
+                    self.service._resolve_sudo_commands(
+                        platform,
+                        commands,
+                        allow_write_commands=allow_writes,
+                    )
+                ),
             )
         else:
             self.assertIn(preview["content"], FakeProbe.last_stdin)
@@ -2319,12 +2352,30 @@ class BootstrapPolicyAdmissionTests(unittest.TestCase):
     def test_supported_defaults_match_preview_and_recorded_execution(self):
         for platform in self.platforms:
             for commands in ([], [" ", "sudo -n", "/usr/bin/id"]):
-                with self.subTest(platform=platform, commands=commands):
-                    self.assertEqual(
-                        self.service._resolve_sudo_commands(platform, commands),
-                        SUDO_COMMANDS_BY_PLATFORM[platform],
-                    )
-                    self.assert_preview_matches_recorded_script(platform, commands)
+                for allow_writes in (False, True):
+                    with self.subTest(
+                        platform=platform,
+                        commands=commands,
+                        allow_writes=allow_writes,
+                    ):
+                        expected = SUDO_COMMANDS_BY_PLATFORM[platform]
+                        if allow_writes:
+                            expected = self.service._dedupe_commands(
+                                (*expected, *account_bootstrap.WRITE_SUDO_COMMANDS_BY_PLATFORM[platform])
+                            )
+                        self.assertEqual(
+                            self.service._resolve_sudo_commands(
+                                platform,
+                                commands,
+                                allow_write_commands=allow_writes,
+                            ),
+                            expected,
+                        )
+                        self.assert_preview_matches_recorded_script(
+                            platform,
+                            commands,
+                            allow_writes=allow_writes,
+                        )
 
     def test_unknown_custom_commands_are_dropped_with_preview_parity(self):
         for platform in self.platforms:

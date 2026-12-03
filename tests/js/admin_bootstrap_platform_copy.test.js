@@ -120,7 +120,7 @@ for (const platform of ["linux", "core", "scale", "quantastor"]) {
     assert.equal(elements.setupBootstrapInstallSudo.checked, true);
     assert.equal(elements.setupBootstrapAllowWrites.checked, false);
     assert.equal(elements.setupBootstrapAllowWrites.disabled, false);
-    assert.match(elements.setupBootstrapResult.textContent, /Write controls.*unavailable/i);
+    assert.match(elements.setupBootstrapResult.textContent, /write actions will be refused by the appliance/i);
     assert.ok(fields.every((field) => !field.disabled));
     await context.refreshSudoersPreview();
     assert.equal(requests.length, 1);
@@ -151,11 +151,12 @@ for (const platform of ["linux", "core", "scale", "quantastor"]) {
   });
 }
 
-test("the setup page has one unchecked write opt-in with explicit unavailable-state copy", () => {
+test("the setup page has one unchecked write opt-in with accurate refusal copy", () => {
   assert.match(TEMPLATE, /id="setup-bootstrap-allow-writes"[^>]*type="checkbox"/);
   assert.doesNotMatch(TEMPLATE, /id="setup-bootstrap-allow-writes"[^>]*\schecked(?:\s|>)/);
   assert.match(TEMPLATE, /Allow identify lights and TrueNAS disk inventory sync/);
-  assert.match(TEMPLATE, /Write controls stay unavailable unless this permission is installed/);
+  assert.match(TEMPLATE, /Without this permission, identify-light and other write actions will be refused by the appliance/);
+  assert.doesNotMatch(TEMPLATE, /Write controls stay unavailable unless this permission is installed/);
 });
 
 for (const platform of ["linux", "core", "scale", "quantastor"]) {
@@ -166,7 +167,7 @@ for (const platform of ["linux", "core", "scale", "quantastor"]) {
     await context.refreshSudoersPreview();
     assert.equal(requests[0].payload.allow_write_commands, true);
     assert.equal(context.collectBootstrapPayload().allow_write_commands, true);
-    assert.match(elements.setupBootstrapResult.textContent, /write controls will be enabled/i);
+    assert.match(elements.setupBootstrapResult.textContent, /appliance will allow.*identify-light/i);
   });
 }
 

@@ -4418,11 +4418,19 @@
     const filename = String(preview.filename || `truenas-jbod-ui-${serviceUser}`).trim();
     const detail = String(preview.detail || "").trim();
     const content = String(preview.content || "").trimEnd();
+    const droppedCommandNames = Array.isArray(preview.dropped_command_names)
+      ? preview.dropped_command_names
+        .map((name) => String(name || "").trim())
+        .filter((name, index, names) => /^[A-Za-z0-9._+-]{1,64}$/.test(name) && names.indexOf(name) === index)
+      : [];
+    const baseDetail = detail
+      || "This is the exact command-limited permission update bootstrap would apply for the final service account.";
+    const droppedDetail = droppedCommandNames.length
+      ? ` Unrecognized custom sudo commands were omitted: ${droppedCommandNames.join(", ")}.`
+      : "";
 
     elements.setupBootstrapSudoersName.textContent = filename;
-    elements.setupBootstrapSudoersDetail.textContent =
-      detail
-      || "This is the exact command-limited permission update bootstrap would apply for the final service account.";
+    elements.setupBootstrapSudoersDetail.textContent = `${baseDetail}${droppedDetail}`;
     elements.setupBootstrapSudoersPreview.textContent =
       content || "# No sudoers preview available.\n";
   }
@@ -4789,8 +4797,8 @@
     const allowWriteCommands = installReadCommands && Boolean(elements.setupBootstrapAllowWrites?.checked);
     if (elements.setupBootstrapWriteNote) {
       elements.setupBootstrapWriteNote.textContent = allowWriteCommands
-        ? "Write controls will be enabled by command-limited identify and disk inventory permissions."
-        : "Write controls stay unavailable unless this permission is installed. Read-only commands are granted by default.";
+        ? "The appliance will allow the app's command-limited identify-light and disk-inventory actions."
+        : "Without this permission, identify-light and other write actions will be refused by the appliance. Read-only commands are granted by default.";
     }
     if (elements.setupBootstrapFields) {
       elements.setupBootstrapFields.classList.toggle("is-disabled", sshEnabled && !bootstrapEnabled);
@@ -4807,11 +4815,11 @@
       } else if (!bootstrapEnabled) {
         elements.setupBootstrapResult.textContent = "Bootstrap is off by default for saved systems. Enable it only when you intend to run one-time service-account setup.";
       } else if (!installReadCommands) {
-        elements.setupBootstrapResult.textContent = "The account key will be installed without command permissions. Read and write controls that need sudo stay unavailable.";
+        elements.setupBootstrapResult.textContent = "The account key will be installed without command permissions. Actions that need sudo will be refused by the appliance.";
       } else if (allowWriteCommands) {
-        elements.setupBootstrapResult.textContent = "Read commands will be granted, and command-limited write controls will be enabled for identify lights and TrueNAS disk inventory sync.";
+        elements.setupBootstrapResult.textContent = "Read commands will be granted, and the appliance will allow command-limited identify-light and TrueNAS disk-inventory actions.";
       } else {
-        elements.setupBootstrapResult.textContent = "Read commands will be granted. Write controls stay unavailable unless you select the write opt-in.";
+        elements.setupBootstrapResult.textContent = "Read commands will be granted. Without the write opt-in, identify-light and other write actions will be refused by the appliance.";
       }
     }
   }
@@ -7972,8 +7980,8 @@
           ? `Permissions: ${result.permission_target || result.sudoers_path || "installed"}.`
           : "Permission update skipped.";
         const writeState = result.write_rules_installed
-          ? "Identify-light and TrueNAS disk inventory write controls were granted."
-          : "Write controls remain unavailable because write commands were not granted.";
+          ? "Identify-light and TrueNAS disk-inventory write actions were granted."
+          : "Identify-light and other write actions were not granted and will be refused by the appliance.";
         elements.setupBootstrapResult.textContent = `${result.detail || `Provisioned ${result.service_user || payload.service_user}.`} ${sudoState} ${writeState}`;
       }
       if (elements.setupResult) {
