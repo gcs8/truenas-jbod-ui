@@ -177,6 +177,12 @@ test("public demo static artifact is explorable without a live backend", async (
   // The bay grid must be the enclosure, not a flat wrapped chip list: one
   // layout per controller lane, four rows each, the 6 | 6 | 3 column groups
   // the CSE-946 profile declares, and the same edge cue the chassis prints.
+  if (multi) {
+    const paths = page.locator("#sas-fabric-lanes .sas-fabric-path-card");
+    await expect(paths.filter({ hasText: /passive/i })).toHaveCount(1);
+    await expect(page.locator("#sas-fabric-lanes .status-passive")).toHaveCount(1);
+    await expect(page.locator("#sas-fabric-lanes .status-fail, #sas-fabric-lanes .status-failed")).toHaveCount(0);
+  }
   const fabricLayouts = page.locator("#sas-fabric-lanes .sas-fabric-bay-layout");
   await expect(fabricLayouts).toHaveCount(2);
   const firstLayout = fabricLayouts.first();
@@ -259,7 +265,16 @@ test("public demo static artifact is explorable without a live backend", async (
     expect(widths[1]).toBeGreaterThan(widths[0]);
     expect(widths[1]).toBeCloseTo(widths[2]);
     expect(widths[0]).toBeCloseTo(widths[3]);
-    await expect(page.locator("#detail-kv-grid")).toContainText("Samsung SSD 970 EVO 2TB");
+    const detail = page.locator("#detail-kv-grid");
+    await expect(detail).toContainText("Samsung SSD 970 EVO 2TB");
+    for (const [slot, role, vdev] of [[0, "cache", "cache"], [1, "log", "mirror-9"],
+                                      [2, "log", "mirror-9"], [3, "cache", "cache"]]) {
+      await page.locator(`#slot-grid .slot-tile[data-slot="${slot}"]`).click();
+      await expect(detail.locator(".kv-row").filter({ hasText: "Class" })).toContainText(role);
+      await expect(detail.locator(".kv-row").filter({ hasText: "Vdev" })).toContainText(vdev);
+      await expect(detail.locator(".kv-row").filter({ hasText: "Pool" })).toContainText("demo-capacity");
+    }
+    await page.locator('#slot-grid .slot-tile[data-slot="0"]').click();
   } else {
     await expect(page.locator("#detail-kv-grid")).toContainText("Demo NVMe Flash 2TB");
   }

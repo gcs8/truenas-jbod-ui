@@ -42,8 +42,8 @@ test("the generated public demo embeds a frozen fabric payload that lights the b
   assert.equal(payload.controllers.length, 2);
   assert.equal(payload.paths.length, 3);
   assert.ok(
-    payload.paths.some((entry) => entry.state !== "active"),
-    "at least one non-active path so the degraded lane is visible"
+    payload.paths.some((entry) => entry.state === "passive"),
+    "a standby path remains passive in the exported map"
   );
 
   const laneSlots = new Map();

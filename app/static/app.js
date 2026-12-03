@@ -9820,6 +9820,7 @@
         kvRowIfMeaningful("Namespace NGUID", formatNamespaceNguidValue(smartEntry), true),
         kvRowIfMeaningful("Pool", storageViewSlot.pool_name),
         kvRowIfMeaningful("Vdev", storageViewSlot.vdev_name),
+        kvRowIfMeaningful("Class", storageViewSlot.vdev_class),
         kvRowIfMeaningful(
           state.snapshotMode ? "Health at capture" : "Health",
           formatSlotHealth(storageViewSlot.health),

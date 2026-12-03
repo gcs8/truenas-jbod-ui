@@ -137,7 +137,8 @@ class PublicDemoStorageSlot(FixtureModel):
     serial: str | None = Field(default=None, pattern=r"^DEMO-SN-(?:BOOT|NVME)-[0-9]{4}$", max_length=32)
     model: Literal["SuperMicro SSD", "Samsung SSD 970 EVO 2TB", "INTEL SSDPEL1K200GA",
                    "Virtual_disk", "ATA SuperMicro SSD"] | None = None
-    vdev_name: Literal["log-mirror-0", "cache"] | None = None
+    vdev_name: Literal["mirror-9", "cache"] | None = None
+    vdev_class: Literal["log", "cache"] | None = None
     size_bytes: int | None = Field(default=None, ge=1)
     size_human: str | None = Field(default=None, max_length=32)
     pool_name: str | None = Field(default=None, pattern=r"^demo-[a-z0-9-]+$", max_length=64)
@@ -154,6 +155,10 @@ class PublicDemoStorageSlot(FixtureModel):
             raise ValueError("occupied synthetic storage slots require identity and size fields")
         if not self.occupied and any(value is not None for value in values):
             raise ValueError("empty synthetic storage slots cannot carry disk identity fields")
+        if (self.vdev_class, self.vdev_name) not in {(None, None), ("cache", "cache"), ("log", "mirror-9")}:
+            raise ValueError("storage slot role and vdev do not agree")
+        if self.vdev_name and (not self.occupied or not self.pool_name):
+            raise ValueError("storage slot vdev requires an occupied disk in a pool")
         return self
 
 
@@ -169,7 +174,7 @@ class PublicDemoStorageView(FixtureModel):
 class PublicDemoFabricPath(FixtureModel):
     id: str = Field(pattern=r"^demo-[a-z0-9-]+$", max_length=64)
     label: str = Field(min_length=1, max_length=64)
-    state: Literal["active", "degraded", "fail"]
+    state: Literal["active", "passive", "degraded", "fail"]
     slot_numbers: list[int] = Field(min_length=1, max_length=60)
 
     @field_validator("slot_numbers")
@@ -453,6 +458,7 @@ def build_public_demo_sas_fabric(
         controller_slots = sorted(controller.slot_numbers)
         path_counts = {
             "active": sum(len(path.slot_numbers) for path in controller.paths if path.state == "active"),
+            "passive": sum(len(path.slot_numbers) for path in controller.paths if path.state == "passive"),
             "fail": sum(len(path.slot_numbers) for path in controller.paths if path.state == "fail"),
             "degraded": sum(len(path.slot_numbers) for path in controller.paths if path.state == "degraded"),
             "total": len(controller_slots),
@@ -942,6 +948,7 @@ def _storage_runtime_slot(
         serial=source.serial,
         pool_name=source.pool_name,
         vdev_name=source.vdev_name,
+        vdev_class=source.vdev_class,
         model=source.model,
         size_bytes=source.size_bytes,
         size_human=source.size_human,

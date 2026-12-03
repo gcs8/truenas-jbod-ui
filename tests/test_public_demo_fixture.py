@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 import hashlib
 import json
 import os
@@ -571,6 +572,55 @@ class PublicDemoFixtureTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValidationError):
                 PublicDemoFixture.model_validate(candidate)
 
+    def test_top_loader_path_states_agree_in_bays_and_fabric(self) -> None:
+        bundle = build_public_demo_snapshot_bundle()
+        bays = {s.slot: sorted(m.state or "" for m in s.multipath.members) for s in bundle.primary_snapshot.slots if s.multipath}
+        self.assertEqual(Counter(tuple(states) for states in bays.values()),
+                         {("ACTIVE", "ACTIVE"): 28, ("ACTIVE", "PASSIVE"): 17})
+        fabric = bundle.sas_fabric
+        assert fabric is not None
+        routes = {}
+        for path in fabric.paths:
+            for slot in path["slots"]:
+                routes.setdefault(slot, []).append(path["state"].upper())
+        self.assertEqual({slot: sorted(states) for slot, states in routes.items()}, bays)
+        for controller in fabric.controllers:
+            counts = controller["path_counts"]
+            states = Counter()
+            for path in fabric.paths:
+                if path["controller"] == controller["name"]:
+                    states[path["state"]] += len(path["slots"])
+            self.assertEqual(counts["active"], states["active"])
+            self.assertEqual(counts["passive"], states["passive"])
+            self.assertEqual((counts["fail"], counts["degraded"]), (0, 0))
+        self.assertTrue(all(node.status == "online" for node in fabric.nodes if node.kind == "controller"))
+
+    def test_carrier_roles_share_the_top_loader_pool(self) -> None:
+        bundle = build_public_demo_snapshot_bundle()
+        carrier = next(v for v in bundle.storage_view_runtime.views if v.id == "nvme-carrier-x4")
+        shelf_pools = {s.pool_name for s in bundle.primary_snapshot.slots if s.present}
+        self.assertEqual(shelf_pools, {"demo-capacity"})
+        self.assertEqual({s.pool_name for s in carrier.slots}, shelf_pools)
+        self.assertEqual([(s.slot_label, s.vdev_class, s.vdev_name) for s in carrier.slots], [
+            ("M2-1", "cache", "cache"), ("M2-2", "log", "mirror-9"),
+            ("M2-3", "log", "mirror-9"), ("M2-4", "cache", "cache"),
+        ])
+
+    def test_model_and_capacity_cohorts_in_each_scale_and_ha_enclosure(self) -> None:
+        hdd = ("WUH721414AL4204", 14000519643136)
+        shared = {("SAMSUNG MZILT3T8HALS0D3", 3840755982336): 6,
+                  ("HI_SAMSU SLM5A-M3R8SS", 3840755982336): 2,
+                  ("SAMSUNG MZILT3T8HALS/007", 3840755982336): 1}
+        for system, expected in [
+            ("demo-scale", {"demo-scale-front": {hdd: 24},
+                            "demo-scale-rear": {hdd: 8, ("XS800LE70004", 800166076416): 3}}),
+            ("demo-ha", {"demo-ha-a": shared, "demo-ha-b": shared}),
+        ]:
+            with self.subTest(system=system):
+                shelves = build_public_demo_snapshot_bundle(system_id=system).live_enclosure_snapshots
+                self.assertEqual({key: Counter((s.model, s.size_bytes) for s in shelf.slots if s.present)
+                                  for key, shelf in shelves.items()}, expected)
+
     def test_other_shelves_preserve_path_members_and_shared_identity(self) -> None:
         core = build_public_demo_snapshot_bundle()
         front = core.live_enclosure_snapshots["demo-core-front"]
@@ -606,7 +656,7 @@ class PublicDemoFixtureTests(unittest.IsolatedAsyncioTestCase):
             ["demo-hba-0", "demo-hba-1"],
         )
         states = [path.state for controller in fabric.controllers for path in controller.paths]
-        self.assertIn("fail", states, "a non-active path must exist so impacted chips are visible")
+        self.assertEqual(set(states), {"active", "passive"})
         covered = [
             slot_number
             for controller in fabric.controllers
@@ -660,7 +710,7 @@ class PublicDemoFixtureTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("bay:demo-hba-1:57", {trace["id"] for trace in payload["traces"]})
         self.assertEqual(
             [path["state"] for path in payload["paths"]],
-            ["active", "fail", "active"],
+            ["active", "passive", "active"],
         )
 
     def test_public_demo_html_embeds_the_frozen_storage_fabric(self) -> None:
