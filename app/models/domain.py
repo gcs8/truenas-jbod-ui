@@ -153,6 +153,18 @@ class MultipathMember(BaseModel):
     controller_label: str | None = None
 
 
+class ObservedBayPaths(BaseModel):
+    """Direct paths to this occupant, not a provider or a census of all paths.
+
+    SES supplies bay membership, CAM supplies controller labels when read,
+    and active/standby describe observed pool usage, not GEOM failover health.
+    """
+
+    source: str = "core_ses"
+    members: list[MultipathMember]
+    limited: bool = False
+
+
 class MultipathView(BaseModel):
     name: str
     device_name: str
@@ -348,6 +360,7 @@ class SlotView(BaseModel):
     topology_label: str | None = None
     health: str | None = None
     multipath: MultipathView | None = None
+    observed_paths: ObservedBayPaths | None = Field(default=None, exclude_if=lambda value: value is None)
     temperature_c: int | None = None
     last_smart_test_type: str | None = None
     last_smart_test_status: str | None = None
@@ -389,6 +402,8 @@ class SourceStatus(BaseModel):
     # so the bay map is complete although `ok` is False. None, and left out of
     # the JSON, where nothing assessed it.
     required_ok: bool | None = Field(default=None, exclude_if=lambda value: value is None)
+    # Internal discovery evidence. A disk list can answer even when the bay map is incomplete.
+    disk_list_read: bool | None = Field(default=None, exclude=True)
 
 
 class SystemOption(BaseModel):
@@ -471,6 +486,8 @@ class InventorySnapshot(BaseModel):
     selected_system_id: str | None = None
     selected_system_label: str | None = None
     selected_system_platform: str | None = None
+    # CORE only: a successful gmultipath listing, even when it returned no providers.
+    geom_provider_read: bool | None = Field(default=None, exclude_if=lambda value: value is None)
     selected_enclosure_id: str | None = None
     selected_enclosure_label: str | None = None
     selected_enclosure_name: str | None = None
@@ -1118,7 +1135,10 @@ class HANodeRequest(BaseModel):
 class SystemSetupRequest(BaseModel):
     system_id: str | None = None
     label: str
-    platform: Literal["core", "scale", "linux", "quantastor", "esxi", "ipmi"] = "core"
+    platform: Literal["core", "scale", "linux", "quantastor", "esxi", "ipmi", "proxmox"] = "core"
+    token_id: str | None = None
+    token_secret_file: str | None = None
+    tls_leaf_sha256: str | None = None
     truenas_host: str
     api_key: str | None = None
     api_user: str | None = None

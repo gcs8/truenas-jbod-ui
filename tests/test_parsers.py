@@ -468,7 +468,7 @@ Slot00 [0,0]  Element type: Array device slot
             with self.subTest(header=header):
                 output = "\n".join(
                     (
-                        "ExampleCo  GenericShelf  0001",
+                        "TSTCO  GenericShelf  0001",
                         header,
                         "  Additional Element Status:",
                         "    number of phys: 1, not all phys: 0, device slot number: 7",
@@ -478,10 +478,9 @@ Slot00 [0,0]  Element type: Array device slot
 
                 parsed = parse_sg_ses_join_filter(output, "sg_ses join /dev/sg7")
 
-                self.assertIsNotNone(parsed)
-                assert parsed is not None
+                assert isinstance(parsed, SESMapEnclosure)
                 self.assertEqual(list(parsed.slots), [7])
-                self.assertEqual(parsed.enclosure_name, "ExampleCo GenericShelf 0001")
+                self.assertEqual(parsed.enclosure_name, "TSTCO GenericShelf 0001")
 
     def test_sg_join_descriptor_label_is_display_not_control_coordinate(self) -> None:
         for suffix in ("", "\nFan0 [1,0] Element type: Cooling\n  Ident=0\n"):
@@ -541,7 +540,7 @@ Slot00 [0,0]  Element type: Array device slot
 
     def test_parse_sg_ses_join_filter_rekeys_to_reported_bay(self) -> None:
         output = """
-ExampleCo  GenericShelf  0001
+TSTCO  GenericShelf  0001
 Slot17 [0,17]  Element type: Array device slot
   Enclosure Status:
     Predicted failure=0, Disabled=0, Swap=0, status: OK
@@ -565,7 +564,7 @@ Slot17 [0,17]  Element type: Array device slot
 
     def test_parse_sg_ses_join_filter_resets_on_every_non_slot_header(self) -> None:
         output = """
-ExampleCo  GenericShelf  0001
+TSTCO  GenericShelf  0001
 [0,7]  Element type: Array device slot
   Enclosure Status:
     Predicted failure=0, Disabled=0, Swap=0, status: OK
@@ -599,7 +598,7 @@ Temp0 [3,0]  Element type: Temperature sensor
 
     def test_parse_sg_ses_join_filter_records_presence_from_joined_evidence(self) -> None:
         output = """
-ExampleCo  GenericShelf  0001
+TSTCO  GenericShelf  0001
 [0,7]  Element type: Array device slot
   Enclosure Status:
     Predicted failure=0, Disabled=0, Swap=0, status: Noncritical
@@ -1507,7 +1506,7 @@ ses0:
 
     def test_parse_sg_ses_aes_preserves_slot_without_device_slot_number(self) -> None:
         output = """
-  ExampleCo  GenericShelf  0001
+  TSTCO  GenericShelf  0001
   Primary enclosure logical identifier (hex): 5000000000000007
 Additional element status diagnostic page:
   additional element status descriptor list
@@ -2174,10 +2173,106 @@ ses0:
 
         self.assertEqual(parsed, [])
 
+    def test_sg_ses_timing_lines_are_not_inquiry_headers(self) -> None:
+        slot = "Slot00 [0,0]  Element type: Array device slot\n  status: OK\n"
+        inquiry = "  TESTCO    SAS3x28           0001\n"
+        elapsed = "Elapsed time: 0.012 seconds\n"
+        timestamp = "[2001-02-03T04:05:06Z]\n"
+        for header, expected in (
+            (inquiry, "TESTCO SAS3x28 0001"),
+            ("TESTCO SAS3x28 0001\n", "TESTCO SAS3x28 0001"),
+            (timestamp + inquiry + elapsed, "TESTCO SAS3x28 0001"),
+            (elapsed + timestamp, None),
+            ("\n".join(("0.012  seconds", "2001-02-03  04:05:06", "real  0m0.012s", "")), None),
+        ):
+            with self.subTest(header=header):
+                enclosure = parse_sg_ses_join_filter(header + slot, "sg_ses join /dev/sg7")
+                assert isinstance(enclosure, SESMapEnclosure)
+                self.assertEqual(enclosure.enclosure_name, expected)
+                self.assertEqual(enclosure.profile_id, parsers.SCALE_SSG_REAR_12_PROFILE_ID if expected else None)
+
+    def test_sg_ses_keeps_the_first_inquiry_and_ignores_timing(self) -> None:
+        inquiry = "  HGST  Shelf-J  2033"
+        took = "Command took  0.012 s"
+        runtime = "Runtime  12 ms"
+        for lines, expected in (
+            ([inquiry, took], "HGST Shelf-J 2033"),
+            ([inquiry, runtime], "HGST Shelf-J 2033"),
+            ([took, runtime, inquiry], "HGST Shelf-J 2033"),
+            ([took], None),
+            ([runtime], None),
+            ([inquiry, "  ACME  OtherShelf  0002"], "HGST Shelf-J 2033"),
+        ):
+            with self.subTest(lines=lines):
+                output = "\n".join([*lines, "Slot00 [0,0]  Element type: Array device slot", "  status: OK"])
+                enclosure = parse_sg_ses_join_filter(output)
+                assert isinstance(enclosure, SESMapEnclosure)
+                self.assertEqual(enclosure.enclosure_name, expected)
+
+    def test_sg_ses_inquiry_field_widths(self) -> None:
+        for row, expected in (
+            ("VENDOR08  Model Name 12345  REV4", "VENDOR08 Model Name 12345 REV4"),
+            ("VENDOR009  Model  REV4", None),
+            ("VENDOR08  Model Name 123456  REV4", None),
+            ("VENDOR08  Model  REV05", None),
+            ("ACME      Shelf Name", "ACME Shelf Name"),
+            ("TIME  Shelf  0001", "TIME Shelf 0001"),
+        ):
+            with self.subTest(row=row):
+                self.assertEqual(parsers._extract_sg_ses_enclosure_name(row), expected)
+
+    def test_sg_ses_model_uses_configuration_or_inquiry_for_the_same_device(self) -> None:
+        def status_page(status):
+            return ("Elapsed time: 0.012 seconds\nEnclosure Status diagnostic page:\n"
+                    "  Element type: Array device slot, subenclosure id: 0\n    Element 0 descriptor:\n"
+                    f"      Predicted failure=0, Disabled=0, Swap=0, status: {status}\n")
+
+        outputs = {
+            "sg_ses -p ec /dev/sg7": status_page("OK"),
+            "sg_ses -p ec /dev/sg8": status_page("Not installed"),
+            "sg_ses --page=0x1 /dev/sg8": (
+                "Elapsed time: 0.015 seconds\nConfiguration diagnostic page:\n  enclosure descriptor list\n"
+                "    Subenclosure identifier: 0 [primary]\n"
+                "      enclosure vendor: TESTCO    product: SAS3x28           rev: 0002\n"
+                "    Subenclosure identifier: 1\n"
+                "      enclosure vendor: TESTCO    product: Secondary        rev: 0003\n"
+            ),
+            "lsscsi -g": ("[0:0:1:0] enclosu TESTCO Generic 0004 - /dev/sg8\n"
+                          "[0:0:2:0] enclosu TESTCO SAS3x40 0001 - /dev/sg7\n"),
+        }
+        # A replay can include the configuration descriptor in the page text.
+        config_page = outputs["sg_ses --page=0x1 /dev/sg8"]
+        inline = parse_sg_ses_enclosure_status(
+            "  TESTCO  Generic  0004\n" + config_page + outputs["sg_ses -p ec /dev/sg8"]
+        )
+        assert isinstance(inline, SESMapEnclosure)
+        self.assertEqual(inline.enclosure_name, "TESTCO SAS3x28 0002")
+
+        raw = outputs.copy()
+        parsed = parse_ssh_outputs(outputs, 24, None)
+        self.assertEqual(outputs, raw)
+        self.assertEqual({e.ses_device: (e.enclosure_name, e.profile_id, list(e.slots), e.slots[0].present)
+                          for e in parsed.ses_enclosures}, {
+            "/dev/sg7": ("TESTCO SAS3x40 0001", parsers.SCALE_SSG_FRONT_24_PROFILE_ID, [0], True),
+            "/dev/sg8": ("TESTCO SAS3x28 0002", parsers.SCALE_SSG_REAR_12_PROFILE_ID, [0], False),
+        })
+
+    def test_sg_ses_missing_primary_model_does_not_borrow_a_disk_or_secondary_model(self) -> None:
+        outputs = {
+            "sg_ses --join --filter /dev/sg7": "[00:00:01]\nSlot00 [0,0]  Element type: Array device slot\n  status: OK",
+            "sg_ses -p cf /dev/sg7": ("Configuration diagnostic page:\n    Subenclosure identifier: 1\n"
+                                      "      enclosure vendor: TESTCO    product: SAS3x28           rev: 0001"),
+            "lsscsi -g": ("[0:0:1:0] disk TESTCO SAS3x28 0001 /dev/sda /dev/sg7\n"
+                          "[0:0:2:0] enclosu TESTCO SAS3x40 0001 - /dev/sg8"),
+        }
+        enclosure, = parse_ssh_outputs(outputs, 12, None).ses_enclosures
+        self.assertIsNone(enclosure.enclosure_name)
+        self.assertIsNone(enclosure.profile_id)
+
     def test_parse_sg_ses_aes_ignores_warning_preamble_for_enclosure_name(self) -> None:
         output = """
 warning: diagnostic page was retried
-  ExampleCo  GenericShelf  0001
+  TSTCO  GenericShelf  0001
   Primary enclosure logical identifier (hex): 5000000000000000
 Additional element status diagnostic page:
   additional element status descriptor list
@@ -2188,14 +2283,13 @@ Additional element status diagnostic page:
 
         parsed = parse_sg_ses_aes(output, "sg_ses aes /dev/sg0")
 
-        self.assertIsNotNone(parsed)
-        assert parsed is not None
-        self.assertEqual(parsed.enclosure_name, "ExampleCo GenericShelf 0001")
+        assert isinstance(parsed, SESMapEnclosure)
+        self.assertEqual(parsed.enclosure_name, "TSTCO GenericShelf 0001")
 
     def test_parse_sg_ses_enclosure_status_ignores_warning_preamble_for_enclosure_name(self) -> None:
         output = """
 warning: diagnostic page was retried
-  ExampleCo  GenericShelf  0001
+  TSTCO  GenericShelf  0001
   Primary enclosure logical identifier (hex): 5000000000000000
 Enclosure status diagnostic page:
   status descriptor list
@@ -2206,14 +2300,13 @@ Enclosure status diagnostic page:
 
         parsed = parse_sg_ses_enclosure_status(output, "sg_ses ec /dev/sg0")
 
-        self.assertIsNotNone(parsed)
-        assert parsed is not None
-        self.assertEqual(parsed.enclosure_name, "ExampleCo GenericShelf 0001")
+        assert isinstance(parsed, SESMapEnclosure)
+        self.assertEqual(parsed.enclosure_name, "TSTCO GenericShelf 0001")
 
     def test_parse_sg_ses_join_filter_ignores_warning_preamble_for_enclosure_name(self) -> None:
         output = """
 warning: joined page was retried
-ExampleCo  GenericShelf  0001
+TSTCO  GenericShelf  0001
 Primary enclosure logical identifier (hex): 5000000000000000
 Slot00 [0,0]  Element type: Array device slot
   Enclosure Status:
@@ -2222,13 +2315,12 @@ Slot00 [0,0]  Element type: Array device slot
 
         parsed = parse_sg_ses_join_filter(output, "sg_ses join /dev/sg0")
 
-        self.assertIsNotNone(parsed)
-        assert parsed is not None
-        self.assertEqual(parsed.enclosure_name, "ExampleCo GenericShelf 0001")
+        assert isinstance(parsed, SESMapEnclosure)
+        self.assertEqual(parsed.enclosure_name, "TSTCO GenericShelf 0001")
 
     def test_parse_sg_ses_join_filter_stops_name_scan_at_first_slot_without_header(self) -> None:
         output = """
-ExampleCo  GenericShelf  0001
+TSTCO  GenericShelf  0001
 Slot00 [0,0]  Element type: Array device slot
   Enclosure Status:
     Predicted failure=0, Disabled=0, Swap=0, status: OK
@@ -2236,9 +2328,8 @@ Slot00 [0,0]  Element type: Array device slot
 
         parsed = parse_sg_ses_join_filter(output, "sg_ses join /dev/sg0")
 
-        self.assertIsNotNone(parsed)
-        assert parsed is not None
-        self.assertEqual(parsed.enclosure_name, "ExampleCo GenericShelf 0001")
+        assert isinstance(parsed, SESMapEnclosure)
+        self.assertEqual(parsed.enclosure_name, "TSTCO GenericShelf 0001")
 
     def test_parse_sg_ses_aes_marks_empty_rear_slots(self) -> None:
         output = """

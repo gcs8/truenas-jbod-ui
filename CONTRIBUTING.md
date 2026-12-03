@@ -970,6 +970,8 @@ Platform-specific wording:
 - CORE can be described as the deepest validated physical/SAS reference path.
 - SCALE/Linux should be described as Linux/SES/profile/source dependent.
 - Quantastor should preserve REST-first plus optional SSH/CLI/SES wording.
+- [Proxmox VE cluster inventory](docs/PROXMOX_VE.md) is API-only. Member disk
+  lists do not establish enclosure positions or SAN paths.
 - ESXi is read-only; no RAID management. BMC-backed identify is only where
   validated.
 - BMC/IPMI evidence should be capability-scoped and should not replace stronger

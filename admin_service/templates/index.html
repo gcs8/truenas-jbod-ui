@@ -322,10 +322,11 @@
                   <option value="quantastor">QuantaStor</option>
                   <option value="linux">Generic Linux</option>
                   <option value="esxi">VMware ESXi</option>
+                  <option value="proxmox">Proxmox VE cluster</option>
                   <option value="ipmi">Management controller only (BMC / IPMI)</option>
                 </select>
               </label>
-              <label class="field">
+              <label class="field proxmox-hide">
                 <span>Chassis layout</span>
                 <select id="setup-profile">
                   <option value="">Detect automatically</option>
@@ -353,11 +354,11 @@
                 <span>Host</span>
                 <input id="setup-truenas-host" type="text" placeholder="https://truenas.example.local">
               </label>
-              <label class="toggle">
+              <label class="toggle proxmox-hide">
                 <input id="setup-verify-ssl" type="checkbox">
                 <span>Check the HTTPS certificate</span>
               </label>
-              <p id="setup-verify-ssl-help" class="subtle action-note field-span">
+              <p id="setup-verify-ssl-help" class="subtle action-note field-span proxmox-hide">
                 Recommended. If your NAS uses a self-signed certificate, use 'Trust this server's certificate' below.
               </p>
               <label class="field field-span">
@@ -372,25 +373,34 @@
                 Use this when you connect to an IP or alternate address, but the certificate is issued to a DNS name.
               </p>
               <div id="setup-tls-server-name-suggestions" class="tls-server-name-suggestions field-span"></div>
-              <label class="field">
+              <label class="field proxmox-hide">
                 <span>Enclosure Filter</span>
                 <input id="setup-enclosure-filter" type="text" placeholder="Optional substring match">
               </label>
-              <label class="field">
+              <label class="field proxmox-only">
+                <span>Read-only token ID</span>
+                <input id="setup-proxmox-token-id" type="text" placeholder="user@realm!token" autocomplete="off">
+              </label>
+              <label class="field field-span proxmox-only">
+                <span>Leaf certificate SHA-256 (64 lowercase hex digits)</span>
+                <input id="setup-proxmox-pin" type="text" maxlength="64" spellcheck="false">
+                <span class="subtle">Verify this fingerprint independently. The saved config derives an endpoint-bound /run/secrets/proxmox-v1-&lt;binding sha256&gt; path; mount that file in each collecting service. Do not enter the secret here.</span>
+              </label>
+              <label class="field proxmox-hide">
                 <span>API Key</span>
                 <input id="setup-api-key" type="password" placeholder="TrueNAS API key">
               </label>
-              <label class="field">
+              <label class="field proxmox-hide">
                 <span>API User</span>
                 <input id="setup-api-user" type="text" placeholder="QuantaStor user">
               </label>
-              <label class="field">
+              <label class="field proxmox-hide">
                 <span>API Password</span>
                 <input id="setup-api-password" type="password" placeholder="QuantaStor password">
               </label>
               <p id="setup-api-secret-reentry-note" class="subtle action-note field-span secret-reentry-note hidden" role="status"></p>
             </div>
-            <div class="key-mode-panel">
+            <div class="key-mode-panel proxmox-hide">
               <div class="setup-step-header">
                 <span class="badge">BMC</span>
                 <div>
@@ -478,7 +488,7 @@
             </div>
           </section>
 
-          <section class="setup-step">
+          <section class="setup-step proxmox-hide">
             <div class="setup-step-header">
               <span class="step-index">3</span>
               <div>
@@ -745,7 +755,7 @@
             </details>
           </section>
 
-          <section class="setup-step">
+          <section class="setup-step proxmox-hide">
             <div class="setup-step-header">
               <span class="step-index">4</span>
               <div>
@@ -911,7 +921,7 @@
         </div>
 
         <aside class="setup-preview-column">
-          <section class="preview-card">
+          <section class="preview-card proxmox-hide">
             <div class="preview-card-header">
               <h3>Chassis layout preview</h3>
               <span id="profile-preview-badge" class="badge">Preview</span>
@@ -923,7 +933,7 @@
             <div id="profile-preview-meta" class="profile-preview-meta"></div>
           </section>
 
-          <section class="preview-card">
+          <section class="preview-card proxmox-hide">
             <div class="preview-card-header">
               <h3>Chassis layouts</h3>
               <span class="badge">Editor</span>
