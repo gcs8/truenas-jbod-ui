@@ -29,6 +29,9 @@ test('install the downloaded package on a scratch host', {skip: !process.env.SET
   fs.writeFileSync(path.join(bin,'docker'), `#!/bin/bash\nprintf '%s\\n' "$*" >> '${log}'\n[[ ! -f '${tmp}/stop' || "$*" != *'pull' ]]\n`,{mode:0o700});
   const run = (...args) => spawnSync('./install.sh', args, {cwd:pkg,encoding:'utf8', timeout:10000,
     env:{HOME:tmp,PATH:bin+':/usr/bin:/bin',COMPOSE_FILE:'irrelevant.yml', COMPOSE_PROFILES:'admin', DOCKER_HOST:'tcp://unused.invalid'}});
+  const unknown = path.join(pkg,'installation'); fs.mkdirSync(unknown,{mode:0o700}); fs.writeFileSync(path.join(unknown,'keep'),'unrelated');
+  assert.notEqual(run('--force').status,0); assert.equal(fs.readFileSync(path.join(unknown,'keep'),'utf8'),'unrelated');
+  assert.equal(fs.readFileSync(log,'utf8'),''); fs.rmSync(unknown,{recursive:true});
   const first = run(); assert.equal(first.status,0,first.stderr); assert.match(first.stdout,/http:\/\/127\.0\.0\.1:8080/);
   const calls = () => fs.readFileSync(log,'utf8').trim().split('\n');
   assert.match(calls().join('\n'),/config --quiet\n[^\n]*pull\n[^\n]*up -d --wait --wait-timeout \d+/);

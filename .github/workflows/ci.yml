@@ -1175,6 +1175,7 @@ jobs:
           python scripts/build_setup_builder.py --test-release
           python scripts/build_setup_builder.py --manifest > "$RUNNER_TEMP/setup-contract.json"
           SETUP_INSTALLER_MANIFEST="$RUNNER_TEMP/setup-contract.json" SETUP_INSTALLER_VERIFY_OWNERSHIP=1 node --test tests/js/setup_installer.test.js
+          python -I tests/setup_builder_tls.py "$RUNNER_TEMP/setup-contract.json"
 
       - name: Verify checked-in public demo is publishable
         if: matrix.smoke

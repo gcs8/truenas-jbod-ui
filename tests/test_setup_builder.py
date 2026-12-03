@@ -63,6 +63,17 @@ class SetupBuilderTests(unittest.TestCase):
         self.assertEqual(env['JBOD_UI_IMAGE'], expected_image)
         self.assertEqual(env['APP_BIND_ADDRESS'], '0.0.0.0' if mask & 1 else '127.0.0.1')
         self.assertEqual(env['ADMIN_BIND_ADDRESS'], env['APP_BIND_ADDRESS'])
+        package = json.loads(files['manifest.json'])
+        self.assertEqual(package['network_access'], 'lan' if mask & 1 else 'local')
+        self.assertEqual(package['updates'], 'latest' if mask & 4 else 'release')
+        self.assertEqual(package['image'], expected_image)
+        self.assertEqual(package['certificate_trust'], 'ssh' if row['platform'] in {'esxi', 'linux'}
+                         else ('first', 'system', 'file')[mask % 3])
+        self.assertEqual(package['release_digest'], model['image'].split('@')[1])
+        self.assertEqual(env['APP_PUBLIC_ORIGIN'], 'https://ui.example.test' if mask == 7
+                         else 'http://' + ('docker-host.invalid' if mask & 1 else '127.0.0.1') + ':8080')
+        if mask & 2:
+            self.assertEqual(env['ADMIN_PUBLIC_ORIGIN'], 'http://' + env['ADMIN_ALLOWED_HOSTS'] + ':8082')
         expected = {'enclosure-ui'} | {f'enclosure-{p}' for i, p in enumerate(('history','admin','backup-scheduler')) if mask & (1 << i)}
         self.assertEqual(set(compose['services']), expected)
         for svc in compose['services'].values():
@@ -114,7 +125,9 @@ class SetupBuilderTests(unittest.TestCase):
                     self.assertEqual(history.refresh_token.get_secret_value(), 'synthetic-refresh-token')
                     get_history_settings.cache_clear()
         with patch.dict(os.environ, {**env, 'APP_CONFIG_PATH': str(root / 'config/config.yaml')}, clear=True):
-            s = load_settings(create_directories=False).systems[0]
+            loaded = load_settings(create_directories=False)
+            self.assertEqual(loaded.app.public_origin, env['APP_PUBLIC_ORIGIN'])
+            s = loaded.systems[0]
         self.assertEqual(s.truenas.platform, row['platform'])
         self.assertEqual(s.truenas.tls_ca_bundle_path, '/app/config/storage-ca.pem'
                          if mask % 3 != 1 and row['platform'] not in {'linux', 'esxi'} else None)

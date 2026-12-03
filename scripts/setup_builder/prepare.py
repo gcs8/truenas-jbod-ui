@@ -68,20 +68,18 @@ def validate_root():
                 info.st_uid == 0 and info.st_mode & stat.S_ISVTX)):
             refuse('Unpack setup.zip inside your own home folder, not in a shared writable location.')
         private_ancestor |= info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700
-    if private_ancestor and ROOT.lstat().st_uid == os.getuid() and ROOT != Path.home():
-        os.chmod(ROOT, 0o700)
-    directory(ROOT)
-    if ROOT in (Path.home(), Path('/')):
-        refuse('Unpack setup.zip into a new folder, not directly into your home directory.')
-    os.chmod(ROOT, 0o700)
+    own = ROOT.lstat()
+    if ROOT in (Path.home(), Path('/')) or own.st_uid != os.getuid() or (own.st_mode & 0o022 and not private_ancestor):
+        refuse('Unpack setup.zip into a new private folder, not directly into your home or a shared folder.')
+    folders = [ROOT]
     for name in ('config', 'setup', 'secrets', 'config/ssh'):
         p = ROOT / name
         if os.path.lexists(p):
             info = p.lstat()
             if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
                 refuse('The package contains an unexpected folder or link. Unpack a fresh copy.')
-            # unzip can create implicit directories with the login shell's umask. The admitted root is now private.
-            os.chmod(p, 0o700)
+            folders.append(p)
+    return folders
 
 
 def validate_package():
@@ -217,8 +215,11 @@ def lan_settings(output, plan):
 
 
 def prepare(force):
-    validate_root()
+    folders = validate_root()
     identity, files, plan = validate_package()
+    # Info-ZIP uses the caller's umask for implicit directories. Change modes only after verifying a whole package.
+    for folder in folders:
+        os.chmod(folder, 0o700)
     output = {n: files[n] for n in ('.env', 'docker-compose.yml', 'config/config.yaml')}
     url = lan_settings(output, plan) if plan['access'] == 'lan' else plan['url']
     for name in plan['secrets']:
