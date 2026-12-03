@@ -1426,6 +1426,7 @@ class RouteContractTests(unittest.TestCase):
             if key in options:
                 body[key] = options.pop(key)
         service, sent = partial_locate_fixture(self, observed=False, **options)
+        service.require_bootstrap_writes = MagicMock(side_effect=AssertionError("off-only cleanup checked sudo receipt"))
         # Keep snapshot collection synthetic; mapping persistence, bounds, LED
         # aggregation, session sequencing and target preflight remain real.
         service.get_snapshot = AsyncMock(return_value=service._cache["shelf-a"])

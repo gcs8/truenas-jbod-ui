@@ -40,6 +40,7 @@ OFFLINE_IMAGE_INPUTS: dict[Path, str] = {
 INLINE_SOURCE_WRAPPERS: dict[Path, tuple[str, str]] = {
     Path("app/static/app.js"): ("<script>\n", "\n</script>"),
     Path("app/static/app_smart_formatters.js"): ('<script data-inline-source="app_smart_formatters.js">\n', "\n</script>"),
+    Path("app/static/app_storage_view_tiles.js"): ('<script data-inline-source="app_storage_view_tiles.js">\n', "\n</script>"),
     Path("app/static/style.css"): ("<style>\n", "\n</style>"),
     Path("app/static/public_demo_fabric.js"): ('<script data-inline-source="public_demo_fabric.js">\n', "\n</script>"),
     Path("app/static/sas_fabric_topology.css"): ('<style data-inline-source="sas_fabric_topology.css">\n', "\n</style>"),

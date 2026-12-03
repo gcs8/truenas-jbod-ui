@@ -48,6 +48,7 @@ EXPECTED_INPUT_PATHS = {
     Path("scripts/public_demo_source_parity.py"),
     Path("app/static/app.js"),
     Path("app/static/app_smart_formatters.js"),
+    Path("app/static/app_storage_view_tiles.js"),
     Path("app/static/style.css"),
     Path("app/templates/base.html"),
     Path("app/templates/index.html"),
@@ -317,7 +318,7 @@ class DeterministicPublicDemoContractTests(unittest.TestCase):
         payload["ambient_local_value"] = "must fail closed"
 
         self.assertEqual(fixture.schema_version, 2)
-        self.assertEqual(fixture.provenance, "synthetic")
+        self.assertEqual(fixture.provenance, "owner-approved-hardware-mirror")
         with self.assertRaises(ValidationError):
             fixture_module.PublicDemoFixture.model_validate(payload)
 
@@ -330,7 +331,7 @@ class DeterministicPublicDemoContractTests(unittest.TestCase):
         self.assertNotRegex(fixture_text, r"(?i)\b(?:password|passwd|api[_-]?key|secret|token|private[_-]?key)\b")
         self.assertNotRegex(fixture_text, r"-----BEGIN [A-Z ]+PRIVATE KEY-----")
         self.assertNotRegex(fixture_text, r"(?i)\b(?:wwn|naa)\.[0-9a-f]{16,}\b")
-        self.assertRegex(fixture_text, re.compile(r'"provenance": "synthetic"'))
+        self.assertRegex(fixture_text, re.compile(r'"provenance": "owner-approved-hardware-mirror"'))
         self.assertIn('"id": "demo-system"', fixture_text)
 
     def test_fixture_models_the_two_production_spares_as_one_synthetic_group(self) -> None:

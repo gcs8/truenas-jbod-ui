@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 import hashlib
 import json
 import os
@@ -571,6 +572,92 @@ class PublicDemoFixtureTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValidationError):
                 PublicDemoFixture.model_validate(candidate)
 
+    def test_canonical_bay_traces_combine_only_the_bays_own_members(self) -> None:
+        bundle = build_public_demo_snapshot_bundle()
+        fabric = bundle.sas_fabric
+        assert fabric is not None
+        traces = {trace.id: trace for trace in fabric.traces}
+        self.assertEqual(len(traces), len(fabric.traces))
+        nodes = {node.id for node in fabric.nodes}
+        links = {link.id: link for link in fabric.links}
+        for slot in bundle.primary_snapshot.slots:
+            with self.subTest(slot=slot.slot):
+                bay = f"bay:{slot.slot}"
+                self.assertTrue(bay in traces, f"missing canonical trace for {bay}")
+                trace = traces[bay]
+                self.assertEqual((trace.kind, trace.slots), ("bay", [slot.slot]))
+                self.assertEqual(trace.metrics["device_name"], slot.device_name)
+                self.assertEqual(trace.metrics["pool_name"], slot.pool_name)
+                self.assertEqual(trace.metrics["vdev_name"], slot.vdev_name)
+                members = slot.multipath.members if slot.multipath else []
+                self.assertEqual(trace.metrics["path_states"], [
+                    {"controller": m.controller_label, "state": (m.state or "unknown").lower(), "device_name": m.device_name}
+                    for m in members
+                ])
+                self.assertEqual({i for i in trace.node_ids if i.startswith("controller:")},
+                                 {f"controller:{m.controller_label}" for m in members})
+                own_paths = {p["id"] for p in fabric.paths if slot.slot in p["slots"]}
+                self.assertEqual({i for i in trace.node_ids if i.startswith("path:")}, own_paths)
+                self.assertTrue({"host", bay} <= set(trace.node_ids) <= nodes)
+                # As in the live producer, only the bay's own paths and the
+                # physical enclosure that holds it link into the bay.
+                feeds = {links[i].source for i in trace.link_ids if links[i].target == bay}
+                holders = {e["id"] for e in fabric.enclosures if slot.slot in e["related_slots"]}
+                self.assertEqual({s for s in feeds if s.startswith("path:")}, own_paths)
+                self.assertEqual(feeds - own_paths, holders)
+        # Each controller's observation of a dual-pathed bay stays on its canonical trace.
+        self.assertEqual([(row["controller"], row["state"]) for row in traces["bay:57"].metrics["mpr_devices"]],
+                         [("demo-hba-0", "passive"), ("demo-hba-1", "active")])
+
+    def test_top_loader_path_states_agree_in_bays_and_fabric(self) -> None:
+        bundle = build_public_demo_snapshot_bundle()
+        bays = {s.slot: sorted(m.state or "" for m in s.multipath.members) for s in bundle.primary_snapshot.slots if s.multipath}
+        self.assertEqual(Counter(tuple(states) for states in bays.values()),
+                         {("ACTIVE", "ACTIVE"): 28, ("ACTIVE", "PASSIVE"): 17})
+        fabric = bundle.sas_fabric
+        assert fabric is not None
+        routes = {}
+        for path in fabric.paths:
+            for slot in path["slots"]:
+                routes.setdefault(slot, []).append(path["state"].upper())
+        self.assertEqual({slot: sorted(states) for slot, states in routes.items()}, bays)
+        for controller in fabric.controllers:
+            counts = controller["path_counts"]
+            states = Counter()
+            for path in fabric.paths:
+                if path["controller"] == controller["name"]:
+                    states[path["state"]] += len(path["slots"])
+            self.assertEqual(counts["active"], states["active"])
+            self.assertEqual(counts["passive"], states["passive"])
+            self.assertEqual((counts["fail"], counts["degraded"]), (0, 0))
+        self.assertTrue(all(node.status == "online" for node in fabric.nodes if node.kind == "controller"))
+
+    def test_carrier_roles_share_the_top_loader_pool(self) -> None:
+        bundle = build_public_demo_snapshot_bundle()
+        carrier = next(v for v in bundle.storage_view_runtime.views if v.id == "nvme-carrier-x4")
+        shelf_pools = {s.pool_name for s in bundle.primary_snapshot.slots if s.present}
+        self.assertEqual(shelf_pools, {"demo-capacity"})
+        self.assertEqual({s.pool_name for s in carrier.slots}, shelf_pools)
+        self.assertEqual([(s.slot_label, s.vdev_class, s.vdev_name) for s in carrier.slots], [
+            ("M2-1", "cache", "cache"), ("M2-2", "log", "mirror-9"),
+            ("M2-3", "log", "mirror-9"), ("M2-4", "cache", "cache"),
+        ])
+
+    def test_model_and_capacity_cohorts_in_each_scale_and_ha_enclosure(self) -> None:
+        hdd = ("WUH721414AL4204", 14000519643136)
+        shared = {("SAMSUNG MZILT3T8HALS0D3", 3840755982336): 6,
+                  ("HI_SAMSU SLM5A-M3R8SS", 3840755982336): 2,
+                  ("SAMSUNG MZILT3T8HALS/007", 3840755982336): 1}
+        for system, expected in [
+            ("demo-scale", {"demo-scale-front": {hdd: 24},
+                            "demo-scale-rear": {hdd: 8, ("XS800LE70004", 800166076416): 3}}),
+            ("demo-ha", {"demo-ha-a": shared, "demo-ha-b": shared}),
+        ]:
+            with self.subTest(system=system):
+                shelves = build_public_demo_snapshot_bundle(system_id=system).live_enclosure_snapshots
+                self.assertEqual({key: Counter((s.model, s.size_bytes) for s in shelf.slots if s.present)
+                                  for key, shelf in shelves.items()}, expected)
+
     def test_other_shelves_preserve_path_members_and_shared_identity(self) -> None:
         core = build_public_demo_snapshot_bundle()
         front = core.live_enclosure_snapshots["demo-core-front"]
@@ -590,7 +677,7 @@ class PublicDemoFixtureTests(unittest.IsolatedAsyncioTestCase):
         fixture = load_public_demo_fixture(PUBLIC_DEMO_FIXTURE_PATH)
 
         self.assertEqual(fixture.schema_version, 2)
-        self.assertEqual(fixture.provenance, "synthetic")
+        self.assertEqual(fixture.provenance, "owner-approved-hardware-mirror")
         self.assertEqual(fixture.history_window_hours, 168)
         self.assertEqual(len(fixture.scope().slots), 60)
         self.assertEqual([slot.slot for slot in fixture.scope().slots], list(range(60)))
@@ -606,7 +693,7 @@ class PublicDemoFixtureTests(unittest.IsolatedAsyncioTestCase):
             ["demo-hba-0", "demo-hba-1"],
         )
         states = [path.state for controller in fabric.controllers for path in controller.paths]
-        self.assertIn("fail", states, "a non-active path must exist so impacted chips are visible")
+        self.assertEqual(set(states), {"active", "passive"})
         covered = [
             slot_number
             for controller in fabric.controllers
@@ -652,8 +739,10 @@ class PublicDemoFixtureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(set(lane_one)), 45)
         self.assertEqual(len(lane_one), len(set(lane_one)))
         self.assertEqual(len(lane_two), len(set(lane_two)))
+        # Standby members stay passive; the demo invents no failed path.
         self.assertIn("bay:57", {trace["id"] for trace in payload["traces"]})
-        self.assertEqual([p["state"] for p in payload["paths"]], ["active", "fail", "active"])
+        self.assertEqual([p["state"] for p in payload["paths"]], ["active", "passive", "active"])
+        self.assertTrue(all(node["status"] == "online" for node in payload["nodes"] if node["kind"] == "controller"))
 
     def test_wiring_refuses_unbounded_or_ambiguous_endpoint_evidence(self) -> None:
         source = json.loads(PUBLIC_DEMO_FIXTURE_PATH.read_text(encoding="utf-8"))
@@ -795,7 +884,7 @@ class PublicDemoFixtureTests(unittest.IsolatedAsyncioTestCase):
             )
 
         self.assertEqual(build.returncode, 0, build.stderr)
-        self.assertIn("deterministic synthetic", build.stdout)
+        self.assertIn("deterministic public demo", build.stdout)
         self.assertEqual(check.returncode, 0, check.stderr)
         self.assertIn("artifact is current", check.stdout)
 
@@ -809,7 +898,7 @@ class PublicDemoFixtureTests(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("checked-in synthetic fixture", result.stdout)
+        self.assertIn("checked-in hardware mirror", result.stdout)
         self.assertIn("uses no config, history database", result.stdout)
 
 

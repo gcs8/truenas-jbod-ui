@@ -41,6 +41,11 @@ test("the generated public demo embeds a frozen fabric payload that lights the b
   assert.equal(payload.platform, "core");
   assert.equal(payload.controllers.length, 2);
   assert.equal(payload.paths.length, 3);
+  assert.ok(
+    payload.paths.some((entry) => entry.state === "passive"),
+    "a standby path remains passive in the exported map"
+  );
+  assert.ok(payload.paths.every((entry) => ["active", "passive"].includes(entry.state)), "no invented failure");
   assert.equal(payload.expanders.length, 4);
 
   const laneSlots = new Map();
@@ -66,6 +71,12 @@ test("the generated public demo embeds a frozen fabric payload that lights the b
     payload.traces.some((trace) => trace.id === "bay:57"),
     "the capture clicks bay 57, so its bay trace must exist"
   );
+  const bay = payload.traces.find(trace => trace.id === "bay:57");
+  assert.ok(bay, "clicking a bay looks up its unqualified trace ID");
+  assert.deepEqual(bay.slots, [57]);
+  assert.deepEqual(bay.node_ids.filter(id => id.startsWith("controller:")), ["controller:demo-hba-0", "controller:demo-hba-1"]);
+  assert.deepEqual(bay.metrics.path_states.map(row => [row.controller, row.state]),
+    [["demo-hba-0", "passive"], ["demo-hba-1", "active"]]);
 });
 
 test("the generated demo ships the layout-shaped grid renderer", { skip: DEMO_SKIP }, () => {

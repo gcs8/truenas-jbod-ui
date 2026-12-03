@@ -1055,7 +1055,6 @@
   }
 
   async function fetchJson(url, options = {}) {
-    if (state.offline) throw new Error("Live requests are disabled in this offline copy.");
     const { readUiAuth = false, ...requestOptions } = options;
     const headers = { "Content-Type": "application/json", ...(requestOptions.headers || {}) };
     const requestHeaders = readUiAuth ? readUiAuthenticatedHeaders(url, headers) : headers;

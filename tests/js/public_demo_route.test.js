@@ -83,8 +83,10 @@ test("snapshot SSH status preserves disabled, success, and captured failure stat
   );
 });
 
-test("main page uses an inline favicon", () => {
-  assert.match(BASE_TEMPLATE, /<link\s+rel="icon"\s+href="data:[^"]*">/);
+test("main page links to the project logo in its static directory", () => {
+  assert.ok(BASE_TEMPLATE.includes(`<link rel="icon" type="image/svg+xml" href="{{ url_for('static', path='logo.svg') }}">`));
+  assert.deepEqual(fs.readFileSync(path.join(ROOT, "app/static/logo.svg")),
+    fs.readFileSync(path.join(ROOT, "docs/images/logo.svg")));
 });
 
 test("generated public demo uses an inline favicon", { skip: PUBLIC_DEMO === null && SKIP_REASON }, () => {

@@ -207,6 +207,7 @@ Exported metrics include:
 - TrueNAS middleware call limits and calls in flight
 - admin backup inspection and import counts and duration
 - scheduled-backup status metrics
+- locate-light retired-generation filter saturation rotations
 
 Disable all metrics endpoints with:
 
@@ -272,6 +273,26 @@ the limits add up to the budget.
 - `OPTIONS`
 
 Every other method becomes `other`. The route label is the matched route template or `unmatched`. Completion logs use the same bounded method value.
+
+### Locate-light retired-generation filter
+
+The main UI keeps retired crawler lease generations in exact per-bay sets and a
+2 MiB boot-local Bloom filter with four keyed bit positions per generation. A
+fresh `ISSUE` can be refused by a Bloom collision, but the filter never
+authorizes `IDENTIFY` or `CLEAR`. Before the filter rotates, its calculated
+false-positive ceiling is one in 1,000,000: the set-bit share to the fourth
+power stays below `0.000001`.
+
+`truenas_jbod_ui_led_retired_generation_filter_saturations_total` has no
+labels. It increments whenever the filter reaches that ceiling and rotates; the
+same fail-closed rotation occurs if its bounded per-bay floor index exceeds
+4,096 targets. Rotation clears the filter bits, but every bay represented in
+the old filter enters a monotonic per-bay floor. Fresh generations for that bay
+then fail closed until the next application boot epoch; active matching cleanup
+may still finish. This bounded, conservative floor means rotation never reopens
+a retired generation. A new application process creates both a new filter and a
+new boot epoch, so delayed `IDENTIFY` calls from the previous process remain
+refused.
 
 ### History health metrics
 

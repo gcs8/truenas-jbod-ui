@@ -152,6 +152,25 @@ class QuantastorSesProjectionTests(unittest.TestCase):
                 self.assertNotEqual(slots[0].state.value, "empty")
                 self.assertNotEqual(slots[0].raw_status.get("status"), "Empty")
 
+    def test_shared_exact_sas_alias_does_not_place_or_empty_a_confirmed_bay(self):
+        raw = _raw()
+        first = {**raw.disks[0], "sasAddress": "5abc"}
+        second = {**first, "id": "disk-b", "devicePath": "/dev/sdb", "serialNumber": "SANITIZED-B"}
+        for rows in ([first, second], [second, first]):
+            raw.disks = rows
+            for path_order in ((2, 3), (3, 2)):
+                paths = [SESMapEnclosure(enclosure_id=SHELF_ID, ses_device=f"/dev/sg{i}", slots={0: SESMapSlot(
+                    slot_number=0, element_id=0, sas_address="5abc", sas_address_source="sg_ses_aes",
+                    present=i == 2, presence_source="enclosure_sysfs" if i == 2 else "sg_ses_aes",
+                )}) for i in path_order]
+                candidates, _ = build_slot_candidates_from_ses_enclosures(paths, 1, None)
+                bays, *_ = self.service()._correlate_quantastor(raw, [], "node-a", ParsedSSHData(ses_slot_candidates=candidates))
+                self.assertIsNone(bays[0].serial)
+                self.assertIsNone(bays[0].device_name)
+                self.assertTrue(bays[0].present)
+                self.assertEqual(bays[0].raw_status["presence_source"], "enclosure_sysfs")
+                self.assertNotEqual(bays[0].raw_status.get("status"), "Empty")
+
     def test_baseline_without_ses_identifies_the_disk(self) -> None:
         slot = self.bay_zero(self.service(), ParsedSSHData())
         self.assertEqual(slot.serial, "SANITIZED-A")

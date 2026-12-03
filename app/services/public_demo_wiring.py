@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Callable
 from typing import Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -65,8 +66,13 @@ class DemoWiring(WiringModel):
         return self
 
 
-def build_wiring_snapshot(source, wiring: DemoWiring) -> SasFabricSnapshot:
-    """Project only the fixture's connections. No live counters or health are implied."""
+def build_wiring_snapshot(source, wiring: DemoWiring, *, member_device: Callable[[Any, int], str]) -> SasFabricSnapshot:
+    """Project only the fixture's connections. No live counters or health are implied.
+
+    Path states come from the saved bay members, so a standby member stays
+    passive and no failure is invented. ``member_device`` names each bay member
+    exactly as the bay detail does.
+    """
     nodes: dict[str, SasFabricNode] = {}
     links: list[SasFabricLink] = []
     traces: list[SasFabricTrace] = []
@@ -110,15 +116,17 @@ def build_wiring_snapshot(source, wiring: DemoWiring) -> SasFabricSnapshot:
                                      "sas_address": address(2, unit), "phy_rows": [], "related_slots": member_slots}
         controllers.append(controller)
         node(cid, "controller", name, raw=controller, related_slots=member_slots)
-        controller["path_counts"] = {group.state: len(group.slot_numbers) for group in seed.paths}
+        controller["path_counts"] = {state: sum(len(g.slot_numbers) for g in seed.paths if g.state == state)
+                                     for state in ("active", "passive", "fail", "degraded")} | {"total": len(member_slots)}
         nodes[cid].display_label = seed.label
         nodes[cid].metrics = {key: controller[key] for key in ("path_counts", "firmware", "temperature")}
-        nodes[cid].status = "degraded" if any(g.state != "active" for g in seed.paths) else "online"
+        # A passive standby member is healthy; only a failed or degraded path degrades the controller.
+        nodes[cid].status = "degraded" if any(g.state in {"fail", "degraded"} for g in seed.paths) else "online"
         host_link = edge("host", cid, "host-controller")
         member_path = {}
         path_traces = {}
         for group in seed.paths:
-            path = node(f"path:{name}:{group.state}", "path", group.label, controller_id=cid,
+            path = node(f"path:{name}:{group.id}", "path", group.label, controller_id=cid,
                         related_slots=group.slot_numbers, status=group.state)
             record = {"id": path, "controller": name, "state": group.state, "count": len(group.slot_numbers), "slots": group.slot_numbers}
             paths.append(record)
@@ -172,7 +180,7 @@ def build_wiring_snapshot(source, wiring: DemoWiring) -> SasFabricSnapshot:
                 path, path_link, role = member_path[n]
                 handle = f"{256 + n:04x}"
                 raw["phys"].append({"phy": phy, "dev_handle": handle, "device": "SAS Target"})
-                ports[n].append({"controller": name, "member_device_name": f"demo-port-{unit}-{n:02d}",
+                ports[n].append({"controller": name, "member_device_name": member_device(source.slots[n], len(ports[n])),
                                  "handle": handle, "parent": raw["dev_handle"], "sas_address": address(4 + unit, n),
                                  "expander_ids": [xid], "enclosure_id": observation, "physical_enclosure_id": enclosure, "state": role})
                 bay_nodes[n].extend([cid, path, *chain_nodes, xid, observation])
@@ -194,4 +202,5 @@ def build_wiring_snapshot(source, wiring: DemoWiring) -> SasFabricSnapshot:
                              expanders=expanders, enclosures=enclosures, paths=paths,
                              raw={"fabric_domain": "sas_fabric", "fabric_kind": "core_mpr", "controller_read": {
                                  "counts": dict.fromkeys(("controllers", "paths", "expanders", "enclosures"), "complete")}},
-                             warnings=["Synthetic wiring example. Path states are illustrative; live rates and counters are not included."])
+                             warnings=["Path states follow the saved bay members. The expander chain, cables, PHYs and addresses are an "
+                                       "invented example; live rates and counters are not included."])

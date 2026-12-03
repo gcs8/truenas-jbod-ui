@@ -17197,6 +17197,7 @@ Consumers:
             ssh=SSHConfig(enabled=True, host="192.0.2.10", commands=list(outputs)),
         )
         service = build_inventory_service(settings, system, client, probe, directory.name)
+        service.require_bootstrap_writes = Mock(return_value=None)  # Synthetic opted-in sudo account.
         # No discovery or transport escapes this fixture. Parsing, public
         # snapshot construction, capability admission and LED dispatch are real.
         service._fetch_scale_ses_overlay = AsyncMock(return_value=(ParsedSSHData(), []))
@@ -17671,6 +17672,7 @@ def partial_locate_fixture(test_case, *, same_host=False, reverse=False, failure
         ssh=SSHConfig(enabled=True, host="node-a.example.test"),
     )
     service = build_inventory_service(Settings(), system, AsyncMock(), AsyncMock(), directory.name)
+    service.require_bootstrap_writes = Mock(return_value=None)  # Synthetic opted-in sudo account.
     service._cache["shelf-a"] = InventorySnapshot(
         slots=[slot], selected_system_id=system.id, selected_enclosure_id="shelf-a",
         refresh_interval_seconds=30,
@@ -17801,6 +17803,7 @@ ses1:
             ssh=SSHConfig(enabled=True, host="host.example.test"),
         )
         service = build_inventory_service(Settings(), system, AsyncMock(), AsyncMock(), directory.name)
+        service.require_bootstrap_writes = Mock(return_value=None)  # Synthetic opted-in sudo account.
         service._cache["shelf-a"] = InventorySnapshot(
             slots=[slot],
             selected_system_id=system.id,

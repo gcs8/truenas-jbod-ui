@@ -1,3 +1,9 @@
+"""Offline hardware mirror approved for publication by the project owner.
+
+Chassis geometry, drive models, capacities, vdev layout and known path wiring
+mirror a real deployment. Every identifier, name, serial, address and telemetry
+value is synthetic. Built-in chassis profiles stand in for unconfirmed faces.
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -12,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from starlette.datastructures import URLPath
 from starlette.requests import Request
 
+from app import __version__
 from app.config import (
     Settings,
     StorageViewBindingConfig,
@@ -26,6 +33,7 @@ from app.models.domain import (
     MultipathMember,
     MultipathView,
     PlatformCapability,
+    SasFabricLink,
     SasFabricNode,
     SasFabricSnapshot,
     SasFabricTrace,
@@ -124,9 +132,9 @@ class PublicDemoSlot(FixtureModel):
         populated = self.state != SlotState.empty
         values = (self.device_name, self.serial, self.model, self.size_bytes, self.size_human)
         if populated and any(value is None for value in values):
-            raise ValueError("populated synthetic slots require device, serial, model, and size fields")
+            raise ValueError("populated demo slots require device, serial, model, and size fields")
         if not populated and (self.controllers or any(value is not None for value in values)):
-            raise ValueError("empty synthetic slots cannot carry disk identity fields")
+            raise ValueError("empty demo slots cannot carry disk identity fields")
         return self
 
 
@@ -138,7 +146,8 @@ class PublicDemoStorageSlot(FixtureModel):
     serial: str | None = Field(default=None, pattern=r"^DEMO-SN-(?:BOOT|NVME)-[0-9]{4}$", max_length=32)
     model: Literal["SuperMicro SSD", "Samsung SSD 970 EVO 2TB", "INTEL SSDPEL1K200GA",
                    "Virtual_disk", "ATA SuperMicro SSD"] | None = None
-    vdev_name: Literal["log-mirror-0", "cache"] | None = None
+    vdev_name: Literal["mirror-9", "cache"] | None = None
+    vdev_class: Literal["log", "cache"] | None = None
     size_bytes: int | None = Field(default=None, ge=1)
     size_human: str | None = Field(default=None, max_length=32)
     pool_name: str | None = Field(default=None, pattern=r"^demo-[a-z0-9-]+$", max_length=64)
@@ -152,9 +161,13 @@ class PublicDemoStorageSlot(FixtureModel):
     def validate_occupied_shape(self) -> "PublicDemoStorageSlot":
         values = (self.device_name, self.serial, self.model, self.size_bytes, self.size_human)
         if self.occupied and any(value is None for value in values):
-            raise ValueError("occupied synthetic storage slots require identity and size fields")
+            raise ValueError("occupied demo storage slots require identity and size fields")
         if not self.occupied and any(value is not None for value in values):
-            raise ValueError("empty synthetic storage slots cannot carry disk identity fields")
+            raise ValueError("empty demo storage slots cannot carry disk identity fields")
+        if (self.vdev_class, self.vdev_name) not in {(None, None), ("cache", "cache"), ("log", "mirror-9")}:
+            raise ValueError("storage slot role and vdev do not agree")
+        if self.vdev_name and (not self.occupied or not self.pool_name):
+            raise ValueError("storage slot vdev requires an occupied disk in a pool")
         return self
 
 
@@ -170,7 +183,7 @@ class PublicDemoStorageView(FixtureModel):
 class PublicDemoFabricPath(FixtureModel):
     id: str = Field(pattern=r"^demo-[a-z0-9-]+$", max_length=64)
     label: str = Field(min_length=1, max_length=64)
-    state: Literal["active", "degraded", "fail"]
+    state: Literal["active", "passive", "degraded", "fail"]
     slot_numbers: list[int] = Field(min_length=1, max_length=60)
 
     @field_validator("slot_numbers")
@@ -263,7 +276,11 @@ class DemoSystem(PublicDemoSystem):
 
 class PublicDemoFixture(FixtureModel):
     schema_version: Literal[2]
-    provenance: Literal["synthetic"]
+    provenance: Literal["owner-approved-hardware-mirror"] = Field(description=(
+        "The project owner approved mirroring a real deployment's chassis geometry, drive models, "
+        "capacities, vdev layout and known path wiring. All identifiers, names, serials, addresses "
+        "and telemetry values are synthetic."
+    ))
     generated_at: datetime
     history_window_hours: Literal[168]
     history_sample_offsets_hours: list[int] = Field(min_length=2, max_length=24)
@@ -423,12 +440,24 @@ def validate_public_demo_fixture_privacy(fixture: PublicDemoFixture) -> None:
         raise ValueError("public demo fixture contains a non-synthetic serial")
 
 
+def _demo_fabric_link(source: str, target: str, kind: str, slots: list[int], *,
+                      state: str | None = None, slot: int | None = None) -> SasFabricLink:
+    suffix = "" if slot is None else f":{slot}"
+    return SasFabricLink(id=f"{kind}:{source}->{target}{suffix}", source=source, target=target,
+                         kind=kind, status=state, slot=slot, related_slots=slots)
+
+
+def _demo_member_device(slot: PublicDemoSlot, index: int) -> str:
+    disk = (slot.serial or "").removeprefix("DEMO-SN-").lower()
+    return f"demo-path-{disk}-{index}"
+
+
 def build_public_demo_sas_fabric(
     *,
     fixture: DemoScope | None = None,
 ) -> SasFabricSnapshot | None:
     """
-    Build the frozen synthetic Storage Fabric payload the public demo embeds.
+    Build the public demo's offline map of the known path wiring.
 
     Every value comes from the checked-in fixture seed or is derived from it,
     so the payload is deterministic and carries no real controller, expander,
@@ -441,8 +470,8 @@ def build_public_demo_sas_fabric(
     if seed is None:
         return None
     if seed.wiring is not None:
-        return build_wiring_snapshot(source, seed.wiring)
-    slot_states = {slot.slot: slot.state for slot in source.slots}
+        return build_wiring_snapshot(source, seed.wiring, member_device=_demo_member_device)
+    slots_by_number = {slot.slot: slot for slot in source.slots}
 
     nodes: list[SasFabricNode] = [
         SasFabricNode(
@@ -451,19 +480,35 @@ def build_public_demo_sas_fabric(
             label=source.system.label,
             status="online",
             metrics={"slot_count": len(source.slots), "controller_count": len(seed.controllers)},
-            evidence=["Synthetic public demo fixture"],
+            evidence=["Owner-approved hardware mirror"],
         )
     ]
     controllers: list[dict[str, Any]] = []
     enclosures: list[dict[str, Any]] = []
     paths: list[dict[str, Any]] = []
     traces: list[SasFabricTrace] = []
+    links: list[SasFabricLink] = []
+    # As in the live CORE producer, the selected enclosure owns one bay:<n>
+    # trace per inventory slot, including bays without observed paths.
+    bays: dict[int, SasFabricTrace] = {}
+    for slot in source.slots:
+        bay_id = f"bay:{slot.slot}"
+        label = f"Bay {slot.slot:02d}"
+        nodes.append(SasFabricNode(id=bay_id, kind="bay", label=label, slot=slot.slot,
+                                   status=slot.state.value, related_slots=[slot.slot]))
+        bays[slot.slot] = SasFabricTrace(
+            id=bay_id, label=label, kind="bay", node_ids=["host", bay_id], slots=[slot.slot],
+            metrics={"device_name": slot.device_name, "pool_name": slot.pool_name,
+                     "vdev_name": slot.vdev_name, "path_states": []},
+            evidence=["Owner-approved hardware mirror"],
+        )
 
     for controller in seed.controllers:
         controller_id = f"controller:{controller.id}"
         controller_slots = sorted(controller.slot_numbers)
         path_counts = {
             "active": sum(len(path.slot_numbers) for path in controller.paths if path.state == "active"),
+            "passive": sum(len(path.slot_numbers) for path in controller.paths if path.state == "passive"),
             "fail": sum(len(path.slot_numbers) for path in controller.paths if path.state == "fail"),
             "degraded": sum(len(path.slot_numbers) for path in controller.paths if path.state == "degraded"),
             "total": len(controller_slots),
@@ -483,7 +528,7 @@ def build_public_demo_sas_fabric(
                     "firmware": controller.firmware,
                     "path_counts": path_counts,
                 },
-                evidence=["Synthetic public demo fixture"],
+                evidence=["Owner-approved hardware mirror"],
             )
         )
         controllers.append(
@@ -509,7 +554,7 @@ def build_public_demo_sas_fabric(
                 controller_id=controller_id,
                 related_slots=controller_slots,
                 metrics={"slot_count": len(controller_slots)},
-                evidence=["Synthetic public demo fixture"],
+                evidence=["Owner-approved hardware mirror"],
             )
         )
         enclosures.append(
@@ -520,9 +565,15 @@ def build_public_demo_sas_fabric(
                 "related_slots": controller_slots,
             }
         )
+        host_link = _demo_fabric_link("host", controller_id, "host-controller", controller_slots)
+        links.append(host_link)
         for path in controller.paths:
             path_id = f"path:{controller.id}:{path.id}"
             path_slots = path.slot_numbers
+            nodes.append(SasFabricNode(id=path_id, kind="path", label=path.label, status=path.state,
+                                       controller_id=controller_id, related_slots=path_slots))
+            path_link = _demo_fabric_link(controller_id, path_id, "controller-path", path_slots, state=path.state)
+            links.append(path_link)
             paths.append(
                 {
                     "id": path_id,
@@ -539,13 +590,27 @@ def build_public_demo_sas_fabric(
                     label=f"{controller.label} / {path.label}",
                     display_label=f"{controller.label} / {path.label}",
                     kind="path",
-                    node_ids=[controller_id, enclosure_id],
+                    node_ids=["host", controller_id, path_id, enclosure_id],
+                    link_ids=[host_link.id, path_link.id],
                     slots=path_slots,
                     metrics={"state": path.state, "count": len(path_slots)},
-                    evidence=["Synthetic public demo fixture"],
+                    evidence=["Owner-approved hardware mirror"],
                 )
             )
             for slot_number in path_slots:
+                slot = slots_by_number[slot_number]
+                bay = bays[slot_number]
+                bay_link = _demo_fabric_link(path_id, bay.id, "path-bay", [slot_number],
+                                            state=path.state, slot=slot_number)
+                links.append(bay_link)
+                bay.node_ids.extend([controller_id, path_id, enclosure_id])
+                bay.link_ids.extend([host_link.id, path_link.id, bay_link.id])
+                # The fixture validates slot.controllers in this same controller order.
+                members = bay.metrics["path_states"]
+                members.append({
+                    "controller": controller.id, "state": path.state,
+                    "device_name": _demo_member_device(slot, len(members)),
+                })
                 traces.append(
                     SasFabricTrace(
                         id=f"bay:{controller.id}:{slot_number}",
@@ -555,12 +620,13 @@ def build_public_demo_sas_fabric(
                         slots=[slot_number],
                         metrics={
                             "state": path.state,
-                            "occupied": slot_states.get(slot_number) != SlotState.empty,
+                            "occupied": slot.state != SlotState.empty,
                         },
-                        evidence=["Synthetic public demo fixture"],
+                        evidence=["Owner-approved hardware mirror"],
                     )
                 )
 
+    traces.extend(bays.values())
     traces.sort(key=lambda trace: (trace.kind != "path", trace.id))
     return SasFabricSnapshot(
         available=True,
@@ -573,13 +639,14 @@ def build_public_demo_sas_fabric(
         snapshot_cache_state="hit",
         source_cache_state="hit",
         nodes=nodes,
+        links=links,
         traces=traces,
         controllers=controllers,
         expanders=[],
         enclosures=enclosures,
         paths=paths,
         warnings=[
-            "This Storage Fabric map is deterministic synthetic demo data; no appliance was probed.",
+            "This offline map mirrors known paths. Controller names, addresses and readings are synthetic.",
         ],
         raw={"fabric_domain": "sas_fabric", "fabric_kind": "core_mpr"},
     )
@@ -651,25 +718,25 @@ def _build_demo_shelf(source: DemoScope, settings: Settings | None) -> PublicDem
         platform_context={
             "platform": f"Demo {source.system.platform.upper()}",
             "demo_fixture": True,
-            "demo_source": "synthetic",
-            "identifier_policy": "Every identifier is invented and uses a DEMO prefix.",
+            "demo_source": source.catalog.provenance,
+            "identifier_policy": "Every identifier, name, serial, address and telemetry value is synthetic.",
         },
         sources={
-            "api": SourceStatus(enabled=False, ok=True, message="Static synthetic fixture; no API is configured."),
-            "ssh": SourceStatus(enabled=False, ok=True, message="Static synthetic fixture; no SSH is configured."),
+            "api": SourceStatus(enabled=False, ok=True, message="Offline hardware mirror; no API is configured."),
+            "ssh": SourceStatus(enabled=False, ok=True, message="Offline hardware mirror; no SSH is configured."),
         },
         capabilities={
             "physical_slots": PlatformCapability(
                 label="Physical Slots",
                 status="available",
                 summary=f"This fixture includes the {len(source.slots)}-bay layout.",
-                sources=["synthetic fixture"],
+                sources=["Owner-approved hardware mirror"],
             ),
             "smart_detail": PlatformCapability(
                 label="SMART Detail",
                 status="available",
                 summary="Saved SMART details are included for occupied demo bays.",
-                sources=["synthetic fixture"],
+                sources=["Synthetic SMART samples"],
             ),
             "identify": PlatformCapability(
                 label="Identify LEDs",
@@ -751,20 +818,6 @@ async def build_public_demo_html(
     templates = Jinja2Templates(directory=str(ROOT / "app" / "templates"))
     register_script_json_filters(templates.env)
     bundle = build_public_demo_snapshot_bundle(fixture=fixture, settings=resolved_settings)
-    # This environment belongs only to the public fixture, never to ordinary exports.
-    templates.env.globals.update(demo_fabric=bundle.sas_fabric, demo_fabric_assets={
-        name: (ROOT / "app" / "static" / name).read_text(encoding="utf-8")
-        for name in (
-            "sas_fabric_topology.css",
-            "public_demo_fabric.js",
-            "sas_fabric_transport.js",
-            "sas_fabric_topology_layout.js",
-            "sas_fabric_topology_ui.js",
-            "sas_fabric_topology_evidence.js",
-            "sas_fabric_topology.js",
-            "sas_fabric_view.js",
-        )
-    })
     exporter = SnapshotExportService(
         resolved_settings,
         PublicDemoHistoryBackend(fixture.scope()),
@@ -792,7 +845,71 @@ async def build_public_demo_html(
         identifier_policy_label="Synthetic IDs",
         identifier_policy_note="Disk models and capacities describe hardware. Identifiers and measurements are synthetic.",
     )
-    return rendered.html
+    return _attach_demo_fabric_page(rendered.html, templates=templates, snapshot=bundle.primary_snapshot,
+                                    fabric=bundle.sas_fabric)
+
+
+# Inlined in this order after the enclosure page's own scripts.
+DEMO_FABRIC_ASSETS = (
+    "sas_fabric_topology.css",
+    "public_demo_fabric.js",
+    "sas_fabric_transport.js",
+    "sas_fabric_topology_layout.js",
+    "sas_fabric_topology_ui.js",
+    "sas_fabric_topology_evidence.js",
+    "sas_fabric_topology.js",
+    "sas_fabric_view.js",
+)
+_DEMO_FABRIC_OPEN_LINK = '<a class="button secondary small hidden" id="demo-open-fabric" href="#demo-storage-fabric">Open full page</a>'
+
+
+def _demo_replace_once(html: str, needle: str, replacement: str) -> str:
+    if html.count(needle) != 1:
+        raise RuntimeError(f"public demo page anchor is missing or repeated: {needle[:80]}")
+    return html.replace(needle, replacement, 1)
+
+
+def _attach_demo_fabric_page(
+    html: str,
+    *,
+    templates: Jinja2Templates,
+    snapshot: InventorySnapshot,
+    fabric: SasFabricSnapshot | None,
+) -> str:
+    """
+    Add the saved full Storage Fabric page to the public demo document only.
+
+    The shared index and Storage Fabric templates stay unchanged. The page body
+    is rendered from ``sas_fabric.html`` and its assets are inlined, so the
+    offline copy makes no request. ``public_demo_fabric.js`` builds the page
+    bootstrap from the enclosure page's saved data at load.
+    """
+    if fabric is None:
+        return html
+    request = build_static_demo_request()
+    template = templates.env.get_template("sas_fabric.html")
+    context = template.new_context({
+        "request": request, "snapshot": snapshot, "fabric": fabric, "app_version": __version__,
+        "bootstrap_json": "null",
+    })
+    body = "".join(template.blocks["body"](context))
+    stylesheet = f'<link rel="stylesheet" href="{request.url_for("static", path="sas_fabric_topology.css")}?v={__version__}">'
+    body = _demo_replace_once(body, stylesheet, "")
+    body = _demo_replace_once(body, "<script>\n  window.SAS_FABRIC_BOOTSTRAP = null;\n</script>", "")
+    assets = []
+    for name in DEMO_FABRIC_ASSETS:
+        source = (ROOT / "app" / "static" / name).read_text(encoding="utf-8")
+        tag = "style" if name.endswith(".css") else "script"
+        assets.append(f'<{tag} data-inline-source="{name}">\n{source}\n</{tag}>')
+    refresh = re.search(r'<button [^>]*id="sas-fabric-refresh-button"[^>]*>\s*Refresh connections\s*</button>', html)
+    if refresh is None or html.count('id="sas-fabric-refresh-button"') != 1:
+        raise RuntimeError("public demo page anchor is missing or repeated: sas-fabric-refresh-button")
+    html = html[:refresh.end()] + "\n" + _DEMO_FABRIC_OPEN_LINK + html[refresh.end():]
+    page = f'<div id="demo-storage-fabric" hidden>\n{body}\n</div>\n' + "\n".join(assets) + "\n"
+    end = html.rfind("</body>")
+    if end < 0:
+        raise RuntimeError("public demo page anchor is missing: </body>")
+    return html[:end] + page + html[end:]
 
 
 def build_static_demo_request() -> Request:
@@ -837,7 +954,7 @@ def _slot_view(
     fabric = fixture.enclosure.storage_fabric
     member_states = {i: path.state.upper() for i, c in enumerate(fabric.controllers if fabric else [])
                      for path in c.paths if source.slot in path.slot_numbers}
-    members = [MultipathMember(device_name=f"demo-path-{disk}-{n}", controller_label=f"demo-hba-{controller}",
+    members = [MultipathMember(device_name=_demo_member_device(source, n), controller_label=f"demo-hba-{controller}",
                                state=member_states.get(controller, "PASSIVE" if n else "ACTIVE"))
                for n, controller in enumerate(source.controllers)]
     return SlotView(
@@ -876,10 +993,10 @@ def _slot_view(
         sas_address=f"demo-sas-{disk}" if occupied else None,
         enclosure_identifier="demo-enclosure-address-0001" if occupied else None,
         led_supported=False,
-        led_reason="LED actions are disabled in the static synthetic public demo.",
-        mapping_source="synthetic_fixture" if occupied else "empty",
+        led_reason="LED actions are disabled in the offline public demo.",
+        mapping_source="hardware_mirror" if occupied else "empty",
         search_text=f"demo slot {source.slot} {source.model or 'empty'} {source.pool_name or ''}",
-        raw_status={"fixture_provenance": "synthetic"},
+        raw_status={"fixture_provenance": fixture.catalog.provenance},
     )
 
 
@@ -931,7 +1048,7 @@ def _storage_view_runtime(fixture: DemoScope) -> StorageViewRuntimePayload:
                 source="inventory_binding",
                 backing_enclosure_id=fixture.enclosure.id,
                 backing_enclosure_label=fixture.enclosure.label,
-                notes=["Deterministic synthetic saved view; no live device binding is present."],
+                notes=["This saved view shows the fixture layout; no live device is connected."],
                 matched_count=sum(slot.occupied for slot in runtime_slots),
                 slot_count=len(runtime_slots),
                 slots=runtime_slots,
@@ -959,7 +1076,7 @@ def _storage_runtime_slot(
         occupied=source.occupied,
         state="healthy" if source.occupied else "empty",
         source="inventory_candidate" if source.occupied else "placeholder",
-        match_reasons=["synthetic fixture"] if source.occupied else [],
+        match_reasons=["Hardware mirror"] if source.occupied else [],
         placement_key=source.device_name or f"layout slot {assignment_rank}",
         assignment_rank=assignment_rank,
         device_name=source.device_name,
@@ -967,6 +1084,7 @@ def _storage_runtime_slot(
         serial=source.serial,
         pool_name=source.pool_name,
         vdev_name=source.vdev_name,
+        vdev_class=source.vdev_class,
         model=source.model,
         size_bytes=source.size_bytes,
         size_human=source.size_human,
@@ -978,7 +1096,7 @@ def _storage_runtime_slot(
         physical_block_size=4096 if source.occupied else None,
         logical_unit_id=f"demo-lun-{config.id}-{source.slot_index:04d}" if source.occupied else None,
         transport_address=source.device_name,
-        description="Synthetic fixed storage view slot" if source.occupied else None,
+        description="Fixed demo storage view slot" if source.occupied else None,
         led_supported=False,
         slot_size=storage_view_slot_size(config, source.slot_index),
     )

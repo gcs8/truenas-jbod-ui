@@ -36,7 +36,7 @@ function resolvePublicDemoArtifact() {
 
   throw new Error(
     "No checked-in public-demo/index.html artifact found. Set PUBLIC_DEMO_ARTIFACT "
-      + "to an existing deterministic synthetic artifact."
+      + "to an existing public demo artifact."
   );
 }
 
@@ -47,10 +47,12 @@ function resolveSlotFocusArtifact() {
   return resolveArtifactPath(process.env.SLOT_FOCUS_ARTIFACT);
 }
 
-for (const [width, height] of [[1280, 720], [1920, 1080]]) {
+// The checked-in artifact is rebuilt only at release time, so these run against
+// the current-source build that ordinary CI makes, never the publication bytes.
+const currentSourceDemo = Boolean(process.env.PUBLIC_DEMO_ARTIFACT)
+  && path.resolve(repoRoot, process.env.PUBLIC_DEMO_ARTIFACT) !== path.resolve(repoRoot, "public-demo/index.html");
+for (const [width, height] of currentSourceDemo ? [[1280, 720], [1920, 1080]] : []) {
   test(`saved Storage Fabric pages at ${width} use no network`, async ({ page }) => {
-    test.skip(!process.env.PUBLIC_DEMO_ARTIFACT || path.resolve(resolvePublicDemoArtifact()) ===
-      path.resolve(repoRoot, "public-demo/index.html"), "requires the current-source demo");
     await page.setViewportSize({ width, height });
     const requests = [], errors = [];
     const captureDir = process.env.PUBLIC_DEMO_FABRIC_SCREENSHOTS;
@@ -150,6 +152,13 @@ test("public demo static artifact is explorable without a live backend", async (
   const multi = path.resolve(demoPath) !== path.resolve(path.join(repoRoot, "public-demo", "index.html"));
 
   const selector = page.locator("#enclosure-select");
+  if (multi) {
+    const disclosure = page.locator(".snapshot-banner-copy");
+    await expect(disclosure).toBeVisible();
+    await expect(disclosure).toContainText("The project owner chose to mirror a real deployment");
+    await expect(disclosure).toContainText("chassis geometry, drive models, capacities, vdev layout and known path wiring");
+    await expect(disclosure).toContainText("Every identifier, name, serial, address and telemetry value is synthetic.");
+  }
   await expect(page.locator(".snapshot-banner-badge")).toContainText("Demo data");
   await expect(page.locator("#header-summary")).toContainText(multi ? "Demo 60-Bay Top Loader" : "A 60-bay JBOD with made-up disks.");
   await expect(page.locator(".snapshot-banner-meta")).toContainText("Captured");
@@ -220,7 +229,18 @@ test("public demo static artifact is explorable without a live backend", async (
   // The bay grid must be the enclosure, not a flat wrapped chip list: one
   // layout per controller lane, four rows each, the 6 | 6 | 3 column groups
   // the CSE-946 profile declares, and the same edge cue the chassis prints.
-  const fabricLayouts = page.locator("#sas-fabric-lanes .sas-fabric-bay-layout");
+  if (multi) {
+    const paths = page.locator("#sas-fabric-lanes .sas-fabric-path-card");
+    await expect(paths.filter({ hasText: /passive/i })).toHaveCount(1);
+    await expect(page.locator("#sas-fabric-lanes .status-passive")).toHaveCount(1);
+    await expect(page.locator("#sas-fabric-lanes .status-fail, #sas-fabric-lanes .status-failed")).toHaveCount(0);
+  }
+  const fabricLayouts = page.locator("#sas-fabric-lanes .sas-fabric-lane:not(.sas-fabric-inventory-lane) .sas-fabric-bay-layout");
+  if (multi) {
+    const inventory = page.locator("#sas-fabric-lanes .sas-fabric-inventory-lane");
+    await expect(inventory.locator('button[data-sas-fabric-slot="58"]')).toBeVisible();
+    await expect(inventory.locator('button[data-sas-fabric-slot="57"]')).toHaveCount(0);
+  }
   await expect(fabricLayouts).toHaveCount(2);
   const firstLayout = fabricLayouts.first();
   await expect(firstLayout.locator(".sas-fabric-bay-row")).toHaveCount(4);
@@ -260,6 +280,16 @@ test("public demo static artifact is explorable without a live backend", async (
   await expect(page.locator("#slot-grid .slot-tile.selected")).toHaveCount(0);
   await expect(page.locator("#detail-empty")).toContainText("Select a slot tile");
   await page.locator('#slot-grid .slot-tile[data-slot="57"]').click();
+  if (multi) {
+    const inspector = page.locator("#sas-fabric-inspector-body");
+    await expect(page.locator("#sas-fabric-inspector-title")).toHaveText("Selected Bay");
+    await expect(inspector.getByText("Bay 57", { exact: true }).and(inspector.locator(".kv-value"))).toHaveCount(1);
+    await expect(inspector.locator(".sas-fabric-state-row")).toHaveCount(2);
+    for (const [controller, state] of [["demo-hba-0", "passive"], ["demo-hba-1", "active"]]) {
+      await expect(inspector.locator(`.sas-fabric-state-row.status-${state} span`)).toHaveText(controller);
+      await expect(page.locator(`#sas-fabric-lanes [data-sas-fabric-node="controller:${controller}"]`)).toHaveClass(/is-related/);
+    }
+  }
   await expect(page.locator("#detail-kv-grid")).toContainText(multi ? "SAMSUNG MZILT3T8HALS/007" : "Demo Flash SSD 4TB");
   await expect(page.locator("#detail-kv-grid")).toContainText("DEMO-SN-CORE-0057");
   await expect(page.locator("#detail-kv-grid")).toContainText("mirror-8");
@@ -300,7 +330,17 @@ test("public demo static artifact is explorable without a live backend", async (
     expect(widths[1]).toBeGreaterThan(widths[0]);
     expect(widths[1]).toBeCloseTo(widths[2]);
     expect(widths[0]).toBeCloseTo(widths[3]);
-    await expect(page.locator("#detail-kv-grid")).toContainText("Samsung SSD 970 EVO 2TB");
+    const detail = page.locator("#detail-kv-grid");
+    await expect(detail).toContainText("Samsung SSD 970 EVO 2TB");
+    // Slot 0 is already selected; clicking it again closes its details.
+    for (const [slot, role, vdev] of [[1, "log", "mirror-9"], [2, "log", "mirror-9"],
+                                      [3, "cache", "cache"], [0, "cache", "cache"]]) {
+      await page.locator(`#slot-grid .slot-tile[data-slot="${slot}"]`).click();
+      for (const [field, value] of [["Class", role], ["Vdev", vdev], ["Pool", "demo-capacity"]]) {
+        const row = detail.locator(".kv-row").filter({ has: page.getByText(field, { exact: true }) });
+        await expect(row.locator(".kv-value")).toHaveText(value);
+      }
+    }
   } else {
     await expect(page.locator("#detail-kv-grid")).toContainText("Demo NVMe Flash 2TB");
   }

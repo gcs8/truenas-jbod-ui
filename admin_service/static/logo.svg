@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="t">
+  <title id="t">TrueNAS JBOD UI</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1b222c"/>
+      <stop offset="1" stop-color="#0c1015"/>
+    </linearGradient>
+    <linearGradient id="rail" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#8a939b"/>
+      <stop offset="1" stop-color="#5d666f"/>
+    </linearGradient>
+    <g id="sled">
+      <rect x="0" y="0" width="56" height="20" rx="3"/>
+      <rect x="4" y="5" width="30" height="10" rx="1.5" fill="#0c1015" opacity="0.28"/>
+      <rect x="39" y="4" width="3" height="12" rx="1" fill="#0c1015" opacity="0.45"/>
+      <circle cx="49" cy="10" r="3" fill="#0c1015" opacity="0.55"/>
+    </g>
+  </defs>
+  <rect x="0" y="0" width="256" height="256" rx="52" fill="url(#bg)"/>
+  <rect x="3" y="3" width="250" height="250" rx="49" fill="none" stroke="#2d3946" stroke-width="6"/>
+  <!-- 4U rack enclosure, front view, with rack ears -->
+  <rect x="28" y="66" width="200" height="124" rx="8" fill="#12161a" stroke="url(#rail)" stroke-width="6"/>
+  <rect x="16" y="72" width="14" height="112" rx="4" fill="url(#rail)"/>
+  <rect x="226" y="72" width="14" height="112" rx="4" fill="url(#rail)"/>
+  <circle cx="23" cy="84" r="2.5" fill="#12161a"/><circle cx="23" cy="172" r="2.5" fill="#12161a"/>
+  <circle cx="233" cy="84" r="2.5" fill="#12161a"/><circle cx="233" cy="172" r="2.5" fill="#12161a"/>
+  <!-- 3 columns x 4 rows of horizontal 3.5in drive sleds -->
+  <g fill="#2cab67">
+    <use href="#sled" x="38" y="76"/><use href="#sled" x="100" y="76"/><use href="#sled" x="162" y="76"/>
+    <use href="#sled" x="38" y="103"/><use href="#sled" x="162" y="103"/>
+    <use href="#sled" x="38" y="130"/><use href="#sled" x="100" y="130"/><use href="#sled" x="162" y="130"/>
+    <use href="#sled" x="38" y="157"/><use href="#sled" x="162" y="157"/>
+  </g>
+  <!-- empty bay -->
+  <rect x="101.5" y="158.5" width="53" height="17" rx="2.5" fill="#1b2128" stroke="#5a6674" stroke-width="3"/>
+  <!-- identify bay with selection ring -->
+  <rect x="96" y="99" width="64" height="28" rx="5" fill="none" stroke="#5bb7ff" stroke-width="3.5"/>
+  <use href="#sled" x="100" y="103" fill="#d7b62b"/>
+  <circle cx="149" cy="113" r="3.6" fill="#fff6c8"/>
+</svg>

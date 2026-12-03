@@ -1061,6 +1061,7 @@ class StorageViewRuntimeSlot(BaseModel):
     serial: str | None = None
     pool_name: str | None = None
     vdev_name: str | None = None
+    vdev_class: str | None = Field(default=None, exclude_if=lambda value: value is None)
     model: str | None = None
     size_bytes: int | None = None
     bus: str | None = None

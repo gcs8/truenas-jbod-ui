@@ -4,13 +4,18 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}TrueNAS JBOD Enclosure UI{% endblock %}</title>
+  {% if snapshot_mode %}
   <link rel="icon" href="data:,">
+  {% else %}
+  <link rel="icon" type="image/svg+xml" href="{{ url_for('static', path='logo.svg') }}">
+  {% endif %}
   <link rel="stylesheet" href="{{ url_for('static', path='style.css') }}?v={{ app_version }}">
 </head>
 <body>
   {% block body %}{% endblock %}
   {% block scripts %}
   <script src="{{ url_for('static', path='app_smart_formatters.js') }}?v={{ app_version }}" defer></script>
+  <script src="{{ url_for('static', path='app_storage_view_tiles.js') }}?v={{ app_version }}" defer></script>
   <script src="{{ url_for('static', path='app.js') }}?v={{ app_version }}" defer></script>
   {% endblock %}
 </body>

@@ -6,7 +6,7 @@
 {% set release_note = release_status_payload.summary if release_status_payload and release_status_payload.summary else "Checking for updates..." %}
 {% if release_status_payload and release_status_payload.status == "disabled" %}{% set release_note = "" %}{% endif %}
 {% set snapshot_is_sanitized = snapshot_mode and (snapshot_export_meta.redaction == "partial" or snapshot_export_meta.redaction_label == "Synthetic IDs") %}
-<div class="app-shell"{% if demo_fabric_assets %} id="demo-enclosure-page"{% endif %}>
+<div class="app-shell">
   <header class="topbar">
     <div class="topbar-copy">
       <p class="eyebrow" id="header-eyebrow">
@@ -74,7 +74,7 @@
       <div class="snapshot-banner-badge">{% if snapshot_is_demo %}Demo data{% else %}Offline copy{% endif %}</div>
       <h2 id="snapshot-banner-title">{% if demo_systems_json %}Offline system catalog{% else %}{{ snapshot_export_meta.scope_label or snapshot.selected_enclosure_label or "Enclosure" }}{% endif %} - captured <span id="snapshot-banner-captured">{{ snapshot_export_meta.generated_at or snapshot.last_updated }}</span></h2>
       <p class="subtle">
-        {% if snapshot_is_demo %}Nothing here is live. Click bays, open history, try the heat map.{% else %}This is a saved copy, not live data. Live actions are off; search, bay details and history still work.{% endif %}
+        {% if demo_systems_json %}The project owner chose to mirror a real deployment: chassis geometry, drive models, capacities, vdev layout and known path wiring. Every identifier, name, serial, address and telemetry value is synthetic. Built-in profiles stand in for the unconfirmed SCALE and QuantaStor chassis faces.{% elif snapshot_is_demo %}Nothing here is live. Click bays, open history, try the heat map.{% else %}This is a saved copy, not live data. Live actions are off; search, bay details and history still work.{% endif %}
       </p>
     </div>
     <div class="snapshot-banner-meta">
@@ -96,7 +96,7 @@
       <div class="summary-card compact">
         <span class="summary-label">Identifiers</span>
         <span class="summary-value">{% if snapshot_export_meta.redaction == "partial" %}Masked{% elif snapshot_is_demo %}Made up{% else %}Included{% endif %}</span>
-        <span class="summary-note">{% if snapshot_export_meta.redaction == "partial" %}serials and hosts partly hidden{% elif snapshot_is_demo %}no real disks or hosts{% else %}real serials and hosts{% endif %}</span>
+        <span class="summary-note">{% if snapshot_export_meta.redaction == "partial" %}serials and hosts partly hidden{% elif snapshot_is_demo %}no real serials or addresses{% else %}real serials and hosts{% endif %}</span>
       </div>
     </div>
     <details class="summary-disclosure snapshot-banner-about">
@@ -251,6 +251,7 @@
     <span class="subtle" id="read-ui-auth-status" role="status" aria-live="polite"></span>
   </section>
   {% endif %}
+  <p class="status-text hidden" id="bootstrap-write-notice" role="note"></p>
   <p class="status-text write-policy-notice hidden" id="write-policy-notice" role="note" data-tone="error"></p>
 
   <section id="ui-perf-panel" class="panel ui-perf-panel hidden">
@@ -361,7 +362,7 @@
             <button class="button secondary small" id="sas-fabric-toggle-button" type="button" aria-expanded="false" aria-controls="sas-fabric-panel">
               Connections
             </button>
-            <div id="disk-inventory-sync-controls" class="disk-inventory-sync-controls hidden" role="group" aria-label="TrueNAS disk inventory">
+            <div id="disk-inventory-sync-controls" class="disk-inventory-sync-controls hidden" role="group" aria-label="TrueNAS disk inventory" aria-describedby="bootstrap-write-notice">
               <span class="disk-inventory-sync-label">TrueNAS disk inventory</span>
               <button class="button secondary small" id="disk-inventory-sync-multipath-button" type="button" data-disk-inventory-sync-mode="multipath">
                 Sync multipath table
@@ -463,9 +464,7 @@
             <button class="button secondary small{% if snapshot_mode %} hidden{% endif %}" id="sas-fabric-refresh-button" type="button">
               Refresh connections
             </button>
-            {% if demo_fabric_assets %}
-            <a class="button secondary small" id="demo-open-fabric" href="#demo-storage-fabric">Open full page</a>
-            {% elif not snapshot_mode %}
+            {% if not snapshot_mode %}
             <a class="button secondary small" id="sas-fabric-view-link" href="{{ sas_fabric_view_url }}">
               Open full page
             </a>
@@ -505,10 +504,10 @@
         </div>
         <div class="detail-panel-actions">
           <button class="button secondary small hidden" id="history-toggle-button" aria-controls="detail-history-panel" aria-expanded="false" type="button">History</button>
-          <div id="detail-led-controls" class="detail-led-controls hidden">
-            <button class="button small" data-led-action="IDENTIFY">Locate light on</button>
-            <button class="button secondary small" data-led-action="CLEAR">Locate light off</button>
-          </div>
+          <fieldset id="detail-led-controls" class="detail-led-controls hidden" aria-label="Locate light" aria-describedby="bootstrap-write-notice">
+            <button class="button small" disabled data-led-action="IDENTIFY">Locate light on</button>
+            <button class="button secondary small" disabled data-led-action="CLEAR">Locate light off</button>
+          </fieldset>
         </div>
       </div>
 
@@ -706,11 +705,6 @@
     </div>
   </section>
 </div>
-{% if demo_fabric_assets %}
-<div id="demo-storage-fabric" hidden>
-  {% with offline=true, fabric=demo_fabric %}{% include "sas_fabric.html" %}{% endwith %}
-</div>
-{% endif %}
 <div id="slot-tooltip" class="slot-tooltip hidden" role="tooltip" aria-hidden="true"></div>
 
 <script>
@@ -757,13 +751,4 @@
     writePolicy: {{ write_policy_json | default("null") | script_json_text }},
   };
 </script>
-{% if demo_fabric_assets %}
-{% for name, source in demo_fabric_assets.items() %}
-{% if name.endswith('.css') %}<style data-inline-source="{{ name }}">
-{{ source | safe }}
-</style>{% else %}<script data-inline-source="{{ name }}">
-{{ source | safe }}
-</script>{% endif %}
-{% endfor %}
-{% endif %}
 {% endblock %}

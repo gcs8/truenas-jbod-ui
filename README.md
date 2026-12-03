@@ -1,10 +1,10 @@
+<p align="center"><img src="docs/images/logo.svg" width="96" height="96" alt="JBOD enclosure with one highlighted drive sled"></p>
+
 # TrueNAS JBOD Enclosure UI
 
-TrueNAS JBOD Enclosure UI is a Docker application for seeing disks in their
-physical slots. It can show enclosure layout, disk details, storage paths,
-history, and identify LEDs when the connected system supports them.
+Inspect disks in their physical slots, view storage paths and history, and light identify LEDs on supported systems.
 
-It runs on a separate Docker host. Nothing is installed on TrueNAS.
+The app runs on a separate Docker host. Nothing is installed on TrueNAS.
 
 [Open the public demo](https://gcs8.github.io/truenas-jbod-ui/)
 

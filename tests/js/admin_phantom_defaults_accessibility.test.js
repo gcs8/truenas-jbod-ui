@@ -236,8 +236,10 @@ test("admin stylesheet has one hidden utility and visible keyboard focus", () =>
   assert.doesNotMatch(STYLES, /\.runtime-card-status\.is-stopped/);
 });
 
-test("admin page uses an inline favicon without a failing network request", () => {
-  assert.match(TEMPLATE, /<link\s+rel="icon"\s+href="data:[^"]*">/);
+test("admin page links to the project logo in its own static directory", () => {
+  assert.ok(TEMPLATE.includes(`<link rel="icon" type="image/svg+xml" href="{{ url_for('static', path='logo.svg') }}">`));
+  assert.deepEqual(fs.readFileSync(path.resolve(__dirname, "../../admin_service/static/logo.svg")),
+    fs.readFileSync(path.resolve(__dirname, "../../docs/images/logo.svg")));
 });
 
 test("countdown ticks reuse the existing release-note link", () => {

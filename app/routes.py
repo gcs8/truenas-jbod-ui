@@ -6,6 +6,7 @@ import errno
 import hashlib
 import json
 import logging
+import math
 import secrets
 import socket
 import struct
@@ -51,6 +52,7 @@ from app.models.domain import (
     MappingRequest,
     SasFabricAliasRequest,
     SasFabricSnapshot,
+    SlotView,
     SmartBatchItem,
     SmartBatchRequest,
     SmartBatchResponse,
@@ -60,6 +62,7 @@ from app.models.domain import (
     SystemLocatorRequest,
     SystemLocatorStatusView,
 )
+from app.metrics import observe_led_retired_generation_filter_saturation
 from app.perf import (
     add_perf_metadata,
     perf_stage,
@@ -104,6 +107,7 @@ from app.route_support import (
 )
 from app.services import upgrade_notice
 from app.services.backup_health import backup_archive_problems
+from app.services.bootstrap_grants import BootstrapWritesUnavailable
 from app.services.history_backend import (
     HISTORY_BACKEND_DEGRADED_DETAIL,  # noqa: F401  (kept importable here)
     HistoryBackendBusyError,  # noqa: F401  (kept importable here)
@@ -111,6 +115,7 @@ from app.services.history_backend import (
 )
 from app.services.history_status import project_public_collector_status  # noqa: F401  (kept importable here)
 from app.services.inventory import (
+    InventoryService,
     DiskInventorySyncBusy,
     LedSessionBusyError,
     SplitEnclosureError,
@@ -322,16 +327,32 @@ class _LedLeaseGenerationGate:
 
     MAX_TARGETS: int = 4096
     MAX_TARGETS_PER_CALLER: int = 64
+    MAX_RETIRED_FLOORS: int = 4096
     MAX_RETIRED_PER_TARGET: int = 64
     ISSUED_TTL_SECONDS: float = 5 * 60
+    ARCHIVE_BYTES: int = 2 * 1024 * 1024
+    ARCHIVE_HASHES: int = 4
+    ARCHIVE_MAX_FALSE_POSITIVE_RATE: float = 1e-6
 
     def __init__(self) -> None:
         self._boot_epoch = uuid4()
-        # A boot-long Bloom filter backs the small per-bay exact sets. Neither
-        # expiry nor eviction can forget a retirement. A false match refuses
-        # a fresh ISSUE; never use the filter to authorize dispatch or CLEAR.
+        # Each application boot starts one keyed filter. At the documented
+        # false-positive ceiling it rotates in place, but every bay represented
+        # by the old filter enters a monotonic boot-local floor: fresh ISSUEs for
+        # that bay fail closed until the next application boot. A retired
+        # generation therefore never becomes issuable merely because bits were
+        # cleared. The floor is capped; overflow seals every bay for this boot.
         self._archive_key = secrets.token_bytes(16)
-        self._retired_archive = bytearray(2 * 1024 * 1024)
+        self._retired_archive = bytearray(self.ARCHIVE_BYTES)
+        self._archive_bits_set = 0
+        self._archive_saturation_bits = math.ceil(
+            len(self._retired_archive)
+            * 8
+            * self.ARCHIVE_MAX_FALSE_POSITIVE_RATE ** (1 / self.ARCHIVE_HASHES)
+        )
+        self._archive_targets: set[tuple[str, str | None, int]] = set()
+        self._retired_generation_floor: set[tuple[str, str | None, int]] = set()
+        self._retired_generation_floor_all = False
         self._targets: dict[tuple[str, str | None, int], dict[str, Any]] = {}
 
     @property
@@ -353,8 +374,52 @@ class _LedLeaseGenerationGate:
             yield divmod(word % (8 * len(self._retired_archive)), 8)
 
     def _archive(self, key: tuple[str, str | None, int], generation: str) -> None:
+        if self._retired_generation_floor_all or key in self._retired_generation_floor:
+            return
+        self._archive_targets.add(key)
+        if len(self._retired_generation_floor | self._archive_targets) > self.MAX_RETIRED_FLOORS:
+            self._retired_generation_floor.clear()
+            self._retired_generation_floor_all = True
+            self._retired_archive = bytearray(self.ARCHIVE_BYTES)
+            self._archive_bits_set = 0
+            self._archive_targets.clear()
+            observe_led_retired_generation_filter_saturation()
+            return
         for byte, bit in self._archive_bits(key, generation):
-            self._retired_archive[byte] |= 1 << bit
+            mask = 1 << bit
+            if not self._retired_archive[byte] & mask:
+                self._retired_archive[byte] |= mask
+                self._archive_bits_set += 1
+        if self._archive_bits_set < self._archive_saturation_bits:
+            return
+        if len(self._retired_generation_floor | self._archive_targets) > self.MAX_RETIRED_FLOORS:
+            self._retired_generation_floor.clear()
+            self._retired_generation_floor_all = True
+        else:
+            self._retired_generation_floor.update(self._archive_targets)
+        self._retired_archive = bytearray(self.ARCHIVE_BYTES)
+        self._archive_bits_set = 0
+        self._archive_targets.clear()
+        observe_led_retired_generation_filter_saturation()
+
+    def _generation_floor_blocks(self, key: tuple[str, str | None, int]) -> bool:
+        return self._retired_generation_floor_all or key in self._retired_generation_floor
+
+    def matches_active_generation(
+        self,
+        key: tuple[str, str | None, int],
+        generation: UUID,
+    ) -> bool:
+        """Allow cache-bypass only for identified or off-only retry generations."""
+
+        target = self._targets.get(key)
+        if target is None:
+            return False
+        self._expire_issued(target, now=time.monotonic())
+        generation_text = str(generation)
+        return target["clear_retry"] == generation_text or (
+            target["current"] == generation_text and target["identified"]
+        )
 
     def _expire_issued(self, target: dict[str, Any], *, now: float) -> None:
         if (
@@ -371,6 +436,8 @@ class _LedLeaseGenerationGate:
             if len(retired) == self.MAX_RETIRED_PER_TARGET:
                 self._archive(target["key"], retired.popleft())
             retired.append(generation)
+        if target["clear_retry"] == generation:
+            target["clear_retry"] = None
         if target["current"] == generation:
             target["current"] = None
             target["identified"] = False
@@ -386,7 +453,7 @@ class _LedLeaseGenerationGate:
             if (caller_full and entry["caller"] != caller) or entry["users"] or entry["lock"].locked():
                 continue
             self._expire_issued(entry, now=now)
-            if entry["current"] is None:
+            if entry["current"] is None and entry["clear_retry"] is None:
                 idle.append((entry["last_used"], key))
         if not idle:
             raise self._refusal(
@@ -410,6 +477,7 @@ class _LedLeaseGenerationGate:
             "current": None,
             "identified": False,
             "current_expires": None,
+            "clear_retry": None,
             "retired": deque(),
             "last_used": time.monotonic(),
             "users": 1,
@@ -432,6 +500,15 @@ class _LedLeaseGenerationGate:
         """Issue one generation for this bay and application-process boot."""
 
         generation_text = str(generation)
+        floor_target = self._targets.get(key)
+        if self._generation_floor_blocks(key) and (
+            floor_target is None or floor_target["current"] != generation_text
+        ):
+            raise self._refusal(
+                "Locate-light lease history for this bay reached its safe archive limit; "
+                "retry after the application restarts.",
+                status_code=503,
+            )
         target = self._target(key, caller)
         try:
             async with target["lock"]:
@@ -439,6 +516,16 @@ class _LedLeaseGenerationGate:
                 self._expire_issued(target, now=now)
                 if target["current"] == generation_text:
                     return self._boot_epoch  # An idempotent retry does not extend the lease.
+                if self._generation_floor_blocks(key):
+                    raise self._refusal(
+                        "Locate-light lease history for this bay reached its safe archive limit; "
+                        "retry after the application restarts.",
+                        status_code=503,
+                    )
+                if target["clear_retry"] == generation_text:
+                    raise self._refusal(
+                        "This locate-light lease generation has cleanup still pending."
+                    )
                 if generation_text in target["retired"] or all(
                     self._retired_archive[byte] & (1 << bit) for byte, bit in self._archive_bits(key, generation_text)
                 ):
@@ -482,6 +569,10 @@ class _LedLeaseGenerationGate:
                         raise self._refusal(
                             "This locate-light lease generation was not issued by this application process."
                         )
+                    if target["clear_retry"] == generation_text:
+                        raise self._refusal(
+                            "This locate-light lease generation is restricted to cleanup retries."
+                        )
                     if generation_text in target["retired"]:
                         raise self._refusal(
                             "This locate-light lease generation was already cleared."
@@ -503,7 +594,20 @@ class _LedLeaseGenerationGate:
                             "This clear does not match the active locate-light lease generation."
                         )
                     result = await operation()
-                    self._retire(target, generation_text)
+                    if isinstance(result, dict) and result.get("identify_active") is True:
+                        previous_retry = target["clear_retry"]
+                        if previous_retry is not None and previous_retry != generation_text:
+                            self._retire(target, previous_retry)
+                        if target["current"] == generation_text:
+                            target["current"] = None
+                            target["identified"] = False
+                            target["current_expires"] = None
+                        target["clear_retry"] = generation_text
+                    else:
+                        previous_retry = target["clear_retry"]
+                        if previous_retry is not None and previous_retry != generation_text:
+                            self._retire(target, previous_retry)
+                        self._retire(target, generation_text)
                     return result
                 raise self._refusal(
                     "Lease generations apply only to identify and clear actions."
@@ -532,6 +636,14 @@ def build_router() -> APIRouter:
             **perf_metadata,
         )
         return service
+
+    async def require_appliance_writes(service: InventoryService, *, led: bool = False) -> None:
+        # Check current receipts, not the possibly cached snapshot the UI saw.
+        try:
+            await asyncio.to_thread(service.require_bootstrap_writes)
+        except BootstrapWritesUnavailable as exc:
+            raise HTTPException(status_code=409, detail=str(exc),
+                                headers={"X-LED-Dispatch": "not-started"} if led else None) from exc
 
     def mapping_revision_conflict_response(exc: MappingRevisionConflict) -> JSONResponse:
         # A subclass names the cause, such as another disk in the bay (#1141).
@@ -888,6 +1000,42 @@ def build_router() -> APIRouter:
                 require_discovery=True,
             )
 
+    def require_canonical_led_target(service: Any, slot: int, enclosure_id: str | None) -> SlotView:
+        # LED admission is cache-only. Never discover a shelf on demand or let
+        # an omitted enclosure select a default/fallback shelf. A system+slot
+        # identity is canonical only when the current enclosure-less snapshot
+        # contains exactly one matching bay and that bay names no enclosure.
+        snapshot = service.peek_cached_snapshot(
+            selected_enclosure_id=enclosure_id,
+            exact=True,
+        )
+        if snapshot is None or (
+            enclosure_id is not None
+            and snapshot.selected_enclosure_id != enclosure_id
+        ):
+            raise led_lease_generations._refusal(
+                "Unknown locate-light enclosure or bay.",
+                status_code=404,
+            )
+        matches = [bay for bay in snapshot.slots if bay.slot == slot]
+        if len(matches) > 1:
+            raise led_lease_generations._refusal(
+                "Ambiguous locate-light bay.",
+                status_code=409,
+            )
+        if not matches or (
+            enclosure_id is None
+            and (
+                snapshot.selected_enclosure_id is not None
+                or matches[0].enclosure_id is not None
+            )
+        ):
+            raise led_lease_generations._refusal(
+                "Unknown locate-light enclosure or bay.",
+                status_code=404,
+            )
+        return matches[0]
+
     @router.post(
         "/api/slots/{slot}/led",
         dependencies=[Depends(require_read_ui_mutation_authorization)],
@@ -900,11 +1048,16 @@ def build_router() -> APIRouter:
         enclosure_id: str | None = None,
     ) -> JSONResponse:
         registry = get_inventory_registry()
-        if payload.action == LedAction.issue and system_id is not None and not registry.has_system(system_id):
+        raw_generation = getattr(payload, "lease_generation", None)
+        lease_generation = raw_generation if isinstance(raw_generation, UUID) else None
+        raw_boot_epoch = getattr(payload, "lease_boot_epoch", None)
+        lease_boot_epoch = raw_boot_epoch if isinstance(raw_boot_epoch, UUID) else None
+        generation_bound = payload.action == LedAction.issue or lease_generation is not None
+        if generation_bound and system_id is not None and not registry.has_system(system_id):
             raise led_lease_generations._refusal("Unknown locate-light system.", status_code=404)
         service = registry.get_service(system_id)
         if slot < 0:
-            if payload.action == LedAction.issue:
+            if generation_bound:
                 raise led_lease_generations._refusal("Unknown locate-light bay.", status_code=404)
             logger.info(
                 "Locate light refusal system=%s bay %s action=%s reason=%s",
@@ -914,6 +1067,31 @@ def build_router() -> APIRouter:
                 "slot number is negative",
             )
             raise HTTPException(status_code=404, detail=f"Slot {slot} is outside the configured layout.")
+
+        if payload.action == LedAction.issue and lease_generation is None:
+            raise led_lease_generations._refusal(
+                "Issuing a locate-light lease requires a generation."
+            )
+        lease_key = (service.system.id, enclosure_id, slot)
+        if generation_bound:
+            try:
+                target = require_canonical_led_target(service, slot, enclosure_id)
+            except HTTPException:
+                # ISSUE validated this exact target before the generation became
+                # active. IDENTIFY invalidates the snapshot, so matching CLEAR
+                # may need the retained LED target before refresh republishes it.
+                if not (
+                    payload.action == LedAction.clear
+                    and lease_generation is not None
+                    and led_lease_generations.matches_active_generation(
+                        lease_key,
+                        lease_generation,
+                    )
+                ):
+                    raise
+            else:
+                if payload.action == LedAction.issue and target.led_backend in InventoryService.SUDO_LED_BACKENDS:
+                    await require_appliance_writes(service, led=True)
         add_perf_metadata(system_id=service.system.id, platform=service.system.truenas.platform, slot=slot, enclosure_id=enclosure_id)
 
         async def apply_led_action() -> dict[str, Any]:
@@ -924,25 +1102,9 @@ def build_router() -> APIRouter:
                 invalidate_snapshot=False,
             )
 
-        raw_generation = getattr(payload, "lease_generation", None)
-        lease_generation = raw_generation if isinstance(raw_generation, UUID) else None
-        raw_boot_epoch = getattr(payload, "lease_boot_epoch", None)
-        lease_boot_epoch = raw_boot_epoch if isinstance(raw_boot_epoch, UUID) else None
-        lease_key = (service.system.id, enclosure_id, slot)
         caller = request.client.host if request.client else ""
         if payload.action == LedAction.issue:
-            if lease_generation is None:
-                raise led_lease_generations._refusal(
-                    "Issuing a locate-light lease requires a generation."
-                )
-            # Admission is cache-only. Never discover a shelf on demand for an
-            # ISSUE, or treat a default/fallback layout as the named shelf.
-            snapshot = service.peek_cached_snapshot(selected_enclosure_id=enclosure_id, exact=True)
-            if (
-                not enclosure_id or snapshot is None or snapshot.selected_enclosure_id != enclosure_id
-                or not any(bay.slot == slot for bay in snapshot.slots)
-            ):
-                raise led_lease_generations._refusal("Unknown locate-light enclosure or bay.", status_code=404)
+            assert lease_generation is not None  # Refused above before target admission.
             issued_boot_epoch = await led_lease_generations.issue(
                 key=lease_key,
                 generation=lease_generation,
@@ -967,6 +1129,9 @@ def build_router() -> APIRouter:
                 operation=apply_led_action,
                 caller=caller,
             )
+        except BootstrapWritesUnavailable as exc:
+            raise HTTPException(status_code=409, detail=str(exc),
+                                headers={"X-LED-Dispatch": "not-started"} if exc.not_dispatched else None) from exc
         except LedSessionBusyError as exc:
             logger.info(
                 "Locate light busy system=%s bay %s action=%s",
@@ -1023,6 +1188,7 @@ def build_router() -> APIRouter:
                 status_code=400,
                 detail="Confirm the TrueNAS disk inventory sync before running it.",
             )
+        await require_appliance_writes(service)
         try:
             result = await service.sync_disk_inventory(payload.mode)
         except DiskInventorySyncBusy as exc:
