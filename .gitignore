@@ -5,6 +5,7 @@ __pycache__/
 
 # Local runtime state
 config/config.yaml
+config/bootstrap-grants/
 config/ssh/*
 !config/ssh/.gitkeep
 config/tls/*

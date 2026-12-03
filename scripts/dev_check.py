@@ -229,6 +229,7 @@ WINDOWS_EXCLUSIONS = (
             "tests.test_backup_retention_keeper_budget",
             "tests.test_backup_uncertain_upload_provider",
             "tests.test_background_refresh_busy_routes",
+            "tests.test_bootstrap_write_capability",
             "tests.test_background_refresh_deadlines",
             "tests.test_browser_write_origin_policy",
             "tests.test_combined_shelf_upgrade",

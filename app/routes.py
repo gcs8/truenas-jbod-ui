@@ -52,6 +52,7 @@ from app.models.domain import (
     MappingRequest,
     SasFabricAliasRequest,
     SasFabricSnapshot,
+    SlotView,
     SmartBatchItem,
     SmartBatchRequest,
     SmartBatchResponse,
@@ -106,6 +107,7 @@ from app.route_support import (
 )
 from app.services import upgrade_notice
 from app.services.backup_health import backup_archive_problems
+from app.services.bootstrap_grants import BootstrapWritesUnavailable
 from app.services.history_backend import (
     HISTORY_BACKEND_DEGRADED_DETAIL,  # noqa: F401  (kept importable here)
     HistoryBackendBusyError,  # noqa: F401  (kept importable here)
@@ -113,6 +115,7 @@ from app.services.history_backend import (
 )
 from app.services.history_status import project_public_collector_status  # noqa: F401  (kept importable here)
 from app.services.inventory import (
+    InventoryService,
     DiskInventorySyncBusy,
     LedSessionBusyError,
     SplitEnclosureError,
@@ -634,6 +637,14 @@ def build_router() -> APIRouter:
         )
         return service
 
+    async def require_appliance_writes(service: InventoryService, *, led: bool = False) -> None:
+        # Check current receipts, not the possibly cached snapshot the UI saw.
+        try:
+            await asyncio.to_thread(service.require_bootstrap_writes)
+        except BootstrapWritesUnavailable as exc:
+            raise HTTPException(status_code=409, detail=str(exc),
+                                headers={"X-LED-Dispatch": "not-started"} if led else None) from exc
+
     def mapping_revision_conflict_response(exc: MappingRevisionConflict) -> JSONResponse:
         # A subclass names the cause, such as another disk in the bay (#1141).
         return JSONResponse(
@@ -989,7 +1000,7 @@ def build_router() -> APIRouter:
                 require_discovery=True,
             )
 
-    def require_canonical_led_target(service: Any, slot: int, enclosure_id: str | None) -> None:
+    def require_canonical_led_target(service: Any, slot: int, enclosure_id: str | None) -> SlotView:
         # LED admission is cache-only. Never discover a shelf on demand or let
         # an omitted enclosure select a default/fallback shelf. A system+slot
         # identity is canonical only when the current enclosure-less snapshot
@@ -1023,6 +1034,7 @@ def build_router() -> APIRouter:
                 "Unknown locate-light enclosure or bay.",
                 status_code=404,
             )
+        return matches[0]
 
     @router.post(
         "/api/slots/{slot}/led",
@@ -1063,7 +1075,7 @@ def build_router() -> APIRouter:
         lease_key = (service.system.id, enclosure_id, slot)
         if generation_bound:
             try:
-                require_canonical_led_target(service, slot, enclosure_id)
+                target = require_canonical_led_target(service, slot, enclosure_id)
             except HTTPException:
                 # ISSUE validated this exact target before the generation became
                 # active. IDENTIFY invalidates the snapshot, so matching CLEAR
@@ -1077,6 +1089,9 @@ def build_router() -> APIRouter:
                     )
                 ):
                     raise
+            else:
+                if payload.action == LedAction.issue and target.led_backend in InventoryService.SUDO_LED_BACKENDS:
+                    await require_appliance_writes(service, led=True)
         add_perf_metadata(system_id=service.system.id, platform=service.system.truenas.platform, slot=slot, enclosure_id=enclosure_id)
 
         async def apply_led_action() -> dict[str, Any]:
@@ -1114,6 +1129,9 @@ def build_router() -> APIRouter:
                 operation=apply_led_action,
                 caller=caller,
             )
+        except BootstrapWritesUnavailable as exc:
+            raise HTTPException(status_code=409, detail=str(exc),
+                                headers={"X-LED-Dispatch": "not-started"} if exc.not_dispatched else None) from exc
         except LedSessionBusyError as exc:
             logger.info(
                 "Locate light busy system=%s bay %s action=%s",
@@ -1170,6 +1188,7 @@ def build_router() -> APIRouter:
                 status_code=400,
                 detail="Confirm the TrueNAS disk inventory sync before running it.",
             )
+        await require_appliance_writes(service)
         try:
             result = await service.sync_disk_inventory(payload.mode)
         except DiskInventorySyncBusy as exc:

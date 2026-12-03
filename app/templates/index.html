@@ -251,6 +251,7 @@
     <span class="subtle" id="read-ui-auth-status" role="status" aria-live="polite"></span>
   </section>
   {% endif %}
+  <p class="status-text hidden" id="bootstrap-write-notice" role="note"></p>
   <p class="status-text write-policy-notice hidden" id="write-policy-notice" role="note" data-tone="error"></p>
 
   <section id="ui-perf-panel" class="panel ui-perf-panel hidden">
@@ -361,7 +362,7 @@
             <button class="button secondary small" id="sas-fabric-toggle-button" type="button" aria-expanded="false" aria-controls="sas-fabric-panel">
               Connections
             </button>
-            <div id="disk-inventory-sync-controls" class="disk-inventory-sync-controls hidden" role="group" aria-label="TrueNAS disk inventory">
+            <div id="disk-inventory-sync-controls" class="disk-inventory-sync-controls hidden" role="group" aria-label="TrueNAS disk inventory" aria-describedby="bootstrap-write-notice">
               <span class="disk-inventory-sync-label">TrueNAS disk inventory</span>
               <button class="button secondary small" id="disk-inventory-sync-multipath-button" type="button" data-disk-inventory-sync-mode="multipath">
                 Sync multipath table
@@ -503,10 +504,10 @@
         </div>
         <div class="detail-panel-actions">
           <button class="button secondary small hidden" id="history-toggle-button" aria-controls="detail-history-panel" aria-expanded="false" type="button">History</button>
-          <div id="detail-led-controls" class="detail-led-controls hidden">
-            <button class="button small" data-led-action="IDENTIFY">Locate light on</button>
-            <button class="button secondary small" data-led-action="CLEAR">Locate light off</button>
-          </div>
+          <fieldset id="detail-led-controls" class="detail-led-controls hidden" aria-label="Locate light" aria-describedby="bootstrap-write-notice">
+            <button class="button small" disabled data-led-action="IDENTIFY">Locate light on</button>
+            <button class="button secondary small" disabled data-led-action="CLEAR">Locate light off</button>
+          </fieldset>
         </div>
       </div>
 

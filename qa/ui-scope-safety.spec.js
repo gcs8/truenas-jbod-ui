@@ -363,10 +363,46 @@ for (const phase of ["read", "preview"]) {
  });
 }
 
+for (const status of ["available", "unavailable", "unknown"]) {
+ test(`bootstrap grant ${status} gates sudo writes but not off-only cleanup`, async ({page}) => {
+  await page.addInitScript(status => {
+    Object.defineProperty(window, "APP_BOOTSTRAP", {configurable:true, set(value) {
+      const snapshot = value.snapshot;
+      snapshot.selected_system_platform = snapshot.systems[0].platform = "core";
+      snapshot.sources.ssh.enabled = snapshot.slots[0].led_supported = true;
+      snapshot.slots[0].led_backend = "ssh";
+      delete snapshot.capabilities.write_rules_installed;
+      if (status !== "unknown") snapshot.capabilities.write_rules_installed = {
+        status, summary: status === "available" ? "Write grants installed." : "Read-only. Rerun service-account bootstrap with write permissions.",
+      };
+      value.writePolicy = {enabled:true, mode:"basic"};
+      Object.defineProperty(window, "APP_BOOTSTRAP", {value, configurable:true, writable:true});
+    }});
+  }, status);
+  const errors = await openFixture(page);
+  for (const selector of ['[data-led-action="CLEAR"]', '[name="clear_identify_after_save"]']) {
+    await expect(page.locator(selector)).toBeVisible();
+    await expect(page.locator(selector)).toBeEnabled();
+  }
+  for (const selector of ['[data-led-action="IDENTIFY"]', '[data-disk-inventory-sync-mode="full"]', '[data-disk-inventory-sync-mode="multipath"]']) {
+    const control = page.locator(selector);
+    await expect(control).toBeVisible();
+    if (status === "available") await expect(control).toBeEnabled();
+    else await expect(control).toBeDisabled();
+  }
+  const notice = page.locator("#bootstrap-write-notice");
+  if (status === "available") await expect(notice).toBeHidden();
+  else await expect(notice).toContainText(/rerun service-account bootstrap/i);
+  await expect(page.locator('#mapping-form [name="notes"]')).toBeEnabled();
+  expect(errors).toEqual([]);
+ });
+}
+
 test("late LED completion cannot replace a newer shelf or its draft", async ({page}) => {
  await page.addInitScript(() => {
   Object.defineProperty(window,"APP_BOOTSTRAP",{configurable:true,set(value){
    value.writePolicy={enabled:true,mode:"network",reason:"Synthetic fixture write policy"};
+   value.snapshot.capabilities.write_rules_installed = {status:"available"};
    value.snapshot.slots[0].led_supported=true;
    value.snapshot.enclosures.push({...value.snapshot.enclosures[0],id:"enc-b",label:"Second Shelf"});
    Object.defineProperty(window,"APP_BOOTSTRAP",{value,writable:true,configurable:true});
@@ -400,6 +436,7 @@ for (const underlying of ["healthy", "fault", "empty", "unknown", "unmapped"]) {
     await page.addInitScript(({underlying, phase}) => {
       Object.defineProperty(window, "APP_BOOTSTRAP", {configurable: true, set(value) {
         value.writePolicy = {enabled: true, mode: "network", reason: "Synthetic fixture write policy"};
+        value.snapshot.capabilities.write_rules_installed = {status:"available"};
         Object.assign(value.snapshot.slots[0], {
           led_supported: true, state: ["initial-prelit", "legacy-prelit", "invalid-prelit"].includes(phase) ? "identify" : underlying,
           non_identify_state: phase === "legacy-prelit" ? undefined : phase === "invalid-prelit" ? "identify" : underlying,

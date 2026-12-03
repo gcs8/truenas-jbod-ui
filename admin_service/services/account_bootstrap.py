@@ -10,6 +10,7 @@ from cryptography.hazmat.primitives import serialization
 
 from app.config import Settings, SSHConfig, _derive_runtime_layout_paths, normalize_text
 from app.models.domain import SystemSetupBootstrapRequest
+from app.services.bootstrap_grants import recording_bootstrap
 from app.services.core_expander_counters import SMP_PHY_ERROR_LOG_SUDO_GRANT
 from app.services.ssh_key_manager import SSHKeyManager
 from app.services.ssh_probe import SSHProbe, redact_ssh_command
@@ -295,13 +296,16 @@ class ServiceAccountBootstrapService:
         probe = self.probe_factory(ssh_config)
         command = self._build_bootstrap_command(payload)
         script = self._build_remote_script(payload, public_key) + "\n"
-        result = probe.run_command_sync(command, stdin_data=script)
-        if not result.ok:
-            detail = result.stderr.strip() or result.stdout.strip() or "Unknown SSH bootstrap error."
-            raise ValueError(detail)
-
-        details = self._parse_output(result.stdout)
-        sudo_verified = details.get("sudo_rules_installed") == "1"
+        with recording_bootstrap(self.config_path, payload.host, payload.port, payload.service_user, payload.platform) as record:
+            result = probe.run_command_sync(command, stdin_data=script)
+            if not result.ok:
+                detail = result.stderr.strip() or result.stdout.strip() or "Unknown SSH bootstrap error."
+                raise ValueError(detail)
+            details = self._parse_output(result.stdout)
+            sudo_verified = (details.get("sudo_rules_installed") == "1"
+                             and details.get("service_user") == payload.service_user)
+            if payload.install_sudo_rules and sudo_verified:
+                record(payload.allow_write_commands)
         policy_unverified = payload.install_sudo_rules and not sudo_verified
         account_created = details.get("account_created") == "1"
         provisioned = (

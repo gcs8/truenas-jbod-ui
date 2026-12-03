@@ -9742,7 +9742,9 @@
 
     syncMappingFormForSlot(slot);
     ledButtons.forEach((button) => {
-      button.disabled = state.snapshotMode || !slot.led_supported;
+      const reason = ledBootstrapWriteReason(slot, button.dataset.ledAction);
+      button.disabled = state.snapshotMode || !slot.led_supported || Boolean(reason);
+      button.title = reason;
     });
     syncWritePolicyControls();
     renderHistoryPanel();
@@ -11685,6 +11687,11 @@
       reportStorageViewActionMismatch();
       return;
     }
+    const grantReason = ledBootstrapWriteReason(slot, action);
+    if (grantReason) {
+      setStatus(grantReason, "error");
+      return;
+    }
     if (!slot.led_supported) {
       setStatus(slot.led_reason || `LED control is unavailable for slot ${slot.slot_label}.`, "error");
       return;
@@ -11843,6 +11850,19 @@
     }
   }
 
+  function ledBootstrapWriteReason(slot, action) {
+    return action !== "CLEAR" && ["ssh", "scale_sg_ses", "quantastor_sg_ses"].includes(slot.led_backend)
+      ? bootstrapWriteReason() : "";
+  }
+
+  function bootstrapWriteReason() {
+    const snapshot = state.snapshot;
+    const grant = snapshot?.selected_system_id && snapshot.selected_system_id === state.selectedSystemId
+      ? snapshot.capabilities?.write_rules_installed : null;
+    if (grant?.status === "available") return "";
+    return grant?.summary || 'Write permissions are unverified. In Admin, rerun service-account bootstrap with "Allow identify lights and TrueNAS disk inventory sync" selected.';
+  }
+
   function diskInventorySyncModeAvailability(mode) {
     const platform = currentPlatform();
     if (!diskInventorySyncPlatformSupported(platform)) {
@@ -11867,6 +11887,8 @@
         reason: "SSH is off for this system, so the app cannot ask TrueNAS to re-scan its disks.",
       };
     }
+    const grantReason = bootstrapWriteReason();
+    if (grantReason) return { available: false, reason: grantReason };
     if (state.diskInventorySync[mode] || (state.diskInventorySync.inFlight && !state.diskInventorySync.mode)) {
       return { available: false, reason: "A disk re-scan request is already running for this system." };
     }
@@ -11879,6 +11901,14 @@
     }
     const platform = currentPlatform();
     const showGroup = !state.snapshotMode && diskInventorySyncPlatformSupported(platform);
+    const notice = document.getElementById("bootstrap-write-notice");
+    if (notice) {
+      const sudoControls = (showGroup && state.snapshot?.sources?.ssh?.enabled)
+        || state.snapshot?.slots?.some(slot => slot.led_supported && ledBootstrapWriteReason(slot, "IDENTIFY"));
+      const reason = !state.snapshotMode && sudoControls ? bootstrapWriteReason() : "";
+      notice.textContent = reason;
+      notice.classList.toggle("hidden", !reason);
+    }
     diskInventorySyncControls.classList.toggle("hidden", !showGroup);
     if (!showGroup) {
       return;

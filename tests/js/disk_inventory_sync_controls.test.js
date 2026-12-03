@@ -70,6 +70,8 @@ const FUNCTION_NAMES = [
   "diskInventorySyncPlatformSupported",
   "diskInventorySyncModeSpec",
   "diskInventorySyncModeAvailability",
+  "bootstrapWriteReason",
+  "ledBootstrapWriteReason",
   "renderDiskInventorySyncControls",
   "diskInventorySyncConfirmText",
   "handleDiskInventorySyncClick",
@@ -120,12 +122,13 @@ function harness({
   const state = {
     snapshotMode,
     selectedSystemId: "system-a",
-    snapshot: { sources: { ssh: { enabled: sshEnabled, ok: true } } },
+    snapshot: { selected_system_id: "system-a", capabilities: { write_rules_installed: { status: "available" } }, sources: { ssh: { enabled: sshEnabled, ok: true } } },
     diskInventorySync: { inFlight: false },
   };
   const buttons = { multipath: button("multipath"), full: button("full") };
   const controls = { classList: classList(["hidden"]) };
   const context = {
+    document: { getElementById: () => null },
     bootstrap: { readUiMutationAuthMode: authMode },
     state,
     currentPlatform: () => platform,
@@ -169,6 +172,26 @@ test("controls stay hidden in snapshot mode and on platforms without the TrueNAS
   assert.equal(scale.buttons.full.disabled, false);
 });
 
+test("disk writes require installed grants for the selected system", () => {
+  const h = harness();
+  h.state.snapshot.selected_system_id = h.state.selectedSystemId;
+  for (const [capability, enabled] of [[undefined, false], [{ status: "unavailable", summary: "Read-only. Rerun bootstrap." }, false], [{ status: "available" }, true]]) {
+    h.state.snapshot.capabilities = { write_rules_installed: capability };
+    h.fns.renderDiskInventorySyncControls();
+    assert.equal(h.buttons.full.disabled, !enabled);
+    assert.equal(h.buttons.multipath.disabled, !enabled);
+    if (!enabled) {
+      assert.match(h.buttons.full.title, /bootstrap/i);
+      h.fns.handleDiskInventorySyncClick("full");
+      assert.deepEqual(h.confirms, []);
+      assert.deepEqual(h.runs, []);
+    }
+  }
+  h.state.selectedSystemId = "other";
+  h.fns.renderDiskInventorySyncControls();
+  assert.equal(h.buttons.full.disabled, true, "a prior system cannot lend its proof");
+});
+
 test("a snapshot click never asks or runs anything", () => {
   const h = harness({ snapshotMode: true });
   h.fns.handleDiskInventorySyncClick("full");
@@ -206,6 +229,7 @@ test("declining the question runs nothing and leaves the buttons as they were", 
 test("the run targets the system that was selected when the question was answered", () => {
   const h = harness({ platform: "core" });
   h.state.selectedSystemId = "system-b";
+  h.state.snapshot.selected_system_id = "system-b";
   h.fns.handleDiskInventorySyncClick("full");
   assert.deepEqual(h.runs, [{ mode: "full", systemId: "system-b" }]);
 });

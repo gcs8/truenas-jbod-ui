@@ -2228,8 +2228,10 @@ class BootstrapPolicyAdmissionTests(unittest.TestCase):
             self.probe_calls.append(config)
             return cast(SSHProbe, FakeProbe(config))
 
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
         self.service = ServiceAccountBootstrapService(
-            "synthetic-config.yaml", probe_factory=recording_factory
+            str(Path(directory.name) / "config.yaml"), probe_factory=recording_factory
         )
 
     @staticmethod
