@@ -997,6 +997,17 @@ class PublicDocsContractTests(unittest.TestCase):
         self.assertIn("record the full setup commit SHA", guide)
         self.assertIn("fetch their shipped replacements only by that verified commit", guide)
 
+    def test_agent_install_accounts_for_shell_precedence_and_inactive_teardown_profiles(self) -> None:
+        guide = (ROOT / "docs/AGENT_INSTALL.md").read_text(encoding="utf-8")
+        normalized = " ".join(guide.split())
+        self.assertIn("An exported `COMPOSE_PROFILES` wins even if `.env` sets it to empty.", normalized)
+        self.assertIn("Unset the shell override before starting the stack.", normalized)
+        for section in ("## 5. Update or roll back", "## 6. Uninstall without losing data"):
+            scope = guide.split(section, 1)[1].split("\n## ", 1)[0]
+            self.assertIn("COMPOSE_PROFILES='*' docker compose down", scope)
+            self.assertIn("COMPOSE_PROFILES='*' docker compose ps --all", scope)
+        self.assertNotIn("COMPOSE_PROFILES='*' docker compose up", guide)
+
     def test_llms_discovery_lists_the_install_references(self) -> None:
         llms = (ROOT / "public-demo/llms.txt").read_text(encoding="utf-8")
         self.assertEqual(llms.splitlines()[0], "# TrueNAS JBOD Enclosure UI")

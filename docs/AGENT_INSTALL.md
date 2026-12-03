@@ -159,10 +159,11 @@ Never copy credentials into YAML.
    and use only the read commands in [SSH setup](https://github.com/gcs8/truenas-jbod-ui/blob/main/wiki/SSH-Setup-and-Sudo.md).
    Do not run bootstrap, add sudo grants, or turn off host-key checking. If the
    approved account lacks access, stop and ask rather than modifying the appliance.
-4. Set one `COMPOSE_PROFILES` assignment in `.env`. Use an empty value for
-   Main UI only or a comma-separated list of approved components. Do not set
-   conflicting shell overrides. For example, `COMPOSE_PROFILES=history,admin`
-   starts Main UI, history, and admin. It does not start a backup service.
+4. Set `COMPOSE_PROFILES` once in `.env`: empty for Main UI only, or a
+   comma-separated list of approved components. An exported `COMPOSE_PROFILES`
+   wins even if `.env` sets it to empty. Unset the shell override before starting
+   the stack. For example, `COMPOSE_PROFILES=history,admin` starts Main UI,
+   history, and admin, but not backup.
 
    | Profile | Start only if approved |
    | --- | --- |
@@ -258,10 +259,11 @@ upgrades and rollback. Do not infer live hardware compatibility from fixtures.
 3. If verification fails, stop and ask. Roll back only after confirming the
    predecessor can read the current data or the user approves restoring a
    verified compatible backup. For an approved compatible image-only rollback,
-   run `docker compose down` with the same project and selected components,
-   restore `JBOD_UI_IMAGE` to the previous digest reference, and repeat step 4.
-   Confirm the previous image is running. An image rollback does not roll back
-   durable data. For incompatible history, use [history rollback](https://github.com/gcs8/truenas-jbod-ui/blob/main/wiki/History-Maintenance-and-Recovery.md#roll-back-after-an-incompatible-history-change).
+   run `COMPOSE_PROFILES='*' docker compose down` for the same project and files.
+   Verify no containers with `COMPOSE_PROFILES='*' docker compose ps --all`.
+   Restore the previous digest in `JBOD_UI_IMAGE` and repeat step 4 with only
+   approved services. Do not export the wildcard or use it for `pull` or `up`.
+   Image rollback does not restore data. For incompatible history, use [history rollback](https://github.com/gcs8/truenas-jbod-ui/blob/main/wiki/History-Maintenance-and-Recovery.md#roll-back-after-an-incompatible-history-change).
 
 ## 6. Uninstall without losing data
 
@@ -269,10 +271,11 @@ upgrades and rollback. Do not infer live hardware compatibility from fixtures.
    Identify the exact project, its components, and any timers or other writers.
    Stop and ask if another deployment shares these paths. Retain a verified
    backup before deleting anything.
-2. Use the installation's Compose files and component selection for the cleanup.
-   Run `docker compose down`, then `docker compose ps`. Expect no containers
-   for that project and confirm enabled app endpoints are no longer serving.
-   Do not pass volume-deletion flags or run a system-wide prune.
+2. Use the same Compose project and files. Run
+   `COMPOSE_PROFILES='*' docker compose down` so services started by name, such
+   as admin, are removed too. Run `COMPOSE_PROFILES='*' docker compose ps --all`.
+   Expect no containers, even stopped ones. Confirm the project's endpoints no
+   longer serve. Do not delete volumes or run a system-wide prune.
 3. Leave the app folder, configuration, secrets, history, and backups in place
    unless the user separately approves deletion of the exact private paths.
    Do not revoke the appliance key, remove users, or change services as part of
