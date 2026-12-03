@@ -11,7 +11,7 @@ from datetime import timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, call, patch
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from pydantic import ValidationError
 from websockets.exceptions import ConnectionClosedError
 
@@ -948,7 +948,7 @@ class DegradedReadSlotBoundsTests(unittest.TestCase):
             patch.object(app_routes, "add_perf_metadata"),
         ):
             with self.assertRaises(HTTPException) as raised:
-                asyncio.run(route.endpoint(slot=5, payload=payload, system_id="system-a", enclosure_id="enc-a"))
+                asyncio.run(route.endpoint(slot=5, payload=payload, request=Request({"type": "http"}), system_id="system-a", enclosure_id="enc-a"))
 
         self.assertEqual(raised.exception.status_code, 503)
         self.assertEqual(raised.exception.headers, {"Retry-After": "2"})
@@ -964,7 +964,8 @@ class DegradedReadSlotBoundsTests(unittest.TestCase):
             self.service.set_slot_led = AsyncMock(side_effect=busy)
             with patch.object(app_routes, "get_inventory_registry", return_value=self.registry), self.assertRaises(HTTPException) as raised:
                 asyncio.run(_route("/api/slots/{slot}/led", "POST").endpoint(
-                    slot=5, payload=Mock(action=Mock(value="IDENTIFY")), system_id="system-a", enclosure_id="enc-a",
+                    slot=5, payload=Mock(action=Mock(value="IDENTIFY")), request=Request({"type": "http"}),
+                    system_id="system-a", enclosure_id="enc-a",
                 ))
             self.assertEqual(raised.exception.headers.get("X-LED-Dispatch"), "not-started" if not_dispatched else None)
 
@@ -990,7 +991,7 @@ class DegradedReadSlotBoundsTests(unittest.TestCase):
             patch.object(app_routes, "add_perf_metadata"),
         ):
             response = asyncio.run(
-                route.endpoint(slot=5, payload=payload, system_id="system-a", enclosure_id="enc-a")
+                route.endpoint(slot=5, payload=payload, request=Request({"type": "http"}), system_id="system-a", enclosure_id="enc-a")
             )
 
         self.assertEqual(json.loads(response.body), result)

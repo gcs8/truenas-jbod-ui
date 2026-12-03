@@ -20,7 +20,7 @@ from urllib.error import HTTPError, URLError
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import paramiko
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 from websockets.datastructures import Headers
 from websockets.exceptions import InvalidStatus
@@ -1209,7 +1209,7 @@ class FailureOriginTests(_InventoryFixture):
             self.assertRaises(HTTPException) as raised,
         ):
             await led_route(
-                slot=3,
+                request=Request({"type": "http"}), slot=3,
                 payload=LedRequest(action=LedAction.identify),
                 system_id=None,
                 enclosure_id=None,
@@ -2168,7 +2168,10 @@ class ActionPathLogTests(_InventoryFixture):
                     _RecordedLogs() as logs,
                     self.assertRaises(HTTPException) as raised,
                 ):
-                    await led_route(slot=0, payload=LedRequest(action=LedAction.identify), system_id=None, enclosure_id=None)
+                    await led_route(
+                        request=Request({"type": "http"}), slot=0, payload=LedRequest(action=LedAction.identify),
+                        system_id=None, enclosure_id=None,
+                    )
                 detail = raised.exception.detail
                 self.assertEqual(raised.exception.status_code, 400)
                 self.assertEqual(detail, f"{message.rstrip('.')}: {reason}")
@@ -2194,7 +2197,7 @@ class ActionPathLogTests(_InventoryFixture):
             self.assertRaises(HTTPException) as raised,
         ):
             await self._route("/api/slots/{slot}/led", "POST")(
-                slot=0, payload=LedRequest(action=LedAction.identify), system_id=None, enclosure_id=None
+                request=Request({"type": "http"}), slot=0, payload=LedRequest(action=LedAction.identify), system_id=None, enclosure_id=None
             )
         self.assertEqual(raised.exception.detail, "LED control is not available for slot 00 on this system.")
         self.assertEqual(
