@@ -13,8 +13,9 @@ test.beforeAll(() => {
     ['scripts/build_setup_builder.py', '--output', file], {cwd:root});
 });
 test.afterAll(() => fs.rmSync(temporary, {recursive:true, force:true}));
-for (const [width, advanced] of [[390, false], [1920, true]]) {
-  test(`offline setup at ${width}px`, async ({page, context}) => {
+for (const [width, advanced] of [[390, false], [390, true], [1920, false], [1920, true]]) {
+  const route = advanced ? 'advanced' : 'minimal';
+  test(`offline ${route} setup at ${width}px`, async ({page, context}) => {
     await page.setViewportSize({width, height:900});
     const requests = [], errors = [];
     page.on('pageerror', e => errors.push(e.message));
@@ -22,7 +23,7 @@ for (const [width, advanced] of [[390, false], [1920, true]]) {
       const directory = process.env.SETUP_BUILDER_CAPTURES;
       if (!directory) return;
       fs.mkdirSync(directory, {recursive:true});
-      await page.screenshot({path:path.join(directory, `${width}-${name}.png`), fullPage:true});
+      await page.screenshot({path:path.join(directory, `${width}-${route}-${name}.png`), fullPage:true});
     };
     const url = pathToFileURL(file).href;
     context.on('request', r => { if (r.url() !== url) requests.push(r.url()); });
@@ -58,7 +59,12 @@ for (const [width, advanced] of [[390, false], [1920, true]]) {
     await capture('checklist');
     const zip = path.join(temporary, width + '.zip'); await download.saveAs(zip);
     await expect(page.getByRole('heading', {name:'Start your enclosure UI'})).toBeFocused();
-    await expect(page.locator('#checklist')).toContainText('docker compose pull && docker compose up -d');
+    await expect(page.locator('#instructions li')).toHaveCount(advanced ? 6 : 4);
+    await expect(page.locator('#instructions')).toContainText('./install.sh');
+    await expect(page.locator('#instructions')).not.toContainText('sudo');
+    await expect(page.locator('#handSteps')).not.toBeVisible();
+    await page.locator('#manual summary').click();
+    await expect(page.locator('#handSteps')).toContainText('docker compose pull && docker compose up -d');
     execFileSync(process.env.PYTHON || 'python3', ['-c', `
 import json, zipfile, hashlib, sys
 with zipfile.ZipFile(sys.argv[1]) as z:
@@ -66,7 +72,8 @@ with zipfile.ZipFile(sys.argv[1]) as z:
     m = json.loads(z.read('manifest.json'))
     assert set(z.namelist()) == set(m['sha256']) | {'manifest.json'}
     assert all(hashlib.sha256(z.read(k)).hexdigest() == v for k,v in m['sha256'].items())
-    assert {'.env', 'docker-compose.yml', 'config/config.yaml', 'README.txt'} <= set(m['sha256'])
+    assert {'.env', 'docker-compose.yml', 'config/config.yaml', 'README.txt', 'install.sh', 'setup/prepare.py'} <= set(m['sha256'])
+    assert z.getinfo('install.sh').external_attr >> 16 == 0o100700
     assert '--profile' not in z.read('README.txt').decode()
     assert sys.argv[2] in z.read('.env').decode().splitlines()
     assert b'sample credential' == z.read(sys.argv[3])

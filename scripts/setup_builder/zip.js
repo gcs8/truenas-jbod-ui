@@ -27,7 +27,7 @@ const SetupArchive = (() => {
       const local = header([[4,0x04034b50], ...common]);
       entries.push(local, name, data);
       directory.push(header([[4,0x02014b50],[2,0x0314], ...common, [2,0],[2,0],[2,0],
-        [4,0o100600 << 16],[4,offset]]), name);
+        [4,(path === 'install.sh' ? 0o100700 : 0o100600) << 16],[4,offset]]), name);
       offset += local.length + name.length + data.length;
     }
     const size = directory.reduce((n, part) => n + part.length, 0), count = directory.length / 2;
@@ -43,7 +43,7 @@ const SetupArchive = (() => {
       const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', utf8.encode(text)));
       sha256[name] = Array.from(hash, n => n.toString(16).padStart(2, '0')).join('');
     }
-    return {...files, 'manifest.json': JSON.stringify({format_version:1, builder_version:manifest.version,
+    return {...files, 'manifest.json': JSON.stringify({format_version:manifest.packageVersion, builder_version:manifest.version,
       target_release:manifest.release, config_schema_version:manifest.schemaVersion, sha256}, null, 2) + '\n'};
   }
   return {zip, seal};

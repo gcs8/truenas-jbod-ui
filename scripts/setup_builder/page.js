@@ -80,12 +80,16 @@
       const url = URL.createObjectURL(new Blob([SetupArchive.zip(files)], {type:'application/zip'}));
       const link = document.createElement('a'); link.href = url; link.download = 'setup.zip';
       document.body.append(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 30000);
-      el('instructions').replaceChildren(...pack.instructions.map(text => {
-        const li = document.createElement('li');
-        if (/^(?:umask|docker |sudo |mkdir )/.test(text)) { const code = document.createElement('pre'); code.textContent = text; li.append(code); }
-        else li.textContent = text;
-        return li;
-      }));
+      function steps(id, items) {
+        el(id).replaceChildren(...items.map(text => {
+          const li = document.createElement('li');
+          if (/^(?:umask|docker |sudo |mkdir |unzip |\.\/install\.sh$)/.test(text)) {
+            const code = document.createElement('pre'); code.textContent = text; li.append(code);
+          } else li.textContent = text;
+          return li;
+        }));
+      }
+      steps('instructions', pack.instructions); steps('handSteps', pack.manual); el('manual').open = false;
       el('setup').hidden = true; el('checklist').hidden = false; el('finished').focus();
     } catch (err) { showError(err); } finally { el('download').disabled = false; }
   }

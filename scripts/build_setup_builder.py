@@ -31,7 +31,10 @@ def manifest(root):
     image = re.fullmatch(r'\$\{JBOD_UI_IMAGE:-([^{}]+):latest\}', data['compose']['services']['enclosure-ui']['image'])
     if image is None:
         raise ValueError('Review the released image reference before generating a package.')
-    return dict(data, release=TAG, releaseRevision=REV, image=f'{image[1]}:{TAG}', version=1, schemaVersion=1)
+    installer = {name: (SRC / source).read_text(encoding='utf-8') for name, source in
+                 [('install.sh', 'install.sh'), ('setup/prepare.py', 'prepare.py')]}
+    return dict(data, release=TAG, releaseRevision=REV, image=f'{image[1]}:{TAG}', version=2, schemaVersion=1, packageVersion=2,
+                installer=installer)
 
 
 def render(data):

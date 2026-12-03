@@ -113,29 +113,47 @@ const SetupPackage = (() => {
       prep.push('Save a long backup passphrase separately. Without it, archives cannot be restored. Keep a separate copy of appliance credentials and SSH keys.');
       pending.push('config/backup-secrets/archive-passphrase');
     }
-    const instructions = [`On the Linux Docker host, put setup.zip in your home folder. Start in a new folder, never an existing installation. Run in Bash and stop if any command fails:`,
+    const manual = [`These are alternative steps for a new install without the script. Do not run them on top of an installation. To use the installer on a remote Docker host, see the SSH tunnel tip below.`,
       'umask 077 && mkdir "$HOME/jbod-install" && cd "$HOME/jbod-install" && unzip "$HOME/setup.zip"',
       ...prep];
-    if (o.ssh || sshOnly(o.platform)) instructions.splice(2, 0, 'mkdir -p config/ssh');
-    for (const file of pending) instructions.push(`mkdir -p ${file.slice(0,file.lastIndexOf('/'))} && (set -C; read -rsp 'Value for ${file}: ' value && test -n "$value" && printf '%s' "$value" > ${file}) && printf '\\n'`);
-    if (o.backup) instructions.push(`sudo install -d -o 0 -g 0 -m 0700 backups config/backup-secrets &&
+    if (o.ssh || sshOnly(o.platform)) manual.splice(2, 0, 'mkdir -p config/ssh');
+    for (const file of pending) manual.push(`mkdir -p ${file.slice(0,file.lastIndexOf('/'))} && (set -C; read -rsp 'Value for ${file}: ' value && test -n "$value" && printf '%s' "$value" > ${file}) && printf '\\n'`);
+    if (o.backup) manual.push(`sudo install -d -o 0 -g 0 -m 0700 backups config/backup-secrets &&
 sudo chown 0:0 config/backup-secrets/archive-passphrase &&
 sudo chmod 0600 config/backup-secrets/archive-passphrase &&
 sudo chgrp ${o.gid} config config/config.yaml &&
 sudo chmod 0750 config && sudo chmod 0640 config/config.yaml &&
 sudo install -d -o 0 -g ${o.gid} -m 2770 backup-journal backup-api &&
 sudo install -d -o 0 -g ${o.gid} -m 2750 backup-status`);
-    instructions.push('After the files above are in place, validate and start:', 'docker compose config --quiet',
+    manual.push('After the files above are in place, validate and start:', 'docker compose config --quiet',
       'docker compose pull && docker compose up -d', 'docker compose ps', `Open ${uiUrl} in your browser. Look for the selected system and its disks.`,
       ...(o.bind.startsWith('127.') ? [`Using a remote Docker host? From your own computer, forward the UI port over SSH: ssh -N -L ${m.defaults.APP_PORT}:${o.bind}:${m.defaults.APP_PORT} USER@DOCKER-HOST. Replace USER and DOCKER-HOST with your Linux login and Docker host address, then open http://127.0.0.1:${m.defaults.APP_PORT}.`] : []),
       ...(o.admin ? [`Admin opens at ${env.ADMIN_PUBLIC_ORIGIN} on the Docker host and stops after an hour. Remove admin from COMPOSE_PROFILES when you no longer need it.`] : []),
       ...(o.history ? ['Open History after the first collection to check for temperature samples.'] : []),
       'If disks are missing, check the storage address, credentials, and certificate trust. Keep the zip private; it is not encrypted.');
+    const needsSsh = o.ssh || sshOnly(o.platform), needsCa = o.ca && !sshOnly(o.platform);
+    const instructions = [
+      'Copy setup.zip to a private folder on your Linux Docker host, not the storage box. Start where there is no jbod-install folder.',
+      'unzip setup.zip -d jbod-install && cd jbod-install',
+      ...(needsCa ? ['Put the trusted certificate for your storage box in config/storage-ca.pem. This lets the UI verify the connection.'] : []),
+      ...(needsSsh ? [`Put your read-only SSH key in config/ssh/${m.sshKey.split('/').pop()} and the verified host key in config/ssh/known_hosts. Do not grant hardware control commands.`] : []),
+      './install.sh',
+      'Open the address the installer prints and look for your disks.'
+    ];
+    Object.assign(files, m.installer);
+    files['setup/options.json'] = JSON.stringify({url:uiUrl, gid:Number(o.gid), ssh:needsSsh, ca:needsCa,
+      backup:o.backup, secrets:Object.keys(compose.secrets || {}),
+      mounts:[...new Set(Object.values(services).flatMap(s => s.volumes.filter(v => v.startsWith('./')).map(v => v.split(':')[0].slice(2))))]}, null, 2) + '\n';
+    if (needsSsh) files['config/ssh/README.txt'] = `Place your read-only private key (${m.sshKey.split('/').pop()}, mode 0600) and verified known_hosts here before running install.sh. No hardware control commands.\n`;
     files['docker-compose.yml'] = yaml(compose) + '\n';
     files['config/config.yaml'] = '# Credentials are mounted separately; do not paste them here.\n' + yaml(config) + '\n';
     files['.env'] = '# Optional components. An empty list starts only the enclosure UI.\n' + Object.entries(env).map(([k,v]) => `${k}=${v}`).join('\n') + '\n';
-    files['README.txt'] = `TrueNAS JBOD UI ${m.release} | Setup builder ${m.version}\n\n` + instructions.join('\n\n') + '\n';
-    return {files, instructions, profiles, uiUrl, settings:{environment:env, config, services:chosen, secrets:Object.keys(compose.secrets || {})}};
+    files['README.txt'] = `TrueNAS JBOD UI ${m.release} | Setup builder ${m.version}\n\n` + instructions.map((text,i) => `${i+1}. ${text}`).join('\n\n')
+      + '\n\nKeep the zip private. The installer needs Bash, Python 3, Docker Engine and Docker Compose with --wait on Linux. '
+      + 'For backups it asks for a passphrase and sudo permission to set ownership. Do not run the installer itself with sudo. '
+      + 'Rerun from this folder after an interruption. --force restores changed files only for this same package; it never adopts a different installation.\n'
+      + '\nDoing it by hand / remote Docker host\n\n' + manual.join('\n\n') + '\n';
+    return {files, instructions, manual, profiles, uiUrl, settings:{environment:env, config, services:chosen, secrets:Object.keys(compose.secrets || {})}};
   }
   return {defaults, validate, build, address, sshOnly};
 })();

@@ -1,0 +1,91 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const {spawnSync, execFileSync} = require('node:child_process');
+const {seal, zip} = require('../../scripts/setup_builder/zip.js');
+const {defaults, build} = require('../../scripts/setup_builder/model.js');
+const root = path.resolve(__dirname, '../..');
+
+// This Linux integration uses actual unzip and ShellCheck in the release-matrix CI step.
+// The ordinary JS unit job needs neither Python runtime dependencies nor a Docker daemon.
+test('install the downloaded package on a scratch host', {skip: !process.env.SETUP_INSTALLER_MANIFEST}, async t => {
+  const m = JSON.parse(fs.readFileSync(process.env.SETUP_INSTALLER_MANIFEST, 'utf8'));
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'jbod-installer-'));
+  t.after(() => fs.rmSync(tmp, {recursive:true, force:true}));
+  const pkg = path.join(tmp, 'package'), bin = path.join(tmp, 'bin'), log = path.join(tmp, 'calls');
+  fs.mkdirSync(pkg,{mode:0o700}); fs.mkdirSync(bin); fs.writeFileSync(log,'');
+  const opts = {...defaults(m), host:'nas.example.test', key:'synthetic-fixture-only'};
+  const {files,instructions} = build(m, opts, 'test-only');
+  assert.ok(files['install.sh'], 'the ZIP must ship its installer');
+  assert.equal(instructions.length,4); assert.equal(instructions[2],'./install.sh');
+  assert.deepEqual(instructions.filter(x => /umask|sudo|--quiet|ssh -N/.test(x)), []);
+  const archive = await seal(files,m);
+  fs.writeFileSync(path.join(tmp,'setup.zip'), zip(archive));
+  execFileSync('unzip',['-q','../setup.zip'],{cwd:pkg});
+  assert.equal(fs.statSync(path.join(pkg,'install.sh')).mode & 0o777,0o700);
+  execFileSync('shellcheck',[path.join(pkg,'install.sh')]);
+  fs.writeFileSync(path.join(bin,'docker'), `#!/bin/bash\nprintf '%s\\n' "$*" >> '${log}'\n[[ ! -f '${tmp}/stop' || "$*" != *'pull' ]]\n`,{mode:0o700});
+  const run = (...args) => spawnSync('./install.sh', args, {cwd:pkg,encoding:'utf8', timeout:10000,
+    env:{HOME:tmp,PATH:bin+':/usr/bin:/bin',COMPOSE_FILE:'irrelevant.yml', COMPOSE_PROFILES:'admin', DOCKER_HOST:'tcp://unused.invalid'}});
+  const first = run(); assert.equal(first.status,0,first.stderr); assert.match(first.stdout,/http:\/\/127\.0\.0\.1:8080/);
+  const calls = () => fs.readFileSync(log,'utf8').trim().split('\n');
+  assert.match(calls().join('\n'),/config --quiet\n[^\n]*pull\n[^\n]*up -d --wait --wait-timeout \d+/);
+  assert.ok(calls().every(line => line.includes('-f docker-compose.yml') && !line.includes('irrelevant.yml')));
+  const runtime=path.join(pkg,'installation'), config=path.join(runtime,'config/config.yaml');
+  assert.equal(fs.statSync(runtime).mode & 0o777,0o700);
+  assert.equal(fs.readFileSync(config,'utf8'),files['config/config.yaml']);
+  assert.equal(fs.readFileSync(path.join(runtime,'secrets/truenas_api_key'),'utf8'),opts.key);
+  assert.equal(run().status,0); // no duplicate prompts or file replacement
+  fs.appendFileSync(config,'# operator change\n');
+  const before=calls().length; assert.notEqual(run().status,0); assert.equal(calls().length,before);
+  assert.equal(run('--force').status,0); assert.equal(fs.readFileSync(config,'utf8'),files['config/config.yaml']);
+  fs.writeFileSync(path.join(tmp,'stop'),''); fs.writeFileSync(log,'');
+  const failed=run(); assert.notEqual(failed.status,0); assert.match(failed.stderr,/pull|download/i);
+  assert.ok(!calls().some(l=>l.includes('up -d'))); assert.ok(!failed.stdout.includes('Open http'));
+  fs.unlinkSync(path.join(tmp,'stop')); fs.writeFileSync(log,''); fs.appendFileSync(path.join(pkg,'.env'),'# edited\n');
+  assert.notEqual(run('--force').status,0); assert.equal(fs.readFileSync(log,'utf8'),'');
+});
+
+test('advanced package asks only for missing human inputs and keeps the recovery key on replay',
+  {skip: !process.env.SETUP_INSTALLER_MANIFEST}, async t => {
+    const m = JSON.parse(fs.readFileSync(process.env.SETUP_INSTALLER_MANIFEST, 'utf8'));
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'jbod-backup-test-'));
+    const pkg = path.join(tmp,'package'), bin = path.join(tmp,'bin');
+    fs.mkdirSync(pkg,{mode:0o700}); fs.mkdirSync(bin);
+    const realOwnership = process.env.SETUP_INSTALLER_VERIFY_OWNERSHIP === '1';
+    if (realOwnership) assert.equal(process.env.RUNNER_ENVIRONMENT,'github-hosted','native ownership test is hosted-runner only');
+    t.after(() => {
+      // On a disposable hosted runner only, return our fixed fixture directories for teardown.
+      if (realOwnership) for (const name of ['config/backup-secrets','backups','backup-api','backup-journal','backup-status']) {
+        const target = path.join(pkg,'installation',name);
+        if (fs.existsSync(target)) execFileSync('/usr/bin/sudo',['-n','/usr/bin/chown','--no-dereference',String(process.getuid()),target]);
+      }
+      fs.rmSync(tmp,{recursive:true,force:true});
+    });
+    fs.writeFileSync(path.join(bin,'docker'), `#!/bin/bash\nprintf '%s\\n' "$*" >> '${tmp}/calls'\n`,{mode:0o700});
+    if (!realOwnership) fs.writeFileSync(path.join(bin,'sudo'), `#!/usr/bin/python3\nimport os,stat,sys\nassert sys.argv[1:6]==['--','/usr/bin/python3','-I','-S','-c']\nassert os.stat('.').st_ino == int(sys.argv[-1]) and sys.argv[-3]=='10001'\n`,{mode:0o700});
+    const opts = {...defaults(m), host:'nas.example.test', key:'synthetic-only', ssh:true, sshUser:'reader', ca:true, backup:true};
+    const {files, instructions} = build(m, opts, 'synthetic-token'); assert.equal(instructions.length,6);
+    fs.writeFileSync(path.join(tmp,'setup.zip'),zip(await seal(files,m)));
+    execFileSync('unzip',['-q','../setup.zip'],{cwd:pkg});
+    const env = {HOME:realOwnership ? process.env.HOME : tmp,PATH:bin+':/usr/bin:/bin'};
+    const pre = spawnSync('./install.sh',[],{cwd:pkg,env,encoding:'utf8'});
+    assert.notEqual(pre.status,0); assert.match(pre.stderr,/config\/storage-ca.pem/); assert.ok(!fs.existsSync(path.join(tmp,'calls')));
+    for (const name of ['config/ssh/id_truenas','config/ssh/known_hosts','config/storage-ca.pem'])
+      fs.writeFileSync(path.join(pkg,name), 'synthetic file\n',{mode:0o600});
+    const tty = path.join(root,'tests/setup_installer_terminal.py');
+    execFileSync('/usr/bin/python3',['-I',tty,'2'],{cwd:pkg,env,timeout:30000});
+    execFileSync('/usr/bin/python3',['-I',tty,'0'],{cwd:pkg,env,timeout:30000});
+    const runtime=path.join(pkg,'installation');
+    if (realOwnership) {
+      for (const [name,mode,gid] of [['backups',0o700,0],['config/backup-secrets',0o700,0],
+        ['backup-status',0o2750,10001],['backup-api',0o2770,10001],['backup-journal',0o2770,10001]]) {
+        const s=fs.statSync(path.join(runtime,name)); assert.deepEqual([s.uid,s.gid,s.mode & 0o7777],[0,gid,mode]);
+      }
+      const metadata=execFileSync('/usr/bin/sudo',['-n','/usr/bin/stat','-c','%u:%g:%a',
+        path.join(runtime,'config/backup-secrets/archive-passphrase')],{encoding:'utf8'}).trim();
+      assert.equal(metadata,'0:0:600');
+    } else assert.equal(fs.readFileSync(path.join(runtime,'config/backup-secrets/archive-passphrase'),'utf8'),'synthetic recovery phrase');
+  });

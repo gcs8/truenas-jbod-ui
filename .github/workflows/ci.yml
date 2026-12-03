@@ -1168,7 +1168,10 @@ jobs:
 
       - name: Load every setup package with the target release and Docker Compose
         if: matrix.leg == '3'
-        run: python scripts/build_setup_builder.py --test-release
+        run: |
+          python scripts/build_setup_builder.py --test-release
+          python scripts/build_setup_builder.py --manifest > "$RUNNER_TEMP/setup-contract.json"
+          SETUP_INSTALLER_MANIFEST="$RUNNER_TEMP/setup-contract.json" SETUP_INSTALLER_VERIFY_OWNERSHIP=1 node --test tests/js/setup_installer.test.js
 
       - name: Verify checked-in public demo is publishable
         if: matrix.smoke
