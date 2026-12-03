@@ -277,8 +277,9 @@ That means the current working-shaped payload for this system is:
 midclt call user.update USER_ID '{"sudo":true,"sudo_nopasswd":true,"sudo_commands":["/usr/sbin/sesutil map","/usr/sbin/sesutil show"]}'
 ```
 
-If you want the full current web UI feature set on this CORE box, use this
-combined allow-list:
+For the default read-only feature set on this CORE box, use this combined
+allow-list. The Admin bootstrap installs it by default. Its single write opt-in
+adds the identify-light and disk-inventory commands described below.
 
 The anchored command regexes require sudo 1.9.10 or newer. On CORE, the
 bootstrap saves this list through `midclt user.update`; it does
@@ -297,24 +298,22 @@ The admin bootstrap looks the CORE account up through the middleware. If it is
 missing and **Home directory** is filled in with a folder on a pool (for example
 `/mnt/tank/home/jbodmap`), bootstrap creates it with one `midclt call
 user.create` (shell `sh`, password disabled, SMB off, the app's SSH key). It then
-installs the key and applies this list. Or create the account yourself in
-Accounts > Users with a home directory under `/mnt`, shell `sh`, Disable
-Password on and the app's SSH public key. An existing account keeps its home.
+installs the key and applies the default read-only list below. Selecting the one
+write opt-in adds only LED identify and disk-inventory actions. Or create the
+account yourself in Accounts > Users with a home directory under `/mnt`, shell
+`sh`, Disable Password on and the app's SSH public key. An existing account
+keeps its home.
 If the account is missing and Home directory is blank, or its home is not under
 `/mnt`, bootstrap stops before changing anything.
 
 ```bash
-midclt call user.update USER_ID '{"sudo":true,"sudo_nopasswd":true,"sudo_commands":["/usr/sbin/sesutil map","/usr/sbin/sesutil show","/usr/sbin/sesutil ^locate -u /dev/ses[0-9]+ [0-9]+ on$","/usr/sbin/sesutil ^locate -u /dev/ses[0-9]+ [0-9]+ off$","/sbin/camcontrol devlist -v","/usr/local/sbin/smartctl ^-x -j /dev/[A-Za-z0-9_+-][A-Za-z0-9_.+-]*(/[A-Za-z0-9_+-][A-Za-z0-9_.+-]*)?(/[A-Za-z0-9_+-][A-Za-z0-9_.+-]*)?$","/usr/local/sbin/smartctl ^-x /dev/[A-Za-z0-9_+-][A-Za-z0-9_.+-]*(/[A-Za-z0-9_+-][A-Za-z0-9_.+-]*)?(/[A-Za-z0-9_+-][A-Za-z0-9_.+-]*)?$","/usr/sbin/mprutil show adapter","/usr/sbin/mprutil show adapters","/usr/sbin/mprutil show all","/usr/sbin/mprutil show devices","/usr/sbin/mprutil show enclosures","/usr/sbin/mprutil show expanders","/usr/sbin/mprutil show iocfacts","/usr/sbin/mprutil ^-u [0-9]+ show adapter$","/usr/sbin/mprutil ^-u [0-9]+ show all$","/usr/sbin/mprutil ^-u [0-9]+ show devices$","/usr/sbin/mprutil ^-u [0-9]+ show enclosures$","/usr/sbin/mprutil ^-u [0-9]+ show expanders$","/usr/sbin/mprutil ^-u [0-9]+ show iocfacts$","/usr/local/sbin/dmidecode -t slot","/usr/bin/tail -n 4000 /var/log/messages","/sbin/camcontrol ^smpcmd pass[0-9]+ -r 12 40[{][}]11[{][}]06[{][}]02[{][}]00[{][}]00[{][}]00[{][}]00[{][}]00([{][}][0-9a-e][0-9a-f]|[{][}]f[0-9a-e])[{][}]00[{][}]00 -R 28 -$","/usr/local/bin/midclt call disk.multipath_sync","/usr/local/bin/midclt call disk.sync_all","/usr/local/bin/midclt ^call core[.]get_jobs [[][[]\"id\",\"=\",[0-9]+[]][]]$"]}'
+midclt call user.update USER_ID '{"sudo":true,"sudo_nopasswd":true,"sudo_commands":["/usr/sbin/sesutil map","/usr/sbin/sesutil show","/sbin/camcontrol devlist -v","/usr/local/sbin/smartctl ^-x -j /dev/[A-Za-z0-9_+-][A-Za-z0-9_.+-]*(/[A-Za-z0-9_+-][A-Za-z0-9_.+-]*)?(/[A-Za-z0-9_+-][A-Za-z0-9_.+-]*)?$","/usr/local/sbin/smartctl ^-x /dev/[A-Za-z0-9_+-][A-Za-z0-9_.+-]*(/[A-Za-z0-9_+-][A-Za-z0-9_.+-]*)?(/[A-Za-z0-9_+-][A-Za-z0-9_.+-]*)?$","/usr/sbin/mprutil show adapter","/usr/sbin/mprutil show adapters","/usr/sbin/mprutil show all","/usr/sbin/mprutil show devices","/usr/sbin/mprutil show enclosures","/usr/sbin/mprutil show expanders","/usr/sbin/mprutil show iocfacts","/usr/sbin/mprutil ^-u [0-9]+ show adapter$","/usr/sbin/mprutil ^-u [0-9]+ show all$","/usr/sbin/mprutil ^-u [0-9]+ show devices$","/usr/sbin/mprutil ^-u [0-9]+ show enclosures$","/usr/sbin/mprutil ^-u [0-9]+ show expanders$","/usr/sbin/mprutil ^-u [0-9]+ show iocfacts$","/usr/local/sbin/dmidecode -t slot","/usr/bin/tail -n 4000 /var/log/messages","/sbin/camcontrol ^smpcmd pass[0-9]+ -r 12 40[{][}]11[{][}]06[{][}]02[{][}]00[{][}]00[{][}]00[{][}]00[{][}]00([{][}][0-9a-e][0-9a-f]|[{][}]f[0-9a-e])[{][}]00[{][}]00 -R 28 -$","/usr/local/bin/midclt ^call core[.]get_jobs [[][[]\"id\",\"=\",[0-9]+[]][]]$"]}'
 ```
 
-That enables:
+That read-only list enables:
 
 - SSH slot mapping through `sesutil map`
 - SSH slot metadata overlay through `sesutil show`
-- SSH identify LED control through `sesutil locate`
-- the TrueNAS disk inventory sync actions in the enclosure header
-  (`midclt call disk.multipath_sync` and `disk.sync_all`, with `core.get_jobs`
-  for job polling); see "Disk Inventory Sync Grants" below
 - multipath controller labels such as `mpr0` and `mpr1` through
   `camcontrol devlist -v`
 - on-demand per-slot SMART detail through `smartctl`
@@ -334,6 +333,12 @@ That enables:
   require the narrow `/usr/bin/tail -n 4000 /var/log/messages` permission.
   Without that permission, the app still falls back to `dmesg -a` event order.
 
+Selecting the write opt-in also grants `sesutil locate` and the
+`disk.multipath_sync` and `disk.sync_all` middleware calls. Those grants enable
+identify LEDs and the disk-inventory sync actions in the enclosure header;
+`core.get_jobs` polling remains in the default read-only list. See "Disk
+Inventory Sync Grants" below.
+
 On `The-Archive` as of May 19, 2026:
 
 - `midclt` rejects nonexistent command paths in `sudo_commands`
@@ -351,9 +356,10 @@ first, for example with:
 find /usr -name smartctl
 ```
 
-The `sesutil locate` and per-HBA `mprutil -u N show ...` entries are anchored
-regexes, not shell wildcards. Sudo joins the arguments with spaces before it
-matches a wildcard, so an entry such as `mprutil -u * show adapter` also
+The write opt-in's `sesutil locate` entries and the read-only per-HBA
+`mprutil -u N show ...` entries are anchored regexes, not shell wildcards. Sudo
+joins the arguments with spaces before it matches a wildcard, so an entry such
+as `mprutil -u * show adapter` also
 admitted `mprutil -u 0 flash save /tmp/file show adapter`. The anchored forms
 admit only a numeric unit, `/dev/sesN`, and a numeric element, with nothing
 after the final word. Like the SMART entries they need sudo 1.9.10 or newer.
