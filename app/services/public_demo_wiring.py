@@ -112,7 +112,7 @@ def build_wiring_snapshot(source, wiring: DemoWiring, *, member_device: Callable
         member_slots = sorted(n for chip in domain.expanders for n, _ in chip.ports)
         seed = next(c for c in source.enclosure.storage_fabric.controllers if c.id == name)
         controller: dict[str, Any] = {"id": cid, "name": name, "display_label": seed.label, "board": domain.board, "chip": domain.chip,
-                                     "device": seed.device, "firmware": seed.firmware, "temperature": seed.temperature_c,
+                                     "device": seed.device, "firmware": seed.firmware, "temperature": f"{seed.temperature_c} C",
                                      "sas_address": address(2, unit), "phy_rows": [], "related_slots": member_slots}
         controllers.append(controller)
         node(cid, "controller", name, raw=controller, related_slots=member_slots)

@@ -752,6 +752,10 @@ class PublicDemoFixtureTests(unittest.IsolatedAsyncioTestCase):
         # Two populated bays report no member. A saved example cannot vouch that
         # the controller read was whole, so they stay in the inventory group.
         self.assertNotIn("controller_read", payload["raw"])
+        # mprutil reports adapter temperature as text such as "43 C"; the
+        # topology hover reads only that form.
+        self.assertEqual({c["name"]: c["temperature"] for c in payload["controllers"]},
+                         {key: f"{seed.temperature_c} C" for key, seed in seeds.items()})
 
     def test_wiring_refuses_unbounded_or_ambiguous_endpoint_evidence(self) -> None:
         source = json.loads(PUBLIC_DEMO_FIXTURE_PATH.read_text(encoding="utf-8"))
