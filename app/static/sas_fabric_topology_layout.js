@@ -1309,7 +1309,7 @@ function layoutModel(model, options = {}) {
       if (!model.crossingMarks) {
         model.simplified = true;
         model.crossingMarks = [];
-        model.notices.push(`The drawing was simplified: more than ${MAX_CROSSING_MARKS} crossing gaps were omitted. Every device and every line is drawn.`);
+        model.notices.push(`The drawing was simplified: all ${model.crossings} crossing gaps were omitted. Every device and every line is drawn.`);
       }
     }
     model.bands = [];

@@ -872,7 +872,11 @@ for (const [shape, devices] of [["tier-skipping", 508], ["tier-skipping", 2048],
     const html = T.renderTopology(model, {});
     assert.ok(Buffer.byteLength(html) <= 12000 + 3000 * (n + devices), `${Buffer.byteLength(html)} bytes for ${n} lines`);
     assert.match(html, /drawing was simplified/i);
-    if (fullyRouted) assert.match(html, /crossing gaps were omitted/);
+    if (fullyRouted) {
+      assert.ok(model.crossings > 512);
+      assert.equal(model.crossingMarks.length, 0);
+      assert.ok(html.includes(`all ${model.crossings} crossing gaps were omitted`));
+    }
     assert.deepEqual([...html.matchAll(/data-topo-node="([^"]+)"/g)].map(m => m[1]).sort(), fabric.nodes.map(v => v.id).sort());
     assert.deepEqual([...html.matchAll(/<polyline class="topo-link [^>]*data-topo-link="([^"]+)"/g)].map(m => m[1].replaceAll("&gt;", ">")).sort(), fabric.links.map(v => v.id).sort());
     for (const line of model.links) assert.ok(line.points?.every(([x, y]) => Number.isFinite(y) && x >= 0 && x <= model.width), line.id);
