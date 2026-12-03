@@ -51,7 +51,9 @@ function isoAgo(seconds) {
 async function openFabric(page, replies, { bootstrapped = false } = {}) {
   const http = { fabricReads: 0, inventoryReads: 0, errors: [] };
   page.on("pageerror", (error) => http.errors.push(error.message));
-  await page.clock.install({ time: NOW });
+  // Install the running clock a day before the fixture, then pause it at the
+  // exact evidence timestamp before any application timers are registered.
+  await page.clock.install({ time: NOW - 86_400_000 });
   await page.clock.pauseAt(NOW);
   await page.route("**/*", async (route) => {
     const url = new URL(route.request().url());
