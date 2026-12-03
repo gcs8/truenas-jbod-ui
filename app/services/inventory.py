@@ -448,6 +448,7 @@ class LedSessionBusyError(TrueNASAPIError):
     """Every locate-light SSH slot for the host is in use; the press may be retried."""
 
     retryable = True
+    not_dispatched = False
 
 
 class LedTargetMovedError(TrueNASAPIError):
@@ -6090,7 +6091,11 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                     action=action, exit_status="error", started=started,
                 )
                 if slot_view.ssh_ses_device and slot_view.ssh_ses_element_id is not None:
-                    confirmation = await self._set_slot_led_over_ssh(slot_view, action)
+                    try:
+                        confirmation = await self._set_slot_led_over_ssh(slot_view, action)
+                    except LedSessionBusyError as exc:
+                        exc.not_dispatched = False  # The API attempt preceded this fallback.
+                        raise
                 else:
                     raise
             else:
@@ -16551,7 +16556,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         paths: list[dict[str, Any]] = []
         sg_action = "--set=ident" if requested_active else "--clear=ident"
         acted_on_another_path = False
-        for target_host, host_targets in by_host.items():
+        for host_index, (target_host, host_targets) in enumerate(by_host.items()):
             # Keep every required path, including failed/unread paths. Omitting
             # one could turn a single off readback into a false global off.
             host_paths = [
@@ -16618,7 +16623,9 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                         f"{exc} The other enclosure path also failed.", reason="; ".join(failures)
                     ) from exc
                 raise
-            except LedSessionBusyError:
+            except LedSessionBusyError as exc:
+                if host_index:
+                    exc.not_dispatched = False  # An earlier path may have switched the bay.
                 raise
             except TrueNASAPIError as exc:
                 # An ordinary preflight failure leaves this host untouched,
@@ -16752,9 +16759,9 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         try:
             await asyncio.wait_for(admission.acquire(), timeout=LED_SSH_ADMISSION_WAIT_SECONDS)
         except TimeoutError as exc:
-            raise LedSessionBusyError(
-                "Other locate-light requests to this system are still running. Try again in a moment."
-            ) from exc
+            busy = LedSessionBusyError("Other locate-light requests to this system are still running. Try again in a moment.")
+            busy.not_dispatched = True  # No SSH session was opened for this attempt.
+            raise busy from exc
         try:
             session = probe.open_session()
             results: list[tuple[SSHCommandResult, float]] = []

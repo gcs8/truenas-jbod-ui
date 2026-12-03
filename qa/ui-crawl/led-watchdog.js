@@ -27,8 +27,8 @@
 //     land late), and only removed if the request was acknowledged;
 //   - it exits when the owner is gone and the ledger holds nothing of its
 //     owner's, writing led-watchdog.json in --out (exit 0), or after
-//     --max-life-ms with acknowledged leases it could not verify off (exit 3).
-//     An outstanding request with a lost reply stays under watch.
+//     a bounded recovery window after owner death with any unresolved leases
+//     (exit 3, ledger retained for operator reconciliation).
 //
 //   node qa/ui-crawl/led-watchdog.js --ledger FILE --owner PID --out DIR
 //        [--poll-ms 1000] [--settle-ms 15000] [--recheck-ms 5000]
@@ -158,16 +158,9 @@ async function run(args) {
           save({ ok: receipt.cleared.every((item) => item.verified || receipt.cleared.some((later) => later.slot === item.slot && later.verified)), remaining: 0, finished: new Date().toISOString() });
           return 0;
         }
-        // A dead sender cannot report whether its pending request reached the bay.
-        // Keep watching that lease rather than declaring an off sample final.
-        if (monoNow() - started > args.maxLifeMs) {
-          if (!left.some((entry) => entry.pending === true && entry.requestId)) {
-            save({ ok: false, remaining: left.length, finished: new Date().toISOString() });
-            return 3;
-          }
-          // Beyond the normal lifetime keep only recent diagnostics.
-          receipt.cleared = receipt.cleared.slice(-100);
-          receipt.problems = receipt.problems.slice(-100);
+        if (monoNow() - ownerGoneAt >= args.maxLifeMs) {
+          save({ ok: false, remaining: left.length, error: "watchdog recovery deadline; reconcile remaining leases", finished: new Date().toISOString() });
+          return 3;
         }
       }
       await sleep(args.pollMs);

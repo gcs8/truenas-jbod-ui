@@ -18143,6 +18143,23 @@ ses0:
         self.assertFalse(any("--set=ident" in command for host, command in fake.sent if host == "node-b.example.test"))
         service.schedule_led_snapshot_refresh.assert_called_once_with(enclosure_id="shelf-a")
 
+    async def test_busy_fallback_or_later_host_cannot_disclaim_an_earlier_dispatch(self) -> None:
+        for backend in ("api", "quantastor_sg_ses"):
+            with self.subTest(backend=backend):
+                slot = self.sg_slot(enclosure_id="synthetic-shelf-a")
+                slot.led_backend = backend
+                slot.ssh_ses_device, slot.ssh_ses_element_id = "/dev/sg27", 0
+                slot.ssh_ses_targets = [dict(slot.ssh_ses_targets[0], ssh_host=host) for host in ("a.example.test", "b.example.test")]
+                service = self.led_service("quantastor", slot)
+                service.truenas_client.set_slot_status = AsyncMock(side_effect=TrueNASAPIError("unknown delivery"))
+                busy = inventory_module.LedSessionBusyError("busy")
+                busy.not_dispatched = True  # The refused SSH session, not the whole request.
+                effects = [busy] if backend == "api" else [TrueNASAPIError("unknown delivery"), busy]
+                service._run_led_ssh_sequence = AsyncMock(side_effect=effects)
+                with self.assertRaises(inventory_module.LedSessionBusyError) as raised:
+                    await service.set_slot_led(0, LedAction.identify, "shelf-a", invalidate_snapshot=False)
+                self.assertFalse(raised.exception.not_dispatched)
+
     async def test_identity_addressed_locate_backends_keep_the_fast_path(self) -> None:
         # The TrueNAS API addresses the bay by enclosure ID and slot, and a
         # UniFi NVR's bays are fixed in its one chassis, so a remembered
@@ -18457,6 +18474,7 @@ ses0:
             with self.assertRaises(inventory_module.LedSessionBusyError) as refused:
                 await service._run_led_ssh_sequence(None, ["locate", "readback"])
             self.assertIsInstance(refused.exception, TrueNASAPIError)
+            self.assertTrue(getattr(refused.exception, "not_dispatched", False))
             self.assertIn("Try again", str(refused.exception))
             self.assertEqual(opened.count("host.example.test"), inventory_module.LED_SSH_SESSIONS_PER_HOST)
             # Another host is not held up by the first host's presses.

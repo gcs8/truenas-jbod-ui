@@ -20,13 +20,15 @@ global.fetch = async (input, options) => {
   fs.appendFileSync(path.join(dir, "reads"), `${options?.method || "GET"} ${url.href}\n`);
   if (options?.method && options.method !== "GET" || !["/api/mappings/export", "/api/sas-fabric"].includes(url.pathname)) throw Error("unexpected request");
   const system = fs.existsSync(path.join(dir, "wrong-scope")) ? "sys-b" : "sys-a";
-  return new Response(JSON.stringify({ system_id: system, enclosure_id: "enc-a", selected_enclosure_id: "enc-a", mappings: read(), aliases: read() }));
+  const scopeFile = path.join(dir, "mapping-scope");
+  const scope = fs.existsSync(scopeFile) ? JSON.parse(fs.readFileSync(scopeFile)) : "enc-a";
+  return new Response(JSON.stringify({ system_id: system, enclosure_id: scope, selected_enclosure_id: "enc-a", mappings: read(), aliases: read() }));
 };
 
 async function run() {
   const cli = require("../../../scripts/ui_crawl");
   const ui = cli.FIXTURE_ORIGINS.ui;
-  const [kind, point, signal] = process.argv.slice(2);
+  const [kind, point, signal, enclosure = "enc-a"] = process.argv.slice(2);
   const pause = async (phase) => {
     if (phase !== point) return;
     if (signal === "SIGKILL") process.kill(process.pid, signal);
@@ -36,10 +38,12 @@ async function run() {
       process.kill(process.pid, signal);
     });
   };
-  const guards = cli.createExitGuards({ outDir: dir, ui }).install();
+  const event = (name) => fs.appendFileSync(path.join(dir, "events"), `${name}\n`);
+  const ledger = point === "stop-order" ? { entries() { event("sweep"); return []; } } : null;
+  const guards = cli.createExitGuards({ outDir: dir, ui, ledger }).install();
   const state = loadInventory().states.find((s) => s.id === (kind === "notes" ? "main.mapping.notes" : "main.rename.save"));
   const guard = new RequestGuard({ origins: { ui } });
-  const bind = { system_id: "sys-a", enclosure_id: "enc-a" };
+  const bind = { system_id: "sys-a", enclosure_id: enclosure };
   const prior = read();
   const driver = {
     guard, bind, vars: {}, service: "ui",
@@ -67,6 +71,15 @@ async function run() {
         save(revert ? prior : [{ notes: "probe" }]);
         fs.appendFileSync(path.join(dir, "events"), revert ? "revert\n" : "commit\n");
         await pause(revert ? "revert" : "commit");
+        if (!revert && point === "stop-order") {
+          await pause(point);
+          // Schedule a later target while the active revert is still outstanding.
+          const { Crawler } = require("../../../qa/ui-crawl/crawler");
+          const crawler = new Crawler({ signal: guards.signal, writeRecovery: guards.writeRecovery, inventory: {}, widths: [1], outDir: dir });
+          crawler.page = {};
+          crawler.crawlState = async () => event("next-state");
+          await crawler.crawlTarget({}, [{ id: "next" }]);
+        }
         if (!revert) await pause("dirty");
       }
     },
