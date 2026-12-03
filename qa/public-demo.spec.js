@@ -36,7 +36,7 @@ function resolvePublicDemoArtifact() {
 
   throw new Error(
     "No checked-in public-demo/index.html artifact found. Set PUBLIC_DEMO_ARTIFACT "
-      + "to an existing deterministic synthetic artifact."
+      + "to an existing public demo artifact."
   );
 }
 
@@ -107,6 +107,13 @@ test("public demo static artifact is explorable without a live backend", async (
   const multi = path.resolve(demoPath) !== path.resolve(path.join(repoRoot, "public-demo", "index.html"));
 
   const selector = page.locator("#enclosure-select");
+  if (multi) {
+    const disclosure = page.locator(".snapshot-banner-copy");
+    await expect(disclosure).toBeVisible();
+    await expect(disclosure).toContainText("The project owner chose to mirror a real deployment");
+    await expect(disclosure).toContainText("chassis geometry, drive models, capacities, vdev layout and known path wiring");
+    await expect(disclosure).toContainText("Every identifier, name, serial, address and telemetry value is synthetic.");
+  }
   await expect(page.locator(".snapshot-banner-badge")).toContainText("Demo data");
   await expect(page.locator("#header-summary")).toContainText(multi ? "Demo 60-Bay Top Loader" : "A 60-bay JBOD with made-up disks.");
   await expect(page.locator(".snapshot-banner-meta")).toContainText("Captured");

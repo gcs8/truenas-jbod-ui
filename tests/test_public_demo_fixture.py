@@ -640,7 +640,7 @@ class PublicDemoFixtureTests(unittest.IsolatedAsyncioTestCase):
         fixture = load_public_demo_fixture(PUBLIC_DEMO_FIXTURE_PATH)
 
         self.assertEqual(fixture.schema_version, 2)
-        self.assertEqual(fixture.provenance, "synthetic")
+        self.assertEqual(fixture.provenance, "owner-approved-hardware-mirror")
         self.assertEqual(fixture.history_window_hours, 168)
         self.assertEqual(len(fixture.scope().slots), 60)
         self.assertEqual([slot.slot for slot in fixture.scope().slots], list(range(60)))
@@ -809,7 +809,7 @@ class PublicDemoFixtureTests(unittest.IsolatedAsyncioTestCase):
             )
 
         self.assertEqual(build.returncode, 0, build.stderr)
-        self.assertIn("deterministic synthetic", build.stdout)
+        self.assertIn("deterministic public demo", build.stdout)
         self.assertEqual(check.returncode, 0, check.stderr)
         self.assertIn("artifact is current", check.stdout)
 
@@ -823,7 +823,7 @@ class PublicDemoFixtureTests(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("checked-in synthetic fixture", result.stdout)
+        self.assertIn("checked-in hardware mirror", result.stdout)
         self.assertIn("uses no config, history database", result.stdout)
 
 

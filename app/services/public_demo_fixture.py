@@ -1,3 +1,9 @@
+"""Offline hardware mirror approved for publication by the project owner.
+
+Chassis geometry, drive models, capacities, vdev layout and known path wiring
+mirror a real deployment. Every identifier, name, serial, address and telemetry
+value is synthetic. Built-in chassis profiles stand in for unconfirmed faces.
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -123,9 +129,9 @@ class PublicDemoSlot(FixtureModel):
         populated = self.state != SlotState.empty
         values = (self.device_name, self.serial, self.model, self.size_bytes, self.size_human)
         if populated and any(value is None for value in values):
-            raise ValueError("populated synthetic slots require device, serial, model, and size fields")
+            raise ValueError("populated demo slots require device, serial, model, and size fields")
         if not populated and (self.controllers or any(value is not None for value in values)):
-            raise ValueError("empty synthetic slots cannot carry disk identity fields")
+            raise ValueError("empty demo slots cannot carry disk identity fields")
         return self
 
 
@@ -152,9 +158,9 @@ class PublicDemoStorageSlot(FixtureModel):
     def validate_occupied_shape(self) -> "PublicDemoStorageSlot":
         values = (self.device_name, self.serial, self.model, self.size_bytes, self.size_human)
         if self.occupied and any(value is None for value in values):
-            raise ValueError("occupied synthetic storage slots require identity and size fields")
+            raise ValueError("occupied demo storage slots require identity and size fields")
         if not self.occupied and any(value is not None for value in values):
-            raise ValueError("empty synthetic storage slots cannot carry disk identity fields")
+            raise ValueError("empty demo storage slots cannot carry disk identity fields")
         if (self.vdev_class, self.vdev_name) not in {(None, None), ("cache", "cache"), ("log", "mirror-9")}:
             raise ValueError("storage slot role and vdev do not agree")
         if self.vdev_name and (not self.occupied or not self.pool_name):
@@ -259,7 +265,11 @@ class DemoSystem(PublicDemoSystem):
 
 class PublicDemoFixture(FixtureModel):
     schema_version: Literal[2]
-    provenance: Literal["synthetic"]
+    provenance: Literal["owner-approved-hardware-mirror"] = Field(description=(
+        "The project owner approved mirroring a real deployment's chassis geometry, drive models, "
+        "capacities, vdev layout and known path wiring. All identifiers, names, serials, addresses "
+        "and telemetry values are synthetic."
+    ))
     generated_at: datetime
     history_window_hours: Literal[168]
     history_sample_offsets_hours: list[int] = Field(min_length=2, max_length=24)
@@ -424,7 +434,7 @@ def build_public_demo_sas_fabric(
     fixture: DemoScope | None = None,
 ) -> SasFabricSnapshot | None:
     """
-    Build the frozen synthetic Storage Fabric payload the public demo embeds.
+    Build the public demo's offline map of the known path wiring.
 
     Every value comes from the checked-in fixture seed or is derived from it,
     so the payload is deterministic and carries no real controller, expander,
@@ -445,7 +455,7 @@ def build_public_demo_sas_fabric(
             label=source.system.label,
             status="online",
             metrics={"slot_count": len(source.slots), "controller_count": len(seed.controllers)},
-            evidence=["Synthetic public demo fixture"],
+            evidence=["Owner-approved hardware mirror"],
         )
     ]
     controllers: list[dict[str, Any]] = []
@@ -478,7 +488,7 @@ def build_public_demo_sas_fabric(
                     "firmware": controller.firmware,
                     "path_counts": path_counts,
                 },
-                evidence=["Synthetic public demo fixture"],
+                evidence=["Owner-approved hardware mirror"],
             )
         )
         controllers.append(
@@ -504,7 +514,7 @@ def build_public_demo_sas_fabric(
                 controller_id=controller_id,
                 related_slots=controller_slots,
                 metrics={"slot_count": len(controller_slots)},
-                evidence=["Synthetic public demo fixture"],
+                evidence=["Owner-approved hardware mirror"],
             )
         )
         enclosures.append(
@@ -537,7 +547,7 @@ def build_public_demo_sas_fabric(
                     node_ids=[controller_id, enclosure_id],
                     slots=path_slots,
                     metrics={"state": path.state, "count": len(path_slots)},
-                    evidence=["Synthetic public demo fixture"],
+                    evidence=["Owner-approved hardware mirror"],
                 )
             )
             for slot_number in path_slots:
@@ -552,7 +562,7 @@ def build_public_demo_sas_fabric(
                             "state": path.state,
                             "occupied": slot_states.get(slot_number) != SlotState.empty,
                         },
-                        evidence=["Synthetic public demo fixture"],
+                        evidence=["Owner-approved hardware mirror"],
                     )
                 )
 
@@ -574,7 +584,7 @@ def build_public_demo_sas_fabric(
         enclosures=enclosures,
         paths=paths,
         warnings=[
-            "This Storage Fabric map is deterministic synthetic demo data; no appliance was probed.",
+            "This offline map mirrors known paths. Controller names, addresses and readings are synthetic.",
         ],
         raw={"fabric_domain": "sas_fabric", "fabric_kind": "core_mpr"},
     )
@@ -646,25 +656,25 @@ def _build_demo_shelf(source: DemoScope, settings: Settings | None) -> PublicDem
         platform_context={
             "platform": f"Demo {source.system.platform.upper()}",
             "demo_fixture": True,
-            "demo_source": "synthetic",
-            "identifier_policy": "Every identifier is invented and uses a DEMO prefix.",
+            "demo_source": source.catalog.provenance,
+            "identifier_policy": "Every identifier, name, serial, address and telemetry value is synthetic.",
         },
         sources={
-            "api": SourceStatus(enabled=False, ok=True, message="Static synthetic fixture; no API is configured."),
-            "ssh": SourceStatus(enabled=False, ok=True, message="Static synthetic fixture; no SSH is configured."),
+            "api": SourceStatus(enabled=False, ok=True, message="Offline hardware mirror; no API is configured."),
+            "ssh": SourceStatus(enabled=False, ok=True, message="Offline hardware mirror; no SSH is configured."),
         },
         capabilities={
             "physical_slots": PlatformCapability(
                 label="Physical Slots",
                 status="available",
                 summary=f"This fixture includes the {len(source.slots)}-bay layout.",
-                sources=["synthetic fixture"],
+                sources=["Owner-approved hardware mirror"],
             ),
             "smart_detail": PlatformCapability(
                 label="SMART Detail",
                 status="available",
                 summary="Saved SMART details are included for occupied demo bays.",
-                sources=["synthetic fixture"],
+                sources=["Synthetic SMART samples"],
             ),
             "identify": PlatformCapability(
                 label="Identify LEDs",
@@ -857,10 +867,10 @@ def _slot_view(
         sas_address=f"demo-sas-{disk}" if occupied else None,
         enclosure_identifier="demo-enclosure-address-0001" if occupied else None,
         led_supported=False,
-        led_reason="LED actions are disabled in the static synthetic public demo.",
-        mapping_source="synthetic_fixture" if occupied else "empty",
+        led_reason="LED actions are disabled in the offline public demo.",
+        mapping_source="hardware_mirror" if occupied else "empty",
         search_text=f"demo slot {source.slot} {source.model or 'empty'} {source.pool_name or ''}",
-        raw_status={"fixture_provenance": "synthetic"},
+        raw_status={"fixture_provenance": fixture.catalog.provenance},
     )
 
 
@@ -912,7 +922,7 @@ def _storage_view_runtime(fixture: DemoScope) -> StorageViewRuntimePayload:
                 source="inventory_binding",
                 backing_enclosure_id=fixture.enclosure.id,
                 backing_enclosure_label=fixture.enclosure.label,
-                notes=["Deterministic synthetic saved view; no live device binding is present."],
+                notes=["This saved view shows the fixture layout; no live device is connected."],
                 matched_count=sum(slot.occupied for slot in runtime_slots),
                 slot_count=len(runtime_slots),
                 slots=runtime_slots,
@@ -940,7 +950,7 @@ def _storage_runtime_slot(
         occupied=source.occupied,
         state="healthy" if source.occupied else "empty",
         source="inventory_candidate" if source.occupied else "placeholder",
-        match_reasons=["synthetic fixture"] if source.occupied else [],
+        match_reasons=["Hardware mirror"] if source.occupied else [],
         placement_key=source.device_name or f"layout slot {assignment_rank}",
         assignment_rank=assignment_rank,
         device_name=source.device_name,
@@ -960,7 +970,7 @@ def _storage_runtime_slot(
         physical_block_size=4096 if source.occupied else None,
         logical_unit_id=f"demo-lun-{config.id}-{source.slot_index:04d}" if source.occupied else None,
         transport_address=source.device_name,
-        description="Synthetic fixed storage view slot" if source.occupied else None,
+        description="Fixed demo storage view slot" if source.occupied else None,
         led_supported=False,
         slot_size=storage_view_slot_size(config, source.slot_index),
     )

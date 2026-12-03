@@ -10506,6 +10506,7 @@
       "system-inventory": "disk list",
       "proxmox-api": "Proxmox VE disk list",
       synthetic_fixture: "demo data",
+      hardware_mirror: "hardware mirror",
       manual: "saved assignment",
       import: "imported assignment",
       modeled: "modeled layout",
