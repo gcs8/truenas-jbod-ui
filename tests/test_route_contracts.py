@@ -1421,11 +1421,12 @@ class RouteContractTests(unittest.TestCase):
     def mapping_save_http_result(self, *, origin="http://127.0.0.1", **options):
         from tests.test_inventory import partial_locate_fixture
 
-        body = {"serial": "SANITIZED-MAPPING-978"}
+        body = {"serial": "SANITIZED-MAPPING-978", "clear_identify_after_save": True}
         for key in ("clear_identify_after_save", "expected_revision"):
             if key in options:
                 body[key] = options.pop(key)
         service, sent = partial_locate_fixture(self, observed=False, **options)
+        service.require_bootstrap_writes = MagicMock(return_value=None)
         # Keep snapshot collection synthetic; mapping persistence, bounds, LED
         # aggregation, session sequencing and target preflight remain real.
         service.get_snapshot = AsyncMock(return_value=service._cache["shelf-a"])
@@ -1482,6 +1483,7 @@ class RouteContractTests(unittest.TestCase):
         from tests.test_inventory import partial_locate_fixture
 
         service, _sent = partial_locate_fixture(self, observed=action == "IDENTIFY", **fixture_options)
+        service.require_bootstrap_writes = MagicMock(return_value=None)
         registry = MagicMock()
         registry.get_service.return_value = service
         application = app_main.create_app()

@@ -241,7 +241,7 @@ enable the controls, rerun service-account bootstrap in Admin with **Allow
 identify lights and TrueNAS disk inventory sync** selected, then refresh
 inventory. Bootstrap each configured SSH target for the service account.
 Changing the SSH user or port requires a matching bootstrap result. This
-does not enable remote commands by itself or change the read UI sign-in policy.
+does not change the UI sign-in policy.
 Local bay mappings and aliases do not require appliance write grants.
 
 Anchored command regexes require sudo 1.9.10 or newer. On older hosts, enumerate
