@@ -202,7 +202,6 @@ def build_wiring_snapshot(source, wiring: DemoWiring, *, member_device: Callable
                              generated_at=source.generated_at, snapshot_cache_state="hit", source_cache_state="hit",
                              nodes=list(nodes.values()), links=links, traces=traces, controllers=controllers,
                              expanders=expanders, enclosures=enclosures, paths=paths,
-                             raw={"fabric_domain": "sas_fabric", "fabric_kind": "core_mpr", "controller_read": {
-                                 "counts": dict.fromkeys(("controllers", "paths", "expanders", "enclosures"), "complete")}},
+                             raw={"fabric_domain": "sas_fabric", "fabric_kind": "core_mpr"},
                              warnings=["Path states follow the saved bay members. The expander chain, cables, PHYs and addresses are an "
                                        "invented example; live rates and counters are not included."])
