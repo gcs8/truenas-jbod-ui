@@ -9,8 +9,7 @@ Heat map mode is read-only. It does not add disk controls, LED actions, or admin
 1. Select a system and an enclosure or storage view.
 2. Click `Heat Map` in the enclosure header.
 3. Choose a `Metric`.
-4. For `Temperature`, keep `Colours` on `Bands` to judge absolute temperature, or switch to `Relative` to compare bays.
-5. Adjust `Scale` if relative colors are too flat or too strong.
+4. Choose `Temperature` for absolute bands or `Temperature vs View Avg` to compare bays.
 
 The metric value appears in each bay between the bay number and the device labels, so it never covers them. Health, empty, identify, fault, and unknown indicators remain visible. Empty bays and missing values are neutral or hatched. The renderer does not treat them as zero or include them in the color scale.
 
@@ -55,7 +54,7 @@ When a drive reports its own SMART temperature ratings, those replace the defaul
 
 The legend lists the bands and their source: drive SMART thresholds or the defaults. When bays in view use different bands, the legend shows the most common set and the hover text shows each bay's own band and thresholds.
 
-To compare bays with each other instead, change `Colours` from `Bands` to `Relative`. Relative colors stretch from the coolest to the warmest bay in view, so they show which bays run warmer than their neighbours but not whether any of them is too hot. `Temperature vs View Avg` uses a fixed scale from -10 C to +10 C around the view average.
+To compare bays, `Temperature vs View Avg` uses a fixed scale from -10 C to +10 C around the view average.
 
 `Attention Score` is a rule-based heuristic, not machine learning. It adds points for specific conditions such as SMART health problems, high temperature, endurance risk, error counters, missing SMART data on occupied slots, and unhealthy slot state. Hover over a bay to see the reasons for its score.
 
@@ -92,7 +91,7 @@ Timeline playback is useful for temperature and `Temperature vs View Avg`. Any m
 
 ## Adjust the color scale
 
-The `Scale` slider changes how the visible value range maps to the blue, green, yellow, and red colors. It does not change metric values. Temperature bands are fixed, so `Scale` is hidden while `Colours` is `Bands`.
+The `Scale` slider changes how the visible value range maps to the blue, green, yellow, and red colors. It does not change metric values. Temperature bands are fixed, so `Scale` is hidden for `Temperature`.
 
 Bay text (slot number, device, pool, serial) sits on a chip of the bay's heat color, in black or white, whichever contrasts more, so it meets the WCAG AA 4.5:1 contrast ratio on every heat color.
 

@@ -19,7 +19,6 @@ function pageChecks(options) {
     emptyTrackPx: 48,
     temperatureAlarmMinC: 50,
     temperatureSmallDeltaC: 3,
-    relativeSmallDelta: 0.03,
     contrastMin: 4.5,
     maxFindingsPerType: 25,
     // Elements whose truncated text is shown by a custom hover tooltip.
@@ -344,22 +343,19 @@ function pageChecks(options) {
     // Absolute temperature (not a delta from the average): alarm colours need a hot disk.
     const isTemperature = (/temp/i.test(metricLabel) && !/\bvs\b|delta|average/i.test(metricLabel))
       || (!metricLabel && records.some((record) => /^\s*\d+(\.\d+)?\s*(°\s*)?C\s*$/.test(record.raw)));
-    const isTemperatureLike = /temp/i.test(metricLabel);
     const alarm = (rgb) => rgb[0] >= 180 && rgb[1] <= 130;
     const values = records.map((record) => record.value);
     const min = Math.min(...values);
     const max = Math.max(...values);
     const colours = new Set(records.map((record) => record.rgb.join(",")));
     Object.assign(heat, { active: records.length, metric: metricLabel, min, max, colours: colours.size, temperature: isTemperature });
-    const smallDelta = isTemperatureLike ? opts.temperatureSmallDeltaC : Math.max(1, Math.abs(max) * opts.relativeSmallDelta);
-    // Relative colours (no band): a small value range must not span alarm and
-    // calm colours. Banded tiles legitimately change colour at a threshold
-    // (49 C warm, 50 C warning on HDD defaults), so they are judged per band.
+    // Only absolute temperatures carry alarm semantics. A lifetime counter
+    // legitimately stretches a narrow observed range across its whole scale.
     const unbanded = records.filter((record) => !record.band);
     const unbandedValues = unbanded.map((record) => record.value);
     const unbandedMin = Math.min(...unbandedValues);
     const unbandedMax = Math.max(...unbandedValues);
-    if (unbanded.length >= 2 && unbandedMax - unbandedMin <= smallDelta
+    if (isTemperature && unbanded.length >= 2 && unbandedMax - unbandedMin <= opts.temperatureSmallDeltaC
       && unbanded.some((record) => alarm(record.rgb)) && unbanded.some((record) => !alarm(record.rgb))) {
       push("heat-small-range-spread", "error", unbanded[0].tile.closest(".enclosure-face") || unbanded[0].tile, {
         metric: metricLabel, min: unbandedMin, max: unbandedMax, range: Number((unbandedMax - unbandedMin).toFixed(2)), note: "values within a small delta map to alarm and non-alarm colours",

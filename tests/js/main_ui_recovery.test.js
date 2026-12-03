@@ -377,66 +377,30 @@ test("bay tiles get a short accessible name and point at the tooltip for the res
   const renderGrid = functionSource("renderGrid");
   assert.match(renderGrid, /bayName\(tile, slotAccessibleName\(slot\), slotNameLead\(slot\)\)/);
   assert.match(renderGrid, /tile\.setAttribute\("aria-describedby", "slot-tooltip"\)/);
-  assert.match(functionSource("refreshHeatmapTileOverlays"), /bayName\(tile\)/);
+  assert.doesNotMatch(functionSource("refreshHeatmapTileOverlays"), /bayName\(tile\)/, "the native content name follows a refreshed heat badge");
   assert.doesNotMatch(APP_SOURCE, /function slotTooltip\(/, "the multi-line tooltip is no longer an accessible name");
   assert.match(TEMPLATE, /id="slot-tooltip"[^>]*role="tooltip"/);
 });
 
-test("a bay's name keeps every shown label, including non-ASCII and punctuation-only text, and skips placeholders", () => {
-  // Text nodes in document order, as a TreeWalker over the tile returns them;
-  // { placeholder } marks the missing-value badge's text.
-  const tileWith = (texts) => {
-    const attributes = {};
-    return {
-      dataset: {},
-      texts,
-      setAttribute: (name, value) => { attributes[name] = value; },
-      attributes,
-    };
+test("a bay references its own rendered label plus its location and current health", () => {
+  const parts = new Map();
+  const tile = {
+    dataset: { slot: "7" },
+    querySelector: (selector) => parts.get(selector.slice(1)),
+    appendChild: (node) => parts.set(node.id, node),
+    getAttribute(name) { return this[name]; },
+    setAttribute(name, value) { this[name] = value; },
+    "aria-describedby": "slot-tooltip",
   };
-  const { bayName } = loadFunctions(["bayName"], {
-    Object,
-    NodeFilter: { SHOW_TEXT: 4 },
-    document: {
-      createTreeWalker: (tile) => {
-        let index = -1;
-        const walker = {
-          currentNode: null,
-          nextNode() {
-            index += 1;
-            const entry = tile.texts[index];
-            const placeholder = typeof entry === "object";
-            walker.currentNode = index < tile.texts.length ? {
-              textContent: placeholder ? entry.placeholder : entry,
-              parentElement: { hasAttribute: (name) => placeholder && name === "data-placeholder" },
-            } : null;
-            return walker.currentNode;
-          },
-        };
-        return walker;
-      },
-    },
-  });
-  // #1110 review: a Linux mount such as /数据 has no ASCII word character.
-  const linux = tileWith(["  ", "07", "sdh", "/数据", "38 C"]);
-  bayName(linux, "online", "Slot ");
-  assert.equal(linux.attributes["aria-label"], "Slot 07, sdh, /数据, 38 C, online");
-  // #1110 review: punctuation-only labels such as the mounts /-- and / are
-  // shown text too.
-  const punctuation = tileWith(["00", "sda", "/--", "--"]);
-  bayName(punctuation, "online", "Slot ");
-  assert.equal(punctuation.attributes["aria-label"], "Slot 00, sda, /--, --, online");
-  const root = tileWith(["01", "sdb", "/"]);
-  bayName(root, "online", "Slot ");
-  assert.equal(root.attributes["aria-label"], "Slot 01, sdb, /, online");
-  // The missing-value badge's "--" placeholder is not a label.
-  const empty = tileWith(["08", "EMPTY", "Empty", { placeholder: "--" }]);
-  bayName(empty, "empty", "Slot ");
-  assert.equal(empty.attributes["aria-label"], "Slot 08, EMPTY, Empty, empty");
-  // A later call (heat overlay refresh) reuses the stored detail and lead.
-  empty.texts = ["08", "EMPTY", "Empty"];
-  bayName(empty);
-  assert.equal(empty.attributes["aria-label"], "Slot 08, EMPTY, Empty, empty");
+  const { bayName } = loadFunctions(["bayName"], { document: { createElement: () => ({}) } });
+  bayName(tile, "online", "Slot ");
+  assert.equal(tile["aria-labelledby"], "grid-bay-7-lead grid-bay-7");
+  assert.equal(tile["aria-describedby"], "grid-bay-7-detail slot-tooltip");
+  assert.equal(parts.get("grid-bay-7-lead").textContent.trim(), "Slot");
+  assert.equal(parts.get("grid-bay-7-detail").hidden, true);
+  bayName(tile, "online, Locate light on");
+  assert.equal(parts.size, 2);
+  assert.equal(parts.get("grid-bay-7-detail").textContent, "online, Locate light on");
 });
 
 test("arrow keys move by row across the bay layout", () => {

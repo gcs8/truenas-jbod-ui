@@ -256,65 +256,75 @@ for (const viewport of VIEWPORTS) {
     expect(await colour(0), "38 C and 39 C share a colour").toBe(await colour(1));
     expect(await colour(2), "48 C and 49 C share a colour").toBe(await colour(3));
 
-    await expect(page.locator("#heatmap-colour-field")).toBeVisible();
-    await expect(page.locator("#heatmap-colour-select")).toHaveValue("bands");
     await expect(page.locator("#heatmap-legend-bands li")).toHaveCount(5);
     await expect(page.locator("#heatmap-legend-bands")).toContainText("45-49 C");
     await expect(page.locator("#heatmap-legend-bands")).toContainText("60+ C");
     await expect(page.locator("#heatmap-legend-source")).toContainText("HDD defaults (5 of 6 bays)");
     await expect(page.locator("#heatmap-legend-min")).toBeHidden();
 
-    // Every text line sits on an opaque chip; its colour must meet WCAG AA.
-    const ratios = await page.locator("#slot-grid [data-slot]").evaluateAll((tiles) => {
-      const rgb = (value) => (value.match(/[\d.]+/g) || []).slice(0, 4).map(Number);
-      const luminance = ([r, g, b]) => {
-        const channel = (value) => {
-          const scaled = value / 255;
-          return scaled <= 0.04045 ? scaled / 12.92 : ((scaled + 0.055) / 1.055) ** 2.4;
-        };
-        return (0.2126 * channel(r)) + (0.7152 * channel(g)) + (0.0722 * channel(b));
-      };
-      const ratio = (a, b) => {
-        const [x, y] = [luminance(a), luminance(b)];
-        return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
-      };
-      const results = [];
-      for (const tile of tiles) {
-        for (const line of tile.querySelectorAll(".slot-number, .slot-device, .slot-pool")) {
-          const style = getComputedStyle(line);
-          if (style.display === "none" || style.visibility === "hidden" || !line.textContent.trim()) continue;
-          const background = rgb(style.backgroundColor);
-          results.push({
-            slot: tile.dataset.slot,
-            line: line.className,
-            opaque: background.length === 3 || background[3] === 1,
-            opacity: Number(style.opacity),
-            ratio: ratio(rgb(style.color), background),
-          });
-        }
-      }
-      return results;
-    });
-    expect(ratios.length).toBeGreaterThanOrEqual(BAYS.length * 2);
-    for (const result of ratios) {
-      expect(result.opaque, `${result.slot} ${result.line} chip`).toBe(true);
-      expect(result.opacity, `${result.slot} ${result.line} opacity`).toBe(1);
-      expect(result.ratio, `${result.slot} ${result.line} contrast`).toBeGreaterThanOrEqual(4.5);
+    // Nonmatching bays stay in the chassis when an operator searches for a disk.
+    await page.locator("#search-box").fill("sd0");
+    await expect(bay(page, 1)).toHaveClass(/filtered-out/);
+    await page.locator("#search-box").blur();
+    if (process.env.HEATMAP_BANDS_SCREENSHOT_DIR) {
+      await page.locator(".enclosure-face").screenshot({
+        path: path.join(process.env.HEATMAP_BANDS_SCREENSHOT_DIR, `heatmap-search-${viewport.width}.png`),
+      });
     }
-
+    for (const colorScheme of ["light", "dark"]) {
+      await page.emulateMedia({ colorScheme });
+      // Every text line sits on an opaque chip; its colour must meet WCAG AA.
+      const ratios = await page.locator("#slot-grid [data-slot]").evaluateAll((tiles) => {
+        const rgb = (value) => (value.match(/[\d.]+/g) || []).slice(0, 4).map(Number);
+        const luminance = ([r, g, b]) => {
+          const channel = (value) => {
+            const scaled = value / 255;
+            return scaled <= 0.04045 ? scaled / 12.92 : ((scaled + 0.055) / 1.055) ** 2.4;
+          };
+          return (0.2126 * channel(r)) + (0.7152 * channel(g)) + (0.0722 * channel(b));
+        };
+        const ratio = (a, b) => {
+          const [x, y] = [luminance(a), luminance(b)];
+          return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
+        };
+        const results = [];
+        for (const tile of tiles) {
+          for (const line of tile.querySelectorAll(".slot-number, .slot-device, .slot-pool, .slot-tertiary, .slot-heatmap-value")) {
+            const style = getComputedStyle(line);
+            if (style.display === "none" || style.visibility === "hidden" || !line.textContent.trim()) continue;
+            const background = rgb(style.backgroundColor);
+            const layers = [];
+            for (let node = line; node; node = node.parentElement) {
+              const paint = getComputedStyle(node);
+              if (Number(paint.opacity) !== 1 || paint.filter !== "none") layers.push([node.className, paint.opacity, paint.filter]);
+              if (node === tile) break;
+            }
+            results.push({
+              slot: tile.dataset.slot,
+              line: line.className,
+              opaque: background.length === 3 || background[3] === 1,
+              layers,
+              ratio: ratio(rgb(style.color), background),
+            });
+          }
+        }
+        return results;
+      });
+      expect(ratios.length).toBeGreaterThanOrEqual(BAYS.length * 2);
+      for (const result of ratios) {
+        expect(result.opaque, `${result.slot} ${result.line} chip`).toBe(true);
+        expect(result.layers, `${colorScheme}: bay ${result.slot} ${result.line} undimmed chip`).toEqual([]);
+        expect(result.ratio, `${result.slot} ${result.line} contrast`).toBeGreaterThanOrEqual(4.5);
+      }
+    }
+    await page.locator("#search-box").fill("");
     if (process.env.HEATMAP_BANDS_SCREENSHOT_DIR) {
       await page.locator(".enclosure-face").screenshot({
         path: path.join(process.env.HEATMAP_BANDS_SCREENSHOT_DIR, `heatmap-bands-${viewport.width}.png`),
       });
     }
 
-    // Relative min-max stays available as an explicit choice.
-    await page.locator("#heatmap-colour-select").selectOption("relative");
-    await expect(bay(page, 0)).not.toHaveAttribute("data-heatmap-band", /.+/);
-    await expect(page.locator("#heatmap-legend-min")).toHaveText("38 C");
-    await expect(page.locator("#heatmap-legend-max")).toHaveText("60 C");
-    await expect(page.locator("#heatmap-legend-bands")).toBeHidden();
-    expect(await colour(0)).not.toBe(await colour(4));
+    await expect(page.locator("#heatmap-colour-select")).toHaveCount(0);
     expect(errors).toEqual([]);
   });
 }
@@ -753,7 +763,7 @@ for (const family of ["per-bay", "g2"]) {
 }
 
 // #1123: the same guarantee for storage-view cards (NVMe carrier boards,
-// SATADOM and embedded boot media), in both colour modes. The primary
+// SATADOM and embedded boot media), with both temperature metrics. The primary
 // device line is checked by name: a visible serial line below it is a
 // different field.
 const CARD_LINES = ["slot", "size-chip", "device", "summary", "tertiary"].map((part) => `.storage-view-runtime-card-${part}`).join(", ");
@@ -766,8 +776,8 @@ const CARD_CASES = [
 for (const { view, open } of CARD_CASES) {
   test(`value badge leaves every card text line visible on ${view}`, async ({ page }) => {
     const errors = await open(page);
-    for (const colours of ["bands", "relative"]) {
-      await page.locator("#heatmap-colour-select").selectOption(colours);
+    for (const metric of ["temperature_c", "temperature_delta_c"]) {
+      await page.locator("#heatmap-metric-select").selectOption(metric);
       for (const viewport of VIEWPORTS) {
         await page.setViewportSize(viewport);
         expect(await page.evaluate(() => window.innerWidth), "actual viewport width").toBe(viewport.width);
@@ -802,7 +812,7 @@ for (const { view, open } of CARD_CASES) {
           };
         }), CARD_LINES);
         expect(tiles.length, `${view} has heat-map cards`).toBeGreaterThan(0);
-        const where = (tile, line = "") => `${view} ${colours} at ${viewport.width} px, card ${tile.slot} ${line}`;
+        const where = (tile, line = "") => `${view} ${metric} at ${viewport.width} px, card ${tile.slot} ${line}`;
         for (const tile of tiles) {
           expect(tile.badgeInTile, where(tile, "badge inside the card")).toBe(true);
           expect(tile.badgeClipped, where(tile, "badge text clipped")).toBe(false);

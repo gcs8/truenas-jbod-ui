@@ -229,7 +229,6 @@
       timelineCacheKey: null,
       timelineCache: [],
       sensitivity: HEATMAP_DEFAULT_SCALE_SENSITIVITY,
-      temperatureScale: "bands", // #1103: min-max colours are opt-in
       histories: {},
       loading: false,
       error: null,
@@ -280,8 +279,6 @@
   const heatmapTimeframeSelect = document.getElementById("heatmap-timeframe-select");
   const heatmapPlaybackField = document.getElementById("heatmap-playback-field");
   const heatmapPlaybackSelect = document.getElementById("heatmap-playback-select");
-  const heatmapColourField = document.getElementById("heatmap-colour-field");
-  const heatmapColourSelect = document.getElementById("heatmap-colour-select");
   const heatmapScrubField = document.getElementById("heatmap-scrub-field");
   const heatmapScrubSlider = document.getElementById("heatmap-scrub-slider");
   const heatmapScrubValue = document.getElementById("heatmap-scrub-value");
@@ -5263,25 +5260,13 @@
     if (metricId === "attention_score") {
       return "Score 0-100: hotter than its neighbours, SMART errors, and heavy writes all add points. Hover a bay to see why.";
     }
-    if (metricId === "temperature_c" && heatmapTemperatureBandsActive(metricId)) {
-      return "Degrees Celsius. Colours use the drive's SMART thresholds when reported, else the defaults in the legend.";
-    }
     if (metricId === "temperature_c") {
-      return "Degrees Celsius. Relative colours stretch from the coolest to the warmest bay in view; use Bands to judge heat.";
+      return "Degrees Celsius. Colours use the drive's SMART thresholds when reported, else the defaults in the legend.";
     }
     if (metricId === "temperature_delta_c") {
       return "Degrees Celsius vs the view average, coloured from -10 to +10 C. Compare peer bays, then check vendor thresholds.";
     }
     return "";
-  }
-
-  function normalizeHeatmapTemperatureScale(value) {
-    return value === "relative" ? value : "bands";
-  }
-
-  function heatmapTemperatureBandsActive(metricId = state.heatmap.metric) {
-    return metricId === "temperature_c"
-      && normalizeHeatmapTemperatureScale(state.heatmap.temperatureScale) === "bands";
   }
 
   function heatmapMetricDefinition(metricId = state.heatmap.metric) {
@@ -5939,7 +5924,7 @@
     } else if (metric.id === "temperature_delta_c") {
       evaluation.temperatureAverage = heatmapTemperatureAverage(entries, evaluation);
     }
-    const temperatureBands = heatmapTemperatureBandsActive(metric.id);
+    const temperatureBands = metric.id === "temperature_c";
     const records = new Map();
     const numericValues = [];
 
@@ -6196,8 +6181,6 @@
     const heatmapContext = context || buildHeatmapContext();
     grid.querySelectorAll(".slot-tile[data-slot]").forEach((tile) => {
       applyHeatmapToTile(tile, heatmapContext, tile.dataset.slot);
-      // #1110: the value is text the bay shows, so its name follows it.
-      if (tile.dataset.detail !== undefined) bayName(tile);
     });
     renderHeatmapControls(heatmapContext);
     scheduleStateChipPlacement();
@@ -6420,13 +6403,7 @@
       heatmapPlaybackSelect.value = timelineActive ? HEATMAP_HISTORY_MODE_TIMELINE : HEATMAP_HISTORY_MODE_CURRENT;
       heatmapPlaybackSelect.disabled = !supportsTimeline;
     }
-    const temperatureBands = heatmapTemperatureBandsActive(metric.id);
-    heatmapColourField?.classList.toggle("hidden", !state.heatmap.enabled || metric.id !== "temperature_c");
-    if (heatmapColourSelect) {
-      heatmapColourSelect.value = state.heatmap.temperatureScale;
-    }
-    // Scale only applies to relative colours; Colours takes its place.
-    heatmapScaleField?.classList.toggle("hidden", temperatureBands);
+    heatmapScaleField?.classList.toggle("hidden", metric.id === "temperature_c");
     if (heatmapScaleSlider) {
       heatmapScaleSlider.value = String(state.heatmap.sensitivity);
     }
@@ -6729,18 +6706,30 @@
     ].filter(Boolean).join(", ");
   }
 
-  // #1110: a bay's name is its shown text in order (heat value too), then
-  // what it does not show: "Slot 05, sda, tank, 38 C, online". Every label
-  // counts, "/--" too; only a missing value's "--" placeholder is no fact.
-  function bayName(tile, detail = tile.dataset.detail, lead = tile.dataset.lead) {
-    Object.assign(tile.dataset, { detail, lead });
-    const shown = [];
-    const walk = document.createTreeWalker(tile, NodeFilter.SHOW_TEXT);
-    while (walk.nextNode()) {
-      const text = walk.currentNode.textContent.trim();
-      if (text && !walk.currentNode.parentElement.hasAttribute("data-placeholder")) shown.push(text);
-    }
-    tile.setAttribute("aria-label", lead + [...shown, detail].filter(Boolean).join(", "));
+  // Let the browser name the button from the text it actually renders. The
+  // self reference adds the location prefix without duplicating the bay text.
+  // Keep health and tooltip details in the description, not the spoken label.
+  function bayName(tile, detail, lead = tile.dataset.lead) {
+    tile.id = `grid-bay-${tile.dataset.slot}`;
+    tile.dataset.lead = lead;
+    const context = (part, text) => {
+      if (!text) return null;
+      const id = `${tile.id}-${part}`;
+      let label = tile.querySelector(`#${id}`);
+      if (!label) {
+        label = document.createElement("span");
+        label.id = id;
+        label.hidden = true;
+        tile.appendChild(label);
+      }
+      label.textContent = text;
+      return id;
+    };
+    tile.setAttribute("aria-labelledby", [context("lead", lead), tile.id].filter(Boolean).join(" "));
+    const tooltip = tile.getAttribute("aria-describedby")?.split(" ").includes("slot-tooltip");
+    const description = [context("detail", detail), tooltip && "slot-tooltip"].filter(Boolean).join(" ");
+    if (description) tile.setAttribute("aria-describedby", description);
+    else tile.removeAttribute("aria-describedby");
   }
 
   function searchSummaryText(matched, total, term) {
@@ -13107,13 +13096,6 @@
       renderGrid();
       renderHeatmapControls();
       ensureHeatmapData();
-    });
-  }
-  if (heatmapColourSelect) {
-    heatmapColourSelect.addEventListener("change", () => {
-      state.heatmap.temperatureScale = normalizeHeatmapTemperatureScale(heatmapColourSelect.value);
-      renderGrid();
-      renderHeatmapControls();
     });
   }
   if (heatmapScrubSlider) {

@@ -131,7 +131,7 @@ function loadMetricFunctions(context = {}) {
   if (APP_SOURCE.includes("function nullableMetricNumber(")) names.push("nullableMetricNumber");
   // #1103 temperature bands and tile text contrast helpers.
   for (const name of [
-    "heatmapTemperatureBandsActive", "normalizeHeatmapTemperatureScale", "resolveHeatmapTemperatureThresholds",
+    "resolveHeatmapTemperatureThresholds",
     "heatmapTemperatureDefaultProfiles", "heatmapTemperatureProfileId", "heatmapTemperatureThresholdValue",
     "heatmapTemperatureBand", "heatmapTemperatureBandDefinitions", "summarizeHeatmapTemperatureBands",
     "heatmapTemperatureThresholdKey", "heatmapSurfaceRgb", "heatmapReadableTextRgb", "heatmapContrastRatio",

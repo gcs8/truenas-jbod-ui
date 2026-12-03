@@ -60,9 +60,9 @@ test("Topology label mismatches are not covered by the original bay-tile and Ren
       assert.equal(known(state, selector), undefined, `${state}: ${selector}`);
     }
   }
-  assert.equal(known("main.default", "#enclosure-alias-edit-button"), 1110);
-  assert.equal(known("main.heatmap", 'button[data-slot="0"]'), 1110);
-  assert.equal(known("main.heatmap.select", ".peer-highlight"), 1110);
+  assert.equal(known("main.default", "#enclosure-alias-edit-button"), undefined);
+  assert.equal(known("main.heatmap", 'button[data-slot="0"]'), undefined);
+  assert.equal(known("main.heatmap.select", ".peer-highlight"), undefined);
   assert.equal(known("main.default", ".new-component"), undefined);
   assert.equal(known("fabric.topology", 'button[data-slot="0"]'), undefined);
   assert.equal(known("main.heatmap", 'button[data-slot="0"]', "axe-button-name"), undefined);

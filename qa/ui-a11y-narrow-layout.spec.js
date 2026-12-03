@@ -447,37 +447,58 @@ test("bay tiles and the Rename button name what they show (#1110)", async ({ pag
   const viewport = DESKTOP[0];
   const errors = await openMain(page, "demo", viewport);
   const rule = ["label-content-name-mismatch"];
-  expect(await axeViolations(page, rule), "default").toEqual([]);
+  async function checkNames(label) {
+    const selector = "#slot-grid .slot-tile[data-slot]";
+    const labels = await page.locator(selector).allInnerTexts();
+    const names = await chromiumNames(page, selector);
+    expect(labels.length, label).toBeGreaterThan(0);
+    expect(names, label).toHaveLength(labels.length);
+    for (const [index, text] of labels.entries()) {
+      const visible = text.replace(/\s+/g, " ").trim().toLowerCase();
+      expect(visible, label).not.toBe("");
+      expect(names[index].toLowerCase(), `${label}: ${visible}`).toContain(visible);
+    }
+    const rename = page.locator("#enclosure-alias-edit-button");
+    if (await rename.isVisible()) {
+      const text = await rename.locator(".enclosure-alias-edit-text").innerText();
+      expect(text).toBe("Rename");
+      await expect(rename).toHaveAccessibleName(new RegExp(text));
+    }
+    expect(await axeViolations(page, rule), label).toEqual([]);
+  }
+  await checkNames("default");
   await expect(page.locator("#enclosure-alias-edit-button")).toHaveAccessibleName(/^Rename\b/);
 
   await page.locator('#slot-grid .slot-tile[data-slot="3"]').click();
   await expect(page.locator("#slot-grid .slot-tile.peer-highlight").first()).toBeVisible();
-  expect(await axeViolations(page, rule), "bay selected, vdev peers highlighted").toEqual([]);
+  await checkNames("bay selected, vdev peers highlighted");
 
   await openConnections(page);
   await page.locator("#sas-fabric-panel .sas-fabric-path-card").first().click();
   await expect(page.locator("#slot-grid .slot-tile.fabric-dimmed").first()).toBeVisible();
-  expect(await axeViolations(page, rule), "Connections path selected").toEqual([]);
+  await checkNames("Connections path selected");
 
   await enableHeatMap(page);
-  expect(await axeViolations(page, rule), "Heat Map").toEqual([]);
+  await checkNames("Heat Map");
   // The heat value is text the bay shows, so it joins the name in place, and
   // leaves it again when the Heat Map is turned off.
   const tile = page.locator('#slot-grid .slot-tile[data-slot="4"]');
   const value = (await tile.locator(".slot-heatmap-value").textContent()).trim();
   expect(value).toMatch(/^\d+ C$/);
-  await expect(tile).toHaveAccessibleName(`Slot 04, demo-disk-04, demo-capacity, ${value}, online`);
-  await expect(tile).toHaveAttribute("aria-describedby", "slot-tooltip");
+  await expect(tile).toHaveAccessibleName(new RegExp(`Slot 04 demo-disk-04 demo-capacity ${value}`, "i"));
+  await expect(tile).toHaveAccessibleDescription(/online/i);
+  await expect(tile).toHaveAttribute("aria-describedby", /\bslot-tooltip\b/);
   await page.locator("#heatmap-toggle-button").click();
-  await expect(tile).toHaveAccessibleName("Slot 04, demo-disk-04, demo-capacity, online");
+  await expect(tile).toHaveAccessibleName(/Slot 04 demo-disk-04 demo-capacity/i);
+  await expect(tile).not.toHaveAccessibleName(new RegExp(value));
   await enableHeatMap(page);
 
   for (const view of STORAGE_VIEWS) {
     await page.goto(`${ORIGIN}/?storage_view_id=${view}`);
     await expect(page.locator("#slot-grid .storage-view-slot").first()).toBeVisible();
-    expect(await axeViolations(page, rule), `storage view ${view}`).toEqual([]);
+    await checkNames(`storage view ${view}`);
     await enableHeatMap(page);
-    expect(await axeViolations(page, rule), `storage view ${view} Heat Map`).toEqual([]);
+    await checkNames(`storage view ${view} Heat Map`);
   }
   expect(errors).toEqual([]);
 });
@@ -489,19 +510,16 @@ async function chromiumNames(page, selector) {
   try {
     const { root: doc } = await cdp.send("DOM.getDocument", { depth: 0 });
     const { nodeIds } = await cdp.send("DOM.querySelectorAll", { nodeId: doc.nodeId, selector });
-    const names = [];
-    for (const nodeId of nodeIds) {
+    return await Promise.all(nodeIds.map(async (nodeId) => {
       const { nodes } = await cdp.send("Accessibility.getPartialAXTree", { nodeId, fetchRelatives: false });
-      names.push(nodes[0]?.name?.value ?? null);
-    }
-    return names;
+      return nodes[0]?.name?.value ?? null;
+    }));
   } finally {
     await cdp.detach();
   }
 }
 
-// The text a bay shows, in order. A missing heat value's "--" placeholder is
-// the one shown text that is not a fact, so it stays out of the name.
+// The text a bay shows, including any visible missing-value marker.
 async function shownBayText(page, selector) {
   return page.locator(selector).evaluateAll((tiles) => tiles.map((tile) => {
     const shown = [];
@@ -510,7 +528,6 @@ async function shownBayText(page, selector) {
       const text = walk.currentNode.textContent.trim();
       const parent = walk.currentNode.parentElement;
       if (!text || !parent.checkVisibility({ visibilityProperty: true })) continue;
-      if (parent.matches(".heatmap-missing .slot-heatmap-value") && text === "--") continue;
       shown.push(text);
     }
     return { slot: tile.dataset.slot, shown };
@@ -531,17 +548,17 @@ test("bay names keep punctuation-only and non-ASCII labels (#1110)", async ({ pa
     const names = await chromiumNames(page, tiles);
     expect(names).toHaveLength(shown.length);
     for (const [index, bay] of shown.entries()) {
-      // Every shown line, exactly and in order, then the health it does not show.
-      const prefix = `Slot ${bay.shown.join(", ")}, `;
-      expect(names[index].slice(0, prefix.length), `${label}: bay ${bay.slot} Chromium name`).toBe(prefix);
-      expect(names[index].length, `${label}: bay ${bay.slot} name ends with its health`).toBeGreaterThan(prefix.length);
-      await expect(page.locator(tiles).nth(index), `${label}: Playwright agrees`).toHaveAccessibleName(names[index]);
+      // Every shown line, exactly and in order.
+      const prefix = `Slot ${bay.shown.join(" ")}`.toLowerCase();
+      expect(names[index].slice(0, prefix.length).toLowerCase(), `${label}: bay ${bay.slot} Chromium name`).toBe(prefix);
+      // Chromium applies CSS text-transform; Playwright uses the source casing.
+      await expect(page.locator(tiles).nth(index), `${label}: Playwright agrees`).toHaveAccessibleName(names[index], { ignoreCase: true });
     }
     const bySlot = new Map(shown.map((bay, index) => [Number(bay.slot), names[index]]));
     for (const [slot, mount] of mounts.entries()) {
-      expect(bySlot.get(slot), `${label}: bay ${slot} names mount ${mount}`).toContain(`, ${mount}, `);
+      expect(bySlot.get(slot), `${label}: bay ${slot} names mount ${mount}`).toContain(` ${mount}`);
     }
-    await expect(page.locator(`${tiles}[data-slot="0"]`)).toMatchAriaSnapshot(`- button /, \\/--, /`);
+    await expect(page.locator(`${tiles}[data-slot="0"]`)).toMatchAriaSnapshot(`- button / \\/--/`);
     expect(await axeViolations(page, ["label-content-name-mismatch"]), label).toEqual([]);
   }
   expect(errors).toEqual([]);
@@ -740,8 +757,10 @@ const LABEL_FACES = ["demo", "grouped", ...UNIFI_FACES.map(([face]) => face), "e
 // that is wider than its box must ellipsize on one line and the bay's
 // accessible name must keep its full text.
 async function bayLabelFit(page) {
-  return page.locator("#slot-grid .slot-tile[data-slot]").evaluateAll((tiles) => {
+  const selector = "#slot-grid .slot-tile[data-slot]";
+  const result = await page.locator(selector).evaluateAll((tiles) => {
     const failures = [];
+    const clipped = [];
     let lines = 0;
     let truncated = 0;
     for (const tile of tiles) {
@@ -774,12 +793,20 @@ async function bayLabelFit(page) {
           truncated += 1;
           const lineStyle = getComputedStyle(line);
           if (lineStyle.textOverflow !== "ellipsis" || lineStyle.whiteSpace !== "nowrap") failures.push(`${where} is cut off without an ellipsis`);
-          if (!(tile.getAttribute("aria-label") || "").includes(text)) failures.push(`${where} is cut off and missing from the bay's name`);
+          clipped.push({ slot: tile.dataset.slot, text });
         }
       }
     }
-    return { lines, truncated, failures };
+    return { lines, truncated, failures, clipped };
   });
+  if (result.clipped.length) {
+    const slots = await page.locator(selector).evaluateAll((tiles) => tiles.map((tile) => tile.dataset.slot));
+    const names = await chromiumNames(page, selector);
+    for (const { slot, text } of result.clipped) {
+      if (!names[slots.indexOf(slot)].toLowerCase().includes(text.toLowerCase())) result.failures.push(`bay ${slot}: missing ${text} from its name`);
+    }
+  }
+  return result;
 }
 
 const MAIN_STATES = [
