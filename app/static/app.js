@@ -9647,6 +9647,8 @@
     detailContent.classList.remove("hidden");
     detailSecondary.classList.remove("hidden");
     detailLedControls.classList.toggle("hidden", !showLedControls);
+    detailLedControls.title = bootstrapWriteReason();
+    detailLedControls.disabled = Boolean(detailLedControls.title);
     renderMappingEditorForSlot(slot);
     detailSlotTitle.textContent = detailTitle;
     detailStatePill.textContent = stateLabel(slot);
@@ -11653,6 +11655,11 @@
       reportStorageViewActionMismatch();
       return;
     }
+    const grantReason = bootstrapWriteReason();
+    if (grantReason) {
+      setStatus(grantReason, "error");
+      return;
+    }
     if (!slot.led_supported) {
       setStatus(slot.led_reason || `LED control is unavailable for slot ${slot.slot_label}.`, "error");
       return;
@@ -11811,6 +11818,14 @@
     }
   }
 
+  function bootstrapWriteReason() {
+    const snapshot = state.snapshot;
+    const grant = snapshot?.selected_system_id && snapshot.selected_system_id === state.selectedSystemId
+      ? snapshot.capabilities?.write_rules_installed : null;
+    if (grant?.status === "available") return "";
+    return grant?.summary || 'Write permissions are unverified. In Admin, rerun service-account bootstrap with "Allow identify lights and TrueNAS disk inventory sync" selected.';
+  }
+
   function diskInventorySyncModeAvailability(mode) {
     const platform = currentPlatform();
     if (!diskInventorySyncPlatformSupported(platform)) {
@@ -11835,6 +11850,8 @@
         reason: "SSH is off for this system, so the app cannot ask TrueNAS to re-scan its disks.",
       };
     }
+    const grantReason = bootstrapWriteReason();
+    if (grantReason) return { available: false, reason: grantReason };
     if (state.diskInventorySync[mode] || (state.diskInventorySync.inFlight && !state.diskInventorySync.mode)) {
       return { available: false, reason: "A disk re-scan request is already running for this system." };
     }
@@ -11847,6 +11864,13 @@
     }
     const platform = currentPlatform();
     const showGroup = !state.snapshotMode && diskInventorySyncPlatformSupported(platform);
+    const notice = document.getElementById("bootstrap-write-notice");
+    if (notice) {
+      const reason = !state.snapshotMode && (showGroup || state.snapshot?.slots?.some(slot => slot.led_supported))
+        ? bootstrapWriteReason() : "";
+      notice.textContent = reason;
+      notice.classList.toggle("hidden", !reason);
+    }
     diskInventorySyncControls.classList.toggle("hidden", !showGroup);
     if (!showGroup) {
       return;
@@ -12402,7 +12426,12 @@
 
   function setMappingFormEnabled(enabled) {
     mappingForm.querySelectorAll("input, textarea, button").forEach((element) => {
-      element.disabled = !enabled;
+      const grantReason = element.name === "clear_identify_after_save" ? bootstrapWriteReason() : "";
+      element.disabled = !enabled || Boolean(grantReason);
+      if (element.name === "clear_identify_after_save") {
+        element.title = grantReason;
+        if (grantReason) element.checked = false;
+      }
     });
     prefillMappingButton.disabled = !enabled;
     syncWritePolicyControls();

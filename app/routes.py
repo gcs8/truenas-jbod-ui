@@ -104,6 +104,7 @@ from app.route_support import (
 )
 from app.services import upgrade_notice
 from app.services.backup_health import backup_archive_problems
+from app.services.bootstrap_grants import BootstrapWritesUnavailable
 from app.services.history_backend import (
     HISTORY_BACKEND_DEGRADED_DETAIL,  # noqa: F401  (kept importable here)
     HistoryBackendBusyError,  # noqa: F401  (kept importable here)
@@ -111,6 +112,7 @@ from app.services.history_backend import (
 )
 from app.services.history_status import project_public_collector_status  # noqa: F401  (kept importable here)
 from app.services.inventory import (
+    InventoryService,
     DiskInventorySyncBusy,
     LedSessionBusyError,
     SplitEnclosureError,
@@ -533,6 +535,14 @@ def build_router() -> APIRouter:
         )
         return service
 
+    async def require_appliance_writes(service: InventoryService, *, led: bool = False) -> None:
+        # Check current receipts, not the possibly cached snapshot the UI saw.
+        try:
+            await asyncio.to_thread(service.require_bootstrap_writes)
+        except BootstrapWritesUnavailable as exc:
+            raise HTTPException(status_code=409, detail=str(exc),
+                                headers={"X-LED-Dispatch": "not-started"} if led else None) from exc
+
     def mapping_revision_conflict_response(exc: MappingRevisionConflict) -> JSONResponse:
         # A subclass names the cause, such as another disk in the bay (#1141).
         return JSONResponse(
@@ -916,6 +926,8 @@ def build_router() -> APIRouter:
             raise HTTPException(status_code=404, detail=f"Slot {slot} is outside the configured layout.")
         add_perf_metadata(system_id=service.system.id, platform=service.system.truenas.platform, slot=slot, enclosure_id=enclosure_id)
 
+        await require_appliance_writes(service, led=True)
+
         async def apply_led_action() -> dict[str, Any]:
             return await service.set_slot_led(
                 slot,
@@ -1023,6 +1035,7 @@ def build_router() -> APIRouter:
                 status_code=400,
                 detail="Confirm the TrueNAS disk inventory sync before running it.",
             )
+        await require_appliance_writes(service)
         try:
             result = await service.sync_disk_inventory(payload.mode)
         except DiskInventorySyncBusy as exc:
@@ -1065,6 +1078,7 @@ def build_router() -> APIRouter:
             system_id,
             locator_active=payload.active,
         )
+        await require_appliance_writes(service)
         try:
             return await service.set_system_locator(payload.active)
         except TrueNASAPIError as exc:
@@ -1085,6 +1099,8 @@ def build_router() -> APIRouter:
     ) -> JSONResponse:
         registry = get_inventory_registry()
         service = registry.get_service(system_id)
+        if payload.clear_identify_after_save:
+            await require_appliance_writes(service, led=True)
         await ensure_slot_bounds(slot, service, enclosure_id)
         add_perf_metadata(system_id=service.system.id, platform=service.system.truenas.platform, slot=slot, enclosure_id=enclosure_id)
         mapping_payload = {

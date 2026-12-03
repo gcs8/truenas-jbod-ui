@@ -235,6 +235,15 @@ commands; upgrading does not change a policy already installed on a host. Do
 not split these blocks into partial SMART and SES files or add command
 wildcards. Linux-like policies must pass `visudo -cf` before installation.
 
+The UI checks the bootstrap result before offering appliance writes. Older
+installs, including hand-installed sudo rules, have no verified result. To
+enable the controls, rerun service-account bootstrap in Admin with **Allow
+identify lights and TrueNAS disk inventory sync** selected, then refresh
+inventory. Bootstrap each configured SSH target for the service account.
+Changing the SSH user or port requires a matching bootstrap result. This
+does not enable remote commands by itself or change the read UI sign-in policy.
+Local bay mappings and aliases do not require appliance write grants.
+
 Anchored command regexes require sudo 1.9.10 or newer. On older hosts, enumerate
 exact per-device commands instead of replacing an argument regex with `*`.
 TrueNAS CORE stores its list through middleware, so inspect the generated

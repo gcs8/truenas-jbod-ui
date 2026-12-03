@@ -9,7 +9,7 @@ const section = source.slice(source.indexOf("  function diskInventorySyncPlatfor
 
 function harness(answers) {
   const statuses = [], requests = [], refreshes = [], waits = [];
-  const state = { selectedSystemId: "system-a", snapshot: { sources: { ssh: { enabled: true } } }, diskInventorySync: { inFlight: false } };
+  const state = { selectedSystemId: "system-a", snapshot: { selected_system_id: "system-a", capabilities: { write_rules_installed: { status: "available" } }, sources: { ssh: { enabled: true } } }, diskInventorySync: { inFlight: false } };
   const context = vm.createContext({
     state, currentPlatform: () => "core", diskInventorySyncControls: null,
     setStatus: (text, kind = "info") => statuses.push({ text, kind }),

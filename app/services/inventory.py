@@ -70,6 +70,7 @@ from app.metrics import (
     observe_smart_summary_request,
 )
 from app.perf import add_perf_metadata, perf_stage
+from app.services.bootstrap_grants import BootstrapWritesUnavailable, write_capability
 from app.services.credential_authority import (
     credential_authorities_are_approved,
     ssh_credential_authorities,
@@ -6008,6 +6009,11 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             return len(value) == 0
         return False
 
+    def require_bootstrap_writes(self) -> None:
+        capability = write_capability(self.settings.config_file, self.system)
+        if capability.status != "available":
+            raise BootstrapWritesUnavailable(capability.summary)
+
     async def set_slot_led(
         self,
         slot: int,
@@ -8436,6 +8442,10 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             platform_context=platform_context,
             selected_profile=selected_profile,
         )
+        grant = await asyncio.to_thread(write_capability, self.settings.config_file, self.system)
+        capabilities["write_rules_installed"] = grant
+        if grant.status != "available" and capabilities["identify"].status == "available":
+            capabilities["identify"] = capabilities["identify"].model_copy(update={"status": "unavailable", "summary": grant.summary})
         snapshot = InventorySnapshot(
             slots=slots,
             layout_rows=layout_rows,
