@@ -1201,6 +1201,10 @@ class HistoryStoreTests(unittest.TestCase):
                     return (CURRENT_SCHEMA_VERSION,)
                 return None
 
+            def fetchall(self) -> list[tuple[object, ...]]:
+                # This synthetic legacy source has no optional observation column.
+                return []
+
             def backup(self, _target: object) -> None:
                 events.append(f"{self.name}:backup")
 

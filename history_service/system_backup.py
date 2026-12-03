@@ -83,6 +83,10 @@ from app.services.profile_registry import ProfileRegistry
 from app.services.slot_detail_store import SlotDetailCacheEntry
 from app.services.storage_views import resolve_system_storage_views
 from history_service.config import HistorySettings
+from history_service.metric_observations import (
+    MetricObservationValidationError,
+    require_valid_metric_observations,
+)
 from history_service.segment_catalog import (
     HISTORY_SEGMENT_GROUP_KEY,
     SEGMENTED_BACKUP_SCHEMA_VERSION,
@@ -4113,6 +4117,10 @@ class SystemBackupService:
                 raise ValueError(exc.reason) from exc
             except ImportCountError:
                 raise
+            except MetricObservationValidationError:
+                # The validator's fixed text is actionable and never includes
+                # restored row content, unlike arbitrary SQLite errors.
+                raise
             except JsonStateFileRefused as exc:
                 if isinstance(exc, JsonStateFileTooLarge) and exc.unit == "levels of nesting":
                     # Preserve the streaming validator's existing depth diagnostic.
@@ -4620,6 +4628,7 @@ class SystemBackupService:
                 )
         if rows != [("ok",)]:
             raise ValueError("History database integrity check failed.")
+        require_valid_metric_observations(connection)
 
     def _build_history_snapshot_to_directory(self, target_dir: Path) -> Path | None:
         backup_path = self.store.create_backup(

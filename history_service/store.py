@@ -29,7 +29,13 @@ from history_service.hot_summary_counts import (
     sqlite_order,
 )
 from history_service.operation_bounds import validate_store_scope_request
-from history_service.metric_observations import apply_observations, has_observation_column, prepare_observation_write
+from history_service.metric_observations import (
+    apply_observations,
+    has_observation_column,
+    prepare_observation_write,
+    require_valid_metric_observations,
+    valid_metric_observations,
+)
 from history_service.segment_catalog import (
     MIGRATION_PENDING_MARKER,
     activation_pending_path,
@@ -2933,6 +2939,11 @@ class HistoryStore:
                     # runs once.
                     if member_check is not None:
                         member_check(restore_connection)
+                    elif rollback_allowance is None:
+                        # Direct restores do not carry SystemBackupService's
+                        # member check, so apply the same observation admission
+                        # before the private copy can replace live history.
+                        require_valid_metric_observations(restore_connection)
                     # Incoming backups get the bound. Only
                     # _restore_rollback_snapshot passes an allowance: the
                     # over-long fields its snapshot held, no others (#1292).
@@ -3402,9 +3413,28 @@ class HistoryStore:
                 ],
             )
             if observation_updates:
+                connection.create_function(
+                    "history_metric_observations_valid",
+                    1,
+                    lambda encoded: int(valid_metric_observations(encoded)),
+                    deterministic=True,
+                )
                 connection.executemany(
-                    "UPDATE slot_state_current SET metric_observations_json = json_patch(metric_observations_json, ?) "
-                    "WHERE system_id = ? AND enclosure_key = ? AND slot = ?", observation_updates,
+                    """
+                    UPDATE slot_state_current
+                    SET metric_observations_json = json_patch(
+                        CASE
+                            WHEN NOT json_valid(metric_observations_json)
+                            THEN '{}'
+                            WHEN history_metric_observations_valid(metric_observations_json)
+                            THEN metric_observations_json
+                            ELSE '{}'
+                        END,
+                        ?
+                    )
+                    WHERE system_id = ? AND enclosure_key = ? AND slot = ?
+                    """,
+                    observation_updates,
                 )
 
         self._execute_write(apply)

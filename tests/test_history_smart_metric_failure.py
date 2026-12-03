@@ -8,6 +8,7 @@ degraded and are retried on the next pass instead of waiting a whole cadence.
 from __future__ import annotations
 
 import asyncio
+import json
 import shutil
 import sqlite3
 import tempfile
@@ -93,6 +94,41 @@ class SmartMetricFailureTests(unittest.TestCase):
                 ).fetchone()[0]
             )
 
+    def _collect_summary(self, summary: dict[int, dict[str, Any]]) -> None:
+        self.collector._enumerate_scopes = AsyncMock(return_value=[self.healthy])
+        self.collector._fetch_smart_summaries = AsyncMock(return_value=summary)
+        asyncio.run(
+            self.collector.run_once(
+                force_fast=True,
+                force_slow=True,
+                include_due_intervals=False,
+            )
+        )
+
+    def _set_observations(self, encoded: str) -> None:
+        with closing(sqlite3.connect(self.temp_dir / "history.db")) as connection, connection:
+            updated = connection.execute(
+                """
+                UPDATE slot_state_current
+                SET metric_observations_json = ?
+                WHERE system_id = 'healthy-system' AND enclosure_key = 'enc-a' AND slot = 0
+                """,
+                (encoded,),
+            ).rowcount
+        self.assertEqual(updated, 1)
+
+    def _stored_observations(self) -> str:
+        with closing(sqlite3.connect(self.temp_dir / "history.db")) as connection:
+            return str(
+                connection.execute(
+                    """
+                    SELECT metric_observations_json
+                    FROM slot_state_current
+                    WHERE system_id = 'healthy-system' AND enclosure_key = 'enc-a' AND slot = 0
+                    """
+                ).fetchone()[0]
+            )
+
     def _smart_side_effect(self, failing_ids: set[str]):
         async def fetch(scope: ScopeSnapshot, present_slots: list[int], *, force_fresh: bool):
             if scope.system_id in failing_ids:
@@ -100,6 +136,75 @@ class SmartMetricFailureTests(unittest.TestCase):
             return _summary()
 
         return fetch
+
+    def test_collector_repairs_corrupt_observation_json_and_keeps_recording(self) -> None:
+        self._collect_summary(_summary(31))
+        before = self._metric_rows("healthy-system")
+        self._set_observations("{")
+
+        self._collect_summary(_summary(34))
+
+        self.assertGreater(self._metric_rows("healthy-system"), before)
+        repaired = json.loads(self._stored_observations())
+        self.assertEqual(
+            set(repaired),
+            {"annualized_bytes_read", "annualized_bytes_written"},
+        )
+        self.assertEqual({marker["state"] for marker in repaired.values()}, {"absent"})
+        bundle = self.store.get_slot_history_bundle(
+            "healthy-system",
+            "enc-a",
+            0,
+            metric_limits={"temperature_c": 8, "power_on_hours": 8},
+        )
+        self.assertEqual(bundle["latest_values"]["temperature_c"], 34)
+        self.assertNotIn("metric_observations", bundle)
+
+    def test_corrupt_observation_json_is_ignored_by_slot_and_bulk_readers_once(self) -> None:
+        from history_service.segment_reader import SegmentedHistoryReader
+
+        self._collect_summary(_summary(31))
+        corrupt = '{"private-provider-detail"'
+        self._set_observations(corrupt)
+        limits = {"temperature_c": 8, "power_on_hours": 8}
+        since = isoformat_utc(utcnow() - timedelta(hours=1))
+
+        with (
+            patch(
+                "history_service.metric_observations._corrupt_warning_emitted",
+                False,
+                create=True,
+            ),
+            patch("history_service.metric_observations.logger") as observation_logger,
+        ):
+            for reader in (
+                HistoryStore(str(self.temp_dir / "history.db")),
+                SegmentedHistoryReader(
+                    hot_path=self.temp_dir / "history.db",
+                    segment_paths=[],
+                ),
+            ):
+                for payload in (
+                    reader.get_slot_history_bundle(
+                        "healthy-system",
+                        "enc-a",
+                        0,
+                        metric_limits=limits,
+                    ),
+                    reader.list_scope_history(
+                        "healthy-system",
+                        "enc-a",
+                        slots=[0],
+                        metric_limits=limits,
+                        since=since,
+                    )[0],
+                ):
+                    self.assertEqual(payload["latest_values"]["temperature_c"], 31)
+                    self.assertEqual(payload["latest_values"]["power_on_hours"], 1200)
+                    self.assertNotIn("metric_observations", payload)
+
+        observation_logger.warning.assert_called_once()
+        self.assertNotIn(corrupt, str(observation_logger.warning.call_args))
 
     def test_latest_metric_observation_is_not_a_lifetime_sample(self) -> None:
         from history_service.segment_reader import SegmentedHistoryReader

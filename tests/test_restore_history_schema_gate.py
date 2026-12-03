@@ -49,12 +49,32 @@ requires_posix_migration_lock = unittest.skipUnless(
 FUTURE_SCHEMA_VERSION = CURRENT_SCHEMA_VERSION + 1
 
 
-def _write_history_database(path: Path, marker: str, user_version: int) -> None:
+def _write_history_database(
+    path: Path,
+    marker: str,
+    user_version: int,
+    *,
+    metric_observations_json: str | None = None,
+) -> None:
     with closing(sqlite3.connect(path)) as connection:
         connection.executescript(SCHEMA)
         HistoryStore._synchronize_table_counts(connection)
         connection.execute("CREATE TABLE restore_marker (value TEXT)")
         connection.execute("INSERT INTO restore_marker VALUES (?)", (marker,))
+        if metric_observations_json is not None:
+            connection.execute(
+                "ALTER TABLE slot_state_current "
+                "ADD COLUMN metric_observations_json TEXT NOT NULL DEFAULT '{}'"
+            )
+            connection.execute(
+                """
+                INSERT INTO slot_state_current (
+                    system_id, enclosure_key, slot, slot_label, present,
+                    identify_active, last_seen_at, metric_observations_json
+                ) VALUES ('synthetic-system', 'synthetic-enclosure', 0, '00', 1, 0, ?, ?)
+                """,
+                ("2026-01-01T00:00:00+00:00", metric_observations_json),
+            )
         connection.execute(f"PRAGMA user_version = {int(user_version)}")
         connection.commit()
 
@@ -193,10 +213,21 @@ class BundleRestoreSchemaGateTests(unittest.TestCase):
         )
         return SystemBackupService(settings, store)
 
-    def _bundle(self, user_version: int, *, segmented: bool) -> Path:
+    def _bundle(
+        self,
+        user_version: int,
+        *,
+        segmented: bool,
+        metric_observations_json: str | None = None,
+    ) -> Path:
         work = Path(tempfile.mkdtemp(prefix="bundle-", dir=self.temp_dir))
         candidate = work / "candidate.sqlite3"
-        _write_history_database(candidate, "candidate", user_version)
+        _write_history_database(
+            candidate,
+            "candidate",
+            user_version,
+            metric_observations_json=metric_observations_json,
+        )
         bundle = work / "bundle.zip"
         _write_bundle(bundle, candidate.read_bytes(), segmented=segmented)
         return bundle
@@ -338,6 +369,111 @@ class BundleRestoreSchemaGateTests(unittest.TestCase):
             ],
         )
 
+    def test_restore_refuses_invalid_or_oversized_metric_observation_json_before_activation(self) -> None:
+        service = self._service(segmented=False)
+        oversized = json.dumps(
+            {
+                "temperature_c": {
+                    "state": "absent",
+                    "observed_at": "2" * 65_536,
+                }
+            }
+        )
+        invalid_values = {
+            "malformed": "{",
+            "non-object": "[]",
+            "unknown metric": json.dumps(
+                {
+                    "private_metric_name": {
+                        "state": "absent",
+                        "observed_at": "2026-01-01T00:00:00+00:00",
+                    }
+                }
+            ),
+            "unknown state": json.dumps(
+                {
+                    "temperature_c": {
+                        "state": "private-state-detail",
+                        "observed_at": "2026-01-01T00:00:00+00:00",
+                    }
+                }
+            ),
+            "unknown reason": json.dumps(
+                {
+                    "temperature_c": {
+                        "state": "unavailable",
+                        "observed_at": "2026-01-01T00:00:00+00:00",
+                        "reason_code": "private-provider-detail",
+                    }
+                }
+            ),
+            "oversized": oversized,
+        }
+        before = _tree_digest(self.state_root)
+
+        for label, encoded in invalid_values.items():
+            bundle = self._bundle(
+                CURRENT_SCHEMA_VERSION,
+                segmented=False,
+                metric_observations_json=encoded,
+            )
+            matching_digest = hashlib.sha256(bundle.read_bytes()).hexdigest()
+            for operation, action in (
+                ("preflight", lambda: service.preflight_import_bundle_file(bundle)),
+                (
+                    "matching-digest import",
+                    lambda: service.import_bundle_from_file(
+                        bundle,
+                        preflighted_archive_sha256=matching_digest,
+                    ),
+                ),
+            ):
+                with self.subTest(value=label, operation=operation):
+                    with self.assertRaisesRegex(ValueError, "metric observation") as refusal:
+                        action()
+                    message = str(refusal.exception)
+                    self.assertNotIn("private_metric_name", message)
+                    self.assertNotIn("private-state-detail", message)
+                    self.assertNotIn("private-provider-detail", message)
+                    self.assertEqual(_tree_digest(self.state_root), before)
+
+    def test_restore_accepts_bounded_known_metric_observations(self) -> None:
+        observed_at = "2026-01-01T00:00:00+00:00"
+        encoded = json.dumps(
+            {
+                "temperature_c": {"state": "absent", "observed_at": observed_at},
+                "bytes_read": {"state": "refused", "observed_at": observed_at},
+                "bytes_written": {
+                    "state": "unavailable",
+                    "observed_at": observed_at,
+                    "reason_code": "smart_batch_failed",
+                },
+                "annualized_bytes_read": {
+                    "state": "unavailable",
+                    "observed_at": observed_at,
+                    "reason_code": "ui_api_auth_failed",
+                },
+                "annualized_bytes_written": {"state": "absent", "observed_at": observed_at},
+                "power_on_hours": {"state": "invalid", "observed_at": observed_at},
+            }
+        )
+        service = self._service(segmented=False)
+        bundle = self._bundle(
+            CURRENT_SCHEMA_VERSION,
+            segmented=False,
+            metric_observations_json=encoded,
+        )
+
+        digest = service.preflight_import_bundle_file(bundle)
+        result = service.import_bundle_from_file(bundle, preflighted_archive_sha256=digest)
+
+        self.assertTrue(result["ok"])
+        with closing(sqlite3.connect(self.history_path)) as connection:
+            stored = connection.execute(
+                "SELECT metric_observations_json FROM slot_state_current"
+            ).fetchone()[0]
+        self.assertEqual(json.loads(stored), json.loads(encoded))
+
     def test_single_database_restore_refuses_a_newer_schema_before_activation(self) -> None:
         self._assert_refused_before_activation(segmented=False)
 
@@ -366,10 +502,33 @@ class DirectRestoreBackupSchemaGateTests(unittest.TestCase):
         _write_history_database(self.live_path, "prior", CURRENT_SCHEMA_VERSION)
         self.store = HistoryStore(str(self.live_path))
 
-    def _source(self, user_version: int) -> Path:
+    def _source(
+        self,
+        user_version: int,
+        *,
+        metric_observations_json: str | None = None,
+    ) -> Path:
         source = Path(tempfile.mkdtemp(prefix="source-", dir=self.temp_dir)) / "source.sqlite3"
-        _write_history_database(source, "candidate", user_version)
+        _write_history_database(
+            source,
+            "candidate",
+            user_version,
+            metric_observations_json=metric_observations_json,
+        )
         return source
+
+    def test_restore_backup_refuses_invalid_metric_observation_json(self) -> None:
+        source = self._source(CURRENT_SCHEMA_VERSION, metric_observations_json="{")
+        before = _tree_digest(self.live_root)
+
+        with self.assertRaisesRegex(ValueError, "metric observation"):
+            self.store.restore_backup(source)
+
+        self.assertEqual(_tree_digest(self.live_root), before)
+        self.assertEqual(
+            _read_marker_and_version(self.live_path),
+            ("prior", CURRENT_SCHEMA_VERSION),
+        )
 
     def test_restore_backup_refuses_a_database_outside_the_supported_range(self) -> None:
         for user_version in (FUTURE_SCHEMA_VERSION, MIN_SUPPORTED_SCHEMA_VERSION - 1):

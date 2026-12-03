@@ -5,13 +5,149 @@ import json
 import logging
 import math
 import sqlite3
+import threading
+from datetime import datetime
 from typing import Any
 
 from history_service.domain import MetricSample, SlotStateRecord
+from history_service.operation_bounds import ALLOWED_HISTORY_METRICS
 
 # A century of continuous operation is a generous ceiling for a physical disk.
 MAX_POWER_ON_HOURS = 876_600
 STATES = ("absent", "refused", "invalid", "unavailable")
+OBSERVATION_STATES = frozenset(STATES)
+OBSERVATION_REASON_CODES = frozenset({"smart_batch_failed", "ui_api_auth_failed"})
+MAX_METRIC_OBSERVATIONS_JSON_BYTES = 4096
+MAX_OBSERVATION_TIMESTAMP_BYTES = 128
+_OBSERVATION_MARKER_FIELDS = frozenset({"state", "observed_at", "reason_code"})
+_OBSERVATION_REQUIRED_FIELDS = frozenset({"state", "observed_at"})
+INVALID_METRIC_OBSERVATIONS_MESSAGE = (
+    "History database metric observation data is invalid; expected a bounded object "
+    "using known metric, state, and reason codes."
+)
+OVERSIZED_METRIC_OBSERVATIONS_MESSAGE = (
+    "History database metric observation data exceeds the "
+    f"{MAX_METRIC_OBSERVATIONS_JSON_BYTES}-byte per-row limit."
+)
+logger = logging.getLogger(__name__)
+_corrupt_warning_lock = threading.Lock()
+_corrupt_warning_emitted = False
+
+
+class MetricObservationValidationError(ValueError):
+    """A restored or stored SMART observation marker is not safe to consume."""
+
+
+def _invalid_observations(*, oversized: bool = False) -> MetricObservationValidationError:
+    return MetricObservationValidationError(
+        OVERSIZED_METRIC_OBSERVATIONS_MESSAGE if oversized else INVALID_METRIC_OBSERVATIONS_MESSAGE
+    )
+
+
+def _object_without_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise _invalid_observations()
+        result[key] = value
+    return result
+
+
+def decode_metric_observations(encoded: Any) -> dict[str, dict[str, str]]:
+    """Decode one bounded marker object, refusing ambiguous or unknown fields."""
+    if not isinstance(encoded, str):
+        raise _invalid_observations()
+    try:
+        encoded_size = len(encoded.encode("utf-8"))
+    except UnicodeError as exc:
+        raise _invalid_observations() from exc
+    if encoded_size > MAX_METRIC_OBSERVATIONS_JSON_BYTES:
+        raise _invalid_observations(oversized=True)
+    try:
+        decoded = json.loads(encoded, object_pairs_hook=_object_without_duplicate_keys)
+    except MetricObservationValidationError:
+        raise
+    except (json.JSONDecodeError, RecursionError, TypeError, ValueError) as exc:
+        raise _invalid_observations() from exc
+    if not isinstance(decoded, dict):
+        raise _invalid_observations()
+    for name, marker in decoded.items():
+        if name not in ALLOWED_HISTORY_METRICS or not isinstance(marker, dict):
+            raise _invalid_observations()
+        fields = frozenset(marker)
+        if not _OBSERVATION_REQUIRED_FIELDS.issubset(fields) or not fields.issubset(_OBSERVATION_MARKER_FIELDS):
+            raise _invalid_observations()
+        if marker.get("state") not in OBSERVATION_STATES:
+            raise _invalid_observations()
+        observed_at = marker.get("observed_at")
+        if not isinstance(observed_at, str):
+            raise _invalid_observations()
+        try:
+            if len(observed_at.encode("utf-8")) > MAX_OBSERVATION_TIMESTAMP_BYTES:
+                raise _invalid_observations()
+            parsed_time = datetime.fromisoformat(
+                f"{observed_at[:-1]}+00:00" if observed_at.endswith("Z") else observed_at
+            )
+        except MetricObservationValidationError:
+            raise
+        except (UnicodeError, ValueError, OverflowError) as exc:
+            raise _invalid_observations() from exc
+        if parsed_time.tzinfo is None:
+            raise _invalid_observations()
+        if "reason_code" in marker and marker.get("reason_code") not in OBSERVATION_REASON_CODES:
+            raise _invalid_observations()
+    return decoded
+
+
+def valid_metric_observations(encoded: Any) -> bool:
+    try:
+        decode_metric_observations(encoded)
+    except MetricObservationValidationError:
+        return False
+    return True
+
+
+def require_valid_metric_observations(connection: sqlite3.Connection) -> None:
+    """Refuse a restored database whose optional marker column is not bounded."""
+    if not has_observation_column(connection):
+        return
+    bad_shape = connection.execute(
+        """
+        SELECT typeof(metric_observations_json),
+               length(CAST(metric_observations_json AS BLOB))
+        FROM slot_state_current
+        WHERE typeof(metric_observations_json) != 'text'
+           OR length(CAST(metric_observations_json AS BLOB)) > ?
+        LIMIT 1
+        """,
+        (MAX_METRIC_OBSERVATIONS_JSON_BYTES,),
+    ).fetchone()
+    if bad_shape is not None:
+        raise _invalid_observations(
+            oversized=isinstance(bad_shape[1], int)
+            and bad_shape[1] > MAX_METRIC_OBSERVATIONS_JSON_BYTES
+        )
+    for (encoded,) in connection.execute(
+        """
+        SELECT metric_observations_json
+        FROM slot_state_current
+        WHERE metric_observations_json != '{}'
+        """
+    ):
+        decode_metric_observations(encoded)
+
+
+def _warn_corrupt_observations_once() -> None:
+    global _corrupt_warning_emitted
+    if _corrupt_warning_emitted:
+        return
+    with _corrupt_warning_lock:
+        if _corrupt_warning_emitted:
+            return
+        logger.warning(
+            "Ignoring corrupt stored SMART observation provenance; history values remain readable."
+        )
+        _corrupt_warning_emitted = True
 
 
 # Keep the base schema and release-era slot upserts unchanged. The trigger also
@@ -112,8 +248,13 @@ def apply_observations(payload: dict, encoded: str | None) -> dict:
     if lifetime is not None and not valid_lifetime(lifetime):
         current["power_on_hours"] = {"state": "invalid", "observed_at": payload["metrics"]["power_on_hours"][0]["observed_at"]}
         payload["latest_values"]["power_on_hours"] = None  # Leave the historical sample intact.
-    if encoded and encoded != "{}":
-        for name, marker in json.loads(encoded).items():
+    if encoded is not None and encoded != "{}":
+        try:
+            recorded = decode_metric_observations(encoded)
+        except MetricObservationValidationError:
+            _warn_corrupt_observations_once()
+            recorded = {}
+        for name, marker in recorded.items():
             if name not in payload["latest_values"]:
                 continue
             samples = payload["metrics"][name]
