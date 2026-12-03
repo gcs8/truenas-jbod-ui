@@ -205,7 +205,7 @@ class FixtureBrowserLegAssignmentTests(unittest.TestCase):
         self.assertEqual(primary.count(f'test("{title}"'), 1)
         self.assertNotIn(title, rest)
         self.assertEqual(len(re.findall(r'^test\(', primary, re.MULTILINE)), 1)
-        self.assertEqual(len(re.findall(r'^test\(', rest, re.MULTILINE)), 10)
+        self.assertEqual(len(re.findall(r'^test\(', rest, re.MULTILINE)), 11)
         legs = dict(leg_specs(load_workflow()))
         with_primary = [leg for leg, specs in legs.items() if "qa/ui-coverage-primary-crawl.spec.js" in specs]
         with_rest = [leg for leg, specs in legs.items() if "qa/ui-coverage.spec.js" in specs]
