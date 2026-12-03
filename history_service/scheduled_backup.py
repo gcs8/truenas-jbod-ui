@@ -17,6 +17,8 @@ from typing import Any
 
 from pydantic import BaseModel, Field, model_validator
 
+from history_service.backup_capacity import require_space
+
 _ARCHIVE_PREFIX = "jbod-scheduled-backup-"
 _ARCHIVE_SUFFIX = ".tar.zst.enc"
 # FULL backups default to tar.zst in the TJBENC02 envelope (#397). Set
@@ -550,6 +552,7 @@ class ScheduledBackupRunner:
         *,
         passphrase: str,
     ) -> tuple[int, str, list[str]]:
+        require_space(target.parent, source.stat().st_size, "Scheduled backup")
         temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
         descriptor: int | None = None
         identity_mismatch = False

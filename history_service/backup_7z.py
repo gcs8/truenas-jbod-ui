@@ -137,9 +137,13 @@ def _read_7z_archive(
         self._validate_7z_listed_entries(
             listed_entries,
             archive_size=archive_size,
-            member_limit=backup_module.MAX_FILE_BACKED_ARCHIVE_MEMBER_BYTES,
-            expanded_limit=backup_module.MAX_FILE_BACKED_ARCHIVE_EXPANDED_BYTES,
+            member_limit=None, expanded_limit=None,
         )
+        expanded_payload = sum(
+            int(entry["Size"]) for entry in listed_entries
+            if not self._is_7z_directory_entry(entry) and entry["Path"] != "manifest.json"
+        )
+        backup_module.backup_capacity.check_operator_limit(expanded_payload)
         listed_paths = [entry["Path"] for entry in listed_entries]
         listed_file_paths = [
             entry["Path"]
@@ -163,6 +167,7 @@ def _read_7z_archive(
         if int(manifest_entry["Size"]) > backup_module.MAX_MANIFEST_BYTES:
             raise ValueError("Backup bundle manifest exceeds its size limit.")
 
+        backup_module.backup_capacity.require_space(extract_dir, int(manifest_entry["Size"]), "Restore")
         manifest_extract_command = [
             "x",
             str(archive_path),
@@ -193,14 +198,16 @@ def _read_7z_archive(
         manifest = self._load_manifest(manifest_path.read_bytes())
         self._validate_manifest_before_extraction(
             manifest,
-            member_limit=backup_module.MAX_FILE_BACKED_ARCHIVE_MEMBER_BYTES,
-            expanded_limit=backup_module.MAX_FILE_BACKED_ARCHIVE_EXPANDED_BYTES,
-            large_member_group_keys=frozenset({backup_module.HISTORY_DB_KEY}),
+            file_backed=True,
         )
         self._validate_restore_schema_support(manifest)
         self._validate_supported_physical_archive_paths(listed_file_paths, manifest)
         self._validate_7z_listing_against_manifest(listed_entries, manifest)
+        directories = {str(parent) for name in listed_file_paths for parent in Path(name).parents}
+        if any(self._is_7z_directory_entry(entry) and entry["Path"] not in directories for entry in listed_entries):
+            raise ValueError("Backup bundle archive contains a directory not required by its manifest.")
 
+        backup_module.backup_capacity.require_space(extract_dir, expanded_payload + int(manifest_entry["Size"]), "Restore")
         extract_command = [
             "x",
             str(archive_path),
@@ -242,8 +249,8 @@ def _validate_7z_listed_entries(
     entries: list[dict[str, str]],
     *,
     archive_size: int,
-    member_limit: int,
-    expanded_limit: int,
+    member_limit: int | None,
+    expanded_limit: int | None,
 ) -> None:
     declared: list[tuple[int, int]] = []
     materialized_paths: set[str] = set()
@@ -284,7 +291,9 @@ def _validate_7z_listed_entries(
         declared.append((packed_size, expanded_size))
     cls._validate_declared_archive_limits(
         declared,
-        compressed_total=archive_size,
+        # Solid blocks report packed bytes only on their first member. Do not
+        # let header or trailing bytes dilute the aggregate expansion ratio.
+        compressed_total=min(archive_size, sum(packed for packed, _ in declared)),
         member_limit=member_limit,
         expanded_limit=expanded_limit,
     )
@@ -302,6 +311,7 @@ def _validate_7z_listing_against_manifest(
         if isinstance(entry, dict) and entry.get("archive_path")
     }
     listed_payload_paths: set[str] = set()
+    full = cls._is_full_manifest(manifest)
     non_history_total = 0
     for listed_entry in entries:
         if cls._is_7z_directory_entry(listed_entry):
@@ -338,11 +348,11 @@ def _validate_7z_listing_against_manifest(
                 "Backup bundle history member does not match its declared backup group."
             )
         member_limit = (
-            backup_module.MAX_FILE_BACKED_ARCHIVE_MEMBER_BYTES
+            backup_module.DEBUG_HISTORY_MEMBER_BYTES
             if is_history_member
             else backup_module.MAX_ARCHIVE_MEMBER_BYTES
         )
-        if expanded_size > member_limit:
+        if not full and expanded_size > member_limit:
             raise ValueError(
                 "Backup bundle archive member exceeds its expanded byte limit."
             )
@@ -357,7 +367,7 @@ def _validate_7z_listing_against_manifest(
 
     if listed_payload_paths != set(manifest_entries):
         raise ValueError("Backup bundle archive members do not match its manifest.")
-    if non_history_total > backup_module.MAX_ARCHIVE_EXPANDED_BYTES:
+    if not full and non_history_total > backup_module.MAX_ARCHIVE_EXPANDED_BYTES:
         raise ValueError(
             "Backup bundle non-history members exceed the expanded byte limit."
         )

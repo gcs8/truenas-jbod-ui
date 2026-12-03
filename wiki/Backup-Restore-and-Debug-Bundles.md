@@ -308,6 +308,13 @@ encrypted with the passphrase file and checked before they are catalogued.
 > format. In the admin Backup page, pick `7-Zip (.7z)` as the file format
 > before exporting an encrypted backup that includes history.
 
+File-backed FULL backups have no fixed size ceiling for the history database or sealed segments.
+Set `BACKUP_MAX_BYTES` to a positive byte count to limit both the packed file and the sum of
+its expanded payload bytes. Leave it blank to use available disk space. Restore checks space
+in the staging folder before extraction and verifies the member list, sizes and SHA-256 hashes.
+Small manifest and settings parser limits and compression-ratio checks still apply. Older
+versions may reject a backup that exceeds their size limits, including portable 7z backups.
+
 `tar.zst` is much faster for a large history database. On a synthetic 2 GiB
 history database (4 CPUs):
 

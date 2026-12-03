@@ -138,6 +138,8 @@ def file_digest(path: Path) -> str:
 SOURCE_MODULES = (
     "history_service/system_backup.py",
     "history_service/backup_7z.py",
+    "history_service/backup_capacity.py",
+    "history_service/backup_tar.py",
     "history_service/backup_json.py",
     "history_service/backup_archive/stream_envelope.py",
 )
@@ -148,9 +150,8 @@ def source_file_digests() -> dict:
 
 
 def fixture_limits() -> dict:
-    from history_service.system_backup import MAX_FILE_BACKED_ARCHIVE_MEMBER_BYTES
-
-    member = min(MAX_TARGET_BYTES, MAX_FILE_BACKED_ARCHIVE_MEMBER_BYTES)
+    # This bounds the opt-in benchmark allocation, not the application backup.
+    member = MAX_TARGET_BYTES
     member = member // PAGE_BYTES * PAGE_BYTES
     return {"member_limit_bytes": member,
             "maximum_target_bytes": member - OVERSHOOT_RESERVE_BYTES,

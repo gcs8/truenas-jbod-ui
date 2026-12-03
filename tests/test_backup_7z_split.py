@@ -39,7 +39,7 @@ MOVED = (
     "_run_7z_prompt_command",
     "_raise_for_7z_failure",
 )
-# Recorded on the commit before the move.
+# Released signatures, with optional listing ceilings since #1673.
 RELEASED_SIGNATURES = {
     "_build_7z_archive_to_path": (
         "function",
@@ -53,8 +53,8 @@ RELEASED_SIGNATURES = {
     ),
     "_validate_7z_listed_entries": (
         "classmethod",
-        "(entries: 'list[dict[str, str]]', *, archive_size: 'int', member_limit: 'int' = 1610612736, "
-        "expanded_limit: 'int' = 2147483648) -> 'None'",
+        "(entries: 'list[dict[str, str]]', *, archive_size: 'int', member_limit: 'int | None' = 1610612736, "
+        "expanded_limit: 'int | None' = 2147483648) -> 'None'",
     ),
     "_validate_7z_listing_against_manifest": (
         "classmethod",
@@ -84,8 +84,8 @@ RELEASED_SIGNATURES = {
     ),
 }
 # sha256 of the JSON list of every str/bytes literal repr in the eleven methods, in this
-# order and in `ast.walk` order, recorded on the commit before the move.
-RELEASED_LITERALS_SHA256 = "f6f9ee20dcd7c6f86db8f97e481944ef4ee832ba5047ec72126d85d4a35f3be1"
+# order and in `ast.walk` order, updated for the capacity checks in #1673.
+RELEASED_LITERALS_SHA256 = "22fcb65756abe3350a2be13e1ee6caed055284bd973a574de78791b570db1932"
 SYNTHETIC_PASSPHRASE = "synthetic split passphrase 7"
 OK = subprocess.CompletedProcess(["7z"], 0, stdout="Everything is Ok", stderr="")
 
@@ -153,7 +153,7 @@ class Backup7zModuleShapeTests(unittest.TestCase):
             for node in ast.walk(functions[name])
             if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes))
         ]
-        self.assertEqual(len(literals), 152)
+        self.assertEqual(len(literals), 161)
         self.assertEqual(hashlib.sha256(json.dumps(literals).encode()).hexdigest(), RELEASED_LITERALS_SHA256)
 
 

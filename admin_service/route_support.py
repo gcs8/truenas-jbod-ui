@@ -64,14 +64,15 @@ from app.services.system_setup import (
     setup_requirements_for_platform,
 )
 from app.services.parsers import normalize_text
+from history_service import backup_capacity
 from history_service.config import get_history_settings
 from history_service.store import HistoryStore
 from history_service.system_backup import (
-    MAX_FILE_BACKED_BACKUP_ARCHIVE_BYTES,
     SystemBackupService,
     default_backup_included_paths,
     default_debug_included_paths,
     describe_bundle_groups,
+    legacy_packed_limit,
 )
 
 
@@ -311,7 +312,7 @@ def validate_admin_export_policy(
 def limited_request_content_length(
     request: Request,
     *,
-    max_bytes: int = MAX_FILE_BACKED_BACKUP_ARCHIVE_BYTES,
+    max_bytes: int | None = None,
     body_description: str = "Backup import",
 ) -> int | None:
     too_large_detail = f"{body_description} request body is too large."
@@ -324,7 +325,7 @@ def limited_request_content_length(
         raise HTTPException(status_code=400, detail="Content-Length must be an integer.") from exc
     if content_length < 0:
         raise HTTPException(status_code=400, detail="Content-Length must not be negative.")
-    if content_length > max_bytes:
+    if max_bytes is not None and content_length > max_bytes:
         raise HTTPException(status_code=413, detail=too_large_detail)
     return content_length
 
@@ -332,18 +333,38 @@ def limited_request_content_length(
 async def stream_limited_request_body_to_file(
     request: Request,
     *,
-    max_bytes: int = MAX_FILE_BACKED_BACKUP_ARCHIVE_BYTES,
+    max_bytes: int | None = None,
     body_description: str = "Backup import",
     workspace_parent: Path | None = None,
     workspace_prefix: str = "truenas-jbod-ui-admin-import-",
 ) -> Path:
-    limited_request_content_length(
-        request,
-        max_bytes=max_bytes,
-        body_description=body_description,
+    backup_upload = max_bytes is None
+    if backup_upload:
+        try:
+            max_bytes = backup_capacity.operator_limit()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    declared = limited_request_content_length(
+        request, max_bytes=None if backup_upload else max_bytes, body_description=body_description,
     )
     too_large_detail = f"{body_description} request body is too large."
+    if backup_upload and max_bytes is not None:
+        too_large_detail = f"{body_description} exceeds the configured BACKUP_MAX_BYTES of {max_bytes}."
+        if declared is not None and declared > max_bytes:
+            raise HTTPException(status_code=413, detail=too_large_detail)
 
+    staging = workspace_parent or Path(tempfile.gettempdir())
+
+    async def require_upload_space(size: int) -> None:
+        # Leave enough room for the private inspection copy, even without a
+        # Content-Length. Run filesystem queries outside the event loop.
+        try:
+            await _run_retained_staging_io(backup_capacity.require_space, staging, size, "Backup upload")
+        except ValueError as exc:
+            raise HTTPException(status_code=507, detail=str(exc)) from exc
+
+    if backup_upload and declared is not None:
+        await require_upload_space(2 * declared)
     # Staging file I/O (create, write, fsync, close, cleanup) runs in a worker
     # thread so slow storage cannot stop the event loop (#1230). Only one
     # write is in flight: the next chunk is read after the previous write
@@ -356,11 +377,21 @@ async def stream_limited_request_body_to_file(
     )
     try:
         total = 0
+        prefix = b""
+        legacy_limit = None
         async for chunk in request.stream():
             total += len(chunk)
-            if total > max_bytes:
+            if backup_upload and len(prefix) < 8:
+                prefix += chunk[:8 - len(prefix)]
+                if len(prefix) == 8:
+                    legacy_limit = legacy_packed_limit(prefix)
+            if legacy_limit is not None and max(total, declared or 0) > legacy_limit:
+                raise HTTPException(status_code=413, detail=f"{body_description} exceeds the legacy archive size limit.")
+            if max_bytes is not None and total > max_bytes:
                 raise HTTPException(status_code=413, detail=too_large_detail)
             if chunk:
+                if backup_upload:
+                    await require_upload_space(total + len(chunk))
                 await _run_retained_staging_io(_write_all, descriptor, chunk)
         # The worker closes the descriptor even when fsync fails, so cleanup
         # must not close that number again.
