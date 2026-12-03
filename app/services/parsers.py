@@ -12,6 +12,10 @@ from typing import Any
 from app.config import normalize_text  # noqa: F401 - re-exported for parser callers
 from app.config import normalize_value_text  # noqa: F401 - kept importable from parsers
 from app.services.core_expander_counters import smp_output_key
+from app.services.ses_merge_index import ShelfIdentityIndex
+from app.services.ses_presence import (
+    DescriptorPresence, Presence, SOURCE_STRENGTH as SES_EVIDENCE_SOURCE_STRENGTH, reduce_presence,
+)
 from app.services.parsers_smart import (  # noqa: F401 - re-exported; callers import these from parsers
     HEX_VALUE_REGEX,
     HEX_IDENTIFIER_ERROR_SPLIT_REGEX,
@@ -154,15 +158,6 @@ GEOM_LABEL_NAMESPACES = (
 )
 GUID_REGEX = re.compile(r"^[0-9]{16,}$")
 SLOT_REGEX = re.compile(r"(?:slot|bay|element)\D{0,4}(?P<slot>\d{1,3})", re.IGNORECASE)
-SES_EVIDENCE_SOURCE_STRENGTH = {
-    None: 0,
-    "sesutil_show": 10,
-    "sg_ses_ec": 20,
-    "sesutil_map": 30,
-    "sg_ses_aes": 40,
-    "sg_ses_join": 40,
-    "enclosure_sysfs": 50,
-}
 # Profiles support at most 4096 bays, and SES may report two descriptors for a
 # dual-path bay. Reject untrusted pages rather than return partial geometry when
 # the 8192-element or 4 MiB text ceiling is exceeded. A physical bay needs only
@@ -280,6 +275,8 @@ class SESMapSlot:
     present: bool | None = None
     presence_source: str | None = None
     presence_conflict: bool = False
+    # None means the ordinary decision also applies without a SAS address.
+    _without_address: Presence | None = field(default=None, repr=False, compare=False)
     device_names_source: str | None = None
     sas_address: str | None = None
     sas_address_source: str | None = None
@@ -887,38 +884,24 @@ def _apply_ses_presence_evidence(
     source: str | None,
     *,
     conflict: bool = False,
+    without_address: Presence | None = None,
 ) -> None:
-    if present is None:
-        return
-    existing_strength = _ses_evidence_strength(slot.presence_source)
-    incoming_strength = _ses_evidence_strength(source)
-    if slot.present is None or incoming_strength > existing_strength:
-        slot.present = present
-        slot.presence_source = source
-        slot.presence_conflict = conflict
-        if not present and incoming_strength > _ses_evidence_strength(slot.device_names_source):
-            slot.device_names = []
-            slot._device_name_keys.clear()
-            slot._device_name_index_ready = True
-            slot.device_names_source = None
-        return
-    if incoming_strength < existing_strength:
-        return
-    if slot.present is not present:
-        slot.present = bool(slot.present or present)
-        slot.presence_conflict = True
-    slot.presence_conflict = slot.presence_conflict or conflict
-    slot.presence_source = slot.presence_source or source
+    current = (slot.present, slot.presence_source, slot.presence_conflict)
+    incoming = (present, source, conflict)
+    if slot._without_address is not None or without_address is not None:
+        slot._without_address = reduce_presence(slot._without_address or current, without_address or incoming)
+    slot.present, slot.presence_source, slot.presence_conflict = reduce_presence(current, incoming)
+    if slot.present is False and _ses_evidence_strength(slot.presence_source) > _ses_evidence_strength(slot.device_names_source):
+        _replace_ses_device_names(slot, [])
+        slot.device_names_source = None
 
 
 def _apply_resolved_ses_descriptor_presence(
-    slot: SESMapSlot | None,
-    evidence: list[bool],
-    source: str,
+    slot: SESMapSlot | None, evidence: DescriptorPresence, source: str,
 ) -> None:
-    if slot is None or not evidence:
-        return
-    _apply_ses_presence_evidence(slot, any(evidence), source)
+    if slot is not None and evidence.present is not None:
+        independent = (evidence.without_address, source if evidence.without_address is not None else None, False)
+        _apply_ses_presence_evidence(slot, evidence.present, source, without_address=independent)
 
 
 def _apply_ses_device_name_evidence(
@@ -977,7 +960,7 @@ def _apply_ses_sas_address_evidence(
     slot.sas_address_source = slot.sas_address_source or source
 
 
-def _merge_ses_slot_evidence(existing: SESMapSlot, slot: SESMapSlot) -> None:
+def _merge_ses_slot_evidence(existing: SESMapSlot, slot: SESMapSlot, target_indexes: dict | None = None) -> None:
     source_strength = {
         None: 0,
         "ses_element_id_fallback": 1,
@@ -1000,10 +983,6 @@ def _merge_ses_slot_evidence(existing: SESMapSlot, slot: SESMapSlot) -> None:
             existing.element_id = slot.element_id
             existing.ses_device = slot.ses_device
             existing.ses_device_unreported = slot.ses_device_unreported
-        existing.control_targets = _merge_control_targets(
-            slot.control_targets,
-            existing.control_targets,
-        )
     else:
         if incoming_strength == existing_strength:
             existing.slot_number_warning = (
@@ -1017,16 +996,26 @@ def _merge_ses_slot_evidence(existing: SESMapSlot, slot: SESMapSlot) -> None:
             existing.slot_number_degraded = (
                 existing.slot_number_degraded or slot.slot_number_degraded
             )
-        existing.control_targets = _merge_control_targets(
-            existing.control_targets,
-            slot.control_targets,
-        )
+
+    # The accumulator lives only for this fold. A stronger coordinate moves
+    # its targets to the front; each bay can increase rank only three times.
+    stronger = incoming_strength > existing_strength
+    if target_indexes is None or stronger or id(existing) not in target_indexes:
+        targets = (slot.control_targets + existing.control_targets if stronger
+                   else existing.control_targets + slot.control_targets)
+        by_pair = {}
+        existing.control_targets = _add_control_targets([], by_pair, targets)
+        if target_indexes is not None:
+            target_indexes[id(existing)] = by_pair
+    else:
+        _add_control_targets(existing.control_targets, target_indexes[id(existing)], slot.control_targets)
 
     _apply_ses_presence_evidence(
         existing,
         slot.present,
         slot.presence_source,
         conflict=slot.presence_conflict,
+        without_address=slot._without_address,
     )
     _apply_ses_device_name_evidence(
         existing,
@@ -1098,6 +1087,7 @@ def _ensure_unmapped_slot_index(enclosure: SESMapEnclosure) -> None:
 def _record_unmapped_ses_slot(
     enclosure: SESMapEnclosure,
     slot: SESMapSlot,
+    target_indexes: dict | None = None,
 ) -> SESMapSlot:
     key = _unmapped_slot_key(enclosure, slot)
     if key is None:
@@ -1109,7 +1099,7 @@ def _record_unmapped_ses_slot(
         enclosure._unmapped_slot_index[key] = slot
         return slot
     if existing is not slot:
-        _merge_ses_slot_evidence(existing, slot)
+        _merge_ses_slot_evidence(existing, slot, target_indexes)
     return existing
 
 
@@ -1416,7 +1406,7 @@ def parse_sesutil_map(output: str) -> list[SESMapEnclosure]:
     current_slot: SESMapSlot | None = None
     current_element_type: str | None = None
     in_extra_status = False
-    descriptor_presence_evidence: list[bool] = []
+    descriptor_presence_evidence = DescriptorPresence()
 
     for raw_line in output.splitlines():
         line = raw_line.rstrip()
@@ -1435,7 +1425,7 @@ def parse_sesutil_map(output: str) -> list[SESMapEnclosure]:
             enclosures.append(current_enclosure)
             current_slot = None
             in_extra_status = False
-            descriptor_presence_evidence = []
+            descriptor_presence_evidence = DescriptorPresence()
             continue
 
         if current_enclosure is None:
@@ -1459,7 +1449,7 @@ def parse_sesutil_map(output: str) -> list[SESMapEnclosure]:
             current_slot = None
             current_element_type = element_match.group("type")
             in_extra_status = False
-            descriptor_presence_evidence = []
+            descriptor_presence_evidence = DescriptorPresence()
             if _is_ses_device_slot_type(element_match.group("type")):
                 current_slot = SESMapSlot(
                     slot_number=-1,
@@ -1669,7 +1659,7 @@ def parse_sg_ses_aes(output: str, command: str | None = None) -> SESMapEnclosure
     in_array_slots = False
     descriptor_count = 0
     device_slot_evidence: list[SESMapSlot] = []
-    descriptor_presence_evidence: list[bool] = []
+    descriptor_presence_evidence = DescriptorPresence()
     invalid_descriptor_evidence: list[SESMapSlot] = []
 
     for raw_line in output.splitlines():
@@ -1693,7 +1683,7 @@ def parse_sg_ses_aes(output: str, command: str | None = None) -> SESMapEnclosure
             element_type = stripped.split(":", 1)[1].split(",", 1)[0]
             in_array_slots = _is_ses_device_slot_type(element_type)
             current_slot = None
-            descriptor_presence_evidence = []
+            descriptor_presence_evidence = DescriptorPresence()
             continue
 
         if not in_array_slots:
@@ -1714,7 +1704,7 @@ def parse_sg_ses_aes(output: str, command: str | None = None) -> SESMapEnclosure
             if descriptor_count > MAX_SES_AES_DESCRIPTORS:
                 return SESPageRefusal("aes", "elements", descriptor_count, MAX_SES_AES_DESCRIPTORS, ses_device)
             _record_sg_ses_aes_fallback_slot(enclosure, current_slot)
-            descriptor_presence_evidence = []
+            descriptor_presence_evidence = DescriptorPresence()
             raw_element_id = int(element_match.group("element"))
             eiioe = int(element_match.group("eiioe") or 0)
             element_id = raw_element_id - 1 if eiioe == 1 else raw_element_id
@@ -1745,7 +1735,7 @@ def parse_sg_ses_aes(output: str, command: str | None = None) -> SESMapEnclosure
                 descriptor_presence_evidence,
                 "sg_ses_aes",
             )
-            descriptor_presence_evidence = []
+            descriptor_presence_evidence = DescriptorPresence()
             invalid_descriptor_evidence.append(current_slot)
             current_slot = None
             continue
@@ -1795,7 +1785,7 @@ def parse_sg_ses_aes(output: str, command: str | None = None) -> SESMapEnclosure
             if sas_address:
                 incoming_present = sas_address != "0"
                 _apply_ses_sas_address_evidence(current_slot, sas_address, "sg_ses_aes")
-                descriptor_presence_evidence.append(incoming_present)
+                descriptor_presence_evidence.append_address(incoming_present)
             continue
 
     _apply_resolved_ses_descriptor_presence(
@@ -2015,7 +2005,7 @@ def parse_sg_ses_join_filter(output: str, command: str | None = None) -> SESMapE
     current_slot: SESMapSlot | None = None
     descriptor_slot_number: int | None = None
     device_slot_evidence: list[SESMapSlot] = []
-    descriptor_presence_evidence: list[bool] = []
+    descriptor_presence_evidence = DescriptorPresence()
 
     for raw_line in output.splitlines():
         stripped = raw_line.strip()
@@ -2043,7 +2033,7 @@ def parse_sg_ses_join_filter(output: str, command: str | None = None) -> SESMapE
                 )
             current_slot = None
             descriptor_slot_number = None
-            descriptor_presence_evidence = []
+            descriptor_presence_evidence = DescriptorPresence()
             header_descriptor, _subenclosure, header_element, header_type = element_header_match
             element_type = normalize_text(header_type) or ""
             if not _is_ses_device_slot_type(element_type):
@@ -2111,7 +2101,7 @@ def parse_sg_ses_join_filter(output: str, command: str | None = None) -> SESMapE
             sas_address = normalize_hex_identifier(stripped.split(":", 1)[1])
             _apply_ses_sas_address_evidence(current_slot, sas_address, "sg_ses_join")
             if sas_address:
-                descriptor_presence_evidence.append(sas_address != "0")
+                descriptor_presence_evidence.append_address(sas_address != "0")
             continue
 
     _apply_resolved_ses_descriptor_presence(
@@ -2382,21 +2372,18 @@ def _ses_enclosures_share_identity(first: SESMapEnclosure, second: SESMapEnclosu
         return first.enclosure_id == second.enclosure_id
     if first.ssh_host == second.ssh_host:
         return bool(first.ses_device and first.ses_device == second.ses_device)
-    # Unkeyed redundant paths need disk and attached-enclosure evidence.
-    # Host-local names and sg basenames are never cross-host identity proof.
-    # A zero or missing address, in any spelling, is absence rather than
-    # identity, and a bay the enclosure reports empty is no anchor (#1217).
-    def bay_identities(enclosure):
-        bays = [(slot, normalize_hex_identifier(slot.sas_address),
-                 normalize_hex_identifier(slot.attached_sas_address))
-                for slot in enclosure.slots.values()]
-        addresses = Counter(address for _slot, address, _attached in bays if address not in {None, "0"})
-        return {(slot.slot_number, address, attached)
-                for slot, address, attached in bays
-                if address not in {None, "0"} and addresses[address] == 1
-                and attached not in {None, "0"} and slot.present is not False
-                and not slot.sas_address_conflict and not slot.sas_address_degraded}
-    return bool(bay_identities(first) & bay_identities(second))
+    return not _bay_identities(first).isdisjoint(_bay_identities(second))
+
+
+def _bay_identities(enclosure: SESMapEnclosure) -> set[tuple[int, str, str]]:
+    # A zero, repeated or degraded address, or an explicitly empty bay, is
+    # not an identity anchor. Host-local names never qualify across hosts.
+    bays = [(slot, normalize_hex_identifier(slot.sas_address), normalize_hex_identifier(slot.attached_sas_address))
+            for slot in enclosure.slots.values()]
+    counts = Counter(address for _, address, _ in bays)
+    return {(slot.slot_number, address, attached) for slot, address, attached in bays
+            if address and address != "0" and counts[address] == 1 and attached and attached != "0"
+            and slot.present is not False and not slot.sas_address_conflict and not slot.sas_address_degraded}
 
 
 def _tag_control_targets_with_reported_shelf(enclosure: SESMapEnclosure) -> None:
@@ -2426,12 +2413,12 @@ def _merge_ses_enclosures(enclosures: list[SESMapEnclosure]) -> list[SESMapEnclo
     for enclosure in enclosures:
         _tag_control_targets_with_reported_shelf(enclosure)
     merged: dict[str, SESMapEnclosure] = {}
-    identity_enclosures: dict[str, SESMapEnclosure] = {}
+    shelf_index = ShelfIdentityIndex()
+    device_sets: dict[str, set[str]] = {}
+    target_indexes: dict = {}
     slot_evidence: dict[str, list[tuple[SESMapSlot, str | None]]] = {}
     enclosure_ids: dict[str, str] = {}
     ses_device_keys: dict[tuple[str | None, str], str] = {}
-    # Identity candidates by host, with their order (#1216).
-    host_candidate_keys: dict[str | None, list[str]] = {}
     candidate_positions: dict[str, int] = {}
 
     for enclosure in enclosures:
@@ -2443,21 +2430,9 @@ def _merge_ses_enclosures(enclosures: list[SESMapEnclosure]) -> list[SESMapEnclo
                 and enclosure.enclosure_id != merged[key].enclosure_id
             ):
                 key = None
+        anchors = _bay_identities(enclosure) if key is None else ()
         if key is None and enclosure.ssh_host:
-            # Only a candidate on another host can match: on this host it would
-            # share the ID or be the device's first record, both looked up above.
-            matches = [
-                match
-                for candidate_host, candidate_keys in host_candidate_keys.items()
-                if candidate_host != enclosure.ssh_host
-                for match in [next((candidate_key for candidate_key in candidate_keys
-                                    if not (enclosure.enclosure_id and merged[candidate_key].enclosure_id
-                                            and enclosure.enclosure_id != merged[candidate_key].enclosure_id)
-                                    if _ses_enclosures_share_identity(identity_enclosures[candidate_key], enclosure)),
-                                   None)]
-                if match is not None
-            ]
-            key = min(matches, key=candidate_positions.__getitem__, default=None)
+            key = shelf_index.earliest(enclosure.ssh_host, enclosure.enclosure_id, anchors)
         if key is None:
             key = enclosure.enclosure_id or enclosure.ses_device or enclosure.enclosure_name or f"unknown-{len(merged)}"
             if key in merged:
@@ -2479,17 +2454,17 @@ def _merge_ses_enclosures(enclosures: list[SESMapEnclosure]) -> list[SESMapEnclo
                 slots={},
             )
             slot_evidence[key] = []
-            identity_enclosures[key] = enclosure
-            candidate_positions[key] = len(candidate_positions)
-            host_candidate_keys.setdefault(enclosure.ssh_host, []).append(key)
+            device_sets[key] = set(ses_devices)
+            candidate_positions[key] = shelf_index.add(key, enclosure.ssh_host, enclosure.enclosure_id, anchors)
         target = merged[key]
         target.enclosure_id = target.enclosure_id or enclosure.enclosure_id
         target.enclosure_name = target.enclosure_name or enclosure.enclosure_name
         target.ses_device = target.ses_device or enclosure.ses_device
         _bind_ses_slot_paths(enclosure, target)
         for ses_device in [*enclosure.ses_devices, enclosure.ses_device]:
-            if ses_device and ses_device not in target.ses_devices:
+            if ses_device and ses_device not in device_sets[key]:
                 target.ses_devices.append(ses_device)
+                device_sets[key].add(ses_device)
         for ses_device, count in enclosure.unplaced_sysfs_bindings_by_ses_device.items():
             target.unplaced_sysfs_bindings_by_ses_device[ses_device] = (
                 target.unplaced_sysfs_bindings_by_ses_device.get(ses_device, 0) + count
@@ -2501,12 +2476,13 @@ def _merge_ses_enclosures(enclosures: list[SESMapEnclosure]) -> list[SESMapEnclo
         target.slot_layout = target.slot_layout or enclosure.slot_layout
         if target.enclosure_id:
             enclosure_ids.setdefault(target.enclosure_id, key)
+            shelf_index.identified.add(candidate_positions[key])
         if enclosure.ses_device:
             ses_device_keys.setdefault((enclosure.ssh_host, enclosure.ses_device), key)
         slot_evidence[key].extend((slot, enclosure.ssh_host) for slot in enclosure.slots.values())
 
         for slot in enclosure.unmapped_slots:
-            _record_unmapped_ses_slot(target, slot)
+            _record_unmapped_ses_slot(target, slot, target_indexes)
 
     for key, target in merged.items():
         slots_by_element: list[SESMapSlot] = []
@@ -2523,7 +2499,7 @@ def _merge_ses_enclosures(enclosures: list[SESMapEnclosure]) -> list[SESMapEnclo
                     element_positions[identity] = len(slots_by_element)
                 slots_by_element.append(slot)
                 continue
-            _merge_ses_slot_evidence(slots_by_element[element_positions[identity]], slot)
+            _merge_ses_slot_evidence(slots_by_element[element_positions[identity]], slot, target_indexes)
 
         for slot in slots_by_element:
             existing = target.slots.get(slot.slot_number)
@@ -2531,7 +2507,7 @@ def _merge_ses_enclosures(enclosures: list[SESMapEnclosure]) -> list[SESMapEnclo
                 target.slots[slot.slot_number] = slot
                 continue
             # Independent SES paths can expose the same physical bay.
-            _merge_ses_slot_evidence(existing, slot)
+            _merge_ses_slot_evidence(existing, slot, target_indexes)
 
     return list(merged.values())
 
@@ -2660,23 +2636,13 @@ def _flag_degraded_ses_sas_addresses(enclosure: SESMapEnclosure) -> None:
     for slot in all_slots:
         if slot.sas_address in shared_addresses:
             slot.sas_address_degraded = True
-            slot.present = _degraded_slot_presence(slot)
+            slot.present, slot.presence_source, slot.presence_conflict = _degraded_slot_presence(slot)
 
 
-def _degraded_slot_presence(slot: SESMapSlot) -> bool | None:
-    type_text = (slot.sas_device_type or "").lower()
-    status_text = (slot.status or "").lower()
-    if "no sas device attached" in type_text:
-        return False
-    if any(token in status_text for token in ("not installed", "absent", "empty")):
-        return False
-    if slot.device_names:
-        return True
-    if "end device" in type_text:
-        return True
-    if status_text.startswith("ok") or "installed" in status_text or "ready" in status_text:
-        return True
-    return None
+def _degraded_slot_presence(slot: SESMapSlot) -> Presence:
+    # The reduced non-address observations contain their original sources,
+    # including sysfs names and the EC status displaced by an AES address.
+    return slot._without_address or (slot.present, slot.presence_source, slot.presence_conflict)
 
 
 def _enclosure_sort_key(item: SESMapEnclosure) -> tuple[int, str, str, str, str, str]:
@@ -2860,30 +2826,18 @@ def _merge_candidate_presence(
     if not isinstance(incoming_present, bool):
         return
     incoming_source = normalize_text(incoming.get("presence_source"))
-    incoming_strength = _ses_evidence_strength(incoming_source)
     existing_present = target.get("present")
-    existing_source = normalize_text(target.get("presence_source"))
-    existing_strength = _ses_evidence_strength(existing_source)
-    incoming_conflict = bool(incoming.get("presence_conflict"))
-    if not isinstance(existing_present, bool) or incoming_strength > existing_strength:
-        target["present"] = incoming_present
-        target["presence_source"] = incoming_source
-        target["presence_conflict"] = incoming_conflict
-        if not incoming_present and incoming_strength > _ses_evidence_strength(
-            normalize_text(target.get("device_names_source"))
-        ):
-            target["device_names"] = []
-            target["device_names_source"] = None
-            target["device_hint"] = None
-        return
-    if incoming_strength < existing_strength:
-        return
-    if existing_present is not incoming_present:
-        target["present"] = bool(existing_present or incoming_present)
-        target["presence_conflict"] = True
-    else:
-        target["presence_conflict"] = bool(target.get("presence_conflict")) or incoming_conflict
-    target["presence_source"] = existing_source or incoming_source
+    target["present"], target["presence_source"], target["presence_conflict"] = reduce_presence(
+        (existing_present if isinstance(existing_present, bool) else None,
+         normalize_text(target.get("presence_source")), bool(target.get("presence_conflict"))),
+        (incoming_present, incoming_source, bool(incoming.get("presence_conflict"))),
+    )
+    if target["present"] is False and _ses_evidence_strength(target["presence_source"]) > _ses_evidence_strength(
+        normalize_text(target.get("device_names_source"))
+    ):
+        target["device_names"] = []
+        target["device_names_source"] = None
+        target["device_hint"] = None
 
 
 def _merge_candidate_device_names(
