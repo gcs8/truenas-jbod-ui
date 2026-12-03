@@ -751,6 +751,10 @@ class MappingImportRouteTests(unittest.TestCase):
                     enclosure_id=None,
                 )
                 responses.append(json.loads(response.body))
+                if action == LedAction.identify:
+                    # IDENTIFY invalidates this cache; matching cleanup must use
+                    # the gate's active generation and retained LED target.
+                    service.peek_cached_snapshot.return_value = None
             return responses[0], responses[1]
 
         with (

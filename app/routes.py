@@ -402,6 +402,14 @@ class _LedLeaseGenerationGate:
     def _generation_floor_blocks(self, key: tuple[str, str | None, int]) -> bool:
         return self._retired_generation_floor_all or key in self._retired_generation_floor
 
+    def matches_active_generation(
+        self,
+        key: tuple[str, str | None, int],
+        generation: UUID,
+    ) -> bool:
+        target = self._targets.get(key)
+        return target is not None and target["current"] == str(generation)
+
     def _expire_issued(self, target: dict[str, Any], *, now: float) -> None:
         if (
             target["current"] is not None
@@ -1020,8 +1028,23 @@ def build_router() -> APIRouter:
             raise led_lease_generations._refusal(
                 "Issuing a locate-light lease requires a generation."
             )
+        lease_key = (service.system.id, enclosure_id, slot)
         if generation_bound:
-            require_canonical_led_target(service, slot, enclosure_id)
+            try:
+                require_canonical_led_target(service, slot, enclosure_id)
+            except HTTPException:
+                # ISSUE validated this exact target before the generation became
+                # active. IDENTIFY invalidates the snapshot, so matching CLEAR
+                # may need the retained LED target before refresh republishes it.
+                if not (
+                    payload.action == LedAction.clear
+                    and lease_generation is not None
+                    and led_lease_generations.matches_active_generation(
+                        lease_key,
+                        lease_generation,
+                    )
+                ):
+                    raise
         add_perf_metadata(system_id=service.system.id, platform=service.system.truenas.platform, slot=slot, enclosure_id=enclosure_id)
 
         async def apply_led_action() -> dict[str, Any]:
@@ -1032,7 +1055,6 @@ def build_router() -> APIRouter:
                 invalidate_snapshot=False,
             )
 
-        lease_key = (service.system.id, enclosure_id, slot)
         caller = request.client.host if request.client else ""
         if payload.action == LedAction.issue:
             assert lease_generation is not None  # Refused above before target admission.
