@@ -26,7 +26,13 @@
     el('apiUserRow').hidden = o.platform !== 'quantastor'; el('keyRow').hidden = only;
     el('keyLabel').textContent = o.platform === 'quantastor' ? "What's the API account password?" : "What's its API key?";
     el('sshRow').hidden = only; el('sshUserRow').hidden = !(only || o.ssh);
-    el('profileRow').hidden = !only; el('caRow').hidden = only; el('loginFields').hidden = !o.basic;
+    el('firstHelp').hidden = o.trust !== 'first';
+    el('trustRow').hidden = only; el('profileRow').hidden = !only; el('caRow').hidden = only || o.trust !== 'file';
+    el('accessControls').hidden = !(o.access === 'lan' || o.admin || o.basic || el('advanced').open);
+    el('accessWarning').hidden = o.access !== 'lan'; el('loginFields').hidden = !o.basic;
+    el('updateHelp').textContent = o.updates === 'latest' ? 'Any pull can change the version without review.' : 'Staying on this release keeps the exact image shown above.';
+    el('updates').setAttribute('aria-describedby','updateHelp');
+    el('bind').value = o.access === 'lan' ? m.defaults.APP_BIND_ADDRESS : m.defaults.HISTORY_BIND_ADDRESS;
     el('preview').hidden = true; el('previews').replaceChildren();
   }
   function clearError() {
@@ -94,7 +100,12 @@
     } catch (err) { showError(err); } finally { el('download').disabled = false; }
   }
   form.addEventListener('submit', e => { e.preventDefault(); act(true); });
-  form.addEventListener('input', () => { clearError(); sync(); });
+  form.addEventListener('input', e => {
+    if ((e.target === el('access') && el('access').value === 'lan') || (e.target === el('admin') && el('admin').checked)) el('basic').checked = true;
+    if (e.target === el('trust') && el('trust').value === 'file') el('advanced').open = true;
+    clearError(); sync();
+  });
+  el('advanced').addEventListener('toggle', () => { el('accessControls').hidden = !(read().access === 'lan' || read().admin || read().basic || el('advanced').open); });
   el('platform').addEventListener('change', () => {
     // A credential given for one kind of box must not silently become another platform's password.
     for (const id of ['key','apiUser','sshUser','profile']) el(id).value = '';

@@ -1168,6 +1168,8 @@ jobs:
 
       - name: Load every setup package with the target release and Docker Compose
         if: matrix.leg == '3'
+        env:
+          SETUP_INSTALLER_TEST_HOST: ${{ runner.environment }}
         run: |
           python scripts/build_setup_builder.py --test-release
           python scripts/build_setup_builder.py --manifest > "$RUNNER_TEMP/setup-contract.json"

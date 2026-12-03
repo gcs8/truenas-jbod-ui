@@ -16,7 +16,7 @@ test('install the downloaded package on a scratch host', {skip: !process.env.SET
   t.after(() => fs.rmSync(tmp, {recursive:true, force:true}));
   const pkg = path.join(tmp, 'package'), bin = path.join(tmp, 'bin'), log = path.join(tmp, 'calls');
   fs.mkdirSync(pkg,{mode:0o700}); fs.mkdirSync(bin); fs.writeFileSync(log,'');
-  const opts = {...defaults(m), host:'nas.example.test', key:'synthetic-fixture-only'};
+  const opts = {...defaults(m), host:'nas.example.test', trust:'system', key:'synthetic-fixture-only'};
   const {files,instructions} = build(m, opts, 'test-only');
   assert.ok(files['install.sh'], 'the ZIP must ship its installer');
   assert.equal(instructions.length,4); assert.equal(instructions[2],'./install.sh');
@@ -55,7 +55,7 @@ test('advanced package asks only for missing human inputs and keeps the recovery
     const pkg = path.join(tmp,'package'), bin = path.join(tmp,'bin');
     fs.mkdirSync(pkg,{mode:0o700}); fs.mkdirSync(bin);
     const realOwnership = process.env.SETUP_INSTALLER_VERIFY_OWNERSHIP === '1';
-    if (realOwnership) assert.equal(process.env.RUNNER_ENVIRONMENT,'github-hosted','native ownership test is hosted-runner only');
+    if (realOwnership) assert.equal(process.env.SETUP_INSTALLER_TEST_HOST,'github-hosted','native ownership test is hosted-runner only');
     t.after(() => {
       // On a disposable hosted runner only, return our fixed fixture directories for teardown.
       if (realOwnership) for (const name of ['config/backup-secrets','backups','backup-api','backup-journal','backup-status']) {
@@ -65,8 +65,9 @@ test('advanced package asks only for missing human inputs and keeps the recovery
       fs.rmSync(tmp,{recursive:true,force:true});
     });
     fs.writeFileSync(path.join(bin,'docker'), `#!/bin/bash\nprintf '%s\\n' "$*" >> '${tmp}/calls'\n`,{mode:0o700});
+    fs.writeFileSync(path.join(bin,'ip'), `#!/bin/sh\nprintf '%s\\n' '[{"prefsrc":"192.0.2.25"}]'\n`, {mode:0o700});
     if (!realOwnership) fs.writeFileSync(path.join(bin,'sudo'), `#!/usr/bin/python3\nimport os,stat,sys\nassert sys.argv[1:6]==['--','/usr/bin/python3','-I','-S','-c']\nassert os.stat('.').st_ino == int(sys.argv[-1]) and sys.argv[-3]=='10001'\n`,{mode:0o700});
-    const opts = {...defaults(m), host:'nas.example.test', key:'synthetic-only', ssh:true, sshUser:'reader', ca:true, backup:true};
+    const opts = {...defaults(m), host:'nas.example.test', key:'synthetic-only', ssh:true, sshUser:'reader', trust:'file', backup:true, access:'lan', basic:true, login:'reader', password:'synthetic-only'};
     const {files, instructions} = build(m, opts, 'synthetic-token'); assert.equal(instructions.length,6);
     fs.writeFileSync(path.join(tmp,'setup.zip'),zip(await seal(files,m)));
     execFileSync('unzip',['-q','../setup.zip'],{cwd:pkg});
@@ -79,6 +80,8 @@ test('advanced package asks only for missing human inputs and keeps the recovery
     execFileSync('/usr/bin/python3',['-I',tty,'2'],{cwd:pkg,env,timeout:30000});
     execFileSync('/usr/bin/python3',['-I',tty,'0'],{cwd:pkg,env,timeout:30000});
     const runtime=path.join(pkg,'installation');
+    assert.match(fs.readFileSync(path.join(runtime,'.env'),'utf8'), /^APP_PUBLIC_ORIGIN=http:\/\/192\.0\.2\.25:8080$/m);
+    assert.match(fs.readFileSync(path.join(runtime,'config/config.yaml'),'utf8'), /public_origin: "http:\/\/192\.0\.2\.25:8080"/);
     if (realOwnership) {
       for (const [name,mode,gid] of [['backups',0o700,0],['config/backup-secrets',0o700,0],
         ['backup-status',0o2750,10001],['backup-api',0o2770,10001],['backup-journal',0o2770,10001]]) {

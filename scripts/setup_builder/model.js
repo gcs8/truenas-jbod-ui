@@ -13,8 +13,8 @@ const SetupPackage = (() => {
   function defaults(m) {
     const d = m.defaults;
     return {platform:m.platformDefault, host:'', key:'', apiUser:'', history:false, admin:false, backup:false,
-      bind:d.HISTORY_BIND_ADDRESS, uid:d.APP_UID, gid:d.APP_GID, basic:false, login:'', password:'', origin:'',
-      ca:false, ssh:false, sshUser:'', profile:'', data:'./data'};
+      updates:'release', access:'local', uid:d.APP_UID, gid:d.APP_GID, basic:false, login:'operator', password:'', origin:'',
+      trust:'first', ssh:false, sshUser:'', profile:'', data:'./data'};
   }
   function validate(m, o) {
     if (!m.platforms.includes(o.platform)) invalid('platform', 'Choose a storage system from the list.');
@@ -24,12 +24,11 @@ const SetupPackage = (() => {
     if (o.platform === 'quantastor' && !name.test(o.apiUser)) invalid('apiUser', 'Enter the name of your storage API account.');
     if (ssh && !name.test(o.sshUser)) invalid('sshUser', 'Enter the read-only SSH account name.');
     if (o.profile && (!sshOnly(o.platform) || !(Object.hasOwn(m.profiles, o.profile)))) invalid('profile', 'Choose a listed chassis for this SSH system.');
-    if (!/^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$/.test(o.bind) || o.bind.split('.').some(n => +n > 255) || o.bind === '0.0.0.0')
-      invalid('bind', 'Enter one IPv4 address on the Docker host, not all interfaces.');
-    const local = o.bind.startsWith('127.');
-    if (!local && !o.basic) invalid('basic', 'Turn on a UI login before allowing other computers to connect.');
+    if (!['release', 'latest'].includes(o.updates)) invalid('updates', 'Choose a release update policy.');
+    if (!['local','lan'].includes(o.access)) invalid('access', 'Choose who can see the app.');
+    if (!['first','file','system'].includes(o.trust)) invalid('trust', 'Choose how to check the storage certificate.');
+    if ((o.access === 'lan' || o.admin) && !o.basic) invalid('basic', 'Turn on the password for network access or the maintenance UI.');
     if (o.basic && !name.test(o.login)) invalid('login', 'Enter a UI login name using letters, numbers, dots, dashes or underscores.');
-    if (!local && !o.origin) invalid('origin', 'Enter the HTTPS browser address of your reverse proxy.');
     if (o.origin) {
       let origin;
       try { origin = address(o.origin); } catch { /* report this field rather than the appliance */ }
@@ -55,16 +54,19 @@ const SetupPackage = (() => {
     const chosen = ['enclosure-ui', ...(o.history ? ['enclosure-history'] : []), ...(o.admin ? ['enclosure-admin'] : []),
       ...(o.backup ? ['enclosure-backup-scheduler'] : [])];
     const services = Object.fromEntries(chosen.map(n => [n, structuredClone(m.compose.services[n])]));
-    const compose = {services}, env = {};
+    const image = o.updates === 'latest' ? m.image.split('@')[0] + ':latest' : m.image;
+    const compose = {services}, env = {JBOD_UI_IMAGE:image};
     if (o.admin) compose.volumes = m.compose.volumes;
     for (const s of Object.values(services)) {
-      s.image = m.image;
+      s.image = image;
       s.volumes = s.volumes.map(v => v.replace(/^\.\/data:/, o.data + ':'));
     }
     const profiles = chosen.flatMap(n => services[n].profiles || []);
-    Object.assign(env, {COMPOSE_PROFILES:profiles.join(','), APP_BIND_ADDRESS:o.bind, APP_UID:o.uid, APP_GID:o.gid,
-      ADMIN_BIND_ADDRESS:m.defaults.HISTORY_BIND_ADDRESS, HISTORY_BIND_ADDRESS:m.defaults.HISTORY_BIND_ADDRESS});
-    const uiUrl = o.origin || `http://${o.bind}:${m.defaults.APP_PORT}`;
+    const lan = o.access === 'lan', bind = lan ? m.defaults.APP_BIND_ADDRESS : m.defaults.HISTORY_BIND_ADDRESS;
+    const browserHost = lan ? 'docker-host.invalid' : bind;
+    Object.assign(env, {COMPOSE_PROFILES:profiles.join(','), APP_BIND_ADDRESS:bind, APP_UID:o.uid, APP_GID:o.gid,
+      ADMIN_BIND_ADDRESS:bind, HISTORY_BIND_ADDRESS:m.defaults.HISTORY_BIND_ADDRESS, ADMIN_ALLOWED_HOSTS:browserHost});
+    const uiUrl = o.origin || `http://${browserHost}:${m.defaults.APP_PORT}`;
     env.APP_PUBLIC_ORIGIN = uiUrl;
     function secret(name, value) {
       const overlay = m.secretOverlay, spec = overlay.secrets[name];
@@ -79,7 +81,7 @@ const SetupPackage = (() => {
       const file = spec.file.replace(/^\.\//, '');
       if (value) files[file] = value; else pending.push(file);
     }
-    const config = {};
+    const config = {app:{public_origin:uiUrl}};
     function setting(variable, value) {
       const [section, field] = m.fields[variable]; (config[section] ||= {})[field] = value;
     }
@@ -87,7 +89,12 @@ const SetupPackage = (() => {
     if (!sshOnly(o.platform)) {
       if (o.platform === 'quantastor') { setting('TRUENAS_API_USER', o.apiUser); secret('truenas_api_password', o.key); }
       else secret('truenas_api_key', o.key);
-      if (o.ca) { setting('TRUENAS_TLS_CA_BUNDLE_PATH', '/app/config/storage-ca.pem'); prep.push('Copy your trusted CA certificate to config/storage-ca.pem.'); }
+      env.TRUENAS_VERIFY_SSL = 'true';
+      if (o.trust !== 'system') {
+        env.TRUENAS_TLS_CA_BUNDLE_PATH = '/app/config/storage-ca.pem';
+        setting('TRUENAS_TLS_CA_BUNDLE_PATH', env.TRUENAS_TLS_CA_BUNDLE_PATH);
+        prep.push(o.trust === 'file' ? 'Copy your trusted certificate authority file to config/storage-ca.pem.' : 'Before a manual startup, place the independently verified storage certificate in config/storage-ca.pem. The installer does this interactively.');
+      }
     }
     if (o.ssh || sshOnly(o.platform)) {
       const explicitPort = /:(\d+)\/?$/.exec(o.host.trim());
@@ -102,7 +109,7 @@ const SetupPackage = (() => {
       }
     }
     if (o.basic) { env.ADMIN_AUTH_MODE = 'basic'; env.ADMIN_AUTH_USERNAME = o.login; secret('admin_auth_password', o.password); }
-    if (o.admin) env.ADMIN_PUBLIC_ORIGIN = `http://${env.ADMIN_BIND_ADDRESS}:${m.defaults.ADMIN_PORT}`;
+    if (o.admin) env.ADMIN_PUBLIC_ORIGIN = `http://${browserHost}:${m.defaults.ADMIN_PORT}`;
     if (o.history) {
       env.HISTORY_PUBLIC_ORIGIN = `http://${env.HISTORY_BIND_ADDRESS}:${m.defaults.HISTORY_PORT}`;
       env.HISTORY_REFRESH_AUTH_MODE = 'token'; secret('history_refresh_token', historyToken);
@@ -113,6 +120,7 @@ const SetupPackage = (() => {
       prep.push('Save a long backup passphrase separately. Without it, archives cannot be restored. Keep a separate copy of appliance credentials and SSH keys.');
       pending.push('config/backup-secrets/archive-passphrase');
     }
+    if (lan) prep.push('For a manual install, replace docker-host.invalid in .env and config/config.yaml with the Docker host LAN address before starting. Keep the login inside a trusted network or encrypted VPN.');
     const manual = [`These are alternative steps for a new install without the script. Do not run them on top of an installation. To use the installer on a remote Docker host, see the SSH tunnel tip below.`,
       'umask 077 && mkdir "$HOME/jbod-install" && cd "$HOME/jbod-install" && unzip "$HOME/setup.zip"',
       ...prep];
@@ -127,11 +135,11 @@ sudo install -d -o 0 -g ${o.gid} -m 2770 backup-journal backup-api &&
 sudo install -d -o 0 -g ${o.gid} -m 2750 backup-status`);
     manual.push('After the files above are in place, validate and start:', 'docker compose config --quiet',
       'docker compose pull && docker compose up -d', 'docker compose ps', `Open ${uiUrl} in your browser. Look for the selected system and its disks.`,
-      ...(o.bind.startsWith('127.') ? [`Using a remote Docker host? From your own computer, forward the UI port over SSH: ssh -N -L ${m.defaults.APP_PORT}:${o.bind}:${m.defaults.APP_PORT} USER@DOCKER-HOST. Replace USER and DOCKER-HOST with your Linux login and Docker host address, then open http://127.0.0.1:${m.defaults.APP_PORT}.`] : []),
-      ...(o.admin ? [`Admin opens at ${env.ADMIN_PUBLIC_ORIGIN} on the Docker host and stops after an hour. Remove admin from COMPOSE_PROFILES when you no longer need it.`] : []),
+      ...(!lan ? [`Using a remote Docker host? From your own computer, forward the UI port over SSH: ssh -N -L ${m.defaults.APP_PORT}:${bind}:${m.defaults.APP_PORT} USER@DOCKER-HOST. Replace USER and DOCKER-HOST with your Linux login and Docker host address, then open http://127.0.0.1:${m.defaults.APP_PORT}.`] : []),
+      ...(o.admin ? [`Admin opens at ${env.ADMIN_PUBLIC_ORIGIN} (use the Docker host address for LAN access) and stops after an hour. Remove admin from COMPOSE_PROFILES when you no longer need it.`] : []),
       ...(o.history ? ['Open History after the first collection to check for temperature samples.'] : []),
       'If disks are missing, check the storage address, credentials, and certificate trust. Keep the zip private; it is not encrypted.');
-    const needsSsh = o.ssh || sshOnly(o.platform), needsCa = o.ca && !sshOnly(o.platform);
+    const needsSsh = o.ssh || sshOnly(o.platform), needsCa = o.trust === 'file' && !sshOnly(o.platform);
     const instructions = [
       'Copy setup.zip to a private folder on your Linux Docker host, not the storage box. Start where there is no jbod-install folder.',
       'unzip setup.zip -d jbod-install && cd jbod-install',
@@ -142,14 +150,16 @@ sudo install -d -o 0 -g ${o.gid} -m 2750 backup-status`);
     ];
     Object.assign(files, m.installer);
     files['setup/options.json'] = JSON.stringify({url:uiUrl, gid:Number(o.gid), ssh:needsSsh, ca:needsCa,
-      backup:o.backup, secrets:Object.keys(compose.secrets || {}),
+      backup:o.backup, access:o.access, updates:o.updates, image, trust:sshOnly(o.platform) ? 'ssh' : o.trust, storage:host, secrets:Object.keys(compose.secrets || {}),
       mounts:[...new Set(Object.values(services).flatMap(s => s.volumes.filter(v => v.startsWith('./')).map(v => v.split(':')[0].slice(2))))]}, null, 2) + '\n';
     if (needsSsh) files['config/ssh/README.txt'] = `Place your read-only private key (${m.sshKey.split('/').pop()}, mode 0600) and verified known_hosts here before running install.sh. No hardware control commands.\n`;
     files['docker-compose.yml'] = yaml(compose) + '\n';
-    files['config/config.yaml'] = '# Credentials are mounted separately; do not paste them here.\n' + yaml(config) + '\n';
-    files['.env'] = '# Optional components. An empty list starts only the enclosure UI.\n' + Object.entries(env).map(([k,v]) => `${k}=${v}`).join('\n') + '\n';
+    const choices = `# Browser access: ${o.access}. Storage certificate: ${sshOnly(o.platform) ? 'SSH only' : o.trust}.\n`;
+    files['config/config.yaml'] = choices + '# Credentials are mounted separately; do not paste them here.\n' + yaml(config) + '\n';
+    files['.env'] = choices + '# Optional components. An empty list starts only the enclosure UI.\n' + Object.entries(env).map(([k,v]) => `${k}=${v}`).join('\n') + '\n';
     files['README.txt'] = `TrueNAS JBOD UI ${m.release} | Setup builder ${m.version}\n\n` + instructions.map((text,i) => `${i+1}. ${text}`).join('\n\n')
-      + '\n\nKeep the zip private. The installer needs Bash, Python 3, Docker Engine and Docker Compose with --wait on Linux. '
+      + `\n\nImage: ${image}\n${o.updates === 'latest' ? 'Any pull can change the version without review.' : 'Docker pulls the exact recorded release image.'}\n`
+      + '\nKeep the zip private. The installer needs Bash, Python 3, Docker Engine and Docker Compose with --wait on Linux. '
       + 'For backups it asks for a passphrase and sudo permission to set ownership. Do not run the installer itself with sudo. '
       + 'Rerun from this folder after an interruption. --force restores changed files only for this same package; it never adopts a different installation.\n'
       + '\nDoing it by hand / remote Docker host\n\n' + manual.join('\n\n') + '\n';

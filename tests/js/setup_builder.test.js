@@ -26,14 +26,14 @@ test('ZIP has private Unix entries and round-trips UTF-8 and empty files', () =>
   ].join('\n')], {input: bytes});
 });
 
-test('non-loopback publication requires both a login and an exact HTTPS browser origin', () => {
+test('network publication requires a login and any explicit proxy origin must be exact HTTPS', () => {
   const {defaults, validate} = require(source);
   const m = {platformDefault:'core', platforms:['core'], reserved:['./config'], secretBytes:64,
     defaults:{APP_UID:'10001', APP_GID:'10001', HISTORY_BIND_ADDRESS:'127.0.0.1'}};
   const o = {...defaults(m), host:'nas.example.test'};
   assert.equal(validate(m,o),'https://nas.example.test');
-  for (const [props, field] of [[{bind:'0.0.0.0'}, 'bind'], [{bind:'192.0.2.1'}, 'basic'],
-    [{basic:true, login:'reader', bind:'192.0.2.1'}, 'origin'], [{data:'./config'}, 'data'],
+  for (const [props, field] of [[{access:'invalid'}, 'access'], [{access:'lan'}, 'basic'],
+    [{basic:true, login:'reader', access:'lan', origin:'http://proxy.example.test'}, 'origin'], [{data:'./config'}, 'data'],
     [{data:'../old'}, 'data'], [{gid:'0'}, 'gid'], [{key:'x\ny'}, 'key']]) {
     assert.throws(() => validate(m,{...o,...props}), err => err.field === field);
   }

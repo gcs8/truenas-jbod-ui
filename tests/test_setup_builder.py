@@ -16,6 +16,16 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class SetupBuilderTests(unittest.TestCase):
+    def test_installer_confirms_the_exact_leaf(self):
+        helper = ROOT / 'scripts/setup_builder/storage_trust.py'
+        self.assertTrue(helper.is_file(), 'missing exact-leaf confirmation for the installer')
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('setup_builder_trust_test', ROOT / 'tests/setup_builder_tls.py')
+        assert spec and spec.loader
+        fixture = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fixture)
+        fixture.check_certificate_confirmation(self, helper)
+
     def test_release_package_matrix(self):
         script = ROOT / 'scripts/build_setup_builder.py'
         self.assertTrue(script.is_file(), 'missing release-aware setup generator')
@@ -25,6 +35,11 @@ class SetupBuilderTests(unittest.TestCase):
             supplied = os.environ.get('SETUP_BUILDER_MANIFEST')
             manifest = Path(supplied).read_bytes() if supplied else json.dumps(build_manifest(ROOT)).encode()
             model = json.loads(manifest)
+            # Independent release record: use the published multi-arch index, not an amd64 child or predecessor digest.
+            wrap = (ROOT / 'docs' / f"RELEASE_WRAP_{model['release'][1:]}.md").read_text()
+            line, = (line for line in wrap.splitlines() if line.startswith('| GHCR publish verification | yes |'))
+            self.assertRegex(model['image'], r'^ghcr\.io/gcs8/truenas-jbod-ui@sha256:[0-9a-f]{64}$')
+            self.assertIn(f"`{model['image']}`, revision `{model['releaseRevision']}`", line)
             cases = json.loads(subprocess.check_output(['node', 'tests/setup_builder_samples.js'],
                                                        input=manifest, cwd=ROOT))
             self.assertEqual({(r['platform'], r['mask']) for r in cases},
@@ -44,10 +59,14 @@ class SetupBuilderTests(unittest.TestCase):
         self.assertNotIn('example value', files['config/config.yaml'] + files['.env'] + files['README.txt'])
         env = dict(line.split('=', 1) for line in files['.env'].splitlines() if line and not line.startswith('#'))
         mask = row['mask']
+        expected_image = model['image'].partition('@')[0] + ':latest' if mask & 4 else model['image']
+        self.assertEqual(env['JBOD_UI_IMAGE'], expected_image)
+        self.assertEqual(env['APP_BIND_ADDRESS'], '0.0.0.0' if mask & 1 else '127.0.0.1')
+        self.assertEqual(env['ADMIN_BIND_ADDRESS'], env['APP_BIND_ADDRESS'])
         expected = {'enclosure-ui'} | {f'enclosure-{p}' for i, p in enumerate(('history','admin','backup-scheduler')) if mask & (1 << i)}
         self.assertEqual(set(compose['services']), expected)
         for svc in compose['services'].values():
-            self.assertEqual(svc['image'], model['image'])
+            self.assertEqual(svc['image'], expected_image)
         ui = compose['services']['enclosure-ui']
         active = None
         if os.environ.get('SETUP_BUILDER_COMPOSE') == '1':
@@ -78,7 +97,7 @@ class SetupBuilderTests(unittest.TestCase):
             from history_service.config import get_history_settings
             with patch.dict(os.environ, env, clear=True):
                 auth = load_read_ui_auth_settings()
-                self.assertEqual(auth.auth_mode, 'basic' if mask == 7 else 'network')
+                self.assertEqual(auth.auth_mode, 'basic' if mask & 3 else 'network')
                 if mask == 7:
                     assert auth.auth_password is not None
                     self.assertEqual(auth.auth_password.get_secret_value(), 'example login')
@@ -98,7 +117,7 @@ class SetupBuilderTests(unittest.TestCase):
             s = load_settings(create_directories=False).systems[0]
         self.assertEqual(s.truenas.platform, row['platform'])
         self.assertEqual(s.truenas.tls_ca_bundle_path, '/app/config/storage-ca.pem'
-                         if mask == 7 and row['platform'] not in {'linux', 'esxi'} else None)
+                         if mask % 3 != 1 and row['platform'] not in {'linux', 'esxi'} else None)
         self.assertEqual(s.truenas.host, 'https://array.example.test:9443')
         self.assertTrue(s.truenas.verify_ssl)
         if row['platform'] in {'core', 'scale'}:

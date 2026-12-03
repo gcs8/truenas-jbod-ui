@@ -12,15 +12,25 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / 'scripts/setup_builder'
-# Update together after a stable release qualifies. Do not guess from the branch or latest tag.
+# The post-publish wrap, unlike the tag itself, records the immutable registry index and commit.
 TAG = 'v0.24.0'
-REV = 'e9785c1709e075707de14e31cd6f85bcc1da75fb'
+
+
+def release_identity():
+    wrap = (ROOT / 'docs' / f'RELEASE_WRAP_{TAG[1:]}.md').read_text(encoding='utf-8')
+    rows = [line.split('|') for line in wrap.splitlines() if line.startswith('| GHCR publish verification |')]
+    if len(rows) != 1 or [s.strip() for s in rows[0][1:3]] != ['GHCR publish verification', 'yes'] or rows[0][4].strip() != 'Pass':
+        raise ValueError('No unique passing GHCR publication receipt for this release.')
+    matches = re.findall(r'`(ghcr\.io/[a-z0-9./_-]+@sha256:[0-9a-f]{64})`, revision `([0-9a-f]{40})`', rows[0][3])
+    if len(matches) != 1:
+        raise ValueError('The release receipt must name exactly one registry index and source commit.')
+    return matches[0]
 
 
 @contextlib.contextmanager
 def release_tree():
     paths = ['app', 'history_service', 'docker-compose.yml', 'docker-compose.secrets.yml']
-    raw = subprocess.check_output(['git', 'archive', '--format=zip', REV, *paths], cwd=ROOT)
+    raw = subprocess.check_output(['git', 'archive', '--format=zip', release_identity()[1], *paths], cwd=ROOT)
     with tempfile.TemporaryDirectory() as tmp, zipfile.ZipFile(io.BytesIO(raw)) as archive:
         archive.extractall(tmp)
         yield Path(tmp)
@@ -29,11 +39,12 @@ def release_tree():
 def manifest(root):
     data = json.loads(subprocess.check_output([sys.executable, '-I', str(SRC / 'contract.py'), str(root)]))
     image = re.fullmatch(r'\$\{JBOD_UI_IMAGE:-([^{}]+):latest\}', data['compose']['services']['enclosure-ui']['image'])
-    if image is None:
+    pinned, revision = release_identity()
+    if image is None or pinned.partition('@')[0] != image[1]:
         raise ValueError('Review the released image reference before generating a package.')
     installer = {name: (SRC / source).read_text(encoding='utf-8') for name, source in
-                 [('install.sh', 'install.sh'), ('setup/prepare.py', 'prepare.py')]}
-    return dict(data, release=TAG, releaseRevision=REV, image=f'{image[1]}:{TAG}', version=2, schemaVersion=1, packageVersion=2,
+                 [('install.sh', 'install.sh'), ('setup/prepare.py', 'prepare.py'), ('setup/storage_trust.py', 'storage_trust.py')]}
+    return dict(data, release=TAG, releaseRevision=revision, image=pinned, version=2, schemaVersion=1, packageVersion=2,
                 installer=installer)
 
 
@@ -43,6 +54,7 @@ def render(data):
     sources = {k: (SRC / k).read_text(encoding='utf-8') for k in ['index.html', 'page.css', 'model.js', 'zip.js', 'page.js']}
     logo = (ROOT / 'docs/images/logo.svg').read_text(encoding='utf-8')
     values = {'STYLE': sources['page.css'], 'LOGO': logo, 'CONTRACT': payload, 'RELEASE': TAG,
+              'DIGEST': data['image'].split('@sha256:')[1][:12],
               'SCRIPT': '\n'.join(sources[k] for k in ('model.js', 'zip.js', 'page.js'))}
     page = re.sub(r'@@([A-Z]+)@@', lambda m: values[m[1]], sources['index.html'])
     return '<!-- setup-builder sha256 of page below: ' + hashlib.sha256(page.encode()).hexdigest() + ' -->\n' + page

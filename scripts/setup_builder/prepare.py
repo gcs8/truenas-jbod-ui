@@ -1,6 +1,8 @@
 """Linux host preparation for a trusted, locally generated setup package. No network access."""
 import getpass
 import hashlib
+import ipaddress
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -11,17 +13,18 @@ import sys
 import tempfile
 from urllib.parse import urlsplit
 import warnings
+from typing import NoReturn
 
 ROOT = Path.cwd()
 DEST = ROOT / 'installation'
 RECEIPT = '.jbod-setup-v2'
 BASE = {'.env', 'docker-compose.yml', 'config/config.yaml', 'README.txt', 'install.sh', 'setup/prepare.py',
-        'setup/options.json'}
+        'setup/options.json', 'setup/storage_trust.py'}
 SECRET_NAMES = {'truenas_api_key', 'truenas_api_password', 'admin_auth_password', 'history_refresh_token'}
 SSH_KEY = 'config/ssh/id_truenas'
 
 
-def refuse(reason):
+def refuse(reason) -> NoReturn:
     raise ValueError(reason)
 
 
@@ -95,6 +98,10 @@ def validate_package():
             refuse('A downloaded file has changed. Unpack a fresh copy of setup.zip.')
         files[name] = data
     plan = json.loads(files['setup/options.json'])
+    if plan['access'] not in ('local', 'lan') or plan['trust'] not in ('first', 'system', 'file', 'ssh'):
+        refuse('Invalid certificate or network choice.')
+    if doc.get('network_access') != plan['access'] or doc.get('certificate_trust') != plan['trust']:
+        refuse('The network or certificate choice does not match the manifest.')
     for key in ('ssh', 'ca', 'backup'):
         if type(plan[key]) is not bool:
             refuse('Invalid package options.')
@@ -187,10 +194,33 @@ def backups(gid):
                     str(identity.st_dev), str(identity.st_ino)], cwd=DEST, check=True)
 
 
+def lan_settings(output, plan):
+    # Ask the local kernel which source address reaches the default network; this sends no packets.
+    try:
+        result = subprocess.check_output(['ip', '-j', '-4', 'route', 'get', '192.0.2.1'], timeout=5)
+        ip = ipaddress.IPv4Address(json.loads(result)[0]['prefsrc'])
+        if ip.is_loopback or ip.is_unspecified or ip.is_multicast or ip.is_link_local:
+            raise ValueError
+    except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError):
+        refuse('Could not identify the LAN address. Check the Linux network settings and install iproute2, then retry.')
+    marker = b'docker-host.invalid'
+    replacement = str(ip).encode('ascii')
+    # Change only the three known environment fields and the UI's public_origin, never appliance endpoints or secrets.
+    output['.env'] = b''.join(line.replace(marker, replacement, 1) if line.startswith((
+        b'APP_PUBLIC_ORIGIN=http://docker-host.invalid:', b'ADMIN_PUBLIC_ORIGIN=http://docker-host.invalid:',
+        b'ADMIN_ALLOWED_HOSTS=docker-host.invalid\n')) else line
+        for line in output['.env'].splitlines(keepends=True))
+    output['config/config.yaml'] = b''.join(line.replace(marker, replacement)
+        if line.startswith(b'  public_origin: "http://docker-host.invalid:') else line
+        for line in output['config/config.yaml'].splitlines(keepends=True))
+    return plan['url'].replace('http://docker-host.invalid:', f'http://{ip}:')
+
+
 def prepare(force):
     validate_root()
     identity, files, plan = validate_package()
     output = {n: files[n] for n in ('.env', 'docker-compose.yml', 'config/config.yaml')}
+    url = lan_settings(output, plan) if plan['access'] == 'lan' else plan['url']
     for name in plan['secrets']:
         path = 'secrets/' + name
         output[path] = files.get(path)
@@ -219,6 +249,19 @@ def prepare(force):
                 refuse('An installation folder is no longer a directory. No components were started.')
     for n in ('config', 'config/ssh', 'secrets'):
         ensure_directory(DEST / n)
+    if plan['trust'] == 'first':
+        spec = importlib.util.spec_from_file_location('storage_trust', ROOT / 'setup/storage_trust.py')
+        if not spec or not spec.loader:
+            refuse('Missing certificate inspection helper. Unpack the full download.')
+        trust = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(trust)
+        witness = DEST / '.accepted-storage.pem'
+        cached = regular(witness, private=True) if os.path.lexists(witness) else None
+        if cached is None and not sys.stdin.isatty():
+            refuse('Run ./install.sh in a terminal to check and accept the storage certificate.')
+        leaf = trust.confirm_leaf(plan['storage'], cached, input, sys.stderr)
+        output['config/storage-ca.pem'] = leaf
+        output[witness.name] = leaf
     # Decide all conflicts before changing any managed file. Never replace state or a backup passphrase.
     writes = {}
     for name, data in output.items():
@@ -237,7 +280,7 @@ def prepare(force):
         publish(DEST / n, data)
     if plan['backup']:
         backups(plan['gid'])
-    print(plan['url'])
+    print(url)
 
 
 if __name__ == '__main__':

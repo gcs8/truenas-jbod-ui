@@ -43,8 +43,11 @@ const SetupArchive = (() => {
       const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', utf8.encode(text)));
       sha256[name] = Array.from(hash, n => n.toString(16).padStart(2, '0')).join('');
     }
+    const plan = files['setup/options.json'] ? JSON.parse(files['setup/options.json']) : {};
     return {...files, 'manifest.json': JSON.stringify({format_version:manifest.packageVersion, builder_version:manifest.version,
-      target_release:manifest.release, config_schema_version:manifest.schemaVersion, sha256}, null, 2) + '\n'};
+      target_release:manifest.release, release_digest:manifest.image?.split('@')[1], release_digest_short:manifest.image?.split('@sha256:')[1]?.slice(0,12),
+      image:plan.image, image_digest:plan.image?.includes('@') ? plan.image.split('@')[1] : null, updates:plan.updates,
+      network_access:plan.access, certificate_trust:plan.trust, config_schema_version:manifest.schemaVersion, sha256}, null, 2) + '\n'};
   }
   return {zip, seal};
 })();

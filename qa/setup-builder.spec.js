@@ -45,7 +45,12 @@ for (const [width, advanced] of [[390, false], [390, true], [1920, false], [1920
       await page.keyboard.press('Enter');
       await page.locator('#admin').check(); await page.locator('#backup').check();
       await page.locator('#ssh').check(); await page.locator('#sshUser').fill('reader');
-      await page.locator('#ca').check();
+      await page.locator('#trust').selectOption('file');
+      await page.locator('#access').selectOption('lan');
+      await expect(page.locator('#basic')).toBeChecked();
+      await page.locator('#password').fill('synthetic example');
+      await page.locator('#updates').selectOption('latest');
+      await expect(page.locator('#updateHelp')).toContainText('without review');
       await capture('advanced');
       await page.getByRole('button', {name:'Preview files'}).click();
       await expect(page.locator('#preview')).toContainText('backup-scheduler');
@@ -70,6 +75,12 @@ import json, zipfile, hashlib, sys
 with zipfile.ZipFile(sys.argv[1]) as z:
     assert z.testzip() is None
     m = json.loads(z.read('manifest.json'))
+    advanced = sys.argv[3].endswith('password')
+    assert m['network_access'] == ('lan' if advanced else 'local')
+    assert m['certificate_trust'] == ('file' if advanced else 'first')
+    assert m['updates'] == ('latest' if advanced else 'release')
+    assert m['release_digest'].startswith('sha256:' + m['release_digest_short'])
+    assert (m['image'].endswith(':latest') if advanced else m['image'].endswith('@' + m['release_digest']))
     assert set(z.namelist()) == set(m['sha256']) | {'manifest.json'}
     assert all(hashlib.sha256(z.read(k)).hexdigest() == v for k,v in m['sha256'].items())
     assert {'.env', 'docker-compose.yml', 'config/config.yaml', 'README.txt', 'install.sh', 'setup/prepare.py'} <= set(m['sha256'])
