@@ -205,6 +205,8 @@ class ParsedSSHData:
     # Each pool's ` state:` line from `zpool status`, keyed by pool name.
     zpool_pool_states: dict[str, str] = field(default_factory=dict)
     multipath_info: dict[str, "MultipathInfo"] = field(default_factory=dict)
+    gmultipath_read: bool = False
+    camcontrol_devlist_read: bool = False
     ses_slot_to_device: dict[int, str] = field(default_factory=dict)
     camcontrol_models: dict[str, str] = field(default_factory=dict)
     camcontrol_controllers: dict[str, str] = field(default_factory=dict)
@@ -4296,6 +4298,9 @@ def parse_ssh_outputs(
     for command, output in outputs.items():
         normalized_outputs[canonicalize_ssh_command(command)] = output
 
+    # The collector supplies only successful command results; an empty reply is still a read.
+    parsed.gmultipath_read = "gmultipath list" in normalized_outputs
+    parsed.camcontrol_devlist_read = "camcontrol devlist" in normalized_outputs or "camcontrol devlist -v" in normalized_outputs
     for command_key, (attribute, parser) in SSH_OUTPUT_PARSERS.items():
         output = normalized_outputs.get(command_key)
         if output:
