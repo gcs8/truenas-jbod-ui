@@ -48,7 +48,7 @@ NOT_ON_A_FIXTURE_LEG = {
     "qa/admin-operations.spec.js": "the Admin clean-room browser QA job runs it against a started admin service",
     "qa/ui-switching.spec.js": "live appliance QA, manual only",
     "qa/esxi-smoke.spec.js": "live appliance QA, manual only",
-    "qa/private-restore.spec.js": "private restore QA, manual only",
+    "qa/private-restore.spec.js": "release fixture QA and the private restore drill run this against a started UI",
     "qa/fabric-stale-refresh.spec.js": (
         "standalone entry point; qa/header-and-disk-path-layout.spec.js registers the same suite"
     ),

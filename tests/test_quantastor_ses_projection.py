@@ -23,6 +23,7 @@ from app.services.parsers import (
     SESMapEnclosure,
     SESMapSlot,
     build_slot_candidates_from_ses_enclosures,
+    parse_ssh_outputs,
 )
 from app.services.profile_registry import ProfileRegistry
 from app.services.slot_detail_store import SlotDetailStore
@@ -90,6 +91,66 @@ class QuantastorSesProjectionTests(unittest.TestCase):
     def bay_zero(self, service: InventoryService, overlay: ParsedSSHData):
         slots, *_rest = service._correlate_quantastor(_raw(), [], "node-a", overlay)
         return slots[0]
+
+    def test_repeated_address_uses_only_independent_sourced_presence(self):
+        # The address alone cannot decide occupancy. One bay has independent
+        # sysfs presence, one an explicit AES absence, and one only EC status.
+        service = self.service()
+        aes = f"Primary enclosure logical identifier (hex): {SHELF_ID}\nElement type: Array device slot\n"
+        for bay in range(4):
+            aes += f"Element index: {bay}\ndevice slot number: {bay}\nSAS address: 0x5abc\n"
+            if bay < 2:
+                aes += "SAS device type: no SAS device attached\n"
+        ec = (f"Primary enclosure logical identifier (hex): {SHELF_ID}\nElement type: Array device slot\n"
+              "Element 2 descriptor:\nPredicted failure=0, Disabled=0, Swap=0, status: OK\n")
+        pages = [("sg_ses -p aes /dev/sg2", aes), ("sg_ses ec /dev/sg2", ec)]
+        for order in (pages, list(reversed(pages))):
+            overlay = parse_ssh_outputs(dict(order), 4, None, enclosure_sysfs_slots={"sg2": {0: ["sda"]}})
+            for i, expect in enumerate([(True, "enclosure_sysfs"), (False, "sg_ses_aes"),
+                                        (True, "sg_ses_ec"), (None, None)]):
+                with self.subTest(first=order[0][0], bay=i):
+                    candidate = overlay.ses_slot_candidates[i]
+                    self.assertIsNone(candidate.get("sas_address_hint"))
+                    self.assertEqual((candidate.get("present"), candidate.get("presence_source")), expect)
+            slots, *_ = service._correlate_quantastor(_raw(), [], "node-a", overlay)
+            self.assertEqual((slots[0].serial, slots[0].present, slots[0].state.value),
+                             ("SANITIZED-A", True, "healthy"))
+            self.assertEqual(slots[1].state.value, "empty")
+            self.assertTrue(slots[2].present)
+            self.assertNotEqual(slots[2].raw_status.get("status"), "Empty")
+            self.assertEqual(slots[3].state.value, "unknown")
+
+    def test_disputed_quantastor_bay_places_neither_disk_in_either_order(self):
+        raw = _raw()
+        first, = raw.disks
+        second = {**first, "id": "disk-b", "devicePath": "/dev/sdb", "serialNumber": "SANITIZED-B"}
+        for rows in ([first, second], [second, first]):
+            raw.disks = rows
+            slots, *_ = self.service()._correlate_quantastor(raw, [], "node-a", ParsedSSHData())
+            self.assertIsNone(slots[0].device_name)
+            self.assertIsNone(slots[0].serial)
+            self.assertEqual(slots[0].state.value, "unknown")
+            self.assertFalse(slots[0].presence_known)
+            self.assertEqual(slots[1].state.value, "empty")
+
+    def test_disputed_api_coordinate_with_sourced_occupancy_stays_unplaced(self):
+        raw = _raw()
+        first, = raw.disks
+        second = {**first, "id": "disk-b", "devicePath": "/dev/sdb", "serialNumber": "SANITIZED-B"}
+        for rows in ([first, second], [second, first]):
+            for path_order in ((2, 3), (3, 2)):
+                raw.disks = rows
+                paths = [SESMapEnclosure(enclosure_id=SHELF_ID, ses_device=f"/dev/sg{i}", slots={0: SESMapSlot(
+                    slot_number=0, element_id=0, present=(i == 2),
+                    presence_source="enclosure_sysfs" if i == 2 else "sg_ses_aes")}) for i in path_order]
+                candidates, _ = build_slot_candidates_from_ses_enclosures(paths, 1, None)
+                slots, *_ = self.service()._correlate_quantastor(raw, [], "node-a", ParsedSSHData(ses_slot_candidates=candidates))
+                self.assertIsNone(slots[0].serial)
+                self.assertIsNone(slots[0].device_name)
+                self.assertTrue(slots[0].present)
+                self.assertEqual(slots[0].raw_status["presence_source"], "enclosure_sysfs")
+                self.assertNotEqual(slots[0].state.value, "empty")
+                self.assertNotEqual(slots[0].raw_status.get("status"), "Empty")
 
     def test_baseline_without_ses_identifies_the_disk(self) -> None:
         slot = self.bay_zero(self.service(), ParsedSSHData())

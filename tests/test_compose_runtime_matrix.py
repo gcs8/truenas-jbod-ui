@@ -48,6 +48,46 @@ class ComposeRuntimeMatrixContractTests(unittest.TestCase):
         self.assertEqual(run.call_args.kwargs, {"check": True, "env": environment,
                                               "capture_output": True, "text": True, "timeout": 300})
 
+    def test_diagnostics_attempt_both_commands_and_account_for_failures(self) -> None:
+        module = self.load_matrix_module()
+        prefix = ("docker", "compose", "-p", "synthetic")
+        commands = [(*prefix, "ps", "--all"), (*prefix, "logs", "--no-color", "--timestamps", "--tail", "200")]
+        with (patch.object(module.subprocess, "run", side_effect=[
+                module.subprocess.TimeoutExpired("sensitive command", 30), Mock(returncode=3)]) as run,
+              self.assertRaises(RuntimeError) as raised):
+            module._safe_diagnostics(prefix)
+        self.assertEqual([tuple(c.args[0]) for c in run.call_args_list], commands)
+        self.assertEqual([c.kwargs.get("timeout") for c in run.call_args_list], [30, 30])
+        self.assertIn("ps", str(raised.exception))
+        self.assertIn("deadline", str(raised.exception))
+        self.assertIn("logs", str(raised.exception))
+        self.assertIn("3", str(raised.exception))
+        self.assertNotIn("sensitive", str(raised.exception))
+
+    def test_down_and_root_cleanup_have_deadlines_and_retain_recovery_on_timeout(self) -> None:
+        module = self.load_matrix_module()
+        prefix = ("docker", "compose", "-p", "synthetic")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "variant"
+            root.mkdir()
+            for hung in ("down", "rm"):
+                calls = []
+                def transport(command, **kwargs):
+                    calls.append((tuple(command), kwargs.get("timeout")))
+                    if hung in command:
+                        raise module.subprocess.TimeoutExpired("sensitive command", 90)
+                    return Mock(returncode=0)
+                with (self.subTest(hung=hung), patch.object(module.subprocess, "run", side_effect=transport),
+                      patch.object(module, "_assert_compose_resources_removed") as readback,
+                      self.assertRaisesRegex(RuntimeError, "deadline")):
+                    module._cleanup_variant(prefix, root)
+                readback.assert_called_once_with("synthetic")
+                expected: list[tuple[tuple[str, ...], int]] = [((*prefix, "down", "--volumes", "--remove-orphans"), 90)]
+                if hung == "rm":
+                    expected.append((("sudo", "rm", "-rf", str(root)), 90))
+                self.assertEqual(calls, expected)
+                self.assertTrue(root.is_dir())
+
     def test_matrix_covers_every_supported_sidecar_combination(self) -> None:
         module = self.load_matrix_module()
 
@@ -842,7 +882,7 @@ sys.argv = sys.argv[:3]
         ):
             module._cleanup_variant(prefix, Path("/private/scratch/missing-variant"))
         self.assertEqual(
-            run.call_args_list[0].args[0],
+            tuple(run.call_args_list[0].args[0]),
             (*prefix, "down", "--volumes", "--remove-orphans"),
         )
 
@@ -1384,7 +1424,7 @@ sys.argv = sys.argv[:3]
 
         self.assertIn("compose matrix runtime-root cleanup", stderr.getvalue())
 
-    def _synthetic_controller(self, *, failure="", variant_index=0):
+    def _synthetic_controller(self, *, failure="", variant_index=0, release_checks=False):
         """Execute main and variant lifecycle with only OS/HTTP transport replaced."""
         import shutil
         from types import SimpleNamespace
@@ -1399,7 +1439,7 @@ sys.argv = sys.argv[:3]
             image, revision = "sha256:" + "a" * 64, "b" * 40
             args = SimpleNamespace(
                 ack="I_APPROVE_DISPOSABLE_COMPOSE_QA", image=image, source_commit=revision,
-                ui_port=19080, history_port=19081, admin_port=19082,
+                ui_port=19080, history_port=19081, admin_port=19082, release_fixture_checks=release_checks,
                 scratch_root=scratch, runtime_root=runtime,
                 compose=ROOT / "docker-compose.yml", config_fixture=ROOT / "config" / "config.example.yaml",
             )
@@ -1554,6 +1594,8 @@ sys.argv = sys.argv[:3]
             with contextlib.ExitStack() as stack:
                 stack.enter_context(patch.dict(os.environ, hostile))
                 stack.enter_context(patch.object(module, "parse_args", return_value=args))
+                stack.enter_context(patch.object(module, "_run_release_fixture_checks", create=True,
+                                                 side_effect=lambda *a: events.append("release-checks")))
                 stack.enter_context(patch.object(module, "VARIANTS", (variant,)))
                 stack.enter_context(patch.object(module, "_prepare_variant_root", side_effect=prepare))
                 stack.enter_context(patch.object(module.subprocess, "run", side_effect=transport))
@@ -1566,6 +1608,11 @@ sys.argv = sys.argv[:3]
                 for name in ("validate_ports_available", "validate_available_memory", "validate_free_disk",
                              "_verify_ui", "_verify_history", "_verify_admin", "_verify_pencil_cycle",
                              "_verify_mapping_cycle", "_verify_ui_journal_read", "_verify_scheduler_disabled", "_verify_scheduler_enabled"):
+                    if failure == "missing-mapping-revision" and name == "_verify_mapping_cycle":
+                        # Transport supplies an inventory whose public slot lost its revision.
+                        stack.enter_context(patch.object(module, "_verify_unread_mapping"))
+                        stack.enter_context(patch.object(module, "_require_status", return_value=b'{"selected_system_id":"matrix-live","slots":[{"slot":0}]}'))
+                        continue
                     stack.enter_context(patch.object(module, name))
                 stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
                 stderr = stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
@@ -1578,6 +1625,25 @@ sys.argv = sys.argv[:3]
                 self.assertTrue((runtime / variant.name / "nonroot.yaml").is_file())
             environment = (runtime / variant.name / ".env").read_text() if retained else ""
             return error, original, events, children, retained, environment, stderr.getvalue()
+
+    def test_release_fixture_checks_use_only_the_running_three_service_variant(self):
+        for index, variant in enumerate(self.load_matrix_module().VARIANTS):
+            error, _, events, _, _, _, _ = self._synthetic_controller(variant_index=index, release_checks=True)
+            self.assertIsNone(error, variant.name)
+            self.assertEqual(events.count("release-checks"), int(variant.name == "ui-history-admin"))
+            if "release-checks" in events:
+                self.assertLess(events.index("inspect"), events.index("release-checks"))
+                self.assertLess(events.index("release-checks"), events.index("down"))
+        self.assertNotIn("release-checks", self._synthetic_controller(variant_index=4)[2])
+
+    def test_missing_slot_revision_fails_the_ci_matrix_entrypoint(self):
+        error, _, events, _, retained, _, _ = self._synthetic_controller(
+            variant_index=4, release_checks=True, failure="missing-mapping-revision")
+        self.assertIsInstance(error, RuntimeError)
+        self.assertIn("slot save revision is unavailable", str(error))
+        self.assertNotIn("release-checks", events)
+        self.assertIn("down", events)
+        self.assertFalse(retained)
 
     def test_main_retains_recovery_config_until_verified_absence(self) -> None:
         for failure in ("cleanup-down", "cleanup-down-absent", "cleanup-residual", "cleanup-unknown", "cleanup-absent", "cleanup-diagnostics"):

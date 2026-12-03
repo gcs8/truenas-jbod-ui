@@ -39,7 +39,9 @@ from history_service.segment_migration import (
     _write_private_json_replace,
 )
 from history_service.segment_reader import MAX_SEGMENTS_PER_QUERY, SegmentedHistoryReader
+from history_service import restore_remainders
 from history_service.segmented_restore import (
+    UnreadableRestoreJSON,
     CONFIGURATION_RECOVERY_INCOMPLETE,
     RECOVERY_SCAN_LIMIT_REACHED,
     configuration_recovery_incomplete,
@@ -856,7 +858,16 @@ def _recover_pending_rotation_locked(
     # stops a success report (#1196).
     from history_service.system_backup import restore_configuration_folders
 
-    configuration_records = find_import_seals(restore_configuration_folders())
+    configuration_folders = restore_configuration_folders()
+    retired: list[Path] = []
+    configuration_records = find_import_seals(configuration_folders, retired=retired)
+    for folder in sorted({source.parent, segments_directory.parent} - set(configuration_folders)):
+        retired.extend(restore_remainders.discover(folder))
+
+    def incomplete() -> dict[str, Any]:
+        return {**configuration_recovery_incomplete(configuration_records, apply=apply),
+                **restore_remainders.describe(retired)}
+
     journal_pair: tuple[dict[str, Any], dict[str, Any]] | None = None
     journal_link = None
     if path_entry_exists(journal_path):
@@ -868,24 +879,34 @@ def _recover_pending_rotation_locked(
                 journal_pair = read_activation_journal(journal_path)
             else:
                 journal_pair = read_activation_journal(journal_path, rotation_publication=journal_link)
+        except UnreadableRestoreJSON:
+            result = incomplete()
+            result["journal"] = str(journal_path)
+            result["message"] = ("The activation journal is not readable JSON. Keep it and compare "
+                                 "history and configuration with a verified backup. " + result["message"])
+            return result
         except (OSError, ValueError):
-            if configuration_records:
-                return configuration_recovery_incomplete(configuration_records, apply=apply)
+            if configuration_records or retired:
+                return incomplete()
             raise
         if journal_pair[0].get("operation") == "segmented-restore":
-            return recover_segmented_restore(
-                source=source,
-                segments_directory=segments_directory,
-                journal_path=journal_path,
-                journal=journal_pair[0],
-                journal_record=journal_pair[1],
-                apply=apply,
-                configuration_records=configuration_records,
-            )
+            try:
+                return recover_segmented_restore(
+                    source=source,
+                    segments_directory=segments_directory,
+                    journal_path=journal_path,
+                    journal=journal_pair[0],
+                    journal_record=journal_pair[1],
+                    apply=apply,
+                    configuration_records=configuration_records,
+                    retired=retired,
+                )
+            except UnreadableRestoreJSON:
+                return incomplete()
         if journal_link is None:
             journal_pair = None
-    if configuration_records:
-        return configuration_recovery_incomplete(configuration_records, apply=apply)
+    if configuration_records or retired:
+        return incomplete()
     segments_directory = _require_output_directory(segments_directory)
     source_metadata = _require_regular_source(source)
     _require_source_owner(source_metadata)

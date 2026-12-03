@@ -14,9 +14,7 @@ PLATFORM_HINT = (
     "/app/scripts/rotate_segmented_history.py --source /history/history.db "
     "--segments-dir /history/segments --recover --apply"
 )
-# Recovery found a restore record it did not settle in a configuration folder
-# the application knows about, or a folder past its scan bounds, and changed
-# nothing (#1196).
+# Recovery could not settle every record or remainder, or reached a scan bound.
 INCOMPLETE_EXIT = 3
 
 
@@ -37,8 +35,8 @@ def parse_args() -> argparse.Namespace:
         description="Append or recover one later segmented-history generation.",
         epilog=(
             f"Exit status: {INCOMPLETE_EXIT} when recovery reports "
-            "configuration-recovery-incomplete or recovery-scan-limit-reached (it "
-            "changed nothing), 0 for any other printed receipt, 2 for a usage error, "
+            "configuration-recovery-incomplete or recovery-scan-limit-reached, or "
+            "when --apply leaves retired remainders; 0 for any other printed receipt, 2 for a usage error, "
             "1 for a refusal or any other error."
         ),
     )
@@ -109,8 +107,7 @@ def main() -> int:
     if args.recover:
         # Recovery only reads with SQLite, so it needs no spill directory.
         # Temporary-file maintenance changes the history volume, so it runs
-        # only after a recovery that completed with --apply: a refusal or an
-        # exit-3 receipt leaves both volumes as they were (#1196).
+        # only after --apply settles both the generation and its remainders.
         receipt = recover_pending_rotation(
             source=args.source,
             segments_directory=args.segments_dir,
@@ -124,7 +121,7 @@ def main() -> int:
         if receipt.get("recovery_state") in {
             CONFIGURATION_RECOVERY_INCOMPLETE,
             RECOVERY_SCAN_LIMIT_REACHED,
-        }:
+        } or (args.apply and receipt.get("retired_remainders")):
             print(json.dumps(receipt, sort_keys=True))
             return INCOMPLETE_EXIT
         if args.apply:
