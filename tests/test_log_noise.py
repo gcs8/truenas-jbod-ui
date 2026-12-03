@@ -210,6 +210,47 @@ class SSHCommandExitLoggingTests(unittest.TestCase):
         finally:
             wire.close()
 
+    def test_sudo_smartctl_classification_on_localized_json_and_text_reads(self) -> None:
+        for options in ("-x -j", "-d scsi -x"):
+            with self.subTest(options=options):
+                command = f"sudo -n /usr/sbin/smartctl {options} /dev/sda"
+
+                def respond(channel, invocation):
+                    # Model sudo's message catalog on a non-English login.
+                    diagnostic = (
+                        "sudo: a password is required" if invocation.startswith("env LC_ALL=C sudo ")
+                        else "sudo: un mot de passe est requis"
+                    )
+                    MemorySSHWire.feed(channel, error=diagnostic.encode(), eof=True, status=1)
+
+                wire = MemorySSHWire(respond)
+                self.addCleanup(wire.close)
+                with self.assertLogs("app.services.ssh_probe", level="WARNING") as logs:
+                    result = self.probe._run_single_command(wire.client, command)
+                self.assertEqual(ssh_probe.ssh_failure_reason(result), "sudo_password_required")
+                self.assertIsNone(result.local_failure)
+                self.assertEqual(result.exit_code, 1)
+                self.assertIn("reason=sudo_password_required", logs.output[0])
+
+    def test_smartctl_nonzero_output_and_unproven_refusals_stay_remote(self) -> None:
+        refusal = "sudo: a password is required"
+        policy = "sudo: user synthetic is not allowed to execute 'smartctl' as root."
+        for code, out, err in (
+            (8, SMART_JSON, refusal), (1, SMART_JSON, refusal), (2, "", refusal),
+            (1, "", "smartctl: open device: Permission denied"),
+            (1, "", "smartctl: diagnostic quotes " + policy),
+            (1, "", "x" * 8192 + "\n" + policy),
+        ):
+            with self.subTest(code=code, has_output=bool(out), prefix=err[:25]):
+                wire = MemorySSHWire(lambda ch, _: MemorySSHWire.feed(
+                    ch, out.encode(), err.encode(), eof=True, status=code,
+                ))
+                self.addCleanup(wire.close)
+                result = self.probe._run_single_command(wire.client, "sudo -n smartctl -x -j /dev/sda")
+                self.assertEqual(result.stdout, out)
+                self.assertEqual(result.exit_code, code)
+                self.assertEqual(ssh_probe.ssh_failure_reason(result), "ssh_command_failed")
+
     def test_smartctl_status_bits_are_not_logged_as_command_failures(self) -> None:
         command = "sudo -n /usr/sbin/smartctl -x -j /dev/sda"
         with self.assertLogs("app.services.ssh_probe", level="DEBUG") as logs:
@@ -224,21 +265,58 @@ class SSHCommandExitLoggingTests(unittest.TestCase):
         self.assertIn("exit=4", status_lines[0])
         self.assertIn("smart_command_failed", status_lines[0])
 
-    def test_smartctl_status_logs_once_per_device_until_it_changes(self) -> None:
+    def test_advisories_share_one_interval_per_device_across_clean_reads(self) -> None:
         json_command = "sudo -n /usr/sbin/smartctl -x -j /dev/sda"
         text_command = "sudo -n /usr/sbin/smartctl -x /dev/sda"
-        with self.assertLogs("app.services.ssh_probe", level="INFO") as logs:
-            for _poll in range(5):
-                self.run_with_status(json_command, 4)
-                self.run_with_status(text_command, 4)
-            self.run_with_status(json_command, 4 | 64)
+        clock = Clock()
+        # Exercise the configured interval, not a replacement limiter with its own policy.
+        limiter = ssh_probe.SMARTCTL_ADVISORY_LOG
+        with patch.object(limiter, "_clock", clock), self.assertLogs("app.services.ssh_probe", level="INFO") as logs:
+            self.run_with_status(json_command, 4)
+            for status in (64, 0, 4 | 64, 128):
+                result = self.run_with_status(text_command, status)
+                self.assertEqual((result.exit_code, result.stdout), (status, SMART_JSON))
             self.run_with_status("sudo -n /usr/sbin/smartctl -x -j /dev/sdb", 4)
-        status_lines = [line for line in logs.output if "smartctl reported" in line]
-        self.assertEqual(len(status_lines), 3, logs.output)
-        self.assertIn("/dev/sda", status_lines[0])
-        self.assertIn("error_log_has_errors", status_lines[1])
-        self.assertIn("9 identical", status_lines[1])
-        self.assertIn("/dev/sdb", status_lines[2])
+            clock.now += ssh_probe.SSH_COMMAND_FAILURE_REPEAT_SECONDS - 1
+            self.run_with_status(json_command, 4)
+            clock.now += 1
+            self.run_with_status(json_command, 64)
+        self.assertEqual(len(logs.output), 3, logs.output)
+        self.assertIn("/dev/sda", logs.output[0])
+        self.assertIn("/dev/sdb", logs.output[1])
+        self.assertIn("error_log_has_errors", logs.output[2])
+        self.assertIn("4 SMART status reports suppressed", logs.output[2])
+
+    def test_smartctl_status_logs_once_per_device_until_it_changes(self) -> None:
+        command = "smartctl -x -j /dev/sda"
+        with self.assertLogs("app.services.ssh_probe", level="INFO") as logs:
+            for status in (4, 8, 8 | 64, 16, 1, 64, 8):
+                self.run_with_status(command, status)
+        self.assertEqual([record.levelname for record in logs.records], ["INFO"] + ["WARNING"] * 4)
+        expected_messages = ("exit=4", "exit=8", "exit=16", "SSH command failed", "exit=8")
+        for line, expected in zip(logs.output, expected_messages, strict=True):
+            self.assertIn(expected, line)
+
+    def test_session_summaries_distinguish_remote_exits_from_local_failures(self) -> None:
+        commands = ["smartctl -x -j /dev/sda", "smartctl -x -j /dev/sdb", "other", "unreachable"]
+
+        def respond(channel, command):
+            if command == "unreachable":
+                raise paramiko.SSHException("synthetic interruption")
+            status = {commands[0]: 64, commands[1]: 2, "other": 0}[command]
+            MemorySSHWire.feed(channel, SMART_JSON.encode(), eof=True, status=status)
+
+        for planned in (False, True):
+            wire = MemorySSHWire(respond)
+            with self.subTest(planned=planned), patch.object(self.probe, "_client", return_value=wire.client), \
+                    self.assertLogs("app.services.ssh_probe", level="INFO") as logs:
+                if planned:
+                    results = self.probe._run_planned_commands_sync(lambda _: [], commands)
+                else:
+                    results = self.probe._run_commands_sync(commands)
+                self.assertEqual([result.exit_code for result in results], [64, 2, 0, 255])
+                self.assertIsNotNone(results[-1].local_failure)
+                self.assertIn("commands=4 remote_nonzero=2 no_remote_exit=1", logs.output[-1])
 
     def test_failing_disk_status_is_a_warning(self) -> None:
         with self.assertLogs("app.services.ssh_probe", level="WARNING") as logs:

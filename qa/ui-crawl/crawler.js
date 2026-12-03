@@ -102,10 +102,11 @@ class Crawler {
     context, cdpFactory, guard, inventory, outDir, widths, allow = [], confirmPreview = false, axeSource = null,
     axeWidths = null, tileSize = [1280, 720], baselineDir = null, budgets = {}, checkOptions = {}, fixtureMode = false,
     downloads = false, cache = null, log = console.log, settleMs = 700, paceMs = 0, ledger = null, writeSystem = null, writeRecovery = null,
-    renderAudit = false,
+    renderAudit = false, signal = null,
   }) {
     Object.assign(this, { context, cdpFactory, guard, inventory, outDir, widths, allow, confirmPreview, axeSource, tileSize, baselineDir, checkOptions, fixtureMode, cache, log, settleMs, paceMs, ledger, writeSystem, writeRecovery });
     this.aborted = null;
+    this.signal = signal;
     const keys = new Set();
     for (const state of inventory.states || []) for (const key of state.covers || []) keys.add(key);
     this.auditSpecs = renderAudit ? [...keys].sort().map(keySpec) : null;
@@ -549,12 +550,12 @@ class Crawler {
   }
 
   async crawlTarget(target, states) {
-    if (this.aborted) return;
+    if (this.aborted || this.signal?.aborted) return;
     if (!this.page) await this.openPage();
     // A fixture variant page runs only its own states, and a default page none of them.
     const own = states.filter((state) => (state.variant || null) === (target.variant || null));
     for (const base of own) {
-      if (this.aborted) return;
+      if (this.aborted || this.signal?.aborted) return;
       let expanded;
       try {
         expanded = await this.expandOptions(target, base);
@@ -562,7 +563,7 @@ class Crawler {
         expanded = [base];
       }
       for (const state of expanded) {
-        if (this.aborted) return;
+        if (this.aborted || this.signal?.aborted) return;
         await this.crawlState(target, state);
       }
     }
@@ -601,8 +602,11 @@ class Crawler {
         driver = this.newDriver(target);
         driver.resetState();
         const selected = await this.selectSystem(driver, state);
+        this.signal?.throwIfAborted();
         const outcome = await runState(driver, selected, { allow: this.allow, confirmPreview: this.confirmPreview, writeRecovery: this.writeRecovery });
-        if (this.writeRecovery && selected.safety === "app-write-revert" && outcome.status === "revert-failed") this.aborted = "write recovery uncertain";
+        if (outcome.status === "revert-failed" && (this.ledger && selected.safety === "led" || this.writeRecovery && selected.safety === "app-write-revert")) {
+          this.aborted ||= `${selected.safety} recovery uncertain`;
+        }
         record.status = outcome.status;
         Object.assign(record, { outcome });
         if (state.safety !== "read" && state.safety !== "forbidden" || outcome.status === "previewed" || outcome.status === "preview-failed") this.actuations.push({ target: target.label, ...outcome, dialogs: driver.dialogTexts });

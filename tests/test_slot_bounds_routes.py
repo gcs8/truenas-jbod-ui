@@ -955,6 +955,19 @@ class DegradedReadSlotBoundsTests(unittest.TestCase):
         self.assertIn("Try again", raised.exception.detail)
         self.service.schedule_led_snapshot_refresh.assert_not_called()
 
+    def test_led_busy_refusal_marks_only_confirmed_non_dispatch(self) -> None:
+        from app.services.inventory import LedSessionBusyError
+
+        for not_dispatched in (True, False):
+            busy = LedSessionBusyError("busy")
+            busy.not_dispatched = not_dispatched
+            self.service.set_slot_led = AsyncMock(side_effect=busy)
+            with patch.object(app_routes, "get_inventory_registry", return_value=self.registry), self.assertRaises(HTTPException) as raised:
+                asyncio.run(_route("/api/slots/{slot}/led", "POST").endpoint(
+                    slot=5, payload=Mock(action=Mock(value="IDENTIFY")), system_id="system-a", enclosure_id="enc-a",
+                ))
+            self.assertEqual(raised.exception.headers.get("X-LED-Dispatch"), "not-started" if not_dispatched else None)
+
     def test_led_mutation_uses_retained_target_when_layout_read_is_unavailable(self) -> None:
         route = _route("/api/slots/{slot}/led", "POST")
         result = {

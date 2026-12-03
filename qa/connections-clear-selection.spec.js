@@ -314,6 +314,28 @@ test("storage-view slots select their backing fabric bay, or none, on every path
   expect(errors).toEqual([]);
 });
 
+test("Connections follows a refreshed storage-view mapping even when the previous bay still exists", async ({ page }) => {
+  const errors = await openViewPage(page, "mixed");
+  await page.locator("#sas-fabric-toggle-button").click();
+  await expectFabricBay(page, 2);
+
+  // The same view index now holds the unmapped NVMe device. Neither its
+  // former backing bay (2) nor the bay sharing its index (0) is its path.
+  const runtime = structuredClone(viewFixture.mixed.runtime);
+  const [front, , carrier] = runtime.views[0].slots;
+  [front.slot_index, carrier.slot_index] = [carrier.slot_index, front.slot_index];
+  await page.route("**/api/storage-views?**", (route) => route.fulfill({ json: runtime }));
+  await page.locator("#refresh-button").click();
+  await expect(page.locator('#slot-grid .slot-tile.selected[data-slot="0"]')).toContainText("nvd2");
+  await expectNoFabricBay(page, "nvd2");
+
+  // The next refresh maps that selected index back to bay 02.
+  await page.unroute("**/api/storage-views?**");
+  await page.locator("#refresh-button").click();
+  await expectFabricBay(page, 2);
+  expect(errors).toEqual([]);
+});
+
 test("unmapped SAS and empty view slots do not imply non-SAS transport", async ({ page }) => {
   const errors = await openViewPage(page, "mixed");
   await page.locator("#sas-fabric-toggle-button").click();

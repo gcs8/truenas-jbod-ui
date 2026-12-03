@@ -235,7 +235,10 @@ class ContainerResourceContractTests(unittest.TestCase):
         config_example = (REPO_ROOT / "config/config.example.yaml").read_text(encoding="utf-8")
         config = yaml.safe_load(config_example)
         self.assertEqual(config["truenas"]["verify_ssl"], False)
-        self.assertNotIn("#       verify_ssl: true", config_example)
+        # Only the optional token-only Proxmox example requires verified TLS.
+        cluster_example = config_example.split("#       platform: proxmox\n", 1)[1].split("\n#   - id:", 1)[0]
+        self.assertIn("#       verify_ssl: true", cluster_example)
+        self.assertEqual(config_example.count("#       verify_ssl: true"), 1)
         self.assertEqual(config_example.count("#       verify_ssl: false"), 9)
 
         for compose_name in COMPOSE_FILES:

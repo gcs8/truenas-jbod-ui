@@ -14,6 +14,16 @@ const digest = (rows) => crypto.createHash("sha256").update(JSON.stringify(stabl
 const text = (s) => typeof s === "string" && s.length > 0 && s.length <= 256;
 const storePath = (state) => state === NOTES ? "/api/mappings/export" : "/api/sas-fabric";
 
+// Same suffix rules as resolve_physical_mapping_scope. Other compound IDs,
+// including nested drawer suffixes, designate their own scope.
+function mappingScope(enclosure) {
+  const suffixes = ["::dell-md1280-drawer-top-42", "::dell-md1280-drawer-bottom-42"];
+  const drawer = suffixes.find((suffix) => enclosure.endsWith(suffix));
+  if (!drawer) return enclosure;
+  const shelf = enclosure.slice(0, -drawer.length);
+  return shelf && !suffixes.some((suffix) => shelf.endsWith(suffix)) ? shelf : enclosure;
+}
+
 function matchesPrior(record, rows) {
   if (!Array.isArray(rows)) return false;
   if (record.state === NOTES) return !rows.some((row) => String(row.slot) === record.object);
@@ -72,7 +82,7 @@ class WriteRecovery {
     this.active = (async () => {
       const outcome = await action();
       // A timed-out forward request can arrive after an apparently clean read.
-      if (outcome.status === "done" && outcome.verified && outcome.semanticChecked) this.clear();
+      if (outcome.wrote === false || (outcome.status === "done" && outcome.verified && outcome.semanticChecked)) this.clear();
       else return { ...outcome, status: "revert-failed", error: outcome.error || "write recovery remains pending" };
       return outcome;
     })();
@@ -115,7 +125,8 @@ class WriteRecovery {
       if (!response.ok) return false;
       const data = await response.json();
       const notes = record.state === NOTES;
-      if (data.system_id !== record.system || (notes ? data.enclosure_id : data.selected_enclosure_id) !== record.enclosure) return false;
+      if (data.system_id !== record.system) return false;
+      if (notes ? data.enclosure_id !== mappingScope(record.enclosure) : data.selected_enclosure_id !== record.enclosure) return false;
       const rows = notes ? data.mappings : data.aliases;
       if (!matchesPrior(record, rows) || digest(notes ? rows : stripKeys(rows, new Set(["updated_at"]))) !== record.digest) return false;
       this.clear();
