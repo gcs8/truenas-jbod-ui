@@ -37,7 +37,7 @@ RETENTION_SKIP_ANCHOR_UNAVAILABLE = (
 SOURCE_FAILURE_SENTENCES: dict[str, str] = {
     "source_unreachable": "Could not reach the main UI service.",
     "source_timeout": "The main UI did not answer within the request timeout.",
-    "source_busy": "The main UI is busy refreshing inventory.",
+    "source_busy": "Inventory is temporarily unavailable from the main UI.",
     "source_rejected": "The main UI rejected the request.",
     "source_bad_payload": "The main UI returned a response the collector could not read.",
     "source_error_reply": "The main UI reported an error for this request.",
