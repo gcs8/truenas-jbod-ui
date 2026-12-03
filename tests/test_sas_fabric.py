@@ -6064,7 +6064,8 @@ class CoreExpanderCounterRateLimitTests(unittest.TestCase):
         # A's disk has B's address but it is not an SMP target. It routes to A.
         outputs = self.dual_outputs()
         key = "mprutil -u 0 show devices"
-        outputs[key] = outputs[key].replace("5000c50000000010", SMP_EXPANDER_B)
+        disk_address = next(line.split()[2] for line in outputs[key].splitlines() if line.startswith("00   10 "))
+        outputs[key] = outputs[key].replace(disk_address, SMP_EXPANDER_B)
         targets = discover_smp_targets(outputs)
         self.assertEqual({(t.unit, t.expander_sas_address): t.device for t in targets}, {
             (0, SMP_EXPANDER_A): "pass10", (1, SMP_EXPANDER_A): "pass99", (0, SMP_EXPANDER_B): "pass30",
