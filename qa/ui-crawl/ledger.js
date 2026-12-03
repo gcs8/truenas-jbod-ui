@@ -369,6 +369,7 @@ async function clearAndVerify(entry, { fetchImpl = fetch, attempts = 3, verifyMs
     try {
       const payload = { action: "CLEAR" };
       if (typeof entry.generation === "string" && entry.generation) payload.lease_generation = entry.generation;
+      if (typeof entry.leaseBootEpoch === "string" && entry.leaseBootEpoch) payload.lease_boot_epoch = entry.leaseBootEpoch;
       const response = await fetchImpl(`${entry.origin}${entry.path}${scopeQuery(entry)}`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "application/json" },

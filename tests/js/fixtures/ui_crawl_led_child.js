@@ -44,8 +44,28 @@ const guards = createExitGuards({ ledger, outDir, sweepOptions: { verifyMs: 3000
   });
   const url = `${origin}/api/slots/5/led?system_id=sys-a&enclosure_id=enc-1`;
   const lease = ledger.arm(armedEntry(url, "main.led"));
-  const response = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "IDENTIFY" }) });
-  if (!response.ok || !(await response.json()).identify_active) throw new Error("fixture identify not acknowledged");
+  const issue = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action: "ISSUE", lease_generation: lease.generation }),
+  });
+  const issued = await issue.json();
+  if (!issue.ok || issued.lease_issued !== true || issued.lease_generation !== lease.generation ||
+      typeof issued.lease_boot_epoch !== "string") throw new Error("fixture lease issue not acknowledged");
+  ledger.update({ requestId: lease.requestId }, { leaseBootEpoch: issued.lease_boot_epoch });
+  const response = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      action: "IDENTIFY",
+      lease_generation: lease.generation,
+      lease_boot_epoch: issued.lease_boot_epoch,
+    }),
+  });
+  const acknowledged = await response.json();
+  if (!response.ok || !acknowledged.identify_active || acknowledged.lease_generation !== lease.generation) {
+    throw new Error("fixture identify not acknowledged for its generation");
+  }
   ledger.update({ requestId: lease.requestId }, { pending: false });
   process.stdout.write("ARMED\n");
   if (mode === "block") {

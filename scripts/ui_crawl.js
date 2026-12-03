@@ -14,8 +14,10 @@
 // Identify cleanup (#1117): a live run that may turn on a locate light needs
 // --led-ledger FILE (keep it outside the run's --out, the same file for every
 // run). Every IDENTIFY is a lease in that file (--led-lease-ms, default 20 s,
-// at most 120 s). IDENTIFY and CLEAR carry the lease's stable generation, so
-// the application serializes them for that bay and refuses a stale IDENTIFY.
+// at most 120 s). The crawler first asks the application to issue the lease's
+// durable generation for this process boot. IDENTIFY and CLEAR carry that
+// generation and boot epoch, so the application refuses a stale generation
+// after cleanup, a later generation's cycle, or an application restart.
 // An independent watchdog process (qa/ui-crawl/led-watchdog.js, started
 // detached before the crawl) turns the bay off when
 // the lease expires or this process disappears, SIGKILL included; no
@@ -76,6 +78,9 @@ const FIXTURE_ORIGINS = {
 };
 const WATCHDOG_SCRIPT = path.join(__dirname, "..", "qa", "ui-crawl", "led-watchdog.js");
 const REPO_ROOT = path.resolve(__dirname, "..");
+// PR #1638 owns the stop/recovery fencing needed before either live write
+// class can be re-enabled. Fixture crawls continue to exercise both classes.
+const LIVE_ACTUATION_DISABLED = Object.freeze({ "app-write-revert": "#1638", led: "#1638" });
 
 function parseArgs(argv) {
   const args = { pages: null, states: null, widths: null, systems: null, allow: [], paceMs: null, cdpEnv: "BROWSER_CDP_URL", axe: true };
@@ -126,6 +131,11 @@ function parseArgs(argv) {
   for (const cls of args.allow) if (!["app-write-revert", "led"].includes(cls)) throw new Error(`unknown class ${cls}`);
   if (args.allow.length && !args.fixture && !args.writeSystem) throw new Error("--allow on a live stack needs --write-system");
   if (args.allow.includes("led") && !args.fixture && !args.ledLedger) throw new Error("--allow led on a live stack needs --led-ledger (crash-safe identify cleanup)");
+  const disabled = args.fixture ? [] : args.allow.filter((cls) => LIVE_ACTUATION_DISABLED[cls]);
+  if (disabled.length) {
+    const blockers = [...new Set(disabled.map((cls) => LIVE_ACTUATION_DISABLED[cls]))];
+    throw new Error(`live ${disabled.join(" and ")} actuation is disabled until ${blockers.join(" and ")} ${blockers.length > 1 ? "are" : "is"} merged; run the live crawl read-only (drop --allow) or use --fixture`);
+  }
   return args;
 }
 

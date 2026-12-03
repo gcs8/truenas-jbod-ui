@@ -81,6 +81,7 @@ class LedAction(str, Enum):
     identify = "IDENTIFY"
     fault = "FAULT"
     clear = "CLEAR"
+    issue = "ISSUE"
 
 
 class ManualMapping(BaseModel):
@@ -600,6 +601,7 @@ class SasFabricSnapshot(BaseModel):
 class LedRequest(BaseModel):
     action: LedAction
     lease_generation: UUID | None = None
+    lease_boot_epoch: UUID | None = None
 
 
 class DiskInventorySyncMode(str, Enum):

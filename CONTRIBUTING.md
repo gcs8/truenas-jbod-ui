@@ -539,8 +539,10 @@ follow-up fails the run. Live write and identify actuation requires the
 explicit `--allow app-write-revert,led --write-system ID --led-ledger FILE`
 bindings. A signal prevents another app-local write and waits for the active
 write to revert and verify before the process exits. IDENTIFY and CLEAR
-requests carry the same durable lease generation; the application serializes
-that generation for the bay, so a delayed IDENTIFY cannot overtake cleanup.
+requests use a durable lease generation that the application explicitly issues
+for that bay and process boot before IDENTIFY can act. IDENTIFY and CLEAR carry
+that generation and boot epoch; the application serializes it for the bay, so
+a delayed IDENTIFY from a cleared or prior-boot generation is refused.
 The watchdog keeps covering the generation until cleanup settles and verifies
 the light off. The write system, target enclosure and captured object remain
 bound throughout (the bay, or the enclosure for a rename, whose `object_id`

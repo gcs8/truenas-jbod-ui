@@ -4,10 +4,12 @@ import asyncio
 import errno
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
+from uuid import UUID
 
 from fastapi import HTTPException
 
@@ -513,7 +515,7 @@ class MappingImportRouteTests(unittest.TestCase):
         service.schedule_led_snapshot_refresh = Mock()
         registry = Mock()
         registry.get_service.return_value = service
-        generation = "11111111-1111-4111-8111-111111111111"
+        generation = UUID("11111111-1111-4111-8111-111111111111")
         state = {"active": False}
         calls: list[str] = []
 
@@ -548,16 +550,34 @@ class MappingImportRouteTests(unittest.TestCase):
                 }
 
             service.set_slot_led = set_slot_led
+            issue_response = await route.endpoint(
+                slot=2,
+                payload=LedRequest(action=LedAction.issue, lease_generation=generation),
+                system_id="system-generation",
+                enclosure_id="enc-generation",
+            )
+            issue_body = json.loads(issue_response.body)
+            self.assertTrue(issue_body["lease_issued"])
+            self.assertEqual(issue_body["lease_generation"], str(generation))
+            boot_epoch = UUID(issue_body["lease_boot_epoch"])
             identify = asyncio.create_task(route.endpoint(
                 slot=2,
-                payload=LedRequest(action=LedAction.identify, lease_generation=generation),
+                payload=LedRequest(
+                    action=LedAction.identify,
+                    lease_generation=generation,
+                    lease_boot_epoch=boot_epoch,
+                ),
                 system_id="system-generation",
                 enclosure_id="enc-generation",
             ))
             await identify_started.wait()
             clear = asyncio.create_task(route.endpoint(
                 slot=2,
-                payload=LedRequest(action=LedAction.clear, lease_generation=generation),
+                payload=LedRequest(
+                    action=LedAction.clear,
+                    lease_generation=generation,
+                    lease_boot_epoch=boot_epoch,
+                ),
                 system_id="system-generation",
                 enclosure_id="enc-generation",
             ))
@@ -569,22 +589,44 @@ class MappingImportRouteTests(unittest.TestCase):
             with self.assertRaises(HTTPException) as stale:
                 await route.endpoint(
                     slot=2,
-                    payload=LedRequest(action=LedAction.identify, lease_generation=generation),
+                    payload=LedRequest(
+                        action=LedAction.identify,
+                        lease_generation=generation,
+                        lease_boot_epoch=boot_epoch,
+                    ),
                     system_id="system-generation",
                     enclosure_id="enc-generation",
                 )
 
-            reordered_generation = "22222222-2222-4222-8222-222222222222"
+            reordered_generation = UUID("22222222-2222-4222-8222-222222222222")
+            reordered_issue = await route.endpoint(
+                slot=3,
+                payload=LedRequest(
+                    action=LedAction.issue,
+                    lease_generation=reordered_generation,
+                ),
+                system_id="system-generation",
+                enclosure_id="enc-generation",
+            )
+            reordered_epoch = UUID(json.loads(reordered_issue.body)["lease_boot_epoch"])
             await route.endpoint(
                 slot=3,
-                payload=LedRequest(action=LedAction.clear, lease_generation=reordered_generation),
+                payload=LedRequest(
+                    action=LedAction.clear,
+                    lease_generation=reordered_generation,
+                    lease_boot_epoch=reordered_epoch,
+                ),
                 system_id="system-generation",
                 enclosure_id="enc-generation",
             )
             with self.assertRaises(HTTPException) as reordered:
                 await route.endpoint(
                     slot=3,
-                    payload=LedRequest(action=LedAction.identify, lease_generation=reordered_generation),
+                    payload=LedRequest(
+                        action=LedAction.identify,
+                        lease_generation=reordered_generation,
+                        lease_boot_epoch=reordered_epoch,
+                    ),
                     system_id="system-generation",
                     enclosure_id="enc-generation",
                 )
@@ -603,13 +645,195 @@ class MappingImportRouteTests(unittest.TestCase):
 
         self.assertEqual(calls[:4], ["IDENTIFY:start", "IDENTIFY:done", "CLEAR:start", "CLEAR:done"])
         self.assertFalse(state["active"], "the delayed identify must not relight the bay after cleanup")
-        self.assertEqual(identify_body["lease_generation"], generation)
-        self.assertEqual(clear_body["lease_generation"], generation)
+        self.assertEqual(identify_body["lease_generation"], str(generation))
+        self.assertEqual(clear_body["lease_generation"], str(generation))
         self.assertEqual(stale.status_code, 409)
         self.assertEqual(stale.headers, {"X-LED-Dispatch": "not-started"})
         self.assertEqual(reordered.status_code, 409)
         self.assertEqual(reordered.headers, {"X-LED-Dispatch": "not-started"})
         self.assertEqual(calls.count("IDENTIFY:start"), 1, "stale generations never reach the LED backend")
+
+    def test_led_gate_rejects_an_older_generation_after_a_newer_cycle(self) -> None:
+        gate = app_routes._LedLeaseGenerationGate()
+        key = ("system-generation", "enc-generation", 2)
+        older = "11111111-1111-4111-8111-111111111111"
+        newer = "22222222-2222-4222-8222-222222222222"
+        operation = AsyncMock(return_value={})
+
+        async def scenario() -> HTTPException:
+            for generation in (older, newer):
+                boot_epoch = await gate.issue(key=key, generation=UUID(generation))
+                await gate.run(
+                    key=key,
+                    generation=UUID(generation),
+                    boot_epoch=boot_epoch,
+                    action=LedAction.identify,
+                    operation=operation,
+                )
+                await gate.run(
+                    key=key,
+                    generation=UUID(generation),
+                    boot_epoch=boot_epoch,
+                    action=LedAction.clear,
+                    operation=operation,
+                )
+            with self.assertRaises(HTTPException) as stale:
+                await gate.run(
+                    key=key,
+                    generation=UUID(older),
+                    boot_epoch=gate.boot_epoch,
+                    action=LedAction.identify,
+                    operation=operation,
+                )
+            return stale.exception
+
+        stale = asyncio.run(scenario())
+
+        self.assertEqual(stale.status_code, 409)
+        self.assertEqual(stale.headers, {"X-LED-Dispatch": "not-started"})
+        self.assertEqual(operation.await_count, 4, "the older generation never reaches the LED backend")
+
+    def test_led_gate_rejects_a_pre_restart_generation_after_restart(self) -> None:
+        key = ("system-generation", "enc-generation", 2)
+        generation = UUID("11111111-1111-4111-8111-111111111111")
+        operation = AsyncMock(return_value={})
+
+        async def scenario() -> HTTPException:
+            before_restart = app_routes._LedLeaseGenerationGate()
+            boot_epoch = await before_restart.issue(key=key, generation=generation)
+            await before_restart.run(
+                key=key,
+                generation=generation,
+                boot_epoch=boot_epoch,
+                action=LedAction.identify,
+                operation=operation,
+            )
+            await before_restart.run(
+                key=key,
+                generation=generation,
+                boot_epoch=boot_epoch,
+                action=LedAction.clear,
+                operation=operation,
+            )
+            after_restart = app_routes._LedLeaseGenerationGate()
+            with self.assertRaises(HTTPException) as stale:
+                await after_restart.run(
+                    key=key,
+                    generation=generation,
+                    boot_epoch=boot_epoch,
+                    action=LedAction.identify,
+                    operation=operation,
+                )
+            return stale.exception
+
+        stale = asyncio.run(scenario())
+
+        self.assertEqual(stale.status_code, 409)
+        self.assertEqual(stale.headers, {"X-LED-Dispatch": "not-started"})
+        self.assertEqual(operation.await_count, 2, "a pre-restart identify never reaches the backend")
+
+    def test_led_gate_evicts_idle_targets_without_reopening_retired_generations(self) -> None:
+        with patch.object(app_routes._LedLeaseGenerationGate, "MAX_TARGETS", 2):
+            gate = app_routes._LedLeaseGenerationGate()
+            operation = AsyncMock(return_value={})
+            generation = UUID("11111111-1111-4111-8111-111111111111")
+
+            async def scenario() -> HTTPException:
+                for slot in (1, 2):
+                    await gate.run(
+                        key=("system-generation", "enc-generation", slot),
+                        generation=generation,
+                        action=LedAction.clear,
+                        operation=operation,
+                    )
+                await gate.run(
+                    key=("system-generation", "enc-generation", 3),
+                    generation=generation,
+                    action=LedAction.clear,
+                    operation=operation,
+                )
+                with self.assertRaises(HTTPException) as stale:
+                    await gate.run(
+                        key=("system-generation", "enc-generation", 1),
+                        generation=generation,
+                        boot_epoch=gate.boot_epoch,
+                        action=LedAction.identify,
+                        operation=operation,
+                    )
+                return stale.exception
+
+            stale = asyncio.run(scenario())
+
+        self.assertEqual(stale.status_code, 409)
+        self.assertEqual(stale.headers, {"X-LED-Dispatch": "not-started"})
+        self.assertEqual(operation.await_count, 3)
+
+    def test_led_gate_evicts_an_expired_unactivated_issue(self) -> None:
+        first_key = ("system-generation", "enc-generation", 1)
+        second_key = ("system-generation", "enc-generation", 2)
+        generation = UUID("11111111-1111-4111-8111-111111111111")
+        operation = AsyncMock(return_value={})
+        with patch.object(app_routes._LedLeaseGenerationGate, "MAX_TARGETS", 1):
+            gate = app_routes._LedLeaseGenerationGate()
+
+            async def scenario() -> HTTPException:
+                boot_epoch = await gate.issue(key=first_key, generation=generation)
+                gate._targets[first_key]["current_expires"] = time.monotonic() - 1
+                await gate.run(
+                    key=second_key,
+                    generation=generation,
+                    action=LedAction.clear,
+                    operation=operation,
+                )
+                with self.assertRaises(HTTPException) as stale:
+                    await gate.run(
+                        key=first_key,
+                        generation=generation,
+                        boot_epoch=boot_epoch,
+                        action=LedAction.identify,
+                        operation=operation,
+                    )
+                return stale.exception
+
+            stale = asyncio.run(scenario())
+
+        self.assertEqual(stale.status_code, 409)
+        self.assertEqual(stale.headers, {"X-LED-Dispatch": "not-started"})
+        self.assertEqual(operation.await_count, 1)
+
+    def test_led_gate_bounds_retired_generations_without_reopening_pruned_ones(self) -> None:
+        key = ("system-generation", "enc-generation", 2)
+        operation = AsyncMock(return_value={})
+        generations = [UUID(f"00000000-0000-4000-8000-{number:012d}") for number in range(1, 4)]
+        with patch.object(app_routes._LedLeaseGenerationGate, "MAX_RETIRED_PER_TARGET", 2):
+            gate = app_routes._LedLeaseGenerationGate()
+
+            async def scenario() -> HTTPException:
+                for generation in generations:
+                    boot_epoch = await gate.issue(key=key, generation=generation)
+                    await gate.run(
+                        key=key,
+                        generation=generation,
+                        boot_epoch=boot_epoch,
+                        action=LedAction.clear,
+                        operation=operation,
+                    )
+                self.assertLessEqual(len(gate._targets[key]["retired"]), 2)
+                with self.assertRaises(HTTPException) as stale:
+                    await gate.run(
+                        key=key,
+                        generation=generations[0],
+                        boot_epoch=gate.boot_epoch,
+                        action=LedAction.identify,
+                        operation=operation,
+                    )
+                return stale.exception
+
+            stale = asyncio.run(scenario())
+
+        self.assertEqual(stale.status_code, 409)
+        self.assertEqual(stale.headers, {"X-LED-Dispatch": "not-started"})
+        self.assertEqual(operation.await_count, 3)
 
     def test_led_refusal_logs_the_bay_and_reason(self) -> None:
         route = next(

@@ -336,9 +336,27 @@ function fakeAppliance() {
       if (led && request.method === "POST") {
         const payload = JSON.parse(body || "{}");
         const action = payload.action;
+        const leaseBootEpoch = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        if (action === "ISSUE") {
+          return response.end(JSON.stringify({
+            ok: true,
+            lease_issued: true,
+            slot: Number(led[1]),
+            requested_active: false,
+            lease_generation: payload.lease_generation,
+            lease_boot_epoch: leaseBootEpoch,
+          }));
+        }
         if (action === "IDENTIFY") lit.add(led[1]);
         else lit.delete(led[1]);
-        return response.end(JSON.stringify({ ok: true, identify_active: action === "IDENTIFY", lease_generation: payload.lease_generation }));
+        return response.end(JSON.stringify({
+          ok: true,
+          slot: Number(led[1]),
+          identify_active: action === "IDENTIFY",
+          requested_active: action === "IDENTIFY",
+          lease_generation: payload.lease_generation,
+          lease_boot_epoch: leaseBootEpoch,
+        }));
       }
       if (url.pathname === "/api/inventory") {
         return response.end(JSON.stringify({ slots: [5, 6].map((slot) => ({ slot, state: "healthy", identify_active: lit.has(String(slot)) })) }));
@@ -396,7 +414,7 @@ test("#1117 SIGKILL mid-identify: the independent watchdog turns the exact bay o
   // The lease in the child is 1500 ms; off must follow within the cap plus a poll.
   await waitFor(() => !appliance.lit.has("5"), () => `still lit after SIGKILL: ${run.out}\n${appliance.seen.map((s) => s.line).join("\n")}`, 6000);
   assert.ok(Date.now() - killedAt < 6000);
-  const clears = appliance.seen.filter((s) => /^POST \/api\/slots\/5\/led\?system_id=sys-a&enclosure_id=enc-1 \{"action":"CLEAR","lease_generation":"[^"]+"\}/.test(s.line));
+  const clears = appliance.seen.filter((s) => /^POST \/api\/slots\/5\/led\?system_id=sys-a&enclosure_id=enc-1 \{"action":"CLEAR","lease_generation":"[^"]+"(?:,"lease_boot_epoch":"[^"]+")?\}/.test(s.line));
   assert.ok(clears.length >= 1, "the watchdog cleared the exact system/enclosure/bay");
   await waitFor(() => !pidAlive(watchdogPid), () => "the watchdog did not exit after the owner died and the ledger emptied", 10_000);
   assert.deepEqual(JSON.parse(fs.readFileSync(run.ledger, "utf8")).armed, []);
@@ -482,7 +500,9 @@ test("#1131 a sweep cannot retire a bay while its browser request can still arri
   let lit = false;
   let forwards = 0;
   const forwarded = [];
+  const issued = [];
   const cleanupBodies = [];
+  const bootEpoch = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
   const send = (action, reply) => handler({
     request: () => ({ method: () => "POST", url: () => ORIGIN + bay, postData: () => JSON.stringify({ action }),
       headers: () => ({}) }),
@@ -490,12 +510,30 @@ test("#1131 a sweep cannot retire a bay while its browser request can still arri
     fetch: async (options) => {
       assert.equal(options.maxRedirects, 0);
       assert.equal(options.maxRetries, 0);
+      const payload = JSON.parse(options.postData);
+      if (payload.action === "ISSUE") {
+        issued.push(payload);
+        return {
+          ok: () => true,
+          dispose: async () => {},
+          json: async () => ({
+            ok: true,
+            lease_issued: true,
+            slot: 5,
+            requested_active: false,
+            lease_generation: payload.lease_generation,
+            lease_boot_epoch: bootEpoch,
+          }),
+        };
+      }
       forwarded.push({ action, options });
       forwards++;
       return reply;
     },
   });
-  const ack = (active, generation) => ({ ok: () => true, dispose: async () => {}, json: async () => ({ ok: true, slot: 5, requested_active: active, lease_generation: generation }) });
+  const ack = (active, generation) => ({ ok: () => true, dispose: async () => {}, json: async () => ({
+    ok: true, slot: 5, requested_active: active, lease_generation: generation, lease_boot_epoch: bootEpoch,
+  }) });
   let reads = 0;
   const sweep = (onRead = () => {}) => sweepLedger(ledger, { settleMs: 10, fetchImpl: async (_, opts) => {
     let leaseGeneration;
@@ -509,12 +547,18 @@ test("#1131 a sweep cannot retire a bay while its browser request can still arri
   } });
   const identify = Promise.withResolvers();
   const pending = send("IDENTIFY", identify.promise);
+  await waitFor(() => forwards === 1, () => "IDENTIFY was not forwarded after lease issue");
+  assert.equal(issued.length, 1);
   assert.equal(forwards, 1);
   const generation = ledger.entries()[0].generation;
   assert.match(generation, /^[0-9a-f-]{36}$/);
-  assert.equal(JSON.parse(forwarded[0].options.postData).lease_generation, generation);
+  assert.equal(issued[0].lease_generation, generation, "ISSUE carries the durable generation");
+  const identifyBody = JSON.parse(forwarded[0].options.postData);
+  assert.equal(identifyBody.lease_generation, generation);
+  assert.equal(identifyBody.lease_boot_epoch, bootEpoch);
   const interrupted = await sweep();
   assert.equal(cleanupBodies[0].lease_generation, generation);
+  assert.equal(cleanupBodies[0].lease_boot_epoch, bootEpoch);
   assert.equal(interrupted.ok, false, "off before the IDENTIFY reply is not cleanup");
   assert.equal(interrupted.remaining, 1);
   await send("CLEAR", Promise.resolve(ack(false, generation)));
@@ -528,7 +572,9 @@ test("#1131 a sweep cannot retire a bay while its browser request can still arri
   let reordered;
   const stale = await sweep(() => { reordered ??= send("CLEAR", clear.promise); });
   assert.equal(forwards, 2);
-  assert.equal(JSON.parse(forwarded[1].options.postData).lease_generation, generation, "CLEAR stays bound to the IDENTIFY lease generation");
+  const clearBody = JSON.parse(forwarded[1].options.postData);
+  assert.equal(clearBody.lease_generation, generation, "CLEAR stays bound to the IDENTIFY lease generation");
+  assert.equal(clearBody.lease_boot_epoch, bootEpoch, "CLEAR stays bound to the issuing application boot");
   assert.equal(stale.ok, false, "an earlier sweep cannot remove a newer pending CLEAR");
   assert.equal(stale.remaining, 1);
   clear.resolve(ack(false, generation));

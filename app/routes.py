@@ -7,13 +7,15 @@ import json
 import logging
 import socket
 import sys
+import time
+from collections import deque
 from datetime import (
     datetime,  # noqa: F401  (kept importable here)
     timedelta,  # noqa: F401  (kept importable here)
     timezone,  # noqa: F401  (kept importable here)
 )
 from typing import Any, Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import (
     APIRouter,
@@ -312,12 +314,20 @@ SMART_BATCH_TLS_TRUST_DETAIL = (
 
 
 class _LedLeaseGenerationGate:
-    """Serialize crawler identify/clear calls for one durable lease generation."""
+    """Serialize crawler LED calls and reject generations this boot did not issue."""
 
-    MAX_TARGETS = 4096
+    MAX_TARGETS: int = 4096
+    MAX_RETIRED_PER_TARGET: int = 64
+    RETIRED_TTL_SECONDS: float = 5 * 60
+    ISSUED_TTL_SECONDS: float = 5 * 60
 
     def __init__(self) -> None:
+        self._boot_epoch = uuid4()
         self._targets: dict[tuple[str, str | None, int], dict[str, Any]] = {}
+
+    @property
+    def boot_epoch(self) -> UUID:
+        return self._boot_epoch
 
     @staticmethod
     def _refusal(detail: str, *, status_code: int = 409) -> HTTPException:
@@ -327,28 +337,115 @@ class _LedLeaseGenerationGate:
             headers={"X-LED-Dispatch": "not-started"},
         )
 
+    def _prune_retired(self, target: dict[str, Any], *, now: float) -> None:
+        retired_order: deque[tuple[str, float]] = target["retired_order"]
+        retired: set[str] = target["retired"]
+        while retired_order and (
+            len(retired_order) > self.MAX_RETIRED_PER_TARGET
+            or now - retired_order[0][1] >= self.RETIRED_TTL_SECONDS
+        ):
+            generation, _retired_at = retired_order.popleft()
+            retired.discard(generation)
+
+    def _expire_issued(self, target: dict[str, Any], *, now: float) -> None:
+        if (
+            target["current"] is not None
+            and not target["identified"]
+            and target["current_expires"] is not None
+            and now >= target["current_expires"]
+        ):
+            self._retire(target, target["current"], now=now)
+
+    def _retire(self, target: dict[str, Any], generation: str, *, now: float) -> None:
+        if generation not in target["retired"]:
+            target["retired"].add(generation)
+            target["retired_order"].append((generation, now))
+        if target["current"] == generation:
+            target["current"] = None
+            target["identified"] = False
+            target["current_expires"] = None
+        self._prune_retired(target, now=now)
+
     def _target(self, key: tuple[str, str | None, int]) -> dict[str, Any]:
         target = self._targets.get(key)
         if target is not None:
+            target["users"] += 1
             return target
         if len(self._targets) >= self.MAX_TARGETS:
-            raise self._refusal(
-                "Locate-light lease generation capacity is full; restart after confirming all lights are off.",
-                status_code=503,
-            )
+            now = time.monotonic()
+            for candidate in self._targets.values():
+                if candidate["users"] == 0 and not candidate["lock"].locked():
+                    self._expire_issued(candidate, now=now)
+                    self._prune_retired(candidate, now=now)
+            idle = [
+                (candidate["last_used"], candidate_key)
+                for candidate_key, candidate in self._targets.items()
+                if candidate["users"] == 0
+                and candidate["current"] is None
+                and not candidate["lock"].locked()
+            ]
+            if not idle:
+                raise self._refusal(
+                    "Locate-light lease generation capacity is full; retry after active leases clear.",
+                    status_code=503,
+                )
+            _last_used, evicted_key = min(idle)
+            del self._targets[evicted_key]
         target = {
             "lock": asyncio.Lock(),
-            "active": None,
-            "retired": None,
+            "current": None,
+            "identified": False,
+            "current_expires": None,
+            "retired": set(),
+            "retired_order": deque(),
+            "last_used": time.monotonic(),
+            "users": 1,
         }
         self._targets[key] = target
         return target
+
+    @staticmethod
+    def _release_target(target: dict[str, Any]) -> None:
+        target["users"] -= 1
+        target["last_used"] = time.monotonic()
+
+    async def issue(
+        self,
+        *,
+        key: tuple[str, str | None, int],
+        generation: UUID,
+    ) -> UUID:
+        """Issue one generation for this bay and application-process boot."""
+
+        generation_text = str(generation)
+        target = self._target(key)
+        try:
+            async with target["lock"]:
+                now = time.monotonic()
+                self._expire_issued(target, now=now)
+                self._prune_retired(target, now=now)
+                if generation_text in target["retired"]:
+                    raise self._refusal(
+                        "This locate-light lease generation was already cleared."
+                    )
+                if target["current"] not in {None, generation_text}:
+                    raise self._refusal(
+                        "Another locate-light lease generation is active for this bay."
+                    )
+                if target["current"] is None:
+                    target["current"] = generation_text
+                    target["identified"] = False
+                    target["current_expires"] = now + self.ISSUED_TTL_SECONDS
+                return self._boot_epoch
+        finally:
+            self._release_target(target)
 
     async def run(
         self,
         *,
         key: tuple[str, str | None, int],
         generation: UUID | None,
+        boot_epoch: UUID | None = None,
         action: LedAction,
         operation: Any,
     ) -> Any:
@@ -356,29 +453,44 @@ class _LedLeaseGenerationGate:
             return await operation()
         generation_text = str(generation)
         target = self._target(key)
-        async with target["lock"]:
-            if action == LedAction.identify:
-                if generation_text == target["retired"]:
-                    raise self._refusal(
-                        "This locate-light lease generation was already cleared."
-                    )
-                if target["active"] not in {None, generation_text}:
-                    raise self._refusal(
-                        "Another locate-light lease generation is active for this bay."
-                    )
-                target["active"] = generation_text
-            elif action == LedAction.clear:
-                if target["active"] not in {None, generation_text}:
-                    raise self._refusal(
-                        "This clear does not match the active locate-light lease generation."
-                    )
-                target["retired"] = generation_text
-                target["active"] = None
-            else:
+        try:
+            async with target["lock"]:
+                now = time.monotonic()
+                self._expire_issued(target, now=now)
+                self._prune_retired(target, now=now)
+                if action == LedAction.identify:
+                    if boot_epoch != self._boot_epoch:
+                        raise self._refusal(
+                            "This locate-light lease generation was not issued by this application process."
+                        )
+                    if generation_text in target["retired"]:
+                        raise self._refusal(
+                            "This locate-light lease generation was already cleared."
+                        )
+                    if target["current"] != generation_text:
+                        detail = (
+                            "This locate-light lease generation was not issued since this application started."
+                            if target["current"] is None
+                            else "Another locate-light lease generation is active for this bay."
+                        )
+                        raise self._refusal(detail)
+                    result = await operation()
+                    target["identified"] = True
+                    target["current_expires"] = None
+                    return result
+                if action == LedAction.clear:
+                    if target["current"] not in {None, generation_text}:
+                        raise self._refusal(
+                            "This clear does not match the active locate-light lease generation."
+                        )
+                    result = await operation()
+                    self._retire(target, generation_text, now=time.monotonic())
+                    return result
                 raise self._refusal(
                     "Lease generations apply only to identify and clear actions."
                 )
-            return await operation()
+        finally:
+            self._release_target(target)
 
 
 def build_router() -> APIRouter:
@@ -789,10 +901,33 @@ def build_router() -> APIRouter:
 
         raw_generation = getattr(payload, "lease_generation", None)
         lease_generation = raw_generation if isinstance(raw_generation, UUID) else None
+        raw_boot_epoch = getattr(payload, "lease_boot_epoch", None)
+        lease_boot_epoch = raw_boot_epoch if isinstance(raw_boot_epoch, UUID) else None
+        lease_key = (service.system.id, enclosure_id, slot)
+        if payload.action == LedAction.issue:
+            if lease_generation is None:
+                raise led_lease_generations._refusal(
+                    "Issuing a locate-light lease requires a generation."
+                )
+            issued_boot_epoch = await led_lease_generations.issue(
+                key=lease_key,
+                generation=lease_generation,
+            )
+            return JSONResponse({
+                "ok": True,
+                "system_id": service.system.id,
+                "enclosure_id": enclosure_id,
+                "slot": slot,
+                "requested_active": False,
+                "lease_generation": str(lease_generation),
+                "lease_boot_epoch": str(issued_boot_epoch),
+                "lease_issued": True,
+            })
         try:
             result = await led_lease_generations.run(
-                key=(service.system.id, enclosure_id, slot),
+                key=lease_key,
                 generation=lease_generation,
+                boot_epoch=lease_boot_epoch,
                 action=payload.action,
                 operation=apply_led_action,
             )
@@ -828,6 +963,7 @@ def build_router() -> APIRouter:
         }
         if lease_generation is not None:
             response["lease_generation"] = str(lease_generation)
+            response["lease_boot_epoch"] = str(led_lease_generations.boot_epoch)
         return JSONResponse(response)
 
     @router.post(
