@@ -38,6 +38,7 @@ from app.models.domain import (
 )
 from app.script_json import register_script_json_filters
 from app.services.profile_registry import ProfileRegistry
+from app.services.public_demo_wiring import DemoWiring, build_wiring_snapshot
 from app.services.snapshot_export import SnapshotExportService
 from app.services.storage_view_templates import get_storage_view_template
 from app.services.storage_views import (
@@ -190,6 +191,7 @@ class PublicDemoFabricController(FixtureModel):
 
 
 class PublicDemoStorageFabric(FixtureModel):
+    wiring: DemoWiring | None = None
     controllers: list[PublicDemoFabricController] = Field(min_length=2, max_length=2)
 
     @model_validator(mode="after")
@@ -240,6 +242,14 @@ class PublicDemoFixture(FixtureModel):
             raise ValueError("public demo fixture must declare slots 0 through 59 in order")
         if {view.id for view in self.storage_views} != {"boot-doms", "nvme-carrier-x4"}:
             raise ValueError("public demo fixture must declare both synthetic storage views")
+        wiring = self.storage_fabric.wiring
+        if wiring is not None:
+            if set(n for bays in wiring.enclosure_bays for n in bays) != {s.slot for s in self.slots}:
+                raise ValueError("wiring must cover the selected enclosure")
+            if {d.controller for d in wiring.domains} != {c.id for c in self.storage_fabric.controllers}:
+                raise ValueError("wiring controller mismatch")
+            if any(self.slots[n].state == SlotState.empty for d in wiring.domains for chip in d.expanders for n, _ in chip.ports):
+                raise ValueError("wiring cannot attach to an empty bay")
         for view in self.storage_views:
             slot_indices = {slot.slot_index for slot in view.slots}
             if len(slot_indices) != len(view.slots):
@@ -354,6 +364,8 @@ def build_public_demo_sas_fabric(
 
     source = fixture or load_public_demo_fixture()
     seed = source.storage_fabric
+    if seed.wiring is not None:
+        return build_wiring_snapshot(source, seed.wiring)
     slot_states = {slot.slot: slot.state for slot in source.slots}
 
     nodes: list[SasFabricNode] = [
@@ -646,6 +658,20 @@ async def build_public_demo_html(
     templates = Jinja2Templates(directory=str(ROOT / "app" / "templates"))
     register_script_json_filters(templates.env)
     bundle = build_public_demo_snapshot_bundle(fixture=fixture, settings=resolved_settings)
+    # This environment belongs only to the public fixture, never to ordinary exports.
+    templates.env.globals.update(demo_fabric=bundle.sas_fabric, demo_fabric_assets={
+        name: (ROOT / "app" / "static" / name).read_text(encoding="utf-8")
+        for name in (
+            "sas_fabric_topology.css",
+            "public_demo_fabric.js",
+            "sas_fabric_transport.js",
+            "sas_fabric_topology_layout.js",
+            "sas_fabric_topology_ui.js",
+            "sas_fabric_topology_evidence.js",
+            "sas_fabric_topology.js",
+            "sas_fabric_view.js",
+        )
+    })
     exporter = SnapshotExportService(
         resolved_settings,
         PublicDemoHistoryBackend(fixture),

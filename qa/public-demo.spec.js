@@ -47,6 +47,43 @@ function resolveSlotFocusArtifact() {
   return resolveArtifactPath(process.env.SLOT_FOCUS_ARTIFACT);
 }
 
+for (const [width, height] of [[1280, 720], [1920, 1080]]) {
+  test(`saved Storage Fabric pages at ${width} use no network`, async ({ page }) => {
+    test.skip(!process.env.PUBLIC_DEMO_ARTIFACT || path.resolve(resolvePublicDemoArtifact()) ===
+      path.resolve(repoRoot, "public-demo/index.html"), "requires the current-source demo");
+    await page.setViewportSize({ width, height });
+    const requests = [], errors = [];
+    const captureDir = process.env.PUBLIC_DEMO_FABRIC_SCREENSHOTS;
+    const url = pathToFileURL(resolvePublicDemoArtifact()).href;
+    page.on("request", request => { if (request.url() !== url) requests.push(request.url()); });
+    page.on("pageerror", error => errors.push(error.message));
+    await page.goto(url);
+    await page.locator("#sas-fabric-toggle-button").click();
+    const open = page.locator("#demo-open-fabric");
+    await open.click();
+    for (const [mode, title, selector] of [
+      ["lanes", "Storage Lanes", ".fabric-lane-board"], ["impact", "Impact Map", ".fabric-impact-card"],
+      ["trace", "Physical Trace", ".fabric-trace-grid"], ["disk", "Disk Path", ".disk-path-board"],
+      ["topology", "Topology", "svg.fabric-topology-svg"],
+    ]) {
+      await page.locator(`#fabric-mode-${mode}`).click();
+      await expect(page.locator("#fabric-map-title")).toHaveText(title);
+      await expect(page.locator(`#fabric-map-panel ${selector}`).first()).toBeVisible();
+      await expect(page.locator("#fabric-refresh-button")).toBeDisabled();
+      await expect(page.locator("#fabric-status-text")).toHaveText("This offline copy shows a saved connection map. It cannot refresh.");
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+      if (captureDir) {
+        await page.locator("#fabric-map-title").evaluate(el => el.scrollIntoView({ block: "start" }));
+        await page.screenshot({ path: path.join(captureDir, `fabric-${width}-${mode}.png`), animations: "disabled" });
+      }
+    }
+    await page.locator("#fabric-back-button").click();
+    await expect(open).toBeFocused();
+    expect(errors).toEqual([]);
+    expect(requests).toEqual([]);
+  });
+}
+
 async function startPagesServer(artifactPath) {
   const payload = fs.readFileSync(artifactPath);
   const requests = [];
@@ -185,11 +222,10 @@ test("public demo static artifact is explorable without a live backend", async (
   await expect(firstLayout.locator(".sas-fabric-bay-edge-label")).toHaveText("System front / latch edge");
   await expect(page.locator("#sas-fabric-lanes .sas-fabric-bay-overflow")).toHaveCount(0);
 
-  // Lane one owns bays 0-44: those are selectable chips, and the bays it does
-  // not own are placeholders - dim where the fixture has a disk, empty where
-  // it does not.
+  // Both builds keep occupied and empty placeholders for bays outside a lane.
   await expect(firstLayout.locator('button.sas-fabric-bay-chip[data-sas-fabric-slot="0"]')).toHaveCount(1);
-  await expect(firstLayout.locator('button.sas-fabric-bay-chip[data-sas-fabric-slot="57"]')).toHaveCount(0);
+  const savedPage = await page.locator("#demo-open-fabric").count();
+  await expect(firstLayout.locator('button.sas-fabric-bay-chip[data-sas-fabric-slot="57"]')).toHaveCount(savedPage ? 1 : 0);
   await expect(firstLayout.locator("span.sas-fabric-bay-chip.is-outside")).not.toHaveCount(0);
   await expect(firstLayout.locator("span.sas-fabric-bay-chip.is-empty")).not.toHaveCount(0);
 
@@ -321,7 +357,7 @@ test("public demo desktop accessibility contract holds at supported viewports", 
     await page.setViewportSize(viewport);
     await page.goto(demoURL, { waitUntil: "load" });
     await expect(page.locator("main")).toHaveCount(1);
-    await expect(page.locator("h1")).toHaveCount(1);
+    await expect(page.getByRole("heading", { level: 1 })).toHaveCount(1);
     await expect(page.locator("#enclosure-select")).toHaveAccessibleName(/enclosure|view/i);
     await expect(page.locator("#slot-scroll-hint")).toBeHidden();
     const geometry = await page.evaluate(() => ({

@@ -605,7 +605,7 @@ class PublicDemoFixtureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["platform"], "core")
         self.assertEqual(payload["selected_enclosure_id"], PUBLIC_DEMO_ENCLOSURE_ID)
         self.assertEqual(len(payload["controllers"]), 2)
-        self.assertEqual(len(payload["paths"]), 3)
+        self.assertEqual(len(payload["paths"]), 2)
 
         lane_one = [
             slot_number
@@ -619,20 +619,46 @@ class PublicDemoFixtureTests(unittest.IsolatedAsyncioTestCase):
             if path["controller"] == "demo-hba-1"
             for slot_number in path["slots"]
         ]
-        self.assertEqual(sorted(lane_one), list(range(45)))
-        self.assertEqual(sorted(lane_two), list(range(45, 60)))
-
-        kinds = {node["kind"] for node in payload["nodes"]}
-        self.assertEqual(kinds, {"host", "controller", "expander", "ses-enclosure"})
-        self.assertEqual(
-            sorted(trace["kind"] for trace in payload["traces"] if trace["kind"] != "bay"),
-            ["path", "path", "path"],
-        )
+        self.assertEqual(sorted(lane_one), sorted(lane_two))
+        self.assertEqual(len(set(lane_one)), 45)
+        self.assertEqual(len(lane_one), len(set(lane_one)))
+        self.assertEqual(len(lane_two), len(set(lane_two)))
         self.assertIn("bay:57", {trace["id"] for trace in payload["traces"]})
-        self.assertEqual(
-            [path["state"] for path in payload["paths"]],
-            ["active", "fail", "active"],
-        )
+        self.assertEqual({p["state"] for p in payload["paths"]}, {"unknown"})
+
+    def test_wiring_refuses_unbounded_or_ambiguous_endpoint_evidence(self) -> None:
+        source = json.loads(PUBLIC_DEMO_FIXTURE_PATH.read_text(encoding="utf-8"))
+        chip = source["storage_fabric"]["wiring"]["domains"][0]["expanders"][0]
+        for field, invalid in (("parent", 0), ("ports", chip["ports"] * 61),
+                               ("lanes", [chip["lanes"][0]] * 2), ("enclosure", 127),
+                               ("sas_address", "not-a-fixture-field")):
+            with self.subTest(field=field):
+                from unittest.mock import patch
+                with patch.dict(chip, {field: invalid}), self.assertRaises(ValidationError):
+                    PublicDemoFixture.model_validate(source)
+
+    def test_standalone_wiring_has_owned_dual_ports_and_reciprocal_lanes(self) -> None:
+        payload = build_public_demo_sas_fabric()
+        cables = [edge for edge in payload.links if edge.kind in {"controller-expander", "expander-expander"}]
+        self.assertCountEqual([edge.kind for edge in cables], ["controller-expander"] * 2 + ["expander-expander"] * 2)
+        for cable in cables:
+            self.assertEqual(cable.reported_lanes.lane_count, 8)
+            self.assertEqual(len(set(cable.reported_lanes.source_phys)), 8)
+            self.assertEqual(len(set(cable.reported_lanes.target_phys)), 8)
+        joined = [t for t in payload.traces if t.kind == "bay" and t.metrics.get("mpr_devices")]
+        self.assertEqual(len(joined), 45)
+        ports = set()
+        nodes = {n.id: n for n in payload.nodes}
+        for bay in joined:
+            rows = bay.metrics["mpr_devices"]
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(len({r["controller"] for r in rows}), 2)
+            for row in rows:
+                expander = nodes[row["expander_ids"][0]]
+                self.assertEqual(expander.controller_id, "controller:" + row["controller"])
+                self.assertEqual(sum(phy.get("dev_handle") == row["handle"] for phy in expander.raw["phys"]), 1)
+                ports.add(row["sas_address"])
+        self.assertEqual(len(ports), 90)
 
     def test_public_demo_html_embeds_the_frozen_storage_fabric(self) -> None:
         bundle = build_public_demo_snapshot_bundle()

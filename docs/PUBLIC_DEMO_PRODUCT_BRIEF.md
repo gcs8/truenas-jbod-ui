@@ -23,7 +23,10 @@ The checked artifact supports these offline actions:
 - inspect model, serial, pool, temperature, and topology fields;
 - open the preloaded history panel and change its metric or time window;
 - turn on heat-map mode and scrub the preloaded timeline;
-- open the read-only Storage Fabric summary that explains why live refresh is unavailable.
+- open the saved Connections summary, then choose **Open full page** to explore
+  Storage Lanes, Impact Map, Physical Trace, Disk Path and Topology. The map
+  shows synthetic disk-port identities and controller-local PHYs. It cannot
+  refresh, read SMART from a host, or rename equipment.
 
 The artifact makes no API request. Refresh, setup, export, disk-sync, mapping, locator, and LED controls are absent, disabled, or hidden. Browser tests fail if an offline interaction contacts another origin or exposes an actionable live-only control.
 
@@ -35,7 +38,7 @@ A successful demo check proves only that the checked public fixture renders and 
 
 ## Fixture strategy
 
-`tests/fixtures/public_demo/public_demo.json` is the only data input. Its schema allows one synthetic TrueNAS CORE system, a synthetic 60-bay enclosure, deterministic disks and gaps, two synthetic views, preloaded history, and a bounded fabric summary. Identifiers use explicit `demo-*` and `DEMO-*` forms.
+`tests/fixtures/public_demo/public_demo.json` is the only data input. Its schema allows one synthetic TrueNAS CORE system, a synthetic 60-bay enclosure, deterministic disks and gaps, two synthetic views, preloaded history, and a bounded fabric wiring map. Identifiers use explicit `demo-*` and `DEMO-*` forms.
 
 `app/services/public_demo_fixture.py` rejects unknown fields and values that do not match the fixture contract. `scripts/build_public_demo.py` ignores ambient app configuration and local runtime state. `scripts/public_demo_inputs.py` declares the complete source graph. The generated artifact embeds a hash for every declared input.
 

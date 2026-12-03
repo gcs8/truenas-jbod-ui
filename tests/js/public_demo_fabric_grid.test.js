@@ -40,11 +40,8 @@ test("the generated public demo embeds a frozen fabric payload that lights the b
   assert.equal(payload.available, true);
   assert.equal(payload.platform, "core");
   assert.equal(payload.controllers.length, 2);
-  assert.equal(payload.paths.length, 3);
-  assert.ok(
-    payload.paths.some((entry) => entry.state !== "active"),
-    "at least one non-active path so the degraded lane is visible"
-  );
+  assert.equal(payload.paths.length, 2);
+  assert.equal(payload.expanders.length, 4);
 
   const laneSlots = new Map();
   for (const entry of payload.paths) {
@@ -52,7 +49,7 @@ test("the generated public demo embeds a frozen fabric payload that lights the b
     entry.slots.forEach((slotNumber) => seen.add(slotNumber));
     laneSlots.set(entry.controller, seen);
   }
-  assert.equal(laneSlots.size, 2, "two lanes, so each grid dims the bays the other owns");
+  assert.equal(laneSlots.size, 2, "two controller domains");
   for (const [controller, slots] of laneSlots) {
     assert.ok(slots.size > 0 && slots.size < 60, `${controller} must light some bays and dim others`);
   }
@@ -61,7 +58,9 @@ test("the generated public demo embeds a frozen fabric payload that lights the b
   // empty placeholders; populated bays outside a lane become the dim ones.
   const laneOne = laneSlots.get("demo-hba-0");
   assert.equal(laneOne.has(45), false, "bay 45 is empty and outside lane one");
-  assert.equal(laneOne.has(57), false, "bay 57 is populated and outside lane one");
+  assert.equal(laneOne.has(57), true, "bay 57 has a member on each controller");
+  assert.deepEqual(laneOne, laneSlots.get("demo-hba-1"));
+  assert.equal(laneOne.size, 45);
 
   assert.ok(
     payload.traces.some((trace) => trace.id === "bay:57"),

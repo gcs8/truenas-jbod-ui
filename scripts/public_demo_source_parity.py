@@ -41,6 +41,14 @@ INLINE_SOURCE_WRAPPERS: dict[Path, tuple[str, str]] = {
     Path("app/static/app.js"): ("<script>\n", "\n</script>"),
     Path("app/static/app_smart_formatters.js"): ('<script data-inline-source="app_smart_formatters.js">\n', "\n</script>"),
     Path("app/static/style.css"): ("<style>\n", "\n</style>"),
+    Path("app/static/public_demo_fabric.js"): ('<script data-inline-source="public_demo_fabric.js">\n', "\n</script>"),
+    Path("app/static/sas_fabric_topology.css"): ('<style data-inline-source="sas_fabric_topology.css">\n', "\n</style>"),
+    Path("app/static/sas_fabric_transport.js"): ('<script data-inline-source="sas_fabric_transport.js">\n', "\n</script>"),
+    Path("app/static/sas_fabric_topology_layout.js"): ('<script data-inline-source="sas_fabric_topology_layout.js">\n', "\n</script>"),
+    Path("app/static/sas_fabric_topology_ui.js"): ('<script data-inline-source="sas_fabric_topology_ui.js">\n', "\n</script>"),
+    Path("app/static/sas_fabric_topology_evidence.js"): ('<script data-inline-source="sas_fabric_topology_evidence.js">\n', "\n</script>"),
+    Path("app/static/sas_fabric_topology.js"): ('<script data-inline-source="sas_fabric_topology.js">\n', "\n</script>"),
+    Path("app/static/sas_fabric_view.js"): ('<script data-inline-source="sas_fabric_view.js">\n', "\n</script>"),
 }
 # This module as it existed at a recorded revision. Like the input
 # declaration, it is parsed as text so its parity rules can be read back

@@ -1,7 +1,8 @@
-{% extends "base.html" %}
-{% block title %}Storage Fabric - TrueNAS JBOD Enclosure UI{% endblock %}
+{# The demo includes this page in its one-file document, without a second base or live bootstrap. #}
+{% if not offline %}{% extends "base.html" %}{% endif %}
+{% block title %}{% if not offline %}Storage Fabric - TrueNAS JBOD Enclosure UI{% endif %}{% endblock %}
 {% block body %}
-<link rel="stylesheet" href="{{ url_for('static', path='sas_fabric_topology.css') }}?v={{ app_version }}">
+{% if not offline %}<link rel="stylesheet" href="{{ url_for('static', path='sas_fabric_topology.css') }}?v={{ app_version }}">{% endif %}
 <div class="app-shell fabric-page-shell">
   <header class="topbar fabric-page-topbar">
     <div class="topbar-copy">
@@ -57,9 +58,9 @@
       <button class="button secondary small" id="fabric-mode-topology" type="button" data-fabric-mode="topology" aria-pressed="false">Topology</button>
     </div>
     <div class="fabric-view-actions">
-      <a class="button secondary" id="fabric-back-button" data-fabric-back-link href="/">Back to Enclosure</a>
-      <a class="button secondary" id="fabric-guide-link" href="https://github.com/gcs8/truenas-jbod-ui/wiki/Storage-Fabric" target="_blank" rel="noopener noreferrer">Guide</a>
-      <button class="button" id="fabric-refresh-button" type="button">Refresh Storage Fabric</button>
+      <a class="button secondary" id="fabric-back-button" data-fabric-back-link href="{{ '#demo-open-fabric' if offline else '/' }}">Back to Enclosure</a>
+      {% if not offline %}<a class="button secondary" id="fabric-guide-link" href="https://github.com/gcs8/truenas-jbod-ui/wiki/Storage-Fabric" target="_blank" rel="noopener noreferrer">Guide</a>{% endif %}
+      <button class="button" id="fabric-refresh-button" type="button"{% if offline %} disabled aria-describedby="fabric-status-text"{% endif %}>Refresh Storage Fabric</button>
     </div>
   </section>
 
@@ -67,7 +68,7 @@
     <div class="status-chip" id="fabric-api-chip">STORAGE</div>
     <div class="status-text" id="fabric-status-text" role="status" aria-live="polite">Ready.</div>
   </section>
-  <section class="read-ui-auth-panel hidden" id="fabric-read-ui-auth-panel" aria-label="Write access sign-in">
+  {% if not offline %}<section class="read-ui-auth-panel hidden" id="fabric-read-ui-auth-panel" aria-label="Write access sign-in">
     <form class="read-ui-auth-form" id="fabric-read-ui-auth-form" autocomplete="off">
       <label>
         <span>Username</span>
@@ -82,7 +83,7 @@
     <button class="button secondary small hidden" id="fabric-read-ui-auth-sign-out" type="button">Sign out</button>
     <span class="subtle" id="fabric-read-ui-auth-status" role="status" aria-live="polite"></span>
   </section>
-  <p
+  {% endif %}<p
     class="status-text write-policy-notice hidden"
     id="fabric-write-policy-notice"
     role="status"
@@ -165,15 +166,15 @@
   </section>
 </div>
 
-<script>
+{% if not offline %}<script>
   window.SAS_FABRIC_BOOTSTRAP = {{ bootstrap_json | script_json_text }};
-</script>
+</script>{% endif %}
 {% endblock %}
-{% block scripts %}
+{% block scripts %}{% if not offline %}
 <script src="{{ url_for('static', path='sas_fabric_transport.js') }}" defer></script>
 <script src="{{ url_for('static', path='sas_fabric_topology_layout.js') }}" defer></script>
 <script src="{{ url_for('static', path='sas_fabric_topology_ui.js') }}" defer></script>
 <script src="{{ url_for('static', path='sas_fabric_topology_evidence.js') }}" defer></script>
 <script src="{{ url_for('static', path='sas_fabric_topology.js') }}" defer></script>
 <script src="{{ url_for('static', path='sas_fabric_view.js') }}" defer></script>
-{% endblock %}
+{% endif %}{% endblock %}

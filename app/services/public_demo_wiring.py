@@ -1,0 +1,164 @@
+"""Bounded, identifier-free input for the public demo's CORE wiring diagram."""
+from __future__ import annotations
+
+from collections import defaultdict
+from typing import Annotated, Any
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from app.models.domain import SasFabricLink, SasFabricNode, SasFabricSnapshot, SasFabricTrace
+
+
+Index = Annotated[int, Field(strict=True, ge=0, le=127)]
+Bay = Annotated[int, Field(strict=True, ge=0, le=59)]
+
+
+class WiringModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class DemoChip(WiringModel):
+    enclosure: Index
+    # The parent is a preceding chip on the same HBA, or the HBA itself.
+    parent: Index | None
+    phy_count: Annotated[int, Field(strict=True, ge=1, le=128)]
+    lanes: list[tuple[Index, Index]] = Field(min_length=1, max_length=16)
+    # Each row names a disk bay and its PHY on this chip.
+    ports: list[tuple[Bay, Index]] = Field(max_length=60)
+
+
+class DemoDomain(WiringModel):
+    controller: str = Field(pattern=r"^demo-hba-[0-9]+$", max_length=32)
+    board: str = Field(pattern=r"^[A-Z0-9][A-Za-z0-9 -]{0,39}$")
+    chip: str = Field(pattern=r"^SAS[0-9]{4}$")
+    expanders: list[DemoChip] = Field(min_length=1, max_length=8)
+
+
+class DemoWiring(WiringModel):
+    enclosure_bays: list[Annotated[list[Bay], Field(min_length=1, max_length=60)]] = Field(min_length=1, max_length=8)
+    domains: list[DemoDomain] = Field(min_length=1, max_length=4)
+
+    @model_validator(mode="after")
+    def validate_connections(self) -> DemoWiring:
+        slots = [n for group in self.enclosure_bays for n in group]
+        if len(slots) != len(set(slots)) or len({d.controller for d in self.domains}) != len(self.domains):
+            raise ValueError("duplicate enclosure bay or controller")
+        for domain in self.domains:
+            claimed: set[tuple[int | None, int]] = set()
+            member_bays: set[int] = set()
+            for i, chip in enumerate(domain.expanders):
+                if chip.parent is not None and chip.parent >= i:
+                    raise ValueError("expander parent must precede child on the same controller")
+                if chip.enclosure >= len(self.enclosure_bays):
+                    raise ValueError("unknown enclosure")
+                endpoints: list[tuple[int | None, int]] = [(i, phy) for _, phy in chip.ports]
+                for a, b in chip.lanes:
+                    endpoints.extend(((chip.parent, a), (i, b)))
+                for owner, phy in endpoints:
+                    if (owner, phy) in claimed or (owner is not None and phy >= domain.expanders[owner].phy_count):
+                        raise ValueError("duplicate or out-of-range PHY on the same endpoint")
+                    claimed.add((owner, phy))
+                for bay, _ in chip.ports:
+                    if bay in member_bays or bay not in self.enclosure_bays[chip.enclosure]:
+                        raise ValueError("ambiguous or foreign disk bay")
+                    member_bays.add(bay)
+        return self
+
+
+def build_wiring_snapshot(source, wiring: DemoWiring) -> SasFabricSnapshot:
+    """Project only the fixture's connections. No live counters or health are implied."""
+    nodes: dict[str, SasFabricNode] = {}
+    links: list[SasFabricLink] = []
+    traces: list[SasFabricTrace] = []
+    ports: dict[int, list[dict]] = defaultdict(list)
+    controllers, expanders, enclosures, paths = [], [], [], []
+    bay_nodes: dict[int, list[str]] = defaultdict(list)
+    bay_links: dict[int, list[str]] = defaultdict(list)
+
+    def node(key, kind, label, **fields):
+        nodes[key] = SasFabricNode(id=key, kind=kind, label=label, display_label=label, **fields)
+        return key
+
+    def edge(a, b, kind, **fields):
+        key = f"{kind}:{a}:{b}"
+        links.append(SasFabricLink(id=key, source=a, target=b, kind=kind, **fields))
+        return key
+
+    def address(group, ordinal):
+        # Only fixture ordinals feed this namespace, never appliance identifiers.
+        return f"deadbeef{group:02x}{ordinal:06x}"
+
+    node("host", "host", source.system.label)
+    for i, bays in enumerate(wiring.enclosure_bays):
+        logical = address(1, i)
+        key = node(f"enclosure:{logical}", "enclosure", f"Demo enclosure {i + 1}",
+                   related_slots=bays, raw={"logical_id": logical})
+        enclosures.append({"id": key, "logical_id": logical, "related_slots": bays})
+        for n in bays:
+            bay = node(f"bay:{n}", "bay", f"Bay {n:02d}", slot=n, related_slots=[n],
+                       metrics={"device_name": source.slots[n].device_name})
+            bay_nodes[n].extend([key, bay])
+            bay_links[n].append(edge(key, bay, "enclosure-bay", slot=n))
+
+    for unit, domain in enumerate(wiring.domains):
+        name = domain.controller
+        cid = f"controller:{name}"
+        member_slots = sorted(n for chip in domain.expanders for n, _ in chip.ports)
+        controller: dict[str, Any] = {"id": cid, "name": name, "board": domain.board, "chip": domain.chip,
+                                     "sas_address": address(2, unit), "phy_rows": [], "related_slots": member_slots}
+        controllers.append(controller)
+        node(cid, "controller", name, raw=controller, related_slots=member_slots)
+        host_link = edge("host", cid, "host-controller")
+        path = node(f"path:{name}:unknown", "path", f"{name} disk paths", controller_id=cid,
+                    related_slots=member_slots, status="unknown")
+        paths.append({"id": path, "controller": name, "state": "unknown", "count": len(member_slots), "slots": member_slots})
+        path_link = edge(cid, path, "controller-path", related_slots=member_slots)
+        path_nodes = ["host", cid, path]
+        path_links = [host_link, path_link]
+        chips = []
+        for i, chip in enumerate(domain.expanders):
+            tag = f"demo-expander-{unit}-{i}"
+            xid = f"expander:{tag}"
+            raw: dict[str, Any] = {"id": xid, "controller_id": cid, "sas_address": address(3, unit * 8 + i),
+                                   "dev_handle": f"{i + 1:04x}", "num_phys": chip.phy_count, "phys": [],
+                                   "related_slots": [n for n, _ in chip.ports]}
+            node(xid, "expander", tag, controller_id=cid, related_slots=raw["related_slots"], raw_id=raw["sas_address"], raw=raw)
+            parent = controller if chip.parent is None else chips[chip.parent]
+            parent_phys = parent["phy_rows" if chip.parent is None else "phys"]
+            for a, b in chip.lanes:
+                parent_phys.append({"phy": a, "remote_phy": b, "device": "SMP Target", "dev_handle": raw["dev_handle"]})
+                raw["phys"].append({"phy": b, "remote_phy": a, "device": "SAS Initiator" if chip.parent is None else "SMP Target"})
+            cable = edge(parent["id"], xid, "controller-expander" if chip.parent is None else "expander-expander",
+                         reported_lanes={"basis": "reciprocal_reported_phy_rows", "lane_count": len(chip.lanes),
+                                         "source_phys": [a for a, _ in chip.lanes], "target_phys": [b for _, b in chip.lanes],
+                                         "lanes": [{"source_phy": a, "target_phy": b} for a, b in chip.lanes]})
+            enclosure = enclosures[chip.enclosure]["id"]
+            attached = edge(xid, enclosure, "expander-enclosure")
+            path_nodes.extend([xid, enclosure])
+            path_links.extend([cable, attached])
+            for n, phy in chip.ports:
+                handle = f"{256 + n:04x}"
+                raw["phys"].append({"phy": phy, "dev_handle": handle, "device": "SAS Target"})
+                ports[n].append({"controller": name, "member_device_name": f"demo-port-{unit}-{n:02d}",
+                                 "handle": handle, "parent": raw["dev_handle"], "sas_address": address(4 + unit, n),
+                                 "expander_ids": [xid], "enclosure_id": enclosure, "state": "unknown"})
+                bay_nodes[n].extend([cid, path, xid])
+                bay_links[n].extend([host_link, path_link, cable, attached, edge(path, f"bay:{n}", "path-bay", slot=n)])
+            chips.append(raw)
+            expanders.append(raw)
+        traces.append(SasFabricTrace(id=path, label=f"{name} disk paths", kind="path", node_ids=list(dict.fromkeys(path_nodes)),
+                                     link_ids=path_links, slots=member_slots, metrics={"state": "unknown", "count": len(member_slots)}))
+    for slot in source.slots:
+        n = slot.slot
+        states = [{"controller": m["controller"], "state": "unknown", "device_name": m["member_device_name"]} for m in ports[n]]
+        traces.append(SasFabricTrace(id=f"bay:{n}", label=f"Bay {n:02d}", kind="bay", slots=[n],
+                                     node_ids=list(dict.fromkeys(["host", *bay_nodes[n]])), link_ids=list(dict.fromkeys(bay_links[n])),
+                                     metrics={"device_name": slot.device_name, "pool_name": slot.pool_name, "vdev_name": slot.vdev_name,
+                                              "path_states": states, "mpr_devices": ports[n]}))
+    return SasFabricSnapshot(available=True, system_id=source.system.id, system_label=source.system.label, platform="core",
+                             selected_enclosure_id=source.enclosure.id, selected_enclosure_label=source.enclosure.label,
+                             generated_at=source.generated_at, snapshot_cache_state="hit", source_cache_state="hit",
+                             nodes=list(nodes.values()), links=links, traces=traces, controllers=controllers,
+                             expanders=expanders, enclosures=enclosures, paths=paths,
+                             raw={"fabric_domain": "sas_fabric", "fabric_kind": "core_mpr"},
+                             warnings=["Synthetic wiring example. Path health, live rates and counters are not included."])
