@@ -759,6 +759,21 @@ class Settings(BaseModel):
         return self
 
 
+def validate_settings_document(payload: Mapping[str, Any], *, source: str) -> Settings:
+    """Validate a complete settings document without echoing rejected values."""
+
+    try:
+        return Settings.model_validate(payload)
+    except ValidationError as exc:
+        raise ConfigurationError(
+            describe_validation_error(
+                exc,
+                resolve_location=lambda _location: None,
+                default_source=source,
+            )
+        ) from None
+
+
 ENV_OVERRIDES: dict[str, tuple[str, ...]] = {
     "APP_PUBLIC_ORIGIN": ("app", "public_origin"),
     "APP_REFRESH_INTERVAL": ("app", "refresh_interval_seconds"),

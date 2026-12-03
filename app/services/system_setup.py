@@ -27,6 +27,7 @@ from app.config import (
     known_hosts_placeholder_paths,
     normalize_text,
     proxmox_token_secret_path,
+    validate_settings_document,
 )
 from app.models.domain import SystemSetupRequest, trim_optional_text
 from app.secret_files import write_text_atomically
@@ -936,6 +937,7 @@ class SystemSetupService:
         return loaded
 
     def _write_config(self, payload: dict[str, Any]) -> int:
+        validate_settings_document(payload, source=str(self.config_path))
         return write_text_atomically(
             self.config_path,
             yaml.safe_dump(

@@ -16,8 +16,8 @@ suffix is the lowercase SHA-256 hex digest of this compact ASCII JSON array:
 ```
 
 The normalized endpoint contains only scheme, host and effective port: the
-scheme and host are lowercase, one trailing DNS dot is removed, IPv6 hosts stay
-bracketed, and an omitted port becomes `8006`. For example,
+scheme and host are lowercase, all trailing DNS dots are removed, IPv6 hosts
+stay bracketed, and an omitted port becomes `8006`. For example,
 `https://PVE.EXAMPLE.TEST/` becomes `https://pve.example.test:8006`. The Admin
 save path derives this value on the server; for a YAML deployment, calculate the
 literal with the same shipping helper:

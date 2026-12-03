@@ -3440,6 +3440,52 @@ class PolicyEditorTests(unittest.TestCase):
             record_change=lambda action, subject: self.journal.append((action, subject)),
         )
 
+    def test_save_validates_the_complete_config_before_writing(self) -> None:
+        from app.config import proxmox_token_secret_path
+
+        document = yaml.safe_load(self.config.read_text())
+        token_id = "viewer@pve!inventory"
+        leaf_pin = "a" * 64
+        secret_path = proxmox_token_secret_path(
+            "https://cluster.example.test",
+            token_id,
+            leaf_pin,
+        )
+        document["systems"] = [
+            {
+                "id": system_id,
+                "truenas": {
+                    "host": host,
+                    "platform": "proxmox",
+                    "token_id": token_id,
+                    "token_secret_file": secret_path,
+                    "tls_leaf_sha256": leaf_pin,
+                    "verify_ssl": True,
+                },
+            }
+            for system_id, host in (
+                ("cluster-a", "https://cluster.example.test"),
+                ("cluster-b", "https://CLUSTER.example.test:8006/"),
+            )
+        ]
+        self.config.write_text(yaml.safe_dump(document, sort_keys=False))
+        view = self.view()
+        before = self.config.read_bytes()
+
+        with self.assertRaisesRegex(
+            self.editor.PolicyEditError,
+            "Proxmox token secret binding collision",
+        ) as caught:
+            self.save({
+                "revision": view["revision"],
+                "classes": {"config": {"local_keep": 31}},
+            })
+
+        self.assertEqual(self.config.read_bytes(), before)
+        self.assertEqual(self.journal, [])
+        self.assertNotIn(token_id, str(caught.exception))
+        self.assertNotIn(leaf_pin, str(caught.exception))
+
     def test_view_never_returns_secret_paths_only_present_or_missing(self) -> None:
         view = self.view()
         text = json.dumps(view)

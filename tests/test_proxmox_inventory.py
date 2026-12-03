@@ -61,6 +61,76 @@ class ProxmoxSecretBindingTests(unittest.TestCase):
                 SystemConfig(id="cluster-b", truenas=second),
             ])
 
+    def test_admin_save_rejects_a_binding_collision_without_changing_config(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "config.yaml"
+            service = SystemSetupService(str(path))
+            shared = {
+                "platform": "proxmox",
+                "token_id": ID,
+                "tls_leaf_sha256": PIN,
+                "verify_ssl": True,
+            }
+            service.save_system(SystemSetupRequest(
+                system_id="cluster-a",
+                label="Cluster A",
+                truenas_host="https://cluster.fixture.invalid",
+                **shared,
+            ))
+            before = path.read_bytes()
+
+            with self.assertRaises(ValueError) as caught:
+                service.save_system(SystemSetupRequest(
+                    system_id="cluster-b",
+                    label="Cluster B",
+                    truenas_host="https://CLUSTER.fixture.invalid:8006/",
+                    clone_source_system_id="cluster-a",
+                    **shared,
+                ))
+
+            self.assertEqual(
+                str(caught.exception),
+                "Configuration error: Proxmox token secret binding collision: "
+                "each configured system must have a unique secret path.",
+            )
+            self.assertEqual(path.read_bytes(), before)
+            self.assertNotIn(ID, str(caught.exception))
+            self.assertNotIn(PIN, str(caught.exception))
+
+    def test_backup_restore_validation_rejects_a_binding_collision_without_values(self):
+        from history_service.system_backup import SystemBackupService
+
+        host = "https://cluster.fixture.invalid"
+        secret_path = app_config.proxmox_token_secret_path(host, ID, PIN)
+        content = json.dumps({
+            "systems": [
+                {
+                    "id": system_id,
+                    "truenas": {
+                        "host": endpoint,
+                        "platform": "proxmox",
+                        "token_id": ID,
+                        "token_secret_file": secret_path,
+                        "tls_leaf_sha256": PIN,
+                        "verify_ssl": True,
+                    },
+                }
+                for system_id, endpoint in (
+                    ("cluster-a", host),
+                    ("cluster-b", "https://CLUSTER.fixture.invalid:8006/"),
+                )
+            ]
+        }).encode()
+
+        with self.assertRaisesRegex(
+            ValueError,
+            "Proxmox token secret binding collision",
+        ) as caught:
+            SystemBackupService._validate_config_member(content)
+
+        self.assertNotIn(ID, str(caught.exception))
+        self.assertNotIn(PIN, str(caught.exception))
+
     def test_runtime_refuses_a_secret_path_from_another_endpoint_binding(self):
         first = self._config("https://cluster-a.fixture.invalid:8006")
         second = self._config("https://cluster-b.fixture.invalid:8006")
