@@ -177,6 +177,7 @@ from app.services.quantastor_cli import build_quantastor_cli_invocation
 from app.services import proxmox_inventory
 from app.services.proxmox_api import ProxmoxClient, proxmox_request_destination
 from app.services.quantastor_api import QuantastorRESTClient, quantastor_request_destination
+from app.services.placement_index import AMBIGUOUS, PlacementIndex
 from app.services.parsers import (
     CORE_ZPOOL_STATUS_BY_DEVICE_OPTIONAL_COMMAND,  # noqa: F401
     fixed_device_sg_ses_note,  # noqa: F401
@@ -9769,16 +9770,17 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             selected_hw_enclosure_id,
         )
         disks_by_key: dict[str, DiskRecord] = {}
-        disks_by_slot: dict[tuple[str | None, int], DiskRecord] = {}
+        bay_claims: PlacementIndex[DiskRecord] = PlacementIndex()
         for disk in disk_records:
             for key in disk.lookup_keys:
                 disks_by_key[key] = disk
             if disk.slot is not None:
                 if disk.enclosure_id:
-                    disks_by_slot[(disk.enclosure_id, disk.slot)] = disk
+                    bay_claims.add("bay", (disk.enclosure_id, disk.slot), id(disk), disk)
                 if selected_hw_enclosure_id is None:
-                    disks_by_slot[(selected_option.id, disk.slot)] = disk
-                    disks_by_slot[(None, disk.slot)] = disk
+                    for scope in (selected_option.id, None):
+                        bay_claims.add("bay", (scope, disk.slot), id(disk), disk)
+        disks_by_slot = bay_claims.unique("bay")
         disks_by_sas = index_disks_by_sas(
             (disk, *self._disk_sas_alias_tiers(disk)) for disk in disk_records
         )
@@ -9839,10 +9841,9 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             # A failed disk match is not an empty report when SES reached this
             # bay and left occupancy undecided: the final status keeps it
             # unknown. Without SES, the appliance disk list decides (#1218).
+            disputed_bay = bay_claims.resolve("bay", [(selected_option.id, slot)]).state == AMBIGUOUS
             occupancy_undecided = (
-                disk is None
-                and bool(ses_candidate)
-                and not isinstance(ses_candidate.get("present"), bool)
+                disk is None and (bool(ses_candidate) or disputed_bay)
                 and not self._slot_has_live_empty_evidence(slot_hints)
             )
             raw_slot_status = {
@@ -12516,8 +12517,6 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         host_overlay = ParsedSSHData()
         host_failures: list[str] = []
         host_enclosures: list[Any] = []
-        shelf_by_id: dict[str, int] = {}
-        unsettled: set[int] = set()
         host_target_index: dict[int, dict[tuple[Any, ...], dict[str, Any]]] = {}
         device_commands: dict[str, tuple[str, str, str]] = {}
         commands: list[str] = []
@@ -12594,30 +12593,13 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             if not parsed.ses_enclosures:
                 continue
             self._tag_ses_overlay(parsed, host)
-            # Merge each device as the earlier loop did, but only into the shelves
-            # it can join and the shelves the last merge changed: that loop also
-            # merged every other shelf again, which changed nothing (#1216). A
-            # device is read once, so only its enclosure ID can join an earlier shelf.
-            picks = sorted(unsettled | {
-                shelf_by_id[enclosure.enclosure_id]
-                for enclosure in parsed.ses_enclosures
-                if enclosure.enclosure_id in shelf_by_id
-            })
-            before = [copy.deepcopy(host_enclosures[index]) for index in picks]
-            merged = _merge_ses_enclosures([*(host_enclosures[index] for index in picks), *parsed.ses_enclosures])
-            first_new = len(host_enclosures)
-            host_enclosures.extend(merged[len(picks):])
-            for index, enclosure in zip(picks, merged):
-                host_enclosures[index] = enclosure
-            unsettled = {index for index, old in zip(picks, before) if old != host_enclosures[index]}
-            unsettled.update(range(first_new, len(host_enclosures)))
-            for index in [*picks, *range(first_new, len(host_enclosures))]:
-                if host_enclosures[index].enclosure_id:
-                    shelf_by_id.setdefault(host_enclosures[index].enclosure_id, index)
+            # Each path was parsed once. Its (device, element) coordinates
+            # cannot alias those of another path, even on the same bay.
+            host_enclosures.extend(parsed.ses_enclosures)
             merge_slot_candidate_maps(host_overlay.ses_slot_candidates, parsed.ses_slot_candidates, host_target_index)
             host_overlay.ses_selected_meta = merge_enclosure_meta(host_overlay.ses_selected_meta, parsed.ses_selected_meta)
             host_overlay.linux_scsi_devices.extend(parsed.linux_scsi_devices)
-        host_overlay.ses_enclosures = host_enclosures
+        host_overlay.ses_enclosures = _merge_ses_enclosures(host_enclosures)
         return host_overlay, host_failures
 
     async def _fetch_sg_ses_overlay(
