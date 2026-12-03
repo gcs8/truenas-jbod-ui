@@ -407,8 +407,16 @@ class _LedLeaseGenerationGate:
         key: tuple[str, str | None, int],
         generation: UUID,
     ) -> bool:
+        """Allow cache-bypass only for identified or off-only retry generations."""
+
         target = self._targets.get(key)
-        return target is not None and target["current"] == str(generation)
+        if target is None:
+            return False
+        self._expire_issued(target, now=time.monotonic())
+        generation_text = str(generation)
+        return target["clear_retry"] == generation_text or (
+            target["current"] == generation_text and target["identified"]
+        )
 
     def _expire_issued(self, target: dict[str, Any], *, now: float) -> None:
         if (
@@ -425,6 +433,8 @@ class _LedLeaseGenerationGate:
             if len(retired) == self.MAX_RETIRED_PER_TARGET:
                 self._archive(target["key"], retired.popleft())
             retired.append(generation)
+        if target["clear_retry"] == generation:
+            target["clear_retry"] = None
         if target["current"] == generation:
             target["current"] = None
             target["identified"] = False
@@ -440,7 +450,7 @@ class _LedLeaseGenerationGate:
             if (caller_full and entry["caller"] != caller) or entry["users"] or entry["lock"].locked():
                 continue
             self._expire_issued(entry, now=now)
-            if entry["current"] is None:
+            if entry["current"] is None and entry["clear_retry"] is None:
                 idle.append((entry["last_used"], key))
         if not idle:
             raise self._refusal(
@@ -464,6 +474,7 @@ class _LedLeaseGenerationGate:
             "current": None,
             "identified": False,
             "current_expires": None,
+            "clear_retry": None,
             "retired": deque(),
             "last_used": time.monotonic(),
             "users": 1,
@@ -508,6 +519,10 @@ class _LedLeaseGenerationGate:
                         "retry after the application restarts.",
                         status_code=503,
                     )
+                if target["clear_retry"] == generation_text:
+                    raise self._refusal(
+                        "This locate-light lease generation has cleanup still pending."
+                    )
                 if generation_text in target["retired"] or all(
                     self._retired_archive[byte] & (1 << bit) for byte, bit in self._archive_bits(key, generation_text)
                 ):
@@ -551,6 +566,10 @@ class _LedLeaseGenerationGate:
                         raise self._refusal(
                             "This locate-light lease generation was not issued by this application process."
                         )
+                    if target["clear_retry"] == generation_text:
+                        raise self._refusal(
+                            "This locate-light lease generation is restricted to cleanup retries."
+                        )
                     if generation_text in target["retired"]:
                         raise self._refusal(
                             "This locate-light lease generation was already cleared."
@@ -572,7 +591,20 @@ class _LedLeaseGenerationGate:
                             "This clear does not match the active locate-light lease generation."
                         )
                     result = await operation()
-                    self._retire(target, generation_text)
+                    if isinstance(result, dict) and result.get("identify_active") is True:
+                        previous_retry = target["clear_retry"]
+                        if previous_retry is not None and previous_retry != generation_text:
+                            self._retire(target, previous_retry)
+                        if target["current"] == generation_text:
+                            target["current"] = None
+                            target["identified"] = False
+                            target["current_expires"] = None
+                        target["clear_retry"] = generation_text
+                    else:
+                        previous_retry = target["clear_retry"]
+                        if previous_retry is not None and previous_retry != generation_text:
+                            self._retire(target, previous_retry)
+                        self._retire(target, generation_text)
                     return result
                 raise self._refusal(
                     "Lease generations apply only to identify and clear actions."

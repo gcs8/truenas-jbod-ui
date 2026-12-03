@@ -600,6 +600,46 @@ test("#1131 a sweep cannot retire a bay while its browser request can still arri
   assert.equal((await sweep()).remaining, 1, "a mismatched acknowledgement cannot release a lease");
 });
 
+test("#1648 cleanup retries a matching generation when CLEAR readback still reports the light on", async () => {
+  const { clearAndVerify } = req("qa/ui-crawl/ledger");
+  const generation = "11111111-1111-4111-8111-111111111111";
+  const entry = {
+    origin: ORIGIN,
+    path: "/api/slots/5/led",
+    system_id: "sys-a",
+    enclosure_id: "enc-a",
+    slot: 5,
+    generation,
+    leaseBootEpoch: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+  };
+  let clears = 0;
+  let reads = 0;
+  const result = await clearAndVerify(entry, {
+    attempts: 3,
+    pollMs: 1,
+    verifyMs: 100,
+    requestMs: 1000,
+    fetchImpl: async (_, options) => {
+      if (options.method === "POST") {
+        clears += 1;
+        const payload = JSON.parse(options.body);
+        assert.equal(payload.lease_generation, generation);
+        return Response.json({
+          identify_active: clears === 1,
+          lease_generation: generation,
+        });
+      }
+      reads += 1;
+      return Response.json({ slots: [{ slot: 5, identify_active: false }] });
+    },
+  });
+
+  assert.equal(clears, 2, "explicit still-on readback triggers another CLEAR");
+  assert.equal(reads, 1);
+  assert.equal(result.cleared, true);
+  assert.equal(result.verified, true);
+});
+
 test("#1583 an application refusal permits settled cleanup, not a successful action", async (t) => {
   const { LedLedger, sweepLedger } = req("qa/ui-crawl/ledger");
   const { installRoutes } = req("qa/ui-crawl/transport");

@@ -711,16 +711,24 @@ class MappingImportRouteTests(unittest.TestCase):
             slots=[SlotView(slot=42, slot_label="42", row_index=0, column_index=0)],
             refresh_interval_seconds=30,
         )
-        service.set_slot_led = AsyncMock(
-            side_effect=lambda slot, action, **_kwargs: {
+        clear_attempts = {"count": 0}
+
+        def led_result(slot: int, action: LedAction, **_kwargs: object) -> dict[str, object]:
+            if action == LedAction.clear:
+                clear_attempts["count"] += 1
+            identify_active = action == LedAction.identify or (
+                action == LedAction.clear and clear_attempts["count"] == 1
+            )
+            return {
                 "slot": slot,
                 "requested_active": action == LedAction.identify,
-                "identify_active": action == LedAction.identify,
-                "confirmed": True,
+                "identify_active": identify_active,
+                "confirmed": not identify_active,
                 "readback_supported": True,
                 "paths": [],
             }
-        )
+
+        service.set_slot_led = AsyncMock(side_effect=led_result)
         service.schedule_led_snapshot_refresh = Mock()
         registry = Mock()
         registry.has_system.return_value = True
@@ -728,7 +736,7 @@ class MappingImportRouteTests(unittest.TestCase):
         request = Request({"type": "http", "client": ("peer-a", 1)})
         generation = UUID("11111111-1111-4111-8111-111111111111")
 
-        async def scenario() -> tuple[dict[str, object], dict[str, object]]:
+        async def scenario() -> tuple[dict[str, object], dict[str, object], dict[str, object]]:
             issued = await route.endpoint(
                 slot=42,
                 payload=LedRequest(action=LedAction.issue, lease_generation=generation),
@@ -738,7 +746,7 @@ class MappingImportRouteTests(unittest.TestCase):
             )
             boot_epoch = UUID(json.loads(issued.body)["lease_boot_epoch"])
             responses = []
-            for action in (LedAction.identify, LedAction.clear):
+            for action in (LedAction.identify, LedAction.clear, LedAction.clear):
                 response = await route.endpoint(
                     slot=42,
                     payload=LedRequest(
@@ -755,25 +763,99 @@ class MappingImportRouteTests(unittest.TestCase):
                     # IDENTIFY invalidates this cache; matching cleanup must use
                     # the gate's active generation and retained LED target.
                     service.peek_cached_snapshot.return_value = None
-            return responses[0], responses[1]
+            return responses[0], responses[1], responses[2]
 
         with (
             patch.object(app_routes, "get_inventory_registry", return_value=registry),
             patch.object(app_routes, "add_perf_metadata"),
         ):
-            identify, clear = asyncio.run(scenario())
+            identify, still_on, clear = asyncio.run(scenario())
 
         self.assertTrue(identify["identify_active"])
+        self.assertTrue(still_on["identify_active"])
         self.assertFalse(clear["identify_active"])
-        self.assertEqual(service.set_slot_led.await_count, 2)
+        self.assertEqual(service.set_slot_led.await_count, 3)
         self.assertEqual(
             service.peek_cached_snapshot.call_args_list,
             [
                 call(selected_enclosure_id=None, exact=True),
                 call(selected_enclosure_id=None, exact=True),
                 call(selected_enclosure_id=None, exact=True),
+                call(selected_enclosure_id=None, exact=True),
             ],
         )
+
+    def test_led_clear_retry_is_off_only_and_expired_issue_cannot_skip_validation(self) -> None:
+        key = ("system-generation", "enc-generation", 2)
+        generation = UUID("11111111-1111-4111-8111-111111111111")
+        gate = app_routes._LedLeaseGenerationGate()
+
+        async def scenario() -> tuple[HTTPException, object]:
+            boot_epoch = await gate.issue(key=key, generation=generation)
+            self.assertFalse(
+                gate.matches_active_generation(key, generation),
+                "an issued but never-identified lease cannot bypass target validation",
+            )
+            await gate.run(
+                key=key,
+                generation=generation,
+                boot_epoch=boot_epoch,
+                action=LedAction.identify,
+                operation=AsyncMock(return_value={"identify_active": True}),
+            )
+            self.assertTrue(gate.matches_active_generation(key, generation))
+            await gate.run(
+                key=key,
+                generation=generation,
+                action=LedAction.clear,
+                operation=AsyncMock(return_value={"identify_active": True}),
+            )
+            self.assertTrue(
+                gate.matches_active_generation(key, generation),
+                "explicit still-on readback must preserve an off-only retry grant",
+            )
+            identify_after_clear = AsyncMock(return_value={"identify_active": True})
+            with self.assertRaises(HTTPException) as relight:
+                await gate.run(
+                    key=key,
+                    generation=generation,
+                    boot_epoch=boot_epoch,
+                    action=LedAction.identify,
+                    operation=identify_after_clear,
+                )
+            identify_after_clear.assert_not_awaited()
+            await gate.run(
+                key=key,
+                generation=generation,
+                action=LedAction.clear,
+                operation=AsyncMock(return_value={"identify_active": False}),
+            )
+            self.assertFalse(gate.matches_active_generation(key, generation))
+
+            expired = app_routes._LedLeaseGenerationGate()
+            with patch.object(app_routes.time, "monotonic", return_value=10.0):
+                await expired.issue(key=key, generation=generation)
+            with patch.object(
+                app_routes.time,
+                "monotonic",
+                return_value=10.0 + expired.ISSUED_TTL_SECONDS + 1,
+            ):
+                self.assertFalse(expired.matches_active_generation(key, generation))
+            off = AsyncMock(return_value={"identify_active": False})
+            result = await expired.run(
+                key=key,
+                generation=generation,
+                action=LedAction.clear,
+                operation=off,
+            )
+            off.assert_awaited_once_with()
+            return relight.exception, result
+
+        relight, expired_clear = asyncio.run(scenario())
+
+        self.assertEqual(relight.status_code, 409)
+        self.assertEqual(relight.headers, {"X-LED-Dispatch": "not-started"})
+        self.assertEqual(expired_clear, {"identify_active": False})
 
     def test_led_identify_and_clear_refuse_unknown_or_ambiguous_targets(self) -> None:
         for action in (LedAction.identify, LedAction.clear):
