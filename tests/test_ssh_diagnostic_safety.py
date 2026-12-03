@@ -10,12 +10,14 @@ import sys
 import tempfile
 import unittest
 from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import paramiko
+from paramiko.auth_handler import AuthHandler
 from paramiko.ssh_exception import (
     AuthenticationException,
     BadHostKeyException,
@@ -611,6 +613,60 @@ class SSHFailureOriginTests(unittest.IsolatedAsyncioTestCase):
                 "ssh_transport_failed",
             ),
         ]
+
+    def test_handshake_logs_and_backoff(self) -> None:
+        for phase in ("silent", "banner_eof", "key_exchange_eof", "incompatible_version"):
+            with self.subTest(phase=phase), socket.create_server(("127.0.0.1", 0)) as listener:
+                listener.settimeout(5)
+                host, port = listener.getsockname()
+                probe = SSHProbe(SSHConfig(
+                    enabled=True, host=host, port=port, user="test", key_path="",
+                    known_hosts_path=None, timeout_seconds=1,
+                ))
+                with self.assertLogs(level="WARNING") as logs, ThreadPoolExecutor(1) as pool:
+                    pending = pool.submit(probe._run_commands_sync, ["first", "second"])
+                    peer, _ = listener.accept()
+                    with peer:
+                        if phase == "key_exchange_eof":
+                            peer.sendall(b"SSH-2.0-fixture\r\n")
+                        elif phase == "incompatible_version":
+                            peer.sendall(b"SSH-1.5-fixture\r\n")
+                        if phase != "silent":
+                            peer.shutdown(socket.SHUT_WR)
+                        results = pending.result(timeout=5)
+
+                if phase == "incompatible_version":
+                    # Don't silence other negotiation errors from the same transport.
+                    self.assertTrue(any(r.name == "paramiko.transport" and r.levelno == logging.ERROR
+                                        for r in logs.records), logs.output)
+                    self.assertIn("Incompatible version", results[0].stderr)
+                    continue
+                self.assertNotIn("Traceback", "\n".join(logs.output))
+                self.assertEqual(len(logs.output), 1, logs.output)
+                self.assertEqual(logs.records[0].name, "app.services.ssh_probe")
+                self.assertEqual(logs.records[0].levelno, logging.WARNING)
+                exception_type = "EOFError" if phase == "key_exchange_eof" else "SSHException"
+                self.assertIn(f"reason=protocol_error type={exception_type}", logs.output[0])
+                self.assertNotIn("\n", logs.output[0])
+                self.assertEqual([ssh_probe_module.ssh_failure_reason(r) for r in results], ["protocol_error"] * 2)
+                service = self._service()
+                with self.assertLogs("app.services.inventory", level="WARNING"):
+                    service._record_optional_ssh_batch_failure(results, host)
+                skipped = service._optional_ssh_backoff_failure_results(["next"], host)
+                assert skipped is not None
+                self.assertEqual(ssh_probe_module.ssh_failure_reason(skipped[0]), "retry_backoff")
+
+    def test_auth_wait_timeout_keeps_the_auth_failure_warning(self) -> None:
+        def auth_timeout(_client, **_kwargs):
+            transport = MagicMock(auth_timeout=0)
+            AuthHandler(transport).wait_for_response(MagicMock(is_set=lambda: False))
+
+        results, logs = self._connect_failure(auth_timeout)
+        self.assertEqual(results[0].stderr, "Authentication timeout.")
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("reason=auth_failed", logs.output[0])
+        self.assertNotIn("\n", logs.output[0])
+        self.assertFalse(InventoryService._is_ssh_connection_startup_failure(results))
 
     def test_transport_failures_are_classified_by_exception_type_and_errno(self) -> None:
         for name, connect, key_path, type_name, errno_value, reason in self._transport_cases():
