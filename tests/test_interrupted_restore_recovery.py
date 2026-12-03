@@ -2535,7 +2535,7 @@ class InterruptedRestoreRecoveryTests(unittest.TestCase):
                 self.assertIs(receipt.get("configuration_folders_checked"), False)
                 self.assertIn("not checked", receipt["message"])
                 self.assertIn(
-                    "docker compose --profile admin run --rm --no-deps "
+                    "docker compose run --rm --no-deps "
                     "-e APP_SERVICE_ROLE=admin --entrypoint python enclosure-admin",
                     receipt["message"],
                 )

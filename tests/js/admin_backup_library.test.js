@@ -1893,7 +1893,7 @@ function syntheticPolicyView(overrides = {}) {
     target_fields: ["target_id", "provider", "root", "hostname", "port", "username", "timeout_seconds", "use_tls", "known_hosts_path", "trust_on_first_use"],
     secret_fields: ["password_file", "private_key_file", "private_key_passphrase_file", "access_key_id_file", "secret_access_key_file"],
     problems: [],
-    restart_command: "docker compose --profile backup-scheduler restart enclosure-backup-scheduler",
+    restart_command: "docker compose restart enclosure-backup-scheduler",
     ...overrides,
   };
 }

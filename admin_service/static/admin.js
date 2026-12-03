@@ -614,7 +614,7 @@
   }
 
   const SESSION_WARNING_MS = 5 * 60 * 1000;
-  const ADMIN_START_COMMAND = "docker compose --profile admin up -d enclosure-admin";
+  const ADMIN_START_COMMAND = "docker compose up -d enclosure-admin";
 
   function sessionRemainingMs() {
     if (!state.admin.expires_at) {

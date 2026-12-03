@@ -38,7 +38,7 @@ trap - EXIT
 
 The helper must come from the image workflow's exact 40-hex source revision. Live Compose bytes are preserved, including operator customizations. Only explicit `--replace-compose` downloads Compose sources from that revision.
 
-The update command takes the complete ordered Compose chain, active profiles, expected running services, and local health endpoints. This example uses the base file plus the non-root overlay with history active:
+The update command takes the complete ordered Compose chain, expected running services, and local health endpoints. This example uses the base file plus the non-root overlay with `COMPOSE_PROFILES=history` in `.env`:
 
 ```bash
 set -euo pipefail
@@ -53,7 +53,6 @@ python3 scripts/update_immutable_deployment.py update . \
   --candidate-tag "$candidate_tag" \
   --compose docker-compose.yml=compose.yaml \
   --compose docker-compose.nonroot.yml=docker-compose.nonroot.yml \
-  --profile history \
   --service enclosure-ui \
   --service enclosure-history \
   --health-url http://127.0.0.1:8080/livez \
@@ -65,11 +64,11 @@ Adjust the arguments to match the running deployment exactly:
 
 - list every active tracked Compose file with one ordered `--compose SOURCE=LIVE` argument, and every operator overlay you keep with `--keep-overlay LIVE` in its place in the chain;
 - pass the live `com.docker.compose.project` value with `--project-name`;
-- list every active profile with `--profile`;
+- keep the active profiles in the deployment's `.env`;
 - list every expected running app service with `--service`;
 - list each enabled health endpoint with `--health-url`, on loopback or on an address the deployment publishes (see [Health URLs on a published address](#health-urls-on-a-published-address)).
 
-For example, add `docker-compose.secrets.yml=docker-compose.secrets.yml` when the secrets overlay is active. Add `--profile admin`, `--service enclosure-admin`, and its loopback health URL only when admin is expected to be running through the update. The helper stops before mutation if the declared service set differs from Compose's running service set.
+For example, add `docker-compose.secrets.yml=docker-compose.secrets.yml` when the secrets overlay is active. Add `admin` to the `.env` profile list, `--service enclosure-admin` to the command, and its loopback health URL only when admin is expected to be running through the update. The helper stops before mutation if the declared service set differs from Compose's running service set.
 
 The helper then performs one bounded transaction. It:
 
@@ -98,7 +97,6 @@ python3 scripts/update_immutable_deployment.py update . \
   --replace-compose \
   --compose docker-compose.yml=compose.yaml \
   --keep-overlay compose.override.yaml \
-  --profile history \
   --service enclosure-ui \
   --service enclosure-history \
   --health-url http://127.0.0.1:8080/healthz \

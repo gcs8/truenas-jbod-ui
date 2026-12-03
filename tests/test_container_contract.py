@@ -1364,6 +1364,34 @@ class ContainerResourceContractTests(unittest.TestCase):
         self.assertIn("segment directory uses exact mode `0750`", backup_guide)
         self.assertIn("segments and `catalog.json` use exact mode `0640`", backup_guide)
 
+    def test_env_example_selects_exactly_the_documented_compose_services(self) -> None:
+        from itertools import combinations
+
+        example = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
+        setting = "# COMPOSE_PROFILES=history"
+        self.assertIn(setting, example.splitlines()[:20])
+        profiles = ("history", "admin", "backup", "backup-scheduler")
+        for profile in profiles:
+            self.assertIn(f"#   {profile} ", example)
+        binary = os.environ.get("COMPOSE_BINARY") or shutil.which("docker-compose")
+        compose = [binary] if binary else ["docker", "compose"]
+        if not binary and not shutil.which("docker"):
+            if os.environ.get("GITHUB_ACTIONS") == "true":
+                self.fail("CI must render the Compose service sets")
+            self.skipTest("Docker Compose unavailable")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            shutil.copyfile(REPO_ROOT / "docker-compose.yml", root / "compose.yaml")
+            for size in range(len(profiles) + 1):
+                for selected in combinations(profiles, size):
+                    with self.subTest(profiles=selected):
+                        contents = example.replace(setting, "COMPOSE_PROFILES=" + ",".join(selected)) if selected else example
+                        (root / ".env").write_text(contents, encoding="utf-8")
+                        result = subprocess.run(compose + ["config", "--services"], cwd=root, capture_output=True,
+                                                text=True, timeout=30, env={"PATH": os.environ["PATH"], "HOME": directory})
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertCountEqual(result.stdout.splitlines(), ["enclosure-ui", *(f"enclosure-{p}" for p in selected)])
+
     def test_real_compose_merge_preserves_backup_group_and_runtime_identity(self) -> None:
         # Config rendering is daemon-free. Never load operator .env/config or start services.
         binary = os.environ.get("COMPOSE_BINARY") or shutil.which("docker-compose")
@@ -1537,7 +1565,7 @@ class ContainerResourceContractTests(unittest.TestCase):
     def test_contributor_guide_keeps_source_build_commands(self) -> None:
         guide = (REPO_ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
         self.assertIn("docker-compose.dev.yml", guide)
-        self.assertIn("--profile history", guide)
+        self.assertIn("COMPOSE_PROFILES=history", guide)
         self.assertIn("--build", guide)
 
     def test_admin_launch_guides_explain_default_access_and_advanced_risk(self) -> None:
@@ -1757,7 +1785,7 @@ class ContainerResourceContractTests(unittest.TestCase):
             encoding="utf-8"
         )
 
-        self.assertIn("docker compose --profile backup run --rm enclosure-backup", service)
+        self.assertIn("docker compose run --rm enclosure-backup", service)
         self.assertNotIn("passphrase=", service.lower())
         self.assertNotIn("Environment=SCHEDULED_BACKUP_PASSPHRASE", service)
         self.assertIn("OnCalendar=daily", timer)

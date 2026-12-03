@@ -2445,8 +2445,8 @@ class AdminDuringUpgradeScenarioTests(unittest.TestCase):
         self.assertIn("--scenario admin-during-upgrade", flat)
         tested, untested = rows["Services"]
         self.assertIn("--scenario admin-during-upgrade", tested)
-        self.assertIn("`docker compose --profile admin up -d enclosure-admin`", tested)
-        self.assertIn("--profile history --profile admin", tested)
+        self.assertIn("`docker compose up -d enclosure-admin`", tested)
+        self.assertIn("COMPOSE_PROFILES=history,admin", tested)
         self.assertIn("never started", tested)
         self.assertNotIn("Admin service during an upgrade", untested)
         # The untested remainder of the admin slice stays honest, and nothing
@@ -2459,15 +2459,15 @@ class AdminDuringUpgradeScenarioTests(unittest.TestCase):
         smoke = self.load_smoke()
         upgrading = (self.ROOT / "wiki" / "Upgrading.md").read_text(encoding="utf-8")
         deployment_guide = (self.ROOT / "wiki" / "Docker-and-GHCR-Deployment.md").read_text(encoding="utf-8")
-        self.assertIn("docker compose --profile admin up -d enclosure-admin", upgrading)
-        self.assertIn("docker compose --profile admin pull", deployment_guide)
-        self.assertIn("docker compose --profile history --profile admin pull", deployment_guide)
-        self.assertIn("docker compose --profile history --profile admin up -d", deployment_guide)
-        self.assertEqual(smoke.ADMIN_START_PULL, ("--profile", "admin", "pull"))
+        self.assertIn("docker compose up -d enclosure-admin", upgrading)
+        self.assertIn("docker compose pull enclosure-admin", deployment_guide)
+        self.assertIn("docker compose pull", deployment_guide)
+        self.assertIn("docker compose up -d", deployment_guide)
+        self.assertEqual(smoke.ADMIN_START_PULL, ("pull", "enclosure-admin"))
         # The documented start, with only the --wait that pull_and_up also adds.
-        self.assertEqual(smoke.ADMIN_START_UP, ("--profile", "admin", "up", "-d", "--wait", "--wait-timeout", "300",
+        self.assertEqual(smoke.ADMIN_START_UP, ("up", "-d", "--wait", "--wait-timeout", "300",
                                                 "enclosure-admin"))
-        self.assertEqual(smoke.ADMIN_PROFILES, ("--profile", "history", "--profile", "admin"))
+        self.assertIn("COMPOSE_PROFILES=history,admin", deployment_guide)
         fixture = yaml.safe_load((self.ROOT / "tests/fixtures/compose/v0.22.2.yml").read_text(encoding="utf-8"))
         admin = fixture["services"]["enclosure-admin"]
         self.assertEqual(admin["profiles"], ["admin"])
@@ -2557,14 +2557,13 @@ class AdminDuringUpgradeScenarioTests(unittest.TestCase):
         self.assertEqual(dormant.runtime_environment, {})
         # Phase 2: admin started with the documented command, then the same profiles update.
         self.assertEqual(enabled.runtime_environment, smoke.ADMIN_ENVIRONMENT)
+        enabled.set_runtime_environment.assert_called_once_with("COMPOSE_PROFILES", "history,admin")
         self.assertEqual(enabled.compose.call_args_list, [
             mock.call(*smoke.ADMIN_START_PULL),
             mock.call(*smoke.ADMIN_START_UP, timeout=420),
-            mock.call(*smoke.ADMIN_PROFILES, "pull"),
-            mock.call(*smoke.ADMIN_PROFILES, "up", "-d", "--wait", "--wait-timeout", "300", timeout=420),
         ])
         enabled.set_image.assert_called_once_with("candidate")
-        enabled.pull_and_up.assert_not_called()
+        enabled.pull_and_up.assert_called_once_with()
         self.assertEqual(scope["admin_runtime"].call_args_list, [
             mock.call(enabled, "previous", "1"), mock.call(enabled, "candidate", "2")])
         self.assertEqual(scope["check_state"].call_count, 2)
@@ -2630,7 +2629,7 @@ class AdminDuringUpgradeScenarioTests(unittest.TestCase):
                     if fault is None:
                         self.assertEqual(smoke.check_admin_runtime(deployment, "candidate", "2"),
                                          {"container": "admin-id", "image": "image-id"})
-                        deployment.compose.assert_called_once_with(*smoke.ADMIN_PROFILES, "ps", "-q", "enclosure-admin")
+                        deployment.compose.assert_called_once_with("ps", "-q", "enclosure-admin")
                     else:
                         with self.assertRaises(smoke.SmokeError):
                             smoke.check_admin_runtime(deployment, "candidate", "2")

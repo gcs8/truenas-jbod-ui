@@ -198,10 +198,11 @@ Do not recursively relax rollback snapshots, pending journals, or unrelated hist
 
 ### Run and verify one backup
 
-Run a backup manually before enabling a timer:
+Run a backup manually before enabling a timer. Naming the worker selects it for
+this run; you do not need to list `backup` in `COMPOSE_PROFILES` for a timer:
 
 ```bash
-docker compose --profile backup run --rm enclosure-backup
+docker compose run --rm enclosure-backup
 ```
 
 The runner writes private `0600` archives, validates the archive through restore preflight, avoids overwriting an existing name, writes `0640` status, and prunes only files that match its owned filename pattern.
@@ -426,7 +427,7 @@ admin checks the whole section with the scheduler's own rules before saving,
 writes `config.yaml` atomically, refuses the save when the file changed since
 the editor opened, and records a `backups.policy.save` entry in the config-change
 journal. Restart the scheduler to apply a save:
-`docker compose --profile backup-scheduler restart enclosure-backup-scheduler`.
+`docker compose restart enclosure-backup-scheduler`.
 
 - Values set in the environment (the table above) are locked in the editor,
   show the value the scheduler uses, and name their variable. When
@@ -579,6 +580,7 @@ it listed.
 
 ### Deploy
 
+Add `backup-scheduler` to `COMPOSE_PROFILES` in `.env` to include it in future updates.
 Run these from the Compose folder. `backup_uid` must be the user the scheduler
 runs as: `0` with the base file, or your `BACKUP_UID` (default `1000`) with the
 non-root overlay. The status directory must be owned by that user, as for the
@@ -590,7 +592,7 @@ app_gid="${APP_GID:-10001}"
 sudo install -d -o "$backup_uid" -g "$app_gid" -m 0700 ./backups
 sudo install -d -o "$backup_uid" -g "$app_gid" -m 2750 ./backup-status
 sudo install -d -o "$backup_uid" -g "$app_gid" -m 2770 ./backup-journal ./backup-api
-docker compose --profile backup-scheduler up -d enclosure-backup-scheduler
+docker compose up -d enclosure-backup-scheduler
 ```
 
 If `./backup-status` already exists for the one-shot runner, keep its owner;
@@ -621,7 +623,7 @@ grants the capability to the backup scheduler only:
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.backup-nfs.yml \
-  --profile backup-scheduler up -d enclosure-backup-scheduler
+  up -d enclosure-backup-scheduler
 ```
 
 The share is mounted for the length of one job and unmounted afterwards. The

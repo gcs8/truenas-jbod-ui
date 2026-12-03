@@ -193,7 +193,7 @@ HISTORY_REFRESH_TOKEN=<a long random string>
 HISTORY_PUBLIC_ORIGIN=http://your-docker-host:8081
 ```
 
-Recreate the service with `docker compose --profile history up -d`. Prometheus
+Recreate the service with `docker compose up -d`. Prometheus
 scrapes `/metrics` without the token; the token authenticates refresh requests.
 
 Binding a service to `0.0.0.0` makes it reachable on every available interface unless host or network controls restrict it. Review that exposure before enabling the setting.

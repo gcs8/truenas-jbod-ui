@@ -387,10 +387,6 @@ def _compose_prefix(root: Path, variant: Variant) -> list[str]:
     if variant.nonroot:
         command.extend(("-f", str(root / "nonroot.yaml")))
     command.extend(("--env-file", str(root / ".env")))
-    for profile in variant.profiles:
-        command.extend(("--profile", profile))
-    if variant.journal_read and "backup-scheduler" not in variant.profiles:
-        command.extend(("--profile", "backup-scheduler"))
     return command
 
 
@@ -403,7 +399,11 @@ def _write_environment(
 ) -> None:
     scheduler_policy_enabled = bool(variant and variant.scheduler_policy_enabled)
     config_backups_enabled = scheduler_policy_enabled or bool(variant and variant.journal_read)
+    profiles = list(variant.profiles) if variant else []
+    if variant and variant.journal_read and "backup-scheduler" not in profiles:
+        profiles.append("backup-scheduler")  # validate its rendered model before the one-shot probe
     values = [
+        f"COMPOSE_PROFILES={','.join(profiles)}",
         f"JBOD_UI_IMAGE={image}",
         f"APP_UID={APP_UID}",
         f"APP_GID={APP_GID}",

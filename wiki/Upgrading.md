@@ -38,8 +38,7 @@ A normal upgrade changes only the image pin:
 1. In the deployment folder, set `JBOD_UI_IMAGE` in `.env` to the new tag or
    digest.
 2. Run `docker compose pull` and `docker compose up -d` with the same ordered
-   `-f` files and profiles you always use (or keep `COMPOSE_PROFILES` in
-   `.env`).
+   `-f` files. Keep your selected `COMPOSE_PROFILES` in `.env`.
 3. Check `docker compose ps` and each enabled service's `/healthz`.
 
 Keep your existing Compose files. Do not use `down` for a normal update, and
@@ -93,11 +92,12 @@ Reload any admin page that was open before the upgrade: an older page can show
 a clean-up whose answer did not arrive as "Deleted 0 copies."
 
 The published Compose files set `ADMIN_AUTO_STOP_SECONDS=3600`, so the admin UI
-stops itself an hour after it starts, and a plain `docker compose up -d` does
-not bring it back. Start it again with:
+stops itself an hour after it starts. A plain `docker compose up -d` starts it
+again if `admin` is in `COMPOSE_PROFILES`. For a one-time session, leave it out
+and start it by name:
 
 ```bash
-docker compose --profile admin up -d enclosure-admin
+docker compose up -d enclosure-admin
 ```
 
 ## Optional hardening
@@ -125,7 +125,7 @@ treat it as unverified, not as broken.
 | --- | --- | --- |
 | Docker host | Linux, Docker Engine with Compose v2, `linux/amd64` image | Docker Desktop, other architectures, rootless Docker |
 | Local state | Bind mounts on a local POSIX filesystem, owned by root; or, with the hardening overlay, handed to uid 10001 by the one-time ownership step in [[Troubleshooting]]. The history directory mounted read-only (`--scenario readonly-state`), or full with no free inodes on a small disposable `tmpfs` (`--scenario enospc-state`), when the new release starts: history refuses with HTTP 503 while both processes stay up, with no restarts and no change to history bytes, config or mappings | Network filesystems; a read-only or full config or UI data directory; a full disk that runs out of data blocks rather than inodes |
-| Services | Main UI and history on the published base Compose file, and on the base file plus `docker-compose.nonroot.yml`. At the upgrade, `--scenario unavailable-backup-storage` adds a new candidate backup scheduler (v0.22.2 has none) with one filesystem backup target through a test-only Compose overlay. That overlay differs from the published `enclosure-backup-scheduler` service: a different passphrase path, a 1g memory limit, directory modes `0755`/`2750` against the documented `0700`/`2770`, and no profile. `--scenario admin-during-upgrade` starts the admin service on v0.22.2 with `docker compose --profile admin up -d enclosure-admin` (loopback only, default no-login mode), then updates with `--profile history --profile admin` `pull` and `up -d`: the admin container is recreated on the new image, healthy with no restarts, its API reports the same systems and config, mapping and history paths and the seeded history rows, and `config.yaml` and the mappings file keep their exact bytes. On a deployment that never started admin, the plain update leaves no admin container | The admin service with Basic authentication or the hardened overlay, across its auto-stop, during its write actions (setup, restore, runtime controls), and rollback with the admin service running; the published backup scheduler's upgrade path; NFS, SMB, S3, SFTP and FTP backup targets |
+| Services | Main UI and history on the published base Compose file, and on the base file plus `docker-compose.nonroot.yml`. At the upgrade, `--scenario unavailable-backup-storage` adds a new candidate backup scheduler (v0.22.2 has none) with one filesystem backup target through a test-only Compose overlay. That overlay differs from the published `enclosure-backup-scheduler` service: a different passphrase path, a 1g memory limit, directory modes `0755`/`2750` against the documented `0700`/`2770`, and no profile. `--scenario admin-during-upgrade` starts the admin service on v0.22.2 with `docker compose up -d enclosure-admin` (loopback only, default no-login mode), then updates with `COMPOSE_PROFILES=history,admin` in `.env` and plain `pull` and `up -d`: the admin container is recreated on the new image, healthy with no restarts, its API reports the same systems and config, mapping and history paths and the seeded history rows, and `config.yaml` and the mappings file keep their exact bytes. On a deployment that never started admin, the plain update leaves no admin container | The admin service with Basic authentication or the hardened overlay, across its auto-stop, during its write actions (setup, restore, runtime controls), and rollback with the admin service running; the published backup scheduler's upgrade path; NFS, SMB, S3, SFTP and FTP backup targets |
 | Upgrade path | v0.22.2 to the current build: change `JBOD_UI_IMAGE`, then `pull` and `up -d`, with the same `-f` files each time | Releases before v0.22.2, skipping several releases |
 | After upgrading | Both containers healthy with no restarts; the new version and revision are reported; bay mappings, history rows and `config.yaml` unchanged; database integrity and schema compatibility checks pass; the report says `schema_transition=none` because the table layout and logical schema-version marker remain unchanged, while startup adds chronological indexes to the hot database; a v0.22.2 segmented catalog keeps the exact generation, catalog bytes and referenced segment bytes; no change of file ownership, and hardened services still run as uid 10001 | Large (multi-GiB) history databases, many enclosures, production-scale index construction time and headroom |
 | Rollback | Pin back to v0.22.2 with the same two commands, on base, hardened and segmented-history deployments; the older release starts and reads what the newer one wrote | Rollback across a history schema change |

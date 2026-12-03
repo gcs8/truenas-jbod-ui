@@ -337,13 +337,11 @@ curl -fsS http://localhost:8080/livez
 curl -fsS http://localhost:8080/healthz
 ```
 
-Optional sidecars:
+To include optional sidecars, set `COMPOSE_PROFILES` in `.env` (for example,
+`COMPOSE_PROFILES=history,admin`), then use the same source-build command:
 
 ```bash
-docker compose -f docker-compose.dev.yml --profile history up -d --build
-docker compose -f docker-compose.dev.yml --profile admin up -d --build enclosure-admin
-docker compose -f docker-compose.dev.yml --profile history --profile admin up -d --build
-docker compose -f docker-compose.dev.yml --profile backup-scheduler up -d --build enclosure-backup-scheduler
+docker compose -f docker-compose.dev.yml up -d --build
 ```
 
 Sidecar matrix to validate when relevant:

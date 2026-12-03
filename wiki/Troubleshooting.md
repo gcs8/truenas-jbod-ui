@@ -352,19 +352,21 @@ Check whether:
 
 ## The history button is missing
 
-The history sidecar is optional. If you expected it to be running:
+The UI reports “History is off (not listed in COMPOSE_PROFILES)” when the
+Compose service name is missing and `.env` does not select it. If you want
+history, add `history` to the list. If it is already listed, check the service:
 
 ```bash
-docker compose --profile history ps
-docker compose --profile history logs --tail=150 enclosure-history
+docker compose ps
+docker compose logs --tail=150 enclosure-history
 curl http://localhost:8081/livez
 ```
 
 Start or update it with:
 
 ```bash
-docker compose --profile history pull
-docker compose --profile history up -d
+docker compose pull
+docker compose up -d
 ```
 
 ## History says permission denied or readonly database
@@ -386,7 +388,7 @@ missing. Set token mode, a token and `HISTORY_PUBLIC_ORIGIN` together as shown i
 container:
 
 ```bash
-docker compose --profile history up -d --force-recreate enclosure-history
+docker compose up -d --force-recreate enclosure-history
 ```
 
 To go back to localhost only, remove `HISTORY_BIND_ADDRESS` from `.env` and
@@ -394,19 +396,19 @@ recreate the container the same way.
 
 ## The admin page is missing
 
-The Admin service is optional. If you expected it to be running:
+The Admin service is optional. Check `COMPOSE_PROFILES` in `.env` if you expected plain `up` to start it:
 
 ```bash
-docker compose --profile admin ps
-docker compose --profile admin logs --tail=150 enclosure-admin
+docker compose ps
+docker compose logs --tail=150 enclosure-admin
 curl http://localhost:8082/livez
 ```
 
 Start or update it with:
 
 ```bash
-docker compose --profile admin pull
-docker compose --profile admin up -d enclosure-admin
+docker compose pull enclosure-admin
+docker compose up -d enclosure-admin
 ```
 
 Then open:

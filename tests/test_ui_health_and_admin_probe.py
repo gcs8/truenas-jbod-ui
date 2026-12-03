@@ -559,6 +559,23 @@ class HealthzTests(unittest.TestCase):
         status, body = self.call_healthz(_snapshot())
         self.assertEqual((status, body["status"], body["problems"]), (200, "ok", []))
 
+    def test_history_profile_off_is_informational_but_a_missing_selected_service_degrades(self) -> None:
+        settings = Settings()
+        settings.history.service_url = "http://enclosure-history:8001"
+        for profiles, state in (("admin", "ok"), ("history,admin", "degraded"), ("*", "degraded")):
+            with self.subTest(profiles=profiles), patch.dict(os.environ, {"COMPOSE_PROFILES": profiles}), patch.dict(
+                app_route_support.HISTORY_PROBE_CACHE, clear=True
+            ), patch.object(app_routes, "get_settings", return_value=settings), patch(
+                "urllib.request.urlopen", side_effect=urllib.error.URLError(socket.gaierror(socket.EAI_NONAME, "missing"))
+            ):
+                code, body = self.call_healthz(_snapshot())
+                self.assertEqual((code, body["status"]), (200, state))
+                if state == "ok":
+                    self.assertEqual(body.get("history"), "History is off (not listed in COMPOSE_PROFILES).")
+                    self.assertEqual(body["problems"], [])
+                else:
+                    self.assertIn("host name does not resolve", body["summary"])
+
     def test_unavailable_history_service_is_degraded_not_down(self) -> None:
         problem = "History service unavailable: connection refused."
         with patch.object(app_routes, "history_service_problem", return_value=problem):
@@ -1111,11 +1128,12 @@ class AdminProbeHotPathTests(unittest.TestCase):
 
 
 class IndexPageTests(unittest.TestCase):
-    def render_index(self, admin_state, *, startup_problems: tuple[str, ...] = ()) -> str:
+    def render_index(self, admin_state, *, startup_problems: tuple[str, ...] = (), admin_service_url: str = "") -> str:
         settings = Settings(
             systems=[SystemConfig(id="system-a", label="System A")],
             default_system_id="system-a",
         )
+        settings.admin.service_url = admin_service_url
         release_service = Mock()
         release_service.snapshot.return_value = {}
         route = _route("/")
@@ -1143,13 +1161,24 @@ class IndexPageTests(unittest.TestCase):
         self.assertIn(">System Setup</button>", page)
         self.assertIn("disabled", page.split('id="admin-launch-stopped"', 1)[1].split("</button>", 1)[0])
         self.assertIn("Admin is not running. It may have stopped on its own: the published Compose files stop it after an hour by default.", page)
-        self.assertIn("docker compose --profile admin up -d enclosure-admin", page)
+        self.assertIn("docker compose up -d enclosure-admin", page)
         self.assertNotIn('href="http://testserver:8082"', page)
 
     def test_running_admin_keeps_the_link(self) -> None:
         page = self.render_index(app_route_support.AdminLaunchState(url="http://testserver:8082", stopped=False))
         self.assertIn('href="http://testserver:8082"', page)
         self.assertNotIn("Admin is not running", page)
+
+    def test_admin_profile_hint_never_hides_a_reachable_service(self) -> None:
+        stopped = app_route_support.AdminLaunchState(url=None, stopped=True)
+        running = app_route_support.AdminLaunchState(url="http://testserver:8082", stopped=False)
+        url = "http://enclosure-admin:8002"
+        with patch.dict(os.environ, {"COMPOSE_PROFILES": "history"}):
+            self.assertIn("not listed in COMPOSE_PROFILES", self.render_index(stopped, admin_service_url=url))
+            self.assertIn('href="http://testserver:8082"', self.render_index(running, admin_service_url=url))
+            self.assertNotIn("not listed in COMPOSE_PROFILES", self.render_index(stopped, admin_service_url="http://admin.example.test"))
+        with patch.dict(os.environ, {"COMPOSE_PROFILES": "history,admin"}):
+            self.assertNotIn("not listed in COMPOSE_PROFILES", self.render_index(stopped, admin_service_url=url))
 
     def test_unconfigured_admin_hides_the_button(self) -> None:
         page = self.render_index(None)

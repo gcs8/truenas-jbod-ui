@@ -199,7 +199,7 @@ class ComposeRuntimeMatrixContractTests(unittest.TestCase):
             prefix = module._compose_prefix(root, variant)
             files = [prefix[i + 1] for i, arg in enumerate(prefix) if arg == "-f"]
             self.assertEqual(files, [str(root / "compose.yaml"), str(root / "nonroot.yaml")])
-            self.assertIn("backup-scheduler", prefix)
+            self.assertNotIn("--profile", prefix)
 
     def test_ui_owners_are_bound_to_base_overlay_and_rendered_user(self) -> None:
         import yaml
@@ -239,6 +239,18 @@ class ComposeRuntimeMatrixContractTests(unittest.TestCase):
         for stdout in ("", "journal_read=ok\nprivate-data", "journal_read=failed"):
             with patch.object(module, "_run", return_value=Mock(stdout=stdout)), self.assertRaisesRegex(RuntimeError, "journal read"):
                 module._verify_ui_journal_read(prefix, (0, 0))
+
+    def test_every_variant_selects_profiles_in_its_private_env_only(self) -> None:
+        matrix = self.load_matrix_module()
+        for variant in matrix.VARIANTS:
+            with self.subTest(variant=variant.name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                matrix._write_environment(root, "local-test", matrix.Ports(18080, 18081, 18082), variant=variant)
+                values = [line for line in (root / ".env").read_text().splitlines() if line.startswith("COMPOSE_PROFILES=")]
+                # Also render the scheduler before the isolated one-shot journal probe.
+                profiles = (*variant.profiles, "backup-scheduler") if variant.journal_read else variant.profiles
+                self.assertEqual(values, ["COMPOSE_PROFILES=" + ",".join(profiles)])
+                self.assertNotIn("--profile", matrix._compose_prefix(root, variant))
 
     def test_nonroot_lifecycle_prepares_before_writers_and_probes_after_cycles(self) -> None:
         module = self.load_matrix_module()
@@ -1676,6 +1688,7 @@ sys.argv = sys.argv[:3]
                     env = kwargs.get("env")
                     self.assertIsInstance(env, dict, command)
                     self.assertNotIn("COMPOSE_FILE", env)
+                    self.assertNotIn("COMPOSE_PROFILES", env)
                     self.assertNotIn("BACKUP_TARGETS_JSON", env)
                     self.assertNotIn("HISTORY_BACKUP_DIR", env)
                     self.assertNotIn("JBOD_UI_IMAGE", env)

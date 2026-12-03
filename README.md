@@ -89,30 +89,30 @@ For a slower walkthrough with health checks and troubleshooting, use the
 
 Change `JBOD_UI_IMAGE` in the existing `.env` to the target release tag or
 immutable digest, then run `docker compose pull` and `docker compose up -d`.
-Keep your existing Compose files and pass the same `-f` files and selected
-profiles to both commands so optional history is updated too. Do not activate
-stopped admin or backup services just to update the UI.
+Keep your existing Compose files, including the same ordered `-f` overlays.
+Compose reads the optional components from `COMPOSE_PROFILES` in `.env`.
 
 See the [update and rollback steps](wiki/Quick-Start.md#update). Optional
 hardening is separate from an image update; retain any hardening already chosen.
 
 ## Optional services
 
-The main UI works by itself. Start history for charts and saved disk events:
+The main UI works by itself. For charts and saved disk events, set
+`COMPOSE_PROFILES=history` in `.env`. For guided setup, backups and restore
+alongside history, use `COMPOSE_PROFILES=history,admin`. In either case run:
 
 ```bash
-docker compose --profile history up -d
+docker compose config --services
+docker compose pull && docker compose up -d
 ```
 
-Start the admin UI for guided setup, profile editing, backup and restore, or container controls:
-
-```bash
-docker compose --profile admin up -d enclosure-admin
-```
+List `admin` only if you want each `up` to start it. For an occasional setup
+session, leave it out and run `docker compose up -d enclosure-admin` by name.
+Leave `backup` out for a host timer that runs the one-shot worker by name.
 
 The backup scheduler and Backups page are not in a released deployment yet. In a
 current-source checkout using its matching image and Compose file, the [`backup-scheduler` profile](wiki/Backup-Restore-and-Debug-Bundles.md#automatic-backup-archive-and-remote-targets)
-is off by default; start it with `--profile backup-scheduler`. It creates encrypted config
+is off by default; add `backup-scheduler` to `COMPOSE_PROFILES` in `.env`. It creates encrypted config
 backups after changes and scheduled full backups only after you enable those two classes in the backup policy; it can then copy them to filesystem,
 FTP/FTPS, SFTP, SMB, NFS, or S3. The admin
 [Backups page](wiki/Backup-Restore-and-Debug-Bundles.md#editing-from-the-admin-backups-page)

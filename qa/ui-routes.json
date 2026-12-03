@@ -53,7 +53,7 @@
     {"service":"ui","method":"POST","path":"/api/export/enclosure-snapshot","class":"read-heavy","why":"Builds the offline snapshot download; declared per state.","fingerprint":"84d273911b52e4056ec02c12"},
     {"service":"ui","method":"POST","path":"/api/export/enclosure-snapshot/estimate","class":"read-post","why":"Size estimate uses cached SMART and bounded history; a missing inventory schedules the normal background inventory refresh.","fingerprint":"80510c34c67719c1e58008b6"},
     {"service":"ui","method":"GET","path":"/livez","class":"read","why":"Liveness probe.","fingerprint":"9ee2c3b9239653cf08d6d634"},
-    {"service":"ui","method":"GET","path":"/healthz","class":"read","why":"Health probe.","fingerprint":"abcd25caac9521904e8e2977"},
+    {"service":"ui","method":"GET","path":"/healthz","class":"read","why":"Health probe.","fingerprint":"ef70be19d630106e3bfb2043"},
     {"service":"ui","method":"GET","path_expr":"metrics_mount_path","path":"/metrics","class":"internal","why":"Prometheus metrics; never requested by a page.","fingerprint":"ad8e70b2a0de9cc6de76b64f"},
     {"service":"history","method":"GET","path":"/","class":"read","why":"History dashboard document; includes the cached, read-only segment census summary (#864).","fingerprint":"6a90b4b2d88f373570354faa"},
     {"service":"history","method":"GET","path":"/healthz","class":"read","why":"Health probe; includes the cached, read-only segment census summary (#864), which may start one local background census pass per interval.","fingerprint":"c1ea24b692e66a21a70a59b7"},

@@ -740,6 +740,14 @@ class OperatorRecipePortabilityTests(unittest.TestCase):
 
 
 class PublicDocsContractTests(unittest.TestCase):
+    def test_operator_guides_use_persistent_compose_profiles(self) -> None:
+        guides = [ROOT / name for name in ("README.md", ".env.example", "CONTRIBUTING.md")]
+        guides.extend((ROOT / "wiki").glob("*.md"))
+        guides.extend((ROOT / "docs").glob("*.md"))  # Archived release evidence remains verbatim.
+        for guide in guides:
+            with self.subTest(guide=guide.name):
+                self.assertNotRegex(guide.read_text(encoding="utf-8"), r"--profile\s+(?:history|admin|backup)\b")
+
     def test_platform_api_first_examples_keep_tls_verification_opt_in(self) -> None:
         for relative_path in (
             "wiki/TrueNAS-CORE-Setup.md",
@@ -914,7 +922,7 @@ class PublicDocsContractTests(unittest.TestCase):
         normalized = " ".join(readme.split())
 
         for required in (
-            "--profile backup-scheduler",
+            "add `backup-scheduler` to `COMPOSE_PROFILES` in `.env`",
             "The backup scheduler and Backups page are not in a released deployment yet",
             "current-source checkout using its matching image and Compose file",
             "only after you enable those two classes in the backup policy",

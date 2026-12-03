@@ -37,7 +37,7 @@ verification with the system trust store or a private CA bundle.
 Start Admin when you need the setup form:
 
 ```bash
-docker compose --profile admin up -d enclosure-admin
+docker compose up -d enclosure-admin
 ```
 
 ## 2. Add optional HA node SSH

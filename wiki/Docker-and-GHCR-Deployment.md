@@ -192,13 +192,10 @@ Editing the pin is required when it names an older version or digest. Keep the
 existing Compose files, configuration, authentication, origins, and bind
 addresses. Do not download a replacement Compose file for a normal image update.
 
-Use the same ordered `-f` files and selected profiles for both commands. If you
-use history, for example, run `docker compose --profile history pull` followed
-by `docker compose --profile history up -d`. Alternatively, retain
-`COMPOSE_PROFILES=history` in `.env` so the three commands above include history.
-Include admin only when you intend it to be running; do not use `--profile '*'`
-to restart dormant admin or one-shot backup jobs. Preserve any existing secrets
-or non-root overlay rather than replacing it with the base file.
+Keep the same ordered `-f` files for both commands, including any secrets or
+non-root overlay. Keep the profiles you want in `.env`, for example
+`COMPOSE_PROFILES=history`. Do not list `admin` or the one-shot `backup` worker
+unless you want the next plain `up` to start them.
 
 Check `docker compose ps` and each enabled service's `/healthz` after startup.
 Review release compatibility notes and keep a verified backup before updating.
@@ -261,8 +258,8 @@ the reviewed release/source revision that supplies these safeguards, then keep
 it in every Compose command, for example:
 
 ```bash
-docker compose -f compose.yaml -f docker-compose.nonroot.yml --profile history pull
-docker compose -f compose.yaml -f docker-compose.nonroot.yml --profile history up -d
+docker compose -f compose.yaml -f docker-compose.nonroot.yml pull
+docker compose -f compose.yaml -f docker-compose.nonroot.yml up -d
 ```
 
 Do not remove a currently active hardening or secrets overlay during an update.
@@ -343,11 +340,12 @@ not been opened since startup, or since a config change to that system, reads
 ## Optional history sidecar
 
 Turn on history when you want slot-history charts, timeline heat maps, and
-offline snapshots with historical samples:
+offline snapshots with historical samples. Add `history` to `COMPOSE_PROFILES`
+in `.env`, then run:
 
 ```bash
-docker compose --profile history pull
-docker compose --profile history up -d
+docker compose pull
+docker compose up -d
 ```
 
 The main UI stays on `:8080`. The history sidecar listens on
@@ -380,7 +378,7 @@ HISTORY_PUBLIC_ORIGIN=http://your-docker-host:8081
 ```
 
 ```bash
-docker compose --profile history up -d
+docker compose up -d
 ```
 
 Use `HISTORY_REFRESH_TOKEN_FILE` with the secrets overlay instead of an inline
@@ -403,7 +401,7 @@ Prefer fixing the host directory's owner and group deliberately. Before a
 migration, stop history and record the current ownership and modes:
 
 ```bash
-docker compose --profile history stop enclosure-history
+docker compose stop enclosure-history
 stat -c '%U:%G %a %n' history history/history.db 2>/dev/null || true
 ```
 
@@ -421,7 +419,7 @@ the recorded paths and `/healthz`, then set
 read-only failures remain visible instead of triggering another chmod:
 
 ```bash
-docker compose --profile history up -d enclosure-history
+docker compose up -d enclosure-history
 stat -c '%U:%G %a %n' history history/history.db
 curl -fsS http://127.0.0.1:8081/healthz
 ```
@@ -447,8 +445,8 @@ addresses shown in the browser. The example earlier on this page includes all
 required values.
 
 ```bash
-docker compose --profile admin pull
-docker compose --profile admin up -d enclosure-admin
+docker compose pull enclosure-admin
+docker compose up -d enclosure-admin
 ```
 
 Open:
@@ -472,18 +470,18 @@ changing the environment value, recreate the admin container so its process
 environment is updated:
 
 ```bash
-docker compose --profile admin up -d --force-recreate enclosure-admin
+docker compose up -d --force-recreate enclosure-admin
 ```
 
 Use [[Admin UI and System Setup|Admin-UI-and-System-Setup]] for the walkthrough.
 
 ## Start everything
 
-If you want the main UI plus both optional sidecars:
+For the main UI, history and admin, set `COMPOSE_PROFILES=history,admin` in `.env`:
 
 ```bash
-docker compose --profile history --profile admin pull
-docker compose --profile history --profile admin up -d
+docker compose pull
+docker compose up -d
 ```
 
 ## Ports

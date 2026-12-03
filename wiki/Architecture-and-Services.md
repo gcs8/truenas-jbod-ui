@@ -69,13 +69,16 @@ flowchart LR
 
 ## Services
 
+List the optional profiles you want in `COMPOSE_PROFILES` in `.env`. For example,
+`COMPOSE_PROFILES=history,admin` includes both HTTP sidecars on each update.
+
 | Service | Port / interface | Required | Purpose | Network and start boundary |
 | --- | --- | --- | --- | --- |
 | Main UI | `8080` | yes | enclosure view, slot details, and host inventory | ordinary Compose network; `docker compose up -d` |
-| History | `8081` | no | metric samples, events, and snapshot history | ordinary Compose network; `docker compose --profile history up -d` |
-| Admin | `8082` | no | setup, runtime controls, profiles, backups, and maintenance | ordinary Compose network plus Docker socket; `docker compose --profile admin up -d enclosure-admin` |
-| One-shot backup | no port | no | one encrypted backup for a host timer | `backup` profile, `network_mode: none`, no Docker socket; `docker compose --profile backup run --rm enclosure-backup` |
-| Backup scheduler | Unix socket only | no | config-on-change and cron backups, remote copies, retention | `backup-scheduler` profile, outbound network for remote targets, no published TCP port or Docker socket; `docker compose --profile backup-scheduler up -d enclosure-backup-scheduler` |
+| History | `8081` | no | metric samples, events, and snapshot history | ordinary Compose network; `docker compose up -d` |
+| Admin | `8082` | no | setup, runtime controls, profiles, backups, and maintenance | ordinary Compose network plus Docker socket; `docker compose up -d enclosure-admin` |
+| One-shot backup | no port | no | one encrypted backup for a host timer | `backup` profile, `network_mode: none`, no Docker socket; `docker compose run --rm enclosure-backup` |
+| Backup scheduler | Unix socket only | no | config-on-change and cron backups, remote copies, retention | `backup-scheduler` profile, outbound network for remote targets, no published TCP port or Docker socket; `docker compose up -d enclosure-backup-scheduler` |
 
 The main UI works without either HTTP sidecar. When history is stopped, the UI
 marks history-backed features unavailable instead of hiding the base enclosure
