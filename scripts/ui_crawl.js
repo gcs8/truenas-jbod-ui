@@ -14,8 +14,12 @@
 // Identify cleanup (#1117): a live run that may turn on a locate light needs
 // --led-ledger FILE (keep it outside the run's --out, the same file for every
 // run). Every IDENTIFY is a lease in that file (--led-lease-ms, default 20 s,
-// at most 120 s), and an independent watchdog process (qa/ui-crawl/
-// led-watchdog.js, started detached before the crawl) turns the bay off when
+// at most 120 s). The crawler first asks the application to issue the lease's
+// durable generation for this process boot. IDENTIFY and CLEAR carry that
+// generation and boot epoch, so the application refuses a stale generation
+// after cleanup, a later generation's cycle, or an application restart.
+// An independent watchdog process (qa/ui-crawl/led-watchdog.js, started
+// detached before the crawl) turns the bay off when
 // the lease expires or this process disappears, SIGKILL included; no
 // IDENTIFY leaves without a live, heartbeating watchdog. Lease expiry and
 // heartbeat age use the monotonic clock, so a wall-clock step cannot extend
@@ -79,10 +83,6 @@ const FIXTURE_ORIGINS = {
 };
 const WATCHDOG_SCRIPT = path.join(__dirname, "..", "qa", "ui-crawl", "led-watchdog.js");
 const REPO_ROOT = path.resolve(__dirname, "..");
-// Live actuation stays off until these are fixed: a signal during a committed
-// write can skip its revert (#1130), and a delayed IDENTIFY can relight an LED
-// after cleanup drops its lease (#1131). Fixture crawls still exercise both.
-const LIVE_ACTUATION_DISABLED = Object.freeze({ "app-write-revert": "#1130", led: "#1131" });
 
 function parseArgs(argv) {
   const args = { pages: null, states: null, widths: null, systems: null, allow: [], paceMs: null, cdpEnv: "BROWSER_CDP_URL", axe: true };
@@ -138,10 +138,6 @@ function parseArgs(argv) {
   for (const cls of args.allow) if (!["app-write-revert", "led"].includes(cls)) throw new Error(`unknown class ${cls}`);
   if (args.allow.length && !args.fixture && !args.writeSystem) throw new Error("--allow on a live stack needs --write-system");
   if (args.allow.includes("led") && !args.fixture && !args.ledLedger) throw new Error("--allow led on a live stack needs --led-ledger (crash-safe identify cleanup)");
-  const disabled = args.fixture ? [] : args.allow.filter((cls) => LIVE_ACTUATION_DISABLED[cls]);
-  if (disabled.length) {
-    throw new Error(`live ${disabled.join(" and ")} actuation is disabled until ${disabled.map((cls) => LIVE_ACTUATION_DISABLED[cls]).join(" and ")} ${disabled.length > 1 ? "are" : "is"} fixed; run the live crawl read-only (drop --allow) or use --fixture`);
-  }
   return args;
 }
 

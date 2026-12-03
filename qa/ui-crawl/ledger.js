@@ -253,7 +253,7 @@ class LedLedger {
     if (!this.supervisor || !this.supervisor.alive()) throw new Error("no running watchdog supervisor in this crawler; IDENTIFY refused (#1117)");
     const now = Date.now();
     const lease = {
-      ...entry, action, requestId: randomUUID(), pending: true, ownerPid: process.pid, bootId: bootId(), armedMono: monoNow(), leaseMs: this.leaseMs,
+      ...entry, action, generation: randomUUID(), requestId: randomUUID(), pending: true, ownerPid: process.pid, bootId: bootId(), armedMono: monoNow(), leaseMs: this.leaseMs,
       // For people only; expiry is judged on armedMono (leaseExpired).
       armedAt: new Date(now).toISOString(), expiresAt: new Date(now + this.leaseMs).toISOString(),
     };
@@ -372,14 +372,19 @@ async function clearAndVerify(entry, { fetchImpl = fetch, attempts = 3, verifyMs
   const result = { target: { path: entry.path, system_id: entry.system_id, enclosure_id: entry.enclosure_id }, slot: entry.slot, cleared: false, verified: false, detail: null };
   for (let attempt = 1; attempt <= attempts && !result.cleared; attempt += 1) {
     try {
+      const payload = { action: "CLEAR" };
+      if (typeof entry.generation === "string" && entry.generation) payload.lease_generation = entry.generation;
+      if (typeof entry.leaseBootEpoch === "string" && entry.leaseBootEpoch) payload.lease_boot_epoch = entry.leaseBootEpoch;
       const response = await fetchImpl(`${entry.origin}${entry.path}${scopeQuery(entry)}`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
-        body: JSON.stringify({ action: "CLEAR" }),
+        body: JSON.stringify(payload),
         signal: AbortSignal.timeout(requestMs),
       });
       const json = await response.json().catch(() => null);
-      if (response.ok && !(json && json.identify_active === true)) result.cleared = true;
+      const generationMatches = !entry.generation || json?.lease_generation === entry.generation;
+      if (response.ok && generationMatches && !(json && json.identify_active === true)) result.cleared = true;
+      else if (!generationMatches) result.detail = "CLEAR did not confirm the lease generation";
       else result.detail = `CLEAR answered ${response.status}${json && json.identify_active === true ? " with the light still on" : ""}`;
     } catch (error) {
       result.detail = `CLEAR failed: ${String(error && error.message ? error.message : error).slice(0, 160)}`;

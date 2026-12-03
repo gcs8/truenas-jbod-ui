@@ -15,12 +15,19 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+from history_service import migration_quarantine as quarantine
 from history_service.segment_catalog import (
+    MAX_CATALOG_BYTES,
     MIGRATION_PENDING_MARKER,
+    PublicationLink,
     SEGMENT_ID_PATTERN,
     describe_names,
+    file_identity,
+    open_regular_file,
     path_entry_exists,
     publication_link,
+    read_descriptor,
+    require_unchanged,
     scan_folder,
 )
 from history_service.segment_reader import SegmentedHistoryReader
@@ -607,6 +614,8 @@ def _restore_v1_source(source: Path, rollback_path: Path, source_mode: int, expe
 def _remove_authenticated_orphan_segment(
     segments_directory: Path,
     publication: Any,
+    *,
+    retain: bool = False,
 ) -> Path | None:
     if not isinstance(publication, dict):
         raise ValueError("Segmented history orphan publication record is invalid.")
@@ -674,11 +683,16 @@ def _remove_authenticated_orphan_segment(
             )
             if (candidate_metadata.st_dev, candidate_metadata.st_ino) == (metadata.st_dev, metadata.st_ino):
                 temporary_links.append(candidate_name)
-        if len(temporary_links) != metadata.st_nlink - 1:
+        path = segments_directory / file_name
+        already_parked = retain and quarantine.parking_started(path, metadata)
+        if len(temporary_links) != metadata.st_nlink - 1 - int(already_parked):
             raise ValueError("Segmented history orphan segment link set is invalid.")
         for temporary_link in temporary_links:
             os.unlink(temporary_link, dir_fd=directory_descriptor)
-        os.unlink(file_name, dir_fd=directory_descriptor)
+        if retain:
+            quarantine.park(path, os.fstat(descriptor))
+        else:
+            os.unlink(file_name, dir_fd=directory_descriptor)
         os.fsync(directory_descriptor)
         return segments_directory / file_name
     finally:
@@ -889,8 +903,10 @@ def _rollback_cleanup_inventory(value: Any) -> list[dict[str, Any]]:
     return value
 
 
-def _retire_rollback_artifact(directory: Path, record: dict[str, Any], *, remove: bool) -> None:
-    """Verify surviving bytes through one descriptor, then optionally unlink."""
+def _retire_rollback_artifact(
+    directory: Path, record: dict[str, Any], *, remove: bool, catalog_link: PublicationLink | None = None,
+) -> None:
+    """Verify surviving bytes through one descriptor, then optionally quarantine them."""
     directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     descriptor = -1
     try:
@@ -902,47 +918,64 @@ def _retire_rollback_artifact(directory: Path, record: dict[str, Any], *, remove
         except FileNotFoundError:
             return
         metadata = os.fstat(descriptor)
-        if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1 or metadata.st_size != record["size_bytes"]:
+        path = directory / record["file_name"]
+        known_peer = catalog_link is not None and record["file_name"] == "catalog.json" and (
+            os.path.samestat(catalog_link.published, metadata) and metadata.st_nlink == 2
+        )
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size != record["size_bytes"]:
             raise ValueError("Segmented history rollback cleanup integrity check failed.")
+        if not known_peer:
+            quarantine.check_park(path, metadata)
         digest = hashlib.sha256()
         while chunk := os.read(descriptor, 1024 * 1024):
             digest.update(chunk)
         current = os.stat(record["file_name"], dir_fd=directory_fd, follow_symlinks=False)
-        if digest.hexdigest() != record["sha256"] or current != os.fstat(descriptor) or (
-            current.st_dev, current.st_ino, current.st_mode, current.st_size, current.st_mtime_ns
-        ) != (
-            metadata.st_dev, metadata.st_ino, metadata.st_mode, metadata.st_size, metadata.st_mtime_ns
+        opened_identity = file_identity(metadata)
+        if (
+            digest.hexdigest() != record["sha256"]
+            or file_identity(current) != opened_identity
+            or file_identity(os.fstat(descriptor)) != opened_identity
         ):
             raise ValueError("Segmented history rollback cleanup integrity check failed.")
         if remove:
-            os.unlink(record["file_name"], dir_fd=directory_fd)
-            os.fsync(directory_fd)
+            quarantine.park(path, current)
     finally:
         if descriptor >= 0:
             os.close(descriptor)
         os.close(directory_fd)
 
 
-def _require_rollback_cleanup_files(directory: Path, inventory: list[dict[str, Any]]) -> None:
+def _require_rollback_cleanup_files(
+    directory: Path, inventory: list[dict[str, Any]], *,
+    catalog_link: PublicationLink | None = None, temporary_names: tuple[str, ...] = (),
+) -> None:
     expected = {record["file_name"] for record in inventory}
-    expected.update({MIGRATION_PENDING_MARKER, ".v1-rollback.sqlite3"})
-    if any(path.name not in expected for path in directory.iterdir()):
-        raise ValueError("Segmented history rollback cleanup found an unauthenticated file.")
-    # Validate the whole surviving set before deleting any member.
+    quarantine.check_quarantine(directory)
+    expected.update({MIGRATION_PENDING_MARKER, ".v1-rollback.sqlite3", quarantine.QUARANTINE, *temporary_names})
+    unexpected = scan_folder(directory, role="segments folder", matches=lambda name: name not in expected)
+    if unexpected:
+        raise ValueError(f"Segmented history rollback cleanup found an unauthenticated file: {describe_names(unexpected)}.")
+    # Validate the whole surviving set before retiring any member.
     for record in inventory:
-        _retire_rollback_artifact(directory, record, remove=False)
+        _retire_rollback_artifact(directory, record, remove=False, catalog_link=catalog_link)
 
 
-def _prepare_rollback_cleanup(source: Path, directory: Path, catalog: dict[str, Any]) -> dict[str, Any]:
+def _catalog_inventory(directory: Path, catalog: dict[str, Any]) -> list[dict[str, Any]]:
     catalog_path = directory / "catalog.json"
-    catalog_path = SegmentedHistoryReader._require_regular_file(catalog_path, label="catalog")
-    content = catalog_path.read_bytes()
+    invalid = "Segmented history rollback catalog changed before cleanup."
+    with open_regular_file(catalog_path, invalid=invalid, single_link=False) as (fd, st):
+        content = read_descriptor(fd, st, limit=MAX_CATALOG_BYTES, invalid=invalid)
+        require_unchanged(catalog_path, fd, st, changed=invalid)
     if json.loads(content) != catalog:
         raise ValueError("Segmented history rollback catalog changed before cleanup.")
-    inventory = _rollback_cleanup_inventory([
+    return _rollback_cleanup_inventory([
         {"file_name": "catalog.json", "size_bytes": len(content), "sha256": hashlib.sha256(content).hexdigest()},
         *({key: entry[key] for key in ("file_name", "size_bytes", "sha256")} for entry in catalog["segments"]),
     ])
+
+
+def _prepare_rollback_cleanup(source: Path, directory: Path, catalog: dict[str, Any]) -> dict[str, Any]:
+    inventory = _catalog_inventory(directory, catalog)
     _require_rollback_cleanup_files(directory, inventory)
     rollback_sha256 = catalog["rollback_sha256"]
     if _sha256_file(source) != rollback_sha256:
@@ -988,6 +1021,54 @@ def _finish_rollback_cleanup(source: Path, directory: Path, pending: dict[str, A
     _clear_pending_marker(pending_path)
 
 
+def _catalog_link(path: Path) -> PublicationLink | None:
+    return publication_link(path, prefix=".catalog-", invalid="Segmented history catalog link set is invalid.")
+
+
+def _marker_link(path: Path) -> PublicationLink | None:
+    return publication_link(path, prefix=".migration-pending-", invalid="Segmented history marker link set is invalid.")
+
+
+def _rollback_publications(
+    directory: Path, catalog: dict[str, Any], catalog_link: PublicationLink | None,
+    marker_link: PublicationLink | None, *, apply: bool,
+) -> dict[str, Any]:
+    links = [(directory / name, link) for name, link in (
+        ("catalog.json", catalog_link), (MIGRATION_PENDING_MARKER, marker_link),
+    ) if link is not None]
+    peers = [link.temporary.name for _, link in links]
+    # A crash before link() can leave an unpublished catalog or marker. Retain
+    # its bytes without interpreting them as a catalog or migration decision.
+    leftovers = {}
+    for name in scan_folder(directory, role="segments folder", matches=lambda name: bool(
+        re.fullmatch(r"\.(?:catalog|migration-pending)-[a-z0-9_]{8}\.json", name)
+    )):
+        if name in peers:
+            continue
+        path = directory / name
+        st = path.lstat()
+        # mkstemp creates both as 0600; the catalog writer then applies SEGMENT_FILE_MODE.
+        modes = (0o600, SEGMENT_FILE_MODE) if name.startswith(".catalog-") else (0o600,)
+        if st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) not in modes:
+            raise ValueError(
+                f"Segmented history temporary {describe_names([name])} has unexpected ownership or permissions. "
+                "Quiesce History, verify the file is inactive, then manually quarantine it before retrying."
+            )
+        quarantine.check_park(path, st)
+        leftovers[path] = st
+    names = (*peers, *(path.name for path in leftovers))
+    _require_rollback_cleanup_files(directory, _catalog_inventory(directory, catalog),
+                                    catalog_link=catalog_link, temporary_names=names)
+    for path, link in links:
+        quarantine.finish_publication(path, link, apply=False)
+    if apply:
+        for path, link in links:
+            quarantine.finish_publication(path, link, apply=True)
+        for path, st in leftovers.items():
+            quarantine.park(path, st)
+    return {"quarantine_directory": str(directory / quarantine.QUARANTINE), "publication_temporaries": list(names)}
+
+
 def _rollback_segmented_history_locked(
     *,
     source: Path,
@@ -1003,13 +1084,17 @@ def _rollback_segmented_history_locked(
     source_metadata = _require_regular_source(source)
     _require_source_owner(source_metadata)
     if path_entry_exists(pending_path):
-        raise ValueError("Segmented history migration recovery is already pending.")
+        return _recover_pending_migration_locked(source=source, segments_directory=segments_directory,
+                                                 apply=apply, resume_rollback=True)
     catalog, segment_paths = _load_rollback_catalog(catalog_path, source)
     rollback_sha256 = catalog.get("rollback_sha256")
     if not isinstance(rollback_sha256, str) or _sha256_file(rollback_path) != rollback_sha256:
         raise ValueError("Segmented history rollback snapshot integrity check failed.")
+    quarantine.save_copy(source, segments_directory, label="previous-hot.sqlite3", evidence=source_metadata, apply=False)
+    report = _rollback_publications(segments_directory, catalog, _catalog_link(catalog_path), None, apply=apply)
     if not apply:
         return {
+            **report,
             "apply": False,
             "catalog_path": str(catalog_path),
             "detail": "Dry run only. Pass --apply after quiescing the history service.",
@@ -1022,6 +1107,7 @@ def _rollback_segmented_history_locked(
         operation="rollback",
         source_sha256=_sha256_file(source),
     )
+    quarantine.save_copy(source, segments_directory, label="previous-hot.sqlite3", evidence=source_metadata)
     _restore_v1_source(source, rollback_path, source_mode, rollback_sha256)
     terminal = _prepare_rollback_cleanup(source, segments_directory, catalog)
     _finish_rollback_cleanup(source, segments_directory, terminal, apply=True)
@@ -1030,6 +1116,7 @@ def _rollback_segmented_history_locked(
         "catalog_path": str(catalog_path),
         "rollback_path": str(rollback_path),
         "removed_segment_count": len(segment_paths),
+        **report,
     }
 
 
@@ -1052,6 +1139,7 @@ def _recover_pending_migration_locked(
     source: Path,
     segments_directory: Path,
     apply: bool = False,
+    resume_rollback: bool = False,
 ) -> dict[str, Any]:
     source = source.absolute()
     segments_directory = segments_directory.absolute()
@@ -1061,22 +1149,20 @@ def _recover_pending_migration_locked(
     pending_path = segments_directory / MIGRATION_PENDING_MARKER
     source_metadata = _require_regular_source(source)
     _require_source_owner(source_metadata)
-    catalog_link = (
-        publication_link(catalog_path, prefix=".catalog-", invalid="Segmented history catalog link set is invalid.")
-        if path_entry_exists(catalog_path) else None
-    )
     if not path_entry_exists(pending_path):
         _raise_for_unreferenced_segment_temporaries(
             segments_directory,
             label="Segmented history recovery",
         )
+        catalog_link = _catalog_link(catalog_path) if path_entry_exists(catalog_path) else None
         if catalog_link is not None:
             # Earlier recovery could clear the marker without finishing the publication.
             _load_rollback_catalog(catalog_path, source)
-            if apply:
-                catalog_link.finish(catalog_path)
+            quarantine.finish_publication(catalog_path, catalog_link, apply=apply)
             return {
                 "apply": apply,
+                "publication_temporaries": [catalog_link.temporary.name],
+                "quarantine_directory": str(segments_directory / quarantine.QUARANTINE),
                 "recovery_state": "published-catalog-finalized" if apply else "published-catalog-ready-to-finalize",
                 "catalog_path": str(catalog_path),
             }
@@ -1086,6 +1172,7 @@ def _recover_pending_migration_locked(
             rollback_path,
             label="rollback snapshot",
         )
+        quarantine.check_park(rollback_path, rollback_path.lstat())
         if _sha256_file(source) != _sha256_file(rollback_path):
             raise ValueError("Segmented history orphan rollback snapshot does not match the live source.")
         if not apply:
@@ -1093,19 +1180,25 @@ def _recover_pending_migration_locked(
                 "apply": False,
                 "recovery_state": "orphan-snapshot-matches-source",
                 "rollback_path": str(rollback_path),
-                "detail": "Dry run only. Pass --apply to remove the redundant rollback snapshot.",
+                "detail": "Dry run only. Pass --apply to quarantine the redundant rollback snapshot.",
             }
-        rollback_path.unlink()
+        quarantine.park(rollback_path, rollback_path.lstat())
         _fsync_directory(segments_directory)
         return {
             "apply": True,
             "recovery_state": "orphan-snapshot-removed",
+            "quarantine_directory": str(segments_directory / quarantine.QUARANTINE),
             "rollback_path": str(rollback_path),
             "orphaned_segment_paths": [],
         }
-    pending_path = SegmentedHistoryReader._require_regular_file(pending_path, label="migration recovery marker")
+    marker_link = _marker_link(pending_path)
+    invalid = "Segmented history migration recovery marker is invalid."
     try:
-        pending = json.loads(pending_path.read_text(encoding="utf-8"))
+        with open_regular_file(pending_path, invalid=invalid, single_link=marker_link is None) as (fd, st):
+            if marker_link is not None:
+                require_unchanged(marker_link.temporary, fd, marker_link.published, changed=invalid)
+            pending = json.loads(read_descriptor(fd, st, limit=MAX_CATALOG_BYTES, invalid=invalid).decode("utf-8"))
+            require_unchanged(pending_path, fd, st, changed=invalid)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError("Segmented history migration recovery marker is invalid.") from exc
     if not isinstance(pending, dict):
@@ -1128,11 +1221,16 @@ def _recover_pending_migration_locked(
         or _sha256_file(rollback_path) != rollback_sha256
     ):
         raise ValueError("Segmented history migration recovery integrity check failed.")
+    if resume_rollback and operation != "rollback":
+        raise ValueError("Segmented history migration recovery is already pending.")
+    if marker_link is not None and (phase != "prepared" or "segment_publication" in pending):
+        raise ValueError("Segmented history marker link set is invalid.")
     if phase == "rollback-cleanup":
         _finish_rollback_cleanup(source, segments_directory, pending, apply=apply)
         return {
             "apply": apply,
             "recovery_state": "rollback-finalized" if apply else "rollback-ready-to-finalize",
+            "quarantine_directory": str(segments_directory / quarantine.QUARANTINE),
             "rollback_path": str(rollback_path),
             "orphaned_segment_paths": [],
         }
@@ -1155,12 +1253,20 @@ def _recover_pending_migration_locked(
         )
         if catalog.get("rollback_sha256") != rollback_sha256:
             raise ValueError("Segmented history migration recovery integrity check failed.")
+        catalog_link = _catalog_link(catalog_path)
         if operation == "rollback":
             current_source_sha256 = _sha256_file(source)
-            if current_source_sha256 == source_sha256:
+            if current_source_sha256 not in {source_sha256, rollback_sha256}:
+                raise ValueError("Segmented history migration recovery integrity check failed.")
+            if resume_rollback and current_source_sha256 != rollback_sha256:
+                quarantine.save_copy(source, segments_directory, label="previous-hot.sqlite3", evidence=source_metadata,
+                                     apply=False)
+            report = _rollback_publications(segments_directory, catalog, catalog_link, marker_link, apply=apply)
+            if current_source_sha256 == source_sha256 and not resume_rollback:
                 if not apply:
                     return {
                         "apply": False,
+                        **report,
                         "recovery_state": "rollback-not-started",
                         "catalog_path": str(catalog_path),
                         "detail": "Dry run only. Pass --apply to cancel the unstarted rollback.",
@@ -1168,41 +1274,51 @@ def _recover_pending_migration_locked(
                 _clear_pending_marker(pending_path)
                 return {
                     "apply": True,
+                    **report,
                     "recovery_state": "rollback-cancelled",
                     "catalog_path": str(catalog_path),
                     "orphaned_segment_paths": [],
                 }
-            if current_source_sha256 != rollback_sha256:
-                raise ValueError("Segmented history migration recovery integrity check failed.")
             if not apply:
                 return {
                     "apply": False,
-                    "recovery_state": "rollback-ready-to-finalize",
+                    **report,
+                    "recovery_state": "rollback-ready-to-restore" if current_source_sha256 != rollback_sha256
+                                      else "rollback-ready-to-finalize",
                     "catalog_path": str(catalog_path),
-                    "detail": "Dry run only. Pass --apply to finalize the restored v1 source.",
+                    "detail": "Dry run only. Pass --apply to complete the rollback.",
                 }
+            if current_source_sha256 != rollback_sha256:
+                quarantine.save_copy(source, segments_directory, label="previous-hot.sqlite3", evidence=source_metadata)
+                _restore_v1_source(source, rollback_path, stat.S_IMODE(source_metadata.st_mode), rollback_sha256)
             terminal = _prepare_rollback_cleanup(source, segments_directory, catalog)
             _finish_rollback_cleanup(source, segments_directory, terminal, apply=True)
             return {
                 "apply": True,
+                **report,
                 "recovery_state": "rollback-finalized",
                 "rollback_path": str(rollback_path),
                 "orphaned_segment_paths": [],
             }
         if phase != "hot-ready" or _sha256_file(source) != replacement_sha256:
             raise ValueError("Segmented history migration recovery integrity check failed.")
+        report = {}
+        if catalog_link is not None:
+            quarantine.finish_publication(catalog_path, catalog_link, apply=apply)
+            report = {"quarantine_directory": str(segments_directory / quarantine.QUARANTINE),
+                      "publication_temporaries": [catalog_link.temporary.name]}
         if not apply:
             return {
                 "apply": False,
+                **report,
                 "recovery_state": "published-catalog-ready-to-finalize",
                 "catalog_path": str(catalog_path),
                 "detail": "Dry run only. Pass --apply to finalize the published catalog.",
             }
-        if catalog_link is not None:
-            catalog_link.finish(catalog_path)
         _clear_pending_marker(pending_path)
         return {
             "apply": True,
+            **report,
             "recovery_state": "published-catalog-finalized",
             "catalog_path": str(catalog_path),
             "orphaned_segment_paths": [],
@@ -1238,12 +1354,15 @@ def _recover_pending_migration_locked(
             "detail": "Dry run only. Pass --apply after quiescing the history service.",
         }
 
-    if operation == "forward":
+    if marker_link is not None:
+        quarantine.finish_publication(pending_path, marker_link, apply=True)
+    if operation == "forward" and current_source_sha256 != rollback_sha256:
+        quarantine.save_copy(source, segments_directory, label="previous-hot.sqlite3", evidence=source_metadata)
         source_mode = stat.S_IMODE(os.stat(source, follow_symlinks=False).st_mode)
         _restore_v1_source(source, rollback_path, source_mode, rollback_sha256)
     removed_orphaned_segment_paths: list[str] = []
     if publication is not None:
-        removed_path = _remove_authenticated_orphan_segment(segments_directory, publication)
+        removed_path = _remove_authenticated_orphan_segment(segments_directory, publication, retain=True)
         if removed_path is not None:
             removed_orphaned_segment_paths.append(str(removed_path))
     _clear_pending_marker(pending_path)
@@ -1253,6 +1372,7 @@ def _recover_pending_migration_locked(
         "rollback_path": str(rollback_path),
         "orphaned_segment_paths": orphaned_segment_paths,
         "removed_orphaned_segment_paths": removed_orphaned_segment_paths,
+        "quarantine_directory": str(segments_directory / quarantine.QUARANTINE),
     }
 
 
