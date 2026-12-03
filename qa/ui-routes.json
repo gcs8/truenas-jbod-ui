@@ -93,7 +93,7 @@
     {"service":"admin","method":"GET","path":"/api/admin/history/systems","class":"read","why":"Lists saved history systems.","fingerprint":"5e4eca5537558705959b65d3"},
     {"service":"admin","method":"POST","path":"/api/admin/history/adopt-removed-system","class":"forbidden","why":"Adopts history from a removed system.","fingerprint":"d64677ffbb030566d321b7fd"},
     {"service":"admin","method":"POST","path":"/api/admin/system-setup/bootstrap","class":"forbidden","why":"Creates a service account and sudo rules on the appliance.","fingerprint":"733481d99415ba210374af07"},
-    {"service":"admin","method":"POST","path":"/api/admin/system-setup/sudoers-preview","class":"read-post","why":"Renders the sudoers text the bootstrap would install; no side effects.","fingerprint":"62ddbfbebf5c8c1ec24aedab"},
+    {"service":"admin","method":"POST","path":"/api/admin/system-setup/sudoers-preview","class":"read-post","why":"Renders the sudoers text the bootstrap would install; no side effects.","fingerprint":"494da668e668e5a9a75cd9ce"},
     {"service":"admin","method":"GET","path":"/api/admin/storage-views/candidates","class":"appliance-load","query_classes":{"force":"appliance-load"},"why":"Builds a fresh inventory service per call, so it always reads the appliance.","fingerprint":"a09d92468536c05e1210abeb"},
     {"service":"admin","method":"GET","path":"/api/admin/storage-views/live-enclosures","class":"appliance-load","query_classes":{"force":"appliance-load"},"why":"Builds a fresh inventory service per call, so it always reads the appliance.","fingerprint":"123af73410aff3236936be55"},
     {"service":"admin","method":"POST","path":"/api/admin/profiles","class":"forbidden","why":"Saves a custom enclosure profile.","fingerprint":"03e70e17203b305493c277f8"},

@@ -1217,6 +1217,7 @@ for (const operation of ["trust", "import", "HA discovery", "key refresh", "key 
       } else if (operation === "bootstrap") {
         await edit.respond({ok: true, host: edit.body.host, platform: edit.body.platform,
           service_user: edit.body.service_user, sudo_rules_installed: edit.body.install_sudo_rules,
+          write_rules_installed: Boolean(edit.body.install_sudo_rules && edit.body.allow_write_commands),
           key_source: "synthetic", detail: "Synthetic bootstrap completed.", authorized_keys_path: null});
         // Successful bootstrap clears the submitted SSH fixture value without a new input event.
         field = page.locator("#setup-ssh-password"); expected = "";
