@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
 from app.services.storage_writability import host_repair_path  # noqa: F401 - store_schema reads it here
-from history_service.domain import MetricSample, SlotEvent, SlotStateRecord
+from history_service.domain import MetricSample, SlotEvent, SlotStateRecord, history_utc_instant
 from history_service.hot_summary_counts import (
     SUMMARY_TABLE_KEYS,
     HotSystemSummaryCounts,
@@ -29,6 +29,13 @@ from history_service.hot_summary_counts import (
     sqlite_order,
 )
 from history_service.operation_bounds import validate_store_scope_request
+from history_service.metric_observations import (
+    apply_observations,
+    has_observation_column,
+    prepare_observation_write,
+    require_valid_metric_observations,
+    update_metric_observations,
+)
 from history_service.segment_catalog import (
     MIGRATION_PENDING_MARKER,
     activation_pending_path,
@@ -457,21 +464,27 @@ SLOT_STATE_UPSERT_SQL = f"""
 {_SLOT_STATE_UPSERT_UPDATE_SQL}
             """
 
-_SLOT_STATE_ADOPTION_COLUMNS_SQL = ",\n".join(
-    f"                        {name}" for name in SLOT_STATE_COLUMN_NAMES
-)
-_SLOT_STATE_ADOPTION_PROJECTION_SQL = ",\n".join(
-    f"                        {projection}" for projection in SLOT_STATE_ADOPTION_PROJECTION
-)
-SLOT_STATE_ADOPTION_SQL = f"""
+
+def _slot_state_adoption_sql(*extra_columns: str) -> str:
+    columns = ",\n".join(
+        f"                        {name}" for name in (*SLOT_STATE_COLUMN_NAMES, *extra_columns)
+    )
+    projection = ",\n".join(
+        f"                        {name}" for name in (*SLOT_STATE_ADOPTION_PROJECTION, *extra_columns)
+    )
+    return f"""
                     INSERT OR IGNORE INTO slot_state_current (
-{_SLOT_STATE_ADOPTION_COLUMNS_SQL}
+{columns}
                     )
                     SELECT
-{_SLOT_STATE_ADOPTION_PROJECTION_SQL}
+{projection}
                     FROM slot_state_current
                     WHERE system_id = ?
                     """
+
+
+SLOT_STATE_ADOPTION_SQL = _slot_state_adoption_sql()
+SLOT_STATE_ADOPTION_WITH_MARKERS_SQL = _slot_state_adoption_sql("metric_observations_json")
 
 
 def _slot_state_record_values(record: SlotStateRecord, observed_at: str) -> tuple[Any, ...]:
@@ -814,15 +827,8 @@ def _history_utc_instant(value: object) -> str | None:
     millisecond and would merge distinct samples (#1204).
     """
 
-    if not isinstance(value, str):
-        return None
-    try:
-        parsed = datetime.fromisoformat(value)
-        if parsed.tzinfo is None or parsed.utcoffset() is None:
-            return None
-        return parsed.astimezone(timezone.utc).replace(tzinfo=None).isoformat(timespec="microseconds")
-    except (ValueError, OverflowError):
-        return None
+    instant = history_utc_instant(value)
+    return instant.replace(tzinfo=None).isoformat(timespec="microseconds") if instant is not None else None
 
 
 class HistoryStore:
@@ -2926,6 +2932,11 @@ class HistoryStore:
                     # runs once.
                     if member_check is not None:
                         member_check(restore_connection)
+                    elif rollback_allowance is None:
+                        # Direct restores do not carry SystemBackupService's
+                        # member check, so apply the same observation admission
+                        # before the private copy can replace live history.
+                        require_valid_metric_observations(restore_connection)
                     # Incoming backups get the bound. Only
                     # _restore_rollback_snapshot passes an allowance: the
                     # over-long fields its snapshot held, no others (#1292).
@@ -3335,11 +3346,15 @@ class HistoryStore:
             ],
         )
 
-    def insert_metric_samples(self, samples: list[MetricSample]) -> None:
-        if not samples:
+    def insert_metric_samples(self, samples: list[MetricSample], *,
+                              observation_updates: list[tuple[str, str, str, int]] | None = None) -> None:
+        if not samples and not observation_updates:
             return
-        self._execute_write(
-            lambda connection: connection.executemany(
+
+        def apply(connection: sqlite3.Connection) -> None:
+            if observation_updates:
+                prepare_observation_write(connection)
+            connection.executemany(
                 """
                 INSERT INTO metric_samples (
                     observed_at,
@@ -3390,7 +3405,10 @@ class HistoryStore:
                     for item in samples
                 ],
             )
-        )
+            if observation_updates:
+                update_metric_observations(connection, observation_updates)
+
+        self._execute_write(apply)
 
     def maintain_retention(
         self,
@@ -4170,13 +4188,13 @@ class HistoryStore:
             )
             disk_history["followed"] = bool(disk_history["prior_home_count"])
 
-        return {
+        return apply_observations({
             "events": events,
             "metrics": metrics,
             "sample_counts": sample_counts,
             "latest_values": latest_values,
             "disk_history": disk_history,
-        }
+        }, current.metric_observations_json if current else None)
 
     @staticmethod
     def _metric_rows_to_payload(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
@@ -4316,6 +4334,7 @@ class HistoryStore:
             placeholders = ", ".join("?" for _ in slot_numbers)
             where_clauses.append(f"slot IN ({placeholders})")
             parameters.extend(slot_numbers)
+        observations = {}
         with closing(self._connect()) as connection:
             # Coverage and samples describe one SQLite read snapshot.
             connection.execute("BEGIN")
@@ -4333,10 +4352,20 @@ class HistoryStore:
             if metric_limits:
                 rollup_where.append(f"metric_name IN ({', '.join('?' for _ in metric_limits)})")
                 rollup_parameters.extend(metric_limits)
-                for row in connection.execute(
-                    f"SELECT slot, metric_name FROM metric_rollups WHERE {' AND '.join(rollup_where)} "
-                    "GROUP BY slot, metric_name", rollup_parameters,
-                ).fetchall():
+                coverage_sql = (
+                    f"SELECT slot, metric_name, NULL AS markers FROM metric_rollups WHERE {' AND '.join(rollup_where)} "
+                    "GROUP BY slot, metric_name"
+                )
+                if has_observation_column(connection):
+                    coverage_sql += (
+                        " UNION ALL SELECT slot, NULL, metric_observations_json FROM slot_state_current "
+                        f"WHERE {' AND '.join(where_clauses)} AND metric_observations_json != '{{}}'"
+                    )
+                    rollup_parameters.extend(parameters)
+                for row in connection.execute(coverage_sql, rollup_parameters).fetchall():
+                    if row["markers"]:
+                        observations[int(row["slot"])] = row["markers"]
+                        continue
                     coverage = payload_by_slot[int(row["slot"])]["coverage"]["metrics"]
                     if coverage[row["metric_name"]] != "truncated":
                         coverage[row["metric_name"]] = "unknown"
@@ -4431,6 +4460,7 @@ class HistoryStore:
                 samples = metrics.setdefault(metric_name, [])
                 payload["sample_counts"][metric_name] = len(samples)
                 payload["latest_values"][metric_name] = samples[0]["value"] if samples else None
+            apply_observations(payload, observations.get(slot))
 
         return payload_by_slot
 
@@ -4699,7 +4729,7 @@ class HistoryStore:
             )
             inserted_slot_count = int(
                 connection.execute(
-                    SLOT_STATE_ADOPTION_SQL,
+                    SLOT_STATE_ADOPTION_WITH_MARKERS_SQL if has_observation_column(connection) else SLOT_STATE_ADOPTION_SQL,
                     (
                         normalized_target_id,
                         normalized_target_label,
@@ -5441,6 +5471,8 @@ class HistoryStore:
             for column_name in SLOT_STATE_COLUMN_NAMES
             if column_name != "last_seen_at"
         }
+        if "metric_observations_json" in row.keys():
+            values["metric_observations_json"] = row["metric_observations_json"]
         for column_name in ("system_id", "enclosure_key", "slot_label"):
             values[column_name] = str(values[column_name])
         values["slot"] = int(values["slot"])

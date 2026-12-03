@@ -20,6 +20,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from history_service.config import HistorySettings
+from history_service.metric_observations import DISK_IDENTITY_FIELDS, build_metric_samples
 from history_service.diagnostics import (
     RETENTION_FAILURE_SENTENCES,
     RETENTION_RAN_WITHOUT_BACKUP,
@@ -325,6 +326,7 @@ class HistoryCollector:
         self.last_collection_duration_seconds: float | None = None
         self.last_background_overrun_seconds: float = 0.0
         self.last_collection_stage_timings: list[dict[str, Any]] = []
+        self.invalid_power_on_hours_count = 0
         self.background_consecutive_failures: int = 0
         self.background_backoff_delay_seconds: int = 0
         self.background_backoff_until: datetime | None = None
@@ -631,6 +633,7 @@ class HistoryCollector:
             self._set_collection_activity(f"collecting SMART metrics for {scope_label} ({scope_index}/{len(scopes)})")
             smart_started = time.perf_counter()
             self._enter_failure_stage("smart_read", scope.system_id)
+            batch_failure_reason = None
             try:
                 summaries = await self._fetch_smart_summaries(scope, present_slots, force_fresh=scope_collect_slow)
             except HistoryCollectionStopping:
@@ -663,31 +666,40 @@ class HistoryCollector:
                 for slot in present_slots:
                     failed_debts[slot] = bay_debts.get(slot, frozenset()) | attempted_kinds
                 self._set_pending_smart_metric_bays(scope_key, failed_debts)
-                continue
+                # This credential belongs to History. A UI rejection says nothing about the disks.
+                batch_failure_reason = ("ui_api_auth_failed" if isinstance(exc, HistorySourceError)
+                                        and exc.status_code in (401, 403) else "smart_batch_failed")
+                summaries = {}
+            else:
+                self._record_collection_stage(
+                    "smart.fresh" if scope_collect_slow else "smart.cached",
+                    time.perf_counter() - smart_started,
+                    system_id=scope.system_id,
+                    system_label=scope.system_label,
+                    enclosure_id=scope.enclosure_id,
+                    enclosure_label=scope.enclosure_label,
+                    scope_index=scope_index,
+                    slot_count=len(present_slots),
+                    summary_count=len(summaries),
+                    force_fresh=scope_collect_slow,
+                )
             self._raise_if_stopping()
             self._enter_failure_stage("metric_write", scope.system_id)
-            self._record_collection_stage(
-                "smart.fresh" if scope_collect_slow else "smart.cached",
-                time.perf_counter() - smart_started,
-                system_id=scope.system_id,
-                system_label=scope.system_label,
-                enclosure_id=scope.enclosure_id,
-                enclosure_label=scope.enclosure_label,
-                scope_index=scope_index,
-                slot_count=len(present_slots),
-                summary_count=len(summaries),
-                force_fresh=scope_collect_slow,
-            )
             metric_samples: list[MetricSample] = []
+            observation_updates = []
+            fields = (FAST_METRIC_FIELDS if scope_collect_fast else ()) + (SLOW_METRIC_FIELDS if scope_collect_slow else ())
             # Only a bay whose own summary came back usable was read. A present
             # bay the batch omitted or marked unavailable keeps its debt (#1401).
             read_slots: set[int] = set()
-            for record in slot_records:
+            for record in records_by_slot.values():
                 summary = summaries.get(record.slot)
                 if not isinstance(summary, dict):
-                    continue
-                if record.slot in records_by_slot and summary.get("available") is not False:
+                    summary = {"available": False, "unavailable_reason": "unavailable"}
+                if summary.get("available") is not False and not summary.get("unavailable_reason"):
                     read_slots.add(record.slot)
+                if summary.get("unavailable_since"):
+                    # A retained value neither clears a SMART alert nor dates a new one.
+                    summary = {**summary, "temperature_c": None, "smart_health_status": None, "predictive_errors": None}
                 evidence_key = self._smart_evidence_disk_key(record)
                 if self._smart_summary_has_failure_health_evidence(summary):
                     smart_failure_health_observed.add(evidence_key)
@@ -699,18 +711,16 @@ class HistoryCollector:
                     previous_temperature = smart_temperatures.get(evidence_key)
                     if previous_temperature is None or temperature > previous_temperature:
                         smart_temperatures[evidence_key] = temperature
-                if scope_collect_fast:
-                    metric_samples.extend(
-                        self._build_metric_samples(record, summary, observed_at, FAST_METRIC_FIELDS)
-                    )
-                if scope_collect_slow:
-                    metric_samples.extend(
-                        self._build_metric_samples(record, summary, observed_at, SLOW_METRIC_FIELDS)
-                    )
-            if metric_samples:
+                states = {}
+                metric_samples.extend(self._build_metric_samples(record, summary, observed_at, fields,
+                                                                 states=states, reason_code=batch_failure_reason))
+                if (states.get("power_on_hours") or {}).get("state") == "invalid":
+                    self.invalid_power_on_hours_count += 1
+                observation_updates.append((json.dumps(states), record.system_id, record.enclosure_key, record.slot))
+            if observation_updates:
                 metrics_started = time.perf_counter()
                 self._raise_if_stopping()
-                self.store.insert_metric_samples(metric_samples)
+                self.store.insert_metric_samples(metric_samples, observation_updates=observation_updates)
                 self._record_collection_stage(
                     "db.metrics",
                     time.perf_counter() - metrics_started,
@@ -721,6 +731,8 @@ class HistoryCollector:
                     scope_index=scope_index,
                     sample_count=len(metric_samples),
                 )
+            if batch_failure_reason:
+                continue
             smart_scopes_succeeded += 1
             collected_kinds = {
                 kind
@@ -948,6 +960,7 @@ class HistoryCollector:
             "collection_running": self.collection_running,
             "collection_started_at": collection_started_at,
             "collection_kind": self.current_collection_kind,
+            "invalid_power_on_hours_count": self.invalid_power_on_hours_count,
             "collection_activity": self.current_collection_activity,
             "collection_elapsed_seconds": self._elapsed_seconds_since(collection_started_at),
             "collection_inventory_forced": self.current_collection_inventory_forced,
@@ -2047,7 +2060,7 @@ class HistoryCollector:
     def _has_stable_disk_identity(previous: SlotStateRecord, current: SlotStateRecord) -> bool:
         if previous.present != current.present:
             return False
-        for field_name in ("serial", "model", "gptid", "logical_unit_id", "disk_identity_key"):
+        for field_name in DISK_IDENTITY_FIELDS:
             if getattr(previous, field_name) != getattr(current, field_name):
                 return False
         return True
@@ -2326,64 +2339,11 @@ class HistoryCollector:
             return None
         return temperature if math.isfinite(temperature) else None
 
-    def _build_metric_samples(
-        self,
-        slot_record: SlotStateRecord,
-        summary: dict[str, Any],
-        observed_at: str,
-        field_names: tuple[str, ...],
-    ) -> list[MetricSample]:
-        samples: list[MetricSample] = []
-        for field_name in field_names:
-            value = summary.get(field_name)
-            if value is None:
-                continue
-            if field_name == "power_on_hours" and isinstance(value, int | float) and value < 0:
-                logger.warning(
-                    "Skipping negative power_on_hours for system %s, enclosure %s, slot %s",
-                    slot_record.system_id, slot_record.enclosure_key, slot_record.slot,
-                )
-                continue
-            if isinstance(value, bool):
-                value_integer = int(value)
-                value_real = None
-            elif isinstance(value, int):
-                if not -(2**63) <= value < 2**63:
-                    # The store's integer column is signed 64-bit: a sample it
-                    # cannot hold is skipped so the other samples are written.
-                    continue
-                value_integer = value
-                value_real = None
-            elif isinstance(value, float):
-                value_integer = None
-                value_real = value
-            else:
-                continue
-            samples.append(
-                MetricSample(
-                    observed_at=observed_at,
-                    system_id=slot_record.system_id,
-                    system_label=slot_record.system_label,
-                    enclosure_key=slot_record.enclosure_key,
-                    enclosure_id=slot_record.enclosure_id,
-                    enclosure_label=slot_record.enclosure_label,
-                    slot=slot_record.slot,
-                    slot_label=slot_record.slot_label,
-                    metric_name=field_name,
-                    value_integer=value_integer,
-                    value_real=value_real,
-                    device_name=slot_record.device_name,
-                    serial=slot_record.serial,
-                    model=slot_record.model,
-                    state=slot_record.state,
-                    gptid=slot_record.gptid,
-                    persistent_id_label=slot_record.persistent_id_label,
-                    disk_identity_key=slot_record.disk_identity_key,
-                    logical_unit_id=slot_record.logical_unit_id,
-                    sas_address=slot_record.sas_address,
-                )
-            )
-        return samples
+    def _build_metric_samples(self, slot_record: SlotStateRecord, summary: dict[str, Any], observed_at: str,
+                              field_names: tuple[str, ...], *, states: dict | None = None,
+                              reason_code: str | None = None) -> list[MetricSample]:
+        return build_metric_samples(slot_record, summary, observed_at, field_names, states=states,
+                                    reason_code=reason_code, logger=logger)
 
     async def _enumerate_scopes(
         self,

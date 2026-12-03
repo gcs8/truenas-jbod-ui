@@ -8,6 +8,7 @@ degraded and are retried on the next pass instead of waiting a whole cadence.
 from __future__ import annotations
 
 import asyncio
+import json
 import shutil
 import sqlite3
 import tempfile
@@ -64,6 +65,30 @@ def _summary(temperature: int = 31) -> dict[int, dict[str, Any]]:
     }
 
 
+def _non_string_observations() -> dict[str, str]:
+    observed_at = "2026-01-01T00:00:00+00:00"
+
+    def encoded(**fields: object) -> str:
+        return json.dumps(
+            {
+                "temperature_c": {
+                    "state": "unavailable",
+                    "observed_at": observed_at,
+                    **fields,
+                }
+            }
+        )
+
+    return {
+        "state list": encoded(state=[]),
+        "state object": encoded(state={}),
+        "reason code list": encoded(reason_code=[]),
+        "reason code object": encoded(reason_code={}),
+        "observed at number": encoded(observed_at=1),
+        "observed at list": encoded(observed_at=[]),
+    }
+
+
 class SmartMetricFailureTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp_dir = Path(tempfile.mkdtemp())
@@ -93,6 +118,41 @@ class SmartMetricFailureTests(unittest.TestCase):
                 ).fetchone()[0]
             )
 
+    def _collect_summary(self, summary: dict[int, dict[str, Any]]) -> None:
+        self.collector._enumerate_scopes = AsyncMock(return_value=[self.healthy])
+        self.collector._fetch_smart_summaries = AsyncMock(return_value=summary)
+        asyncio.run(
+            self.collector.run_once(
+                force_fast=True,
+                force_slow=True,
+                include_due_intervals=False,
+            )
+        )
+
+    def _set_observations(self, encoded: str) -> None:
+        with closing(sqlite3.connect(self.temp_dir / "history.db")) as connection, connection:
+            updated = connection.execute(
+                """
+                UPDATE slot_state_current
+                SET metric_observations_json = ?
+                WHERE system_id = 'healthy-system' AND enclosure_key = 'enc-a' AND slot = 0
+                """,
+                (encoded,),
+            ).rowcount
+        self.assertEqual(updated, 1)
+
+    def _stored_observations(self) -> str:
+        with closing(sqlite3.connect(self.temp_dir / "history.db")) as connection:
+            return str(
+                connection.execute(
+                    """
+                    SELECT metric_observations_json
+                    FROM slot_state_current
+                    WHERE system_id = 'healthy-system' AND enclosure_key = 'enc-a' AND slot = 0
+                    """
+                ).fetchone()[0]
+            )
+
     def _smart_side_effect(self, failing_ids: set[str]):
         async def fetch(scope: ScopeSnapshot, present_slots: list[int], *, force_fresh: bool):
             if scope.system_id in failing_ids:
@@ -100,6 +160,234 @@ class SmartMetricFailureTests(unittest.TestCase):
             return _summary()
 
         return fetch
+
+    def test_collector_repairs_corrupt_observation_json_and_keeps_recording(self) -> None:
+        self._collect_summary(_summary(31))
+        invalid_values = {"malformed": "{", **_non_string_observations()}
+
+        for index, (label, encoded) in enumerate(invalid_values.items(), start=34):
+            with self.subTest(value=label):
+                before = self._metric_rows("healthy-system")
+                self._set_observations(encoded)
+
+                self._collect_summary(_summary(index))
+
+                self.assertGreater(self._metric_rows("healthy-system"), before)
+                repaired = json.loads(self._stored_observations())
+                self.assertEqual(
+                    set(repaired),
+                    {"annualized_bytes_read", "annualized_bytes_written"},
+                )
+                self.assertEqual({marker["state"] for marker in repaired.values()}, {"absent"})
+                bundle = self.store.get_slot_history_bundle(
+                    "healthy-system",
+                    "enc-a",
+                    0,
+                    metric_limits={"temperature_c": 8, "power_on_hours": 8},
+                )
+                self.assertEqual(bundle["latest_values"]["temperature_c"], index)
+                self.assertNotIn("metric_observations", bundle)
+
+    def test_collector_treats_any_validator_exception_as_invalid_sql_input(self) -> None:
+        self._collect_summary(_summary(31))
+        before = self._metric_rows("healthy-system")
+
+        with patch(
+            "history_service.metric_observations.decode_metric_observations",
+            side_effect=RuntimeError("synthetic validator failure"),
+        ):
+            self._collect_summary(_summary(34))
+
+        self.assertGreater(self._metric_rows("healthy-system"), before)
+
+    def test_corrupt_observation_json_is_ignored_by_slot_and_bulk_readers_once(self) -> None:
+        from history_service.segment_reader import SegmentedHistoryReader
+
+        self._collect_summary(_summary(31))
+        corrupt_values = {
+            "malformed": '{"private-provider-detail"',
+            **_non_string_observations(),
+        }
+        limits = {"temperature_c": 8, "power_on_hours": 8}
+        since = isoformat_utc(utcnow() - timedelta(hours=1))
+
+        with (
+            patch(
+                "history_service.metric_observations._corrupt_warning_emitted",
+                False,
+                create=True,
+            ),
+            patch("history_service.metric_observations.logger") as observation_logger,
+        ):
+            for label, corrupt in corrupt_values.items():
+                with self.subTest(value=label):
+                    self._set_observations(corrupt)
+                    for reader in (
+                        HistoryStore(str(self.temp_dir / "history.db")),
+                        SegmentedHistoryReader(
+                            hot_path=self.temp_dir / "history.db",
+                            segment_paths=[],
+                        ),
+                    ):
+                        for payload in (
+                            reader.get_slot_history_bundle(
+                                "healthy-system",
+                                "enc-a",
+                                0,
+                                metric_limits=limits,
+                            ),
+                            reader.list_scope_history(
+                                "healthy-system",
+                                "enc-a",
+                                slots=[0],
+                                metric_limits=limits,
+                                since=since,
+                            )[0],
+                        ):
+                            self.assertEqual(payload["latest_values"]["temperature_c"], 31)
+                            self.assertEqual(payload["latest_values"]["power_on_hours"], 1200)
+                            self.assertNotIn("metric_observations", payload)
+
+        observation_logger.warning.assert_called_once()
+        for corrupt in corrupt_values.values():
+            self.assertNotIn(corrupt, str(observation_logger.warning.call_args))
+
+    def test_only_a_provably_newer_sample_supersedes_an_outage(self) -> None:
+        from history_service.metric_observations import apply_observations
+
+        utc_marker = "2026-11-14T12:00:00+00:00"
+        for sample_at, marker_at, keep_reading in (
+            ("2026-11-14T20:00:00+09:00", utc_marker, False),
+            ("2026-11-14T07:00:00.000001-05:00", utc_marker, True),
+            ("2026-11-14T21:00:00+09:00", utc_marker, False),
+            (utc_marker, "2026-11-14T07:30:00-05:00", False),
+            ("2026-11-15T20:00:00", utc_marker, False),
+            ("not-a-time", utc_marker, False),
+        ):
+            with self.subTest(sample_at=sample_at, marker_at=marker_at):
+                name = "temperature_c"
+                sample = {"value": 31, "observed_at": sample_at}
+                marker = {"state": "unavailable", "observed_at": marker_at}
+                bundle = apply_observations(
+                    {"latest_values": {name: 31}, "metrics": {name: [sample.copy()]}},
+                    json.dumps({name: marker}),
+                )
+                self.assertEqual(bundle["latest_values"][name], 31 if keep_reading else None)
+                self.assertEqual(bundle.get("metric_observations", {}), {} if keep_reading else {name: marker})
+                self.assertEqual(bundle["metrics"][name], [sample])
+
+    def test_latest_metric_observation_is_not_a_lifetime_sample(self) -> None:
+        from history_service.segment_reader import SegmentedHistoryReader
+
+        self.collector._enumerate_scopes = AsyncMock(return_value=[self.healthy])
+        metric = "power_on_hours"
+        path = self.temp_dir / "history.db"
+        limits = {metric: 8, "temperature_c": 8}
+        since = isoformat_utc(utcnow() - timedelta(hours=1))
+        for i, (fields, state) in enumerate((
+            ({metric: 1200}, None),
+            ({metric: None, "unread_fields": [metric, "power_on_days"]}, "refused"),
+            ({}, "absent"),
+            ({metric: -1}, "invalid"),
+            ({metric: 2**40}, "invalid"),
+            ({"available": False, "unavailable_reason": "refused"}, "refused"),
+            ({metric: 0}, None),
+        )):
+            with self.subTest(state=state, pass_number=i):
+                self.collector._fetch_smart_summaries = AsyncMock(return_value={
+                    0: {"available": True, "temperature_c": 30, **fields},
+                })
+                asyncio.run(self.collector.run_once(force_fast=True, force_slow=True, include_due_intervals=False))
+                for reader in (HistoryStore(str(path)), SegmentedHistoryReader(hot_path=path, segment_paths=[])):
+                    single = reader.get_slot_history_bundle("healthy-system", "enc-a", 0, metric_limits=limits)
+                    bulk = reader.list_scope_history("healthy-system", "enc-a", slots=[0], metric_limits=limits, since=since)[0]
+                    for payload in (single, bulk):
+                        self.assertEqual(payload["latest_values"][metric], None if state else fields[metric])
+                        self.assertEqual([s["value"] for s in payload["metrics"][metric]], [0, 1200] if i == 6 else [1200])
+                        marker = payload.get("metric_observations", {}).get(metric)
+                        if state:
+                            self.assertEqual(marker["state"], state)
+                            self.assertGreater(marker["observed_at"], payload["metrics"][metric][0]["observed_at"])
+                        else:
+                            self.assertIsNone(marker)
+                    self.assertEqual(single.get("metric_observations"), bulk.get("metric_observations"))
+                self.assertEqual(self.collector.status().get("invalid_power_on_hours_count"), sum(n <= i for n in (3, 4)))
+
+    def test_smart_source_failures_reach_the_history_row(self) -> None:
+        import json
+        from app.config import Settings, SSHConfig, SystemConfig, TrueNASConfig
+        from app.models.domain import InventorySnapshot, SlotView
+        from app.services.ssh_probe import SSHCommandResult, SSHLocalFailure
+        from app.services.truenas_ws import TrueNASAPIError
+        from tests.inventory_fixtures import build_inventory_service
+
+        scope = self.healthy
+        self.collector._enumerate_scopes = AsyncMock(return_value=[scope])
+        cases = (
+            ("scale", "timeout", "unavailable"), ("scale", "sudo_denied", "refused"),
+            ("linux", "connection_refused", "unavailable"), ("linux", "sudo_password_required", "refused"),
+            ("core", "internal_error", "unavailable"), ("core", "auth_failed", "refused"),
+            ("quantastor", "timeout", "unavailable"), ("quantastor", "destination_not_approved", "refused"),
+            ("scale", "channel_refused", "refused"), ("scale", "host_key_rejected", "refused"),
+            ("scale", "protocol_error", "unavailable"), ("scale", "no_output", "unavailable"),
+            ("quantastor", "no_result", "unavailable"), ("scale", "no_result", "unavailable"),
+        )
+        for platform, kind, expected in cases:
+            with self.subTest(platform=platform, kind=kind), tempfile.TemporaryDirectory() as directory:
+                service = build_inventory_service(
+                    Settings(), SystemConfig(id=scope.system_id, truenas=TrueNASConfig.model_validate({"platform": platform}),
+                                             ssh=SSHConfig(enabled=True)), AsyncMock(), AsyncMock(), directory,
+                )
+                slot = SlotView(slot=0, slot_label="00", row_index=0, column_index=0, present=True,
+                                serial="SERIAL-da0", enclosure_id=scope.enclosure_id, device_name="da0",
+                                smart_device_names=["da0"], raw_status={"disk_raw": {}})
+                service.get_snapshot = AsyncMock(return_value=InventorySnapshot(
+                    slots=[slot], refresh_interval_seconds=30, selected_enclosure_id=scope.enclosure_id))
+                service.truenas_client.fetch_disk_smartctl.side_effect = TrueNASAPIError("synthetic API failure")
+
+                async def failed_commands(planner, *, initial_commands, host):
+                    if kind == "no_result":
+                        return []
+                    return [SSHCommandResult(command=initial_commands[0], ok=False, exit_code=1,
+                                             local_failure=None if kind == "no_output" else SSHLocalFailure(kind))]
+
+                service._run_ssh_planned_commands = AsyncMock(side_effect=failed_commands)
+
+                async def fetch_batch(path, *, body, **kwargs):
+                    self.assertEqual(path, "/api/slots/smart-batch")
+                    items = await service.get_slot_smart_summaries(json.loads(body)["slots"], scope.enclosure_id)
+                    return {"summaries": [item.model_dump(mode="json") for item in items]}
+
+                self.collector._fetch_json = AsyncMock(side_effect=fetch_batch)
+                asyncio.run(self.collector.run_once(force_fast=True, force_slow=True, include_due_intervals=False))
+                service._run_ssh_planned_commands.assert_awaited()
+                bundle = self.store.get_slot_history_bundle(scope.system_id, scope.enclosure_id, 0,
+                                                            metric_limits={"power_on_hours": 2})
+                self.assertEqual(bundle["metric_observations"]["power_on_hours"]["state"], expected)
+                self.assertEqual(bundle["metrics"]["power_on_hours"], [])
+
+    def test_a_rejected_request_and_an_omitted_bay_are_not_device_absence(self) -> None:
+        self.collector._enumerate_scopes = AsyncMock(return_value=[self.healthy])
+        limits = {"power_on_hours": 8, "temperature_c": 8}
+        def collect(result, *, slow=True):
+            self.collector._fetch_smart_summaries = AsyncMock(side_effect=[result])
+            asyncio.run(self.collector.run_once(force_fast=True, force_slow=slow, include_due_intervals=False))
+        collect(_summary())
+        for status_code in (401, 403):
+            with self.subTest(status_code=status_code), self.assertRaises(HistorySourceError):
+                collect(HistorySourceError.rejected("synthetic denial", status_code=status_code))
+            bundle = self.store.get_slot_history_bundle("healthy-system", "enc-a", 0, metric_limits=limits)
+            for name in limits:
+                marker = bundle["metric_observations"][name]
+                self.assertEqual(marker["state"], "unavailable")
+                self.assertEqual(marker["reason_code"], "ui_api_auth_failed")
+        collect({}, slow=False)
+        bundle = self.store.get_slot_history_bundle("healthy-system", "enc-a", 0, metric_limits=limits)
+        self.assertEqual(bundle["latest_values"], dict.fromkeys(limits))
+        self.assertEqual(bundle["metric_observations"]["power_on_hours"]["reason_code"], "ui_api_auth_failed")
+        self.assertNotIn("reason_code", bundle["metric_observations"]["temperature_c"])
+        self.assertEqual(bundle["metric_observations"]["temperature_c"]["state"], "unavailable")
+        self.assertEqual(bundle["sample_counts"], dict.fromkeys(limits, 1))
 
     def test_total_smart_failure_is_not_recorded_as_success(self) -> None:
         self.collector._enumerate_scopes = AsyncMock(return_value=[self.failing])  # type: ignore[method-assign]

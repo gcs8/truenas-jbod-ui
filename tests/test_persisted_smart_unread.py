@@ -324,6 +324,10 @@ class LoaderPersistedUnreadMarkerTests(unittest.TestCase):
         restarted = self._restarted()
         self.assertIsNotNone(restarted)
         self.assertEqual(restarted.rotation_rate_rpm, 7200)
+        self.assertEqual(restarted.unavailable_reason, "unavailable")
+        self.assertIsNotNone(restarted.unavailable_since)
+        self.assertIn("last known", restarted.message.lower())
+        self.assertEqual(live.unavailable_since, restarted.unavailable_since)
 
     def test_an_unread_only_reply_for_a_replaced_generation_is_not_saved(self) -> None:
         self._seed()
@@ -369,9 +373,9 @@ class LoaderPersistedUnreadMarkerTests(unittest.TestCase):
         with self.subTest("a newer generation"):
             self.assertFalse(admit(unread, (token, "newer")))
         with self.subTest("nothing unread"):
-            self.assertFalse(admit(SmartSummaryView(available=False)))
+            self.assertTrue(admit(SmartSummaryView(available=False)))
         with self.subTest("only a non-stable name unread"):
-            self.assertFalse(admit(SmartSummaryView(available=False, unread_fields=["temperature_c"])))
+            self.assertTrue(admit(SmartSummaryView(available=False, unread_fields=["temperature_c"])))
         with self.subTest("a disk that is no longer current"), patch.object(
             InventoryService, "_smart_disk_is_current", return_value=False,
         ):
@@ -389,6 +393,33 @@ class LoaderPersistedUnreadMarkerTests(unittest.TestCase):
         self.assertEqual((restarted.rotation_rate_rpm, restarted.unread_fields), (5400, []))
 
 
+class CoreSmartFailureReasonTests(unittest.TestCase):
+    def test_api_failure_uses_structured_evidence_and_does_not_inherit_unread_fields(self) -> None:
+        for category, errname, expected in (("timeout", None, "unavailable"),
+                                           ("authentication_failed", None, "refused"),
+                                           ("remote_error", "EACCES", "refused"),
+                                           ("remote_error", None, "unavailable")):
+            with self.subTest(category=category, errname=errname), tempfile.TemporaryDirectory() as directory:
+                service = build_inventory_service(Settings(), SystemConfig(id="synthetic"),
+                                                  AsyncMock(), AsyncMock(), directory)
+                slot = SlotView(slot=0, slot_label="00", row_index=0, column_index=0, present=True,
+                                serial=SERIAL, enclosure_id="enc-1", device_name="da0")
+                service.get_snapshot = AsyncMock(return_value=InventorySnapshot(
+                    slots=[slot], refresh_interval_seconds=30, selected_enclosure_id="enc-1"))
+                service.truenas_client.fetch_disk_smartctl.return_value = json.dumps({"rotation_rate": True})
+                first = asyncio.run(service.get_slot_smart_summary(0, "enc-1"))
+                self.assertIn("rotation_rate_rpm", first.unread_fields)
+                service.truenas_client.fetch_disk_smartctl.side_effect = TrueNASAPIError(
+                    "permission denied", category=category, errname=errname)
+                failed = asyncio.run(service.get_slot_smart_summaries([0], "enc-1", bypass_negative_cache=True))[0].summary
+                self.assertEqual(failed.unavailable_reason, expected)
+                self.assertNotIn("rotation_rate_rpm", failed.unread_fields)
+                saved = service.get_cached_slot_smart_summary_without_layout(0, "enc-1")
+                self.assertIsNotNone(saved)
+                assert saved is not None
+                self.assertEqual(saved.unavailable_reason, expected)
+
+
 class QuantaStorLoaderPersistedUnreadMarkerTests(LoaderPersistedUnreadMarkerTests):
     """The same through the QuantaStor loader; its saved-path rules are unchanged."""
 
@@ -399,6 +430,38 @@ class QuantaStorLoaderPersistedUnreadMarkerTests(LoaderPersistedUnreadMarkerTest
         if temperature is not None:
             payload["temperature"] = temperature
         return payload
+
+    def test_unavailable_lifetime_dates_the_saved_reading_until_recovery(self) -> None:
+        self._read({"powerOnHours": 100})
+        slot = SlotView(slot=0, slot_label="00", row_index=0, column_index=0,
+                        present=True, serial=SERIAL, enclosure_id="enc-1")
+        first = self._service().slot_detail_store.get_entry("synthetic", "enc-1", 0)
+        for attempt in range(2):
+            _, live = self._read({})
+            self.assertFalse(live.available)
+            service = self._service()
+            row = service.slot_detail_store.get_entry("synthetic", "enc-1", 0)
+            self.assertTrue(row.smart_stale)
+            self.assertEqual(row.smart_updated_at, first.smart_updated_at)
+            answers = (service._build_persisted_smart_summary(slot),
+                       service.get_cached_slot_smart_summary_without_layout(0, "enc-1"),
+                       service.get_cached_slot_smart_summaries_without_layout([0], "enc-1")[0])
+            for answer in answers:
+                self.assertEqual((answer.power_on_hours, answer.power_on_days), (100, 4))
+                self.assertGreater(answer.unavailable_since, first.smart_updated_at)
+                self.assertEqual(answer.unavailable_since, live.unavailable_since)
+                self.assertIn("last known", answer.message.lower())
+            if attempt == 0:
+                since = live.unavailable_since
+            self.assertEqual(live.unavailable_since, since)
+        _, live = self._read({"powerOnHours": -1})
+        self.assertEqual(live.unavailable_since, since)
+        self.assertEqual(live.unavailable_reason, "absent", "unreported sibling fields were not refused")
+        self.assertIn("power_on_hours", self._restarted().unread_fields)
+        self.assertIsNone(self._restarted().power_on_hours)
+        self._read({"powerOnHours": 0})
+        self.assertIsNone(self._restarted().unavailable_since)
+        self.assertEqual(self._restarted().power_on_hours, 0)
 
     def test_a_failed_read_with_nothing_unread_keeps_the_older_row(self) -> None:
         # QuantaStor reads from the inventory row, not from a middleware call.

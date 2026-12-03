@@ -940,11 +940,15 @@ class SmartGridIOTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([r.slot for r in result], [s.slot for s in snapshot.slots])
                 self.assertTrue(all(r.summary.power_on_hours == 17 for r in result))
                 self.assertGreater(api.calls, 0)
-                self.assertEqual(before, store.file_path.read_bytes())
+                self.assertNotEqual(before, store.file_path.read_bytes())
                 self.assert_other(store, other)
-                self.assertEqual(trace.operations["write"], 0)
-                self.assertEqual(trace.methods["save_entries"], 0)
-                self.assertEqual(trace.operations["read"], 1)
+                self.assertEqual(trace.operations["write"], 1)  # One outage write per grid, not per disk.
+                self.assertEqual(trace.methods["save_entries"], 1)
+                self.assertEqual(trace.operations["read"], 2)  # Initial batch read plus compare-and-save.
+                outage = store.file_path.read_bytes()
+                _, repeated = await self.grid(service, [s.slot for s in snapshot.slots], "same-outage")
+                self.assertEqual(store.file_path.read_bytes(), outage)
+                self.assertEqual(repeated.operations["write"], 0)
 
     async def test_store_io_runs_off_event_loop(self):
         for count in (1, 60, 84):

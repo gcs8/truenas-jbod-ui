@@ -2,8 +2,8 @@
 
 The fixtures in ``tests/fixtures/history_released_schemas/`` are the exact
 ``SCHEMA`` strings from ``history_service/store.py`` at the release tags
-v0.8.0, v0.21.2 and v0.22.2 (v0.23.0 has the same text as v0.22.2). The tests
-here check three things:
+v0.8.0, v0.21.2, v0.22.2 and v0.24.0 (v0.23.0 has the same text as v0.22.2).
+The tests cover three upgrade and rollback contracts:
 
 * Every supported predecessor upgrades, and reopening it afterwards is
   idempotent. Row contents, identity keys, the counter table and
@@ -14,7 +14,8 @@ here check three things:
 * A database this build upgraded still takes the released v0.22.2 ``SCHEMA``
   and an old-shaped insert, so the previous image can read it and keeps the
   post-upgrade rows. The same file stamped newer than this build is refused
-  before any write.
+  before any write. The v0.24.0 fixture also exercises the lazy observation
+  column and the compatibility of writes after rollback.
 
 All databases are synthetic and live in a temporary directory.
 """
@@ -23,6 +24,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import json
 import os
 import sqlite3
 import subprocess
@@ -31,6 +33,7 @@ import tempfile
 import textwrap
 import unittest
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from history_service.startup import HistorySchemaVersionError
@@ -38,7 +41,7 @@ from history_service.store import CURRENT_SCHEMA_VERSION, HistoryStore
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "history_released_schemas"
-RELEASED_SCHEMAS = ("v0.8.0", "v0.21.2", "v0.22.2")
+RELEASED_SCHEMAS = ("v0.8.0", "v0.21.2", "v0.22.2", "v0.24.0")
 
 requires_posix_migration_lock = unittest.skipUnless(
     importlib.util.find_spec("fcntl") is not None,
@@ -280,6 +283,11 @@ class ReleasedSchemaUpgradeTests(unittest.TestCase):
                 "history_maintenance_state",
             ),
         }
+        # v0.24.0 added chronological indexes, not tables. Pin the full tagged SCHEMA.
+        expected["v0.24.0"] = expected["v0.22.2"]
+        released_schema = (FIXTURES / "v0.24.0.sql").read_text(encoding="utf-8")
+        self.assertEqual(hashlib.sha256(released_schema.encode()).hexdigest(),
+                         "8705d0c6f16c276d3420dbae18aa0081e491eec483dd99136087643b86474920")
         for release, tables in expected.items():
             with self.subTest(release=release):
                 path = self._database(f"shape-{release}", release)
@@ -296,6 +304,56 @@ class ReleasedSchemaUpgradeTests(unittest.TestCase):
         with closing(sqlite3.connect(self._database("v080-columns", "v0.8.0"))) as connection:
             self.assertNotIn("gptid", _columns(connection, "metric_samples"))
             self.assertNotIn("disk_identity_key", _columns(connection, "slot_state_current"))
+
+    def test_observation_storage_is_lazy_atomic_and_compatible_with_released_writes(self) -> None:
+        from history_service.segment_reader import SegmentedHistoryReader
+
+        path = self._database("observations", "v0.24.0", stamp_like_release=True)
+        key = ("archive-core", "enc-a", 0)
+        limits = {"power_on_hours": 2}
+        now = datetime.now(timezone.utc)
+        since = (now - timedelta(hours=2)).isoformat()
+        marker = {"power_on_hours": {"state": "refused", "observed_at": now.isoformat()}}
+        store = HistoryStore(str(path))
+        with closing(sqlite3.connect(path)) as conn:
+            for reader in (store, SegmentedHistoryReader(hot_path=path, segment_paths=[])):
+                single = reader.get_slot_history_bundle(*key, metric_limits=limits)
+                batch = reader.list_scope_history(*key[:2], slots=[0], metric_limits=limits, since=since)
+                for payload in (single, batch[0]):
+                    self.assertNotIn("metric_observations", payload)
+            self.assertNotIn("metric_observations_json", _columns(conn, "slot_state_current"))
+            with self.assertRaisesRegex(sqlite3.OperationalError, "malformed JSON"):
+                store.insert_metric_samples([], observation_updates=[("bad JSON", *key)])
+            self.assertNotIn("metric_observations_json", _columns(conn, "slot_state_current"))
+            store.insert_metric_samples([], observation_updates=[(json.dumps(marker), *key)])
+            self.assertIn("metric_observations_json", _columns(conn, "slot_state_current"))
+            conn.executescript((FIXTURES / "v0.24.0.sql").read_text())
+            # A rolled-back writer names only the columns known to its release.
+            conn.execute("UPDATE slot_state_current SET health = 'ok' WHERE slot = 0")
+            conn.commit()
+            store = HistoryStore(str(path))
+            self.assertEqual(store.get_slot_history_bundle(*key, metric_limits=limits)["metric_observations"], marker)
+            store.adopt_system_history("archive-core", "adopted")
+            key = ("adopted", "enc-a", 0)
+            self.assertEqual(store.get_slot_history_bundle(*key, metric_limits=limits)["metric_observations"], marker)
+            conn.execute("UPDATE slot_state_current SET serial = 'replacement' WHERE slot = 0")
+            conn.commit()
+            self.assertNotIn("metric_observations", store.get_slot_history_bundle(*key, metric_limits=limits))
+            self.assertEqual(store.counts()["metric_sample_count"], SLOTS * SAMPLES_PER_SLOT)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], CURRENT_SCHEMA_VERSION)
+            self.assertEqual(conn.execute("PRAGMA quick_check").fetchone()[0], "ok")
+
+    def test_legacy_negative_lifetime_is_retained_but_never_reported_as_current(self) -> None:
+        path = self._database("negative", "v0.24.0", stamp_like_release=True)
+        with closing(sqlite3.connect(path)) as conn:
+            conn.execute("UPDATE metric_samples SET metric_name='power_on_hours', value_integer=-1 "
+                         "WHERE slot=0 AND metric_name='bytes_read'")
+            conn.commit()
+        store = HistoryStore(str(path))
+        bundle = store.get_slot_history_bundle("archive-core", "enc-a", 0, metric_limits={"power_on_hours": 2})
+        self.assertEqual(bundle["metrics"]["power_on_hours"][0]["value"], -1)
+        self.assertIsNone(bundle["latest_values"]["power_on_hours"])
+        self.assertEqual(bundle["metric_observations"]["power_on_hours"]["state"], "invalid")
 
     def test_every_released_schema_upgrades_and_reopens_idempotently(self) -> None:
         cases = [(release, False) for release in RELEASED_SCHEMAS] + [("v0.22.2", True)]

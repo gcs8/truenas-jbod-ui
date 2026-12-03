@@ -218,6 +218,10 @@ class SataPhyEventView(BaseModel):
 class SmartSummaryView(BaseModel):
     available: bool = False
     layout_bounds: Literal["verified", "unavailable"] | None = None
+    unavailable_since: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    unavailable_reason: Literal["absent", "refused", "unavailable"] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     temperature_c: int | None = None
     warning_temperature_c: int | None = None
     critical_temperature_c: int | None = None

@@ -12795,7 +12795,8 @@ Enclosure Status diagnostic page:
         self.assertEqual(
             set(getattr(inventory_module, "SMART_SUMMARY_VALUE_FIELDS", ())),
             set(SmartSummaryView.model_fields)
-            - {"available", "message", "smartctl_exit_status", "smartctl_status_flags", "unread_fields"},
+            - {"available", "message", "unavailable_since", "unavailable_reason",
+               "smartctl_exit_status", "smartctl_status_flags", "unread_fields"},
         )
 
 

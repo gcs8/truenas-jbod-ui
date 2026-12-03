@@ -25,6 +25,7 @@ from history_service.segment_catalog import (
 )
 from history_service.hot_summary_counts import SUMMARY_TABLE_KEYS, HotSystemSummaryCounts, sqlite_order
 from history_service.operation_bounds import validate_store_scope_request
+from history_service.metric_observations import apply_observations, has_observation_column
 from history_service.segment_sealer import HISTORY_TABLE_TIMESTAMPS
 
 MAX_SEGMENTS_PER_QUERY = 32
@@ -1368,13 +1369,13 @@ class SegmentedHistoryReader:
                 1 for home in homes if home_scope_key(home) != current_home_key
             )
             disk_history["followed"] = bool(disk_history["prior_home_count"])
-        return {
+        return apply_observations({
             "events": events,
             "metrics": metrics,
             "sample_counts": sample_counts,
             "latest_values": latest_values,
             "disk_history": disk_history,
-        }
+        }, current.get("metric_observations_json") if current else None)
 
     def list_scope_history(
         self,
@@ -1417,8 +1418,14 @@ class SegmentedHistoryReader:
         rollup_paths_by_metric_interval: dict[str, dict[int, list[Path]]] = {
             metric_name: {3600: [], 86400: []} for metric_name in metric_limits
         }
+        observations = {}
         for path in (self.hot_path, *reversed(self._selected_segment_paths(since=since))):
             with self._query_connection(path) as connection:
+                if path == self.hot_path and metric_limits and has_observation_column(connection):
+                    observations.update(connection.execute(
+                        "SELECT slot, metric_observations_json FROM slot_state_current "
+                        f"WHERE {' AND '.join(where_clauses)} AND metric_observations_json != '{{}}'", parameters,
+                    ).fetchall())
                 if not requested_slots:
                     rows = connection.execute(
                         """
@@ -1768,6 +1775,7 @@ class SegmentedHistoryReader:
                 "sample_counts": sample_counts,
                 "latest_values": latest_values,
             }
+            apply_observations(payload_by_slot[slot], observations.get(slot))
         return payload_by_slot
 
     def _list_metric_samples_by_filter(

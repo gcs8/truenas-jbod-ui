@@ -1201,6 +1201,10 @@ class HistoryStoreTests(unittest.TestCase):
                     return (CURRENT_SCHEMA_VERSION,)
                 return None
 
+            def fetchall(self) -> list[tuple[object, ...]]:
+                # This synthetic legacy source has no optional observation column.
+                return []
+
             def backup(self, _target: object) -> None:
                 events.append(f"{self.name}:backup")
 
@@ -2930,8 +2934,10 @@ class HistoryStoreTests(unittest.TestCase):
                 rows = self._cursor.fetchall()
                 if "FROM metric_samples" in self._query:
                     materialized["raw"] = materialized.get("raw", 0) + len(rows)
-                if self._query.startswith("SELECT slot, metric_name FROM metric_rollups"):
-                    materialized["coverage_pairs"] = materialized.get("coverage_pairs", 0) + len(rows)
+                if [field[0] for field in self._cursor.description] == ["slot", "metric_name", "markers"]:
+                    # The metadata query also returns non-reading markers, not rollup samples.
+                    pairs = sum(row["metric_name"] is not None for row in rows)
+                    materialized["coverage_pairs"] = materialized.get("coverage_pairs", 0) + pairs
                 elif "FROM metric_rollups" in self._query:
                     materialized["rollup"] = materialized.get("rollup", 0) + len(rows)
                 return rows

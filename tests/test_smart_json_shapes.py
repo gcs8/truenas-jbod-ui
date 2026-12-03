@@ -1245,7 +1245,8 @@ class RefusedPowerOnStoreTests(unittest.TestCase):
         # LiveRefusedPowerOnTests).
         entry = self._write(powerOnHours=-1)
         self.assertEqual(entry.smart_fields, {"unread_fields": self.UNREAD, "available": False})
-        self.assertIsNotNone(entry.smart_updated_at)
+        self.assertIsNone(entry.smart_updated_at)  # No successful reading yet.
+        self.assertIsNotNone(entry.unavailable_since)
         for reader, summary in self._readers().items():
             with self.subTest(reader=reader):
                 self.assertEqual(self._lifetime(summary), (None, None, self.UNREAD))
@@ -1434,7 +1435,8 @@ class LiveRefusedPowerOnTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(service._smart_cache, {})
         after = self._stored()
         self.assertEqual(after.smart_fields, before.smart_fields)
-        self.assertEqual((after.smart_updated_at, after.smart_stale), (before.smart_updated_at, False))
+        self.assertEqual((after.smart_updated_at, after.smart_stale), (before.smart_updated_at, True))
+        self.assertGreater(after.unavailable_since, after.smart_updated_at)
         for reader, lifetime in self._readers().items():
             with self.subTest(reader=reader):
                 self.assertEqual(lifetime, (100, 4, []))
