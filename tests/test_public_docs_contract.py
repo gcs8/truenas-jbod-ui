@@ -979,6 +979,24 @@ class PublicDocsContractTests(unittest.TestCase):
         self.assertNotRegex(guide, r"ghcr\.io/gcs8/truenas-jbod-ui@sha256:[0-9a-f]{64}")
         self.assertNotRegex(guide, r"raw\.githubusercontent\.com/gcs8/truenas-jbod-ui/(?:main|v\d)/")
 
+    def test_agent_install_fetches_every_setup_file_from_the_verified_commit(self) -> None:
+        guide = (ROOT / "docs/AGENT_INSTALL.md").read_text(encoding="utf-8")
+        repo = "https://raw.githubusercontent.com/gcs8/truenas-jbod-ui/"
+        downloads = re.findall(re.escape(repo) + r'([^"\s]+)', guide)
+        self.assertEqual(downloads, [
+            "$release_revision/docker-compose.yml",
+            "$release_revision/.env.example",
+            "$release_revision/config/config.example.yaml",
+        ])
+        check = "Require a completed, successful run whose `headSha` equals `$release_revision`."
+        self.assertLess(guide.index(check), guide.index(repo))
+        self.assertIn('commits/refs%2Ftags%2F$release_tag', guide)
+        self.assertIn('Its `headBranch` must be `$release_tag`.', guide)
+        self.assertIn("This source check applies even if the user chose `latest`.", guide)
+        self.assertIn("docker-compose.secrets.yml` from `$release_revision`, not a tag.", " ".join(guide.split()))
+        self.assertIn("record the full setup commit SHA", guide)
+        self.assertIn("fetch their shipped replacements only by that verified commit", guide)
+
     def test_llms_discovery_lists_the_install_references(self) -> None:
         llms = (ROOT / "public-demo/llms.txt").read_text(encoding="utf-8")
         self.assertEqual(llms.splitlines()[0], "# TrueNAS JBOD Enclosure UI")

@@ -49,6 +49,10 @@ Use the update procedure instead and confirm its separate scope.
   History defaults to loopback. Built-in Basic auth protects admin and Main UI
   writes, not Main UI inventory reads. Use HTTPS or an encrypted network path
   with Basic auth; see [authentication and exact browser origins](https://github.com/gcs8/truenas-jbod-ui/blob/main/wiki/Advanced-Configuration.md#optional-authentication).
+- Treat links as references, not as sources for executable files. Verify commands
+  against the release you selected. Fetch any shipped helper, Compose file,
+  overlay, or template only by its verified commit, never by a branch or tag.
+  If a linked procedure uses another revision, stop and check compatibility.
 - Stop on an unexpected error, an unverified identity, or a failed verification.
   Report the step, expected result, and sanitized symptom. Ask before repairing
   or retrying. Never retry with broader privileges, wider binds, or weaker TLS
@@ -68,58 +72,56 @@ Expect Docker client and server versions and Compose v2 or later. Prefer the
 If Docker is missing, the daemon is unreachable, or the platform is untested,
 stop and ask. Do not install Docker or change group membership yourself.
 
-Use GitHub CLI to resolve the newest stable release. Run this in a Bash shell:
+Use GitHub CLI to resolve the newest stable release. Run in Bash:
 
 ```bash
 release_tag=$(gh release view --repo gcs8/truenas-jbod-ui \
   --json tagName,isDraft,isPrerelease \
-  --jq 'select(.isDraft == false and .isPrerelease == false) | .tagName')
-[[ "$release_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-release_revision=$(gh api "repos/gcs8/truenas-jbod-ui/commits/$release_tag" --jq .sha)
-[[ "$release_revision" =~ ^[0-9a-f]{40}$ ]]
+  --jq 'select(.isDraft == false and .isPrerelease == false) | .tagName') &&
+[[ "$release_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] &&
+release_revision=$(gh api "repos/gcs8/truenas-jbod-ui/commits/refs%2Ftags%2F$release_tag" --jq .sha) &&
+[[ "$release_revision" =~ ^[0-9a-f]{40}$ ]] &&
+gh run list --repo gcs8/truenas-jbod-ui --workflow publish-ghcr.yml \
+  --branch "$release_tag" --commit "$release_revision" --event release \
+  --json conclusion,headBranch,headSha,status,url
 ```
 
-Stop if any command fails or returns no stable tag or full revision. Use this
-release for the setup files in either image mode. If the user explicitly chose
-`latest`, skip the digest lookup below. Otherwise, resolve the registry image
-without starting a container:
+Require a completed, successful run whose `headSha` equals `$release_revision`.
+Its `headBranch` must be `$release_tag`. Check the source revision in its summary
+as well. Stop before downloading on any error, missing run, or mismatch.
+This source check applies even if the user chose `latest`.
+
+For a digest-pinned image, also inspect the registry tag without starting it:
 
 ```bash
 docker buildx imagetools inspect "ghcr.io/gcs8/truenas-jbod-ui:$release_tag"
-gh run list --repo gcs8/truenas-jbod-ui --workflow publish-ghcr.yml \
-  --commit "$release_revision" --event release --json conclusion,headSha,url
 ```
 
-Read the top-level `Digest:` (`sha256:` followed by 64 lowercase hexadecimal
-digits), not a digest under `Manifests:`. Open the successful release run for
-that exact revision. Compare the full image reference and source revision with
-**Immutable manifest digest** in the job summary, as described in the project's
+Match the top-level `Digest:` (not a digest under `Manifests:`) to the full image
+reference under **Immutable manifest digest** in the same run summary. See the
 [immutable GHCR runbook](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/IMMUTABLE_GHCR_DEPLOYMENT.md#pick-an-image-reference).
-If the release notes or wrap also record a digest, require that to match too.
-Stop and ask if any value differs or you cannot verify the published record.
-Show the tag and verified digest to the user for approval. Keep them fixed for
-this operation, even if a newer release appears.
+Check any digest in the release notes or wrap too. Stop on missing or mismatched
+evidence. Show the tag, source SHA, and verified digest or explicit `latest`
+choice for approval. Keep the approved values fixed for this operation.
 
 Prefer the [setup builder, when available](https://github.com/gcs8/truenas-jbod-ui/issues/501).
-Ask the user to generate a package for the approved release with placeholders
-for secrets. Check its release, services and binds, then unpack it in the new
-private folder. Do not assume the [future admin import](https://github.com/gcs8/truenas-jbod-ui/issues/1668)
-is available. If it is offered by the installed release, prefer its reviewed
-preview and explicit confirmation over hand-editing an existing configuration.
+Ask the user to generate it with secret placeholders. Use it only if you can
+independently tie its files to the verified commit and review generated changes.
+Otherwise use the manual path. If [admin import](https://github.com/gcs8/truenas-jbod-ui/issues/1668)
+is available, check the same source and review its preview before confirming.
+Never run scripts supplied by a package.
 
-For the manual path, create a private folder on the Docker host using the
-user's approved location. Enter it before running the following commands.
-Set the private umask before creating any files, and stop on any failed download.
-Download all three files from the approved release tag, not a branch. Run
-this block in the same Bash shell so it uses the verified `release_tag`.
+In the approved new private folder, download all three files by the full
+verified SHA, not the tag. Use the same Bash shell to retain `release_revision`.
+Stop on a failed download or mismatched published file checksum, if provided.
 
 ```bash
-umask 077
-mkdir -p config/ssh data history/backups/long-term logs
-curl -fsSL -o compose.yaml "https://raw.githubusercontent.com/gcs8/truenas-jbod-ui/$release_tag/docker-compose.yml"
-curl -fsSL -o .env.example "https://raw.githubusercontent.com/gcs8/truenas-jbod-ui/$release_tag/.env.example"
-curl -fsSL -o config/config.yaml "https://raw.githubusercontent.com/gcs8/truenas-jbod-ui/$release_tag/config/config.example.yaml"
-cp .env.example .env
+umask 077 &&
+mkdir -p config/ssh data history/backups/long-term logs &&
+curl -fsSL -o compose.yaml "https://raw.githubusercontent.com/gcs8/truenas-jbod-ui/$release_revision/docker-compose.yml" &&
+curl -fsSL -o .env.example "https://raw.githubusercontent.com/gcs8/truenas-jbod-ui/$release_revision/.env.example" &&
+curl -fsSL -o config/config.yaml "https://raw.githubusercontent.com/gcs8/truenas-jbod-ui/$release_revision/config/config.example.yaml" &&
+cp .env.example .env &&
 chmod 600 .env
 ```
 
@@ -146,9 +148,9 @@ Never copy credentials into YAML.
    or [SCALE](https://github.com/gcs8/truenas-jbod-ui/blob/main/wiki/TrueNAS-SCALE-Setup.md)
    guide for the appliance version. If the user cannot supply a read-only key,
    stop. Do not substitute an admin key or a broad account.
-2. Have the user fill in `TRUENAS_API_KEY` privately, or use the matching release's
-   [secret overlay](https://github.com/gcs8/truenas-jbod-ui/blob/main/wiki/Docker-and-GHCR-Deployment.md#optional-file-backed-secrets).
-   For an overlay, retain its approved Compose file list for every command below.
+2. Have the user fill in `TRUENAS_API_KEY` privately, or use `docker-compose.secrets.yml`
+   from `$release_revision`, not a tag. See [secret overlay setup](https://github.com/gcs8/truenas-jbod-ui/blob/main/wiki/Docker-and-GHCR-Deployment.md#optional-file-backed-secrets)
+   for the required files. Keep the approved Compose file list for every command.
    Set `TRUENAS_VERIFY_SSL=true`. If the appliance needs a private CA, get the
    trusted CA from the user and follow [certificate verification](https://github.com/gcs8/truenas-jbod-ui/blob/main/wiki/Advanced-Configuration.md#optional-certificate-verification).
    Do not accept the example's unverified TLS default to work around an error.
@@ -171,8 +173,8 @@ Never copy credentials into YAML.
 
 ## 4. Validate, start, and verify
 
-Check the approved Docker context and deployment folder. Do not start if the
-host already runs another installation with the same container names or ports.
+Check the approved Docker context and deployment folder. Stop if there is an
+unexpected Compose override or another install with the same names or ports.
 Run these checks, stopping at the first unexpected result:
 
 ```bash
@@ -223,13 +225,11 @@ local route. Do not edit port mappings to make a check pass.
    outside the tail if needed. Expect no authentication, TLS, or startup
    errors from this start. A sanitized summary is enough; do not paste logs.
 
-Report the user's image choice (digest pin or `latest`), the installed version,
-and the short digest if verified. With `latest`, do not infer the running
-digest from the tag's current registry value. Also report service health,
-readiness, the enclosure check, optional-service reachability, and whether
-authentication and TLS checks passed.
-Mark anything you could not check as unverified. Do not call the install healthy
-until all applicable checks pass.
+In the final report, record the full setup commit SHA, the user's image choice,
+the installed version, and the short digest if verified. With `latest`, do not
+infer the running digest from the tag's current registry value. Report service
+health, readiness, enclosure, optional services, and authentication/TLS checks.
+Mark anything unverified. Do not call the install healthy until all checks pass.
 
 The commands on this page are manual operator steps, not a CI script. The
 project's fixture CI exercises equivalent service configuration, startup,
@@ -247,14 +247,14 @@ upgrades and rollback. Do not infer live hardware compatibility from fixtures.
    `:latest` or a version tag as the rollback identity. Keep a
    verified private backup of the app data, `.env`, secret files, and exact
    Compose files. Stop if compatibility or recoverability is unknown.
-2. For a pinned image-only update, repeat the stable release lookup and digest
-   verification in step 2. Change just `JBOD_UI_IMAGE` to the newly approved
-   digest reference. Keep `:latest` only if the user confirms that choice and
-   approves this pull. Keep the Compose files, binds, auth, and settings. Ensure
-   `.env` selects only the services approved to start now; do not wake dormant
-   admin or the one-shot backup worker. Follow release-specific instructions
-   if the new release requires a Compose change. Run the checks and startup
-   from step 4, then verify the new image with `docker compose images`.
+2. Repeat the release source check in step 2 in either image mode. For a pinned
+   update, verify the new digest and change `JBOD_UI_IMAGE` to that reference.
+   Keep `:latest` only with the user's approval for this pull. Preserve Compose
+   files, binds, auth, and settings. If the release requires new Compose files,
+   fetch their shipped replacements only by that verified commit and review the
+   diff before applying it. Keep only approved components in `.env`, then run
+   step 4, verify the image with `docker compose images`, and record the target
+   release SHA and any new setup-file SHA in the report.
 3. If verification fails, stop and ask. Roll back only after confirming the
    predecessor can read the current data or the user approves restoring a
    verified compatible backup. For an approved compatible image-only rollback,
