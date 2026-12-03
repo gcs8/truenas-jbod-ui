@@ -6,9 +6,18 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
 from app.models.domain import InventorySnapshot
+from app.services.parsers import ParsedSSHData, canonicalize_ssh_command
 
 if TYPE_CHECKING:
     from app.services.inventory_sources import InventorySourceBundle
+
+
+def ssh_disk_list_read(platform: str, outputs: dict[str, str], parsed: ParsedSSHData) -> bool:
+    """Check successful reads, not all command failures or the number of disks returned."""
+    if platform == "esxi" and (parsed.esxi_storcli_physical_drives or any(parsed.esxi_storcli_drive_lists.values())):
+        return True  # StorCLI can list physical drives independently of esxcli.
+    disk_command = "lsblk -OJ" if platform == "linux" else "esxcli storage core device list"
+    return any(canonicalize_ssh_command(command) == disk_command for command in outputs)
 
 
 @dataclass(frozen=True, slots=True)
@@ -20,15 +29,41 @@ class FailedDiscovery:
     forced: bool
 
 
+def discovery_failure_reason(snapshot: InventorySnapshot) -> str | None:
+    """A saved bay layout is not a successful read of a host's disks."""
+    platform = snapshot.selected_system_platform
+    if platform in {"linux", "esxi"}:
+        source, label = "ssh", "SSH"
+    elif platform == "ipmi":
+        source, label = "bmc", "BMC"
+    elif snapshot.enclosures:
+        # On API-backed systems SSH may still have discovered actual shelves.
+        return None
+    else:
+        source, label = "api", "API"
+    status = snapshot.sources.get(source)
+    if status and status.enabled:
+        if source == "ssh" and status.disk_list_read is not None:
+            if status.disk_list_read:
+                return None
+            # A successful diagnostic is not a disk list. Don't report its success message as the error.
+            if status.ok or status.required_ok:
+                return "SSH did not return a disk inventory list."
+        if not status.ok:
+            return status.message or f"{label} inventory discovery failed."
+    return None
+
+
 class InventoryDiscoveryUnavailable(Exception):
     """No live enclosure list was read. Offline exports can still use the local layout."""
 
     def __init__(self, snapshot: InventorySnapshot, *, retry_after_seconds: int) -> None:
         self.snapshot = snapshot
         self.retry_after_seconds = retry_after_seconds
-        api = snapshot.sources.get("api")
-        reason = api.message if api and api.enabled and not api.ok else None
-        super().__init__(reason or "Inventory discovery did not provide an enclosure list.")
+        super().__init__(discovery_failure_reason(snapshot) or "Inventory discovery did not provide an enclosure list.")
+
+    def is_other_layout(self, enclosure_id: str | None) -> bool:
+        return enclosure_id is not None and self.snapshot.selected_enclosure_id not in (None, enclosure_id)
 
 
 class InventorySnapshotReadMixin:
@@ -72,7 +107,7 @@ class InventorySnapshotReadMixin:
                 allow_stale_cache=allow_stale_cache,
             )
         except InventoryDiscoveryUnavailable as exc:
-            if require_discovery:
+            if require_discovery or exc.is_other_layout(selected_enclosure_id):
                 raise
             # Detail and export readers can still use local mappings without a live list.
             return exc.snapshot
@@ -99,6 +134,8 @@ class InventorySnapshotReadMixin:
                 stale_on_busy=True,
             )
         except InventoryDiscoveryUnavailable as exc:
+            if exc.is_other_layout(selected_enclosure_id):
+                raise
             # A failed live listing does not erase persisted bay mappings from a download.
             return exc.snapshot, None
         if result.cache_state not in {"stale-hit", "trusted-fallback"}:

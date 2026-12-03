@@ -556,6 +556,19 @@ test("closing aborts the download and keeps it locked until the body settles", a
   assert.equal(h.statuses.at(-1).text, "Download cancelled.");
 });
 
+test("an offered download retry is cleared when another system opens its dialog", async () => {
+  const h = exportDialogHarness([httpResponse(503, {}, "5")]);
+  await h.exportEnclosureSnapshot();
+  assert.equal(h.confirm.textContent, "Retry download");
+  h.closeSnapshotExportDialog();
+  h.sandbox.currentUiScopeKey = () => "second-system";
+  h.dialog.open = true;
+  h.syncSnapshotExportDialog();
+  assert.equal(h.confirm.textContent, "Download copy");
+  assert.equal(h.confirm.disabled, false);
+  assert.equal(h.requests.length, 1);
+});
+
 test("a late busy response cannot offer a retry in another system's dialog", async () => {
   const h = exportDialogHarness([]);
   let respond;

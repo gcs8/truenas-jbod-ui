@@ -1081,12 +1081,6 @@ h3 {
   gap: 10px;
 }
 
-.storage-view-candidate-list:empty::before {
-  content: "No unmapped inventory candidates loaded yet.";
-  color: var(--muted);
-  font-size: 0.9rem;
-}
-
 .storage-view-candidate-card {
   display: grid;
   gap: 10px;

@@ -269,8 +269,10 @@ class SupermicroBMCService:
 
     def fetch_inventory(self) -> BMCInventory:
         inventory = BMCInventory()
-        if not self.config.enabled or not self.base_url:
+        if not self.config.enabled:
             return inventory
+        if not self.base_url:
+            raise LocalServiceError("BMC host is not configured.")
 
         try:
             self._populate_redfish_inventory(inventory)
@@ -361,10 +363,14 @@ class SupermicroBMCService:
             inventory.source_details["redfish_storage_ok"] = True
 
     def _populate_redfish_simple_storage_fallback(self, inventory: BMCInventory) -> None:
+        read_any = False
+        failed = False
         for path in ("/redfish/v1/Systems/1/SimpleStorage/1", "/redfish/v1/Systems/1/SimpleStorage/2"):
             try:
                 drives = self._read_redfish_simple_storage(path, BMC_MAX_DRIVES_PER_INVENTORY - len(inventory.drives))
             except TrueNASAPIError as exc:
+                if exc.code != 404:
+                    failed = True
                 if exc.category == "response_invalid":
                     # An unusable resource adds no drives, and says so (#1312);
                     # a limit this service applies says which one.
@@ -377,7 +383,9 @@ class SupermicroBMCService:
                     if warning not in inventory.warnings:
                         inventory.warnings.append(warning)
                 continue
+            read_any = True
             inventory.drives.extend(drives)
+        inventory.source_details["simple_storage_ok"] = read_any and not failed
 
     def _read_redfish_simple_storage(
         self, path: str, drive_limit: int = BMC_MAX_DRIVES_PER_INVENTORY

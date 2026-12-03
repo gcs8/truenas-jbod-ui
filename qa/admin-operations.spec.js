@@ -205,6 +205,10 @@ test.describe("admin sidecar smoke", () => {
   }
 
   test("admin previews keep top-loader row group geometry", async ({ page }) => {
+    // The geometry fixture has no appliance. Adding its layout also lists drive candidates.
+    await page.route("**/api/admin/storage-views/candidates?*", route => route.fulfill({
+      json: { ok: true, system_id: new URL(route.request().url()).searchParams.get("system_id"), candidates: [] },
+    }));
     await gotoAdmin(page);
 
     const topLoaderOption = page.locator('#setup-profile option[value="supermicro-cse-946-top-60"]');

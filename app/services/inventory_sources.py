@@ -1637,7 +1637,14 @@ class InventorySourceCollectionMixin:
                 )
                 warnings.append("BMC/IPMI is turned on but the BMC could not be read.")
             else:
-                sources["bmc"] = SourceStatus(enabled=True, ok=True, message="BMC / IPMI inventory reachable.")
+                if (not bmc_inventory.drives and bmc_inventory.source_details.get("web_xml_ok") is False
+                        and not bmc_inventory.source_details.get("simple_storage_ok")):
+                    sources["bmc"] = SourceStatus(enabled=True, ok=False, message=(
+                        "BMC drive discovery failed: neither the web inventory nor the Redfish fallback "
+                        "provided a drive list."
+                    ))
+                else:
+                    sources["bmc"] = SourceStatus(enabled=True, ok=True, message="BMC / IPMI inventory reachable.")
                 warnings.extend(bmc_inventory.warnings)
 
         if self.system.truenas.platform == "scale" and ssh_collected:

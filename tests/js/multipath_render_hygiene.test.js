@@ -101,6 +101,43 @@ for (const [label, source] of SOURCES) {
 
 const LIVE_SOURCE = SOURCES[0][1];
 
+function renderCorePaths({ count, geomRead, saved, limited = false }) {
+  const multipathContext = { innerHTML: "" };
+  const snapshot = geomRead === undefined ? {} : { geom_provider_read: geomRead };
+  const state = { snapshot, snapshotMode: saved };
+  const sandbox = vm.createContext({ currentPlatform: () => "core", multipathContext, state });
+  vm.runInContext(["escapeHtml", "renderMultipathContext"].map((name) => functionSource(LIVE_SOURCE, name)).join("\n"), sandbox);
+  const slot = { present: true, multipath: null };
+  if (count) slot.observed_paths = { source: "core_ses", members: Array(count).fill({}), limited };
+  sandbox.renderMultipathContext(slot);
+  return multipathContext.innerHTML;
+}
+
+test("one observed CORE path retains the single-path wording for live and saved bays", () => {
+  for (const geomRead of [true, false]) {
+    assert.match(renderCorePaths({ count: 1, geomRead, saved: false }), /This disk has a single path\./);
+    assert.match(renderCorePaths({ count: 1, geomRead, saved: true }), /This disk had a single path when the copy was saved\./);
+  }
+});
+
+test("CORE direct paths distinguish an empty provider read from an unread or legacy source", () => {
+  for (const saved of [false, true]) {
+    for (const count of [0, 2]) {
+      for (const geomRead of [true, false, undefined]) {
+        const html = renderCorePaths({ count, geomRead, saved });
+        if (count) assert.match(html, /Observed paths: 2\./);
+        else assert.match(html, /Direct paths not read\./);
+        assert.equal(html.includes("No named GEOM provider reported"), geomRead === true);
+        assert.equal(html.includes("GEOM provider not read"), geomRead === false);
+        if (geomRead === undefined) assert.match(html, /GEOM provider read status unknown/i);
+        assert.equal(html.includes("when the copy was saved"), saved);
+        assert.doesNotMatch(html, /single path|healthy|degraded/i);
+      }
+    }
+    assert.match(renderCorePaths({ count: 2, geomRead: true, saved, limited: true }), /Path evidence limited\./);
+  }
+});
+
 function loadLiveSlotTileRenderer(source) {
   const sandbox = vm.createContext({});
   const script = [

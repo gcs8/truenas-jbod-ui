@@ -682,6 +682,7 @@ def build_router() -> APIRouter:
             return await service.get_storage_view_runtime(
                 force_refresh=force,
                 selected_enclosure_id=enclosure_id,
+                require_discovery=True,
             )
 
     @router.post(
