@@ -43,11 +43,13 @@ class CIWorkflowContractTests(unittest.TestCase):
         self.assertTrue(path.is_file(), "no fixture QA job")
         workflow = yaml.safe_load(self.read(path))
         triggers = workflow.get("on", workflow.get(True))
-        self.assertEqual(set(triggers), {"pull_request", "schedule"})
+        self.assertEqual(set(triggers), {"pull_request", "schedule", "workflow_dispatch"})
         self.assertEqual(triggers["pull_request"]["branches"], ["main"])
         self.assertEqual(workflow["permissions"], {"contents": "read"})
         job = workflow["jobs"]["release-fixtures"]
-        self.assertEqual(job["runs-on"], "jbod-fixture-qa")
+        self.assertEqual(job["runs-on"], "ubuntu-latest")
+        self.assertEqual(job["timeout-minutes"], 25)
+        self.assertNotIn("secrets.", self.read(path))
         self.assertNotIn("continue-on-error", job)
         self.assertFalse(any(step.get("continue-on-error") for step in job["steps"]))
         step = job["steps"][-1]["run"]
@@ -56,10 +58,9 @@ class CIWorkflowContractTests(unittest.TestCase):
         self.assertIn("--release-fixture-checks", step)
         self.assertIn("--config-fixture tests/fixtures/ci-smoke-config.yaml", step)
         self.assertNotIn("|| true", step)
-        self.assertIn("github.actor == 'gcs8'", job["if"])
-        self.assertIn("github.triggering_actor == 'gcs8'", job["if"])
-        self.assertIn("github.event.pull_request.head.repo.id == github.event.repository.id", job["if"])
-        self.assertIn("vars.JBOD_FIXTURE_QA_ENABLED == 'true'", job["if"])
+        self.assertEqual(job["if"], "github.event_name == 'workflow_dispatch' || "
+                         "(github.event_name == 'schedule' && github.ref == 'refs/heads/main') || "
+                         "(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)")
 
     def test_fixture_job_rejects_missing_matrix_assertion_or_failed_child(self):
         from scripts.run_compose_runtime_matrix import SUCCESS_MARKER
@@ -202,7 +203,7 @@ class CIWorkflowContractTests(unittest.TestCase):
         for forbidden in ("secrets.", "github.token", "pip install", "npx", "curl", "-shellcheck="):
             self.assertNotIn(forbidden, text)
         config = yaml.safe_load(self.read(ROOT / ".github/actionlint.yaml"))
-        self.assertEqual(config, {"self-hosted-runner": {"labels": ["jbod-native-trial", "jbod-fixture-qa"]}})
+        self.assertEqual(config, {"self-hosted-runner": {"labels": ["jbod-native-trial"]}})
 
     def test_dependency_audits_cover_inputs_policy_and_weekly_schedule(self) -> None:
         workflow = yaml.safe_load(self.read(WORKFLOW_DIR / "dependency-audit.yml"))
@@ -507,8 +508,8 @@ class CIWorkflowContractTests(unittest.TestCase):
         # published-image scan's two checkout and two Python setup uses.
         # Also count main's workflow-lint checkout and Python setup, plus the
         # secret-scan checkout and Python setup (#1513).
-        # Release fixture QA adds one checkout and no setup actions.
-        self.assertEqual(action_count, 58)
+        # Release fixture QA uses checkout plus the Python and Node setup actions.
+        self.assertEqual(action_count, 60)
         self.assertEqual(unpinned, [])
         self.assertEqual(uncommented, [])
 

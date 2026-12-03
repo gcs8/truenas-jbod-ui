@@ -224,7 +224,7 @@ python scripts/validate_release_wrap.py "$version" \
     teardown. An unread source must still refuse a mapping write without changing
     its revision or stored rows. The supplied `--config-fixture` remains the input
     for non-UI variants. The advisory [Release fixture QA workflow](../.github/workflows/release-fixtures.yml)
-    runs the same eight variants on an approved disposable self-hosted Docker VM.
+    runs the same eight variants on a disposable GitHub-hosted Ubuntu VM.
     It reuses the UI + history + admin variant for the restore drill's offline
     `qa/private-restore.spec.js` and `qa/admin-operations.spec.js` checks and one
     iteration of each perf harness. CI checks completion, not timing. No live

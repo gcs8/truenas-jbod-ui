@@ -27,6 +27,7 @@ on:
       - 'tests/test_private_qa_restore.py'
       - 'tests/test_ci_contract.py'
       - '.github/workflows/release-fixtures.yml'
+  workflow_dispatch:
   schedule:
     - cron: '17 6 * * *'
 
@@ -36,16 +37,11 @@ permissions:
 jobs:
   release-fixtures:
     name: Disposable release fixtures (advisory)
-    # A separate one-job VM with a job-private daemon, never the native trial.
-    # Enable only after repository access and external-fork approval are verified.
     if: >-
-      vars.JBOD_FIXTURE_QA_ENABLED == 'true' &&
-      github.repository == 'gcs8/truenas-jbod-ui' && github.repository_id == '1208650488' &&
-      github.actor == 'gcs8' && github.triggering_actor == 'gcs8' &&
-      ((github.event_name == 'schedule' && github.ref == 'refs/heads/main') ||
-      (github.event_name == 'pull_request' &&
-      github.event.pull_request.head.repo.id == github.event.repository.id && github.event.pull_request.user.login == 'gcs8'))
-    runs-on: jbod-fixture-qa
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'schedule' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
     timeout-minutes: 25
     concurrency:
       group: release-fixtures-${{ github.ref }}
@@ -57,6 +53,15 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
 
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.12'
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
       - name: Prepare disposable tools and build the image once
         shell: bash
         run: |
@@ -73,12 +78,13 @@ jobs:
           test "$swarm" = inactive
           containers=$(docker_local container ls --all --quiet)
           test -z "$containers"
-          python3 -c 'import sys, yaml; assert sys.version_info >= (3, 12)'
-          node -e 'process.exit(Number(process.versions.node.split(".")[0]) === 24 ? 0 : 1)'
+          python3 -m pip install --require-hashes -r requirements.lock
           google-chrome --version
           npm ci --ignore-scripts --no-audit
           revision=$(git rev-parse HEAD)
-          docker_local build --builder default --iidfile "$scratch/iid" --build-arg "SOURCE_COMMIT=$revision" .
+          tag="local/release-fixtures:$revision"
+          docker_local build --builder default --tag "$tag" --build-arg "SOURCE_COMMIT=$revision" .
+          docker_local image inspect --format '{{.Id}}' "$tag" > "$scratch/iid"
           printf 'QA_SCRATCH=%s\n' "$scratch" >> "$GITHUB_ENV"
 
       - name: Run all fixture variants and release harnesses
@@ -90,11 +96,18 @@ jobs:
           umask 077
           image=$(<"$QA_SCRATCH/iid")
           revision=$(git rev-parse HEAD)
-          python3 scripts/run_compose_runtime_matrix.py --compose docker-compose.yml \
+          if python3 scripts/run_compose_runtime_matrix.py --compose docker-compose.yml \
             --config-fixture tests/fixtures/ci-smoke-config.yaml --source-commit "$revision" --image "$image" \
             --scratch-root "$QA_SCRATCH" --runtime-root "$QA_SCRATCH/matrix" \
             --ui-port 19080 --history-port 19081 --admin-port 19082 \
-            --ack I_APPROVE_DISPOSABLE_COMPOSE_QA --release-fixture-checks >"$QA_SCRATCH/matrix.log" 2>&1
+            --ack I_APPROVE_DISPOSABLE_COMPOSE_QA --release-fixture-checks >"$QA_SCRATCH/matrix.log" 2>&1; then
+            :
+          else
+            rc=$?
+            # Show the fixture assertion and traceback locations, not Docker logs or argv.
+            grep -E '^  File ".*/scripts/[a-z_]+\.py", line [0-9]+, in [a-z_]+$|^(RuntimeError|ValueError|QaRestoreError|scripts\.run_private_qa_restore\.QaRestoreError):' "$QA_SCRATCH/matrix.log" >&2 || :
+            exit "$rc"
+          fi
           grep -F 'compose_runtime_matrix=ok variants=8 ' "$QA_SCRATCH/matrix.log"
           grep -Fx 'release_fixture_checks=ok offline_browser=pass app_perf=pass history_perf=pass' "$QA_SCRATCH/matrix.log"
           test ! -e "$QA_SCRATCH/matrix"
