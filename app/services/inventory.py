@@ -177,7 +177,8 @@ from app.services.quantastor_cli import build_quantastor_cli_invocation
 from app.services import proxmox_inventory
 from app.services.proxmox_api import ProxmoxClient, proxmox_request_destination
 from app.services.quantastor_api import QuantastorRESTClient, quantastor_request_destination
-from app.services.placement_index import AMBIGUOUS, PlacementIndex
+from app.services.placement_index import AMBIGUOUS
+from app.services.quantastor_placement import quantastor_bay_claims
 from app.services.parsers import (
     CORE_ZPOOL_STATUS_BY_DEVICE_OPTIONAL_COMMAND,  # noqa: F401
     fixed_device_sg_ses_note,  # noqa: F401
@@ -9770,16 +9771,10 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             selected_hw_enclosure_id,
         )
         disks_by_key: dict[str, DiskRecord] = {}
-        bay_claims: PlacementIndex[DiskRecord] = PlacementIndex()
         for disk in disk_records:
             for key in disk.lookup_keys:
                 disks_by_key[key] = disk
-            if disk.slot is not None:
-                if disk.enclosure_id:
-                    bay_claims.add("bay", (disk.enclosure_id, disk.slot), id(disk), disk)
-                if selected_hw_enclosure_id is None:
-                    for scope in (selected_option.id, None):
-                        bay_claims.add("bay", (scope, disk.slot), id(disk), disk)
+        bay_claims = quantastor_bay_claims(disk_records, selected_option.id, selected_hw_enclosure_id is None)
         disks_by_slot = bay_claims.unique("bay")
         disks_by_sas = index_disks_by_sas(
             (disk, *self._disk_sas_alias_tiers(disk)) for disk in disk_records
