@@ -249,17 +249,17 @@ test("CLI refuses forbidden and live writes without their safety bindings", () =
   assert.throws(() => cli.parseArgs(["--ui", ORIGIN, "--out", "x", "--allow", "forbidden"]), /never actuated/);
   assert.throws(() => cli.parseArgs(["--ui", ORIGIN, "--out", "x", "--allow", "led"]), /--write-system/);
   assert.throws(() => cli.parseArgs(["--ui", ORIGIN, "--out", "x", "--allow", "led", "--write-system", "sys-a"]), /--led-ledger/);
-  assert.throws(
-    () => cli.parseArgs(["--ui", ORIGIN, "--out", "x", "--allow", "led", "--write-system", "sys-a", "--led-ledger", "ledger.json"]),
-    /disabled until #1638 is merged/,
+  assert.deepEqual(
+    cli.parseArgs(["--ui", ORIGIN, "--out", "x", "--allow", "led", "--write-system", "sys-a", "--led-ledger", "ledger.json"]).allow,
+    ["led"],
   );
-  assert.throws(
-    () => cli.parseArgs(["--ui", ORIGIN, "--out", "x", "--allow", "app-write-revert", "--write-system", "sys-a"]),
-    /disabled until #1638 is merged/,
+  assert.deepEqual(
+    cli.parseArgs(["--ui", ORIGIN, "--out", "x", "--allow", "app-write-revert", "--write-system", "sys-a"]).allow,
+    ["app-write-revert"],
   );
-  assert.throws(
-    () => cli.parseArgs(["--ui", ORIGIN, "--out", "x", "--allow", "app-write-revert,led", "--write-system", "sys-a", "--led-ledger", "l.json"]),
-    /disabled until #1638 is merged/,
+  assert.deepEqual(
+    cli.parseArgs(["--ui", ORIGIN, "--out", "x", "--allow", "app-write-revert,led", "--write-system", "sys-a", "--led-ledger", "l.json"]).allow,
+    ["app-write-revert", "led"],
   );
   assert.deepEqual(cli.parseArgs(["--fixture", "f.json", "--out", "x", "--allow", "app-write-revert,led"]).allow, ["app-write-revert", "led"]);
   const args = { ...cli.parseArgs(["--ui", ORIGIN, "--out", "x"]), allow: ["led"], writeSystem: "sys-a", ledLedger: "ledger.json" };

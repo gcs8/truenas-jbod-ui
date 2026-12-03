@@ -6,6 +6,7 @@ import copy
 import itertools
 import inspect
 import json
+import logging
 import tempfile
 import threading
 import time
@@ -18142,6 +18143,23 @@ ses0:
         self.assertFalse(any("--set=ident" in command for host, command in fake.sent if host == "node-b.example.test"))
         service.schedule_led_snapshot_refresh.assert_called_once_with(enclosure_id="shelf-a")
 
+    async def test_busy_fallback_or_later_host_cannot_disclaim_an_earlier_dispatch(self) -> None:
+        for backend in ("api", "quantastor_sg_ses"):
+            with self.subTest(backend=backend):
+                slot = self.sg_slot(enclosure_id="synthetic-shelf-a")
+                slot.led_backend = backend
+                slot.ssh_ses_device, slot.ssh_ses_element_id = "/dev/sg27", 0
+                slot.ssh_ses_targets = [dict(slot.ssh_ses_targets[0], ssh_host=host) for host in ("a.example.test", "b.example.test")]
+                service = self.led_service("quantastor", slot)
+                service.truenas_client.set_slot_status = AsyncMock(side_effect=TrueNASAPIError("unknown delivery"))
+                busy = inventory_module.LedSessionBusyError("busy")
+                busy.not_dispatched = True  # The refused SSH session, not the whole request.
+                effects = [busy] if backend == "api" else [TrueNASAPIError("unknown delivery"), busy]
+                service._run_led_ssh_sequence = AsyncMock(side_effect=effects)
+                with self.assertRaises(inventory_module.LedSessionBusyError) as raised:
+                    await service.set_slot_led(0, LedAction.identify, "shelf-a", invalidate_snapshot=False)
+                self.assertFalse(raised.exception.not_dispatched)
+
     async def test_identity_addressed_locate_backends_keep_the_fast_path(self) -> None:
         # The TrueNAS API addresses the bay by enclosure ID and slot, and a
         # UniFi NVR's bays are fixed in its one chassis, so a remembered
@@ -18456,6 +18474,7 @@ ses0:
             with self.assertRaises(inventory_module.LedSessionBusyError) as refused:
                 await service._run_led_ssh_sequence(None, ["locate", "readback"])
             self.assertIsInstance(refused.exception, TrueNASAPIError)
+            self.assertTrue(getattr(refused.exception, "not_dispatched", False))
             self.assertIn("Try again", str(refused.exception))
             self.assertEqual(opened.count("host.example.test"), inventory_module.LED_SSH_SESSIONS_PER_HOST)
             # Another host is not held up by the first host's presses.
@@ -24154,15 +24173,15 @@ class BackgroundSnapshotRefreshSupersessionTests(unittest.IsolatedAsyncioTestCas
                 service = self.service()
                 follow = getattr(self, follow_name)
                 with patch.dict("os.environ", {"METRICS_ENABLED": "true"}, clear=False), \
-                        patch.object(inventory_module.logger, "exception") as error_log, \
-                        patch.object(inventory_module.logger, "debug") as debug_log:
+                        self.assertLogs(inventory_module.logger, level="DEBUG") as logs:
                     before = self.background_refresh_outcomes(service)
                     stale_a = await self.overtake_during_detail_save(service, lambda: follow(service))
                     after = self.background_refresh_outcomes(service)
 
-                # The ERROR from the issue: "Background snapshot refresh failed for shelf-a".
-                error_log.assert_not_called()
-                self.assertTrue(any("superseded" in str(call.args[0]) for call in debug_log.call_args_list))
+                self.assertFalse(any(record.levelno >= logging.ERROR for record in logs.records), logs.output)
+                self.assertEqual([(record.levelname, record.getMessage()) for record in logs.records
+                                  if "Background snapshot refresh was superseded" in record.getMessage()], [
+                    ("DEBUG", "Background snapshot refresh was superseded (reason=newer-topology).")])
                 key = ("superseded", "newer-topology")
                 self.assertEqual(after.get(key, 0) - before.get(key, 0), 1)
                 # The overtaken candidate was not published; the public value stays.
@@ -24216,12 +24235,12 @@ class BackgroundSnapshotRefreshSupersessionTests(unittest.IsolatedAsyncioTestCas
         service._get_snapshot_result = AsyncMock(
             side_effect=inventory_module.SnapshotStateBusyError(reason="detail-owner-conflict"))
         with patch.dict("os.environ", {"METRICS_ENABLED": "true"}, clear=False), \
-                patch.object(inventory_module.logger, "exception") as error_log:
+                self.assertLogs(inventory_module.logger, level="ERROR") as logs:
             before = self.background_refresh_outcomes(service)
             await service._background_snapshot_refresh("shelf-a")
             after = self.background_refresh_outcomes(service)
-        error_log.assert_called_once()
-        self.assertIn("detail-owner-conflict", error_log.call_args.args[0] % error_log.call_args.args[1:])
+        self.assertEqual([(record.levelname, record.getMessage()) for record in logs.records], [
+            ("ERROR", "Background snapshot refresh failed (reason=detail-owner-conflict).")])
         key = ("busy", "detail-owner-conflict")
         self.assertEqual(after.get(key, 0) - before.get(key, 0), 1)
         # The public 503 text is unchanged.

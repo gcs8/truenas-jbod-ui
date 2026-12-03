@@ -866,6 +866,7 @@ def build_router() -> APIRouter:
             return await service.get_storage_view_runtime(
                 force_refresh=force,
                 selected_enclosure_id=enclosure_id,
+                require_discovery=True,
             )
 
     @router.post(
@@ -938,7 +939,10 @@ def build_router() -> APIRouter:
                 slot,
                 payload.action.value,
             )
-            raise HTTPException(status_code=503, detail=str(exc), headers={"Retry-After": "2"}) from exc
+            headers = {"Retry-After": "2"}
+            if exc.not_dispatched:
+                headers["X-LED-Dispatch"] = "not-started"
+            raise HTTPException(status_code=503, detail=str(exc), headers=headers) from exc
         except TrueNASAPIError as exc:
             # The message is this service's own sentence; the remote reason,
             # kept apart on the error, is not logged.

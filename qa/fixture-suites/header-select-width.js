@@ -405,6 +405,22 @@ for (const caseName of ["short", "long"]) {
   });
 }
 
+test("Storage Fabric fits the current system name after switching systems at 1600 px", async ({ page }) => {
+  const errors = await openPage(page, "fabric", "short", 1600);
+  const select = page.locator(PAGES.fabric.system);
+  for (const id of ["sys-long", "sys-short"]) {
+    await select.selectOption(id);
+    await expect(select).toBeEnabled();
+    await expect(select).toHaveAttribute("title", SYSTEMS[id]);
+    const geometry = await selectGeometry(page, PAGES.fabric.system);
+    expect(geometry.text).toBe(SYSTEMS[id]);
+    if (id === "sys-short") expectWhole(geometry, "System");
+    else expectEllipsis(geometry, "System");
+    expectRowIntact(await rowGeometry(page), 1600);
+  }
+  expect(errors).toEqual([]);
+});
+
 test("Storage Fabric re-measures and re-titles the enclosure select after a selection change", async ({ page }) => {
   const errors = await openPage(page, "fabric", "short", 1600);
   await page.locator(PAGES.fabric.enclosure).selectOption("enc-long");

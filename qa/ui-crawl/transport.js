@@ -67,6 +67,9 @@ function cacheable(method, url) {
   return method === "POST" && /\/smart-batch$|^\/api\/history\/scopes\/bundle$/.test(url.pathname);
 }
 
+// A transport error or a gateway response cannot speak for a pending press.
+// Any status with the application's pre-dispatch header is known not to have
+// acted; every other failure remains completion-unknown.
 function ledDispatchNotStarted(response) {
   return String(response.headers()["x-led-dispatch"] || "").toLowerCase() === "not-started";
 }
@@ -134,7 +137,7 @@ async function forwardLed(route, ledger, lease, body) {
 // `fixture` answers every admitted request (CI). `local` may answer a request
 // itself (live mode: downloaded offline copies) and returns false to let it
 // continue to the stack through the read cache.
-async function installRoutes(context, { guard, origins, fixture = null, local = null, cache = null, stats, ledger = null }) {
+async function installRoutes(context, { guard, origins, fixture = null, local = null, cache = null, stats, ledger = null, signal = null, onLedError = () => {} }) {
   const inflight = new Set();
   const serviceFor = (url) => Object.entries(origins).find(([, origin]) => origin && new URL(origin).origin === url.origin)?.[0] || null;
   await context.route("**/*", (route) => {
@@ -161,15 +164,22 @@ async function installRoutes(context, { guard, origins, fixture = null, local = 
       if (WRITE_CLASSES.has(verdict.cls)) {
         if (verdict.cls === "led" && !fixture) {
           if (!ledger) throw new Error("LED request without an LED ledger and watchdog is refused");
-          lease = ledger.arm(armedEntry(url.href, verdict.state), JSON.parse(body).action);
+          const action = JSON.parse(body).action;
+          if (signal?.aborted && action !== "CLEAR") throw new Error("crawl stopping; IDENTIFY refused");
+          lease = ledger.arm(armedEntry(url.href, verdict.state), action);
         }
         stats.writes.push(`${method} ${url.pathname}${url.search}`);
         if (cache) cache.clear();
       }
       if (lease) {
-        // ISSUE binds the generation to this application-process boot before
-        // IDENTIFY can act. CLEAR reuses the durable generation and boot epoch.
-        await forwardLed(route, ledger, lease, body);
+        try {
+          // ISSUE binds the generation to this application-process boot before
+          // IDENTIFY can act. CLEAR reuses the durable generation and boot epoch.
+          await forwardLed(route, ledger, lease, body);
+        } catch (error) {
+          onLedError();
+          throw error;
+        }
         return;
       }
       const info = { method, url, service: serviceFor(url), body: request.postData() };

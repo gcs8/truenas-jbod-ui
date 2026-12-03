@@ -600,6 +600,54 @@ test("#1131 a sweep cannot retire a bay while its browser request can still arri
   assert.equal((await sweep()).remaining, 1, "a mismatched acknowledgement cannot release a lease");
 });
 
+test("#1583 an application refusal permits settled cleanup, not a successful action", async (t) => {
+  const { LedLedger, sweepLedger } = req("qa/ui-crawl/ledger");
+  const { installRoutes } = req("qa/ui-crawl/transport");
+  for (const [status, notSent] of [[409, true], [503, true], [503, false], [504, false]]) {
+    const dir = tmpDir("refused");
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const ledger = new LedLedger(path.join(dir, "ledger"));
+    ledger.watchdogAlive = () => true;
+    ledger.supervisor = { alive: () => true };
+    const guard = newGuard();
+    const bay = "/api/slots/5/led";
+    guard.openWrites("led", [{ method: "POST", path: bay, body_json: { action: "IDENTIFY" } }]);
+    const stats = { writes: [], routeErrors: [], blocked: [] };
+    let send;
+    let stopped = 0;
+    await installRoutes({ route: async (_, fn) => { send = fn; } }, { guard, origins: { ui: ORIGIN }, ledger, stats, onLedError: () => stopped++ });
+    await send({ request: () => ({ method: () => "POST", url: () => ORIGIN + bay, postData: () => '{"action":"IDENTIFY"}' }),
+      fetch: async () => ({ ok: () => false, status: () => status, headers: () => notSent ? { "x-led-dispatch": "not-started" } : {}, dispose: async () => {} }),
+      abort: async () => {}, fulfill: async () => {} });
+    assert.equal(stats.routeErrors.length, 1);
+    assert.equal(stopped, 1, "the failed press stops the crawl before another state");
+    let reads = 0;
+    const options = { settleMs: 1, fetchImpl: async (_, opts) => {
+      if (opts.method === "POST") {
+        const payload = JSON.parse(opts.body);
+        return Response.json({ identify_active: false, lease_generation: payload.lease_generation });
+      }
+      reads++;
+      return Response.json({ slots: [{ slot: 5, identify_active: false }] });
+    } };
+    const id = ledger.entries()[0].requestId;
+    const { parseArgs } = req("scripts/ui_crawl");
+    const args = ["--out", dir, "--led-ledger", ledger.file, "--quiesced-led-request", id];
+    assert.throws(() => parseArgs(args), /requires --led-sweep/);
+    assert.equal(parseArgs([...args, "--led-sweep"]).quiescedRequest, id);
+    assert.equal((await sweepLedger(ledger, options)).ok, notSent, `HTTP ${status}, not-started=${notSent}`);
+    if (notSent) assert.equal(reads, 2);
+    else {
+      assert.equal((await sweepLedger(ledger, { ...options, quiescedRequest: id })).ok, false, "owner still alive");
+      ledger.update({ requestId: id }, { ownerPid: 2147483647 });
+      assert.equal((await sweepLedger(ledger, { ...options, quiescedRequest: "different-generation" })).ok, false);
+      reads = 0;
+      assert.equal((await sweepLedger(ledger, { ...options, quiescedRequest: id })).ok, true, "operator confirmed quiescence of this generation");
+      assert.equal(reads, 2);
+    }
+  }
+});
+
 test("#1117 the startup sweep also clears an expired lease left by a dead owner", async () => {
   const appliance = await fakeAppliance();
   const { LedLedger, sweepLedger } = req("qa/ui-crawl/ledger");
