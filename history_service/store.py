@@ -34,7 +34,7 @@ from history_service.metric_observations import (
     has_observation_column,
     prepare_observation_write,
     require_valid_metric_observations,
-    valid_metric_observations,
+    update_metric_observations,
 )
 from history_service.segment_catalog import (
     MIGRATION_PENDING_MARKER,
@@ -3413,29 +3413,7 @@ class HistoryStore:
                 ],
             )
             if observation_updates:
-                connection.create_function(
-                    "history_metric_observations_valid",
-                    1,
-                    lambda encoded: int(valid_metric_observations(encoded)),
-                    deterministic=True,
-                )
-                connection.executemany(
-                    """
-                    UPDATE slot_state_current
-                    SET metric_observations_json = json_patch(
-                        CASE
-                            WHEN NOT json_valid(metric_observations_json)
-                            THEN '{}'
-                            WHEN history_metric_observations_valid(metric_observations_json)
-                            THEN metric_observations_json
-                            ELSE '{}'
-                        END,
-                        ?
-                    )
-                    WHERE system_id = ? AND enclosure_key = ? AND slot = ?
-                    """,
-                    observation_updates,
-                )
+                update_metric_observations(connection, observation_updates)
 
         self._execute_write(apply)
 

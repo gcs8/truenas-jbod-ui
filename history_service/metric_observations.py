@@ -178,6 +178,36 @@ def prepare_observation_write(connection: sqlite3.Connection) -> None:
     """)
 
 
+def update_metric_observations(
+    connection: sqlite3.Connection,
+    updates: list[tuple[str, str, str, int]],
+) -> None:
+    """Patch observation rows, replacing any corrupt stored base object first."""
+    connection.create_function(
+        "history_metric_observations_valid",
+        1,
+        lambda encoded: int(valid_metric_observations(encoded)),
+        deterministic=True,
+    )
+    connection.executemany(
+        """
+        UPDATE slot_state_current
+        SET metric_observations_json = json_patch(
+            CASE
+                WHEN NOT json_valid(metric_observations_json)
+                THEN '{}'
+                WHEN history_metric_observations_valid(metric_observations_json)
+                THEN metric_observations_json
+                ELSE '{}'
+            END,
+            ?
+        )
+        WHERE system_id = ? AND enclosure_key = ? AND slot = ?
+        """,
+        updates,
+    )
+
+
 def valid_lifetime(value: Any) -> bool:
     return (isinstance(value, (int, float)) and not isinstance(value, bool)
             and 0 <= value <= MAX_POWER_ON_HOURS and (not isinstance(value, float) or value.is_integer()))
