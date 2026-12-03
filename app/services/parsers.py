@@ -3332,8 +3332,29 @@ def extract_enclosure_slot_candidates(
     return {slot: payload for slot, (_, payload) in scored.items()}, selected_meta
 
 
+class _ZpoolMemberClaims:
+    def __init__(self) -> None:
+        self._owners: AliasClaims[None] = AliasClaims()
+        self._members: dict[str, ZpoolMember] = {}
+
+    def add(self, member: ZpoolMember, disk: str, *aliases: str | None) -> None:
+        # Use the exact leaf, not its broader lookup aliases, as the owner.
+        owner = (member.pool_name, disk.removeprefix("/dev/"))
+        for alias in aliases:
+            for key in normalize_lookup_keys(alias):
+                self._owners.add(key, owner, None)
+                # ZFS also lists an active spare beneath its replacement vdev.
+                # Prefer the spares listing only if ownership proves unique.
+                previous = self._members.get(key)
+                if previous is None or previous.vdev_class != "spare" or member.vdev_class == "spare":
+                    self._members[key] = member
+
+    def unique(self) -> dict[str, ZpoolMember]:
+        return {key: self._members[key] for key in self._owners.unique()}
+
+
 def parse_zpool_status(output: str) -> dict[str, ZpoolMember]:
-    members: AliasClaims[ZpoolMember] = AliasClaims()
+    members = _ZpoolMemberClaims()
     current_pool: str | None = None
     current_class = "data"
     in_config = False
@@ -3415,8 +3436,7 @@ def parse_zpool_status(output: str) -> dict[str, ZpoolMember]:
             raw_name=name,
             raw_path=name if name.startswith("/dev/") else None,
         )
-        for key in normalize_lookup_keys(name):
-            members.add(key, id(member), member)
+        members.add(member, name, name)
 
     return members.unique()
 
@@ -3452,7 +3472,7 @@ def parse_pool_query_topology(pools: list[dict[str, Any]]) -> dict[str, ZpoolMem
     and calibration much more informative on systems where `enclosure.query` is empty.
     """
 
-    members: AliasClaims[ZpoolMember] = AliasClaims()
+    members = _ZpoolMemberClaims()
     class_names = {
         "data": "data",
         "cache": "cache",
@@ -3495,9 +3515,8 @@ def parse_pool_query_topology(pools: list[dict[str, Any]]) -> dict[str, ZpoolMem
                 raw_name=str(path or device or disk or guid or ""),
                 raw_path=path,
             )
-            for candidate in (path, device, disk, str(guid) if guid is not None else None):
-                for key in normalize_lookup_keys(candidate):
-                    members.add(key, id(member), member)
+            guid_key = str(guid) if guid is not None else None
+            members.add(member, disk or device or path or guid_key or "", path, device, disk, guid_key)
             return
 
         for child in children:

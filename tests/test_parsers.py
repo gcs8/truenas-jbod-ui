@@ -224,6 +224,50 @@ scbus13 on mpr1 bus 0:
             self.assertEqual({k: api[k].pool_name for k in ("da8", "da9")}, {"da8": "first", "da9": "second"})
             self.assertNotIn("da0", parse_zpool_status("\n".join(blocks[::step])))
 
+    def test_zpool_status_keeps_resilvering_spare_membership(self) -> None:
+        active = """pool: tank
+config:
+  tank DEGRADED
+    mirror-0 DEGRADED
+      da2 ONLINE
+      spare-1 DEGRADED
+        da3 FAULTED
+        /dev/da9 ONLINE 0 0 0 (resilvering)
+"""
+        member = parse_zpool_status(active)["da9"]
+        self.assertEqual(member.topology_label, "tank > mirror-0 > spare-1 > data")
+        members = parse_zpool_status(active + "  spares\n    da9 INUSE currently in use\n")
+        self.assertIn("da9", members)
+        self.assertEqual(members["da9"].topology_label, "tank > spares > spare")
+        self.assertEqual(members["da9"].health, "INUSE")
+        self.assertEqual(members["da3"].health, "FAULTED")
+
+    def test_pool_query_keeps_inuse_spare_membership_in_either_order(self) -> None:
+        data = [{"type": "SPARE", "name": "spare-1", "children": [
+            {"type": "DISK", "disk": "da3", "status": "FAULTED"},
+            {"type": "DISK", "disk": "da9", "path": "/dev/gptid/spare-a", "status": "ONLINE"},
+        ]}]
+        spares = [{"type": "DISK", "disk": "da9", "path": "/dev/da9", "status": "INUSE"}]
+        for topology in ({"data": data, "spares": spares}, {"spares": spares, "data": data}):
+            with self.subTest(order=list(topology)):
+                members = parse_pool_query_topology([{"name": "tank", "topology": topology}])
+                self.assertIn("da9", members)
+                self.assertEqual(members["da9"].topology_label, "tank > spares > spare")
+                self.assertEqual(members["da9"].health, "INUSE")
+                # Only the active vdev reported this path. Keep its own evidence.
+                self.assertEqual(members["gptid/spare-a"].topology_label, "tank > spare-1 > data")
+                self.assertEqual(members["da3"].topology_label, "tank > spare-1 > data")
+
+    def test_disputed_spare_alias_does_not_win_over_another_disk(self) -> None:
+        data = [{"type": "DISK", "disk": "da8", "path": "/dev/gptid/shared"}]
+        spares = [{"type": "DISK", "disk": "da9", "path": "/dev/gptid/shared", "status": "INUSE"}]
+        for topology in ({"data": data, "spares": spares}, {"spares": spares, "data": data}):
+            with self.subTest(order=list(topology)):
+                members = parse_pool_query_topology([{"name": "tank", "topology": topology}])
+                self.assertNotIn("gptid/shared", members)
+                self.assertEqual(members["da8"].vdev_class, "data")
+                self.assertEqual(members["da9"].vdev_class, "spare")
+
     def test_parse_pool_query_topology_groups_spares_by_pool(self) -> None:
         parsed = parse_pool_query_topology(
             [
