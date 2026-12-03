@@ -8,6 +8,7 @@ import logging
 import re
 import shlex
 import socket
+import sys
 import threading
 import time
 import traceback
@@ -20,6 +21,7 @@ from pathlib import Path
 from types import TracebackType
 
 import paramiko
+from paramiko.transport import Transport
 
 from app.config import SSHConfig
 from app.log_limiter import RepeatedLogLimiter
@@ -260,6 +262,25 @@ def _raised_in(exc: BaseException, frames: frozenset[tuple[str, str]]) -> bool:
             return True
         traceback_entry = traceback_entry.tb_next
     return False
+
+
+_BANNER_READ_FRAMES = frozenset({("paramiko.transport", "_check_banner")})
+
+
+class _ProbeTransport(Transport):
+    def _log(self, level: int, msg: str | list[str], *args: object) -> None:
+        # Transport.run logs the summary and formatted traceback separately,
+        # while handling the exception and before waking the connect caller.
+        # That caller already logs one warning for this failed probe batch.
+        if level == logging.ERROR:
+            exc = sys.exc_info()[1]
+            if (
+                isinstance(exc, paramiko.SSHException)
+                and isinstance(exc.__context__, (TimeoutError, EOFError))
+                and _raised_in(exc, _BANNER_READ_FRAMES)
+            ):
+                return
+        super()._log(level, msg, *args)
 
 
 def _socket_error_reason(error_number: int | None) -> str:
@@ -1193,6 +1214,7 @@ class SSHProbe:
             "timeout": self.config.timeout_seconds + 1,
             "banner_timeout": self.config.timeout_seconds,
             "auth_timeout": self.config.timeout_seconds,
+            "transport_factory": _ProbeTransport,
         }
 
         try:

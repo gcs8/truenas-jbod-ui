@@ -233,6 +233,7 @@ class SSHProbeTests(unittest.TestCase):
             timeout=16,
             banner_timeout=15,
             auth_timeout=15,
+            transport_factory=ssh_probe._ProbeTransport,
         )
 
     @patch("app.services.ssh_probe.paramiko.SSHClient")
@@ -321,6 +322,7 @@ class SSHProbeTests(unittest.TestCase):
             timeout=16,
             banner_timeout=15,
             auth_timeout=15,
+            transport_factory=ssh_probe._ProbeTransport,
         )
 
     @patch("app.services.ssh_probe.paramiko.SSHClient")
