@@ -918,7 +918,7 @@ sys.argv = sys.argv[:3]
         guide = " ".join(
             (ROOT / "wiki" / "Architecture-and-Services.md").read_text(encoding="utf-8").split()
         )
-        self.assertIn("**Backup scheduler: current-source checkout only.**", guide)
+        self.assertIn("The v0.24.0 Compose file includes the backup scheduler.", guide)
         self.assertIn("`-f docker-compose.yml`", guide)
         self.assertIn("an image-only update cannot add one", guide)
 
