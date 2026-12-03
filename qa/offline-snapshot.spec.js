@@ -1041,7 +1041,6 @@ test("offline bay with its locate light on blinks its LED dot and says so", asyn
     const style = getComputedStyle(led);
     return {
       classes: tile.className,
-      label: tile.getAttribute("aria-label"),
       chip: getComputedStyle(tile, "::after").content,
       display: style.display,
       background: style.backgroundColor,
@@ -1056,7 +1055,7 @@ test("offline bay with its locate light on blinks its LED dot and says so", asyn
   const blinking = await readDot();
   expect(blinking.classes).toContain("state-identify");
   expect(blinking.classes).toContain("peer-dimmed");
-  expect(blinking.label).toContain("Locate light on");
+  await expect(page.locator('#slot-grid .slot-tile[data-slot="1"]')).toHaveAccessibleDescription(/Locate light on/);
   expect(blinking.chip).toBe('"◎"');
   expect(blinking.display).not.toBe("none");
   expect(blinking.background).toBe("rgb(215, 182, 43)");
