@@ -81,6 +81,8 @@ def _tree_snapshot(root: Path) -> dict[str, tuple[str, str | None]]:
         metadata = os.lstat(path)
         if stat.S_ISREG(metadata.st_mode):
             entry = ("file", hashlib.sha256(path.read_bytes()).hexdigest())
+        elif stat.S_ISLNK(metadata.st_mode):
+            entry = ("link", os.readlink(path))
         elif stat.S_ISDIR(metadata.st_mode):
             entry = ("directory", None)
         else:
@@ -352,10 +354,6 @@ class InterruptedRestoreRecoveryTests(unittest.TestCase):
                     # deleting it can leave it behind. That predates #1196 and
                     # does not mix generations.
                     continue
-                # A crash inside authenticated removal can also leave a private
-                # ".segmented-restore-retired-*" quarantine holding an already
-                # retired copy. That predates #1196 and does not mix
-                # generations, so it is not asserted here.
                 if (
                     ".previous-" in path.name
                     or ".restore-" in path.name
@@ -363,6 +361,11 @@ class InterruptedRestoreRecoveryTests(unittest.TestCase):
                 ):
                     leftovers.append(str(path.relative_to(target.root)))
         return sorted(leftovers)
+
+    @staticmethod
+    def _remainders(target: _Deployment) -> list[str]:
+        return sorted(str(path) for folder in (target.hot.parent, target.mapping.parent, target.runtime.parent)
+                      for path in folder.glob(".segmented-restore-retired-*"))
 
     @staticmethod
     def _config_path(target: _Deployment) -> str:
@@ -476,6 +479,7 @@ class InterruptedRestoreRecoveryTests(unittest.TestCase):
         label: str,
         history_transaction_id: str | None = None,
     ) -> str:
+        self.assertCountEqual(result.get("retired_remainders", []), self._remainders(target), label)
         config_side = self._config_generation(target)
         history_side = self._history_generation(target)
         self.assertEqual(
@@ -547,6 +551,303 @@ class InterruptedRestoreRecoveryTests(unittest.TestCase):
                         protected_bytes,
                     )
 
+    def _crash_committed(self, target: _Deployment) -> None:
+        self.assertEqual(self._import_in_child(target, lambda: [
+            patch.object(_ImportActivationTransaction, "_finalize_commit", self._hard_exit)
+        ]), CRASH_EXIT)
+
+    @unittest.skipUnless(hasattr(os, "fork"), "needs fork to model process loss")
+    def test_reclaim_only_recorded_retired_copies_and_name_the_rest(self) -> None:
+        target = self._target()
+        self._crash_committed(target)
+        journal, _ = read_activation_journal(activation_pending_path(target.hot))
+        parked = self._parked_history(target, journal["transaction_id"])
+        prefix = ".segmented-restore-retired-"
+
+        def retire(path: Path, tag: str) -> Path:
+            wrapper = path.parent / (prefix + tag)
+            wrapper.mkdir(mode=0o700)
+            path.rename(wrapper / path.name)
+            return wrapper
+
+        # Interrupt removal at different depths. All surviving entries must
+        # match the original records, not just the apparent transaction name.
+        hot = retire(parked["hot"], "hot")
+        segments = retire(parked["segments"], "segments")
+        (segments / parked["segments"].name / "catalog.json").unlink()
+        prior_tls = target.tls.with_name(f".tls.previous-{journal['transaction_id']}")
+        tls = retire(prior_tls, "tls")
+        (tls / prior_tls.name / PRIOR_TLS[0]).unlink()
+        unrelated = target.root / "unrelated"
+        unrelated.mkdir()
+        (unrelated / "keep").write_bytes(b"untouched")
+        before_unrelated = _tree_snapshot(unrelated)
+        reports = []
+        for tag in ("empty", "link", "copy", "extra", "public", "other-transaction", "leaf-link"):
+            wrapper = target.hot.parent / (prefix + tag)
+            reports.append(str(wrapper))
+            if tag == "link":
+                wrapper.symlink_to(unrelated, target_is_directory=True)
+                continue
+            wrapper.mkdir(mode=0o700)
+            child = wrapper / parked["hot"].name
+            if tag == "copy":
+                shutil.copy2(hot / child.name, child)
+            elif tag == "leaf-link":
+                child.symlink_to(unrelated / "keep")
+            elif tag == "public":
+                wrapper.chmod(0o755)
+            elif tag == "other-transaction":
+                (wrapper / ".history.db.previous-other").write_bytes(b"keep")
+            elif tag == "extra":
+                (wrapper / "extra").write_bytes(b"keep")
+                (wrapper / child.name).write_bytes(b"keep")
+        # An authentic retired tree with one foreign child is ambiguous in
+        # its entirety. Do not remove even its other, matching entries.
+        extra = segments / parked["segments"].name / "unrecorded"
+        extra.write_bytes(b"not retired")
+        before = _tree_snapshot(target.root)
+        dry = self._recover(target, apply=False)
+        self.assertEqual(_tree_snapshot(target.root), before)
+        self.assertCountEqual(dry.get("retired_remainders", []), [*reports, str(segments)])
+        first = self._recover(target)
+        self.assertCountEqual(first["retired_remainders"], dry["retired_remainders"])
+        self.assertIn("manually", first["manual_step"])
+        self.assertFalse(hot.exists())
+        self.assertFalse(tls.exists())
+        after = _tree_snapshot(target.root)
+        for path in [*map(Path, reports), segments]:
+            key = str(path.relative_to(target.root))
+            def entries(tree):
+                return {k: v for k, v in tree.items() if k == key or k.startswith(key + "/")}
+            self.assertEqual(entries(after), entries(before))
+        self.assertEqual(_tree_snapshot(unrelated), before_unrelated)
+        self.assertEqual(self._history_generation(target), "candidate")
+        self.assertEqual(self._config_generation(target), "candidate")
+        # After the records are removed there is no authority to delete any
+        # more copies. The manual step must survive a fresh command invocation.
+        before = _tree_snapshot(target.root)
+        code, retry, _ = self._recover_with_command(target, apply=True)
+        self.assertEqual(code, INCOMPLETE_EXIT)
+        self.assertCountEqual(retry["retired_remainders"], first["retired_remainders"])
+        self.assertEqual(_tree_snapshot(target.root), before)
+
+    @unittest.skipUnless(hasattr(os, "fork"), "needs fork to model process loss")
+    def test_partial_retired_segment_tree_is_reclaimed(self) -> None:
+        target = self._target()
+        self._crash_committed(target)
+        journal, _ = read_activation_journal(activation_pending_path(target.hot))
+        tree = self._parked_history(target, journal["transaction_id"])["segments"]
+        wrapper = tree.parent / ".segmented-restore-retired-test"
+        wrapper.mkdir(mode=0o700)
+        tree.rename(wrapper / tree.name)
+        (wrapper / tree.name / "catalog.json").unlink()
+        self.assertTrue(list((wrapper / tree.name).iterdir()))
+        # Even the right child and inodes do not authorize a non-private
+        # wrapper or a file whose bytes changed in place.
+        wrapper.chmod(0o755)
+        self.assertEqual(self._recover(target, apply=False)["retired_remainders"], [str(wrapper)])
+        wrapper.chmod(0o700)
+        remaining = next(path for path in (wrapper / tree.name).rglob("*") if path.is_file())
+        original = remaining.read_bytes()
+        remaining.write_bytes(b"changed" + original[7:])
+        self.assertEqual(self._recover(target, apply=False)["retired_remainders"], [str(wrapper)])
+        remaining.write_bytes(original)
+        result = self._recover(target)
+        self.assertEqual(result["recovery_state"], "candidate-finalized")
+        self.assertFalse(wrapper.exists())
+        self.assertEqual(self._history_generation(target), "candidate")
+
+    @unittest.skipUnless(hasattr(os, "fork"), "needs fork to model process loss")
+    def test_retired_staged_history_needs_independent_transaction_records(self) -> None:
+        for with_seals in (True, False):
+            with self.subTest(with_seals=with_seals):
+                target = self._target(f"staged-{with_seals}")
+                marker = self._crash_before_history(target)
+                journal, _ = read_activation_journal(marker)
+                staged = target.hot.parent / journal["hot"]["staged_name"]
+                wrapper = staged.parent / ".segmented-restore-retired-stage"
+                wrapper.mkdir(mode=0o700)
+                child = staged.rename(wrapper / staged.name)
+                if not with_seals:
+                    # Simulate an older history-only journal with no independent
+                    # config mount. Even a matching child must only be reported.
+                    self._edit_journal(target, "version 1", decision="pending")
+                image_config = target.root / "image" / "config"
+                image_config.mkdir(parents=True)
+                env = {} if with_seals else {"APP_CONFIG_PATH": str(image_config / "config.yaml")}
+                before = _tree_snapshot(target.root)
+                dry = self._recover(target, apply=False, environment=env)
+                self.assertEqual(_tree_snapshot(target.root), before)
+                expected = [] if with_seals else [str(wrapper)]
+                self.assertEqual(dry.get("retired_remainders", []), expected)
+                result = self._recover(target, environment=env)
+                self.assertEqual(result["recovery_state"], "prior-generation-restored")
+                self.assertEqual(result.get("retired_remainders", []), expected)
+                self.assertEqual(wrapper.exists(), not with_seals)
+                if with_seals:
+                    self.assertEqual(self._config_generation(target), "prior")
+                else:
+                    self.assertTrue(file_matches(child, journal["hot"]["candidate"]))
+                self.assertEqual(self._history_generation(target), "prior")
+
+    def _assert_boundary_outcome(self, target: _Deployment, expected: str | None = None) -> None:
+        before = _tree_snapshot(target.root)
+        try:
+            dry = self._recover(target, apply=False)
+        except ValueError as exc:
+            # With no records yet (or none left), the ordinary no-pending
+            # answer is safe only if both live generations actually agree.
+            self.assertEqual(str(exc), "Segment rotation recovery is not pending.")
+            self.assertFalse(activation_pending_path(target.hot).exists())
+            side = self._config_generation(target)
+            self.assertIn(side, ("prior", "candidate"))
+            self.assertEqual(side, self._history_generation(target))
+            if expected:
+                self.assertEqual(side, expected)
+            self.assertEqual(_tree_snapshot(target.root), before)
+            with self.assertRaisesRegex(ValueError, "recovery is not pending"):
+                self._recover(target, apply=True)
+            self.assertEqual(_tree_snapshot(target.root), before)
+            return
+        self.assertEqual(_tree_snapshot(target.root), before)
+        result = self._recover(target, apply=True)
+        if dry["recovery_state"] == INCOMPLETE_STATE:
+            self.assertEqual(result["recovery_state"], INCOMPLETE_STATE)
+            self.assertTrue(result.get("folders") or result.get("retired_remainders")
+                            or result.get("journal"), result)
+            self.assertEqual(_tree_snapshot(target.root), before)
+            return
+        side = {"candidate-finalized": "candidate", "prior-generation-restored": "prior"}[
+            result["recovery_state"]
+        ]
+        self.assertEqual(self._history_generation(target), side)
+        self.assertEqual(self._config_generation(target), side)
+        if expected:
+            self.assertEqual(side, expected)
+
+    @unittest.skipUnless(hasattr(os, "fork"), "needs fork to model process loss")
+    def test_create_and_unsynced_first_write_boundaries(self) -> None:
+        # Only target-volume creates count (not temporary archive extraction).
+        # At each first write replay either none or a prefix of the unsynced
+        # bytes. This models write loss; it is not a disk power-loss test.
+        for event in ("create", "empty-write", "torn-write"):
+            seen: set[str] = set()
+            for index in range(1, 120):
+                target = self._target(f"{event}-{index}")
+                observed = Path(self._directory.name) / "fault-kind"
+
+                def install() -> list[Any]:
+                    raw_open, mkdir, raw_write, copy = os.open, os.mkdir, os.write, shutil.copyfileobj
+                    files: dict[int, Path] = {}
+                    count = 0
+
+                    def hit(path: Path, *, fd: int | None = None, folder: bool = False) -> None:
+                        nonlocal count
+                        count += 1
+                        if count != index:
+                            return
+                        if fd is not None:
+                            size = os.fstat(fd).st_size
+                            assert size > 1
+                            os.ftruncate(fd, 0 if event == "empty-write" else size // 2)
+                        kind = ("folder" if folder else "journal" if path == activation_pending_path(target.hot)
+                                else "seal" if "import-seal" in path.name else "stage")
+                        observed.write_text(kind)
+                        os._exit(CRASH_EXIT)
+
+                    def opened(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+                        fd = raw_open(path, flags, *args, **kwargs)
+                        files.pop(fd, None)
+                        if flags & os.O_CREAT and Path(path).is_relative_to(target.root):
+                            files[fd] = Path(path)
+                            if event == "create":
+                                hit(Path(path))
+                        return fd
+
+                    def created(path: Any, *args: Any, **kwargs: Any) -> None:
+                        mkdir(path, *args, **kwargs)
+                        if event == "create" and Path(path).is_relative_to(target.root):
+                            hit(Path(path), folder=True)
+
+                    def wrote(fd: int, data: Any) -> int:
+                        size = raw_write(fd, data)
+                        if event != "create" and (path := files.pop(fd, None)) is not None:
+                            hit(path, fd=fd)
+                        return size
+
+                    def copied(src: Any, dest: Any, *args: Any, **kwargs: Any) -> None:
+                        if event != "create" and hasattr(dest, "fileno"):
+                            try:
+                                fd = dest.fileno()
+                            except OSError:
+                                fd = -1
+                            if (path := files.pop(fd, None)) is not None:
+                                # Replay the first buffered write before the real file fsync.
+                                chunk = src.read(64 * 1024)
+                                dest.write(chunk)
+                                dest.flush()
+                                hit(path, fd=fd)
+                        copy(src, dest, *args, **kwargs)
+
+                    return [patch("os.open", opened), patch("os.mkdir", created),
+                            patch("os.write", wrote), patch("shutil.copyfileobj", copied)]
+
+                status = self._import_in_child(target, install)
+                if status == FINISHED_EXIT:
+                    break
+                self.assertEqual(status, CRASH_EXIT, (event, index))
+                seen.add(observed.read_text())
+                with self.subTest(event=event, index=index, kind=observed.read_text()):
+                    self._assert_boundary_outcome(target)
+            else:
+                self.fail("the import never finished")
+            self.assertEqual(seen, {"stage", "journal", "seal"} | ({"folder"} if event == "create" else set()))
+
+    @unittest.skipUnless(hasattr(os, "fork"), "needs fork to model process loss")
+    def test_committed_recovery_after_each_mutation_and_sync(self) -> None:
+        observed = Path(self._directory.name) / "mutation"
+        seen = set()
+        operations = ("mkdir", "chmod", "replace", "unlink", "rmdir", "fsync")
+        for index in range(1, 180):
+            target = self._target(f"commit-{index}")
+            self._crash_committed(target)
+            pid = os.fork()
+            if pid == 0:
+                code = UNEXPECTED_EXIT
+                count = 0
+                def wrap(op: str) -> Callable[..., Any]:
+                    original = getattr(os, op)
+                    def call(*args: Any, **kwargs: Any) -> Any:
+                        nonlocal count
+                        result = original(*args, **kwargs)
+                        count += 1
+                        if count == index:
+                            observed.write_text(op)
+                            os._exit(CRASH_EXIT)
+                        return result
+                    return call
+                try:
+                    with contextlib.ExitStack() as stack:
+                        for op in operations:
+                            stack.enter_context(patch.object(os, op, wrap(op)))
+                        result = self._recover(target)
+                        if result["recovery_state"] == "candidate-finalized":
+                            code = FINISHED_EXIT
+                finally:
+                    os._exit(code)
+            _, status = os.waitpid(pid, 0)
+            code = os.waitstatus_to_exitcode(status)
+            if code == FINISHED_EXIT:
+                break
+            self.assertEqual(code, CRASH_EXIT)
+            seen.add(observed.read_text())
+            with self.subTest(index=index, operation=observed.read_text()):
+                self._assert_boundary_outcome(target, "candidate")
+        else:
+            self.fail("committed recovery never finished")
+        self.assertEqual(seen, set(operations))
+
     # Crash matrix -----------------------------------------------------------
 
     @unittest.skipUnless(hasattr(os, "fork"), "needs fork to model process loss")
@@ -616,7 +917,7 @@ class InterruptedRestoreRecoveryTests(unittest.TestCase):
                     self.assertEqual(self._history_generation(target), "candidate")
                     before = _tree_snapshot(target.root)
                     exit_code, receipt, stderr = self._recover_with_command(target, apply=True)
-                    if self._record_folders(target):
+                    if self._record_folders(target) or self._remainders(target):
                         self.assertEqual(
                             (exit_code, (receipt or {}).get("recovery_state")),
                             (INCOMPLETE_EXIT, INCOMPLETE_STATE),
@@ -2570,7 +2871,7 @@ class InterruptedRestoreRecoveryTests(unittest.TestCase):
                 self.assertEqual(self._config_generation(target), "prior")
                 self.assertEqual(self._history_generation(target), "prior")
                 code, receipt, stderr = self._recover_with_command(target, apply=True)
-                if self._record_folders(target):
+                if self._record_folders(target) or self._remainders(target):
                     self.assertEqual(
                         (code, receipt["recovery_state"]), (INCOMPLETE_EXIT, INCOMPLETE_STATE)
                     )

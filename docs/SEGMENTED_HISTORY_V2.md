@@ -829,8 +829,19 @@ folder recovery lists while it holds the history lock (these settings folders,
 the history folder and the segments folder) is listed with a bound of 1,000,000
 entries and 1,000 names that match what recovery looks for; past either bound
 recovery changes nothing and returns `recovery-scan-limit-reached` with the
-folder's role and the counts. A receipt or refusal names at most ten files or
-folders, each as printable ASCII or as `<name not shown>`, and gives the total.
+folder's role and the counts. Lists of unsettled configuration folders and
+unreferenced segment temporaries show at most ten printable names and give the total.
+
+Recovery also checks private retirement folders. With the configuration record
+and journal present, it removes only a discarded staged or prior copy whose
+remaining files and directories still match that transaction's records. Missing
+descendants are expected after an interrupted deletion. An empty retirement
+folder, an unexpected child, changed bytes or an unproven identity is not enough
+to authorize deletion. Compare every name under `retired_remainders` with the
+restore records and a verified backup before manually removing anything. A
+successful generation receipt can carry this list. Without the records, recovery
+names the remainders but changes nothing. An empty or torn activation journal
+also gets an incomplete receipt; keep the journal and verify both generations.
 The recovery command prints both receipts and exits with status 3; it exits 0
 for every other receipt and 1 for a refusal, and it runs its SQLite
 temporary-file maintenance only after a recovery that completed with `--apply`.

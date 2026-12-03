@@ -157,7 +157,7 @@ class RecoveryScanLimitReached(ValueError):
 
 
 def scan_folder(
-    folder: str | os.PathLike[str],
+    folder: int | str | os.PathLike[str],
     *,
     role: str,
     matches: Callable[[str], bool],

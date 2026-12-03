@@ -10,6 +10,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 
+from history_service import restore_remainders
 from history_service.segment_catalog import (
     PublicationLink,
     hash_descriptor,
@@ -49,6 +50,10 @@ RESTORE_PHASES = frozenset(
 _TRANSACTION_ID = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _IMPORT_SEAL_NAME = re.compile(r"\.truenas-jbod-ui-import-seal-[A-Za-z0-9_-]{1,64}\Z")
+
+
+class UnreadableRestoreJSON(ValueError):
+    """The private file was read but did not contain complete JSON."""
 
 
 class SegmentedRestoreRecoveryRefused(ValueError):
@@ -313,7 +318,7 @@ def _read_private_json(
     try:
         payload = json.loads(content, object_pairs_hook=_reject_duplicate_json_keys)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValueError(invalid) from exc
+        raise UnreadableRestoreJSON(invalid) from exc
     return payload, {
         "kind": "file",
         "sha256": hashlib.sha256(content).hexdigest(),
@@ -410,7 +415,9 @@ def import_seal_path(folder: Path, transaction_id: str) -> Path:
     return folder / f".truenas-jbod-ui-import-seal-{transaction_id}"
 
 
-def find_import_seals(folders: Iterable[Path]) -> list[dict[str, Any]]:
+def find_import_seals(
+    folders: Iterable[Path], *, retired: list[Path] | None = None,
+) -> list[dict[str, Any]]:
     """Name the restore folder records present in ``folders``, opening none.
 
     ``folders`` must come from the application's own settings, never from the
@@ -425,7 +432,8 @@ def find_import_seals(folders: Iterable[Path]) -> list[dict[str, Any]]:
             names = scan_folder(
                 folder,
                 role="configuration folder",
-                matches=lambda name: _IMPORT_SEAL_NAME.fullmatch(name) is not None,
+                matches=lambda name: (_IMPORT_SEAL_NAME.fullmatch(name) is not None
+                                      or (retired is not None and name.startswith(restore_remainders.PREFIX))),
             )
         except (FileNotFoundError, NotADirectoryError):
             continue
@@ -433,6 +441,9 @@ def find_import_seals(folders: Iterable[Path]) -> list[dict[str, Any]]:
             found.append({"folder": str(folder), "device": None, "inode": None, "unreadable": True})
             continue
         for name in names:
+            if retired is not None and name.startswith(restore_remainders.PREFIX):
+                retired.append(Path(folder) / name)
+                continue
             try:
                 metadata = os.stat(Path(folder) / name, follow_symlinks=False)
             except FileNotFoundError:
@@ -617,7 +628,7 @@ def _retire_authenticated(
     authenticate: Callable[[Path], bool],
     label: str,
 ) -> None:
-    quarantine = Path(tempfile.mkdtemp(prefix=".segmented-restore-retired-", dir=path.parent))
+    quarantine = Path(tempfile.mkdtemp(prefix=restore_remainders.PREFIX, dir=path.parent))
     os.chmod(quarantine, 0o700)
     moved = quarantine / path.name
     try:
@@ -905,7 +916,9 @@ def _unsealed() -> SegmentedRestoreRecoveryRefused:
     )
 
 
-def _load_folder_record(folder: Path, transaction_id: str) -> dict[str, Any]:
+def _load_folder_record(
+    folder: Path, transaction_id: str, *, allow_torn_first_write: bool = False,
+) -> dict[str, Any]:
     path = import_seal_path(folder, transaction_id)
     try:
         payload, record = read_import_seal(
@@ -914,6 +927,8 @@ def _load_folder_record(folder: Path, transaction_id: str) -> dict[str, Any]:
             folder=str(folder),
         )
     except (OSError, ValueError) as exc:
+        if allow_torn_first_write and isinstance(exc, UnreadableRestoreJSON):
+            raise
         raise _unsealed() from exc
     return {"folder": str(folder), "path": path, "payload": payload, "record": record}
 
@@ -1048,7 +1063,10 @@ def _configuration_targets(
                 # The import lists a folder before writing that folder's
                 # record, and changes nothing in it until the record exists.
                 continue
-            records[identity["path"]] = _load_folder_record(folder, transaction_id)
+            # Listed before its first write, but not yet indexed or live.
+            records[identity["path"]] = _load_folder_record(
+                folder, transaction_id, allow_torn_first_write=True,
+            )
         # Every folder record must name this first folder; a record planted in
         # a folder its writer controls cannot claim the others.
         if records[identity["path"]]["payload"]["anchor"] != anchor_folder:
@@ -1188,6 +1206,7 @@ def recover_segmented_restore(
     journal_record: dict[str, Any],
     apply: bool,
     configuration_records: Sequence[dict[str, Any]] = (),
+    retired: Sequence[Path] = (),
 ) -> dict[str, Any]:
     """Recover one segmented restore journal.
 
@@ -1224,7 +1243,8 @@ def recover_segmented_restore(
     ]
     if unsettled:
         # The find authorizes nothing: it only stops a success report.
-        return configuration_recovery_incomplete(unsettled, apply=apply)
+        return {**configuration_recovery_incomplete(unsettled, apply=apply),
+                **restore_remainders.describe(list(retired))}
     if decision is not None:
         # folder_records[0] is the first folder's record.
         _require_recorded_history(
@@ -1286,6 +1306,26 @@ def recover_segmented_restore(
         finish_candidate = candidate_live
     else:
         finish_candidate = decision == "commit"
+    # A history-only journal cannot grant new deletion authority. Require the
+    # independent first-folder record from a settings-derived configuration
+    # folder. The selected side must also be available before anything is removed.
+    retired_paths = set(retired)
+    scanned = {item["folder"] for item in configuration_records}
+    for folder_record in folder_records:
+        if folder_record["folder"] not in scanned:
+            retired_paths.update(restore_remainders.discover(Path(folder_record["folder"])))
+    artifacts = {}
+    if folder_records and any(
+        item["folder"] == folder_records[0]["folder"] and not item["unreadable"]
+        and (item["device"], item["inode"]) == (
+            folder_records[0]["record"]["device"], folder_records[0]["record"]["inode"]
+        ) for item in configuration_records
+    ):
+        copy, generation = ("previous", "prior") if finish_candidate else ("staged", "candidate")
+        artifacts = {
+            paths[f"{copy}_{part}_path"]: paths[f"{generation}_{part}"] for part in ("hot", "segments")
+        }
+        artifacts.update({target[copy]: target[generation] for target in configuration_targets})
     if finish_candidate and not (candidate_live and configuration_candidate_live):
         raise SegmentedRestoreRecoveryRefused(
             "committed-generation-incomplete",
@@ -1304,8 +1344,10 @@ def recover_segmented_restore(
             reader.verify_catalog_segments()
         except ValueError as exc:
             raise ValueError("Segmented restore candidate generation integrity check failed.") from exc
+        remainder_report = restore_remainders.settle(sorted(retired_paths), artifacts, apply=apply)
         if not apply:
             return {
+                **remainder_report,
                 "apply": False,
                 "phase": journal["phase"],
                 "recovery_state": "candidate-ready-to-finalize",
@@ -1356,6 +1398,7 @@ def recover_segmented_restore(
         )
         _remove_import_seals(folder_records, journal["transaction_id"])
         return {
+            **remainder_report,
             "apply": True,
             "phase": journal["phase"],
             "recovery_state": "candidate-finalized",
@@ -1381,8 +1424,10 @@ def recover_segmented_restore(
                 "The configuration from before the interrupted restore is no longer "
                 "available, so recovery cannot return to it; every file was kept.",
             )
+    remainder_report = restore_remainders.settle(sorted(retired_paths), artifacts, apply=apply)
     if not apply:
         return {
+            **remainder_report,
             "apply": False,
             "phase": journal["phase"],
             "recovery_state": "prior-generation-ready-to-restore",
@@ -1429,6 +1474,7 @@ def recover_segmented_restore(
     )
     _remove_import_seals(folder_records, journal["transaction_id"])
     return {
+        **remainder_report,
         "apply": True,
         "phase": journal["phase"],
         "recovery_state": "prior-generation-restored",
