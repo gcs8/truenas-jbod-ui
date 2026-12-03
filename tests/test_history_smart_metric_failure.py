@@ -65,6 +65,30 @@ def _summary(temperature: int = 31) -> dict[int, dict[str, Any]]:
     }
 
 
+def _non_string_observations() -> dict[str, str]:
+    observed_at = "2026-01-01T00:00:00+00:00"
+
+    def encoded(**fields: object) -> str:
+        return json.dumps(
+            {
+                "temperature_c": {
+                    "state": "unavailable",
+                    "observed_at": observed_at,
+                    **fields,
+                }
+            }
+        )
+
+    return {
+        "state list": encoded(state=[]),
+        "state object": encoded(state={}),
+        "reason code list": encoded(reason_code=[]),
+        "reason code object": encoded(reason_code={}),
+        "observed at number": encoded(observed_at=1),
+        "observed at list": encoded(observed_at=[]),
+    }
+
+
 class SmartMetricFailureTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp_dir = Path(tempfile.mkdtemp())
@@ -139,33 +163,51 @@ class SmartMetricFailureTests(unittest.TestCase):
 
     def test_collector_repairs_corrupt_observation_json_and_keeps_recording(self) -> None:
         self._collect_summary(_summary(31))
-        before = self._metric_rows("healthy-system")
-        self._set_observations("{")
+        invalid_values = {"malformed": "{", **_non_string_observations()}
 
-        self._collect_summary(_summary(34))
+        for index, (label, encoded) in enumerate(invalid_values.items(), start=34):
+            with self.subTest(value=label):
+                before = self._metric_rows("healthy-system")
+                self._set_observations(encoded)
+
+                self._collect_summary(_summary(index))
+
+                self.assertGreater(self._metric_rows("healthy-system"), before)
+                repaired = json.loads(self._stored_observations())
+                self.assertEqual(
+                    set(repaired),
+                    {"annualized_bytes_read", "annualized_bytes_written"},
+                )
+                self.assertEqual({marker["state"] for marker in repaired.values()}, {"absent"})
+                bundle = self.store.get_slot_history_bundle(
+                    "healthy-system",
+                    "enc-a",
+                    0,
+                    metric_limits={"temperature_c": 8, "power_on_hours": 8},
+                )
+                self.assertEqual(bundle["latest_values"]["temperature_c"], index)
+                self.assertNotIn("metric_observations", bundle)
+
+    def test_collector_treats_any_validator_exception_as_invalid_sql_input(self) -> None:
+        self._collect_summary(_summary(31))
+        before = self._metric_rows("healthy-system")
+
+        with patch(
+            "history_service.metric_observations.decode_metric_observations",
+            side_effect=RuntimeError("synthetic validator failure"),
+        ):
+            self._collect_summary(_summary(34))
 
         self.assertGreater(self._metric_rows("healthy-system"), before)
-        repaired = json.loads(self._stored_observations())
-        self.assertEqual(
-            set(repaired),
-            {"annualized_bytes_read", "annualized_bytes_written"},
-        )
-        self.assertEqual({marker["state"] for marker in repaired.values()}, {"absent"})
-        bundle = self.store.get_slot_history_bundle(
-            "healthy-system",
-            "enc-a",
-            0,
-            metric_limits={"temperature_c": 8, "power_on_hours": 8},
-        )
-        self.assertEqual(bundle["latest_values"]["temperature_c"], 34)
-        self.assertNotIn("metric_observations", bundle)
 
     def test_corrupt_observation_json_is_ignored_by_slot_and_bulk_readers_once(self) -> None:
         from history_service.segment_reader import SegmentedHistoryReader
 
         self._collect_summary(_summary(31))
-        corrupt = '{"private-provider-detail"'
-        self._set_observations(corrupt)
+        corrupt_values = {
+            "malformed": '{"private-provider-detail"',
+            **_non_string_observations(),
+        }
         limits = {"temperature_c": 8, "power_on_hours": 8}
         since = isoformat_utc(utcnow() - timedelta(hours=1))
 
@@ -177,34 +219,38 @@ class SmartMetricFailureTests(unittest.TestCase):
             ),
             patch("history_service.metric_observations.logger") as observation_logger,
         ):
-            for reader in (
-                HistoryStore(str(self.temp_dir / "history.db")),
-                SegmentedHistoryReader(
-                    hot_path=self.temp_dir / "history.db",
-                    segment_paths=[],
-                ),
-            ):
-                for payload in (
-                    reader.get_slot_history_bundle(
-                        "healthy-system",
-                        "enc-a",
-                        0,
-                        metric_limits=limits,
-                    ),
-                    reader.list_scope_history(
-                        "healthy-system",
-                        "enc-a",
-                        slots=[0],
-                        metric_limits=limits,
-                        since=since,
-                    )[0],
-                ):
-                    self.assertEqual(payload["latest_values"]["temperature_c"], 31)
-                    self.assertEqual(payload["latest_values"]["power_on_hours"], 1200)
-                    self.assertNotIn("metric_observations", payload)
+            for label, corrupt in corrupt_values.items():
+                with self.subTest(value=label):
+                    self._set_observations(corrupt)
+                    for reader in (
+                        HistoryStore(str(self.temp_dir / "history.db")),
+                        SegmentedHistoryReader(
+                            hot_path=self.temp_dir / "history.db",
+                            segment_paths=[],
+                        ),
+                    ):
+                        for payload in (
+                            reader.get_slot_history_bundle(
+                                "healthy-system",
+                                "enc-a",
+                                0,
+                                metric_limits=limits,
+                            ),
+                            reader.list_scope_history(
+                                "healthy-system",
+                                "enc-a",
+                                slots=[0],
+                                metric_limits=limits,
+                                since=since,
+                            )[0],
+                        ):
+                            self.assertEqual(payload["latest_values"]["temperature_c"], 31)
+                            self.assertEqual(payload["latest_values"]["power_on_hours"], 1200)
+                            self.assertNotIn("metric_observations", payload)
 
         observation_logger.warning.assert_called_once()
-        self.assertNotIn(corrupt, str(observation_logger.warning.call_args))
+        for corrupt in corrupt_values.values():
+            self.assertNotIn(corrupt, str(observation_logger.warning.call_args))
 
     def test_latest_metric_observation_is_not_a_lifetime_sample(self) -> None:
         from history_service.segment_reader import SegmentedHistoryReader

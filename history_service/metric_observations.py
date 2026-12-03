@@ -77,7 +77,8 @@ def decode_metric_observations(encoded: Any) -> dict[str, dict[str, str]]:
         fields = frozenset(marker)
         if not _OBSERVATION_REQUIRED_FIELDS.issubset(fields) or not fields.issubset(_OBSERVATION_MARKER_FIELDS):
             raise _invalid_observations()
-        if marker.get("state") not in OBSERVATION_STATES:
+        state = marker.get("state")
+        if not isinstance(state, str) or state not in OBSERVATION_STATES:
             raise _invalid_observations()
         observed_at = marker.get("observed_at")
         if not isinstance(observed_at, str):
@@ -94,15 +95,19 @@ def decode_metric_observations(encoded: Any) -> dict[str, dict[str, str]]:
             raise _invalid_observations() from exc
         if parsed_time.tzinfo is None:
             raise _invalid_observations()
-        if "reason_code" in marker and marker.get("reason_code") not in OBSERVATION_REASON_CODES:
-            raise _invalid_observations()
+        if "reason_code" in marker:
+            reason_code = marker.get("reason_code")
+            if not isinstance(reason_code, str) or reason_code not in OBSERVATION_REASON_CODES:
+                raise _invalid_observations()
     return decoded
 
 
 def valid_metric_observations(encoded: Any) -> bool:
     try:
         decode_metric_observations(encoded)
-    except MetricObservationValidationError:
+    except Exception:
+        # SQLite user-defined functions must reduce malformed rows to false;
+        # an escaping exception becomes OperationalError and rolls back good samples.
         return False
     return True
 

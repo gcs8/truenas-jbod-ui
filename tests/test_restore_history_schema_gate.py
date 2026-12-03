@@ -26,6 +26,7 @@ from unittest import mock
 
 from app import __version__
 from history_service.config import HistorySettings
+from history_service.metric_observations import MetricObservationValidationError
 from history_service.startup import HistorySchemaVersionError
 from history_service.store import (
     CURRENT_SCHEMA_VERSION,
@@ -47,6 +48,30 @@ requires_posix_migration_lock = unittest.skipUnless(
 )
 
 FUTURE_SCHEMA_VERSION = CURRENT_SCHEMA_VERSION + 1
+
+
+def _non_string_metric_observations() -> dict[str, str]:
+    observed_at = "2026-01-01T00:00:00+00:00"
+
+    def encoded(**fields: object) -> str:
+        return json.dumps(
+            {
+                "temperature_c": {
+                    "state": "unavailable",
+                    "observed_at": observed_at,
+                    **fields,
+                }
+            }
+        )
+
+    return {
+        "state list": encoded(state=[]),
+        "state object": encoded(state={}),
+        "reason code list": encoded(reason_code=[]),
+        "reason code object": encoded(reason_code={}),
+        "observed at number": encoded(observed_at=1),
+        "observed at list": encoded(observed_at=[]),
+    }
 
 
 def _write_history_database(
@@ -437,6 +462,39 @@ class BundleRestoreSchemaGateTests(unittest.TestCase):
                     self.assertNotIn("private-provider-detail", message)
                     self.assertEqual(_tree_digest(self.state_root), before)
 
+    def test_restore_refuses_non_string_metric_observation_fields_in_both_formats(self) -> None:
+        for segmented in (False, True):
+            with self.subTest(segmented=segmented):
+                shutil.rmtree(self.state_root)
+                self.state_root.mkdir()
+                service = self._service(segmented=segmented)
+                before = _tree_digest(self.state_root)
+
+                for label, encoded in _non_string_metric_observations().items():
+                    bundle = self._bundle(
+                        CURRENT_SCHEMA_VERSION,
+                        segmented=segmented,
+                        metric_observations_json=encoded,
+                    )
+                    matching_digest = hashlib.sha256(bundle.read_bytes()).hexdigest()
+                    for operation, action in (
+                        ("preflight", lambda: service.preflight_import_bundle_file(bundle)),
+                        (
+                            "matching-digest import",
+                            lambda: service.import_bundle_from_file(
+                                bundle,
+                                preflighted_archive_sha256=matching_digest,
+                            ),
+                        ),
+                    ):
+                        with self.subTest(value=label, operation=operation):
+                            with self.assertRaisesRegex(
+                                MetricObservationValidationError,
+                                "metric observation",
+                            ):
+                                action()
+                            self.assertEqual(_tree_digest(self.state_root), before)
+
     def test_restore_accepts_bounded_known_metric_observations(self) -> None:
         observed_at = "2026-01-01T00:00:00+00:00"
         encoded = json.dumps(
@@ -518,17 +576,26 @@ class DirectRestoreBackupSchemaGateTests(unittest.TestCase):
         return source
 
     def test_restore_backup_refuses_invalid_metric_observation_json(self) -> None:
-        source = self._source(CURRENT_SCHEMA_VERSION, metric_observations_json="{")
-        before = _tree_digest(self.live_root)
+        invalid_values = {"malformed": "{", **_non_string_metric_observations()}
 
-        with self.assertRaisesRegex(ValueError, "metric observation"):
-            self.store.restore_backup(source)
+        for label, encoded in invalid_values.items():
+            source = self._source(
+                CURRENT_SCHEMA_VERSION,
+                metric_observations_json=encoded,
+            )
+            before = _tree_digest(self.live_root)
+            with self.subTest(value=label):
+                with self.assertRaisesRegex(
+                    MetricObservationValidationError,
+                    "metric observation",
+                ):
+                    self.store.restore_backup(source)
 
-        self.assertEqual(_tree_digest(self.live_root), before)
-        self.assertEqual(
-            _read_marker_and_version(self.live_path),
-            ("prior", CURRENT_SCHEMA_VERSION),
-        )
+                self.assertEqual(_tree_digest(self.live_root), before)
+                self.assertEqual(
+                    _read_marker_and_version(self.live_path),
+                    ("prior", CURRENT_SCHEMA_VERSION),
+                )
 
     def test_restore_backup_refuses_a_database_outside_the_supported_range(self) -> None:
         for user_version in (FUTURE_SCHEMA_VERSION, MIN_SUPPORTED_SCHEMA_VERSION - 1):
