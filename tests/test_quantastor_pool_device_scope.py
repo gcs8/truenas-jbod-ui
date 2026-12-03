@@ -360,6 +360,15 @@ class QuantastorPoolDeviceLookupGuards(unittest.TestCase):
         disks, pools, rows = self._two_disks(row_fields=lambda n: {"physicalDiskId": "0"})
         self._assert_own_rows(disks, pools, rows)
 
+    def test_member_row_cannot_unify_two_block_disks_with_copied_identifiers(self) -> None:
+        disks, pools, rows = self._two_disks(disk_fields=lambda n: {"serialNumber": "SER-0", "scsiId": "scsi-0"})
+        for order in (disks, list(reversed(disks))):
+            raw = _raw(disks=order, pools=pools, pool_devices=[rows[0]])
+            slots, *_ = _service()._correlate(raw, ParsedSSHData(), [], selected_enclosure_id="node-a")
+            self.assertIsNone(slots[0].device_name)
+            self.assertIsNone(slots[0].pool_name)
+            self.assertEqual(slots[0].state.value, "unknown")
+
     def test_a_blank_first_serial_alias_keeps_every_records_row(self) -> None:
         # One disk reported as raw, multipath and crypt records; the first
         # serial alias is blank and the real serial is in the second.
@@ -386,7 +395,10 @@ class QuantastorPoolDeviceLookupGuards(unittest.TestCase):
                                for record in records),
                         sorted((disk["id"], f"member-{disk['id'][-1]}") for disk in disks),
                     )
-                    self.assertEqual([bay[3:5] for bay in _bays(service, raw)],
+                    slots, *_ = service._correlate(raw, ParsedSSHData(), [], selected_enclosure_id="node-a")
+                    self.assertEqual([bay.raw_status["disk_raw"]["id"] if bay.raw_status.get("disk_raw") else None
+                                      for bay in slots], [f"{named}-0", f"{named}-1"])
+                    self.assertEqual([(bay.pool_name, bay.vdev_name) for bay in slots],
                                      [("POOL-0", "vdev-0"), ("POOL-1", "vdev-1")])
 
 
