@@ -205,6 +205,8 @@ class ParsedSSHData:
     # Each pool's ` state:` line from `zpool status`, keyed by pool name.
     zpool_pool_states: dict[str, str] = field(default_factory=dict)
     multipath_info: dict[str, "MultipathInfo"] = field(default_factory=dict)
+    gmultipath_read: bool = False
+    camcontrol_devlist_read: bool = False
     ses_slot_to_device: dict[int, str] = field(default_factory=dict)
     camcontrol_models: dict[str, str] = field(default_factory=dict)
     camcontrol_controllers: dict[str, str] = field(default_factory=dict)
@@ -2200,11 +2202,16 @@ def _extract_sg_ses_enclosure_name(output: str) -> str | None:
     )
     ignored_prefixes = ("warning:", "notice:", "error:", "sg_ses:")
 
+    in_config = primary = False
     for raw_line in output.splitlines():
         stripped = raw_line.strip()
         if not stripped:
             continue
         lowered = stripped.lower()
+        if lowered == "configuration diagnostic page:":
+            in_config = True
+            primary = False
+            continue
         if (
             lowered.startswith(stop_prefixes)
             or lowered.startswith(("element type:", "element index:", "overall descriptor:"))
@@ -2212,9 +2219,37 @@ def _extract_sg_ses_enclosure_name(output: str) -> str | None:
             or _match_sg_ses_join_element_header(stripped, require_type=False) is not None
         ):
             break
-        if lowered.startswith(ignored_prefixes):
+        if in_config:
+            if lowered.startswith("subenclosure identifier:"):
+                primary = lowered.partition(":")[2].split()[:1] == ["0"]
+            elif primary and stripped.startswith("enclosure vendor:"):
+                vendor, _, rest = stripped.removeprefix("enclosure vendor:").partition("product:")
+                product, _, revision = rest.partition("rev:")
+                if vendor.strip() and product.strip():
+                    return " ".join((vendor + " " + product + " " + revision).split())
             continue
-        candidate = normalize_text(" ".join(stripped.split()))
+        # Keep the first inquiry, but let an explicit primary descriptor win.
+        if candidate is not None or len(stripped) > 64 or lowered.startswith(ignored_prefixes):
+            continue
+        columns = re.split(r"\s{2,}", stripped)
+        if len(columns) == 1:
+            columns = stripped.split()
+            if len(columns) != 3 or not any(c.isdigit() for c in columns[-1]):
+                continue
+        if len(columns) not in (2, 3):
+            continue
+        vendor, product = columns[:2]
+        if len(vendor) > 8 or len(product) > 16 or not stripped.isascii():
+            continue
+        if not re.fullmatch(r"[\w][\w .&+-]*", vendor) or not any(c.isalpha() for c in vendor):
+            continue
+        if len(columns) == 3:
+            if not re.fullmatch(r"[\w.-]{1,4}", columns[2]):
+                continue
+        elif stripped != f"{vendor:8}  {product}":
+            # Without a revision, require the sg_ses vendor column's padding.
+            continue
+        candidate = normalize_text(" ".join(columns))
 
     return candidate
 
@@ -3824,6 +3859,13 @@ def canonicalize_ssh_command(command: str) -> str:
                 return f"mprutil -u {unit} show {subcommand}"
     if executable == "sg_ses":
         target_device = next((arg for arg in reversed(args) if arg.startswith("/dev/sg")), None)
+        config_pages = {"cf", "1", "0x1", "0x01"}
+        if target_device and any(
+            (arg in {"-p", "--page"} and index + 1 < len(args) and args[index + 1].lower() in config_pages)
+            or (arg.startswith("--page=") and arg[7:].lower() in config_pages)
+            for index, arg in enumerate(args)
+        ):
+            return f"sg_ses cf {target_device}"
         has_aes_page = False
         has_ec_page = False
         lowered_args = [arg.lower() for arg in args]
@@ -4256,6 +4298,9 @@ def parse_ssh_outputs(
     for command, output in outputs.items():
         normalized_outputs[canonicalize_ssh_command(command)] = output
 
+    # The collector supplies only successful command results; an empty reply is still a read.
+    parsed.gmultipath_read = "gmultipath list" in normalized_outputs
+    parsed.camcontrol_devlist_read = "camcontrol devlist" in normalized_outputs or "camcontrol devlist -v" in normalized_outputs
     for command_key, (attribute, parser) in SSH_OUTPUT_PARSERS.items():
         output = normalized_outputs.get(command_key)
         if output:
@@ -4326,6 +4371,7 @@ def parse_ssh_outputs(
     if ses_show_output:
         parsed.ses_enclosures.extend(parse_sesutil_show_enclosures(ses_show_output))
 
+    sg_start = len(parsed.ses_enclosures)
     for command_key, output in normalized_outputs.items():
         if not command_key.startswith("sg_ses aes /dev/sg"):
             continue
@@ -4352,6 +4398,28 @@ def parse_ssh_outputs(
             _record_ses_page_refusal(parsed, enclosure)
         elif enclosure:
             parsed.ses_enclosures.append(enclosure)
+
+    sg_pages = parsed.ses_enclosures[sg_start:]
+    if sg_pages:
+        # Resolve identity before merging slot pages. A slot number is local to
+        # its enclosure; only the sg device joins an inquiry to its pages.
+        kernel_inquiries = {
+            d.sg_device: " ".join(filter(None, (d.vendor, d.model, d.revision)))
+            for d in lsscsi_devices
+            if d.sg_device and d.device_type in {"enclosu", "enclosure"} and d.vendor and d.model
+        }
+        page_inquiries = {(e.ses_device, e.enclosure_id): e.enclosure_name for e in sg_pages if e.enclosure_name}
+        config_models = {}
+        for command_key, output in normalized_outputs.items():
+            if command_key.startswith("sg_ses cf /dev/sg") and len(output) <= MAX_SES_OUTPUT_CHARS:
+                config_models[command_key.rsplit(" ", 1)[1]] = _extract_sg_ses_enclosure_name(output)
+        for enclosure in sg_pages:
+            device = enclosure.ses_device or ""
+            model = (config_models.get(device) or enclosure.enclosure_name
+                     or page_inquiries.get((device, enclosure.enclosure_id)) or kernel_inquiries.get(device))
+            if model and model != enclosure.enclosure_name:
+                enclosure.enclosure_name = model
+                _apply_inferred_ses_profile(enclosure)
 
     if parsed.ses_enclosures:
         parsed.ses_enclosures = _merge_ses_enclosures(parsed.ses_enclosures)

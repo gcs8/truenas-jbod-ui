@@ -9996,9 +9996,20 @@
 
     const multipath = slot.multipath;
     if (!multipath) {
-      const message = state.snapshotMode
+      let message = state.snapshotMode
         ? "This disk had a single path when the copy was saved."
         : "This disk has a single path.";
+      if (currentPlatform() === "core") {
+        const paths = slot.observed_paths;
+        const count = paths?.members?.length;
+        if (count !== 1) message = count ? `Observed paths: ${count}.` : "Direct paths not read.";
+        const read = state.snapshot?.geom_provider_read;
+        const provider = read === true ? "No named GEOM provider reported"
+          : read === false ? "GEOM provider not read" : "GEOM provider read status unknown";
+        const when = state.snapshotMode && count !== 1 ? " when the copy was saved" : "";
+        message += ` ${provider}${when}.`;
+        if (paths?.limited) message += " Path evidence limited.";
+      }
       multipathContext.innerHTML = `<div class="warning-item muted">${escapeHtml(message)}</div>`;
       return;
     }
@@ -11328,6 +11339,7 @@
   }
 
   function applyStorageViewRuntime(payload) {
+    const hadViewBay = state.selectedStorageViewRuntimeId && selectedSasFabricTrace()?.kind === "bay";
     const previousSmartKeys = (state.storageViewsRuntime?.views || []).flatMap((view) => (view.slots || []).map((slot) => getStorageViewSmartCacheKey(view, slot))).sort().join("\n");
     state.storageViewsRuntime = payload || {
       system_id: state.selectedSystemId || state.snapshot.selected_system_id || null,
@@ -11338,6 +11350,9 @@
     if (previousSmartKeys !== nextSmartKeys) invalidateSmartRequests();
     pruneSmartSummaryCache();
     ensureStorageViewRuntimeSelection();
+    // The old bay can still exist in the fabric after the selected view slot
+    // moves or loses its mapping. Keep explicit path and node picks independent.
+    if (hadViewBay) state.sasFabric.selectedTraceId = defaultSasFabricTraceId();
   }
 
   async function fetchStorageViewRuntime(force = false, quiet = true) {
@@ -11942,8 +11957,6 @@
         }
       }
       if (!statusOwner.superseded && !rows.includes(statusOwner)) rows.push(statusOwner);
-      // Evicted owners must not reappear after a delayed observation or refresh.
-      if (rows.length > 8) rows.splice(0, rows.length - 8).forEach((row) => { row.superseded = true; });
       if (systemId === (state.selectedSystemId || state.snapshot?.selected_system_id)) renderDiskInventorySyncStatuses();
     };
     const releaseAdmission = () => {
@@ -12023,6 +12036,21 @@
       window.clearInterval(progressTimerId);
       releaseAdmission();
       if (observations.get(observationKey) === owner) observations.delete(observationKey);
+      // Limit finished history, not outstanding requests or watched jobs. A
+      // late completion gets a fresh place in history, but cannot revive a superseded job.
+      const rows = state.diskInventorySync.statuses;
+      const index = rows.indexOf(owner);
+      if (index !== -1) {
+        owner.finished = true;
+        rows.splice(index, 1);
+        rows.push(owner);
+        const finished = rows.filter(row => row.finished);
+        if (finished.length > 8) {
+          const oldest = finished[0];
+          rows.splice(rows.indexOf(oldest), 1);
+          if (oldest.systemId === (state.selectedSystemId || state.snapshot?.selected_system_id)) renderDiskInventorySyncStatuses();
+        }
+      }
     }
   }
 

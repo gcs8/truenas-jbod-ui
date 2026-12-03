@@ -1637,6 +1637,24 @@
       "multipath": null,
       "non_identify_state": "healthy",
       "notes": null,
+      "observed_paths": {
+        "limited": false,
+        "members": [
+          {
+            "controller_label": "mpr0",
+            "device_name": "da3",
+            "mode": null,
+            "state": "standby"
+          },
+          {
+            "controller_label": "mpr1",
+            "device_name": "da11",
+            "mode": null,
+            "state": "active"
+          }
+        ],
+        "source": "core_ses"
+      },
       "operator_context": {},
       "persistent_id_label": null,
       "phy_identifier": null,

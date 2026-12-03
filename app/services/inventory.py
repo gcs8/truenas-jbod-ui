@@ -148,10 +148,8 @@ from app.services.sas_fabric import (
     CORE_PCICONF_LV_OPTIONAL_COMMAND,  # noqa: F401
     SAS_FABRIC_CANONICAL_ALIAS_SOURCE,
     build_core_mprutil_unit_commands,  # noqa: F401
-    attach_fabric_disk_ownership,
     build_sas_fabric_snapshot,
-    fabric_disk_ownership,
-    fabric_path_evidence,
+    populate_core_observed_paths,
     storage_node_legacy_alias_ids,
 )
 from app.services.core_expander_counters import (
@@ -234,7 +232,9 @@ from app.services.ssh_probe import (
 )
 from app.services import snapshot_export
 from app.services.export_inventory_recovery import ExportInventory, ExportInventoryRecoveries, ExportInventoryUnavailable
-from app.services.inventory_snapshot_reads import FailedDiscovery, InventoryDiscoveryUnavailable, InventorySnapshotReadMixin
+from app.services.inventory_snapshot_reads import (
+    FailedDiscovery, InventoryDiscoveryUnavailable, InventorySnapshotReadMixin, discovery_failure_reason, ssh_disk_list_read,
+)
 from app.services.slot_detail_store import SlotDetailCacheEntry, SlotDetailStore
 from app.services.smartctl_status import smartctl_exit_flags
 from app.services.supermicro_bmc import BMCInventory, SupermicroBMCService, bmc_request_url
@@ -3200,11 +3200,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                     discovered_snapshot = candidate
                     trusted_topology = self._snapshot_has_trusted_topology(discovered_snapshot)
                     options = {option.id: option for option in discovered_snapshot.enclosures}
-                    if not options and not trusted_topology:
-                        api = candidate.sources.get("api")
-                        if not (api and api.enabled and not api.ok):
-                            # Optional enrichment can be incomplete despite a successful API read.
-                            return SNAPSHOT_NO_ENCLOSURE_KEY, candidate
+                    if discovery_failure_reason(candidate):
                         # Discard only this attempt's source publication. Correlation
                         # can overlap a newer source read, which must remain usable.
                         if (source_publications and self._source_bundle is not None
@@ -3214,6 +3210,9 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                             )
                             self._source_bundle = None
                         self._raise_discovery_failure(candidate, selected_enclosure_id)
+                    if not options and not trusted_topology:
+                        # Optional enrichment can be incomplete despite a successful discovery.
+                        return SNAPSHOT_NO_ENCLOSURE_KEY, candidate
                     self._canonical_enclosure_options = options
                     self._canonical_default_enclosure_id = (
                         discovered_snapshot.selected_enclosure_id
@@ -3240,7 +3239,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
     def _raise_discovery_failure(self, layout: InventorySnapshot, selected_enclosure_id: str | None) -> NoReturn:
         if selected_enclosure_id is None:
             self._export_recoveries.remember(
-                None, (layout, None), resolved_key=SNAPSHOT_NO_ENCLOSURE_KEY,
+                None, (layout, None), resolved_key=layout.selected_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY,
                 options_sequence=self._canonical_options_request_sequence,
             )
         # Do not cache an exception: its traceback retains the caller and failed build.
@@ -3542,10 +3541,6 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         selected_enclosure_id: str | None = None,
         target_system_id: str | None = None,
     ) -> list[dict[str, Any]]:
-        source_bundle = await self._get_inventory_source_bundle(
-            force_refresh=force_refresh,
-            allow_stale_cache=not force_refresh,
-        )
         candidate_enclosure_id = (
             target_system_id
             if self.system.truenas.platform == "quantastor" and target_system_id
@@ -3554,6 +3549,11 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         snapshot = await self.get_snapshot(
             force_refresh=force_refresh,
             selected_enclosure_id=candidate_enclosure_id,
+            allow_stale_cache=not force_refresh,
+            require_discovery=True,
+        )
+        inputs = self._opening_order_inputs_for(snapshot)
+        source_bundle = inputs[0] if inputs is not None else await self._get_inventory_source_bundle(
             allow_stale_cache=not force_refresh,
         )
         candidates = self._build_storage_view_candidate_payloads(source_bundle, snapshot)
@@ -3821,6 +3821,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         force_refresh: bool = False,
         selected_enclosure_id: str | None = None,
         snapshot: InventorySnapshot | None = None,
+        require_discovery: bool = False,
         tolerate_hidden_view_targets: bool = False,
         include_view_order: bool = True,
         ignore_saved_view_order: bool = False,
@@ -3841,6 +3842,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             force_refresh=force_refresh,
             selected_enclosure_id=selected_enclosure_id,
             allow_stale_cache=not force_refresh,
+            require_discovery=require_discovery,
         )
         active_inputs = self._opening_order_inputs_for(active_snapshot)
         if active_inputs is not None:
@@ -5560,11 +5562,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         platform = (snapshot.selected_system_platform or "").lower()
         if platform == "quantastor":
             return snapshot.platform_context.get("topology_complete") is not False
-        if platform in {"core", "scale"}:
-            api_status = snapshot.sources.get("api")
-            if api_status and api_status.enabled and not api_status.ok and not snapshot.enclosures:
-                return False
-        return True
+        return discovery_failure_reason(snapshot) is None
 
     def _schedule_background_smart_refresh(self, cache_key: SmartCacheKey, slot_view: SlotView) -> None:
         existing = self._smart_refresh_tasks.get(cache_key)
@@ -8253,6 +8251,9 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                     source_bundle,
                     selected_enclosure_id,
                 )
+            platform = self.system.truenas.platform
+            if platform in {"linux", "esxi"} and "ssh" in sources:
+                sources["ssh"].disk_list_read = ssh_disk_list_read(platform, source_bundle.ssh_outputs, ssh_data)
             for warning in ssh_data.warnings:
                 if warning not in warnings:
                     warnings.append(warning)
@@ -8494,13 +8495,9 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             summary=summary,
         )
         if self.system.truenas.platform == "core":
-            # This build's own API disk ownership, and a digest of the CAM and
-            # mprutil replies it read, ride on its snapshot object and are freed
-            # with it; never serialized, never a later bundle's (#1471).
-            attach_fabric_disk_ownership(snapshot, fabric_disk_ownership(
-                (disk.lookup_keys for disk in source_disks),
-                path_evidence=fabric_path_evidence(source_bundle.ssh_outputs),
-            ))
+            populate_core_observed_paths(
+                snapshot, (disk.lookup_keys for disk in source_disks), source_bundle.ssh_outputs, ssh_data,
+            )
         # Do not admit a read that crossed invalidation, even when the ordinary
         # producer later rejects its candidate before publication.
         if (read_generation == self._snapshot_topology_generation

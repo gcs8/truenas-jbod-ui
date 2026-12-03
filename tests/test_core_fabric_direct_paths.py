@@ -148,6 +148,55 @@ class CoreFabricDirectPathTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(next(trace for trace in fabric.traces if trace.id == "bay:1").metrics["path_states"])
                 self.assertEqual({row["controller"] for row in fabric.paths}, {"mpr0", "mpr1"})
 
+    async def test_inventory_serializes_two_direct_paths_for_one_disk_not_a_geom(self):
+        disk = {"name": "da11", "devname": "da3", "serial": "SANITIZED-DIRECT-DISK"}
+        system, snapshot, outputs = await self.fixture(api_disk=disk)
+        populated, empty = snapshot.model_dump(mode="json")["slots"]
+        self.assertEqual((snapshot.summary.source_disk_count, snapshot.summary.rendered_unique_disk_count), (1, 1))
+        self.assertEqual(populated["serial"], disk["serial"])
+        self.assertIsNone(populated["multipath"])
+        self.assertNotIn("observed_paths", empty)
+        observed = populated.get("observed_paths")
+        self.assertIsNotNone(observed, "inventory lost the two SES/CAM observations")
+        self.assertEqual(observed["source"], "core_ses")
+        self.assertFalse(observed["limited"])
+        members = [(m["device_name"], m["controller_label"], m["state"]) for m in observed["members"]]
+        self.assertEqual(members, [("da3", "mpr0", "standby"), ("da11", "mpr1", "active")])
+        bay = self.bay(self.build(system, snapshot, outputs))
+        self.assertEqual(members, [(m["device_name"], m["controller"], m["state"]) for m in bay.metrics["path_states"]])
+        self.assertEqual(len({eid for row in bay.metrics["mpr_devices"] for eid in row["expander_ids"]}), 2)
+
+    async def test_geom_provider_read_tracks_the_command_result_even_without_a_named_provider(self):
+        _system, snapshot, _outputs = await self.fixture()
+        self.assertIs(snapshot.model_dump(mode="json").get("geom_provider_read"), False)
+        service = self.inventory_service
+        results = service.ssh_probe.run_planned_commands.return_value
+        for ok in (True, False):
+            with self.subTest(ok=ok):
+                service.ssh_probe.run_planned_commands.return_value = [*results, SSHCommandResult(
+                    command="sudo -n gmultipath list", ok=ok, stdout="", exit_code=0 if ok else 1,
+                )]
+                rebuilt = await service.get_snapshot(force_refresh=True)
+                self.assertIsNone(rebuilt.slots[0].multipath)
+                self.assertIs(rebuilt.model_dump(mode="json")["geom_provider_read"], ok)
+
+    async def test_inventory_paths_keep_unread_usage_and_controller_unknown(self):
+        _system, _snapshot, _outputs = await self.fixture()
+        service = self.inventory_service
+        raw = copy.deepcopy(service.truenas_client.fetch_all.return_value)
+        raw.pools = []
+        service.truenas_client.fetch_all.return_value = raw
+        service.ssh_probe.run_planned_commands.return_value = [
+            row for row in service.ssh_probe.run_planned_commands.return_value if row.command != "camcontrol devlist -v"
+        ]
+        rebuilt = await service.get_snapshot(force_refresh=True)
+        observed = rebuilt.slots[0].observed_paths
+        self.assertIsNotNone(observed)
+        self.assertEqual([(m.device_name, m.controller_label, m.state) for m in observed.members],
+                         [("da3", None, "unknown"), ("da11", None, "unknown")])
+        self.assertTrue(observed.limited)
+        self.assertIsNone(rebuilt.slots[0].multipath)
+
     async def test_pool_uses_peer_path_instead_of_api_preferred_device(self):
         system, snapshot, outputs = await self.fixture(api_device="da3")
         states = {row["device_name"]: row["state"] for row in self.bay(self.build(system, snapshot, outputs)).metrics["path_states"]}
@@ -193,6 +242,7 @@ class CoreFabricDirectPathTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(snapshot.summary.source_disk_count, 2)
                 self.assertEqual(snapshot.summary.unplaced_disk_count, 1)
                 self.assertEqual(snapshot.slots[0].device_name, "da3")
+                self.assertEqual([m.device_name for m in snapshot.slots[0].observed_paths.members], ["da3"])
                 self.assertEqual(snapshot.slots[0].raw_status["device_names"], ["da3", "da11"])
                 # Exercise the real service as well as export's standalone
                 # snapshot builder; the second API owner is not a visible bay.
@@ -231,7 +281,7 @@ class CoreFabricDirectPathTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(length=len(token), suffix=token[-12:]):
                 changed = {**outputs, "camcontrol devlist -v": outputs["camcontrol devlist -v"].replace("on mpr0 bus", f"on {token} bus")}
                 cam = parse_camcontrol_devlist(changed["camcontrol devlist -v"])
-                direct = _core_path_members(snapshot.slots, cam, snapshot_fabric_disk_ownership(snapshot))[0]
+                direct = _core_path_members(snapshot.slots, cam.controllers, snapshot_fabric_disk_ownership(snapshot))[0]
                 self.assertIsNone(next(member for member in direct if member.device_name == "da3").controller_label)
                 fabric = self.build(system, snapshot, changed)
                 bay = self.bay(fabric)
@@ -246,7 +296,7 @@ class CoreFabricDirectPathTests(unittest.IsolatedAsyncioTestCase):
         for token in ("mpr0", "mpr9999", "mps2", "mpt0", "mps9", "mpr1"):
             with self.subTest(valid_controller=token):
                 cam = parse_camcontrol_devlist(outputs["camcontrol devlist -v"].replace("on mpr0 bus", f"on {token} bus"))
-                direct = _core_path_members(snapshot.slots, cam, snapshot_fabric_disk_ownership(snapshot))[0]
+                direct = _core_path_members(snapshot.slots, cam.controllers, snapshot_fabric_disk_ownership(snapshot))[0]
                 self.assertEqual(next(member for member in direct if member.device_name == "da3").controller_label, token)
 
     async def test_preexisting_multipath_projection_uses_same_controller_guard(self):
@@ -339,6 +389,8 @@ class CoreFabricDirectPathTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(service._source_bundle.publication, before)
         cached = await service.get_snapshot()
         self.assertEqual(cached.generated_at, snapshot.generated_at)
+        self.assertEqual([(m.device_name, m.controller_label) for m in cached.slots[0].observed_paths.members],
+                         [("da3", "mpr0"), ("da11", "mpr1")])
         mixed = await service.get_sas_fabric_snapshot()
         self.assertEqual((mixed.snapshot_cache_state, mixed.source_cache_state), ("hit", "hit"))
         bay = self.bay(mixed)
@@ -786,6 +838,7 @@ class CoreFabricDirectPathTests(unittest.IsolatedAsyncioTestCase):
                     SSHCommandResult(command=command, ok=True, stdout=output, exit_code=0) for command, output in outputs.items()
                 ]
                 snapshot = await service.get_snapshot(force_refresh=True)
+                self.assertNotIn("observed_paths", snapshot.slots[0].model_dump(mode="json"))
                 self.assertEqual(
                     [(member.device_name, member.controller_label) for member in snapshot.slots[0].multipath.members],
                     [("da11", "mpr1"), ("da3", controller)],
