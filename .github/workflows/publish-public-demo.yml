@@ -171,9 +171,11 @@ jobs:
           printf '%s  %s\n' "$EXPECTED_DIGEST" "$RUNNER_TEMP/builder.html" | sha256sum -c -
 
       - name: Require exact anonymous Pages bytes
+        env:
+          PAGES_URL: ${{ needs.deploy.outputs.page_url }}
         run: |
           python scripts/check_public_demo_deployment.py \
-            --url "${{ needs.deploy.outputs.page_url }}" \
+            --url "$PAGES_URL" \
             --artifact public-demo/index.html
 
       - name: Set up Node.js
