@@ -124,10 +124,11 @@ class PublicDemoSlot(FixtureModel):
 
 class PublicDemoStorageSlot(FixtureModel):
     slot_index: int = Field(ge=0, le=15)
+    m2_form_factor: Literal["2230", "2242", "2260", "2280", "22110"] | None = None
     occupied: bool
     device_name: str | None = Field(default=None, pattern=r"^demo-(?:boot|nvme)-[0-9]{2}$", max_length=32)
     serial: str | None = Field(default=None, pattern=r"^DEMO-SN-(?:BOOT|NVME)-[0-9]{4}$", max_length=32)
-    model: str | None = Field(default=None, pattern=r"^Demo [A-Za-z0-9 -]+$", max_length=64)
+    model: str | None = Field(default=None, pattern=r"^(?:Demo [A-Za-z0-9 -]+|Samsung SSD 970 EVO 2TB|INTEL SSDPEL1K200GA)$", max_length=64)
     size_bytes: int | None = Field(default=None, ge=1)
     size_human: str | None = Field(default=None, max_length=32)
     pool_name: str | None = Field(default=None, pattern=r"^demo-[a-z0-9-]+$", max_length=64)
@@ -241,6 +242,8 @@ class PublicDemoFixture(FixtureModel):
         if {view.id for view in self.storage_views} != {"boot-doms", "nvme-carrier-x4"}:
             raise ValueError("public demo fixture must declare both synthetic storage views")
         for view in self.storage_views:
+            if view.template_id != "nvme-carrier-4" and any(slot.m2_form_factor is not None for slot in view.slots):
+                raise ValueError("only M.2 carrier slots may declare a module form factor")
             slot_indices = {slot.slot_index for slot in view.slots}
             if len(slot_indices) != len(view.slots):
                 raise ValueError(f"storage view {view.id} has duplicate slot indices")
@@ -762,7 +765,10 @@ def _storage_view_runtime(fixture: PublicDemoFixture) -> StorageViewRuntimePaylo
             order=source_view.order,
             render=StorageViewRenderConfig(show_in_main_ui=True, show_in_admin_ui=True),
             binding=StorageViewBindingConfig(mode="auto", target_system_id=fixture.system.id),
-            layout_overrides=StorageViewLayoutOverridesConfig(),
+            layout_overrides=StorageViewLayoutOverridesConfig(slot_sizes={
+                slot.slot_index: slot.m2_form_factor
+                for slot in source_view.slots if slot.m2_form_factor is not None
+            }),
         )
         source_slots = {slot.slot_index: slot for slot in source_view.slots}
         layout = build_storage_view_rows(config)
@@ -854,6 +860,8 @@ def _annualized_bytes(total_bytes: int | None, power_on_hours: int | None) -> in
 
 
 def _smart_summary(source: PublicDemoSlot | PublicDemoStorageSlot) -> SmartSummaryView:
+    m2 = source.m2_form_factor if isinstance(source, PublicDemoStorageSlot) else None
+    flash = bool(m2 or (source.model and "Flash" in source.model))
     return SmartSummaryView(
         available=bool(getattr(source, "state", None) != SlotState.empty and getattr(source, "occupied", True)),
         temperature_c=source.temperature_c,
@@ -866,8 +874,8 @@ def _smart_summary(source: PublicDemoSlot | PublicDemoStorageSlot) -> SmartSumma
         bytes_written=source.bytes_written,
         annualized_bytes_read=_annualized_bytes(source.bytes_read, source.power_on_hours),
         annualized_bytes_written=_annualized_bytes(source.bytes_written, source.power_on_hours),
-        rotation_rate_rpm=0 if source.model and "Flash" in source.model else 7200,
-        form_factor="2.5 inches" if source.model and "Flash" in source.model else "3.5 inches",
+        rotation_rate_rpm=0 if flash else 7200,
+        form_factor=f"M.2 {m2}" if m2 else ("2.5 inches" if flash else "3.5 inches"),
         firmware_version="DEMO-1.0",
         transport_protocol="Synthetic",
         logical_unit_id=(

@@ -670,7 +670,24 @@ class PublicDemoFixtureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([slot.slot_label for slot in boot.slots], ["DOM-A", "DOM-B"])
         self.assertEqual(nvme.slot_layout, [[3], [2], [1], [0]])
         self.assertEqual([slot.slot_label for slot in nvme.slots], ["M2-1", "M2-2", "M2-3", "M2-4"])
-        self.assertEqual(nvme.slots[0].model, "Demo NVMe Flash 2TB")
+        self.assertEqual([slot.slot_size for slot in nvme.slots], ["2280", "22110", "22110", "2280"])
+        self.assertEqual([slot.model for slot in nvme.slots], [
+            "Samsung SSD 970 EVO 2TB", "INTEL SSDPEL1K200GA",
+            "INTEL SSDPEL1K200GA", "Samsung SSD 970 EVO 2TB",
+        ])
+        for slot in nvme.slots:
+            summary = bundle.storage_view_smart_summary_cache[nvme.id][str(slot.slot_index)]
+            self.assertEqual(summary["form_factor"], f"M.2 {slot.slot_size}")
+            self.assertEqual(summary["rotation_rate_rpm"], 0)
+        self.assertEqual([s.size_bytes for s in nvme.slots], [2000398934016, 200049647616, 200049647616, 2000398934016])
+
+    def test_fixture_rejects_invalid_or_inapplicable_module_length(self) -> None:
+        for view_index, length in [(0, "2280"), (1, "2290")]:
+            with self.subTest(view_index=view_index, length=length):
+                payload = json.loads(PUBLIC_DEMO_FIXTURE_PATH.read_text(encoding="utf-8"))
+                payload["storage_views"][view_index]["slots"][0]["m2_form_factor"] = length
+                with self.assertRaises(ValidationError):
+                    PublicDemoFixture.model_validate(payload)
 
     async def test_public_demo_embeds_all_declared_images_for_strict_source_parity(self) -> None:
         from scripts.public_demo_source_parity import inline_source_errors

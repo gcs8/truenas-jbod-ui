@@ -247,7 +247,21 @@ test("public demo static artifact is explorable without a live backend", async (
   await selector.selectOption("view:nvme-carrier-x4");
   await expect(page.locator("#enclosure-panel-title")).toContainText("Demo 4x NVMe Carrier");
   await page.locator('#slot-grid .slot-tile[data-slot="0"]').click();
-  await expect(page.locator("#detail-kv-grid")).toContainText("Demo NVMe Flash 2TB");
+  if (path.resolve(demoPath) !== path.resolve(path.join(repoRoot, "public-demo", "index.html"))) {
+    const widths = [];
+    for (const [slot, size] of ["2280", "22110", "22110", "2280"].entries()) {
+      const tile = page.locator(`#slot-grid .slot-tile[data-slot="${slot}"]`);
+      await expect(tile).toHaveAttribute("data-slot-size", size);
+      await expect(tile).toContainText(`Form Factor: ${size}`);
+      widths.push((await tile.boundingBox()).width);
+    }
+    expect(widths[1]).toBeGreaterThan(widths[0]);
+    expect(widths[1]).toBeCloseTo(widths[2]);
+    expect(widths[0]).toBeCloseTo(widths[3]);
+    await expect(page.locator("#detail-kv-grid")).toContainText("Samsung SSD 970 EVO 2TB");
+  } else {
+    await expect(page.locator("#detail-kv-grid")).toContainText("Demo NVMe Flash 2TB");
+  }
   await expect(page.locator("#detail-kv-grid")).toContainText("DEMO-SN-NVME-0000");
   await page.locator("#heatmap-toggle-button").click();
   await expect(page.locator('#slot-grid .slot-tile[data-slot="0"] .slot-heatmap-value')).toBeVisible();
