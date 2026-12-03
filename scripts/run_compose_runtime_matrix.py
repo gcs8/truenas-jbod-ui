@@ -153,6 +153,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ui-port", type=int, required=True)
     parser.add_argument("--history-port", type=int, required=True)
     parser.add_argument("--admin-port", type=int, required=True)
+    parser.add_argument("--release-fixture-checks", action="store_true",
+                        help="Run the offline restore browser checks and both perf harnesses on the fixture stack.")
     parser.add_argument("--ack", required=True)
     return parser.parse_args()
 
@@ -1608,6 +1610,16 @@ def _verify_runtime_contract(
         raise RuntimeError("Compose runtime service set contract mismatch.")
 
 
+def _run_release_fixture_checks(root: Path, ports: Ports) -> None:
+    # Reuse the restore drill's exact offline spec selection and private output
+    # handling, not its backup, import, live-browser or appliance transports.
+    from scripts.run_private_qa_restore import _run_browser_and_perf
+
+    with tempfile.TemporaryDirectory(dir=root, prefix="fixture-checks-") as directory:
+        _run_browser_and_perf(ROOT, ports, AUTH_USERNAME, AUTH_PASSWORD, Path(directory),
+                              live_read_only=False, fixture_app_perf=True)
+
+
 def _run_variant(
     runtime_root: Path,
     variant: Variant,
@@ -1617,6 +1629,7 @@ def _run_variant(
     image: str,
     ports: Ports,
     source_commit: str,
+    release_fixture_checks: bool = False,
 ) -> None:
     root = runtime_root / variant.name
     prefix = _compose_prefix(root, variant)
@@ -1682,6 +1695,9 @@ def _run_variant(
                 _verify_scheduler_disabled(prefix)
         final_services = (*variant.services, "enclosure-ui") if variant.admin_initial_setup else variant.services
         _verify_runtime_contract(prefix, model, final_services, source_commit)
+        if release_fixture_checks and variant.name == "ui-history-admin":
+            _run_release_fixture_checks(root, ports)
+            print("release_fixture_checks=ok offline_browser=pass app_perf=pass history_perf=pass", flush=True)
         print(
             json.dumps(
                 {
@@ -1740,6 +1756,7 @@ def main() -> int:
                 image=args.image,
                 ports=ports,
                 source_commit=args.source_commit,
+                release_fixture_checks=args.release_fixture_checks,
             )
     finally:
         _cleanup_after_run(

@@ -1004,6 +1004,31 @@ class PrivateQaRestoreContractTests(unittest.TestCase):
         for detail in self.module.HISTORY_REFRESH_BUSY_DETAILS:
             self.assertIn(json.dumps(detail), main)
 
+    def test_fixture_checks_select_offline_restore_specs_and_both_perf_commands(self):
+        from scripts import run_compose_runtime_matrix as matrix
+
+        self.assertTrue(hasattr(matrix, "_run_release_fixture_checks"), "missing matrix release checks")
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "scripts.run_private_qa_restore._run"
+        ) as run, patch("scripts.run_private_qa_restore._run_full_history_pass") as live:
+            matrix._run_release_fixture_checks(Path(directory), matrix.Ports(19080, 19081, 19082))
+        live.assert_not_called()
+        commands = [c.args[0] for c in run.call_args_list]
+        # Playwright treats file arguments as filters. One matching spec can
+        # conceal the absence of its sibling, so each must pass on its own.
+        self.assertEqual(commands[:-2], [["npx", "playwright", "test", spec] for spec in
+                                         ("qa/private-restore.spec.js", "qa/admin-operations.spec.js")])
+        history, ui = commands[-2:]
+        self.assertEqual(history[1:4], ["scripts/run_history_perf_harness.py", "--base-url", "http://127.0.0.1:19081"])
+        self.assertEqual(ui[1:4], ["scripts/run_perf_harness.py", "--base-url", "http://127.0.0.1:19080"])
+        for command in (history, ui):
+            self.assertIn("--no-record", command)
+            self.assertEqual(command[command.index("--iterations") + 1], "1")
+            self.assertNotIn("--baseline", command)
+        env = run.call_args_list[0].kwargs["env"]
+        self.assertNotIn("PLAYWRIGHT_LIVE_APPLIANCE_QA", env)
+        self.assertEqual(env["PLAYWRIGHT_ADMIN_BASE_URL"], "http://127.0.0.1:19082")
+
     def test_live_checks_start_only_after_a_completed_full_history_pass(self) -> None:
         for live in (True, False):
             events: list[str] = []

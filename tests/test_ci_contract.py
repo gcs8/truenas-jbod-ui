@@ -38,6 +38,52 @@ EXTERNAL_ACTION_RE = re.compile(
 
 
 class CIWorkflowContractTests(unittest.TestCase):
+    def test_release_fixture_job_runs_the_checked_matrix_without_a_timing_gate(self):
+        path = WORKFLOW_DIR / "release-fixtures.yml"
+        self.assertTrue(path.is_file(), "no fixture QA job")
+        workflow = yaml.safe_load(self.read(path))
+        triggers = workflow.get("on", workflow.get(True))
+        self.assertEqual(set(triggers), {"pull_request", "schedule"})
+        self.assertEqual(triggers["pull_request"]["branches"], ["main"])
+        self.assertEqual(workflow["permissions"], {"contents": "read"})
+        job = workflow["jobs"]["release-fixtures"]
+        self.assertEqual(job["runs-on"], "jbod-fixture-qa")
+        self.assertNotIn("continue-on-error", job)
+        self.assertFalse(any(step.get("continue-on-error") for step in job["steps"]))
+        step = job["steps"][-1]["run"]
+        self.assertIn("set -euo pipefail", step)
+        self.assertIn("scripts/run_compose_runtime_matrix.py", step)
+        self.assertIn("--release-fixture-checks", step)
+        self.assertIn("--config-fixture tests/fixtures/ci-smoke-config.yaml", step)
+        self.assertNotIn("|| true", step)
+        self.assertIn("github.actor == 'gcs8'", job["if"])
+        self.assertIn("github.triggering_actor == 'gcs8'", job["if"])
+        self.assertIn("github.event.pull_request.head.repo.id == github.event.repository.id", job["if"])
+        self.assertIn("vars.JBOD_FIXTURE_QA_ENABLED == 'true'", job["if"])
+
+    def test_fixture_job_rejects_missing_matrix_assertion_or_failed_child(self):
+        from scripts.run_compose_runtime_matrix import SUCCESS_MARKER
+
+        path = WORKFLOW_DIR / "release-fixtures.yml"
+        step = yaml.safe_load(self.read(path))["jobs"]["release-fixtures"]["steps"][-1]["run"]
+        fixture_marker = "release_fixture_checks=ok offline_browser=pass app_perf=pass history_perf=pass"
+        with tempfile.TemporaryDirectory() as temp:
+            scratch = Path(temp)
+            (scratch / "iid").write_text("sha256:" + "a" * 64)
+            child = scratch / "python3"
+            child.write_text('#!/bin/sh\nprintf "%s\\n" "$FAKE_OUTPUT"\nexit "$FAKE_STATUS"\n')
+            child.chmod(0o700)
+            for output, status, passes in (
+                (SUCCESS_MARKER + "\n" + fixture_marker, 0, True),
+                (SUCCESS_MARKER, 0, False), (fixture_marker, 0, False),
+                (SUCCESS_MARKER + "\n" + fixture_marker, 1, False),
+            ):
+                with self.subTest(output=output, status=status):
+                    result = subprocess.run(["bash", "-c", step], cwd=ROOT, capture_output=True,
+                                            env={"QA_SCRATCH": temp, "PATH": temp + os.pathsep + os.defpath,
+                                                 "FAKE_OUTPUT": output, "FAKE_STATUS": str(status)}, timeout=10)
+                    self.assertEqual(result.returncode == 0, passes, result.stderr)
+
     def test_published_scan_is_main_only_serial_and_least_privilege(self) -> None:
         path = WORKFLOW_DIR / "published-image-scan.yml"
         self.assertTrue(path.is_file(), "published image scan workflow is missing")
@@ -156,7 +202,7 @@ class CIWorkflowContractTests(unittest.TestCase):
         for forbidden in ("secrets.", "github.token", "pip install", "npx", "curl", "-shellcheck="):
             self.assertNotIn(forbidden, text)
         config = yaml.safe_load(self.read(ROOT / ".github/actionlint.yaml"))
-        self.assertEqual(config, {"self-hosted-runner": {"labels": ["jbod-native-trial"]}})
+        self.assertEqual(config, {"self-hosted-runner": {"labels": ["jbod-native-trial", "jbod-fixture-qa"]}})
 
     def test_dependency_audits_cover_inputs_policy_and_weekly_schedule(self) -> None:
         workflow = yaml.safe_load(self.read(WORKFLOW_DIR / "dependency-audit.yml"))
@@ -461,7 +507,8 @@ class CIWorkflowContractTests(unittest.TestCase):
         # published-image scan's two checkout and two Python setup uses.
         # Also count main's workflow-lint checkout and Python setup, plus the
         # secret-scan checkout and Python setup (#1513).
-        self.assertEqual(action_count, 57)
+        # Release fixture QA adds one checkout and no setup actions.
+        self.assertEqual(action_count, 58)
         self.assertEqual(unpinned, [])
         self.assertEqual(uncommented, [])
 

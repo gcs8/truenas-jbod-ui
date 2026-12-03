@@ -31,7 +31,7 @@ Checkout and Python setup reuse the repository's full action commit pins.
 Actionlint receives an explicit, nonempty `-shellcheck` executable path after
 all three tool versions are checked. Missing ShellCheck fails the job instead
 of silently losing shell coverage. `.github/actionlint.yaml` only registers
-the existing dispatch-only trial's custom runner label. It suppresses no
+the native trial and disposable release-fixture runner labels. It suppresses no
 rules. Two per-command SC2016 comments in the image-digest summary explain
 literal Markdown backticks in single-quoted printf format strings. The
 format strings and publication behavior remain unchanged.

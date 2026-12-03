@@ -726,6 +726,17 @@ planted, a missing module or import error, a test file that does not load or
 runs no test, a run that reports no test count, and any failure from test or
 harness code (a fixture, a hook, an exception a test's own code throws), even
 beside an assertion that failed, fail it.
+`Disposable release fixtures (advisory)` runs on relevant owner-authored PRs
+and nightly on `main` when `JBOD_FIXTURE_QA_ENABLED=true`. Do not enable it
+until `jbod-fixture-qa` selects an ephemeral, one-job Linux VM with its own
+Docker daemon, noninteractive sudo, Compose/buildx, Python 3.12+ with PyYAML,
+Node 24/npm and Chrome. Restrict the runner to this repository and verify external
+fork runs require approval; never approve an external fork for this runner.
+Neither the manual `jbod-native-trial` nor a shared Docker host qualifies.
+The job builds once, shares one running matrix variant with the browser and
+perf checks and has a 25-minute cap. It adds no dependency to required checks.
+See the [release checklist](docs/RELEASE_CHECKLIST.md) for what it does not test.
+
 Publish workflows are release gates,
 not ordinary pull-request checks. `PR type labels` is a labelling helper, not a
 check. If a check name changes, update branch protection and this list together
