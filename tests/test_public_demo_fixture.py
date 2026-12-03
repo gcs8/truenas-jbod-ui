@@ -743,6 +743,12 @@ class PublicDemoFixtureTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("bay:57", {trace["id"] for trace in payload["traces"]})
         self.assertEqual([p["state"] for p in payload["paths"]], ["active", "passive", "active"])
         self.assertTrue(all(node["status"] == "online" for node in payload["nodes"] if node["kind"] == "controller"))
+        seeds = {c.id: c for c in load_public_demo_fixture().scope().enclosure.storage_fabric.controllers}
+        self.assertEqual([p["display_label"] for p in payload["paths"]],
+                         [f"{seeds[p['controller']].label} / {g.label}" for p in payload["paths"]
+                          for g in seeds[p["controller"]].paths if p["id"].endswith(":" + g.id)])
+        self.assertEqual({c["name"]: c["display_label"] for c in payload["controllers"]},
+                         {key: seed.label for key, seed in seeds.items()})
 
     def test_wiring_refuses_unbounded_or_ambiguous_endpoint_evidence(self) -> None:
         source = json.loads(PUBLIC_DEMO_FIXTURE_PATH.read_text(encoding="utf-8"))

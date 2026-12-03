@@ -111,7 +111,7 @@ def build_wiring_snapshot(source, wiring: DemoWiring, *, member_device: Callable
         cid = f"controller:{name}"
         member_slots = sorted(n for chip in domain.expanders for n, _ in chip.ports)
         seed = next(c for c in source.enclosure.storage_fabric.controllers if c.id == name)
-        controller: dict[str, Any] = {"id": cid, "name": name, "board": domain.board, "chip": domain.chip,
+        controller: dict[str, Any] = {"id": cid, "name": name, "display_label": seed.label, "board": domain.board, "chip": domain.chip,
                                      "device": seed.device, "firmware": seed.firmware, "temperature": seed.temperature_c,
                                      "sas_address": address(2, unit), "phy_rows": [], "related_slots": member_slots}
         controllers.append(controller)
@@ -128,10 +128,12 @@ def build_wiring_snapshot(source, wiring: DemoWiring, *, member_device: Callable
         for group in seed.paths:
             path = node(f"path:{name}:{group.id}", "path", group.label, controller_id=cid,
                         related_slots=group.slot_numbers, status=group.state)
-            record = {"id": path, "controller": name, "state": group.state, "count": len(group.slot_numbers), "slots": group.slot_numbers}
+            title = f"{seed.label} / {group.label}"
+            record = {"id": path, "controller": name, "display_label": title, "state": group.state,
+                      "count": len(group.slot_numbers), "slots": group.slot_numbers}
             paths.append(record)
             path_link = edge(cid, path, "controller-path", related_slots=group.slot_numbers, status=group.state)
-            path_traces[path] = SasFabricTrace(id=path, label=group.label, kind="path", slots=group.slot_numbers,
+            path_traces[path] = SasFabricTrace(id=path, label=title, display_label=title, kind="path", slots=group.slot_numbers,
                                                node_ids=["host", cid, path], link_ids=[host_link, path_link], metrics=record)
             for n in group.slot_numbers:
                 member_path[n] = (path, path_link, group.state)
