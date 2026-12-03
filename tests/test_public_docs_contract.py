@@ -29,6 +29,7 @@ ROOT = Path(__file__).resolve().parents[1]
 EXPECTED_WIKI_PAGES = {
     "wiki/Admin-UI-and-System-Setup.md",
     "wiki/Advanced-Configuration.md",
+    "wiki/Install-with-an-AI-agent.md",
     "wiki/Architecture-and-Services.md",
     "wiki/Backup-Restore-and-Debug-Bundles.md",
     "wiki/Demo-and-Offline-Workflows.md",
@@ -943,16 +944,42 @@ class PublicDocsContractTests(unittest.TestCase):
 
         self.assertEqual(actual, EXPECTED_WIKI_PAGES)
         self.assertTrue((ROOT / "README.md").is_file())
-        self.assertEqual(len(actual), 25)
-        self.assertEqual(len(actual) + 1, 26)
+        self.assertEqual(len(actual), 26)
+        self.assertEqual(len(actual) + 1, 27)
         self.assertFalse((ROOT / "wiki/Publishing-the-Wiki.md").exists())
         self.assertTrue((ROOT / "docs/PUBLISHING_THE_WIKI.md").is_file())
+
+    def test_agent_install_discovery_and_wiki_copy(self) -> None:
+        guide = ROOT / "docs/AGENT_INSTALL.md"
+        wiki_page = ROOT / "wiki/Install-with-an-AI-agent.md"
+        self.assertEqual(guide.read_bytes(), wiki_page.read_bytes())
+        for source, link in (
+            ("README.md", "[Using an AI agent? Start here](docs/AGENT_INSTALL.md)."),
+            ("wiki/Quick-Start.md", "Using an AI agent? [[Start here|Install-with-an-AI-agent]]."),
+            ("wiki/_Sidebar.md", "[[Install with an AI agent|Install-with-an-AI-agent]]"),
+        ):
+            with self.subTest(source=source):
+                self.assertIn(link, (ROOT / source).read_text(encoding="utf-8"))
+
+    def test_llms_discovery_lists_the_install_references(self) -> None:
+        llms = (ROOT / "public-demo/llms.txt").read_text(encoding="utf-8")
+        self.assertEqual(llms.splitlines()[0], "# TrueNAS JBOD Enclosure UI")
+        self.assertRegex(llms, r"\n> \S[^\n]*\n")
+        self.assertIn("\n## Installation\n", llms)
+        repo = "https://github.com/gcs8/truenas-jbod-ui"
+        for link in (
+            f"{repo}/blob/main/docs/AGENT_INSTALL.md",
+            f"{repo}/blob/main/wiki/Quick-Start.md",
+            f"{repo}/blob/main/wiki/Advanced-Configuration.md",
+            f"{repo}/issues/501",
+        ):
+            self.assertIn(f"]({link}):", llms)
 
     def test_clean_checkout_docs_checker_passes(self) -> None:
         result = run_checker()
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("26 documents", result.stdout)
+        self.assertIn("27 documents", result.stdout)
         self.assertIn("local links", result.stdout)
         self.assertIn("YAML examples", result.stdout)
         self.assertIn("command paths", result.stdout)
