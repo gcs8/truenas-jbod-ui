@@ -83,7 +83,8 @@ def open_regular_file(
         os.close(descriptor)
 
 
-def _file_identity(metadata: os.stat_result) -> tuple[int, ...]:
+def file_identity(metadata: os.stat_result) -> tuple[int, ...]:
+    """Identity and change evidence, excluding read-induced access times."""
     return (
         metadata.st_dev,
         metadata.st_ino,
@@ -105,10 +106,10 @@ def require_unchanged(
     changed: str,
 ) -> None:
     """The descriptor and the path still name the file as it was opened."""
-    identity = _file_identity(opened)
+    identity = file_identity(opened)
     if (
-        _file_identity(os.fstat(descriptor)) != identity
-        or _file_identity(os.stat(path, follow_symlinks=False)) != identity
+        file_identity(os.fstat(descriptor)) != identity
+        or file_identity(os.stat(path, follow_symlinks=False)) != identity
     ):
         raise ValueError(changed)
 
@@ -202,9 +203,9 @@ class PublicationLink(NamedTuple):
         # the unlink and its durability barrier in the same opened directory.
         directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            expected = _file_identity(self.published)
+            expected = file_identity(self.published)
             for name in (path.name, self.temporary.name):
-                if _file_identity(os.stat(name, dir_fd=directory, follow_symlinks=False)) != expected:
+                if file_identity(os.stat(name, dir_fd=directory, follow_symlinks=False)) != expected:
                     raise ValueError("History publication link changed before cleanup.")
             os.unlink(self.temporary.name, dir_fd=directory)
             os.fsync(directory)
