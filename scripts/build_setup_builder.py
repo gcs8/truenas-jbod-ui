@@ -44,7 +44,7 @@ def manifest(root):
         raise ValueError('Review the released image reference before generating a package.')
     installer = {name: (SRC / source).read_text(encoding='utf-8') for name, source in
                  [('install.sh', 'install.sh'), ('setup/prepare.py', 'prepare.py'), ('setup/storage_trust.py', 'storage_trust.py')]}
-    return dict(data, release=TAG, releaseRevision=revision, image=pinned, version=2, schemaVersion=1, packageVersion=2,
+    return dict(data, release=TAG, releaseRevision=revision, image=pinned, version=3, schemaVersion=1, packageVersion=3,
                 installer=installer)
 
 

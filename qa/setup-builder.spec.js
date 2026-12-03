@@ -49,6 +49,9 @@ for (const [width, advanced] of [[390, false], [390, true], [1920, false], [1920
       await page.getByRole('radio', {name:'I have my own certificate authority file (advanced)'}).check();
       await page.locator('#access').selectOption('lan');
       await expect(page.locator('#basic')).toBeChecked();
+      await expect(page.locator('#adminLan')).not.toBeChecked();
+      await expect(page.locator('#adminLanHelp')).toContainText('unencrypted');
+      if (width === 1920) await page.locator('#adminLan').check();
       await page.locator('#password').fill('synthetic example');
       await page.getByRole('radio', {name:'Always follow the newest release'}).check();
       for (const label of await page.locator('.radio-choice span').all()) {
@@ -74,6 +77,8 @@ for (const [width, advanced] of [[390, false], [390, true], [1920, false], [1920
     await expect(page.locator('#handSteps')).not.toBeVisible();
     await page.locator('#manual summary').click();
     await expect(page.locator('#handSteps')).toContainText('docker compose pull && docker compose up -d');
+    if (!advanced) await expect(page.locator('#handSteps')).toContainText('installation/.accepted-storage.pem');
+    if (advanced && width === 390) await expect(page.locator('#handSteps')).toContainText('ssh -N -L 8082:127.0.0.1:8082');
     execFileSync(process.env.PYTHON || 'python3', ['-c', `
 import json, zipfile, hashlib, sys
 with zipfile.ZipFile(sys.argv[1]) as z:
@@ -85,7 +90,11 @@ with zipfile.ZipFile(sys.argv[1]) as z:
     assert m['updates'] == ('latest' if advanced else 'release')
     assert m['release_digest'].startswith('sha256:' + m['release_digest_short'])
     assert (m['image'].endswith(':latest') if advanced else m['image'].endswith('@' + m['release_digest']))
-    assert set(z.namelist()) == set(m['sha256']) | {'manifest.json'}
+    assert m['format_version'] == 3
+    secrets = {n for n in z.namelist() if n.startswith('secrets/')}
+    assert set(m['secret_files']) == secrets and set(m['sha256']).isdisjoint(secrets)
+    assert set(z.namelist()) == set(m['sha256']) | secrets | {'manifest.json'}
+    assert ('ADMIN_BIND_ADDRESS=' + ('0.0.0.0' if advanced and sys.argv[4] == '1920' else '127.0.0.1')) in z.read('.env').decode().splitlines()
     assert all(hashlib.sha256(z.read(k)).hexdigest() == v for k,v in m['sha256'].items())
     assert {'.env', 'docker-compose.yml', 'config/config.yaml', 'README.txt', 'install.sh', 'setup/prepare.py'} <= set(m['sha256'])
     assert z.getinfo('install.sh').external_attr >> 16 == 0o100700
@@ -93,7 +102,7 @@ with zipfile.ZipFile(sys.argv[1]) as z:
     assert sys.argv[2] in z.read('.env').decode().splitlines()
     assert b'sample credential' == z.read(sys.argv[3])
 `, zip, 'COMPOSE_PROFILES=' + (advanced ? 'history,admin,backup-scheduler' : ''),
-      'secrets/truenas_api_' + (advanced ? 'password' : 'key')]);
+      'secrets/truenas_api_' + (advanced ? 'password' : 'key'), String(width)]);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     expect(requests).toEqual([]); expect(errors).toEqual([]);
   });

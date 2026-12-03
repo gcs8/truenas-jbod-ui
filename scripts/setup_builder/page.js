@@ -30,6 +30,8 @@
     el('firstHelp').hidden = o.trust !== 'first';
     el('trustRow').hidden = only; el('profileRow').hidden = !only; el('caRow').hidden = only || o.trust !== 'file';
     el('accessControls').hidden = !(o.access === 'lan' || o.admin || o.basic || el('advanced').open);
+    el('adminLanRow').hidden = !(o.admin && o.access === 'lan');
+    if (el('adminLanRow').hidden) el('adminLan').checked = false;
     el('accessWarning').hidden = o.access !== 'lan'; el('loginFields').hidden = !o.basic;
     el('updateHelp').textContent = o.updates === 'latest' ? 'Any pull can change the version without review.' : 'Staying on this release keeps the exact image shown above.';
     el('updates').setAttribute('aria-describedby','updateHelp');

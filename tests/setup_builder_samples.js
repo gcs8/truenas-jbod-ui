@@ -9,6 +9,7 @@ async function samples() {
       const opts = {...defaults(manifest), platform, host: 'array.example.test:9443', key: 'example value $!#',
         apiUser: 'reader', sshUser: 'reader', history: !!(mask & 1), admin: !!(mask & 2), backup: !!(mask & 4)};
       opts.access = mask & 1 ? 'lan' : 'local';
+      opts.adminLan = mask === 7;
       opts.updates = mask & 4 ? 'latest' : 'release';
       opts.trust = ['first', 'system', 'file'][mask % 3];
       if (opts.access === 'lan' || opts.admin) Object.assign(opts, {basic:true,login:'reader',password:'example login'});

@@ -12,7 +12,7 @@ const SetupPackage = (() => {
   }
   function defaults(m) {
     const d = m.defaults;
-    return {platform:m.platformDefault, host:'', key:'', apiUser:'', history:false, admin:false, backup:false,
+    return {platform:m.platformDefault, host:'', key:'', apiUser:'', history:false, admin:false, adminLan:false, backup:false,
       updates:'release', access:'local', uid:d.APP_UID, gid:d.APP_GID, basic:false, login:'operator', password:'', origin:'',
       trust:'first', ssh:false, sshUser:'', profile:'', data:'./data'};
   }
@@ -63,9 +63,11 @@ const SetupPackage = (() => {
     }
     const profiles = chosen.flatMap(n => services[n].profiles || []);
     const lan = o.access === 'lan', bind = lan ? m.defaults.APP_BIND_ADDRESS : m.defaults.HISTORY_BIND_ADDRESS;
+    const adminLan = o.admin && lan && o.adminLan === true;
+    const loopback = m.defaults.HISTORY_BIND_ADDRESS;
     const browserHost = lan ? 'docker-host.invalid' : bind;
     Object.assign(env, {COMPOSE_PROFILES:profiles.join(','), APP_BIND_ADDRESS:bind, APP_UID:o.uid, APP_GID:o.gid,
-      ADMIN_BIND_ADDRESS:bind, HISTORY_BIND_ADDRESS:m.defaults.HISTORY_BIND_ADDRESS, ADMIN_ALLOWED_HOSTS:browserHost});
+      ADMIN_BIND_ADDRESS:adminLan ? bind : loopback, HISTORY_BIND_ADDRESS:m.defaults.HISTORY_BIND_ADDRESS, ADMIN_ALLOWED_HOSTS:browserHost});
     const uiUrl = o.origin || `http://${browserHost}:${m.defaults.APP_PORT}`;
     env.APP_PUBLIC_ORIGIN = uiUrl;
     function secret(name, value) {
@@ -109,7 +111,7 @@ const SetupPackage = (() => {
       }
     }
     if (o.basic) { env.ADMIN_AUTH_MODE = 'basic'; env.ADMIN_AUTH_USERNAME = o.login; secret('admin_auth_password', o.password); }
-    if (o.admin) env.ADMIN_PUBLIC_ORIGIN = `http://${browserHost}:${m.defaults.ADMIN_PORT}`;
+    if (o.admin) env.ADMIN_PUBLIC_ORIGIN = `http://${adminLan ? browserHost : loopback}:${m.defaults.ADMIN_PORT}`;
     if (o.history) {
       env.HISTORY_PUBLIC_ORIGIN = `http://${env.HISTORY_BIND_ADDRESS}:${m.defaults.HISTORY_PORT}`;
       env.HISTORY_REFRESH_AUTH_MODE = 'token'; secret('history_refresh_token', historyToken);
@@ -136,7 +138,10 @@ sudo install -d -o 0 -g ${o.gid} -m 2750 backup-status`);
     manual.push('After the files above are in place, validate and start:', 'docker compose config --quiet',
       'docker compose pull && docker compose up -d', 'docker compose ps', `Open ${uiUrl} in your browser. Look for the selected system and its disks.`,
       ...(!lan ? [`Using a remote Docker host? From your own computer, forward the UI port over SSH: ssh -N -L ${m.defaults.APP_PORT}:${bind}:${m.defaults.APP_PORT} USER@DOCKER-HOST. Replace USER and DOCKER-HOST with your Linux login and Docker host address, then open http://127.0.0.1:${m.defaults.APP_PORT}.`] : []),
-      ...(o.admin ? [`Admin opens at ${env.ADMIN_PUBLIC_ORIGIN} (use the Docker host address for LAN access) and stops after an hour. Remove admin from COMPOSE_PROFILES when you no longer need it.`] : []),
+      ...(o.admin ? [`Admin stops after one hour. Remove admin from COMPOSE_PROFILES when you no longer need it.`,
+        ...(adminLan ? ['Admin is published on the LAN. Use an encrypted VPN or HTTPS for sign-in.'] :
+          [`For remote Admin, run this on your own computer: ssh -N -L ${m.defaults.ADMIN_PORT}:${loopback}:${m.defaults.ADMIN_PORT} USER@DOCKER-HOST. Replace USER and DOCKER-HOST, then open ${env.ADMIN_PUBLIC_ORIGIN}.`])] : []),
+      ...(!sshOnly(o.platform) && o.trust === 'first' ? ["If your storage certificate changes, first confirm its new fingerprint independently. For a legitimate rotation, delete only installation/.accepted-storage.pem in the extracted folder and rerun ./install.sh. Compare the new fingerprint before typing yes."] : []),
       ...(o.history ? ['Open History after the first collection to check for temperature samples.'] : []),
       'If disks are missing, check the storage address, credentials, and certificate trust. Keep the zip private; it is not encrypted.');
     const needsSsh = o.ssh || sshOnly(o.platform), needsCa = o.trust === 'file' && !sshOnly(o.platform);
@@ -150,6 +155,7 @@ sudo install -d -o 0 -g ${o.gid} -m 2750 backup-status`);
     ];
     Object.assign(files, m.installer);
     files['setup/options.json'] = JSON.stringify({url:uiUrl, gid:Number(o.gid), ssh:needsSsh, ca:needsCa,
+      admin_tunnel_port:o.admin && !adminLan ? Number(m.defaults.ADMIN_PORT) : null,
       backup:o.backup, access:o.access, updates:o.updates, image, trust:sshOnly(o.platform) ? 'ssh' : o.trust, storage:host, secrets:Object.keys(compose.secrets || {}),
       mounts:[...new Set(Object.values(services).flatMap(s => s.volumes.filter(v => v.startsWith('./')).map(v => v.split(':')[0].slice(2))))]}, null, 2) + '\n';
     if (needsSsh) files['config/ssh/README.txt'] = `Place your read-only private key (${m.sshKey.split('/').pop()}, mode 0600) and verified known_hosts here before running install.sh. No hardware control commands.\n`;

@@ -16,7 +16,7 @@ test('install the downloaded package on a scratch host', {skip: !process.env.SET
   t.after(() => fs.rmSync(tmp, {recursive:true, force:true}));
   const pkg = path.join(tmp, 'package'), bin = path.join(tmp, 'bin'), log = path.join(tmp, 'calls');
   fs.mkdirSync(pkg,{mode:0o700}); fs.mkdirSync(bin); fs.writeFileSync(log,'');
-  const opts = {...defaults(m), host:'nas.example.test', trust:'system', key:'synthetic-fixture-only'};
+  const opts = {...defaults(m), host:'nas.example.test', trust:'system', key:'synthetic-fixture-only', admin:true, basic:true, password:'synthetic-login'};
   const {files,instructions} = build(m, opts, 'test-only');
   assert.ok(files['install.sh'], 'the ZIP must ship its installer');
   assert.equal(instructions.length,4); assert.equal(instructions[2],'./install.sh');
@@ -32,14 +32,17 @@ test('install the downloaded package on a scratch host', {skip: !process.env.SET
   const unknown = path.join(pkg,'installation'); fs.mkdirSync(unknown,{mode:0o700}); fs.writeFileSync(path.join(unknown,'keep'),'unrelated');
   assert.notEqual(run('--force').status,0); assert.equal(fs.readFileSync(path.join(unknown,'keep'),'utf8'),'unrelated');
   assert.equal(fs.readFileSync(log,'utf8'),''); fs.rmSync(unknown,{recursive:true});
+  fs.writeFileSync(path.join(pkg,'secrets/truenas_api_key'),'synthetic replacement');
   const first = run(); assert.equal(first.status,0,first.stderr); assert.match(first.stdout,/http:\/\/127\.0\.0\.1:8080/);
+  assert.match(first.stdout, /ssh -N -L 8082:127\.0\.0\.1:8082 USER@DOCKER-HOST/);
+  assert.match(files['README.txt'], /ssh -N -L 8082:127\.0\.0\.1:8082/);
   const calls = () => fs.readFileSync(log,'utf8').trim().split('\n');
   assert.match(calls().join('\n'),/config --quiet\n[^\n]*pull\n[^\n]*up -d --wait --wait-timeout \d+/);
   assert.ok(calls().every(line => line.includes('-f docker-compose.yml') && !line.includes('irrelevant.yml')));
   const runtime=path.join(pkg,'installation'), config=path.join(runtime,'config/config.yaml');
   assert.equal(fs.statSync(runtime).mode & 0o777,0o700);
   assert.equal(fs.readFileSync(config,'utf8'),files['config/config.yaml']);
-  assert.equal(fs.readFileSync(path.join(runtime,'secrets/truenas_api_key'),'utf8'),opts.key);
+  assert.equal(fs.readFileSync(path.join(runtime,'secrets/truenas_api_key'),'utf8'),'synthetic replacement');
   assert.equal(run().status,0); // no duplicate prompts or file replacement
   fs.appendFileSync(config,'# operator change\n');
   const before=calls().length; assert.notEqual(run().status,0); assert.equal(calls().length,before);
@@ -95,3 +98,15 @@ test('advanced package asks only for missing human inputs and keeps the recovery
       assert.equal(metadata,'0:0:600');
     } else assert.equal(fs.readFileSync(path.join(runtime,'config/backup-secrets/archive-passphrase'),'utf8'),'synthetic recovery phrase');
   });
+
+test('installer explains its Linux and flock prerequisites before opening a lock', {skip:process.platform !== 'linux'}, t => {
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'jbod-prereq-'));
+  t.after(() => fs.rmSync(bin, {recursive:true, force:true}));
+  for (const [system, reason] of [['Darwin', 'This installer runs on a Linux Docker host'], ['Linux', 'flock is missing, install util-linux']]) {
+    fs.writeFileSync(path.join(bin,'uname'), `#!/bin/sh\nprintf '%s\\n' '${system}'\n`, {mode:0o700});
+    const result = spawnSync('/bin/bash',[path.join(root,'scripts/setup_builder/install.sh')],
+      {cwd:bin,encoding:'utf8',env:{HOME:bin,PATH:bin}});
+    assert.notEqual(result.status,0); assert.ok(result.stderr.includes(reason),result.stderr);
+    assert.doesNotMatch(result.stderr,/Another installer/);
+  }
+});

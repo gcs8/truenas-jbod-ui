@@ -62,7 +62,7 @@ class SetupBuilderTests(unittest.TestCase):
         expected_image = model['image'].partition('@')[0] + ':latest' if mask & 4 else model['image']
         self.assertEqual(env['JBOD_UI_IMAGE'], expected_image)
         self.assertEqual(env['APP_BIND_ADDRESS'], '0.0.0.0' if mask & 1 else '127.0.0.1')
-        self.assertEqual(env['ADMIN_BIND_ADDRESS'], env['APP_BIND_ADDRESS'])
+        self.assertEqual(env['ADMIN_BIND_ADDRESS'], '0.0.0.0' if mask == 7 else '127.0.0.1')
         package = json.loads(files['manifest.json'])
         self.assertEqual(package['network_access'], 'lan' if mask & 1 else 'local')
         self.assertEqual(package['updates'], 'latest' if mask & 4 else 'release')
@@ -73,7 +73,7 @@ class SetupBuilderTests(unittest.TestCase):
         self.assertEqual(env['APP_PUBLIC_ORIGIN'], 'https://ui.example.test' if mask == 7
                          else 'http://' + ('docker-host.invalid' if mask & 1 else '127.0.0.1') + ':8080')
         if mask & 2:
-            self.assertEqual(env['ADMIN_PUBLIC_ORIGIN'], 'http://' + env['ADMIN_ALLOWED_HOSTS'] + ':8082')
+            self.assertEqual(env['ADMIN_PUBLIC_ORIGIN'], 'http://' + ('docker-host.invalid' if mask == 7 else '127.0.0.1') + ':8082')
         expected = {'enclosure-ui'} | {f'enclosure-{p}' for i, p in enumerate(('history','admin','backup-scheduler')) if mask & (1 << i)}
         self.assertEqual(set(compose['services']), expected)
         for svc in compose['services'].values():
@@ -93,7 +93,10 @@ class SetupBuilderTests(unittest.TestCase):
                 self.assertEqual(env['HISTORY_REFRESH_TOKEN_FILE'], effective['enclosure-history']['environment']['HISTORY_REFRESH_TOKEN_FILE'])
                 self.assertEqual(effective['enclosure-history']['environment']['HISTORY_PUBLIC_ORIGIN'], 'http://127.0.0.1:8081')
             if mask & 2:
-                self.assertEqual(env['ADMIN_AUTH_MODE'], effective['enclosure-admin']['environment']['ADMIN_AUTH_MODE'])
+                admin = effective['enclosure-admin']
+                self.assertEqual(admin['environment']['ADMIN_AUTH_MODE'], 'basic')
+                self.assertEqual(admin['ports'][0]['host_ip'], '0.0.0.0' if mask == 7 else '127.0.0.1')
+                self.assertEqual(env['ADMIN_AUTH_MODE'], admin['environment']['ADMIN_AUTH_MODE'])
             if mask & 4:
                 self.assertIn(str(env['APP_GID']), effective['enclosure-backup-scheduler']['group_add'])
         else:

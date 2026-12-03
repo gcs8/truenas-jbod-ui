@@ -17,7 +17,7 @@ from typing import NoReturn
 
 ROOT = Path.cwd()
 DEST = ROOT / 'installation'
-RECEIPT = '.jbod-setup-v2'
+RECEIPT = '.jbod-setup-v3'
 BASE = {'.env', 'docker-compose.yml', 'config/config.yaml', 'README.txt', 'install.sh', 'setup/prepare.py',
         'setup/options.json', 'setup/storage_trust.py'}
 SECRET_NAMES = {'truenas_api_key', 'truenas_api_password', 'admin_auth_password', 'history_refresh_token'}
@@ -86,12 +86,12 @@ def validate_package():
     manifest = regular(ROOT / 'manifest.json')
     doc = json.loads(manifest)
     hashes = doc['sha256']
-    if doc['format_version'] != 2 or not isinstance(hashes, dict) or not BASE <= hashes.keys() <= (
-            BASE | {'config/ssh/README.txt'} | {'secrets/' + s for s in SECRET_NAMES}):
+    if doc['format_version'] != 3 or not isinstance(hashes, dict) or not BASE <= hashes.keys() <= (
+            BASE | {'config/ssh/README.txt'}):
         refuse('This installer does not recognize the package format.')
     files = {}
     for name, expected in hashes.items():
-        data = regular(ROOT / name, private=name.startswith('secrets/'))
+        data = regular(ROOT / name)
         if hashlib.sha256(data).hexdigest() != expected:
             refuse('A downloaded file has changed. Unpack a fresh copy of setup.zip.')
         files[name] = data
@@ -106,6 +106,15 @@ def validate_package():
     if (type(plan['gid']) is not int or not 0 < plan['gid'] <= 2147483647
             or not isinstance(plan['secrets'], list) or not set(plan['secrets']) <= SECRET_NAMES):
         refuse('Invalid group or secret selection.')
+    # Credentials have no content-derived fingerprint in the manifest, only an allowlisted presence record.
+    secret_files = doc['secret_files']
+    allowed_secrets = {'secrets/' + name for name in plan['secrets']}
+    if not isinstance(secret_files, list) or any(not isinstance(p, str) or p not in allowed_secrets for p in secret_files):
+        refuse('Invalid secret file list.')
+    if len(set(secret_files)) != len(secret_files):
+        refuse('Duplicate secret file in package.')
+    for name in secret_files:
+        files[name] = regular(ROOT / name, private=True)
     url = urlsplit(plan['url'])
     if (url.scheme not in {'http', 'https'} or not url.hostname or url.username is not None or url.password is not None
             or url.path or url.query or url.fragment or not re.fullmatch(r'[a-zA-Z0-9.:/\[\]-]+', plan['url'])):
@@ -250,6 +259,7 @@ def prepare(force):
                 refuse('An installation folder is no longer a directory. No components were started.')
     for n in ('config', 'config/ssh', 'secrets'):
         ensure_directory(DEST / n)
+    reconfirmed_leaf = False
     if plan['trust'] == 'first':
         spec = importlib.util.spec_from_file_location('storage_trust', ROOT / 'setup/storage_trust.py')
         if not spec or not spec.loader:
@@ -260,7 +270,14 @@ def prepare(force):
         cached = regular(witness, private=True) if os.path.lexists(witness) else None
         if cached is None and not sys.stdin.isatty():
             refuse('Run ./install.sh in a terminal to check and accept the storage certificate.')
-        leaf = trust.confirm_leaf(plan['storage'], cached, input, sys.stderr)
+        try:
+            leaf = trust.confirm_leaf(plan['storage'], cached, input, sys.stderr)
+        except ValueError as exc:
+            if cached is not None:
+                refuse(f'{exc} If you have independently confirmed a legitimate rotation, delete only '
+                       'installation/.accepted-storage.pem and rerun ./install.sh to review the new fingerprint.')
+            raise
+        reconfirmed_leaf = cached is None
         output['config/storage-ca.pem'] = leaf
         output[witness.name] = leaf
     # Decide all conflicts before changing any managed file. Never replace state or a backup passphrase.
@@ -271,7 +288,7 @@ def prepare(force):
             previous = regular(target, private=name.startswith('secrets/') or name == SSH_KEY)
             if (data is None and previous) or previous == data:
                 continue
-            if not force:
+            if not force and not (name == 'config/storage-ca.pem' and reconfirmed_leaf):
                 refuse('An installed file has changed. Keep it, or run ./install.sh --force to restore files from this same package.')
         writes[name] = data
     for n, data in writes.items():
@@ -281,7 +298,11 @@ def prepare(force):
         publish(DEST / n, data)
     if plan['backup']:
         backups(plan['gid'])
-    print(url)
+    print(f'Your enclosure UI is ready. Open {url} and look for your disks.')
+    port = plan.get('admin_tunnel_port')
+    if type(port) is int and 0 < port <= 65535:
+        print(f'To open Admin remotely, run this on your computer (replace USER and DOCKER-HOST):\n'
+              f'ssh -N -L {port}:127.0.0.1:{port} USER@DOCKER-HOST\nThen open http://127.0.0.1:{port}.')
 
 
 if __name__ == '__main__':

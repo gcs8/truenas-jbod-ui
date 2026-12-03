@@ -82,7 +82,7 @@ fs.writeFileSync(process.argv[3],archive.zip(await archive.seal(pack.files,m)));
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         a, expected = certificate(root, 1)
-        b, _ = certificate(root, 2)
+        b, rotated = certificate(root, 2)
         for name, ctx, success in [('accepted', a, True), ('changed', b, False)]:
             folder = root / name
             folder.mkdir(mode=0o700)
@@ -92,19 +92,32 @@ fs.writeFileSync(process.argv[3],archive.zip(await archive.seal(pack.files,m)));
             binary.mkdir()
             (binary / 'docker').write_text('#!/bin/sh\nprintf "called\\n" >> "$HOME/calls"\n')
             (binary / 'docker').chmod(0o700)
-            with server([a, ctx]) as origin:
+            with server(([a, a, b, b, b] if success else [a, ctx])) as origin:
                 subprocess.run(['node', '-e', make_zip, manifest, origin, str(root / 'setup.zip')], cwd=repo, check=True)
                 subprocess.run(['unzip', '-q', str(root / 'setup.zip')], cwd=folder, check=True)
-                result = subprocess.run(['script', '-qefc', './install.sh', '/dev/null'], cwd=folder,
-                                        input=b'yes\n', capture_output=True, timeout=12,
-                                        env={'HOME': str(home), 'PATH': str(binary) + os.pathsep + '/usr/bin:/bin'})
+                def install():
+                    return subprocess.run(['script', '-qefc', './install.sh', '/dev/null'], cwd=folder,
+                                          input=b'yes\n', capture_output=True, timeout=12,
+                                          env={'HOME': str(home), 'PATH': str(binary) + os.pathsep + '/usr/bin:/bin'})
+                result = install()
+                if success:
+                    installed = folder / 'installation/config/storage-ca.pem'
+                    witness = folder / 'installation/.accepted-storage.pem'
+                    assert installed.read_bytes() == expected == witness.read_bytes()
+                    blocked = install()
+                    assert blocked.returncode != 0 and installed.read_bytes() == expected == witness.read_bytes()
+                    witness.unlink()  # operator explicitly requests re-acceptance
+                    replacement = install()
+                    assert replacement.returncode == 0, 're-acceptance must work without --force'
+                    assert b'installation/.accepted-storage.pem' in blocked.stdout and b'./install.sh' in blocked.stdout
+                    assert installed.read_bytes() == rotated == witness.read_bytes()
             installed = folder / 'installation/config/storage-ca.pem'
             assert (result.returncode == 0) == success, result.stdout[-600:]
             assert b'Example fixture 1' in result.stdout and b'SHA-256 fingerprint' in result.stdout
             assert (home / 'calls').exists() == success
             assert installed.exists() == success
             if success:
-                assert ssl.PEM_cert_to_DER_cert(installed.read_text()) == ssl.PEM_cert_to_DER_cert(expected.decode())
+                assert ssl.PEM_cert_to_DER_cert(installed.read_text()) == ssl.PEM_cert_to_DER_cert(rotated.decode())
                 settings = (folder / 'installation/config/config.yaml').read_text()
                 assert 'verify_ssl: true' in settings and 'verify_ssl: false' not in settings
             else:
