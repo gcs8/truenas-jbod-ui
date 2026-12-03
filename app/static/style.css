@@ -7001,6 +7001,13 @@ button.fabric-trace-crumb:hover {
     min-width: 820px;
   }
 
+  /* Keep the four module rows at the board image's calibrated spacing.
+     The shell already scrolls when the desktop view is zoomed. */
+  .nvme-carrier-canvas:not(.is-aoc-slg4-2h8m2) {
+    min-width: 902px;
+    aspect-ratio: 902 / 526;
+  }
+
   .fabric-lane-board,
   .fabric-impact-grid {
     grid-template-columns: 1fr;

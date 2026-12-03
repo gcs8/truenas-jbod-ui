@@ -104,18 +104,31 @@ def build_wiring_snapshot(source, wiring: DemoWiring) -> SasFabricSnapshot:
         name = domain.controller
         cid = f"controller:{name}"
         member_slots = sorted(n for chip in domain.expanders for n, _ in chip.ports)
+        seed = next(c for c in source.enclosure.storage_fabric.controllers if c.id == name)
         controller: dict[str, Any] = {"id": cid, "name": name, "board": domain.board, "chip": domain.chip,
+                                     "device": seed.device, "firmware": seed.firmware, "temperature": seed.temperature_c,
                                      "sas_address": address(2, unit), "phy_rows": [], "related_slots": member_slots}
         controllers.append(controller)
         node(cid, "controller", name, raw=controller, related_slots=member_slots)
+        controller["path_counts"] = {group.state: len(group.slot_numbers) for group in seed.paths}
+        nodes[cid].display_label = seed.label
+        nodes[cid].metrics = {key: controller[key] for key in ("path_counts", "firmware", "temperature")}
+        nodes[cid].status = "degraded" if any(g.state != "active" for g in seed.paths) else "online"
         host_link = edge("host", cid, "host-controller")
-        path = node(f"path:{name}:unknown", "path", f"{name} disk paths", controller_id=cid,
-                    related_slots=member_slots, status="unknown")
-        paths.append({"id": path, "controller": name, "state": "unknown", "count": len(member_slots), "slots": member_slots})
-        path_link = edge(cid, path, "controller-path", related_slots=member_slots)
-        path_nodes = ["host", cid, path]
-        path_links = [host_link, path_link]
+        member_path = {}
+        path_traces = {}
+        for group in seed.paths:
+            path = node(f"path:{name}:{group.state}", "path", group.label, controller_id=cid,
+                        related_slots=group.slot_numbers, status=group.state)
+            record = {"id": path, "controller": name, "state": group.state, "count": len(group.slot_numbers), "slots": group.slot_numbers}
+            paths.append(record)
+            path_link = edge(cid, path, "controller-path", related_slots=group.slot_numbers, status=group.state)
+            path_traces[path] = SasFabricTrace(id=path, label=group.label, kind="path", slots=group.slot_numbers,
+                                               node_ids=["host", cid, path], link_ids=[host_link, path_link], metrics=record)
+            for n in group.slot_numbers:
+                member_path[n] = (path, path_link, group.state)
         chips = []
+        ancestors = []
         for i, chip in enumerate(domain.expanders):
             tag = f"demo-expander-{unit}-{i}"
             xid = f"expander:{tag}"
@@ -124,6 +137,8 @@ def build_wiring_snapshot(source, wiring: DemoWiring) -> SasFabricSnapshot:
                                    "related_slots": [n for n, _ in chip.ports]}
             node(xid, "expander", tag, controller_id=cid, related_slots=raw["related_slots"], raw_id=raw["sas_address"], raw=raw)
             parent = controller if chip.parent is None else chips[chip.parent]
+            raw["sas_level"] = 1 + parent.get("sas_level", 0)
+            nodes[xid].raw["sas_level"] = raw["sas_level"]
             parent_phys = parent["phy_rows" if chip.parent is None else "phys"]
             for a, b in chip.lanes:
                 parent_phys.append({"phy": a, "remote_phy": b, "device": "SMP Target", "dev_handle": raw["dev_handle"]})
@@ -132,25 +147,33 @@ def build_wiring_snapshot(source, wiring: DemoWiring) -> SasFabricSnapshot:
                          reported_lanes={"basis": "reciprocal_reported_phy_rows", "lane_count": len(chip.lanes),
                                          "source_phys": [a for a, _ in chip.lanes], "target_phys": [b for _, b in chip.lanes],
                                          "lanes": [{"source_phy": a, "target_phy": b} for a, b in chip.lanes]})
+            chain_nodes, chain_links = ancestors[chip.parent] if chip.parent is not None else ([], [])
+            ancestors.append(([*chain_nodes, xid], [*chain_links, cable]))
             enclosure = enclosures[chip.enclosure]["id"]
-            attached = edge(xid, enclosure, "expander-enclosure")
-            path_nodes.extend([xid, enclosure])
-            path_links.extend([cable, attached])
+            logical = enclosures[chip.enclosure]["logical_id"]
+            observation = node(f"mpr-enclosure:{name}:{chip.enclosure}", "mpr-enclosure",
+                               f"Demo backplane {chip.enclosure + 1}", controller_id=cid,
+                               related_slots=raw["related_slots"], raw={"logical_id": logical})
+            edge(enclosure, observation, "enclosure-observation")
+            attached = edge(xid, observation, "expander-enclosure")
+            for path in {member_path[n][0] for n, _ in chip.ports}:
+                path_traces[path].node_ids.extend([xid, observation, enclosure])
+                path_traces[path].link_ids.extend([cable, attached])
             for n, phy in chip.ports:
+                path, path_link, role = member_path[n]
                 handle = f"{256 + n:04x}"
                 raw["phys"].append({"phy": phy, "dev_handle": handle, "device": "SAS Target"})
                 ports[n].append({"controller": name, "member_device_name": f"demo-port-{unit}-{n:02d}",
                                  "handle": handle, "parent": raw["dev_handle"], "sas_address": address(4 + unit, n),
-                                 "expander_ids": [xid], "enclosure_id": enclosure, "state": "unknown"})
-                bay_nodes[n].extend([cid, path, xid])
-                bay_links[n].extend([host_link, path_link, cable, attached, edge(path, f"bay:{n}", "path-bay", slot=n)])
+                                 "expander_ids": [xid], "enclosure_id": observation, "physical_enclosure_id": enclosure, "state": role})
+                bay_nodes[n].extend([cid, path, *chain_nodes, xid, observation])
+                bay_links[n].extend([host_link, path_link, *chain_links, cable, attached, edge(path, f"bay:{n}", "path-bay", slot=n, status=role)])
             chips.append(raw)
             expanders.append(raw)
-        traces.append(SasFabricTrace(id=path, label=f"{name} disk paths", kind="path", node_ids=list(dict.fromkeys(path_nodes)),
-                                     link_ids=path_links, slots=member_slots, metrics={"state": "unknown", "count": len(member_slots)}))
+        traces.extend(path_traces.values())
     for slot in source.slots:
         n = slot.slot
-        states = [{"controller": m["controller"], "state": "unknown", "device_name": m["member_device_name"]} for m in ports[n]]
+        states = [{"controller": m["controller"], "state": m["state"], "device_name": m["member_device_name"]} for m in ports[n]]
         traces.append(SasFabricTrace(id=f"bay:{n}", label=f"Bay {n:02d}", kind="bay", slots=[n],
                                      node_ids=list(dict.fromkeys(["host", *bay_nodes[n]])), link_ids=list(dict.fromkeys(bay_links[n])),
                                      metrics={"device_name": slot.device_name, "pool_name": slot.pool_name, "vdev_name": slot.vdev_name,
@@ -160,5 +183,6 @@ def build_wiring_snapshot(source, wiring: DemoWiring) -> SasFabricSnapshot:
                              generated_at=source.generated_at, snapshot_cache_state="hit", source_cache_state="hit",
                              nodes=list(nodes.values()), links=links, traces=traces, controllers=controllers,
                              expanders=expanders, enclosures=enclosures, paths=paths,
-                             raw={"fabric_domain": "sas_fabric", "fabric_kind": "core_mpr"},
-                             warnings=["Synthetic wiring example. Path health, live rates and counters are not included."])
+                             raw={"fabric_domain": "sas_fabric", "fabric_kind": "core_mpr", "controller_read": {
+                                 "counts": dict.fromkeys(("controllers", "paths", "expanders", "enclosures"), "complete")}},
+                             warnings=["Synthetic wiring example. Path states are illustrative; live rates and counters are not included."])

@@ -166,7 +166,7 @@ class CurrentSourceDemoArtifactTests(unittest.TestCase):
         "preloadedHistoryBySlot", "preloadedSmartSummariesBySlot",
         "preloadedSnapshotsByEnclosure", "preloadedSnapshotSmartSummaries",
         "preloadedStorageViewSmartSummaries", "preloadedHistorySummary",
-        "preloadedSasFabric",
+        "preloadedSasFabric", "preloadedDemoSystems",
     )
 
     @classmethod
@@ -557,19 +557,48 @@ class PublicDemoFixtureTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         clear_export_caches()
 
+    def test_system_catalog_keeps_each_shelf_under_its_own_system(self) -> None:
+        data = json.loads(PUBLIC_DEMO_FIXTURE_PATH.read_text(encoding="utf-8"))
+        self.assertIn("systems", data, "demo needs a system catalog")
+        self.assertEqual([(s["platform"], [len(e["slots"]) for e in s["enclosures"]]) for s in data["systems"]],
+                         [("core", [60, 24]), ("scale", [24, 12]), ("quantastor", [24, 24])])
+        self.assertEqual(data["default_system_id"], data["systems"][0]["id"])
+        for mutate in (lambda p: p["systems"][1].update(extra_fact=True),
+                       lambda p: p["systems"][2].update(id=p["systems"][1]["id"]),
+                       lambda p: p["systems"][0]["enclosures"][1]["slots"].pop()):
+            candidate = json.loads(json.dumps(data))
+            mutate(candidate)
+            with self.assertRaises(ValidationError):
+                PublicDemoFixture.model_validate(candidate)
+
+    def test_other_shelves_preserve_path_members_and_shared_identity(self) -> None:
+        core = build_public_demo_snapshot_bundle()
+        front = core.live_enclosure_snapshots["demo-core-front"]
+        self.assertEqual([len(s.multipath.members) if s.multipath else 0 for s in front.slots if s.present],
+                         [2, 2, 4, 2, 4, 2])
+        scale = build_public_demo_snapshot_bundle(system_id="demo-scale")
+        groups = [{s.attached_sas_address for s in shelf.slots if s.present}
+                  for shelf in scale.live_enclosure_snapshots.values()]
+        self.assertTrue(all(len(g) == 1 and None not in g for g in groups))
+        self.assertTrue(groups[0].isdisjoint(groups[1]))
+        payload = json.loads(PUBLIC_DEMO_FIXTURE_PATH.read_text(encoding="utf-8"))
+        payload["systems"][2]["enclosures"][1]["slots"][0]["serial"] = "DEMO-SN-HA-SHARED-9999"
+        with self.assertRaisesRegex(ValidationError, "shared presentations"):
+            PublicDemoFixture.model_validate(payload)
+
     def test_checked_in_fixture_is_complete_synthetic_schema(self) -> None:
         fixture = load_public_demo_fixture(PUBLIC_DEMO_FIXTURE_PATH)
 
-        self.assertEqual(fixture.schema_version, 1)
+        self.assertEqual(fixture.schema_version, 2)
         self.assertEqual(fixture.provenance, "synthetic")
         self.assertEqual(fixture.history_window_hours, 168)
-        self.assertEqual(len(fixture.slots), 60)
-        self.assertEqual([slot.slot for slot in fixture.slots], list(range(60)))
-        self.assertEqual({view.id for view in fixture.storage_views}, {"boot-doms", "nvme-carrier-x4"})
+        self.assertEqual(len(fixture.scope().slots), 60)
+        self.assertEqual([slot.slot for slot in fixture.scope().slots], list(range(60)))
+        self.assertEqual({view.id for view in fixture.scope().storage_views}, {"boot-doms", "nvme-carrier-x4"})
 
     def test_checked_in_fixture_declares_a_synthetic_storage_fabric(self) -> None:
         fixture = load_public_demo_fixture(PUBLIC_DEMO_FIXTURE_PATH)
-        fabric = fixture.storage_fabric
+        fabric = fixture.scope().enclosure.storage_fabric
 
         self.assertEqual(len(fabric.controllers), 2)
         self.assertEqual(
@@ -584,16 +613,16 @@ class PublicDemoFixtureTests(unittest.IsolatedAsyncioTestCase):
             for path in controller.paths
             for slot_number in path.slot_numbers
         ]
-        self.assertEqual(sorted(covered), list(range(60)))
-        self.assertEqual(len(covered), len(set(covered)), "paths must not claim the same bay twice")
+        self.assertEqual(len(covered), 90)
+        self.assertEqual(len(set(covered)), 45, "two presentations of the same 45 bays")
 
     def test_fixture_rejects_overlapping_fabric_paths(self) -> None:
         payload = json.loads(PUBLIC_DEMO_FIXTURE_PATH.read_text(encoding="utf-8"))
-        payload["storage_fabric"]["controllers"][1]["paths"][0]["slot_range"] = [0, 59]
+        payload["systems"][0]["enclosures"][0]["storage_fabric"]["controllers"][0]["paths"][1]["slot_numbers"] = [0]
 
         with self.assertRaisesRegex(
             ValidationError,
-            r"storage fabric paths must cover bays 0-59 exactly once",
+            r"fabric path lists overlap on one controller",
         ):
             PublicDemoFixture.model_validate(payload)
 
@@ -605,7 +634,7 @@ class PublicDemoFixtureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["platform"], "core")
         self.assertEqual(payload["selected_enclosure_id"], PUBLIC_DEMO_ENCLOSURE_ID)
         self.assertEqual(len(payload["controllers"]), 2)
-        self.assertEqual(len(payload["paths"]), 2)
+        self.assertEqual(len(payload["paths"]), 3)
 
         lane_one = [
             slot_number
@@ -624,11 +653,11 @@ class PublicDemoFixtureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(lane_one), len(set(lane_one)))
         self.assertEqual(len(lane_two), len(set(lane_two)))
         self.assertIn("bay:57", {trace["id"] for trace in payload["traces"]})
-        self.assertEqual({p["state"] for p in payload["paths"]}, {"unknown"})
+        self.assertEqual([p["state"] for p in payload["paths"]], ["active", "fail", "active"])
 
     def test_wiring_refuses_unbounded_or_ambiguous_endpoint_evidence(self) -> None:
         source = json.loads(PUBLIC_DEMO_FIXTURE_PATH.read_text(encoding="utf-8"))
-        chip = source["storage_fabric"]["wiring"]["domains"][0]["expanders"][0]
+        chip = source["systems"][0]["enclosures"][0]["storage_fabric"]["wiring"]["domains"][0]["expanders"][0]
         for field, invalid in (("parent", 0), ("ports", chip["ports"] * 61),
                                ("lanes", [chip["lanes"][0]] * 2), ("enclosure", 127),
                                ("sas_address", "not-a-fixture-field")):
@@ -668,7 +697,7 @@ class PublicDemoFixtureTests(unittest.IsolatedAsyncioTestCase):
 
     def test_fixture_rejects_a_storage_view_missing_a_template_slot(self) -> None:
         payload = json.loads(PUBLIC_DEMO_FIXTURE_PATH.read_text(encoding="utf-8"))
-        payload["storage_views"][0]["slots"].pop()
+        payload["systems"][0]["storage_views"][0]["slots"].pop()
 
         with self.assertRaisesRegex(
             ValidationError,
@@ -686,7 +715,7 @@ class PublicDemoFixtureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snapshot.selected_profile.face_style, "top-loader")
         self.assertEqual(snapshot.layout_slot_count, 60)
         self.assertEqual(slots[12].state.value, "empty")
-        self.assertEqual(slots[57].model, "Demo Flash SSD 4TB")
+        self.assertEqual(slots[57].model, "SAMSUNG MZILT3T8HALS/007")
         self.assertEqual(slots[57].serial, "DEMO-SN-CORE-0057")
         self.assertEqual(slots[57].vdev_name, "mirror-8")
         self.assertEqual(bundle.smart_summary_cache["57"]["temperature_c"], 30)
@@ -696,7 +725,24 @@ class PublicDemoFixtureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([slot.slot_label for slot in boot.slots], ["DOM-A", "DOM-B"])
         self.assertEqual(nvme.slot_layout, [[3], [2], [1], [0]])
         self.assertEqual([slot.slot_label for slot in nvme.slots], ["M2-1", "M2-2", "M2-3", "M2-4"])
-        self.assertEqual(nvme.slots[0].model, "Demo NVMe Flash 2TB")
+        self.assertEqual([slot.slot_size for slot in nvme.slots], ["2280", "22110", "22110", "2280"])
+        self.assertEqual([slot.model for slot in nvme.slots], [
+            "Samsung SSD 970 EVO 2TB", "INTEL SSDPEL1K200GA",
+            "INTEL SSDPEL1K200GA", "Samsung SSD 970 EVO 2TB",
+        ])
+        for slot in nvme.slots:
+            summary = bundle.storage_view_smart_summary_cache[nvme.id][str(slot.slot_index)]
+            self.assertEqual(summary["form_factor"], f"M.2 {slot.slot_size}")
+            self.assertEqual(summary["rotation_rate_rpm"], 0)
+        self.assertEqual([s.size_bytes for s in nvme.slots], [2000398934016, 200049647616, 200049647616, 2000398934016])
+
+    def test_fixture_rejects_invalid_or_inapplicable_module_length(self) -> None:
+        for view_index, length in [(0, "2280"), (1, "2290")]:
+            with self.subTest(view_index=view_index, length=length):
+                payload = json.loads(PUBLIC_DEMO_FIXTURE_PATH.read_text(encoding="utf-8"))
+                payload["systems"][0]["storage_views"][view_index]["slots"][0]["m2_form_factor"] = length
+                with self.assertRaises(ValidationError):
+                    PublicDemoFixture.model_validate(payload)
 
     async def test_public_demo_embeds_all_declared_images_for_strict_source_parity(self) -> None:
         from scripts.public_demo_source_parity import inline_source_errors

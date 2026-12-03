@@ -40,7 +40,7 @@ test("the generated public demo embeds a frozen fabric payload that lights the b
   assert.equal(payload.available, true);
   assert.equal(payload.platform, "core");
   assert.equal(payload.controllers.length, 2);
-  assert.equal(payload.paths.length, 2);
+  assert.equal(payload.paths.length, 3);
   assert.equal(payload.expanders.length, 4);
 
   const laneSlots = new Map();
