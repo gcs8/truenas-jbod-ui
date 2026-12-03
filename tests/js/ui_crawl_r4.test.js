@@ -75,11 +75,30 @@ function fakeAppliance({ holdIdentify = null } = {}) {
       const led = /^\/api\/slots\/(\d+)\/led$/.exec(url.pathname);
       response.setHeader("Content-Type", "application/json");
       if (led && request.method === "POST") {
-        const action = JSON.parse(body || "{}").action;
+        const payload = JSON.parse(body || "{}");
+        const action = payload.action;
+        const leaseBootEpoch = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        if (action === "ISSUE") {
+          return response.end(JSON.stringify({
+            ok: true,
+            lease_issued: true,
+            slot: Number(led[1]),
+            requested_active: false,
+            lease_generation: payload.lease_generation,
+            lease_boot_epoch: leaseBootEpoch,
+          }));
+        }
         if (action === "IDENTIFY" && holdIdentify) await holdIdentify;
         if (action === "IDENTIFY") lit.add(led[1]);
         else lit.delete(led[1]);
-        return response.end(JSON.stringify({ ok: true, identify_active: action === "IDENTIFY" }));
+        return response.end(JSON.stringify({
+          ok: true,
+          slot: Number(led[1]),
+          identify_active: action === "IDENTIFY",
+          requested_active: action === "IDENTIFY",
+          lease_generation: payload.lease_generation,
+          lease_boot_epoch: leaseBootEpoch,
+        }));
       }
       if (url.pathname === "/api/inventory") {
         return response.end(JSON.stringify({ slots: [5, 6].map((slot) => ({ slot, state: "healthy", identify_active: lit.has(String(slot)) })) }));
@@ -121,7 +140,7 @@ function shiftLeaseWallFields(file, ms) {
   fs.writeFileSync(file, JSON.stringify(doc));
 }
 
-const CLEAR_LINE = /^POST \/api\/slots\/5\/led\?system_id=sys-a&enclosure_id=enc-1 \{"action":"CLEAR"\}/;
+const CLEAR_LINE = /^POST \/api\/slots\/5\/led\?system_id=sys-a&enclosure_id=enc-1 \{"action":"CLEAR","lease_generation":"[^"]+"(?:,"lease_boot_epoch":"[^"]+")?\}/;
 
 test("#1131 killing the crawler before the reply leaves its watchdog covering a late identify", async () => {
   const held = Promise.withResolvers();
