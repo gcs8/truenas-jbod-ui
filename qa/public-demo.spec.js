@@ -104,13 +104,14 @@ test("public demo static artifact is explorable without a live backend", async (
   });
 
   await page.goto(pathToFileURL(demoPath).href, { waitUntil: "load" });
+  const multi = path.resolve(demoPath) !== path.resolve(path.join(repoRoot, "public-demo", "index.html"));
 
   const selector = page.locator("#enclosure-select");
   await expect(page.locator(".snapshot-banner-badge")).toContainText("Demo data");
-  await expect(page.locator("#header-summary")).toContainText("A 60-bay JBOD with made-up disks.");
+  await expect(page.locator("#header-summary")).toContainText(multi ? "Demo 60-Bay Top Loader" : "A 60-bay JBOD with made-up disks.");
   await expect(page.locator(".snapshot-banner-meta")).toContainText("Captured");
-  await expect(page.locator(".snapshot-banner-meta")).toContainText("60 bays, 2 views");
-  await expect(page.locator(".snapshot-banner-about")).toContainText("1 event");
+  await expect(page.locator(".snapshot-banner-meta")).toContainText(multi ? "3 systems" : "60 bays, 2 views");
+  await expect(page.locator(".snapshot-banner-about")).toContainText(multi ? "Sample history" : "1 event");
   await expect(page.locator(".snapshot-banner-about")).not.toContainText("1 events");
   await expect(page.locator(".snapshot-banner-about")).toContainText("Synthetic IDs");
   await expect(page.locator(".snapshot-banner-about")).toContainText("Source revision");
@@ -189,7 +190,7 @@ test("public demo static artifact is explorable without a live backend", async (
   // not own are placeholders - dim where the fixture has a disk, empty where
   // it does not.
   await expect(firstLayout.locator('button.sas-fabric-bay-chip[data-sas-fabric-slot="0"]')).toHaveCount(1);
-  await expect(firstLayout.locator('button.sas-fabric-bay-chip[data-sas-fabric-slot="57"]')).toHaveCount(0);
+  await expect(firstLayout.locator('button.sas-fabric-bay-chip[data-sas-fabric-slot="57"]')).toHaveCount(multi ? 1 : 0);
   await expect(firstLayout.locator("span.sas-fabric-bay-chip.is-outside")).not.toHaveCount(0);
   await expect(firstLayout.locator("span.sas-fabric-bay-chip.is-empty")).not.toHaveCount(0);
 
@@ -218,7 +219,7 @@ test("public demo static artifact is explorable without a live backend", async (
   await expect(page.locator("#slot-grid .slot-tile.selected")).toHaveCount(0);
   await expect(page.locator("#detail-empty")).toContainText("Select a slot tile");
   await page.locator('#slot-grid .slot-tile[data-slot="57"]').click();
-  await expect(page.locator("#detail-kv-grid")).toContainText("Demo Flash SSD 4TB");
+  await expect(page.locator("#detail-kv-grid")).toContainText(multi ? "SAMSUNG MZILT3T8HALS/007" : "Demo Flash SSD 4TB");
   await expect(page.locator("#detail-kv-grid")).toContainText("DEMO-SN-CORE-0057");
   await expect(page.locator("#detail-kv-grid")).toContainText("mirror-8");
   await expect(page.locator("#multipath-context")).toContainText("when the copy was saved");
@@ -242,7 +243,7 @@ test("public demo static artifact is explorable without a live backend", async (
   await selector.selectOption("view:boot-doms");
   await expect(page.locator("#enclosure-panel-title")).toContainText("Demo Boot Modules");
   await page.locator('#slot-grid .slot-tile[data-slot="0"]').click();
-  await expect(page.locator("#detail-kv-grid")).toContainText("Demo Boot Flash 128GB");
+  await expect(page.locator("#detail-kv-grid")).toContainText(multi ? "SuperMicro SSD" : "Demo Boot Flash 128GB");
   await expect(page.locator("#detail-kv-grid")).toContainText("34 C");
   await selector.selectOption("view:nvme-carrier-x4");
   await expect(page.locator("#enclosure-panel-title")).toContainText("Demo 4x NVMe Carrier");
@@ -272,8 +273,27 @@ test("public demo static artifact is explorable without a live backend", async (
   await expect(page.locator("#export-mappings-button")).toBeHidden();
   await expect(page.locator("#import-mappings-button")).toBeHidden();
   await expect(page.locator("#sas-fabric-refresh-button")).toBeHidden();
-  await expect(page.locator("#system-select")).toBeHidden();
-  await expect(page.locator("#system-select-static")).toHaveText("Demo Storage Host");
+  if (multi) {
+    const systems = page.locator("#system-select");
+    await expect(systems).toBeEnabled();
+    for (const [id, shelf, serial] of [["demo-scale", "Demo SCALE front", "DEMO-SN-SCALE-FRONT-0000"],
+                                        ["demo-ha", "Demo shared shelf - head A", "DEMO-SN-HA-SHARED-0000"]]) {
+      await systems.selectOption(id);
+      await expect(page.locator("#enclosure-panel-title")).toContainText(shelf);
+      await page.locator('#slot-grid .slot-tile[data-slot="0"]').click();
+      await expect(page.locator("#detail-kv-grid")).toContainText(serial);
+      await page.locator("#history-toggle-button").click();
+      await expect(page.locator("#history-metric-grid")).toContainText("Temperature");
+      await expect(selector.locator('option[value="view:nvme-carrier-x4"]')).toHaveCount(0);
+    }
+    await page.goBack();
+    await expect(systems).toHaveValue("demo-scale");
+    await systems.selectOption("demo-system");
+    await expect(selector.locator('option[value="view:nvme-carrier-x4"]')).toHaveCount(1);
+  } else {
+    await expect(page.locator("#system-select")).toBeHidden();
+    await expect(page.locator("#system-select-static")).toHaveText("Demo Storage Host");
+  }
   expect(await visibleDisabledControls(page)).toEqual([]);
   expect(consoleErrors).toEqual([]);
   expect(outboundRequests).toEqual([]);

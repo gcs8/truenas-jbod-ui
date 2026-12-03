@@ -10,7 +10,7 @@ You can also download the page and open it directly from disk.
 ## What you can explore
 
 The demo shows an invented TrueNAS CORE system with a 60-bay top-loading
-enclosure. It also includes two saved or virtual views, slot history, a heat-map
+enclosure. The next stable build adds an offline system selector for TrueNAS CORE, TrueNAS SCALE and QuantaStor HA. Both HA head views show the same shared shelf. Models and capacities describe the hardware; identifiers and readings are synthetic. The demo also includes saved or virtual views, slot history, a heat-map
 timeline, and a read-only Storage Fabric summary.
 
 You can select slots, inspect disk and topology details, switch views, open slot

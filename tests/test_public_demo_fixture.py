@@ -557,19 +557,33 @@ class PublicDemoFixtureTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         clear_export_caches()
 
+    def test_system_catalog_keeps_each_shelf_under_its_own_system(self) -> None:
+        data = json.loads(PUBLIC_DEMO_FIXTURE_PATH.read_text(encoding="utf-8"))
+        self.assertIn("systems", data, "demo needs a system catalog")
+        self.assertEqual([(s["platform"], [len(e["slots"]) for e in s["enclosures"]]) for s in data["systems"]],
+                         [("core", [60, 24]), ("scale", [24, 12]), ("quantastor", [24, 24])])
+        self.assertEqual(data["default_system_id"], data["systems"][0]["id"])
+        for mutate in (lambda p: p["systems"][1].update(extra_fact=True),
+                       lambda p: p["systems"][2].update(id=p["systems"][1]["id"]),
+                       lambda p: p["systems"][0]["enclosures"][1]["slots"].pop()):
+            candidate = json.loads(json.dumps(data))
+            mutate(candidate)
+            with self.assertRaises(ValidationError):
+                PublicDemoFixture.model_validate(candidate)
+
     def test_checked_in_fixture_is_complete_synthetic_schema(self) -> None:
         fixture = load_public_demo_fixture(PUBLIC_DEMO_FIXTURE_PATH)
 
-        self.assertEqual(fixture.schema_version, 1)
+        self.assertEqual(fixture.schema_version, 2)
         self.assertEqual(fixture.provenance, "synthetic")
         self.assertEqual(fixture.history_window_hours, 168)
-        self.assertEqual(len(fixture.slots), 60)
-        self.assertEqual([slot.slot for slot in fixture.slots], list(range(60)))
-        self.assertEqual({view.id for view in fixture.storage_views}, {"boot-doms", "nvme-carrier-x4"})
+        self.assertEqual(len(fixture.scope().slots), 60)
+        self.assertEqual([slot.slot for slot in fixture.scope().slots], list(range(60)))
+        self.assertEqual({view.id for view in fixture.scope().storage_views}, {"boot-doms", "nvme-carrier-x4"})
 
     def test_checked_in_fixture_declares_a_synthetic_storage_fabric(self) -> None:
         fixture = load_public_demo_fixture(PUBLIC_DEMO_FIXTURE_PATH)
-        fabric = fixture.storage_fabric
+        fabric = fixture.scope().enclosure.storage_fabric
 
         self.assertEqual(len(fabric.controllers), 2)
         self.assertEqual(
@@ -584,16 +598,16 @@ class PublicDemoFixtureTests(unittest.IsolatedAsyncioTestCase):
             for path in controller.paths
             for slot_number in path.slot_numbers
         ]
-        self.assertEqual(sorted(covered), list(range(60)))
-        self.assertEqual(len(covered), len(set(covered)), "paths must not claim the same bay twice")
+        self.assertEqual(len(covered), 90)
+        self.assertEqual(len(set(covered)), 45, "two presentations of the same 45 bays")
 
     def test_fixture_rejects_overlapping_fabric_paths(self) -> None:
         payload = json.loads(PUBLIC_DEMO_FIXTURE_PATH.read_text(encoding="utf-8"))
-        payload["storage_fabric"]["controllers"][1]["paths"][0]["slot_range"] = [0, 59]
+        payload["systems"][0]["enclosures"][0]["storage_fabric"]["controllers"][0]["paths"][1]["slot_numbers"] = [0]
 
         with self.assertRaisesRegex(
             ValidationError,
-            r"storage fabric paths must cover bays 0-59 exactly once",
+            r"fabric path lists overlap on one controller",
         ):
             PublicDemoFixture.model_validate(payload)
 
@@ -619,16 +633,16 @@ class PublicDemoFixtureTests(unittest.IsolatedAsyncioTestCase):
             if path["controller"] == "demo-hba-1"
             for slot_number in path["slots"]
         ]
-        self.assertEqual(sorted(lane_one), list(range(45)))
-        self.assertEqual(sorted(lane_two), list(range(45, 60)))
+        self.assertEqual(sorted(lane_one), sorted(lane_two))
+        self.assertEqual(len(lane_one), 45)
 
         kinds = {node["kind"] for node in payload["nodes"]}
-        self.assertEqual(kinds, {"host", "controller", "expander", "ses-enclosure"})
+        self.assertEqual(kinds, {"host", "controller", "ses-enclosure"})
         self.assertEqual(
             sorted(trace["kind"] for trace in payload["traces"] if trace["kind"] != "bay"),
             ["path", "path", "path"],
         )
-        self.assertIn("bay:57", {trace["id"] for trace in payload["traces"]})
+        self.assertIn("bay:demo-hba-1:57", {trace["id"] for trace in payload["traces"]})
         self.assertEqual(
             [path["state"] for path in payload["paths"]],
             ["active", "fail", "active"],
@@ -642,7 +656,7 @@ class PublicDemoFixtureTests(unittest.IsolatedAsyncioTestCase):
 
     def test_fixture_rejects_a_storage_view_missing_a_template_slot(self) -> None:
         payload = json.loads(PUBLIC_DEMO_FIXTURE_PATH.read_text(encoding="utf-8"))
-        payload["storage_views"][0]["slots"].pop()
+        payload["systems"][0]["storage_views"][0]["slots"].pop()
 
         with self.assertRaisesRegex(
             ValidationError,
@@ -660,7 +674,7 @@ class PublicDemoFixtureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snapshot.selected_profile.face_style, "top-loader")
         self.assertEqual(snapshot.layout_slot_count, 60)
         self.assertEqual(slots[12].state.value, "empty")
-        self.assertEqual(slots[57].model, "Demo Flash SSD 4TB")
+        self.assertEqual(slots[57].model, "SAMSUNG MZILT3T8HALS/007")
         self.assertEqual(slots[57].serial, "DEMO-SN-CORE-0057")
         self.assertEqual(slots[57].vdev_name, "mirror-8")
         self.assertEqual(bundle.smart_summary_cache["57"]["temperature_c"], 30)
@@ -685,7 +699,7 @@ class PublicDemoFixtureTests(unittest.IsolatedAsyncioTestCase):
         for view_index, length in [(0, "2280"), (1, "2290")]:
             with self.subTest(view_index=view_index, length=length):
                 payload = json.loads(PUBLIC_DEMO_FIXTURE_PATH.read_text(encoding="utf-8"))
-                payload["storage_views"][view_index]["slots"][0]["m2_form_factor"] = length
+                payload["systems"][0]["storage_views"][view_index]["slots"][0]["m2_form_factor"] = length
                 with self.assertRaises(ValidationError):
                     PublicDemoFixture.model_validate(payload)
 

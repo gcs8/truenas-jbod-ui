@@ -942,6 +942,7 @@ class SnapshotExportService:
         metrics_service_name: str = "enclosure-ui",
         work_coordinator: SnapshotExportWorkCoordinator | None = None,
         embed_all_images: bool = False,
+        demo_systems_json: str | None = None,
     ) -> None:
         self.settings = settings
         self.history_backend = history_backend
@@ -951,6 +952,7 @@ class SnapshotExportService:
         # Public-demo source parity requires all declared image substitutions.
         # Ordinary exports retain hardware-selective embedding.
         self._embed_all_images = embed_all_images
+        self._demo_systems_json = demo_systems_json
         self._history_cache = EXPORT_HISTORY_CACHE
         self._render_cache = EXPORT_RENDER_CACHE
         self._zip_cache = EXPORT_ZIP_CACHE
@@ -1522,6 +1524,7 @@ class SnapshotExportService:
                 "settings": self.settings,
                 "app_version": __version__,
                 "initial_snapshot_json": json.dumps(snapshot_for_export.model_dump(mode="json")),
+                "demo_systems_json": self._demo_systems_json,
                 "initial_storage_view_runtime_json": json.dumps(storage_view_runtime_for_context.model_dump(mode="json")),
                 "snapshot_mode": True,
                 "preloaded_smart_summary_json": json.dumps(smart_summary_cache_for_export),
@@ -2861,6 +2864,7 @@ class SnapshotExportService:
             [
                 "render",
                 f"images={'all' if self._embed_all_images else 'selected'}",
+                hashlib.sha256(self._demo_systems_json.encode()).hexdigest() if self._demo_systems_json else "",
                 self._build_render_source_signature(snapshot, configured_hostnames),
                 f"smart={self._smart_summary_cache_fingerprint(smart_summary_cache)}",
                 f"live={self._live_enclosure_snapshots_fingerprint(live_enclosure_snapshots)}",

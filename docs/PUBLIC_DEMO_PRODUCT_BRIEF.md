@@ -35,7 +35,7 @@ A successful demo check proves only that the checked public fixture renders and 
 
 ## Fixture strategy
 
-`tests/fixtures/public_demo/public_demo.json` is the only data input. Its schema allows one synthetic TrueNAS CORE system, a synthetic 60-bay enclosure, deterministic disks and gaps, two synthetic views, preloaded history, and a bounded fabric summary. Identifiers use explicit `demo-*` and `DEMO-*` forms.
+`tests/fixtures/public_demo/public_demo.json` is the only data input. The next stable build includes a system selector for TrueNAS CORE, TrueNAS SCALE and QuantaStor HA. Each system has its own enclosure layouts, saved views, SMART details and sample history. The two HA head selections show the same shared disks, not two independent sets. Model names and capacities describe hardware; identities and telemetry are invented. Identifiers use explicit `demo-*` and `DEMO-*` forms.
 
 `app/services/public_demo_fixture.py` rejects unknown fields and values that do not match the fixture contract. `scripts/build_public_demo.py` ignores ambient app configuration and local runtime state. `scripts/public_demo_inputs.py` declares the complete source graph. The generated artifact embeds a hash for every declared input.
 
