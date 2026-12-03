@@ -1131,7 +1131,10 @@ class HANodeRequest(BaseModel):
 class SystemSetupRequest(BaseModel):
     system_id: str | None = None
     label: str
-    platform: Literal["core", "scale", "linux", "quantastor", "esxi", "ipmi"] = "core"
+    platform: Literal["core", "scale", "linux", "quantastor", "esxi", "ipmi", "proxmox"] = "core"
+    token_id: str | None = None
+    token_secret_file: str | None = None
+    tls_leaf_sha256: str | None = None
     truenas_host: str
     api_key: str | None = None
     api_user: str | None = None

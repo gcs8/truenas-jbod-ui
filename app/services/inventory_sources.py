@@ -58,6 +58,7 @@ from app.services.parsers import (
     fixed_device_sg_ses_reads,
     normalize_text,
 )
+from app.services.proxmox_api import MIN_CLUSTER_REFRESH_SECONDS, Cluster, ReadFailure
 from app.services.sas_fabric import (
     CORE_DMIDECODE_SLOT_OPTIONAL_COMMAND,
     CORE_MPR_DMESG_EVENTS_COMMAND,
@@ -73,7 +74,7 @@ from app.services.ssh_probe import (
     ssh_failure_reason,
 )
 from app.services.supermicro_bmc import BMCInventory
-from app.services.tls_context import certificate_verification_failure_reason
+from app.services.tls_context import TlsTrustConfigurationError, certificate_verification_failure_reason
 from app.services.truenas_ws import LocalServiceError, TrueNASAPIBusyError, TrueNASRawData, log_failure
 
 # The same logger object as ``app.services.inventory.logger``.
@@ -291,6 +292,7 @@ class InventorySourceBundle:
     bmc_inventory: BMCInventory | None = None
     parsed_ssh_data_by_enclosure: dict[str, ParsedSSHData] = field(default_factory=dict)
     publication: SourcePublication = field(default_factory=SourcePublication, repr=False, compare=False)
+    proxmox: Cluster | None = None
 
 # --- Names that stay in app.services.inventory, looked up there at each use ---
 
@@ -331,6 +333,8 @@ class InventorySourceCollectionMixin:
       ``_fetch_scale_ses_overlay``, ``_quantastor_reported_host_warnings``,
       ``_scale_expected_ses_missing_failure``, ``_should_probe_unifi_gpio_debug``,
       and on the class ``_local_failure_sentence``;
+    - Proxmox read admission: ``_source_bundle`` and ``_source_bundle_published_sequence``
+      from the host, and the per-instance ``_proxmox_read_window`` set after each cluster read;
     - state, initialized by the host's constructor: ``_esxi_storcli_swapped``,
       ``_smp_counter_capability``, ``_smp_counter_checked_at``,
       ``_smp_counter_last_read``, ``_smp_counter_reads``,
@@ -1343,7 +1347,48 @@ class InventorySourceCollectionMixin:
             commands.append(CORE_MPR_SYSCTL_LOCATION_COMMAND)
         return commands
 
+    # Monotonic end of the cooldown and the only source publication it can reuse.
+    _proxmox_read_window = (0.0, 0)
+
+    def _proxmox_read_cooling_down(self) -> bool:
+        until, sequence = self._proxmox_read_window
+        return sequence > 0 and time.monotonic() < until
+
+    def _reuse_proxmox_cluster_read(self) -> bool:
+        if not self._proxmox_read_cooling_down():
+            return False
+        bundle = self._source_bundle
+        if bundle is None or bundle.publication.sequence != self._proxmox_read_window[1]:
+            # The last attempt was invalidated or abandoned. Don't resurrect an old read.
+            raise _facade.SnapshotStateBusyError(reason="proxmox-read-cooldown")
+        return True
+
     async def _collect_inventory_source_bundle(self) -> InventorySourceBundle:
+        if self.system.truenas.platform == "proxmox":
+            cluster = None
+            try:
+                worker = asyncio.get_running_loop().run_in_executor(None, copy_context().run, self.truenas_client.collect)
+                cluster = await _drain_inventory_worker(worker)
+            except (ReadFailure, TlsTrustConfigurationError) as exc:
+                reason = str(exc) if isinstance(exc, ReadFailure) else "invalid TLS trust configuration"
+                message = f"Proxmox API: {reason}."
+                warnings = [message]
+            else:
+                warnings = cluster.warnings
+                message = "Proxmox API member list read."
+            finally:
+                # The per-system source lock is still held. Even cancellation waits for
+                # the worker to finish; space the next read from completion, not start.
+                self._proxmox_read_window = (
+                    time.monotonic() + MIN_CLUSTER_REFRESH_SECONDS, self._source_bundle_published_sequence + 1,
+                )
+            return InventorySourceBundle(
+                raw_data=TrueNASRawData([], [], [], {}, []), ssh_outputs={}, ssh_collected=False,
+                warnings=warnings, sources={"api": SourceStatus(enabled=True, ok=cluster is not None, message=message),
+                                           "ssh": SourceStatus(enabled=False, ok=True),
+                                           "bmc": SourceStatus(enabled=False, ok=True)},
+                scale_ses_data=ParsedSSHData(), quantastor_ses_data=ParsedSSHData(), proxmox=cluster,
+            )
         warnings: list[str] = []
         api_enabled = self.system.truenas.platform not in {"linux", "esxi", "ipmi"}
         bmc_enabled = bool(self.system.bmc.enabled and self.bmc_service is not None)

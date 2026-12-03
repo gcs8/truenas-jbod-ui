@@ -1242,7 +1242,9 @@
         profileId: null,
         profileLabel: null,
         eyebrow: `${systemLabel} / All disks`,
-        summary: "Disks on this system, numbered in the order TrueNAS lists them. Positions here are not physical bays.",
+        summary: state.snapshot.selected_system_platform === "proxmox"
+          ? "Local disks on this cluster member. Positions here are not physical bays."
+          : "Disks on this system, numbered in the order TrueNAS lists them. Positions here are not physical bays.",
         enclosureTitle: enclosureLabel,
         edgeLabel: "Not a physical layout",
         faceStyle: "generic",
@@ -10258,6 +10260,7 @@
     const key = String(platform || "core").toLowerCase();
     if (key === "core" || key === "scale") return "TrueNAS API";
     if (key === "quantastor") return "QuantaStor API";
+    if (key === "proxmox") return "Proxmox VE API";
     if (key === "esxi") return "ESXi API";
     return null;
   }
@@ -10508,6 +10511,7 @@
       "storcli-slot": "SSH (StorCLI)",
       ubntstorage: "SSH (UniFi storage)",
       "system-inventory": "disk list",
+      "proxmox-api": "Proxmox VE disk list",
       synthetic_fixture: "demo data",
       manual: "saved assignment",
       import: "imported assignment",

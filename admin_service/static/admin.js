@@ -176,6 +176,8 @@
     setupSystemLabel: document.getElementById("setup-system-label"),
     setupSystemId: document.getElementById("setup-system-id"),
     setupPlatform: document.getElementById("setup-platform"),
+    setupProxmoxToken: document.getElementById("setup-proxmox-token-id"),
+    setupProxmoxPin: document.getElementById("setup-proxmox-pin"),
     setupProfile: document.getElementById("setup-profile"),
     setupMakeDefault: document.getElementById("setup-make-default"),
     setupPlatformHelp: document.getElementById("setup-platform-help"),
@@ -1444,7 +1446,7 @@
   const BMC_ONLY_BOOTSTRAP_NOTE = "This system is managed through its BMC. No host login is needed.";
 
   function platformSupportsBootstrap(platform = currentSetupPlatform()) {
-    return !["esxi", "ipmi"].includes(String(platform || "").toLowerCase());
+    return !["esxi", "ipmi", "proxmox"].includes(String(platform || "").toLowerCase());
   }
 
   function platformSupportsEsxiHostPrep(platform = currentSetupPlatform()) {
@@ -1452,7 +1454,7 @@
   }
 
   function platformSupportsSavedSudo(platform = currentSetupPlatform()) {
-    return !["esxi", "ipmi"].includes(String(platform || "").toLowerCase());
+    return !["esxi", "ipmi", "proxmox"].includes(String(platform || "").toLowerCase());
   }
 
   function setupPlatformUsesSshOnlyHost(platform = currentSetupPlatform()) {
@@ -5155,6 +5157,8 @@
     if (elements.setupEnclosureFilter) {
       elements.setupEnclosureFilter.value = "";
     }
+    if (elements.setupProxmoxToken) elements.setupProxmoxToken.value = "";
+    if (elements.setupProxmoxPin) elements.setupProxmoxPin.value = "";
     setRedactedSecretField(elements.setupApiKey, false);
     if (elements.setupApiUser) {
       elements.setupApiUser.value = "";
@@ -5306,6 +5310,8 @@
     if (elements.setupPlatform) {
       elements.setupPlatform.value = system.platform || "core";
     }
+    if (elements.setupProxmoxToken) elements.setupProxmoxToken.value = system.token_id || "";
+    if (elements.setupProxmoxPin) elements.setupProxmoxPin.value = system.tls_leaf_sha256 || "";
     renderProfileOptions();
     if (elements.setupProfile) {
       elements.setupProfile.value = state.selectedProfileId;
@@ -5572,6 +5578,16 @@
               : null,
         })),
       view_order: Array.isArray(state.viewOrder) ? state.viewOrder.slice() : [],
+      ...(platform === "proxmox" ? {
+        token_id: elements.setupProxmoxToken?.value.trim(),
+        tls_leaf_sha256: elements.setupProxmoxPin?.value.trim(),
+        token_secret_file: null,
+        verify_ssl: true, api_key: null, api_user: null, api_password: null, enclosure_filter: null,
+        ssh_enabled: false, ssh_host: null, ssh_user: null, ssh_password: null, ssh_sudo_password: null,
+        ssh_commands: [], ssh_commands_action: "default", ssh_commands_source_system_id: null,
+        bmc_enabled: false, bmc_host: null, bmc_username: null, bmc_password: null,
+        default_profile_id: null, storage_views: [], auto_storage_views: false, view_order: [],
+      } : {}),
       replace_existing: Boolean(state.loadedSystemId && normalizedSystemId === state.loadedSystemId),
       // The system this payload was cloned FROM. Sent whenever a loaded system
       // is saved under a new id, whatever the operator did to the SSH command

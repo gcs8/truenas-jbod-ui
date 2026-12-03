@@ -292,6 +292,10 @@ def build_sas_fabric_snapshot(
     expander_counter_capability: str | None = None,
     expander_counter_reads: Mapping[tuple[int, str], KeptCounterRead] | None = None,
 ) -> SasFabricSnapshot:
+    if system.truenas.platform == "proxmox":
+        return SasFabricSnapshot(available=False, system_id=system.id, system_label=system.label,
+                                 platform="proxmox", selected_enclosure_id=snapshot.selected_enclosure_id,
+                                 sources=sources or {}, warnings=[*(warnings or []), "Proxmox SAN paths were not read."])
     context = _build_sas_fabric_context(
         system=system,
         snapshot=snapshot,

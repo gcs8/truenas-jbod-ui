@@ -12,6 +12,7 @@ import types
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, Literal, Union, get_args, get_origin
+from urllib.parse import urlsplit
 from weakref import WeakValueDictionary
 
 import yaml
@@ -197,6 +198,27 @@ TRUENAS_MIDDLEWARE_SOFT_CALL_LIMIT = 10
 CORE_DEFAULT_MAX_CONCURRENT_CALLS = 4
 SCALE_DEFAULT_MAX_CONCURRENT_CALLS = 8
 
+PROXMOX_DEFAULT_API_PORT = 8006
+PROXMOX_TOKEN_SECRET_PREFIX = "/run/secrets/proxmox-v1-"
+
+
+def normalized_proxmox_endpoint(host: str) -> str:
+    """Canonical scheme, host and effective port for a Proxmox API origin."""
+    url = urlsplit(host)
+    hostname = (url.hostname or "").lower().rstrip(".")
+    authority_host = f"[{hostname}]" if ":" in hostname else hostname
+    return f"{url.scheme.lower()}://{authority_host}:{url.port or PROXMOX_DEFAULT_API_PORT}"
+
+
+def proxmox_token_secret_path(host: str, token_id: str | None, tls_leaf_sha256: str | None) -> str:
+    """Stable, filesystem-safe path for one endpoint/token/pin credential binding."""
+    binding = json.dumps(
+        ["proxmox-token-binding-v1", normalized_proxmox_endpoint(host), token_id or "", tls_leaf_sha256 or ""],
+        ensure_ascii=True,
+        separators=(",", ":"),
+    ).encode("ascii")
+    return PROXMOX_TOKEN_SECRET_PREFIX + hashlib.sha256(binding).hexdigest()
+
 
 class TrueNASConfig(BaseModel):
     model_config = ConfigDict(hide_input_in_errors=True)
@@ -205,7 +227,10 @@ class TrueNASConfig(BaseModel):
     api_key: str = ""
     api_user: str = ""
     api_password: str = ""
-    platform: Literal["core", "scale", "linux", "quantastor", "esxi", "ipmi"] = "core"
+    platform: Literal["core", "scale", "linux", "quantastor", "esxi", "ipmi", "proxmox"] = "core"
+    token_id: str | None = None
+    token_secret_file: str | None = None
+    tls_leaf_sha256: str | None = None
     # Wire protocol for the middleware websocket. "ddp" is the legacy
     # /websocket endpoint every CORE and SCALE release exposes; "jsonrpc" is
     # the JSON-RPC 2.0 API that SCALE 25.04+ documents as supported and that
@@ -229,6 +254,28 @@ class TrueNASConfig(BaseModel):
     max_concurrent_calls: int | None = Field(
         default=None, ge=1, le=TRUENAS_MIDDLEWARE_SOFT_CALL_LIMIT,
     )
+
+    @model_validator(mode="after")
+    def validate_proxmox_connection(self) -> "TrueNASConfig":
+        if self.platform != "proxmox":
+            return self
+        url = urlsplit(self.host)
+        if (url.scheme != "https" or not url.hostname or url.username is not None or url.password is not None
+                or url.path not in ("", "/") or url.query or url.fragment or url.port == 0 or not self.verify_ssl):
+            raise ValueError("Proxmox requires a verified HTTPS origin without a path or credentials.")
+        if not re.fullmatch(r"[a-zA-Z0-9_.-]+@[a-zA-Z0-9_.-]+![a-zA-Z0-9_.-]+", self.token_id or ""):
+            raise ValueError("Proxmox requires a token ID in user@realm!token form.")
+        if not re.fullmatch(r"[0-9a-f]{64}", self.tls_leaf_sha256 or ""):
+            raise ValueError("Proxmox requires a lowercase SHA-256 leaf certificate fingerprint.")
+        # A form must never turn an arbitrary mounted file into an HTTP credential.
+        expected_secret_file = proxmox_token_secret_path(self.host, self.token_id, self.tls_leaf_sha256)
+        if self.token_secret_file != expected_secret_file:
+            raise ValueError(
+                "Mount the token secret at the endpoint-bound /run/secrets/proxmox-v1-<binding sha256> path."
+            )
+        if self.api_key or self.api_password or self.api_user:
+            raise ValueError("Proxmox accepts only a token ID and mounted token secret.")
+        return self
 
     @field_validator("max_concurrent_calls", mode="before")
     @classmethod
@@ -645,6 +692,15 @@ class SystemConfig(BaseModel):
     auto_storage_views: bool = True
     view_order: list[str] = Field(default_factory=list)
 
+    @model_validator(mode="after")
+    def validate_proxmox_inventory_only(self) -> "SystemConfig":
+        if self.truenas.platform == "proxmox" and (
+            self.ssh.enabled or self.ssh.ha_enabled or self.ssh.ha_nodes or self.bmc.enabled
+            or self.default_profile_id or self.enclosure_profiles or self.storage_views
+        ):
+            raise ValueError("Proxmox uses API-only member views without SSH, HA pairs, BMC or chassis layouts.")
+        return self
+
     @field_validator("view_order", mode="before")
     @classmethod
     def _normalize_view_order(cls, value: Any) -> list[str]:
@@ -685,6 +741,37 @@ class Settings(BaseModel):
     paths: PathConfig = Field(default_factory=PathConfig)
     profiles: list[EnclosureProfileConfig] = Field(default_factory=list)
     config_file: str = Field(default_factory=_default_config_file)
+
+    @model_validator(mode="after")
+    def validate_proxmox_token_secret_bindings(self) -> "Settings":
+        bindings: set[str] = set()
+        for system in self.systems:
+            if system.truenas.platform != "proxmox":
+                continue
+            binding = system.truenas.token_secret_file
+            if binding is None:
+                raise ValueError("Proxmox token secret binding is missing.")
+            if binding in bindings:
+                raise ValueError(
+                    "Proxmox token secret binding collision: each configured system must have a unique secret path."
+                )
+            bindings.add(binding)
+        return self
+
+
+def validate_settings_document(payload: Mapping[str, Any], *, source: str) -> Settings:
+    """Validate a complete settings document without echoing rejected values."""
+
+    try:
+        return Settings.model_validate(payload)
+    except ValidationError as exc:
+        raise ConfigurationError(
+            describe_validation_error(
+                exc,
+                resolve_location=lambda _location: None,
+                default_source=source,
+            )
+        ) from None
 
 
 ENV_OVERRIDES: dict[str, tuple[str, ...]] = {

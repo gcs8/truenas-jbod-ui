@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
 from app.models.domain import InventorySnapshot
@@ -67,6 +67,31 @@ class InventoryDiscoveryUnavailable(Exception):
 
 
 class InventorySnapshotReadMixin:
+    @staticmethod
+    def _retained_snapshot_response(retained: InventorySnapshot, attempt: InventorySnapshot) -> InventorySnapshot:
+        """A response copy of ``retained`` that discloses the incomplete ``attempt`` (#1208).
+
+        The slots and their read time stay those of the trusted snapshot. The
+        attempt's source status replaces the old one, and its warnings follow
+        a first warning that says the view is retained and when it was read.
+        ``retained`` itself is not changed.
+        """
+        read_at = retained.last_updated
+        if read_at.tzinfo is None:
+            read_at = read_at.replace(tzinfo=timezone.utc)
+        read_at_text = read_at.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        warning = (
+            "The latest inventory refresh was incomplete, so this view keeps the inventory "
+            f"read at {read_at_text}. Source status is from the latest refresh."
+        )
+        warnings = [warning]
+        for item in (*attempt.warnings, *retained.warnings):
+            if item not in warnings:
+                warnings.append(item)
+        return retained.model_copy(
+            update={"warnings": warnings, "sources": {**retained.sources, **attempt.sources}}
+        )
+
     async def get_snapshot(
         self,
         force_refresh: bool = False,
