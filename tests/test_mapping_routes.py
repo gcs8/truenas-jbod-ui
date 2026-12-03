@@ -8,7 +8,7 @@ import time
 import unittest
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 from uuid import UUID
 
 from fastapi import HTTPException, Request
@@ -695,6 +695,179 @@ class MappingImportRouteTests(unittest.TestCase):
         service.peek_cached_snapshot.assert_called_with(selected_enclosure_id="shelf", exact=True)
         service.get_snapshot.assert_not_called()
         service.set_slot_led.assert_not_called()
+
+    def test_led_actions_accept_one_canonical_enclosureless_bay(self) -> None:
+        route: Any = next(
+            item
+            for item in app_routes.build_router().routes
+            if getattr(item, "path", "") == "/api/slots/{slot}/led"
+        )
+        service = Mock()
+        service.system.id = "system-enclosureless"
+        service.system.truenas.platform = "linux"
+        service.peek_cached_snapshot.return_value = InventorySnapshot(
+            selected_system_id="system-enclosureless",
+            selected_enclosure_id=None,
+            slots=[SlotView(slot=42, slot_label="42", row_index=0, column_index=0)],
+            refresh_interval_seconds=30,
+        )
+        service.set_slot_led = AsyncMock(
+            side_effect=lambda slot, action, **_kwargs: {
+                "slot": slot,
+                "requested_active": action == LedAction.identify,
+                "identify_active": action == LedAction.identify,
+                "confirmed": True,
+                "readback_supported": True,
+                "paths": [],
+            }
+        )
+        service.schedule_led_snapshot_refresh = Mock()
+        registry = Mock()
+        registry.has_system.return_value = True
+        registry.get_service.return_value = service
+        request = Request({"type": "http", "client": ("peer-a", 1)})
+        generation = UUID("11111111-1111-4111-8111-111111111111")
+
+        async def scenario() -> tuple[dict[str, object], dict[str, object]]:
+            issued = await route.endpoint(
+                slot=42,
+                payload=LedRequest(action=LedAction.issue, lease_generation=generation),
+                request=request,
+                system_id="system-enclosureless",
+                enclosure_id=None,
+            )
+            boot_epoch = UUID(json.loads(issued.body)["lease_boot_epoch"])
+            responses = []
+            for action in (LedAction.identify, LedAction.clear):
+                response = await route.endpoint(
+                    slot=42,
+                    payload=LedRequest(
+                        action=action,
+                        lease_generation=generation,
+                        lease_boot_epoch=boot_epoch,
+                    ),
+                    request=request,
+                    system_id="system-enclosureless",
+                    enclosure_id=None,
+                )
+                responses.append(json.loads(response.body))
+            return responses[0], responses[1]
+
+        with (
+            patch.object(app_routes, "get_inventory_registry", return_value=registry),
+            patch.object(app_routes, "add_perf_metadata"),
+        ):
+            identify, clear = asyncio.run(scenario())
+
+        self.assertTrue(identify["identify_active"])
+        self.assertFalse(clear["identify_active"])
+        self.assertEqual(service.set_slot_led.await_count, 2)
+        self.assertEqual(
+            service.peek_cached_snapshot.call_args_list,
+            [
+                call(selected_enclosure_id=None, exact=True),
+                call(selected_enclosure_id=None, exact=True),
+                call(selected_enclosure_id=None, exact=True),
+            ],
+        )
+
+    def test_led_identify_and_clear_refuse_unknown_or_ambiguous_targets(self) -> None:
+        for action in (LedAction.identify, LedAction.clear):
+            for slots, status in (
+                ([SlotView(slot=41, slot_label="41", row_index=0, column_index=0)], 404),
+                (
+                    [
+                        SlotView(slot=42, slot_label="42-a", row_index=0, column_index=0),
+                        SlotView(slot=42, slot_label="42-b", row_index=1, column_index=0),
+                    ],
+                    409,
+                ),
+            ):
+                with self.subTest(action=action, status=status):
+                    route: Any = next(
+                        item
+                        for item in app_routes.build_router().routes
+                        if getattr(item, "path", "") == "/api/slots/{slot}/led"
+                    )
+                    service = Mock()
+                    service.system.id = "system-enclosureless"
+                    service.system.truenas.platform = "linux"
+                    service.peek_cached_snapshot.return_value = InventorySnapshot(
+                        selected_system_id="system-enclosureless",
+                        selected_enclosure_id=None,
+                        slots=slots,
+                        refresh_interval_seconds=30,
+                    )
+                    service.set_slot_led = AsyncMock(return_value={})
+                    registry = Mock()
+                    registry.has_system.return_value = True
+                    registry.get_service.return_value = service
+                    with (
+                        patch.object(app_routes, "get_inventory_registry", return_value=registry),
+                        patch.object(app_routes, "add_perf_metadata"),
+                        self.assertRaises(HTTPException) as refused,
+                    ):
+                        asyncio.run(
+                            route.endpoint(
+                                slot=42,
+                                payload=LedRequest(
+                                    action=action,
+                                    lease_generation=UUID("44444444-4444-4444-8444-444444444444"),
+                                    lease_boot_epoch=UUID("55555555-5555-4555-8555-555555555555"),
+                                ),
+                                request=Request({"type": "http", "client": ("peer-a", 1)}),
+                                system_id="system-enclosureless",
+                                enclosure_id=None,
+                            )
+                        )
+                    self.assertEqual(refused.exception.status_code, status)
+                    self.assertEqual(refused.exception.headers, {"X-LED-Dispatch": "not-started"})
+                    service.set_slot_led.assert_not_awaited()
+                    service.schedule_led_snapshot_refresh.assert_not_called()
+
+    def test_led_filter_saturation_rotates_archive_and_seals_affected_bay(self) -> None:
+        key = ("system-generation", "enc-generation", 2)
+        other_key = ("system-generation", "enc-generation", 3)
+        first = UUID("11111111-1111-4111-8111-111111111111")
+        second = UUID("22222222-2222-4222-8222-222222222222")
+        third = UUID("33333333-3333-4333-8333-333333333333")
+        operation = AsyncMock(return_value={})
+
+        with patch.object(
+            app_routes,
+            "observe_led_retired_generation_filter_saturation",
+            create=True,
+        ) as observe_saturation:
+            gate = app_routes._LedLeaseGenerationGate()
+            gate.MAX_RETIRED_PER_TARGET = 1
+            setattr(gate, "_archive_saturation_bits", 1)
+
+            async def scenario() -> tuple[HTTPException, HTTPException]:
+                for generation in (first, second):
+                    await gate.issue(key=key, generation=generation)
+                    await gate.run(
+                        key=key,
+                        generation=generation,
+                        boot_epoch=gate.boot_epoch,
+                        action=LedAction.clear,
+                        operation=operation,
+                    )
+                with self.assertRaises(HTTPException) as fresh:
+                    await gate.issue(key=key, generation=third)
+                with self.assertRaises(HTTPException) as replay:
+                    await gate.issue(key=key, generation=first)
+                await gate.issue(key=other_key, generation=third)
+                return fresh.exception, replay.exception
+
+            fresh, replay = asyncio.run(scenario())
+
+        observe_saturation.assert_called_once_with()
+        self.assertIn(key, getattr(gate, "_retired_generation_floor", set()))
+        self.assertFalse(any(gate._retired_archive))
+        self.assertEqual(fresh.status_code, 503)
+        self.assertEqual(replay.status_code, 503)
+        self.assertEqual(fresh.headers, {"X-LED-Dispatch": "not-started"})
+        self.assertEqual(replay.headers, {"X-LED-Dispatch": "not-started"})
 
     def test_led_issue_leaves_capacity_for_other_callers(self) -> None:
         gate = app_routes._LedLeaseGenerationGate()

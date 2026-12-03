@@ -18,6 +18,7 @@ from prometheus_client.parser import text_string_to_metric_families
 
 # Must precede admin_service.main, which builds its app at import time.
 from tests.admin_test_env import ADMIN_TEST_PUBLIC_ORIGIN
+from app import metrics as app_metrics
 from app.config import Settings, SystemConfig, TrueNASConfig
 from app.logging_config import JsonFormatter, SafeTextFormatter
 from app.metrics import (
@@ -428,6 +429,22 @@ class MetricsRouteTests(unittest.TestCase):
         self.assertIn(f'service="{service_name}"', metrics_text)
         self.assertIn('route="/ping"', metrics_text)
         self.assertIn('truenas_jbod_ui_build_info', metrics_text)
+
+    def test_led_filter_saturation_counter_is_exported_and_documented(self) -> None:
+        self.assertTrue(hasattr(app_metrics, "observe_led_retired_generation_filter_saturation"))
+        app = FastAPI()
+        with patch.dict("os.environ", {"METRICS_ENABLED": "true", "METRICS_PATH": "/metrics"}, clear=False):
+            install_metrics(app, service_name="test-led-filter", version="0.0.0-test")
+            app_metrics.observe_led_retired_generation_filter_saturation()
+
+        metrics_text = response_body(asyncio.run(invoke_asgi(app, "/metrics")))
+        self.assertIn("truenas_jbod_ui_led_retired_generation_filter_saturations_total", metrics_text)
+        operations_doc = (
+            Path(__file__).resolve().parents[1] / "wiki" / "Operations-Logging-and-Metrics.md"
+        ).read_text(encoding="utf-8")
+        self.assertIn("`truenas_jbod_ui_led_retired_generation_filter_saturations_total`", operations_doc)
+        self.assertIn("one in 1,000,000", operations_doc)
+        self.assertIn("application boot epoch", operations_doc)
 
     def test_install_metrics_can_be_disabled(self) -> None:
         app = FastAPI()
