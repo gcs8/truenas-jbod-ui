@@ -42,8 +42,8 @@ test("the generated public demo embeds a frozen fabric payload that lights the b
   assert.equal(payload.controllers.length, 2);
   assert.equal(payload.paths.length, 3);
   assert.ok(
-    payload.paths.some((entry) => entry.state !== "active"),
-    "at least one non-active path so the degraded lane is visible"
+    payload.paths.some((entry) => entry.state === "passive"),
+    "a standby path remains passive in the exported map"
   );
 
   const laneSlots = new Map();
@@ -52,7 +52,7 @@ test("the generated public demo embeds a frozen fabric payload that lights the b
     entry.slots.forEach((slotNumber) => seen.add(slotNumber));
     laneSlots.set(entry.controller, seen);
   }
-  assert.equal(laneSlots.size, 2, "two lanes, so each grid dims the bays the other owns");
+  assert.equal(laneSlots.size, 2, "two controller presentations");
   for (const [controller, slots] of laneSlots) {
     assert.ok(slots.size > 0 && slots.size < 60, `${controller} must light some bays and dim others`);
   }
@@ -61,12 +61,18 @@ test("the generated public demo embeds a frozen fabric payload that lights the b
   // empty placeholders; populated bays outside a lane become the dim ones.
   const laneOne = laneSlots.get("demo-hba-0");
   assert.equal(laneOne.has(45), false, "bay 45 is empty and outside lane one");
-  assert.equal(laneOne.has(57), false, "bay 57 is populated and outside lane one");
+  assert.equal(laneOne.has(57), true, "bay 57 has a path on each controller");
 
   assert.ok(
-    payload.traces.some((trace) => trace.id === "bay:57"),
-    "the capture clicks bay 57, so its bay trace must exist"
+    payload.traces.some((trace) => trace.id === "bay:demo-hba-1:57"),
+    "the per-controller bay observation is retained"
   );
+  const bay = payload.traces.find(trace => trace.id === "bay:57");
+  assert.ok(bay, "clicking a bay looks up its unqualified trace ID");
+  assert.deepEqual(bay.slots, [57]);
+  assert.deepEqual(bay.node_ids.filter(id => id.startsWith("controller:")), ["controller:demo-hba-0", "controller:demo-hba-1"]);
+  assert.deepEqual(bay.metrics.path_states.map(row => [row.controller, row.state]),
+    [["demo-hba-0", "passive"], ["demo-hba-1", "active"]]);
 });
 
 test("the generated demo ships the layout-shaped grid renderer", { skip: DEMO_SKIP }, () => {

@@ -184,14 +184,14 @@ class SlotCapacityTests(unittest.IsolatedAsyncioTestCase):
 
     def test_public_demo_keeps_missing_capacity_unknown_and_real_readings_intact(self):
         fixture = load_public_demo_fixture()
-        unread = next(slot for slot in fixture.slots if slot.size_bytes)
+        unread = next(slot for slot in fixture.scope().slots if slot.size_bytes)
         unread.size_bytes = None
         unread.size_human = None
         bundle = build_public_demo_snapshot_bundle(fixture=fixture)
         slots = {slot.slot: slot for slot in bundle.primary_snapshot.slots}
         self.assertIsNone(slots[unread.slot].size_bytes)
         self.assertIsNone(slots[unread.slot].size_human)
-        control = next(slot for slot in fixture.slots if slot.size_bytes)
+        control = next(slot for slot in fixture.scope().slots if slot.size_bytes)
         self.assertEqual(slots[control.slot].size_bytes, control.size_bytes)
         self.assertEqual(slots[control.slot].size_human, control.size_human)
 

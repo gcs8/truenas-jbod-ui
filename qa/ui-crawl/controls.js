@@ -57,6 +57,7 @@ const UI_SOURCES = {
   scripts: [
     "app/static/app.js",
     "app/static/app_smart_formatters.js",
+    "app/static/app_storage_view_tiles.js",
     "app/static/sas_fabric_view.js",
     "app/static/sas_fabric_topology_layout.js",
     "app/static/sas_fabric_topology_ui.js",

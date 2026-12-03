@@ -916,8 +916,13 @@ class SnapshotExportServiceTests(unittest.IsolatedAsyncioTestCase):
         formatters = (snapshot_export.STATIC_DIR / "app_smart_formatters.js").read_text(encoding="utf-8")
         page_script = (snapshot_export.STATIC_DIR / "app.js").read_text(encoding="utf-8")
         formatter_block = f'<script data-inline-source="app_smart_formatters.js">\n{formatters}\n</script>'
+        tiles = (snapshot_export.STATIC_DIR / "app_storage_view_tiles.js").read_text(encoding="utf-8")
+        tile_block = f'<script data-inline-source="app_storage_view_tiles.js">\n{tiles}\n</script>'
         page_start = f"<script>\n{page_script[:400]}"
 
+        self.assertEqual(rendered.html.count(tile_block), 1)
+        self.assertLess(rendered.html.index(tile_block), rendered.html.index(page_start))
+        self.assertNotIn('src="/static/app_storage_view_tiles.js', rendered.html)
         self.assertEqual(rendered.html.count(formatter_block), 1)
         self.assertEqual(rendered.html.count(page_start), 1)
         self.assertLess(rendered.html.index(formatter_block), rendered.html.index(page_start))
@@ -955,7 +960,8 @@ class SnapshotExportServiceTests(unittest.IsolatedAsyncioTestCase):
                     io_chart_mode="total",
                 )
 
-        self.assertEqual(reads, {"style.css": 1, "app.js": 1, "app_smart_formatters.js": 1, "hyper-m2-gen3-card.png": 1})
+        self.assertEqual(reads, {"style.css": 1, "app.js": 1, "app_smart_formatters.js": 1,
+                                 "app_storage_view_tiles.js": 1, "hyper-m2-gen3-card.png": 1})
 
     async def test_oversize_export_redacts_the_snapshot_once_across_passes(self) -> None:
         exporter = SnapshotExportService(
