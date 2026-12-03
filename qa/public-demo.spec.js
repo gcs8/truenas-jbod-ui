@@ -267,14 +267,15 @@ test("public demo static artifact is explorable without a live backend", async (
     expect(widths[0]).toBeCloseTo(widths[3]);
     const detail = page.locator("#detail-kv-grid");
     await expect(detail).toContainText("Samsung SSD 970 EVO 2TB");
-    for (const [slot, role, vdev] of [[0, "cache", "cache"], [1, "log", "mirror-9"],
-                                      [2, "log", "mirror-9"], [3, "cache", "cache"]]) {
+    // Slot 0 is already selected; clicking it again closes its details.
+    for (const [slot, role, vdev] of [[1, "log", "mirror-9"], [2, "log", "mirror-9"],
+                                      [3, "cache", "cache"], [0, "cache", "cache"]]) {
       await page.locator(`#slot-grid .slot-tile[data-slot="${slot}"]`).click();
-      await expect(detail.locator(".kv-row").filter({ hasText: "Class" })).toContainText(role);
-      await expect(detail.locator(".kv-row").filter({ hasText: "Vdev" })).toContainText(vdev);
-      await expect(detail.locator(".kv-row").filter({ hasText: "Pool" })).toContainText("demo-capacity");
+      for (const [field, value] of [["Class", role], ["Vdev", vdev], ["Pool", "demo-capacity"]]) {
+        const row = detail.locator(".kv-row").filter({ has: page.getByText(field, { exact: true }) });
+        await expect(row.locator(".kv-value")).toHaveText(value);
+      }
     }
-    await page.locator('#slot-grid .slot-tile[data-slot="0"]').click();
   } else {
     await expect(page.locator("#detail-kv-grid")).toContainText("Demo NVMe Flash 2TB");
   }
