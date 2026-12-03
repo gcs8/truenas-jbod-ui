@@ -268,6 +268,44 @@ config:
                 self.assertEqual(members["da8"].vdev_class, "data")
                 self.assertEqual(members["da9"].vdev_class, "spare")
 
+    def test_replacing_vdev_old_leaf_does_not_claim_the_resilvering_disk(self) -> None:
+        header = "pool: tank\nconfig:\n  tank DEGRADED\n    replacing-0 DEGRADED\n"
+        status_rows = ["      /dev/da3/old FAULTED\n", "      da3 ONLINE 0 0 0 (resilvering)\n"]
+        disks = [{"type": "DISK", "path": "/dev/da3/old", "disk": "da3", "status": "FAULTED"},
+                 {"type": "DISK", "path": "/dev/da3", "disk": "da3", "status": "ONLINE"}]
+        for step in (1, -1):
+            topology = {"data": [{"type": "REPLACING", "name": "replacing-0", "children": disks[::step]}]}
+            for source, members in (
+                ("zpool status", parse_zpool_status(header + "".join(status_rows[::step]))),
+                ("pool.query", parse_pool_query_topology([{"name": "tank", "topology": topology}])),
+            ):
+                with self.subTest(source=source, step=step):
+                    self.assertIn("da3", members)
+                    self.assertEqual(members["da3"].health, "ONLINE")
+                    self.assertEqual(members["da3"].topology_label, "tank > replacing-0 > data")
+                    self.assertEqual(members["da3/old"].health, "FAULTED")
+
+    def test_hot_spare_shared_between_pools_remains_visible(self) -> None:
+        for other_health, expected_pool in (("INUSE", "bravo"), ("AVAIL", "alpha")):
+            observations = [("alpha", "AVAIL"), ("bravo", other_health)]
+            for step in (1, -1):
+                pools, blocks = [], []
+                for name, health in observations[::step]:
+                    disk = {"type": "DISK", "disk": "da9", "path": "/dev/gptid/shared", "status": health}
+                    pools.append({"name": name, "topology": {"spares": [disk]}})
+                    blocks.append(f"pool: {name}\nconfig:\n  {name} ONLINE\n  spares\n    da9 {health}\n")
+                for source, members in (("pool.query", parse_pool_query_topology(pools)),
+                                        ("zpool status", parse_zpool_status("\n".join(blocks)))):
+                    with self.subTest(source=source, step=step, other_health=other_health):
+                        self.assertIn("da9", members)
+                        self.assertEqual(members["da9"].topology_label, f"{expected_pool} > spares > spare")
+                        self.assertEqual(members["da9"].health, other_health)
+
+    def test_shared_spare_path_without_api_disk_identity_stays_unplaced(self) -> None:
+        pools = [{"name": name, "topology": {"spares": [{"type": "DISK", "path": "/dev/gptid/shared"}]}}
+                 for name in ("alpha", "bravo")]
+        self.assertNotIn("gptid/shared", parse_pool_query_topology(pools))
+
     def test_parse_pool_query_topology_groups_spares_by_pool(self) -> None:
         parsed = parse_pool_query_topology(
             [
