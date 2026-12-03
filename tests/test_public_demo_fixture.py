@@ -571,6 +571,21 @@ class PublicDemoFixtureTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValidationError):
                 PublicDemoFixture.model_validate(candidate)
 
+    def test_other_shelves_preserve_path_members_and_shared_identity(self) -> None:
+        core = build_public_demo_snapshot_bundle()
+        front = core.live_enclosure_snapshots["demo-core-front"]
+        self.assertEqual([len(s.multipath.members) if s.multipath else 0 for s in front.slots if s.present],
+                         [2, 2, 4, 2, 4, 2])
+        scale = build_public_demo_snapshot_bundle(system_id="demo-scale")
+        groups = [{s.attached_sas_address for s in shelf.slots if s.present}
+                  for shelf in scale.live_enclosure_snapshots.values()]
+        self.assertTrue(all(len(g) == 1 and None not in g for g in groups))
+        self.assertTrue(groups[0].isdisjoint(groups[1]))
+        payload = json.loads(PUBLIC_DEMO_FIXTURE_PATH.read_text(encoding="utf-8"))
+        payload["systems"][2]["enclosures"][1]["slots"][0]["serial"] = "DEMO-SN-HA-SHARED-9999"
+        with self.assertRaisesRegex(ValidationError, "shared presentations"):
+            PublicDemoFixture.model_validate(payload)
+
     def test_checked_in_fixture_is_complete_synthetic_schema(self) -> None:
         fixture = load_public_demo_fixture(PUBLIC_DEMO_FIXTURE_PATH)
 

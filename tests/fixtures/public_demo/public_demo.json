@@ -40,7 +40,10 @@
               "vdev_class": "data",
               "vdev_name": "raidz2-0",
               "media": "hdd",
-              "path_count": 2
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "bytes_read": 900012000000,
@@ -59,7 +62,10 @@
               "vdev_class": "data",
               "vdev_name": "raidz2-0",
               "media": "hdd",
-              "path_count": 2
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "bytes_read": 900024000000,
@@ -78,7 +84,10 @@
               "vdev_class": "data",
               "vdev_name": "raidz2-0",
               "media": "hdd",
-              "path_count": 2
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "bytes_read": 900036000000,
@@ -97,7 +106,10 @@
               "vdev_class": "data",
               "vdev_name": "raidz2-0",
               "media": "hdd",
-              "path_count": 2
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "bytes_read": 900048000000,
@@ -116,7 +128,10 @@
               "vdev_class": "data",
               "vdev_name": "raidz2-0",
               "media": "hdd",
-              "path_count": 2
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "bytes_read": 900060000000,
@@ -135,7 +150,10 @@
               "vdev_class": "data",
               "vdev_name": "raidz2-0",
               "media": "hdd",
-              "path_count": 2
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "bytes_read": 900072000000,
@@ -154,7 +172,10 @@
               "vdev_class": "data",
               "vdev_name": "raidz2-1",
               "media": "hdd",
-              "path_count": 2
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "bytes_read": 900084000000,
@@ -173,7 +194,10 @@
               "vdev_class": "data",
               "vdev_name": "raidz2-1",
               "media": "hdd",
-              "path_count": 2
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "bytes_read": 900096000000,
@@ -192,7 +216,10 @@
               "vdev_class": "data",
               "vdev_name": "raidz2-1",
               "media": "hdd",
-              "path_count": 2
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "bytes_read": 900108000000,
@@ -211,7 +238,10 @@
               "vdev_class": "data",
               "vdev_name": "raidz2-1",
               "media": "hdd",
-              "path_count": 2
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "bytes_read": 900120000000,
@@ -230,7 +260,10 @@
               "vdev_class": "data",
               "vdev_name": "raidz2-1",
               "media": "hdd",
-              "path_count": 2
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "bytes_read": 900132000000,
@@ -249,7 +282,10 @@
               "vdev_class": "data",
               "vdev_name": "raidz2-1",
               "media": "hdd",
-              "path_count": 2
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "slot": 12,
@@ -280,7 +316,10 @@
               "vdev_class": "data",
               "vdev_name": "raidz2-2",
               "media": "hdd",
-              "path_count": 2
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "bytes_read": 900192000000,
@@ -299,7 +338,10 @@
               "vdev_class": "data",
               "vdev_name": "raidz2-2",
               "media": "hdd",
-              "path_count": 2
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "bytes_read": 900204000000,
@@ -318,7 +360,10 @@
               "vdev_class": "data",
               "vdev_name": "raidz2-2",
               "media": "hdd",
-              "path_count": 2
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "bytes_read": 900216000000,
@@ -337,7 +382,10 @@
               "vdev_class": "data",
               "vdev_name": "raidz2-2",
               "media": "hdd",
-              "path_count": 2
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "bytes_read": 900228000000,
@@ -356,7 +404,10 @@
               "vdev_class": "data",
               "vdev_name": "raidz2-2",
               "media": "hdd",
-              "path_count": 2
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "bytes_read": 900240000000,
@@ -375,7 +426,10 @@
               "vdev_class": "data",
               "vdev_name": "raidz2-2",
               "media": "hdd",
-              "path_count": 2
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "bytes_read": 900252000000,
@@ -394,7 +448,10 @@
               "vdev_class": "data",
               "vdev_name": "raidz2-3",
               "media": "hdd",
-              "path_count": 2
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "bytes_read": 900264000000,
@@ -413,7 +470,10 @@
               "vdev_class": "data",
               "vdev_name": "raidz2-3",
               "media": "hdd",
-              "path_count": 2
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "bytes_read": 900276000000,
@@ -432,7 +492,10 @@
               "vdev_class": "data",
               "vdev_name": "raidz2-3",
               "media": "hdd",
-              "path_count": 2
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "bytes_read": 900288000000,
@@ -451,7 +514,10 @@
               "vdev_class": "data",
               "vdev_name": "raidz2-3",
               "media": "hdd",
-              "path_count": 2
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "bytes_read": 900300000000,
@@ -470,7 +536,10 @@
               "vdev_class": "data",
               "vdev_name": "raidz2-3",
               "media": "hdd",
-              "path_count": 2
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "bytes_read": 900312000000,
@@ -489,7 +558,10 @@
               "vdev_class": "data",
               "vdev_name": "raidz2-3",
               "media": "hdd",
-              "path_count": 2
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "slot": 27,
@@ -520,7 +592,10 @@
               "vdev_class": "data",
               "vdev_name": "raidz2-4",
               "media": "hdd",
-              "path_count": 2
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "bytes_read": 900372000000,
@@ -539,7 +614,10 @@
               "vdev_class": "data",
               "vdev_name": "raidz2-4",
               "media": "hdd",
-              "path_count": 2
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "bytes_read": 900384000000,
@@ -558,7 +636,10 @@
               "vdev_class": "data",
               "vdev_name": "raidz2-4",
               "media": "hdd",
-              "path_count": 2
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "bytes_read": 900396000000,
@@ -577,7 +658,10 @@
               "vdev_class": "data",
               "vdev_name": "raidz2-4",
               "media": "hdd",
-              "path_count": 2
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "bytes_read": 900408000000,
@@ -596,7 +680,10 @@
               "vdev_class": "data",
               "vdev_name": "raidz2-4",
               "media": "hdd",
-              "path_count": 2
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "bytes_read": 900420000000,
@@ -615,7 +702,10 @@
               "vdev_class": "data",
               "vdev_name": "raidz2-4",
               "media": "hdd",
-              "path_count": 2
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "bytes_read": 900432000000,
@@ -634,7 +724,10 @@
               "vdev_class": "data",
               "vdev_name": "raidz2-5",
               "media": "hdd",
-              "path_count": 2
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "bytes_read": 900444000000,
@@ -653,7 +746,10 @@
               "vdev_class": "data",
               "vdev_name": "raidz2-5",
               "media": "hdd",
-              "path_count": 2
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "bytes_read": 900456000000,
@@ -672,7 +768,10 @@
               "vdev_class": "data",
               "vdev_name": "raidz2-5",
               "media": "hdd",
-              "path_count": 2
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "bytes_read": 900468000000,
@@ -691,7 +790,10 @@
               "vdev_class": "data",
               "vdev_name": "raidz2-5",
               "media": "hdd",
-              "path_count": 2
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "bytes_read": 900480000000,
@@ -710,7 +812,10 @@
               "vdev_class": "data",
               "vdev_name": "raidz2-5",
               "media": "hdd",
-              "path_count": 2
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "bytes_read": 900492000000,
@@ -729,7 +834,10 @@
               "vdev_class": "data",
               "vdev_name": "raidz2-5",
               "media": "hdd",
-              "path_count": 2
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "bytes_read": 900504000000,
@@ -755,7 +863,10 @@
               "vdev_class": "spare",
               "vdev_name": "spares",
               "media": "hdd",
-              "path_count": 2
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "bytes_read": 900516000000,
@@ -774,7 +885,10 @@
               "vdev_class": "spare",
               "vdev_name": "spares",
               "media": "hdd",
-              "path_count": 2
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "slot": 44,
@@ -821,7 +935,10 @@
               "vdev_class": "data",
               "vdev_name": "raidz2-6",
               "media": "hdd",
-              "path_count": 2
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "bytes_read": 900624000000,
@@ -840,7 +957,10 @@
               "vdev_class": "data",
               "vdev_name": "raidz2-6",
               "media": "hdd",
-              "path_count": 2
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "bytes_read": 900636000000,
@@ -859,7 +979,10 @@
               "vdev_class": "data",
               "vdev_name": "raidz2-6",
               "media": "hdd",
-              "path_count": 2
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "bytes_read": 900648000000,
@@ -878,7 +1001,10 @@
               "vdev_class": "data",
               "vdev_name": "raidz2-6",
               "media": "hdd",
-              "path_count": 2
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "bytes_read": 900660000000,
@@ -897,7 +1023,10 @@
               "vdev_class": "data",
               "vdev_name": "raidz2-6",
               "media": "hdd",
-              "path_count": 2
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "bytes_read": 900672000000,
@@ -916,7 +1045,10 @@
               "vdev_class": "data",
               "vdev_name": "raidz2-6",
               "media": "hdd",
-              "path_count": 2
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "bytes_read": 900684000000,
@@ -935,7 +1067,10 @@
               "vdev_class": "special",
               "vdev_name": "mirror-8",
               "media": "ssd",
-              "path_count": 2
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "bytes_read": 900696000000,
@@ -1129,7 +1264,11 @@
               "model": "ATA MK001920GWHRU",
               "size_bytes": 1920383410176,
               "size_human": "1.92 TB",
-              "media": "ssd"
+              "media": "ssd",
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "slot": 1,
@@ -1164,7 +1303,11 @@
               "model": "ATA MK001920GWHRU",
               "size_bytes": 1920383410176,
               "size_human": "1.92 TB",
-              "media": "ssd"
+              "media": "ssd",
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "slot": 7,
@@ -1195,7 +1338,13 @@
               "model": "HGST H7240AS60SUN4.0T",
               "size_bytes": 4000787030016,
               "size_human": "4 TB",
-              "media": "hdd"
+              "media": "hdd",
+              "controllers": [
+                0,
+                0,
+                1,
+                1
+              ]
             },
             {
               "slot": 12,
@@ -1210,7 +1359,11 @@
               "model": "ATA MK001920GWHRU",
               "size_bytes": 1920383410176,
               "size_human": "1.92 TB",
-              "media": "ssd"
+              "media": "ssd",
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "slot": 13,
@@ -1241,7 +1394,13 @@
               "model": "HGST H7240AS60SUN4.0T",
               "size_bytes": 4000787030016,
               "size_human": "4 TB",
-              "media": "hdd"
+              "media": "hdd",
+              "controllers": [
+                0,
+                0,
+                1,
+                1
+              ]
             },
             {
               "slot": 18,
@@ -1256,7 +1415,11 @@
               "model": "ATA MK001920GWHRU",
               "size_bytes": 1920383410176,
               "size_human": "1.92 TB",
-              "media": "ssd"
+              "media": "ssd",
+              "controllers": [
+                0,
+                1
+              ]
             },
             {
               "slot": 19,
@@ -1776,7 +1939,8 @@
               "size_human": "14 TB",
               "media": "hdd"
             }
-          ]
+          ],
+          "attached_address": "demo-sas-demo-scale-front"
         },
         {
           "id": "demo-scale-rear",
@@ -1953,7 +2117,8 @@
               "size_human": "14 TB",
               "media": "hdd"
             }
-          ]
+          ],
+          "attached_address": "demo-sas-demo-scale-rear"
         }
       ],
       "storage_views": [
@@ -2395,7 +2560,8 @@
               "slot": 23,
               "state": "empty"
             }
-          ]
+          ],
+          "shared_with": "demo-ha-a"
         }
       ],
       "storage_views": [

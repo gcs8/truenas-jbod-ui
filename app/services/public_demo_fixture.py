@@ -23,6 +23,8 @@ from app.models.domain import (
     EnclosureOption,
     InventorySnapshot,
     InventorySummary,
+    MultipathMember,
+    MultipathView,
     PlatformCapability,
     SasFabricNode,
     SasFabricSnapshot,
@@ -99,7 +101,7 @@ class PublicDemoSlot(FixtureModel):
                    "ATA MK001920GWHRU", "HGST H7240AS60SUN4.0T", "WUH721414AL4204", "XS800LE70004",
                    "SAMSUNG MZILT3T8HALS0D3", "HI_SAMSU SLM5A-M3R8SS"] | None = None
     media: Literal["ssd", "hdd"] | None = None
-    path_count: Literal[2] | None = None
+    controllers: list[Literal[0, 1]] = Field(default_factory=list, max_length=4)
     size_bytes: int | None = Field(default=None, ge=1)
     size_human: str | None = Field(default=None, max_length=32)
     pool_name: str | None = Field(default=None, pattern=r"^demo-[a-z0-9-]+$", max_length=64)
@@ -122,7 +124,7 @@ class PublicDemoSlot(FixtureModel):
         values = (self.device_name, self.serial, self.model, self.size_bytes, self.size_human)
         if populated and any(value is None for value in values):
             raise ValueError("populated synthetic slots require device, serial, model, and size fields")
-        if not populated and any(value is not None for value in values):
+        if not populated and (self.controllers or any(value is not None for value in values)):
             raise ValueError("empty synthetic slots cannot carry disk identity fields")
         return self
 
@@ -208,6 +210,8 @@ class PublicDemoStorageFabric(FixtureModel):
 class DemoShelf(PublicDemoEnclosure):
     slots: list[PublicDemoSlot] = Field(min_length=1, max_length=60)
     storage_fabric: PublicDemoStorageFabric | None = None
+    attached_address: str | None = Field(default=None, pattern=r"^demo-sas-[a-z0-9-]+$", max_length=64)
+    shared_with: str | None = Field(default=None, pattern=r"^demo-[a-z0-9-]+$", max_length=96)
 
     @model_validator(mode="after")
     def validate_geometry(self) -> "DemoShelf":
@@ -216,8 +220,8 @@ class DemoShelf(PublicDemoEnclosure):
             raise ValueError("bay sequence does not match the profile")
         if self.storage_fabric:
             for slot in self.slots:
-                paths = sum(slot.slot in c.slot_numbers for c in self.storage_fabric.controllers)
-                if paths != (slot.path_count or 0):
+                paths = [i for i, c in enumerate(self.storage_fabric.controllers) if slot.slot in c.slot_numbers]
+                if paths != slot.controllers:
                     raise ValueError("controller membership must match bay path count")
         return self
 
@@ -235,6 +239,13 @@ class DemoSystem(PublicDemoSystem):
             raise ValueError("pool names must be unique synthetic IDs")
         if any(s.pool_name and s.pool_name not in self.pools for e in [*self.enclosures, *self.storage_views] for s in e.slots):
             raise ValueError("pool reference is outside the system")
+        shelves = {e.id: e for e in self.enclosures}
+        for shelf in self.enclosures:
+            if shelf.shared_with is None:
+                continue
+            peer = shelves.get(shelf.shared_with)
+            if not peer or peer is shelf or peer.shared_with or peer.profile_id != shelf.profile_id or peer.slots != shelf.slots:
+                raise ValueError("shared presentations must refer to the same physical bays and disks")
         options = [x.id for x in [*self.enclosures, *self.storage_views]]
         if len(options) != len(set(options)):
             raise ValueError("duplicate selection within system")
@@ -799,11 +810,11 @@ def _slot_view(
     occupied = source.state != SlotState.empty
     disk = (source.serial or "").removeprefix("DEMO-SN-").lower()
     fabric = fixture.enclosure.storage_fabric
-    members = [
-        {"device_name": f"demo-path-{disk}-{n}", "controller_label": controller.id, "state": path.state.upper()}
-        for n, controller in enumerate(fabric.controllers if fabric else []) for path in controller.paths
-        if source.slot in path.slot_numbers
-    ]
+    member_states = {i: path.state.upper() for i, c in enumerate(fabric.controllers if fabric else [])
+                     for path in c.paths if source.slot in path.slot_numbers}
+    members = [MultipathMember(device_name=f"demo-path-{disk}-{n}", controller_label=f"demo-hba-{controller}",
+                               state=member_states.get(controller, "PASSIVE" if n else "ACTIVE"))
+               for n, controller in enumerate(source.controllers)]
     return SlotView(
         slot=source.slot,
         slot_label=f"{source.slot:02d}",
@@ -813,8 +824,9 @@ def _slot_view(
         enclosure_label=fixture.enclosure.label,
         enclosure_name=fixture.enclosure.name,
         present=occupied,
-        multipath=({"name": f"demo-mpath-{disk}", "device_name": source.device_name,
-                    "members": members} if members else None),
+        multipath=(MultipathView(name=f"demo-mpath-{disk}", device_name=source.device_name or "", members=members)
+                   if members else None),
+        attached_sas_address=fixture.enclosure.attached_address if occupied else None,
         state=source.state,
         identify_active=False,
         device_name=source.device_name,
