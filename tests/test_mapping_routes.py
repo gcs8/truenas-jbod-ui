@@ -11,7 +11,7 @@ from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 from uuid import UUID
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 
 from app import main as app_main
 from app import routes as app_routes
@@ -468,6 +468,7 @@ class MappingImportRouteTests(unittest.TestCase):
         ):
             response = asyncio.run(
                 route.endpoint(
+                    request=Request({"type": "http"}),
                     slot=2,
                     payload=LedRequest(action=LedAction.identify),
                     system_id="system-a",
@@ -511,6 +512,7 @@ class MappingImportRouteTests(unittest.TestCase):
         )
         service = Mock()
         service.system.id = "system-generation"
+        service.peek_cached_snapshot.return_value = Mock(selected_enclosure_id="enc-generation", slots=[Mock(slot=i) for i in (2, 3)])
         service.system.truenas.platform = "core"
         service.schedule_led_snapshot_refresh = Mock()
         registry = Mock()
@@ -551,6 +553,7 @@ class MappingImportRouteTests(unittest.TestCase):
 
             service.set_slot_led = set_slot_led
             issue_response = await route.endpoint(
+                request=Request({"type": "http"}),
                 slot=2,
                 payload=LedRequest(action=LedAction.issue, lease_generation=generation),
                 system_id="system-generation",
@@ -561,6 +564,7 @@ class MappingImportRouteTests(unittest.TestCase):
             self.assertEqual(issue_body["lease_generation"], str(generation))
             boot_epoch = UUID(issue_body["lease_boot_epoch"])
             identify = asyncio.create_task(route.endpoint(
+                request=Request({"type": "http"}),
                 slot=2,
                 payload=LedRequest(
                     action=LedAction.identify,
@@ -572,6 +576,7 @@ class MappingImportRouteTests(unittest.TestCase):
             ))
             await identify_started.wait()
             clear = asyncio.create_task(route.endpoint(
+                request=Request({"type": "http"}),
                 slot=2,
                 payload=LedRequest(
                     action=LedAction.clear,
@@ -588,6 +593,7 @@ class MappingImportRouteTests(unittest.TestCase):
 
             with self.assertRaises(HTTPException) as stale:
                 await route.endpoint(
+                    request=Request({"type": "http"}),
                     slot=2,
                     payload=LedRequest(
                         action=LedAction.identify,
@@ -600,6 +606,7 @@ class MappingImportRouteTests(unittest.TestCase):
 
             reordered_generation = UUID("22222222-2222-4222-8222-222222222222")
             reordered_issue = await route.endpoint(
+                request=Request({"type": "http"}),
                 slot=3,
                 payload=LedRequest(
                     action=LedAction.issue,
@@ -610,6 +617,7 @@ class MappingImportRouteTests(unittest.TestCase):
             )
             reordered_epoch = UUID(json.loads(reordered_issue.body)["lease_boot_epoch"])
             await route.endpoint(
+                request=Request({"type": "http"}),
                 slot=3,
                 payload=LedRequest(
                     action=LedAction.clear,
@@ -621,6 +629,7 @@ class MappingImportRouteTests(unittest.TestCase):
             )
             with self.assertRaises(HTTPException) as reordered:
                 await route.endpoint(
+                    request=Request({"type": "http"}),
                     slot=3,
                     payload=LedRequest(
                         action=LedAction.identify,
@@ -652,6 +661,69 @@ class MappingImportRouteTests(unittest.TestCase):
         self.assertEqual(reordered.status_code, 409)
         self.assertEqual(reordered.headers, {"X-LED-Dispatch": "not-started"})
         self.assertEqual(calls.count("IDENTIFY:start"), 1, "stale generations never reach the LED backend")
+
+    def test_led_issue_requires_an_exact_cached_enclosure_and_bay(self) -> None:
+        route: Any = next(r for r in app_routes.build_router().routes if getattr(r, "path", "") == "/api/slots/{slot}/led")
+        service = Mock()
+        service.system.id = "system-synthetic"
+        service.system.truenas.platform = "core"
+        service.peek_cached_snapshot.return_value = Mock(selected_enclosure_id="shelf", slots=[Mock(slot=42), Mock(slot=45)])
+        registry = Mock()
+        registry.get_service.return_value = service
+        payload = LedRequest(action=LedAction.issue, lease_generation=UUID(int=1))
+        request = Request({"type": "http", "client": ("peer-a", 1)})
+        with (
+            patch.object(app_routes, "get_inventory_registry", return_value=registry),
+            patch.object(app_routes._LedLeaseGenerationGate, "MAX_TARGETS_PER_CALLER", 1),
+        ):
+            for enclosure, slot in [("other", 42), ("shelf", 0), (None, 42), ("shelf", -1)]:
+                with self.subTest(enclosure=enclosure, slot=slot):
+                    with self.assertRaises(HTTPException) as refused:
+                        asyncio.run(route.endpoint(slot=slot, payload=payload, request=request, enclosure_id=enclosure))
+                    self.assertEqual(refused.exception.status_code, 404)
+                    self.assertEqual(refused.exception.headers, {"X-LED-Dispatch": "not-started"})
+            response = asyncio.run(route.endpoint(slot=42, payload=payload, request=request, enclosure_id="shelf"))
+            self.assertTrue(json.loads(response.body)["lease_issued"])
+            reconnect = Request({"type": "http", "client": ("peer-a", 2)})
+            with self.assertRaises(HTTPException) as full:
+                asyncio.run(route.endpoint(slot=45, payload=payload, request=reconnect, enclosure_id="shelf"))
+            self.assertEqual(full.exception.status_code, 503)
+            self.assertEqual(full.exception.headers, {"X-LED-Dispatch": "not-started"})
+            other = Request({"type": "http", "client": ("peer-b", 1)})
+            response = asyncio.run(route.endpoint(slot=45, payload=payload, request=other, enclosure_id="shelf"))
+            self.assertTrue(json.loads(response.body)["lease_issued"])
+        service.peek_cached_snapshot.assert_called_with(selected_enclosure_id="shelf", exact=True)
+        service.get_snapshot.assert_not_called()
+        service.set_slot_led.assert_not_called()
+
+    def test_led_issue_leaves_capacity_for_other_callers(self) -> None:
+        gate = app_routes._LedLeaseGenerationGate()
+        gate.MAX_TARGETS_PER_CALLER = 1
+        generation = UUID(int=1)
+        first = ("system", "shelf", 1)
+        second = ("system", "shelf", 2)
+
+        async def scenario() -> None:
+            await gate.issue(key=first, generation=generation, caller="peer-a")
+            # An idempotent repeat occupies no additional entry.
+            await gate.issue(key=first, generation=generation, caller="peer-a")
+            with self.assertRaises(HTTPException) as full:
+                await gate.issue(key=second, generation=generation, caller="peer-a")
+            self.assertEqual(full.exception.status_code, 503)
+            self.assertEqual(full.exception.headers, {"X-LED-Dispatch": "not-started"})
+            self.assertNotIn(second, gate._targets)
+            await gate.issue(key=second, generation=generation, caller="peer-b")
+            await gate.run(key=first, generation=generation, action=LedAction.clear, operation=AsyncMock())
+            await gate.issue(key=("system", "shelf", 3), generation=generation, caller="peer-a")
+            self.assertNotIn(first, gate._targets)
+            # An idle entry owned by another peer cannot shelter another grant.
+            await gate.run(key=second, generation=generation, action=LedAction.clear, operation=AsyncMock())
+            with self.assertRaises(HTTPException) as transfer:
+                await gate.issue(key=second, generation=UUID(int=2), caller="peer-a")
+            self.assertEqual(transfer.exception.status_code, 503)
+            await gate.issue(key=second, generation=UUID(int=2), caller="peer-b")
+
+        asyncio.run(scenario())
 
     def test_led_gate_rejects_an_older_generation_after_a_newer_cycle(self) -> None:
         gate = app_routes._LedLeaseGenerationGate()
@@ -740,6 +812,7 @@ class MappingImportRouteTests(unittest.TestCase):
 
             async def scenario() -> HTTPException:
                 for slot in (1, 2):
+                    await gate.issue(key=("system-generation", "enc-generation", slot), generation=generation)
                     await gate.run(
                         key=("system-generation", "enc-generation", slot),
                         generation=generation,
@@ -760,6 +833,10 @@ class MappingImportRouteTests(unittest.TestCase):
                         action=LedAction.identify,
                         operation=operation,
                     )
+                with self.assertRaises(HTTPException) as replay:
+                    await gate.issue(key=("system-generation", "enc-generation", 1), generation=generation)
+                self.assertEqual(replay.exception.status_code, 409)
+                self.assertEqual(replay.exception.headers, {"X-LED-Dispatch": "not-started"})
                 return stale.exception
 
             stale = asyncio.run(scenario())
@@ -793,6 +870,10 @@ class MappingImportRouteTests(unittest.TestCase):
                         action=LedAction.identify,
                         operation=operation,
                     )
+                with self.assertRaises(HTTPException) as replay:
+                    await gate.issue(key=first_key, generation=generation)
+                self.assertEqual(replay.exception.status_code, 409)
+                self.assertEqual(replay.exception.headers, {"X-LED-Dispatch": "not-started"})
                 return stale.exception
 
             stale = asyncio.run(scenario())
@@ -827,6 +908,10 @@ class MappingImportRouteTests(unittest.TestCase):
                         action=LedAction.identify,
                         operation=operation,
                     )
+                with self.assertRaises(HTTPException) as replay:
+                    await gate.issue(key=key, generation=generations[0])
+                self.assertEqual(replay.exception.status_code, 409)
+                self.assertEqual(replay.exception.headers, {"X-LED-Dispatch": "not-started"})
                 return stale.exception
 
             stale = asyncio.run(scenario())
@@ -858,6 +943,7 @@ class MappingImportRouteTests(unittest.TestCase):
         ):
             asyncio.run(
                 route.endpoint(
+                    request=Request({"type": "http"}),
                     slot=2,
                     payload=LedRequest(action=LedAction.identify),
                     system_id="system-a",
