@@ -11953,8 +11953,6 @@
         }
       }
       if (!statusOwner.superseded && !rows.includes(statusOwner)) rows.push(statusOwner);
-      // Evicted owners must not reappear after a delayed observation or refresh.
-      if (rows.length > 8) rows.splice(0, rows.length - 8).forEach((row) => { row.superseded = true; });
       if (systemId === (state.selectedSystemId || state.snapshot?.selected_system_id)) renderDiskInventorySyncStatuses();
     };
     const releaseAdmission = () => {
@@ -12034,6 +12032,21 @@
       window.clearInterval(progressTimerId);
       releaseAdmission();
       if (observations.get(observationKey) === owner) observations.delete(observationKey);
+      // Limit finished history, not outstanding requests or watched jobs. A
+      // late completion gets a fresh place in history, but cannot revive a superseded job.
+      const rows = state.diskInventorySync.statuses;
+      const index = rows.indexOf(owner);
+      if (index !== -1) {
+        owner.finished = true;
+        rows.splice(index, 1);
+        rows.push(owner);
+        const finished = rows.filter(row => row.finished);
+        if (finished.length > 8) {
+          const oldest = finished[0];
+          rows.splice(rows.indexOf(oldest), 1);
+          if (oldest.systemId === (state.selectedSystemId || state.snapshot?.selected_system_id)) renderDiskInventorySyncStatuses();
+        }
+      }
     }
   }
 

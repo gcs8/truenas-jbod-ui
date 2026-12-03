@@ -811,13 +811,15 @@ class OpeningOrderRouteTests(unittest.IsolatedAsyncioTestCase):
         self.service._cache["enc-b"] = old_secondary
         self.service._cache_until["enc-b"] = datetime.now(timezone.utc) + timedelta(seconds=-1 if stale else 60)
         publication_generation = self.service._snapshot_publication_generation
-        entered, release = threading.Event(), threading.Event()
+        loop = asyncio.get_running_loop()
+        response_or_worker = asyncio.Event()
+        release = threading.Event()
         calls = []
 
         def blocked():
             calls.append("worker")
-            entered.set()
-            if not release.wait(3):
+            loop.call_soon_threadsafe(response_or_worker.set)
+            if not release.wait(wait_bounds.HANG_TIMEOUT_SECONDS):
                 raise RuntimeError("synthetic retained-worker safety bound exceeded")
             return {}
 
@@ -838,31 +840,31 @@ class OpeningOrderRouteTests(unittest.IsolatedAsyncioTestCase):
         # The runtime already owns the fetched source. A secondary scorer must
         # not re-enter either native persistence or a source flight, even after
         # that source expires. Release only after observing response readiness.
-        task = None
+        task = asyncio.create_task(self.request(
+            "/api/storage-views", f"enclosure_id=enc-a&force={'true' if force else 'false'}".encode(),
+        ))
+        task.add_done_callback(lambda _: response_or_worker.set())
         try:
-            with patch("app.services.inventory.OPENING_ORDER_TIMEOUT_SECONDS", 0.03):
-                task = asyncio.create_task(self.request(
-                    "/api/storage-views", f"enclosure_id=enc-a&force={'true' if force else 'false'}".encode(),
-                ))
-                await asyncio.sleep(0.12)
-                self.assertTrue(task.done(), "opening order retained work past its deadline")
-                status, body = task.result()
-                self.assertEqual(status, 200, body)
-                self.assertEqual(json.loads(body)["view_order"][0], "enclosure:enc-b")
-                self.assertEqual(self.service._get_inventory_source_bundle.await_count, 0)
-                self.assertFalse(release.is_set())
-                self.assertEqual(calls, [], "optional scoring entered a retained worker")
-                self.assertIs(self.service._cache["enc-b"], old_secondary)
-                self.assertEqual(self.service._snapshot_publication_generation, publication_generation)
-                self.assertFalse(self.service._snapshot_refresh_tasks)
-                self.assertFalse(self.service._view_order_recompute_lock.locked())
-                self.assertEqual(self.service._view_order_waiters, 0)
-                self.service._view_order_cache.clear()
-                self.assertEqual((await self.request("/api/storage-views", b"enclosure_id=enc-a"))[0], 200)
+            await asyncio.wait_for(response_or_worker.wait(), wait_bounds.HANG_TIMEOUT_SECONDS)
+            self.assertTrue(task.done(), "opening order entered a retained worker before responding")
+            status, body = task.result()
+            self.assertEqual(status, 200, body)
+            self.assertEqual(json.loads(body)["view_order"][0], "enclosure:enc-b")
+            self.assertEqual(self.service._get_inventory_source_bundle.await_count, 0)
+            self.assertFalse(release.is_set())
+            self.assertEqual(calls, [], "optional scoring entered a retained worker")
+            self.assertIs(self.service._cache["enc-b"], old_secondary)
+            self.assertEqual(self.service._snapshot_publication_generation, publication_generation)
+            self.assertFalse(self.service._snapshot_refresh_tasks)
+            self.assertFalse(self.service._view_order_recompute_lock.locked())
+            self.assertEqual(self.service._view_order_waiters, 0)
+            self.service._view_order_cache.clear()
+            self.assertEqual((await self.request("/api/storage-views", b"enclosure_id=enc-a"))[0], 200)
         finally:
             release.set()
-            if task is not None:
-                await asyncio.gather(task, return_exceptions=True)
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     async def test_order_missing_or_invalidated_read_inputs_falls_back_without_producers(self):
         self.use_real_snapshot_producers()

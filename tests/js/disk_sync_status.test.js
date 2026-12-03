@@ -456,6 +456,20 @@ test("a newer failure or abort replaces an earlier same-mode terminal outcome", 
   }
 });
 
+test("an abort observed by GET replaces the earlier job failure", async () => {
+  const h = harness([
+    { state: "FAILED", job_id: 1700, error: "Old failure." },
+    { state: "WAITING", job_id: 17 },
+    { state: "ABORTED", job_id: 17, error: "New job aborted." },
+  ]);
+  await h.context.run("full", "system-a");
+  await h.context.run("full", "system-a");
+  assert.equal(h.requests.at(-1).options.method, "GET");
+  assert.equal(h.statuses.at(-1).kind, "error");
+  assert.match(h.statuses.at(-1).text, /New job aborted/);
+  assert.doesNotMatch(h.statuses.at(-1).text, /Old failure/);
+});
+
 test("known running observation defers admission decisions to the backend busy refusal", async () => {
   const busy = new Error("busy");
   busy.status = 409;
@@ -517,6 +531,44 @@ test("a terminal failure on the final bounded observation is still displayed", a
   assert.equal(h.requests.length, 721);
   assert.equal(h.statuses.at(-1).kind, "error");
   assert.match(h.statuses.at(-1).text, /Final observation error/);
+});
+
+test("watched jobs publish their final result even when finished history is full", async () => {
+  const answers = [];
+  const h = harness(answers);
+  const watches = [];
+  for (let job = 1; job <= 10; job += 1) {
+    const system = `system-${job}`;
+    h.state.selectedSystemId = system;
+    const paused = new Promise(resolve => { h.context.window.setTimeout = resolve; });
+    answers.push({ state: "RUNNING", job_id: job });
+    const done = h.context.run("full", system);
+    watches.push({ job, system, resume: await paused, done });
+  }
+  for (let i = 0; i < 9; i += 1) {
+    h.state.selectedSystemId = `other-${i}`;
+    answers.push({ state: "SUCCESS", message: "Multipath rebuilt." });
+    await h.context.run("multipath", h.state.selectedSystemId);
+  }
+  for (const { job, system, resume, done } of watches.reverse()) {
+    h.state.selectedSystemId = system;
+    answers.push({ state: "FAILED", job_id: job, error: `Read failed for job ${job}.` });
+    resume();
+    await done;
+    assert.equal(h.statuses.at(-1).kind, "error");
+    assert.ok(h.statuses.at(-1).text.endsWith(`Read failed for job ${job}.`));
+    assert.ok(h.state.diskInventorySync.statuses.some(row => row.systemId === system), "keep the newly finished result");
+  }
+  assert.equal(h.state.diskInventorySync.observations.size, 0);
+  assert.equal(h.state.diskInventorySync.statuses.length, 8, "only finished history is capped");
+});
+
+test("the displayed history drops an evicted result when a request finishes", async () => {
+  const h = harness(Array.from({ length: 9 }, (_, index) => ({ state: "UNKNOWN", message: `No job id ${index}.` })));
+  for (let i = 0; i < 9; i += 1) await h.context.run("full", "system-a");
+  assert.equal(h.state.diskInventorySync.statuses.length, 8);
+  assert.doesNotMatch(h.statuses.at(-1).text, /No job id 0\./);
+  assert.match(h.statuses.at(-1).text, /No job id 8\./);
 });
 
 test("recent independent outcome entries stay bounded", async () => {
