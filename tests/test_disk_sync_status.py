@@ -358,6 +358,23 @@ class DiskSyncStatusTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.service._read_disk_sync_job.await_count, 2)
                 self.assertEqual(self.service._disk_inventory_sync_active_job_id, 17)
 
+    async def test_recovered_status_read_uses_the_last_readable_state_at_deadline(self):
+        for third_state in ("UNKNOWN", "RUNNING"):
+            with self.subTest(third_state=third_state):
+                self.clock[0] = 0.0
+                replies = iter([(1, "WAITING"), (3, "UNKNOWN"), (5, third_state), (10, "UNKNOWN")])
+
+                async def read(*_args, **_kwargs):
+                    self.clock[0], state = next(replies)
+                    return state, "Read unavailable." if state == "UNKNOWN" else None
+
+                with patch.object(self.service, "_read_disk_sync_job", side_effect=read) as reader:
+                    result = await self.service._poll_disk_inventory_sync_job(CORE_MIDCLT, 17, 0.0, 10, 1.0)
+                self.assertEqual(reader.await_count, 4)
+                self.assertEqual(result.state, third_state)
+                self.assertEqual(result.error, "Read unavailable." if third_state == "UNKNOWN" else None)
+                self.assertTrue(result.timed_out)
+
     async def test_expired_poll_budget_keeps_last_active_state_without_another_read(self):
         self.service.settings.app.disk_inventory_sync_timeout_seconds = 2
         for state in ("RUNNING", "WAITING"):

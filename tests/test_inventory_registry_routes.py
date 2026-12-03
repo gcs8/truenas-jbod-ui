@@ -19,7 +19,7 @@ from admin_service import routes as admin_routes
 from app import main as app_main
 from app import routes as app_routes
 from app import route_support as app_route_support
-from app.config import PathConfig, Settings, SystemConfig, TrueNASConfig
+from app.config import BMCConfig, PathConfig, Settings, SSHConfig, SystemConfig, TrueNASConfig
 from app.models.domain import (
     InventorySnapshot,
     StorageViewRuntimePayload,
@@ -28,8 +28,10 @@ from app.models.domain import (
     SystemOption,
 )
 from app.services.inventory_registry import InventoryRegistry, SystemNotConfiguredError
+from app.services.inventory_snapshot_reads import InventoryDiscoveryUnavailable
 from app.services.quantastor_api import QuantastorRESTClient
-from app.services.truenas_ws import TrueNASRawData, TrueNASWebsocketClient
+from app.services.ssh_probe import SSHCommandResult
+from app.services.truenas_ws import TrueNASAPIError, TrueNASRawData, TrueNASWebsocketClient
 from tests.test_background_refresh_busy_routes import call_app
 
 
@@ -201,6 +203,7 @@ class ColdDiscoveryRouteTests(unittest.IsolatedAsyncioTestCase):
             (app_main.app, "/api/inventory", "enclosure_id=left"),
             (app_main.app, "/api/inventory", "retention_scope=system"),
             (admin_main.app, "/api/admin/storage-views/live-enclosures", ""),
+            (admin_main.app, "/api/admin/storage-views/candidates", "target_system_id=left"),
         ):
             with self.subTest(path=path, query=query):
                 status, _, body = await call_app(app, "GET", path, query=query)
@@ -351,6 +354,191 @@ class ColdDiscoveryRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(payload["sources"]["api"]["ok"])
         self.assertFalse(payload["platform_context"]["topology_complete"])
         self.assertEqual({e["id"] for e in payload["enclosures"]}, {"left", "right"})
+
+
+class NonApiDiscoveryRouteTests(unittest.IsolatedAsyncioTestCase):
+    def configure(self, platform):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        system = SystemConfig(id="synthetic", truenas=TrueNASConfig(platform=platform),
+                              ssh=SSHConfig(enabled=platform != "ipmi"),
+                              bmc=BMCConfig(enabled=True, host="bmc.example.test"))
+        settings = Settings(systems=[system], default_system_id=system.id, paths=PathConfig(
+            mapping_file=str(root / "mapping.json"), sas_fabric_alias_file=str(root / "aliases.json"),
+            slot_detail_cache_file=str(root / "details.json"), profile_file=str(root / "profiles.yaml"),
+        ))
+        registry = InventoryRegistry(settings)
+        self.enterContext(patch.object(app_routes, "get_inventory_registry", return_value=registry))
+        self.enterContext(patch.object(app_routes, "get_settings", return_value=settings))
+        self.enterContext(patch.object(app_routes, "resolve_admin_launch_url", return_value=None))
+        self.enterContext(patch.object(app_routes, "runtime_warnings_for", return_value=[]))
+        self.enterContext(patch.object(admin_routes, "reload_app_settings", return_value=settings))
+        self.enterContext(patch.object(admin_routes, "InventoryRegistry", return_value=registry))
+        service = registry.get_service(None)
+        ssh = self.enterContext(patch.object(service.ssh_probe, "run_planned_commands"))
+        failure = TrueNASAPIError("private-transport-text", category="timeout")
+        bmc = service.bmc_service
+        self.enterContext(patch.object(bmc, "_open_web_session", side_effect=failure))
+        redfish = self.enterContext(patch.object(bmc, "_redfish_get_json", side_effect=failure))
+        ssh.side_effect = failure
+        return service, ssh, redfish
+
+    async def assert_unavailable(self, reason):
+        for app, path, query in (
+            (app_main.app, "/api/inventory", ""),
+            (app_main.app, "/api/inventory", "retention_scope=system"),
+            (app_main.app, "/api/storage-views", ""),
+            (app_main.app, "/api/sas-fabric", ""),
+            (app_main.app, "/", ""),
+            (app_main.app, "/sas-fabric", ""),
+            (admin_main.app, "/api/admin/storage-views/live-enclosures", ""),
+            (admin_main.app, "/api/admin/storage-views/candidates", ""),
+        ):
+            with self.subTest(path=path, query=query):
+                status, headers, body = await call_app(app, "GET", path, query=query)
+                self.assertEqual(status, 503)
+                self.assertNotIn(b"private-transport-text", body)
+                if "text/html" in headers["content-type"]:
+                    self.assertIn(reason.encode(), body)
+                    self.assertIn(b"Retry inventory", body)
+                else:
+                    payload = json.loads(body)
+                    self.assertIn(reason, payload["detail"])
+                    for key in ("candidates", "enclosures", "slots", "views"):
+                        self.assertNotIn(key, payload)
+
+    async def assert_empty_recovery(self, source):
+        status, _, body = await call_app(admin_main.app, "GET", "/api/admin/storage-views/candidates", query="force=true")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["candidates"], [])
+        status, _, body = await call_app(app_main.app, "GET", "/api/inventory")
+        self.assertEqual(status, 200)
+        inventory = json.loads(body)
+        self.assertEqual(inventory["summary"]["source_disk_count"], 0)
+        self.assertFalse(inventory["sources"]["api"]["enabled"])
+        return inventory["sources"][source]
+
+    async def test_required_ssh_failure_and_empty_recovery_with_optional_bmc_down(self):
+        for platform, command, output in (("linux", "lsblk -OJ", '{"blockdevices": []}'),
+                                          ("esxi", "esxcli storage core device list", "")):
+            with self.subTest(platform=platform):
+                service, ssh, _ = self.configure(platform)
+                await self.assert_unavailable("SSH diagnostics collection timed out.")
+                self.assertIsNone(service.peek_cached_snapshot())
+                # The saved chassis shape remains usable for an offline export.
+                layout, _ = await service.get_current_or_cached_snapshot()
+                self.assertTrue(layout.layout_rows)
+                ssh.side_effect = None
+                ssh.return_value = [SSHCommandResult(command, ok=True, stdout=output, exit_code=0)]
+                self.assertTrue((await self.assert_empty_recovery("ssh"))["ok"])
+
+    async def test_offline_export_and_preview_keep_only_the_requested_layout(self):
+        service, _, _ = self.configure("linux")
+        layout, _ = await service.get_current_or_cached_snapshot()
+        self.assertTrue(layout.selected_enclosure_id)
+        self.assertEqual(service.cached_export_snapshot(None).selected_enclosure_id, layout.selected_enclosure_id)
+        runtime = await service.get_storage_view_runtime(snapshot=layout, cache_only=True)
+        self.assertEqual(runtime.system_id, layout.selected_system_id)
+        for reader in (service.get_snapshot, service.get_current_or_cached_snapshot):
+            with self.subTest(reader=reader.__name__), self.assertRaises(InventoryDiscoveryUnavailable):
+                await reader(selected_enclosure_id="another-layout")
+
+    async def test_optional_ssh_command_is_not_failed_discovery(self):
+        _, ssh, _ = self.configure("linux")
+        ssh.side_effect = None
+        ssh.return_value = [SSHCommandResult("lsblk -OJ", ok=True, stdout='{"blockdevices": []}'),
+                            SSHCommandResult("lsscsi -g -t", ok=False, exit_code=127)]
+        status = await self.assert_empty_recovery("ssh")
+        self.assertFalse(status["ok"])
+        self.assertTrue(status["required_ok"])
+
+    async def test_linux_disk_survives_failed_configured_ses_page(self):
+        _, ssh, _ = self.configure("linux")
+        ssh.side_effect = None
+        ssh.return_value = [
+            SSHCommandResult("/usr/bin/lsblk -OJ", ok=True, stdout=json.dumps({
+                "blockdevices": [{"name": "sda", "type": "disk", "serial": "SYNTHETIC-DISK"}],
+            })),
+            SSHCommandResult("sg_ses -p ec /dev/sg0", ok=False, exit_code=1),
+        ]
+        status, _, body = await call_app(app_main.app, "GET", "/api/inventory")
+        self.assertEqual(status, 200)
+        inventory = json.loads(body)
+        self.assertEqual(inventory["summary"]["source_disk_count"], 1)
+        self.assertFalse(inventory["sources"]["ssh"]["ok"])
+        self.assertFalse(inventory["sources"]["ssh"]["required_ok"])  # The bay map is still incomplete.
+        self.assertTrue(any("SG SES enclosure status" in warning for warning in inventory["warnings"]))
+        status, _, body = await call_app(admin_main.app, "GET", "/api/admin/storage-views/candidates")
+        self.assertEqual(status, 200)
+        self.assertEqual([disk["serial"] for disk in json.loads(body)["candidates"]], ["SYNTHETIC-DISK"])
+
+    async def test_esxi_empty_device_list_survives_failed_unknown_command(self):
+        _, ssh, _ = self.configure("esxi")
+        ssh.side_effect = None
+        ssh.return_value = [SSHCommandResult("esxcli storage core device list", ok=True, stdout=""),
+                            SSHCommandResult("other-read", ok=False, exit_code=1)]
+        self.assertFalse((await self.assert_empty_recovery("ssh"))["ok"])
+
+    async def test_esxi_physical_drive_list_survives_failed_device_command(self):
+        _, ssh, _ = self.configure("esxi")
+        ssh.side_effect = None
+        output = json.dumps({"Controllers": [{"Command Status": {"Status": "Success"}, "Response Data": {
+            "PD LIST": [{"EID:Slt": "13:0", "DID": 0, "State": "Onln", "Model": "Synthetic"}],
+        }}]})
+        ssh.return_value = [SSHCommandResult("esxcli storage core device list", ok=False, exit_code=1),
+                            SSHCommandResult("storcli /c0/eall/sall show all J", ok=True, stdout=output)]
+        status, _, body = await call_app(app_main.app, "GET", "/api/inventory")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["summary"]["source_disk_count"], 1)
+
+    async def test_unrelated_ssh_success_does_not_establish_an_empty_disk_list(self):
+        for platform in ("linux", "esxi"):
+            with self.subTest(platform=platform):
+                _, ssh, _ = self.configure(platform)
+                ssh.side_effect = None
+                ssh.return_value = [SSHCommandResult("other-read", ok=True, stdout="ok")]
+                status, _, body = await call_app(app_main.app, "GET", "/api/inventory")
+                self.assertEqual(status, 503)
+                self.assertEqual(json.loads(body)["error"], "inventory_discovery_unavailable")
+
+    async def test_truenas_disk_list_survives_failed_enclosure_and_ssh_reads(self):
+        for platform in ("core", "scale"):
+            with self.subTest(platform=platform):
+                service, _, _ = self.configure(platform)
+                raw = TrueNASRawData(enclosures=[], disks=[{"name": "da0", "serial": "SYNTHETIC-DISK"}],
+                                     pools=[], disk_temperatures={}, smart_test_results=[], enclosure_query_failed=True)
+                with patch.object(service.truenas_client, "fetch_all", return_value=raw):
+                    status, _, body = await call_app(app_main.app, "GET", "/api/inventory")
+                self.assertEqual(status, 200)
+                inventory = json.loads(body)
+                self.assertEqual(inventory["summary"]["source_disk_count"], 1)
+                self.assertFalse(inventory["sources"]["api"]["ok"])
+                self.assertEqual([slot["serial"] for slot in inventory["slots"]], ["SYNTHETIC-DISK"])
+
+    async def test_bmc_requires_a_drive_read_not_just_reachable_system_metadata(self):
+        service, _, redfish = self.configure("ipmi")
+
+        def replies(path):
+            if "/SimpleStorage/" in path:
+                raise TrueNASAPIError("private-transport-text", category="timeout")
+            return {}
+
+        redfish.side_effect = replies
+        await self.assert_unavailable("BMC drive discovery")
+        self.assertIsNone(service.peek_cached_snapshot())
+
+        def empty_drive_list(path):
+            if path.endswith("SimpleStorage/2"):
+                raise TrueNASAPIError("No second resource", code=404, category="remote_error")
+            return {"Devices": []} if "/SimpleStorage/" in path else {}
+
+        redfish.side_effect = empty_drive_list
+        self.assertTrue((await self.assert_empty_recovery("bmc"))["ok"])
+
+    async def test_bmc_collector_exception_reports_its_public_reason(self):
+        service, _, _ = self.configure("ipmi")
+        with patch.object(service.bmc_service, "fetch_inventory",
+                          side_effect=TrueNASAPIError("private-transport-text", category="authentication_failed")):
+            await self.assert_unavailable("BMC / IPMI diagnostics authentication failed.")
 
 
 class InventoryRegistrySelectionTests(unittest.TestCase):
