@@ -4946,13 +4946,37 @@ class AdminSudoPreviewRouteTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertTrue(payload["ok"])
         self.assertTrue(payload["enabled"])
+        self.assertFalse(payload["write_commands_included"])
         self.assertEqual(payload["filename"], "truenas-jbod-ui-jbodmap")
         self.assertIn("/usr/local/etc/sudoers.d/truenas-jbod-ui-jbodmap", payload["path_candidates"])
         self.assertIn("Cmnd_Alias JBODMAP_SCALE_CMDS", payload["content"])
         self.assertIn("/usr/bin/sg_ses ^-p aes /dev/sg[0-9]+$", payload["content"])
         self.assertIn("/usr/bin/sg_ses ^-p ec /dev/sg[0-9]+$", payload["content"])
         self.assertIn("/usr/bin/sg_ses ^--join --filter /dev/sg[0-9]+$", payload["content"])
+        self.assertNotIn("--set=ident", payload["content"])
+        self.assertNotIn("--clear=ident", payload["content"])
+        self.assertNotIn("disk.sync_all", payload["content"])
         self.assertNotIn("/usr/sbin/zpool status -gP", payload["content"])
+
+    def test_sudoers_preview_route_adds_write_commands_only_on_opt_in(self) -> None:
+        route = next(route for route in admin_app.routes if route.path == "/api/admin/system-setup/sudoers-preview")
+        response = asyncio.run(
+            route.endpoint(
+                SystemSetupSudoPreviewRequest(
+                    platform="scale",
+                    service_user="jbodmap",
+                    install_sudo_rules=True,
+                    allow_write_commands=True,
+                )
+            )
+        )
+        payload = json.loads(response.body.decode("utf-8"))
+
+        self.assertTrue(payload["write_commands_included"])
+        self.assertIn("--set=ident", payload["content"])
+        self.assertIn("--clear=ident", payload["content"])
+        self.assertIn("/usr/bin/midclt call disk.sync_all", payload["content"])
+        self.assertNotIn("NOPASSWD: ALL", payload["content"])
 
     def test_sudoers_preview_route_includes_core_mprutil_topology_rules(self) -> None:
         route = next(route for route in admin_app.routes if route.path == "/api/admin/system-setup/sudoers-preview")

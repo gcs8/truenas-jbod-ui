@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
+import admin_service.services.account_bootstrap as account_bootstrap
 from admin_service.services.account_bootstrap import (
     CORE_MIDCLT_DISK_SYNC_SUDO_COMMANDS,
     SCALE_MIDCLT_DISK_SYNC_SUDO_COMMANDS,
@@ -135,11 +136,34 @@ class DiskInventorySyncSudoGrantContractTests(unittest.IsolatedAsyncioTestCase):
                 "/usr/local/bin/midclt call core.get_jobs '[[\"id\",\"=\",268071]]'",
             },
         )
-        self.assert_grants_cover(SUDO_COMMANDS_BY_PLATFORM["core"], commands, "CORE bootstrap")
         self.assert_grants_cover(
-            ServiceAccountBootstrapService._resolve_sudo_commands("core", ["sudo -n /usr/sbin/sesutil map"]),
+            (
+                *account_bootstrap.READ_SUDO_COMMANDS_BY_PLATFORM["core"],
+                *account_bootstrap.WRITE_SUDO_COMMANDS_BY_PLATFORM["core"],
+            ),
             commands,
-            "CORE supplemental",
+            "CORE opted-in bootstrap",
+        )
+        self.assertEqual(
+            tuple(
+                grant
+                for grant in account_bootstrap.WRITE_SUDO_COMMANDS_BY_PLATFORM["core"]
+                if "midclt" in grant
+            ),
+            CORE_MIDCLT_DISK_SYNC_SUDO_COMMANDS[:2],
+        )
+        self.assertIn(
+            CORE_MIDCLT_DISK_SYNC_SUDO_COMMANDS[2],
+            account_bootstrap.READ_SUDO_COMMANDS_BY_PLATFORM["core"],
+        )
+        self.assert_grants_cover(
+            ServiceAccountBootstrapService._resolve_sudo_commands(
+                "core",
+                ["sudo -n /usr/sbin/sesutil map"],
+                allow_write_commands=True,
+            ),
+            commands,
+            "CORE opted-in supplemental",
         )
 
     async def test_scale_grants_cover_the_full_sync_only(self) -> None:
@@ -151,13 +175,30 @@ class DiskInventorySyncSudoGrantContractTests(unittest.IsolatedAsyncioTestCase):
                 "/usr/bin/midclt call core.get_jobs '[[\"id\",\"=\",268071]]'",
             },
         )
-        self.assert_grants_cover(SUDO_COMMANDS_BY_PLATFORM["scale"], commands, "SCALE bootstrap")
         self.assert_grants_cover(
-            ServiceAccountBootstrapService._resolve_sudo_commands(
-                "scale", ["sudo -n /usr/bin/sg_ses -p aes /dev/sg3"]
+            (
+                *account_bootstrap.READ_SUDO_COMMANDS_BY_PLATFORM["scale"],
+                *account_bootstrap.WRITE_SUDO_COMMANDS_BY_PLATFORM["scale"],
             ),
             commands,
-            "SCALE supplemental",
+            "SCALE opted-in bootstrap",
+        )
+        self.assertEqual(
+            account_bootstrap.WRITE_SUDO_COMMANDS_BY_PLATFORM["scale"][-1:],
+            SCALE_MIDCLT_DISK_SYNC_SUDO_COMMANDS[:1],
+        )
+        self.assertIn(
+            SCALE_MIDCLT_DISK_SYNC_SUDO_COMMANDS[1],
+            account_bootstrap.READ_SUDO_COMMANDS_BY_PLATFORM["scale"],
+        )
+        self.assert_grants_cover(
+            ServiceAccountBootstrapService._resolve_sudo_commands(
+                "scale",
+                ["sudo -n /usr/bin/sg_ses -p aes /dev/sg3"],
+                allow_write_commands=True,
+            ),
+            commands,
+            "SCALE opted-in supplemental",
         )
         # SCALE must not be handed the FreeBSD-only multipath call or the CORE midclt path.
         self.assertFalse(any("multipath_sync" in grant for grant in SUDO_COMMANDS_BY_PLATFORM["scale"]))
@@ -195,13 +236,23 @@ class DiskInventorySyncSudoGrantContractTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(any(sudoers_grant_matches(grant, arbitrary_filter) for grant in grants))
                 self.assertFalse(any(sudoers_grant_matches(grant, trailing_argument) for grant in grants))
 
-    def test_sudoers_files_render_the_midclt_grants(self) -> None:
+    def test_sudoers_files_render_disk_sync_reads_by_default_and_writes_on_opt_in(self) -> None:
         core = ServiceAccountBootstrapService._build_sudoers_content("jbodmap", "core")
-        for grant in CORE_MIDCLT_DISK_SYNC_SUDO_COMMANDS:
-            self.assertIn(grant, core)
+        core_opted_in = ServiceAccountBootstrapService._build_sudoers_content(
+            "jbodmap", "core", allow_write_commands=True
+        )
+        for grant in CORE_MIDCLT_DISK_SYNC_SUDO_COMMANDS[:2]:
+            self.assertNotIn(grant, core)
+            self.assertIn(grant, core_opted_in)
+        self.assertIn(CORE_MIDCLT_DISK_SYNC_SUDO_COMMANDS[2], core)
+
         scale = ServiceAccountBootstrapService._build_sudoers_content("jbodmap", "scale")
-        for grant in SCALE_MIDCLT_DISK_SYNC_SUDO_COMMANDS:
-            self.assertIn(grant, scale)
+        scale_opted_in = ServiceAccountBootstrapService._build_sudoers_content(
+            "jbodmap", "scale", allow_write_commands=True
+        )
+        self.assertNotIn(SCALE_MIDCLT_DISK_SYNC_SUDO_COMMANDS[0], scale)
+        self.assertIn(SCALE_MIDCLT_DISK_SYNC_SUDO_COMMANDS[0], scale_opted_in)
+        self.assertIn(SCALE_MIDCLT_DISK_SYNC_SUDO_COMMANDS[1], scale)
         self.assertNotIn("/usr/local/bin/midclt", scale)
 
 

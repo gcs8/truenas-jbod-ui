@@ -1475,6 +1475,9 @@ class SystemSetupBootstrapRequest(BaseModel):
     # The bootstrap service validates it before connecting (#947).
     service_home: str | None = None
     install_sudo_rules: bool = True
+    # Off by default: identify LEDs and disk inventory actuation are separate
+    # from the read commands installed by the normal bootstrap.
+    allow_write_commands: bool = False
     sudo_commands: list[str] = Field(default_factory=list)
     # Saved-system handle used when the editor still shows redacted command placeholders;
     # the server resolves the saved `sudo ...` lines instead of the platform defaults.
@@ -1584,6 +1587,7 @@ class SystemSetupSudoPreviewRequest(BaseModel):
     platform: Literal["core", "scale", "linux", "quantastor", "esxi", "ipmi"] = "core"
     service_user: str = "jbodmap"
     install_sudo_rules: bool = True
+    allow_write_commands: bool = False
     sudo_commands: list[str] = Field(default_factory=list)
     ssh_commands_source_system_id: str | None = None
 

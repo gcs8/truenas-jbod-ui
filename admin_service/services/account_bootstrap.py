@@ -144,64 +144,82 @@ SCALE_MIDCLT_DISK_SYNC_SUDO_COMMANDS = (
     "/usr/bin/midclt call disk.sync_all",
     r'/usr/bin/midclt ^call core[.]get_jobs [[][[]"id","=",[0-9]+[]][]]$',
 )
-SUDO_COMMANDS_BY_PLATFORM: dict[str, tuple[str, ...]] = {
+READ_SUDO_COMMANDS_BY_PLATFORM: dict[str, tuple[str, ...]] = {
     "core": (
         "/usr/sbin/sesutil map",
         "/usr/sbin/sesutil show",
-        *CORE_SESUTIL_LOCATE_SUDO_COMMANDS,
         "/sbin/camcontrol devlist -v",
         *CORE_SMARTCTL_SUDO_COMMANDS,
         *CORE_MPRUTIL_SUDO_COMMANDS,
         *CORE_DMIDECODE_SUDO_COMMANDS,
         *CORE_MESSAGES_SUDO_COMMANDS,
         *CORE_SMP_PHY_ERROR_LOG_SUDO_COMMANDS,
-        *CORE_MIDCLT_DISK_SYNC_SUDO_COMMANDS,
+        # Polling one numeric job id is read-only even though only the disk-sync
+        # action currently consumes it.
+        CORE_MIDCLT_DISK_SYNC_SUDO_COMMANDS[2],
     ),
     "scale": (
-        *LINUX_SG_SES_SUDO_COMMANDS,
+        *LINUX_SG_SES_SUDO_COMMANDS[:3],
         *SMARTCTL_SUDO_COMMANDS,
-        *SCALE_MIDCLT_DISK_SYNC_SUDO_COMMANDS,
+        SCALE_MIDCLT_DISK_SYNC_SUDO_COMMANDS[1],
     ),
     "linux": (
         "/usr/sbin/mdadm --detail --scan",
-        *LINUX_SG_SES_SUDO_COMMANDS,
+        *LINUX_SG_SES_SUDO_COMMANDS[:3],
         *SMARTCTL_SUDO_COMMANDS,
         *LINUX_NVME_SUDO_COMMANDS,
     ),
     "quantastor": (
-        *LINUX_SG_SES_SUDO_COMMANDS,
+        *LINUX_SG_SES_SUDO_COMMANDS[:3],
         *SMARTCTL_SUDO_COMMANDS,
     ),
     "esxi": (),
 }
-SUPPLEMENTAL_SUDO_COMMANDS_BY_PLATFORM: dict[str, tuple[str, ...]] = {
+WRITE_SUDO_COMMANDS_BY_PLATFORM: dict[str, tuple[str, ...]] = {
     "core": (
         *CORE_SESUTIL_LOCATE_SUDO_COMMANDS,
+        *CORE_MIDCLT_DISK_SYNC_SUDO_COMMANDS[:2],
+    ),
+    "scale": (
+        *LINUX_SG_SES_SUDO_COMMANDS[3:],
+        SCALE_MIDCLT_DISK_SYNC_SUDO_COMMANDS[0],
+    ),
+    "linux": LINUX_SG_SES_SUDO_COMMANDS[3:],
+    "quantastor": LINUX_SG_SES_SUDO_COMMANDS[3:],
+    "esxi": (),
+}
+SUPPLEMENTAL_READ_SUDO_COMMANDS_BY_PLATFORM: dict[str, tuple[str, ...]] = {
+    "core": (
         *CORE_SMARTCTL_SUDO_COMMANDS,
         *CORE_MPRUTIL_SUDO_COMMANDS,
         *CORE_DMIDECODE_SUDO_COMMANDS,
         *CORE_MESSAGES_SUDO_COMMANDS,
         *CORE_SMP_PHY_ERROR_LOG_SUDO_COMMANDS,
-        *CORE_MIDCLT_DISK_SYNC_SUDO_COMMANDS,
+        CORE_MIDCLT_DISK_SYNC_SUDO_COMMANDS[2],
     ),
     "scale": (
-        LINUX_SG_SES_SUDO_COMMANDS[3],
-        LINUX_SG_SES_SUDO_COMMANDS[4],
+        *LINUX_SG_SES_SUDO_COMMANDS[:3],
         *SMARTCTL_SUDO_COMMANDS,
-        *SCALE_MIDCLT_DISK_SYNC_SUDO_COMMANDS,
+        SCALE_MIDCLT_DISK_SYNC_SUDO_COMMANDS[1],
     ),
     "linux": (
-        *LINUX_SG_SES_SUDO_COMMANDS,
+        *LINUX_SG_SES_SUDO_COMMANDS[:3],
         *SMARTCTL_SUDO_COMMANDS,
         *LINUX_NVME_SUDO_COMMANDS,
     ),
     "quantastor": (
-        LINUX_SG_SES_SUDO_COMMANDS[3],
-        LINUX_SG_SES_SUDO_COMMANDS[4],
+        *LINUX_SG_SES_SUDO_COMMANDS[:3],
         *SMARTCTL_SUDO_COMMANDS,
     ),
     "esxi": (),
 }
+SUPPLEMENTAL_WRITE_SUDO_COMMANDS_BY_PLATFORM: dict[str, tuple[str, ...]] = {
+    platform: commands for platform, commands in WRITE_SUDO_COMMANDS_BY_PLATFORM.items()
+}
+# Compatibility names now mean the default, read-only policy. Callers that need
+# the actuation set must opt in through ``allow_write_commands``.
+SUDO_COMMANDS_BY_PLATFORM = READ_SUDO_COMMANDS_BY_PLATFORM
+SUPPLEMENTAL_SUDO_COMMANDS_BY_PLATFORM = SUPPLEMENTAL_READ_SUDO_COMMANDS_BY_PLATFORM
 
 
 def saved_sudo_commands_for_system(settings: Settings, source_system_id: str | None) -> list[str]:
@@ -251,7 +269,11 @@ class ServiceAccountBootstrapService:
             raise ValueError(IPMI_BOOTSTRAP_UNSUPPORTED_DETAIL)
         if payload.install_sudo_rules:
             # Admit the effective policy before resolving keys or creating a probe.
-            self._resolve_sudo_commands(payload.platform, payload.sudo_commands)
+            self._resolve_sudo_commands(
+                payload.platform,
+                payload.sudo_commands,
+                allow_write_commands=payload.allow_write_commands,
+            )
         requires_sudo = self._requires_sudo(payload.bootstrap_user)
         if requires_sudo and payload.bootstrap_sudo_password:
             # The script travels on stdin, which a piped sudo password would share.
@@ -296,6 +318,11 @@ class ServiceAccountBootstrapService:
             "service_home": details.get("service_home"),
             "authorized_keys_path": details.get("authorized_keys_path"),
             "sudo_rules_installed": payload.install_sudo_rules and sudo_verified,
+            "write_rules_installed": (
+                payload.install_sudo_rules
+                and payload.allow_write_commands
+                and sudo_verified
+            ),
             "account_created": account_created,
             "sudoers_path": details.get("sudoers_path"),
             "permission_target": details.get("permission_target") or details.get("sudoers_path"),
@@ -397,12 +424,20 @@ class ServiceAccountBootstrapService:
         service_shell = payload.service_shell
         install_sudo = "1" if payload.install_sudo_rules else "0"
         core_midclt_payload = (
-            self._build_core_midclt_user_update_payload(payload.sudo_commands)
+            self._build_core_midclt_user_update_payload(
+                payload.sudo_commands,
+                allow_write_commands=payload.allow_write_commands,
+            )
             if payload.install_sudo_rules and payload.platform == "core"
             else ""
         )
         sudoers_content = (
-            self._build_sudoers_content(service_user, payload.platform, payload.sudo_commands)
+            self._build_sudoers_content(
+                service_user,
+                payload.platform,
+                payload.sudo_commands,
+                allow_write_commands=payload.allow_write_commands,
+            )
             if payload.install_sudo_rules and payload.platform != "core"
             else ""
         )
@@ -684,6 +719,7 @@ class ServiceAccountBootstrapService:
         platform: str,
         *,
         install_sudo_rules: bool = True,
+        allow_write_commands: bool = False,
         requested_commands: list[str] | tuple[str, ...] | None = None,
     ) -> dict[str, object]:
         filename = cls._sudoers_filename(service_user)
@@ -741,11 +777,18 @@ class ServiceAccountBootstrapService:
                 "detail": (
                     "TrueNAS CORE bootstrap runs this same one-line middleware command after resolving "
                     f"USER_ID for {service_user} on the host. If {service_user} does not exist yet, "
-                    f"{CORE_SERVICE_HOME_FIELD_HELP} first."
+                    f"{CORE_SERVICE_HOME_FIELD_HELP} first. "
+                    + (
+                        "Read commands plus the opted-in identify and disk inventory write commands are included."
+                        if allow_write_commands
+                        else "Only read commands are included; write controls stay unavailable."
+                    )
                 ),
+                "write_commands_included": allow_write_commands,
                 "content": cls._build_core_midclt_user_update_command(
                     "USER_ID",
                     requested_commands=requested_commands,
+                    allow_write_commands=allow_write_commands,
                 )
                 + "\n",
             }
@@ -756,9 +799,20 @@ class ServiceAccountBootstrapService:
             "detail": (
                 "Bootstrap writes this file only to a directly included sudoers.d directory, "
                 "then requires bounded visudo validation of the default policy and installed file. "
-                "Unsupported include layouts fail verification."
+                "Unsupported include layouts fail verification. "
+                + (
+                    "Read commands plus the opted-in identify and disk inventory write commands are included."
+                    if allow_write_commands
+                    else "Only read commands are included; write controls stay unavailable."
+                )
             ),
-            "content": cls._build_sudoers_content(service_user, platform, requested_commands),
+            "write_commands_included": allow_write_commands,
+            "content": cls._build_sudoers_content(
+                service_user,
+                platform,
+                requested_commands,
+                allow_write_commands=allow_write_commands,
+            ),
         }
 
     @classmethod
@@ -767,10 +821,16 @@ class ServiceAccountBootstrapService:
         service_user: str,
         platform: str,
         requested_commands: list[str] | tuple[str, ...] | None = None,
+        *,
+        allow_write_commands: bool = False,
     ) -> str:
         if platform == "esxi":
             raise ValueError(ESXI_BOOTSTRAP_UNSUPPORTED_DETAIL)
-        commands = cls._resolve_sudo_commands(platform, requested_commands)
+        commands = cls._resolve_sudo_commands(
+            platform,
+            requested_commands,
+            allow_write_commands=allow_write_commands,
+        )
         alias_name = f"JBODMAP_{re.sub(r'[^A-Z0-9]+', '_', platform.upper())}_CMDS"
         lines = [
             f"# Managed by truenas-jbod-ui admin bootstrap for {service_user}",
@@ -785,12 +845,20 @@ class ServiceAccountBootstrapService:
     def _build_core_midclt_user_update_payload(
         cls,
         requested_commands: list[str] | tuple[str, ...] | None = None,
+        *,
+        allow_write_commands: bool = False,
     ) -> str:
         return json.dumps(
             {
                 "sudo": True,
                 "sudo_nopasswd": True,
-                "sudo_commands": list(cls._resolve_sudo_commands("core", requested_commands)),
+                "sudo_commands": list(
+                    cls._resolve_sudo_commands(
+                        "core",
+                        requested_commands,
+                        allow_write_commands=allow_write_commands,
+                    )
+                ),
             },
             separators=(",", ":"),
         )
@@ -831,8 +899,12 @@ class ServiceAccountBootstrapService:
         user_id: str,
         *,
         requested_commands: list[str] | tuple[str, ...] | None = None,
+        allow_write_commands: bool = False,
     ) -> str:
-        payload = cls._build_core_midclt_user_update_payload(requested_commands)
+        payload = cls._build_core_midclt_user_update_payload(
+            requested_commands,
+            allow_write_commands=allow_write_commands,
+        )
         return f"midclt call user.update {shlex.quote(str(user_id))} {shlex.quote(payload)}"
 
     @classmethod
@@ -840,21 +912,38 @@ class ServiceAccountBootstrapService:
         cls,
         platform: str,
         requested_commands: list[str] | tuple[str, ...] | None = None,
+        *,
+        allow_write_commands: bool = False,
     ) -> tuple[str, ...]:
         if platform == "ipmi":
             raise ValueError(IPMI_BOOTSTRAP_UNSUPPORTED_DETAIL)
-        if platform not in SUDO_COMMANDS_BY_PLATFORM:
+        if platform not in READ_SUDO_COMMANDS_BY_PLATFORM:
             raise ValueError("Command-limited sudo bootstrap is unsupported for this platform.")
         normalized_requested = cls._normalize_requested_sudo_commands(requested_commands or [])
+        known_writes = set(WRITE_SUDO_COMMANDS_BY_PLATFORM.get(platform, ()))
+        requested_reads = tuple(
+            command for command in normalized_requested if command not in known_writes
+        )
+        write_supplements = (
+            SUPPLEMENTAL_WRITE_SUDO_COMMANDS_BY_PLATFORM.get(platform, ())
+            if allow_write_commands
+            else ()
+        )
         if normalized_requested:
             commands = cls._dedupe_commands(
                 (
-                    *normalized_requested,
-                    *SUPPLEMENTAL_SUDO_COMMANDS_BY_PLATFORM.get(platform, ()),
+                    *requested_reads,
+                    *SUPPLEMENTAL_READ_SUDO_COMMANDS_BY_PLATFORM.get(platform, ()),
+                    *write_supplements,
                 )
             )
         else:
-            commands = cls._dedupe_commands(SUDO_COMMANDS_BY_PLATFORM[platform])
+            commands = cls._dedupe_commands(
+                (
+                    *READ_SUDO_COMMANDS_BY_PLATFORM[platform],
+                    *write_supplements,
+                )
+            )
         if not commands:
             raise ValueError("No command-limited sudo policy is available for this platform.")
         return commands
