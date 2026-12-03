@@ -482,8 +482,21 @@ class ServiceAccountBootstrapServiceTests(unittest.TestCase):
             "sudo -n /usr/bin/sg_ses --dev-slot-num 3 --set ident /dev/sg2",
             "sudo -n /usr/bin/sg_ses --index=3 --set=locate /dev/sg2",
             "sudo -n /usr/bin/sg_ses --index 3 --clear locate /dev/sg2",
+            "sudo -n /usr/bin/sg_ses -S ident /dev/sg2",
+            "sudo -n /usr/bin/sg_ses -C ident /dev/sg2",
+            "sudo -n /usr/bin/sg_ses --cl=ident /dev/sg2",
+            "sudo -n /usr/bin/sg_ses --control --page=2 --data=00 /dev/sg2",
+            "sudo -n /usr/bin/sg_ses --nickname=synthetic /dev/sg2",
+            "sudo -n /usr/bin/sg_ses",
+            "sudo -n /usr/bin/sg_ses '*'",
+            "sudo -n /usr/bin/sg_ses '^.*$'",
             "sudo -n /usr/sbin/sesutil locate /dev/ses0 3 on",
             "sudo -n /usr/sbin/sesutil fault /dev/ses0 3 on",
+            "sudo -n /usr/sbin/sesutil",
+            "sudo -n /usr/bin/midclt -t 60 call disk.sync_all",
+            "sudo -n /usr/bin/midclt",
+            "sudo -n ALL",
+            "sudo -n /bin/sh -c 'touch /tmp/synthetic-write'",
         ]
         normalized_variants = {
             ServiceAccountBootstrapService._normalize_requested_sudo_command(command)
@@ -589,8 +602,8 @@ class ServiceAccountBootstrapServiceTests(unittest.TestCase):
 
         content = ServiceAccountBootstrapService._build_sudoers_content("jbodmap", "scale", saved)
 
-        self.assertIn("/usr/sbin/smartctl -a /dev/sda", content)
-        self.assertNotIn("/usr/bin/sg_ses -p aes /dev/sg*", content)
+        self.assertNotIn("/usr/sbin/smartctl -a /dev/sda", content)
+        self.assertIn("/usr/sbin/smartctl ^-x /dev/", content)
         self.assertNotIn("sudo -n", content)
 
 
@@ -2313,15 +2326,15 @@ class BootstrapPolicyAdmissionTests(unittest.TestCase):
                     )
                     self.assert_preview_matches_recorded_script(platform, commands)
 
-    def test_custom_commands_keep_normalization_supplements_and_preview_parity(self):
+    def test_unknown_custom_commands_are_dropped_with_preview_parity(self):
         for platform in self.platforms:
             with self.subTest(platform=platform):
                 self.assertEqual(
                     self.service._resolve_sudo_commands(platform, self.custom_commands),
-                    ("/usr/bin/id", *SUPPLEMENTAL_SUDO_COMMANDS_BY_PLATFORM[platform]),
+                    SUPPLEMENTAL_SUDO_COMMANDS_BY_PLATFORM[platform],
                 )
                 self.assert_preview_matches_recorded_script(platform, self.custom_commands)
-                # A nonempty custom policy does not require platform defaults.
+                # A nonempty request still receives the platform's bounded read supplements.
                 with patch.dict(SUDO_COMMANDS_BY_PLATFORM, {platform: ()}):
                     self.assert_preview_matches_recorded_script(platform, self.custom_commands)
 

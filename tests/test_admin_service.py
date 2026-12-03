@@ -5097,9 +5097,10 @@ class AdminSudoPreviewRouteTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertTrue(payload["enabled"])
-        self.assertIn("/usr/sbin/smartctl -a /dev/sda", payload["content"])
+        self.assertNotIn("/usr/sbin/smartctl -a /dev/sda", payload["content"])
+        self.assertIn("/usr/sbin/smartctl ^-x /dev/", payload["content"])
         self.assertNotIn("/usr/sbin/zpool status -gP", payload["content"])
-        # The platform default set must not replace the operator's saved list.
+        # Unknown saved sudo lines are dropped; bounded platform reads remain.
         self.assertNotIn("/usr/bin/sg_ses -p aes /dev/sg*", payload["content"])
 
     def test_sudoers_preview_route_rejects_credential_shaped_saved_commands(self) -> None:
@@ -5207,7 +5208,8 @@ class AdminSudoPreviewRouteTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(len(remote_commands), 1)
-        self.assertIn("/usr/sbin/smartctl -a /dev/sda", remote_commands[0])
+        self.assertNotIn("/usr/sbin/smartctl -a /dev/sda", remote_commands[0])
+        self.assertIn("/usr/sbin/smartctl ^-x /dev/", remote_commands[0])
         self.assertNotIn("/usr/sbin/zpool status -gP", remote_commands[0])
         self.assertNotIn("/usr/bin/sg_ses -p aes /dev/sg*", remote_commands[0])
 

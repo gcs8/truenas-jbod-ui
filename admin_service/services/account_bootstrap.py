@@ -220,11 +220,6 @@ SUPPLEMENTAL_WRITE_SUDO_COMMANDS_BY_PLATFORM: dict[str, tuple[str, ...]] = {
 # the actuation set must opt in through ``allow_write_commands``.
 SUDO_COMMANDS_BY_PLATFORM = READ_SUDO_COMMANDS_BY_PLATFORM
 SUPPLEMENTAL_SUDO_COMMANDS_BY_PLATFORM = SUPPLEMENTAL_READ_SUDO_COMMANDS_BY_PLATFORM
-ALL_WRITE_SUDO_COMMANDS = frozenset(
-    command
-    for commands in WRITE_SUDO_COMMANDS_BY_PLATFORM.values()
-    for command in commands
-)
 
 
 def saved_sudo_commands_for_system(settings: Settings, source_system_id: str | None) -> list[str]:
@@ -925,10 +920,10 @@ class ServiceAccountBootstrapService:
         if platform not in READ_SUDO_COMMANDS_BY_PLATFORM:
             raise ValueError("Command-limited sudo bootstrap is unsupported for this platform.")
         normalized_requested = cls._normalize_requested_sudo_commands(requested_commands or [])
+        allowed_requested_reads = set(READ_SUDO_COMMANDS_BY_PLATFORM[platform])
+        allowed_requested_reads.update(SUPPLEMENTAL_READ_SUDO_COMMANDS_BY_PLATFORM.get(platform, ()))
         requested_reads = tuple(
-            command
-            for command in normalized_requested
-            if not cls._requested_sudo_command_is_write(command)
+            command for command in normalized_requested if command in allowed_requested_reads
         )
         write_supplements = (
             SUPPLEMENTAL_WRITE_SUDO_COMMANDS_BY_PLATFORM.get(platform, ())
@@ -953,35 +948,6 @@ class ServiceAccountBootstrapService:
         if not commands:
             raise ValueError("No command-limited sudo policy is available for this platform.")
         return commands
-
-    @staticmethod
-    def _requested_sudo_command_is_write(command: str) -> bool:
-        """Classify known actuation by behavior, independent of platform/path."""
-
-        cleaned = str(command or "").strip()
-        if not cleaned:
-            return False
-        if cleaned in ALL_WRITE_SUDO_COMMANDS:
-            return True
-        try:
-            tokens = shlex.split(cleaned)
-        except ValueError:
-            tokens = cleaned.split()
-        if not tokens:
-            return False
-        executable_name = Path(tokens[0]).name.lower()
-        args = [token.lower() for token in tokens[1:]]
-        if executable_name == "sg_ses":
-            return any(
-                argument == option or argument.startswith(f"{option}=")
-                for argument in args
-                for option in ("--set", "--clear")
-            )
-        if executable_name == "sesutil" and args:
-            return args[0].lstrip("^") in {"locate", "fault"}
-        if executable_name == "midclt" and len(args) >= 2:
-            return args[0] == "call" and args[1].startswith("disk.")
-        return False
 
     @classmethod
     def _normalize_requested_sudo_commands(cls, commands: list[str] | tuple[str, ...]) -> tuple[str, ...]:
