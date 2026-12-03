@@ -39,6 +39,8 @@ from app.services.core_expander_counters import (
     REJECTED_OUTPUT_MESSAGE as SMP_REJECTED_OUTPUT_MESSAGE,
     STOP_REASON_LABELS as SMP_STOP_REASON_LABELS,
     KeptCounterRead,
+    ReadKey,
+    SmpTarget,
     SMP_MAX_CALLS_PER_REFRESH,
     SMP_MAX_TARGETS_PER_REFRESH,
     SMP_PHY_ERROR_LOG_OUTPUT_KEY_PREFIX,
@@ -1249,15 +1251,15 @@ def _merged_phy_error_log_rows(
 
 
 def _kept_counter_reads(
-    reads: Mapping[tuple[int, str], KeptCounterRead] | None,
-    routed: dict[tuple[int, str], Any],
+    reads: Mapping[ReadKey, KeptCounterRead] | None,
+    routed: Mapping[tuple[int, str], SmpTarget],
 ) -> dict[tuple[int, str], KeptCounterRead]:
-    """Kept readings that count this refresh: the pass device this refresh's
-    topology routes to that expander must be the one they were read through."""
-    kept: dict[tuple[int, str], KeptCounterRead] = {}
-    for key, read in (reads or {}).items():
-        target = routed.get(key)
-        if isinstance(read, KeptCounterRead) and target is not None and target.device == read.device:
+    """Admit a retained reading only through its currently proven source route."""
+    kept = {}
+    for key, target in routed.items():
+        read = (reads or {}).get(target.read_key)
+        if (isinstance(read, KeptCounterRead) and target.device == read.device
+                and read.source_unit == target.unit and read.num_phys == target.num_phys):
             kept[key] = read
     return kept
 
@@ -1278,7 +1280,7 @@ def _attach_expander_phy_error_counters(
     nodes: dict[str, SasFabricNode],
     outputs: dict[str, str],
     capability: str | None,
-    reads: Mapping[tuple[int, str], KeptCounterRead] | None = None,
+    reads: Mapping[ReadKey, KeptCounterRead] | None = None,
 ) -> None:
     """Attach SMP REPORT PHY ERROR LOG counters to CORE expander PHY rows (#941).
 
@@ -1294,18 +1296,32 @@ def _attach_expander_phy_error_counters(
     routed = {(target.unit, target.expander_sas_address): target for target in discover_smp_targets(outputs)}
     kept = {} if capability == SMP_CAPABILITY_DENIED else _kept_counter_reads(reads, routed)
     results = _merged_phy_error_log_rows(outputs, routed, kept)
+    # Keep the route that actually supplied the counters (and its read time).
+    # Two independently supplied fresh samples are not combined into one read.
+    sources: dict[ReadKey, list[tuple[int, str]]] = defaultdict(list)
+    for key in results.keys() | kept.keys():
+        sources[routed[key].read_key].append(key)
+    donors = {group: keys[0] for group, keys in sources.items() if len(keys) == 1}
+    donors.update((routed[key].read_key, key) for key in kept)
+    physical = {t.read_key: t.num_phys for t in routed.values()}
     # More routed expanders or PHYs than one refresh may read: the unread
     # ones wait their turn in the rotation; they are not a routing failure.
     budget_limited = bool(results) and (
-        len(routed) > SMP_MAX_TARGETS_PER_REFRESH
-        or sum(min(target.num_phys, 255) for target in routed.values()) > SMP_MAX_CALLS_PER_REFRESH - 1
+        len(physical) > SMP_MAX_TARGETS_PER_REFRESH
+        or sum(physical.values()) > SMP_MAX_CALLS_PER_REFRESH - 1
     )
     for node in expander_nodes:
         unit = node.raw.get("unit")
         key = (unit if isinstance(unit, int) else -1, str(node.raw.get("sas_address") or "").lower())
         target = routed.get(key)
-        read = kept.get(key)
-        rows = [results[key][phy] for phy in sorted(results.get(key, {}))]
+        # A kept full read is authoritative over a permission probe on a peer.
+        source = donors.get(target.read_key, key) if target else key
+        read = kept.get(source)
+        rows = [results[source][phy] for phy in sorted(results.get(source, {}))]
+        if target:
+            rows = [dict(row, counter_state="unknown", counter_reason="command_failed")
+                    if row["counter_state"] == "not_reported" and row["phy"] not in target.unattached else row
+                    for row in rows]
         states = {row["counter_state"] for row in rows}
         stop = _counter_read_stop(read, rows)
         reason = None
@@ -1364,13 +1380,15 @@ def _attach_expander_phy_error_counters(
             "reason": reason,
             "stopped_at_phy": stop[1] if stop else None,
             "source": _SMP_COUNTER_EVIDENCE,
-            "device": target.device if target else None,
+            "device": routed[source].device if target else None,
             "read_at": read_at,
             **summary,
             "rows": rows,
         }
         if state == "available":
             parts = [f"{summary['measured_phys']} PHYs read", f"{summary['phys_with_errors']} with errors"]
+            if summary.get("not_reported_phys"):
+                parts.append(f"{summary['not_reported_phys']} not reported by the expander")
             if summary["unknown_phys"]:
                 parts.append(f"{summary['unknown_phys']} unknown")
             stop_text = f"stopped at PHY {stop[1]} ({SMP_STOP_REASON_LABELS.get(stop[0], stop[0])})" if stop else ""

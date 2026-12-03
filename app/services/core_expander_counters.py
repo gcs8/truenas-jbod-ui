@@ -28,7 +28,7 @@ from __future__ import annotations
 import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field as dataclass_field, replace
 from typing import Any
 
 CAMCONTROL = "/sbin/camcontrol"
@@ -202,6 +202,10 @@ def phy_error_log_argv(device: str, phy: int) -> tuple[str, ...]:
     return (CAMCONTROL, "smpcmd", device, "-r", "12", fmt, "-R", "28", "-")
 
 
+# Without a proven enclosure identity the observation is private to its HBA.
+ReadKey = tuple[int | str, str]
+
+
 @dataclass(frozen=True)
 class SmpTarget:
     """One expander and the CAM pass device whose SMP requests reach it."""
@@ -210,6 +214,12 @@ class SmpTarget:
     expander_sas_address: str
     device: str
     num_phys: int
+    enclosure: str | None = None
+    unattached: frozenset[int] = dataclass_field(default_factory=frozenset, compare=False)
+
+    @property
+    def read_key(self) -> ReadKey:
+        return (self.enclosure or self.unit, self.expander_sas_address)
 
     @property
     def identity(self) -> str:
@@ -284,7 +294,7 @@ def discover_smp_targets(outputs: Mapping[str, str]) -> list[SmpTarget]:
     refresh read budget is applied by select_counter_reads(), not here.
     """
     # Imported here: the parsers module imports this one for its output key.
-    from app.services.sas_fabric_parsers import parse_mpr_devices, parse_mpr_expanders
+    from app.services.sas_fabric_parsers import parse_mpr_devices, parse_mpr_enclosures, parse_mpr_expanders
 
     routes = parse_camcontrol_pass_devices(outputs.get("camcontrol devlist -v", ""))
     targets: list[SmpTarget] = []
@@ -294,13 +304,24 @@ def discover_smp_targets(outputs: Mapping[str, str]) -> list[SmpTarget]:
         if (match := re.fullmatch(r"mprutil -u (?P<unit>\d+) show expanders", command))
     )
     for unit in units:
+        enclosures: dict[str, set[str]] = {}
+        for row in parse_mpr_enclosures(outputs.get(f"mprutil -u {unit} show enclosures", "")):
+            handle = str(row.get("enc_handle") or "").lower()
+            enclosures.setdefault(handle, set()).add(str(row.get("logical_id") or "").lower())
         targets.extend(_unit_smp_targets(
             f"mpr{unit}",
             unit,
             parse_mpr_expanders(outputs.get(f"mprutil -u {unit} show expanders", "")),
             parse_mpr_devices(outputs.get(f"mprutil -u {unit} show devices", "")),
-            routes,
+            routes, enclosures,
         ))
+    # One CAM pass name cannot independently prove two routes.
+    pass_counts = Counter(t.device for t in targets)
+    targets = [t for t in targets if pass_counts[t.device] == 1]
+    widths: dict[ReadKey, set[int]] = {}
+    for t in targets:
+        widths.setdefault(t.read_key, set()).add(t.num_phys)
+    targets = [replace(t, enclosure=None) if len(widths[t.read_key]) != 1 else t for t in targets]
     targets.sort(key=lambda item: (item.unit, item.expander_sas_address))
     return targets
 
@@ -311,6 +332,7 @@ def _unit_smp_targets(
     expanders: Sequence[Mapping[str, Any]],
     devices: Sequence[Mapping[str, Any]],
     routes: Mapping[tuple[str, int], str],
+    enclosures: Mapping[str, set[str]],
 ) -> list[SmpTarget]:
     """Routes for one controller's expanders, with work linear in the rows.
 
@@ -375,10 +397,13 @@ def _unit_smp_targets(
             device_address, parent, device_handle, device = rows[index]
             if device_handle is not None and device_handle_rows[device_handle] > 1:
                 continue
-            own = device_address == address
+            # A disk reporting the same address is still an end device; its
+            # pass device sends SMP to its parent, not to the address's owner.
+            smp = device.get("device_type") == "SMP Target"
+            own = smp and device_address == address and device_handle == handle
             child = parent == handle or device_handle in attached_set
             # A cascaded expander's own SMP target would answer for itself.
-            if child and not own and "SMP" in str(device.get("device") or "").upper():
+            if child and not own and smp:
                 continue
             claims = claimed_by.get(device_handle, set()) if device_handle else set()
             if child and not own and (
@@ -393,16 +418,26 @@ def _unit_smp_targets(
             if route:
                 candidates.append((int(target_text), route))
         if candidates:
-            targets.append(SmpTarget(unit, address, min(candidates)[1], num_phys))
+            handle_text = str(expander.get("enc_handle") or "").lower()
+            ids = enclosures.get(handle_text, set()) if handle_text not in {"", "0000"} else set()
+            enclosure = next(iter(ids)) if len(ids) == 1 else None
+            if not enclosure or not _SAS_ADDRESS.fullmatch(enclosure) or not int(enclosure, 16) or not int(address, 16):
+                enclosure = None
+            unattached = frozenset(
+                int(row["phy"]) for row in expander["phys"] if row.get("device") == "No Device"
+            ) if expander.get("linked_phys") is not None else frozenset()
+            targets.append(SmpTarget(unit, address, min(candidates)[1], num_phys, enclosure, unattached))
     return targets
 
 
 def select_counter_reads(
     targets: Sequence[SmpTarget],
-    last_read: Mapping[tuple[int, str], float],
+    last_read: Mapping[ReadKey, float],
     now: float,
     call_budget: int,
     command_budget: int = SMP_MAX_COMMANDS_PER_REFRESH,
+    *,
+    reads: Mapping[ReadKey, KeptCounterRead] | None = None,
 ) -> list[SmpTarget]:
     """The expanders one refresh reads in full.
 
@@ -414,14 +449,15 @@ def select_counter_reads(
     SMP_PHYS_PER_COMMAND PHYs), so every expander gets its turn. The result
     keeps discovery order.
     """
+    targets = _preferred_counter_routes(targets, reads or {})
     order = {target.identity: index for index, target in enumerate(targets)}
     due = [
         target for target in targets
-        if now - last_read.get((target.unit, target.expander_sas_address), float("-inf"))
+        if now - last_read.get(target.read_key, float("-inf"))
         >= SMP_COUNTER_READ_INTERVAL_SECONDS
     ]
     due.sort(key=lambda target: (
-        last_read.get((target.unit, target.expander_sas_address), float("-inf")), order[target.identity],
+        last_read.get(target.read_key, float("-inf")), order[target.identity],
     ))
     chosen: list[SmpTarget] = []
     calls = 0
@@ -619,6 +655,8 @@ class PhyErrorLogResult:
     # A repeated or invalid header or PHY marker: the output is ambiguous, so
     # parse_chunk_output() refuses it instead of keeping one frame (#1220).
     malformed: bool = False
+    # Exact camcontrol send diagnostic, separate from arbitrary command failures.
+    send_errors: frozenset[int] = frozenset()
 
     @property
     def unit(self) -> int | None:
@@ -661,11 +699,15 @@ def parse_phy_error_log_output(stdout: str) -> PhyErrorLogResult:
     current: int | None = None
     lines: list[str] = []
 
+    send_errors: set[int] = set()
+
     def flush(no_response: bool = False) -> None:
         nonlocal current, lines
         if current is not None:
             payload = b"" if no_response else _hex_dump_bytes(lines)
             rows.append(classify_phy_output(current, payload))
+            if payload is not None and payload.strip() == b"camcontrol: error sending command":
+                send_errors.add(current)
         current, lines = None, []
 
     for raw_line in str(stdout or "").splitlines():
@@ -718,7 +760,7 @@ def parse_phy_error_log_output(stdout: str) -> PhyErrorLogResult:
     if not ended and current is not None:
         # No end marker: the batch was cut short; the open PHY is unknown.
         rows.append(_unknown_row(current, "unknown", "incomplete_output"))
-    return PhyErrorLogResult(identity, rows, phy_range, ended, malformed=malformed)
+    return PhyErrorLogResult(identity, rows, phy_range, ended, malformed=malformed, send_errors=frozenset(send_errors))
 
 
 def chunk_output_span(output_key: str | None) -> tuple[str, list[int]] | None:
@@ -843,6 +885,10 @@ class KeptCounterRead:
     rows: tuple[KeptRow, ...]
     stopped: tuple[str, int, str] | None = None
 
+    source_unit: int | None = None
+    num_phys: int | None = None
+    unreported_candidates: frozenset[int] = frozenset()
+
     def row_dicts(self) -> list[dict[str, Any]]:
         return [
             {"phy": row[0], **dict(zip(COUNTER_FIELDS, row[1:5])), "counter_state": row[5], "counter_reason": row[6]}
@@ -850,10 +896,44 @@ class KeptCounterRead:
         ]
 
 
+def _preferred_counter_routes(targets: Sequence[SmpTarget], reads: Mapping[ReadKey, KeptCounterRead]) -> list[SmpTarget]:
+    groups: dict[ReadKey, list[SmpTarget]] = {}
+    for target in targets:
+        groups.setdefault(target.read_key, []).append(target)
+    selected = []
+    for key, group in groups.items():
+        previous = reads.get(key)
+        route = group[0]
+        if previous and len(group) > 1:
+            for i, path in enumerate(group):
+                if (path.unit, path.device) == (previous.source_unit, previous.device):
+                    # Don't spend an extra timeout or bypass the read interval.
+                    # Try the next proven route when this expander is next due.
+                    failed = previous.stopped or not any(row[5] == "measured" for row in previous.rows)
+                    route = group[(i + 1) % len(group)] if failed else path
+                    break
+        selected.append(route)
+    return selected
+
+
+def keep_counter_sample(target: SmpTarget, previous: KeptCounterRead | None, rows: Mapping[int, KeptRow],
+                        send_errors: set[int], read_at: str, stop: tuple[str, int, str] | None) -> KeptCounterRead:
+    # A failed call alone tells us nothing about the PHY. Require a whole PHY
+    # table, the specific send diagnostic in two successive complete reads on
+    # the same route, and a measured sibling each time. Never skip future reads.
+    candidates = (target.unattached.intersection(send_errors) if not stop and len(rows) == target.num_phys
+                  and any(row[5] == "measured" for row in rows.values()) else frozenset())
+    confirmed = (candidates & previous.unreported_candidates if previous and previous.source_unit == target.unit
+                 and previous.device == target.device and previous.num_phys == target.num_phys else frozenset())
+    kept = tuple((*rows[phy][:5], "not_reported", "not_reported_by_expander") if phy in confirmed else rows[phy]
+                 for phy in sorted(rows))
+    return KeptCounterRead(target.device, read_at, kept, stop, target.unit, target.num_phys, candidates)
+
+
 def bound_kept_reads(
-    reads: Mapping[tuple[int, str], KeptCounterRead],
-    recency: Mapping[tuple[int, str], float],
-) -> dict[tuple[int, str], KeptCounterRead]:
+    reads: Mapping[ReadKey, KeptCounterRead],
+    recency: Mapping[ReadKey, float],
+) -> dict[ReadKey, KeptCounterRead]:
     """Drop the least recently read readings until the kept totals fit."""
     order = sorted(reads, key=lambda expander: recency.get(expander, float("-inf")))
     kept = dict(reads)
@@ -867,9 +947,11 @@ def bound_kept_reads(
 
 def counter_summary(rows: Sequence[Mapping[str, Any]]) -> dict[str, int]:
     measured = [row for row in rows if row.get("counter_state") == "measured"]
+    not_reported = sum(row.get("counter_state") == "not_reported" for row in rows)
     return {
+        **({"not_reported_phys": not_reported} if not_reported else {}),
         "measured_phys": len(measured),
-        "unknown_phys": len(rows) - len(measured),
+        "unknown_phys": len(rows) - len(measured) - not_reported,
         "phys_with_errors": sum(
             1 for row in measured if any(int(row.get(field) or 0) > 0 for field in COUNTER_FIELDS)
         ),
