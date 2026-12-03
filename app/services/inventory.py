@@ -160,6 +160,7 @@ from app.services.core_expander_counters import (
     SMP_MAX_CALLS_PER_REFRESH,  # noqa: F401
     SMP_MAX_COMMANDS_PER_REFRESH,  # noqa: F401
     KeptCounterRead,
+    ReadKey,
     bound_kept_reads,  # noqa: F401
     build_phy_error_log_command,  # noqa: F401
     build_phy_error_log_commands,  # noqa: F401
@@ -2019,12 +2020,12 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         # A refusal is remembered so sudo is not asked again on every refresh.
         self._smp_counter_capability = None
         self._smp_counter_checked_at = 0.0
-        # Per expander (unit, SAS address): when its last full read was
+        # Per physical expander (or unshared HBA route): when its last full read was
         # planned (monotonic), and that read's decoded rows with their
         # wall-clock read time, reused until the expander is due again
         # (#1088 review). Kept readings are bounded (see bound_kept_reads()).
-        self._smp_counter_last_read: dict[tuple[int, str], float] = {}
-        self._smp_counter_reads: dict[tuple[int, str], KeptCounterRead] = {}
+        self._smp_counter_last_read: dict[ReadKey, float] = {}
+        self._smp_counter_reads: dict[ReadKey, KeptCounterRead] = {}
         # Expanders whose one-PHY capability probe gave no answer; the next
         # probe goes to another expander (#1088 review).
         self._smp_counter_silent_probes: set[tuple[int, str]] = set()

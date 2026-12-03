@@ -184,7 +184,8 @@ class WholeOutputValidationTests(unittest.TestCase):
         from app.services.inventory import InventoryService
         from app.services.ssh_probe import SSHCommandResult
 
-        command = build_phy_error_log_command(SmpTarget(0, EXPANDER, DEVICE, 1), [0])
+        target = SmpTarget(0, EXPANDER, DEVICE, 1)
+        command = build_phy_error_log_command(target, [0])
         key = _key(0, 0)
         self.assertEqual(smp_output_key(command), key)
         zero = _output(0, 0, ["@phy=00", _frame(0)])
@@ -192,7 +193,8 @@ class WholeOutputValidationTests(unittest.TestCase):
         for name, stdout in (("zero-first", zero + nonzero), ("nonzero-first", nonzero + zero)):
             with self.subTest(order=name):
                 service = object.__new__(InventoryService)
-                setattr(service, "_smp_counter_planned", {key: (0, EXPANDER)})
+                setattr(service, "_smp_counter_planned", {key: target.read_key})
+                setattr(service, "_smp_counter_targets", {target.read_key: target})
                 service._record_smp_counter_reads([SSHCommandResult(command=command, ok=True, stdout=stdout)])
                 read = service.expander_counter_reads()[(0, EXPANDER)]
                 self.assertEqual([row[5:] for row in read.rows], [("unknown", "rejected_output")])
