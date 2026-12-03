@@ -1725,6 +1725,91 @@ def _two_host_service(host_pages: dict[str, list[dict[str, str]]]) -> types.Simp
     return service
 
 
+class SesIndexedWorkTests(unittest.TestCase):
+    def test_shared_bay_paths_and_control_targets_are_visited_linearly(self):
+        for size in (64, 256):
+            comparisons = target_visits = 0
+
+            class Device(str):
+                __hash__ = str.__hash__
+
+                def __eq__(self, other):
+                    nonlocal comparisons
+                    comparisons += 1
+                    return super().__eq__(other)
+
+            devices = [Device(f"/dev/sg{i}") for i in range(size)]
+            rows = [SESMapEnclosure(enclosure_id="5abc", ses_device=d, slots={0: SESMapSlot(
+                slot_number=0, ses_device=d, element_id=i, control_targets=[
+                    {"ses_device": d, "ses_slot_number": 0, "ses_element_id": i}])})
+                for i, d in enumerate(devices)]
+            real = parsers._add_control_targets
+
+            def counted(merged, index, items, **kwargs):
+                nonlocal target_visits
+                target_visits += len(items)
+                return real(merged, index, items, **kwargs)
+
+            with mock.patch.object(parsers, "_add_control_targets", counted):
+                shelf, = parsers._merge_ses_enclosures(rows)
+            self.assertEqual(shelf.ses_devices, devices)
+            self.assertEqual([(t["ses_device"], t["ses_element_id"]) for t in shelf.slots[0].control_targets],
+                             list(zip(devices, range(size))))
+            with self.subTest(size=size, work="targets"):
+                self.assertLessEqual(target_visits, 3 * size)
+            with self.subTest(size=size, work="paths"):
+                self.assertLessEqual(comparisons, 12 * size)
+
+    def test_unmatched_cross_host_shelves_do_not_rescan_bay_identities(self):
+        for size in (128, 512):
+            rows = [SESMapEnclosure(ses_device=f"/dev/sg{i}", ssh_host="a" if i < size // 2 else "b",
+                        slots={0: SESMapSlot(slot_number=0, sas_address=f"{i + 1:x}", attached_sas_address="ee")})
+                    for i in range(size)]
+            calls = 0
+            real = parsers.normalize_hex_identifier
+
+            def counted(value):
+                nonlocal calls
+                calls += 1
+                return real(value)
+
+            with mock.patch.object(parsers, "normalize_hex_identifier", counted):
+                merged = parsers._merge_ses_enclosures(rows)
+            self.assertEqual([s.ses_devices for s in merged], [[row.ses_device] for row in rows])
+            with self.subTest(size=size):
+                self.assertLessEqual(calls, 6 * size)
+
+    def test_many_paths_through_host_overlay_match_reference_without_copying_history(self):
+        import app.services.inventory as inventory
+
+        for size in (32, 128):
+            pages = _synthetic_shelf_pages(2, identifier="5abc", pages=("aes",))
+            devices, results = _host_results([pages] * size)
+            expected, _ = _reference_host_overlay(2, "host-a", devices, results)
+            copied = 0
+            real = copy.deepcopy
+
+            def counted(item, *args, **kwargs):
+                nonlocal copied
+                if isinstance(item, SESMapEnclosure):
+                    copied += len(item.ses_devices) + sum(len(s.control_targets) for s in item.slots.values())
+                return real(item, *args, **kwargs)
+
+            with mock.patch.object(inventory.copy, "deepcopy", counted):
+                result, failures = _fetch_overlay(_overlay_stub(2), devices, results)
+            self.assertEqual(failures, [])
+            shelf, = result.ses_enclosures
+            self.assertEqual((shelf.enclosure_id, shelf.ses_devices), ("5abc", devices))
+            self.assertEqual(list(shelf.slots), [1, 2])
+            self.assertEqual(result.ses_enclosures, expected.ses_enclosures)
+            for attr in ("ses_selected_meta", "ses_slot_candidates"):
+                self.assertEqual(json.dumps(getattr(result, attr)), json.dumps(getattr(expected, attr)))
+            for slot in shelf.slots.values():
+                self.assertEqual([t["ses_device"] for t in slot.control_targets], devices)
+            with self.subTest(size=size):
+                self.assertLessEqual(copied, size * 4)
+
+
 class SesOverlayMergeWorkTests(LinearGrowthAssertions):
     def test_enclosure_merge_matches_the_previous_merge(self) -> None:
         rng = random.Random(1216)

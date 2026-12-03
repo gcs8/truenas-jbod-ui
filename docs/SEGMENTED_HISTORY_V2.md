@@ -829,11 +829,27 @@ folder recovery lists while it holds the history lock (these settings folders,
 the history folder and the segments folder) is listed with a bound of 1,000,000
 entries and 1,000 names that match what recovery looks for; past either bound
 recovery changes nothing and returns `recovery-scan-limit-reached` with the
-folder's role and the counts. A receipt or refusal names at most ten files or
-folders, each as printable ASCII or as `<name not shown>`, and gives the total.
-The recovery command prints both receipts and exits with status 3; it exits 0
-for every other receipt and 1 for a refusal, and it runs its SQLite
-temporary-file maintenance only after a recovery that completed with `--apply`.
+folder's role and the counts. Lists of unsettled configuration folders and
+unreferenced segment temporaries show at most ten printable names and give the total.
+
+Recovery also checks private retirement folders. With the configuration record
+and journal present, it removes only a discarded staged or prior copy whose
+remaining files and directories still match that transaction's records. Missing
+descendants are expected after an interrupted deletion. Before deleting a discarded
+copy, reclaim gives its private folder a name tied to the transaction and the
+folder's identity. If reclaim stops after deleting the copy, a retry can remove
+that same empty folder. Other empty folders, unexpected children and changed
+copies are left alone. The dry run lists folder names under `would_reclaim`;
+`--apply` lists those it removed under `reclaimed`.
+
+Compare paths under `retired_remainders` with the restore records and a verified
+backup before manually removing anything. Even if the generation was restored
+or finalized, `--apply` exits 3 if this list is nonempty. Without the records,
+recovery names the remainders but changes nothing. An empty or torn activation
+journal also gets an incomplete receipt; keep the journal and verify both
+generations. The command exits 3 for incomplete recovery or a scan-limit receipt,
+0 for other printed receipts and 1 for a refusal. SQLite temporary-file
+maintenance runs only after a successful `--apply`.
 Records left after the journal is gone are cleaned up as described in "Clean up
 restore records left after an interrupted restore" below. It refuses,
 changes nothing and keeps the journal with a named `reason`

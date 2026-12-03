@@ -1687,6 +1687,7 @@ def _run_browser_and_perf(
     raw_dir: Path,
     *,
     live_read_only: bool,
+    fixture_app_perf: bool = False,
 ) -> dict[str, bool]:
     username_file = raw_dir / ".qa-http-username"
     password_file = raw_dir / ".qa-http-password"
@@ -1738,20 +1739,19 @@ def _run_browser_and_perf(
             # A collector still owing its first full pass retries every 30 s with
             # forced inventory, which races every timed check on slow appliances.
             _run_full_history_pass(ports[1], username, password)
-        _run(
-            [
-                "npx",
-                "playwright",
-                "test",
-                "qa/private-restore.spec.js",
-                "qa/admin-operations.spec.js",
-            ],
-            cwd=repo_root,
-            log_path=raw_dir / "browser-offline.log",
-            timeout=900,
-            env=env,
-            umask=PLAYWRIGHT_UMASK,
-        )
+        offline_specs = ("qa/private-restore.spec.js", "qa/admin-operations.spec.js")
+        # In fixture CI each spec must discover tests independently: Playwright
+        # accepts a missing file filter when another filter still matches tests.
+        selections = [(spec,) for spec in offline_specs] if fixture_app_perf else [offline_specs]
+        for specs in selections:
+            _run(
+                ["npx", "playwright", "test", *specs],
+                cwd=repo_root,
+                log_path=raw_dir / "browser-offline.log",
+                timeout=900,
+                env=env,
+                umask=PLAYWRIGHT_UMASK,
+            )
         _run(
             [
                 sys.executable,
@@ -1786,6 +1786,8 @@ def _run_browser_and_perf(
                 env=env,
                 umask=PLAYWRIGHT_UMASK,
             )
+            results.update({"history_live_pass": True, "live_browser": True})
+        if live_read_only or fixture_app_perf:
             _run(
                 [
                     sys.executable,
@@ -1808,7 +1810,7 @@ def _run_browser_and_perf(
                 timeout=1800,
                 env=env,
             )
-            results.update({"history_live_pass": True, "live_browser": True, "app_performance": True})
+            results["app_performance"] = True
         return results
     finally:
         for path in created_credentials:
