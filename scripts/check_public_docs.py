@@ -79,6 +79,7 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Fetch every unique external Markdown link with bounded retries.",
     )
+    parser.add_argument("--pages-root", type=Path, help="Check the setup link against a staged Pages build before deployment.")
     parser.add_argument("--external-timeout-seconds", type=float, default=10.0)
     parser.add_argument("--external-max-attempts", type=int, default=2)
     return parser.parse_args()
@@ -186,6 +187,7 @@ def check_docs(
     root: Path,
     *,
     check_external: bool = False,
+    pages_root: Path | None = None,
     external_timeout_seconds: float = 10.0,
     external_max_attempts: int = 2,
 ) -> tuple[CheckReport, list[str]]:
@@ -219,6 +221,10 @@ def check_docs(
                 if candidate_path is not None:
                     if not (root / candidate_path).is_file():
                         errors.append(f"{relative_document}: missing same-repository link target: {target}")
+                    continue
+                if pages_root is not None and target == "https://gcs8.github.io/truenas-jbod-ui/setup/":
+                    if not (pages_root / "setup/index.html").is_file():
+                        errors.append(f"{relative_document}: missing staged setup builder")
                     continue
                 external_urls.add(target)
                 continue
@@ -333,6 +339,7 @@ def main() -> int:
     report, errors = check_docs(
         args.root.resolve(),
         check_external=args.check_external,
+        pages_root=args.pages_root,
         external_timeout_seconds=args.external_timeout_seconds,
         external_max_attempts=args.external_max_attempts,
     )

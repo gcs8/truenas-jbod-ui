@@ -1,0 +1,78 @@
+const {test, expect} = require('@playwright/test');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const {pathToFileURL} = require('node:url');
+const {execFileSync} = require('node:child_process');
+const root = path.resolve(__dirname, '..');
+let temporary, file;
+test.beforeAll(() => {
+  temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'setup-browser-'));
+  file = process.env.SETUP_BUILDER_ARTIFACT || path.join(temporary, 'index.html');
+  if (!process.env.SETUP_BUILDER_ARTIFACT) execFileSync(process.env.PYTHON || 'python3',
+    ['scripts/build_setup_builder.py', '--output', file], {cwd:root});
+});
+test.afterAll(() => fs.rmSync(temporary, {recursive:true, force:true}));
+for (const [width, advanced] of [[390, false], [1920, true]]) {
+  test(`offline setup at ${width}px`, async ({page, context}) => {
+    await page.setViewportSize({width, height:900});
+    const requests = [], errors = [];
+    page.on('pageerror', e => errors.push(e.message));
+    const capture = async name => {
+      const directory = process.env.SETUP_BUILDER_CAPTURES;
+      if (!directory) return;
+      fs.mkdirSync(directory, {recursive:true});
+      await page.screenshot({path:path.join(directory, `${width}-${name}.png`), fullPage:true});
+    };
+    const url = pathToFileURL(file).href;
+    context.on('request', r => { if (r.url() !== url) requests.push(r.url()); });
+    await context.setOffline(true);
+    await page.goto(url);
+    await capture('connection');
+    await expect(page.getByLabel('Docker host bind address')).not.toBeVisible();
+    await page.getByRole('button', {name:'Download setup.zip'}).click();
+    await expect(page.locator('#host')).toBeFocused();
+    await capture('validation');
+    await expect(page.locator('#host')).toHaveAttribute('aria-invalid','true');
+    await page.getByLabel('What kind of storage box is this?').selectOption(advanced ? 'quantastor' : 'scale');
+    await page.locator('#host').fill('nas.example.test');
+    if (advanced) await page.locator('#apiUser').fill('reader');
+    await page.locator('#key').fill('sample credential');
+    if (advanced) {
+      await page.locator('#history').check();
+      await page.getByText('Advanced settings', {exact:true}).focus();
+      await page.keyboard.press('Enter');
+      await page.locator('#admin').check(); await page.locator('#backup').check();
+      await page.locator('#ssh').check(); await page.locator('#sshUser').fill('reader');
+      await page.locator('#ca').check();
+      await capture('advanced');
+      await page.getByRole('button', {name:'Preview files'}).click();
+      await expect(page.locator('#preview')).toContainText('backup-scheduler');
+      await expect(page.locator('#preview')).not.toContainText('sample credential');
+      await capture('preview');
+    }
+    const downloaded = page.waitForEvent('download');
+    await page.getByRole('button', {name:'Download setup.zip'}).click();
+    const download = await downloaded;
+    expect(download.suggestedFilename()).toBe('setup.zip');
+    await capture('checklist');
+    const zip = path.join(temporary, width + '.zip'); await download.saveAs(zip);
+    await expect(page.getByRole('heading', {name:'Start your enclosure UI'})).toBeFocused();
+    await expect(page.locator('#checklist')).toContainText('docker compose pull && docker compose up -d');
+    execFileSync(process.env.PYTHON || 'python3', ['-c', `
+import json, zipfile, hashlib, sys
+with zipfile.ZipFile(sys.argv[1]) as z:
+    assert z.testzip() is None
+    m = json.loads(z.read('manifest.json'))
+    assert set(z.namelist()) == set(m['sha256']) | {'manifest.json'}
+    assert all(hashlib.sha256(z.read(k)).hexdigest() == v for k,v in m['sha256'].items())
+    assert {'.env', 'docker-compose.yml', 'config/config.yaml', 'README.txt'} <= set(m['sha256'])
+    assert '--profile' not in z.read('README.txt').decode()
+    assert sys.argv[2] in z.read('.env').decode().splitlines()
+    assert b'sample credential' == z.read(sys.argv[3])
+`, zip, 'COMPOSE_PROFILES=' + (advanced ? 'history,admin,backup-scheduler' : ''),
+      'secrets/truenas_api_' + (advanced ? 'password' : 'key')]);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    expect(requests).toEqual([]); expect(errors).toEqual([]);
+  });
+}

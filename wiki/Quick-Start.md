@@ -3,6 +3,8 @@
 This guide installs the published Docker image for one TrueNAS CORE or SCALE
 system. Nothing is installed on TrueNAS.
 
+For a new install, the [setup builder](https://gcs8.github.io/truenas-jbod-ui/setup/) creates the files and gives you the commands to run. Use the manual steps below if you prefer.
+
 ## What you need
 
 - Docker with Docker Compose on a Linux host. Windows, including Docker

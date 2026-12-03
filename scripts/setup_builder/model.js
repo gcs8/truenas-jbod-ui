@@ -1,0 +1,142 @@
+const SetupPackage = (() => {
+  const sshOnly = p => p === 'linux' || p === 'esxi';
+  function invalid(field, message) { throw Object.assign(new Error(message), {field}); }
+  function address(raw) {
+    const fail = () => invalid('host', 'Enter a storage address such as nas.example.test or https://nas.example.test:8443. Leave out paths and passwords.');
+    const text = String(raw).trim();
+    if (!/^(?:https:\/\/)?(?:[a-z\d.-]+|\[[a-f\d:]+\])(?::\d+)?\/?$/i.test(text)) fail();
+    let url;
+    try { url = new URL(text.includes('://') ? text : `https://${text}`); } catch { fail(); }
+    if (!url.hostname || url.port === '0' || url.protocol !== 'https:') fail();
+    return url.origin;
+  }
+  function defaults(m) {
+    const d = m.defaults;
+    return {platform:m.platformDefault, host:'', key:'', apiUser:'', history:false, admin:false, backup:false,
+      bind:d.HISTORY_BIND_ADDRESS, uid:d.APP_UID, gid:d.APP_GID, basic:false, login:'', password:'', origin:'',
+      ca:false, ssh:false, sshUser:'', profile:'', data:'./data'};
+  }
+  function validate(m, o) {
+    if (!m.platforms.includes(o.platform)) invalid('platform', 'Choose a storage system from the list.');
+    const host = address(o.host);
+    const ssh = sshOnly(o.platform) || o.ssh;
+    const name = /^[a-zA-Z0-9_][\w.@-]{0,127}$/;
+    if (o.platform === 'quantastor' && !name.test(o.apiUser)) invalid('apiUser', 'Enter the name of your storage API account.');
+    if (ssh && !name.test(o.sshUser)) invalid('sshUser', 'Enter the read-only SSH account name.');
+    if (o.profile && (!sshOnly(o.platform) || !(Object.hasOwn(m.profiles, o.profile)))) invalid('profile', 'Choose a listed chassis for this SSH system.');
+    if (!/^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$/.test(o.bind) || o.bind.split('.').some(n => +n > 255) || o.bind === '0.0.0.0')
+      invalid('bind', 'Enter one IPv4 address on the Docker host, not all interfaces.');
+    const local = o.bind.startsWith('127.');
+    if (!local && !o.basic) invalid('basic', 'Turn on a UI login before allowing other computers to connect.');
+    if (o.basic && !name.test(o.login)) invalid('login', 'Enter a UI login name using letters, numbers, dots, dashes or underscores.');
+    if (!local && !o.origin) invalid('origin', 'Enter the HTTPS browser address of your reverse proxy.');
+    if (o.origin) {
+      let origin;
+      try { origin = address(o.origin); } catch { /* report this field rather than the appliance */ }
+      if (origin !== o.origin) invalid('origin', 'Enter the exact HTTPS browser origin, without a path or trailing slash.');
+    }
+    for (const k of ['uid','gid']) if (!/^[1-9]\d{0,9}$/.test(o[k]) || +o[k] > 2147483647) invalid(k, 'Use a positive numeric account or group ID.');
+    if (!/^\.\/[A-Za-z0-9][\w-]{0,60}$/.test(o.data) || m.reserved.includes(o.data)) invalid('data', 'Use a separate folder name such as ./state. Do not reuse another service folder.');
+    for (const k of ['key','password']) if (/[\x00\r\n]/.test(o[k]) || new TextEncoder().encode(o[k]).length > m.secretBytes)
+      invalid(k, 'Use a single-line credential within the supported size limit.');
+    return host;
+  }
+  // This package only emits JSON-compatible YAML. Quote every scalar string, including interpolation expressions.
+  function yaml(value, indent = '') {
+    if (!value || typeof value !== 'object' || Array.isArray(value) || !Object.keys(value).length) return JSON.stringify(value);
+    return Object.entries(value).map(([key, val]) => {
+      const label = /^[\w.-]+$/.test(key) ? key : JSON.stringify(key);
+      const nested = val && typeof val === 'object' && !Array.isArray(val) && Object.keys(val).length;
+      return indent + label + ':' + (nested ? '\n' : ' ') + yaml(val, indent + '  ');
+    }).join('\n');
+  }
+  function build(m, o, historyToken) {
+    const host = validate(m, o), files = {}, pending = [], prep = [];
+    const chosen = ['enclosure-ui', ...(o.history ? ['enclosure-history'] : []), ...(o.admin ? ['enclosure-admin'] : []),
+      ...(o.backup ? ['enclosure-backup-scheduler'] : [])];
+    const services = Object.fromEntries(chosen.map(n => [n, structuredClone(m.compose.services[n])]));
+    const compose = {services}, env = {};
+    if (o.admin) compose.volumes = m.compose.volumes;
+    for (const s of Object.values(services)) {
+      s.image = m.image;
+      s.volumes = s.volumes.map(v => v.replace(/^\.\/data:/, o.data + ':'));
+    }
+    const profiles = chosen.flatMap(n => services[n].profiles || []);
+    Object.assign(env, {COMPOSE_PROFILES:profiles.join(','), APP_BIND_ADDRESS:o.bind, APP_UID:o.uid, APP_GID:o.gid,
+      ADMIN_BIND_ADDRESS:m.defaults.HISTORY_BIND_ADDRESS, HISTORY_BIND_ADDRESS:m.defaults.HISTORY_BIND_ADDRESS});
+    const uiUrl = o.origin || `http://${o.bind}:${m.defaults.APP_PORT}`;
+    env.APP_PUBLIC_ORIGIN = uiUrl;
+    function secret(name, value) {
+      const overlay = m.secretOverlay, spec = overlay.secrets[name];
+      (compose.secrets ||= {})[name] = spec;
+      for (const [n,s] of Object.entries(services)) {
+        const source = overlay.services[n];
+        if (!source?.secrets.includes(name)) continue;
+        (s.secrets ||= []).push(name);
+        const [key, path] = Object.entries(source.environment).find(([,v]) => v.endsWith('/' + name));
+        s.environment[key] = path;
+      }
+      const file = spec.file.replace(/^\.\//, '');
+      if (value) files[file] = value; else pending.push(file);
+    }
+    const config = {};
+    function setting(variable, value) {
+      const [section, field] = m.fields[variable]; (config[section] ||= {})[field] = value;
+    }
+    setting('TRUENAS_PLATFORM', o.platform); setting('TRUENAS_HOST', host); setting('TRUENAS_VERIFY_SSL', true);
+    if (!sshOnly(o.platform)) {
+      if (o.platform === 'quantastor') { setting('TRUENAS_API_USER', o.apiUser); secret('truenas_api_password', o.key); }
+      else secret('truenas_api_key', o.key);
+      if (o.ca) { setting('TRUENAS_TLS_CA_BUNDLE_PATH', '/app/config/storage-ca.pem'); prep.push('Copy your trusted CA certificate to config/storage-ca.pem.'); }
+    }
+    if (o.ssh || sshOnly(o.platform)) {
+      const explicitPort = /:(\d+)\/?$/.exec(o.host.trim());
+      setting('SSH_PORT', sshOnly(o.platform) && explicitPort ? Number(explicitPort[1]) : m.sshPort);
+      setting('SSH_ENABLED', true); setting('SSH_HOST', new URL(host).hostname.replace(/^\[|\]$/g,'')); setting('SSH_USER', o.sshUser);
+      setting('SSH_STRICT_HOST_KEY_CHECKING', true); setting('SSH_KNOWN_HOSTS_PATH', '/run/ssh/known_hosts');
+      setting('SSH_COMMANDS_JSON', m.sshCommands[o.platform]);
+      prep.push(`Put the read-only account's private key in config/ssh/${m.sshKey.split('/').pop()} (mode 0600). Put its independently verified server key in config/ssh/known_hosts. Do not grant hardware control commands.`);
+      if (o.profile) {
+        config.systems = [{id:'default', default_profile_id:o.profile, truenas:config.truenas, ssh:config.ssh}];
+        delete config.truenas; delete config.ssh;
+      }
+    }
+    if (o.basic) { env.ADMIN_AUTH_MODE = 'basic'; env.ADMIN_AUTH_USERNAME = o.login; secret('admin_auth_password', o.password); }
+    if (o.admin) env.ADMIN_PUBLIC_ORIGIN = `http://${env.ADMIN_BIND_ADDRESS}:${m.defaults.ADMIN_PORT}`;
+    if (o.history) {
+      env.HISTORY_PUBLIC_ORIGIN = `http://${env.HISTORY_BIND_ADDRESS}:${m.defaults.HISTORY_PORT}`;
+      env.HISTORY_REFRESH_AUTH_MODE = 'token'; secret('history_refresh_token', historyToken);
+    }
+    if (o.backup) {
+      env.BACKUP_CONFIG_ENABLED = 'true'; env.BACKUP_FULL_ENABLED = 'false';
+      env.BACKUP_ARCHIVE_PASSPHRASE_FILE = '/run/backup-secrets/archive-passphrase';
+      prep.push('Save a long backup passphrase separately. Without it, archives cannot be restored. Keep a separate copy of appliance credentials and SSH keys.');
+      pending.push('config/backup-secrets/archive-passphrase');
+    }
+    const instructions = [`On the Linux Docker host, put setup.zip in your home folder. Start in a new folder, never an existing installation. Run in Bash and stop if any command fails:`,
+      'umask 077 && mkdir "$HOME/jbod-install" && cd "$HOME/jbod-install" && unzip "$HOME/setup.zip"',
+      ...prep];
+    if (o.ssh || sshOnly(o.platform)) instructions.splice(2, 0, 'mkdir -p config/ssh');
+    for (const file of pending) instructions.push(`mkdir -p ${file.slice(0,file.lastIndexOf('/'))} && (set -C; read -rsp 'Value for ${file}: ' value && test -n "$value" && printf '%s' "$value" > ${file}) && printf '\\n'`);
+    if (o.backup) instructions.push(`sudo install -d -o 0 -g 0 -m 0700 backups config/backup-secrets &&
+sudo chown 0:0 config/backup-secrets/archive-passphrase &&
+sudo chmod 0600 config/backup-secrets/archive-passphrase &&
+sudo chgrp ${o.gid} config config/config.yaml &&
+sudo chmod 0750 config && sudo chmod 0640 config/config.yaml &&
+sudo install -d -o 0 -g ${o.gid} -m 2770 backup-journal backup-api &&
+sudo install -d -o 0 -g ${o.gid} -m 2750 backup-status`);
+    instructions.push('After the files above are in place, validate and start:', 'docker compose config --quiet',
+      'docker compose pull && docker compose up -d', 'docker compose ps', `Open ${uiUrl} in your browser. Look for the selected system and its disks.`,
+      ...(o.bind.startsWith('127.') ? [`Using a remote Docker host? From your own computer, forward the UI port over SSH: ssh -N -L ${m.defaults.APP_PORT}:${o.bind}:${m.defaults.APP_PORT} USER@DOCKER-HOST. Replace USER and DOCKER-HOST with your Linux login and Docker host address, then open http://127.0.0.1:${m.defaults.APP_PORT}.`] : []),
+      ...(o.admin ? [`Admin opens at ${env.ADMIN_PUBLIC_ORIGIN} on the Docker host and stops after an hour. Remove admin from COMPOSE_PROFILES when you no longer need it.`] : []),
+      ...(o.history ? ['Open History after the first collection to check for temperature samples.'] : []),
+      'If disks are missing, check the storage address, credentials, and certificate trust. Keep the zip private; it is not encrypted.');
+    files['docker-compose.yml'] = yaml(compose) + '\n';
+    files['config/config.yaml'] = '# Credentials are mounted separately; do not paste them here.\n' + yaml(config) + '\n';
+    files['.env'] = '# Optional components. An empty list starts only the enclosure UI.\n' + Object.entries(env).map(([k,v]) => `${k}=${v}`).join('\n') + '\n';
+    files['README.txt'] = `TrueNAS JBOD UI ${m.release} | Setup builder ${m.version}\n\n` + instructions.join('\n\n') + '\n';
+    return {files, instructions, profiles, uiUrl, settings:{environment:env, config, services:chosen, secrets:Object.keys(compose.secrets || {})}};
+  }
+  return {defaults, validate, build, address, sshOnly};
+})();
+if (typeof module !== 'undefined') module.exports = SetupPackage;
