@@ -234,6 +234,9 @@ from app.services.ssh_probe import (
 )
 from app.services import snapshot_export
 from app.services.export_inventory_recovery import ExportInventory, ExportInventoryRecoveries, ExportInventoryUnavailable
+from app.services.inventory_refresh_waits import (
+    SnapshotRefreshWaitTimeout, SnapshotStateBusyError, _await_retained, _BackgroundRefreshTicket, await_background_refresh,
+)
 from app.services.inventory_snapshot_reads import (
     FailedDiscovery, InventoryDiscoveryUnavailable, InventorySnapshotReadMixin, discovery_failure_reason, ssh_disk_list_read,
 )
@@ -449,6 +452,7 @@ class LedSessionBusyError(TrueNASAPIError):
     """Every locate-light SSH slot for the host is in use; the press may be retried."""
 
     retryable = True
+    not_dispatched = False
 
 
 class LedTargetMovedError(TrueNASAPIError):
@@ -1258,41 +1262,10 @@ class SplitEnclosureError(UnknownEnclosureError):
         )
 
 
-class SnapshotStateBusyError(Exception):
-    """A snapshot request could not be served or published safely right now.
-
-    ``reason`` names the branch that refused, for logs and metrics only; the
-    public message stays the same (#1169).
-    """
-
-    reason = "busy"
-
-    def __init__(self, reason: str | None = None) -> None:
-        super().__init__("The server is busy. Try again in a moment.")
-        if reason is not None:
-            self.reason = reason
-
-
 class SupersededSnapshotRefreshError(SnapshotStateBusyError):
     """A newer topology publication superseded this build and no current value can stand in."""
 
     reason = "newer-topology"
-
-
-class SnapshotRefreshWaitTimeout(SnapshotStateBusyError):
-    """A user request waited its full bound on a background refresh (#1125)."""
-
-    reason = "wait-timeout"
-
-    def __init__(self, *, first_read: bool = False) -> None:
-        Exception.__init__(
-            self,
-            # Before anything has been read, as while startup prewarming runs.
-            "No inventory snapshot is available yet: the first inventory read is still running. "
-            "Try again in a moment."
-            if first_read
-            else "The inventory is still refreshing. Try again in a moment.",
-        )
 
 
 class SystemRetentionBusyError(Exception):
@@ -1329,16 +1302,6 @@ _snapshot_background_refresh: ContextVar[bool] = ContextVar("snapshot_background
 
 
 @dataclass(slots=True)
-class _BackgroundRefreshTicket:
-    """One background refresh run; set ``abandoned`` once its deadline passed."""
-
-    abandoned: bool = False
-    # Loop times when the run started and when it is abandoned (#1139).
-    started: float = 0.0
-    deadline: float = 0.0
-
-
-@dataclass(slots=True)
 class _SnapshotWaitBudget:
     """Seconds one user request has spent queued behind background work."""
 
@@ -1349,6 +1312,11 @@ class _SnapshotWaitBudget:
     # Set by shared_wait_budget(): every snapshot read in the block draws on
     # this one budget instead of starting its own (#1144).
     shared: bool = False
+
+    def join_deadline(self, now: float) -> float:
+        if self.join_until is None:
+            self.join_until = now + BACKGROUND_REFRESH_DEADLINE_SECONDS
+        return self.join_until
 
 
 # Set inside each supervised background refresh worker (#1125). A worker whose
@@ -1376,7 +1344,8 @@ def user_refresh(enabled: bool = True):
     """
     token = _user_refresh.set(enabled)
     try:
-        yield
+        with shared_wait_budget():
+            yield
     finally:
         _user_refresh.reset(token)
 
@@ -1417,20 +1386,6 @@ def _background_refresh_abandoned() -> bool:
 
 def _in_background_refresh() -> bool:
     return _snapshot_background_refresh.get() or _background_refresh_ticket.get() is not None
-
-
-async def _await_retained(future: asyncio.Future[RetainedResultT]) -> RetainedResultT:
-    """Cancel this waiter, not its retained work or another waiter's outcome."""
-    try:
-        if not future.done():
-            # Unlike an abandoned shield on Python 3.14, wait removes its
-            # callback on cancellation without logging a later worker failure.
-            await asyncio.wait({future})
-    except asyncio.CancelledError:
-        # Observe detached failures without changing what active joiners see.
-        future.add_done_callback(lambda done: None if done.cancelled() else done.exception())
-        raise
-    return future.result()
 
 
 async def _drain_inventory_worker(worker: asyncio.Future[RetainedResultT]) -> RetainedResultT:
@@ -2303,6 +2258,25 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         )
         waited_fallback = False
         try:
+            key = selected_enclosure_id or self._canonical_default_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY
+            # Join before acquiring the shelf lock: the worker may still be reading
+            # its sources and will need that same lock to publish the snapshot.
+            previous = self._cache.get(key)
+            expires = self._cache_until.get(key)
+            needs_current = _user_refresh.get() and (force_refresh or expires is None or utcnow() >= expires)
+            if ((needs_current or (not force_refresh and previous is None))
+                    and await self._join_snapshot_refresh(key)):
+                if selected_enclosure_id is not None and self._canonical_enclosure_options is not None:
+                    self._validate_enclosure_selection(selected_enclosure_id, self._canonical_enclosure_options)
+                key = selected_enclosure_id or self._canonical_default_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY
+                snapshot = self._cache.get(key)
+                if snapshot is None or snapshot is previous or key in self._snapshot_invalidated:
+                    # A completed worker need not have published a usable snapshot.
+                    raise SnapshotRefreshWaitTimeout(first_read=self._source_bundle is None and not self._cache)
+                self._touch_snapshot_key(key)
+                add_perf_metadata(snapshot_cache="hit-after-wait", snapshot_cache_key=key)
+                self._observe_inventory_snapshot_request("hit-after-wait")
+                return CacheResult(snapshot, "hit-after-wait")
             result = await self._load_snapshot_result(**arguments)
         except SnapshotRefreshWaitTimeout:
             # A reader that accepts a stale view gets the cached one, if any,
@@ -2335,6 +2309,29 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                     result.cache_state,
                 )
         return result
+
+    async def _join_snapshot_refresh(self, key: str) -> bool:
+        task = self._snapshot_refresh_tasks.get(key)
+        if task is None or task.done() or task.cancelling():
+            return False
+        budget = _snapshot_wait_budget.get() or _SnapshotWaitBudget()
+        started = asyncio.get_running_loop().time()
+        self._begin_snapshot_activity(key)
+        try:
+            await self._await_background_refresh(task, until=budget.join_deadline(started))
+        finally:
+            self._finish_snapshot_activity(key)
+            budget.waited += asyncio.get_running_loop().time() - started
+        return True
+
+    async def _await_background_refresh(
+        self, task: asyncio.Task[RetainedResultT], *, until: float | None = None,
+    ) -> RetainedResultT:
+        return await await_background_refresh(
+            task, ticket=self._background_refresh_workers.get(task),
+            deadline=until if until is not None else asyncio.get_running_loop().time() + BACKGROUND_REFRESH_DEADLINE_SECONDS,
+            first_read=lambda: self._source_bundle is None and not self._cache,
+        )
 
     def _background_refresh_overdue(self) -> bool:
         if not self._background_refresh_workers:
@@ -2394,13 +2391,12 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         started = loop.time()
         wait_seconds = SNAPSHOT_REFRESH_WAIT_SECONDS - budget.waited
         if _user_refresh.get():
-            if budget.join_until is None:
-                budget.join_until = started + BACKGROUND_REFRESH_DEADLINE_SECONDS
+            join_until = budget.join_deadline(started)
             running_deadlines = [
                 ticket.deadline for ticket in self._background_refresh_workers.values() if not ticket.abandoned
             ]
             if running_deadlines:
-                wait_seconds = max(wait_seconds, min(max(running_deadlines), budget.join_until) - started)
+                wait_seconds = min(max(running_deadlines), join_until) - started
         try:
             async with asyncio.timeout(max(0.0, wait_seconds)):
                 await lock.acquire()
@@ -3794,7 +3790,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         rest of the payload matches what the main page renders.
         """
         if cache_only and snapshot is None:
-            snapshot = self.cached_export_snapshot(selected_enclosure_id)
+            snapshot = await self.cached_export_snapshot(selected_enclosure_id)
         active_snapshot = snapshot or await self.get_snapshot(
             force_refresh=force_refresh,
             selected_enclosure_id=selected_enclosure_id,
@@ -3851,7 +3847,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         if primary_view is not None and ha_owner_enclosure_id:
             if ha_owner_enclosure_id not in target_snapshots:
                 target_snapshots[ha_owner_enclosure_id] = (
-                    self.cached_export_snapshot(ha_owner_enclosure_id) if cache_only
+                    await self.cached_export_snapshot(ha_owner_enclosure_id) if cache_only
                     else await self._get_secondary_runtime_snapshot(ha_owner_enclosure_id, force_refresh=force_refresh)
                 )
             ses_snapshots_by_view_id[primary_view.id] = target_snapshots[ha_owner_enclosure_id]
@@ -3864,7 +3860,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             if target_system_id not in target_snapshots:
                 try:
                     target_snapshots[target_system_id] = (
-                        self.cached_export_snapshot(target_system_id) if cache_only
+                        await self.cached_export_snapshot(target_system_id) if cache_only
                         else await self.get_snapshot(force_refresh=force_refresh, selected_enclosure_id=target_system_id,
                                                      allow_stale_cache=not force_refresh)
                     )
@@ -5062,15 +5058,19 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             note = self._refresh_delay_warning(snapshot)
         return snapshot, note
 
-    def cached_export_inventory(self, enclosure_id: str | None) -> ExportInventory:
+    async def cached_export_inventory(self, enclosure_id: str | None, *, view_inputs: bool = False) -> ExportInventory:
         inventory = self._peek_export_inventory(enclosure_id)
+        if inventory is None or (view_inputs and self._opening_order_inputs_for(inventory[0]) is None):
+            key = enclosure_id or self._canonical_default_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY
+            if await self._join_snapshot_refresh(key):
+                inventory = self._peek_export_inventory(enclosure_id)
         if inventory is None:
             self._schedule_missing_export_inventory(enclosure_id)
             raise SnapshotRefreshWaitTimeout(first_read=self._source_bundle is None and not self._cache)
         return inventory
 
-    def cached_export_snapshot(self, enclosure_id: str | None) -> InventorySnapshot:
-        return self.cached_export_inventory(enclosure_id)[0]
+    async def cached_export_snapshot(self, enclosure_id: str | None) -> InventorySnapshot:
+        return (await self.cached_export_inventory(enclosure_id))[0]
 
     async def cached_export_smart(self, slots: dict[int, SlotView]) -> dict[str, dict[str, Any]]:
         """Read this layout's identified disks, without joining or scheduling a SMART read."""
@@ -5176,12 +5176,12 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             "startup prewarm", self._prewarm_snapshots(), unregister=lambda _abandoned: None,
         )
         try:
-            warmed = await task
-        except (asyncio.CancelledError, SnapshotStateBusyError):
-            current = asyncio.current_task()
-            if not _ticket_abandoned(task.get_context().get(_background_refresh_ticket)) or (
-                current is not None and current.cancelling()
-            ):
+            warmed = await self._await_background_refresh(task)
+        except asyncio.CancelledError:
+            task.cancel()
+            raise
+        except SnapshotStateBusyError:
+            if not _ticket_abandoned(task.get_context().get(_background_refresh_ticket)):
                 raise
             # Already reported when it was abandoned; requests read on demand.
             logger.info("Discarded the late result of the abandoned startup inventory prewarm for system %s.",
@@ -5484,9 +5484,9 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             # starting a task per press. A read that began after the
             # invalidation and still failed is a real failure: no retry.
             joined_stale_read = self._source_bundle_refresh_generation < self._source_bundle_generation
-            source_bundle = await _await_retained(source_task)
+            source_bundle = await self._await_background_refresh(source_task)
             if source_bundle is None and joined_stale_read:
-                source_bundle = await _await_retained(self._schedule_background_source_bundle_refresh())
+                source_bundle = await self._await_background_refresh(self._schedule_background_source_bundle_refresh())
             if source_bundle is None:
                 # The source refresh already logged its own failure.
                 self._observe_background_snapshot_refresh("source-unavailable", "source-refresh-failed")
@@ -6052,7 +6052,11 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                     action=action, exit_status="error", started=started,
                 )
                 if slot_view.ssh_ses_device and slot_view.ssh_ses_element_id is not None:
-                    confirmation = await self._set_slot_led_over_ssh(slot_view, action)
+                    try:
+                        confirmation = await self._set_slot_led_over_ssh(slot_view, action)
+                    except LedSessionBusyError as exc:
+                        exc.not_dispatched = False  # The API attempt preceded this fallback.
+                        raise
                 else:
                     raise
             else:
@@ -16525,7 +16529,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         paths: list[dict[str, Any]] = []
         sg_action = "--set=ident" if requested_active else "--clear=ident"
         acted_on_another_path = False
-        for target_host, host_targets in by_host.items():
+        for host_index, (target_host, host_targets) in enumerate(by_host.items()):
             # Keep every required path, including failed/unread paths. Omitting
             # one could turn a single off readback into a false global off.
             host_paths = [
@@ -16592,7 +16596,9 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                         f"{exc} The other enclosure path also failed.", reason="; ".join(failures)
                     ) from exc
                 raise
-            except LedSessionBusyError:
+            except LedSessionBusyError as exc:
+                if host_index:
+                    exc.not_dispatched = False  # An earlier path may have switched the bay.
                 raise
             except TrueNASAPIError as exc:
                 # An ordinary preflight failure leaves this host untouched,
@@ -16726,9 +16732,9 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         try:
             await asyncio.wait_for(admission.acquire(), timeout=LED_SSH_ADMISSION_WAIT_SECONDS)
         except TimeoutError as exc:
-            raise LedSessionBusyError(
-                "Other locate-light requests to this system are still running. Try again in a moment."
-            ) from exc
+            busy = LedSessionBusyError("Other locate-light requests to this system are still running. Try again in a moment.")
+            busy.not_dispatched = True  # No SSH session was opened for this attempt.
+            raise busy from exc
         try:
             session = probe.open_session()
             results: list[tuple[SSHCommandResult, float]] = []

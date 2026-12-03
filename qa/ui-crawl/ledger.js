@@ -253,7 +253,7 @@ class LedLedger {
     if (!this.supervisor || !this.supervisor.alive()) throw new Error("no running watchdog supervisor in this crawler; IDENTIFY refused (#1117)");
     const now = Date.now();
     const lease = {
-      ...entry, action, requestId: randomUUID(), pending: true, ownerPid: process.pid, bootId: bootId(), armedMono: monoNow(), leaseMs: this.leaseMs,
+      ...entry, action, generation: randomUUID(), requestId: randomUUID(), pending: true, ownerPid: process.pid, bootId: bootId(), armedMono: monoNow(), leaseMs: this.leaseMs,
       // For people only; expiry is judged on armedMono (leaseExpired).
       armedAt: new Date(now).toISOString(), expiresAt: new Date(now + this.leaseMs).toISOString(),
     };
@@ -277,9 +277,9 @@ class LedLedger {
     });
   }
 
-  disarm(entry) {
-    if (!acknowledged(entry)) return 0;
-    const match = { ...targetOf(entry), requestId: entry.requestId, pending: false };
+  disarm(entry, quiescedRequest) {
+    if (!acknowledged(entry) && !operatorQuiesced(entry, quiescedRequest)) return 0;
+    const match = { ...targetOf(entry), ownerPid: entry.ownerPid, requestId: entry.requestId, pending: entry.pending };
     return this.withLock(() => {
       const armed = this.read();
       const kept = armed.filter((item) => !matches(item, match));
@@ -310,6 +310,11 @@ class LedLedger {
 
 function acknowledged(entry) {
   return typeof entry.requestId === "string" && entry.requestId.length > 0 && entry.pending === false;
+}
+
+function operatorQuiesced(entry, requestId) {
+  return typeof requestId === "string" && requestId.length > 0 && entry.requestId === requestId && entry.pending === true &&
+    Number.isSafeInteger(entry.ownerPid) && entry.ownerPid > 0 && !pidAlive(entry.ownerPid);
 }
 
 function keyOf(entry) {
@@ -367,14 +372,19 @@ async function clearAndVerify(entry, { fetchImpl = fetch, attempts = 3, verifyMs
   const result = { target: { path: entry.path, system_id: entry.system_id, enclosure_id: entry.enclosure_id }, slot: entry.slot, cleared: false, verified: false, detail: null };
   for (let attempt = 1; attempt <= attempts && !result.cleared; attempt += 1) {
     try {
+      const payload = { action: "CLEAR" };
+      if (typeof entry.generation === "string" && entry.generation) payload.lease_generation = entry.generation;
+      if (typeof entry.leaseBootEpoch === "string" && entry.leaseBootEpoch) payload.lease_boot_epoch = entry.leaseBootEpoch;
       const response = await fetchImpl(`${entry.origin}${entry.path}${scopeQuery(entry)}`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
-        body: JSON.stringify({ action: "CLEAR" }),
+        body: JSON.stringify(payload),
         signal: AbortSignal.timeout(requestMs),
       });
       const json = await response.json().catch(() => null);
-      if (response.ok && !(json && json.identify_active === true)) result.cleared = true;
+      const generationMatches = !entry.generation || json?.lease_generation === entry.generation;
+      if (response.ok && generationMatches && !(json && json.identify_active === true)) result.cleared = true;
+      else if (!generationMatches) result.detail = "CLEAR did not confirm the lease generation";
       else result.detail = `CLEAR answered ${response.status}${json && json.identify_active === true ? " with the light still on" : ""}`;
     } catch (error) {
       result.detail = `CLEAR failed: ${String(error && error.message ? error.message : error).slice(0, 160)}`;
@@ -399,22 +409,27 @@ async function clearAndVerify(entry, { fetchImpl = fetch, attempts = 3, verifyMs
   return result;
 }
 
-// Clear even unacknowledged requests, but never retire their leases: neither
-// client death nor an off sample proves the server finished processing them.
+// An off sample alone never retires an unacknowledged request. Only an
+// operator who independently established quiescence can reconcile that generation.
 async function sweepLedger(ledger, options = {}) {
   const armed = ledger.entries();
   const results = [];
-  for (const entry of armed) {
+  const manual = options.quiescedRequest !== undefined;
+  const selected = manual ? armed.filter((entry) => operatorQuiesced(entry, options.quiescedRequest)) : armed;
+  if (manual && selected.length !== 1) {
+    return { ok: false, armed: armed.length, remaining: armed.length, results, error: "no unique pending generation with a dead owner" };
+  }
+  for (const entry of selected) {
     const outcome = await clearAndVerify(entry, options);
     results.push(outcome);
     if (!outcome.verified) continue;
-    if (!acknowledged(entry)) {
+    if (!acknowledged(entry) && !manual) {
       outcome.detail = "LED request completion unknown; lease retained";
     } else {
       await sleep(options.settleMs ?? 15_000);
       const read = await readIdentify(entry, options);
       if (read.off !== true) outcome.detail = "light not verified off after settling";
-      else if (!ledger.disarm(entry)) outcome.detail = "lease changed during cleanup";
+      else if (!ledger.disarm(entry, options.quiescedRequest)) outcome.detail = "lease changed during cleanup";
     }
     outcome.verified = outcome.detail === null;
   }

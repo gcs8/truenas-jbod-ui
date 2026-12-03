@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Literal
+from uuid import UUID
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -80,6 +81,7 @@ class LedAction(str, Enum):
     identify = "IDENTIFY"
     fault = "FAULT"
     clear = "CLEAR"
+    issue = "ISSUE"
 
 
 class ManualMapping(BaseModel):
@@ -619,6 +621,8 @@ class SasFabricSnapshot(BaseModel):
 
 class LedRequest(BaseModel):
     action: LedAction
+    lease_generation: UUID | None = None
+    lease_boot_epoch: UUID | None = None
 
 
 class DiskInventorySyncMode(str, Enum):

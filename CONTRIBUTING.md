@@ -535,16 +535,18 @@ so reads for any other system stay refused. A refresh state may declare
 `follow_up_ms` (at most 60 s) for the requests its refresh chain sends after
 the steps end: only its declared forced reads with budget left, bound to the
 target, until that time passes or the next page load starts; a later
-follow-up fails the run. Live write and identify actuation is currently
-refused: `scripts/ui_crawl.js` rejects `--allow app-write-revert` and
-`--allow led` against a live stack until #1130 (a signal during a committed
-write can skip its revert) and #1131 (a delayed identify can relight a light
-after cleanup) are fixed. Fixture crawls still run those states. Once
-re-enabled, `--allow app-write-revert,led
---write-system ID --led-ledger FILE` admits the declared writes of those
-states, bound to that system, the target enclosure and the captured object
-(the bay, or the enclosure for a rename, whose `object_id` must match the
-target). Each write state reads its store through the app's API
+follow-up fails the run. Live write and identify actuation requires the
+explicit `--allow app-write-revert,led --write-system ID --led-ledger FILE`
+bindings. A signal prevents another app-local write and waits for the active
+write to revert and verify before the process exits. IDENTIFY and CLEAR
+requests use a durable lease generation that the application explicitly issues
+for that bay and process boot before IDENTIFY can act. IDENTIFY and CLEAR carry
+that generation and boot epoch; the application serializes it for the bay, so
+a delayed IDENTIFY from a cleared or prior-boot generation is refused.
+The watchdog keeps covering the generation until cleanup settles and verifies
+the light off. The write system, target enclosure and captured object remain
+bound throughout (the bay, or the enclosure for a rename, whose `object_id`
+must match the target). Each write state reads its store through the app's API
 (`semantic_reads`) before the write and after the revert and fails when they
 differ. Every identify is a lease in the `--led-ledger` file (written and
 fsynced with its directory before the request leaves; `--led-lease-ms`,
@@ -558,7 +560,16 @@ and heartbeating, and a supervisor thread in the crawler
 crawler turns its lights off itself and the run fails. The crawler also clears and verifies
 on SIGTERM/SIGINT/SIGHUP, after a browser disconnect, at exit, at the start of
 the next run, and with `--led-sweep`. Keep the ledger outside the run's `--out`
-and reuse it across runs. Disk sync previews must show and dismiss their
+and reuse it across runs. A busy response that the application marks as not
+sent still fails the state. The lease can clear only after CLEAR and settled
+off readback. A gateway error, timeout or lost reply does not prove that the
+press finished. After owner death the watchdog keeps trying for a bounded
+recovery period, then exits nonzero with any unresolved leases intact. Before
+using `--led-sweep --quiesced-led-request UUID`, independently establish that
+the dead owner's exact request cannot still reach the bay. Use its request ID
+from the ledger. The command clears and verifies that bay only; other leases
+still block the crawl. Never delete the ledger to lift the hold.
+Disk sync previews must show and dismiss their
 confirmation and send nothing.
 
 Exit status is derived from the evidence, never from the absence of a bad row:

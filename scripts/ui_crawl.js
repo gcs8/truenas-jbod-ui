@@ -14,8 +14,12 @@
 // Identify cleanup (#1117): a live run that may turn on a locate light needs
 // --led-ledger FILE (keep it outside the run's --out, the same file for every
 // run). Every IDENTIFY is a lease in that file (--led-lease-ms, default 20 s,
-// at most 120 s), and an independent watchdog process (qa/ui-crawl/
-// led-watchdog.js, started detached before the crawl) turns the bay off when
+// at most 120 s). The crawler first asks the application to issue the lease's
+// durable generation for this process boot. IDENTIFY and CLEAR carry that
+// generation and boot epoch, so the application refuses a stale generation
+// after cleanup, a later generation's cycle, or an application restart.
+// An independent watchdog process (qa/ui-crawl/led-watchdog.js, started
+// detached before the crawl) turns the bay off when
 // the lease expires or this process disappears, SIGKILL included; no
 // IDENTIFY leaves without a live, heartbeating watchdog. Lease expiry and
 // heartbeat age use the monotonic clock, so a wall-clock step cannot extend
@@ -25,6 +29,11 @@
 // (safety-failed). Lights are also cleared at
 // startup, on SIGTERM/SIGINT/SIGHUP, after a browser disconnect, at exit, and by
 //   node scripts/ui_crawl.js --led-sweep --led-ledger FILE --out DIR
+// If a reply is ambiguous, the watchdog retains the lease and reports failure
+// at its recovery deadline after owner death. Before using --led-sweep with
+// --quiesced-led-request UUID, independently confirm that the dead owner's
+// exact request can no longer act on the bay. This clears that bay only and
+// still requires settled off readback. Do not edit or remove the ledger.
 // A live start refuses a pending .tnj-crawl-write.json in the runner's home,
 // regardless of --out. After a hard stop, quiesce the old request at the
 // application and restore the recorded alias or absent mapping. Run with the
@@ -74,10 +83,6 @@ const FIXTURE_ORIGINS = {
 };
 const WATCHDOG_SCRIPT = path.join(__dirname, "..", "qa", "ui-crawl", "led-watchdog.js");
 const REPO_ROOT = path.resolve(__dirname, "..");
-// Live actuation stays off until these are fixed: a signal during a committed
-// write can skip its revert (#1130), and a delayed IDENTIFY can relight an LED
-// after cleanup drops its lease (#1131). Fixture crawls still exercise both.
-const LIVE_ACTUATION_DISABLED = Object.freeze({ "app-write-revert": "#1130", led: "#1131" });
 
 function parseArgs(argv) {
   const args = { pages: null, states: null, widths: null, systems: null, allow: [], paceMs: null, cdpEnv: "BROWSER_CDP_URL", axe: true };
@@ -110,6 +115,7 @@ function parseArgs(argv) {
     else if (flag === "--verify-write-recovery") args.verifyWriteRecovery = true;
     else if (flag === "--led-ledger") args.ledLedger = next();
     else if (flag === "--led-sweep") args.ledSweep = true;
+    else if (flag === "--quiesced-led-request") args.quiescedRequest = next() || "";
     else if (flag === "--led-verify-ms") args.ledVerifyMs = Number(next());
     else if (flag === "--led-lease-ms") args.ledLeaseMs = Number(next());
     else throw new Error(`unknown argument ${flag}`);
@@ -117,6 +123,10 @@ function parseArgs(argv) {
   if (!args.out) throw new Error("--out is required");
   if (args.verifyWriteRecovery && (!args.ui || args.fixture || args.allow.length || args.merge || args.ledLedger || args.ledSweep)) {
     throw new Error("--verify-write-recovery checks one live UI read-only and never crawls");
+  }
+  if (args.quiescedRequest !== undefined && (!args.ledSweep || args.merge || args.fixture || args.allow.length ||
+      !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(args.quiescedRequest))) {
+    throw new Error("--quiesced-led-request requires --led-sweep and the exact request UUID from the ledger");
   }
   if (args.merge) return args;
   if (args.ledSweep) {
@@ -128,10 +138,6 @@ function parseArgs(argv) {
   for (const cls of args.allow) if (!["app-write-revert", "led"].includes(cls)) throw new Error(`unknown class ${cls}`);
   if (args.allow.length && !args.fixture && !args.writeSystem) throw new Error("--allow on a live stack needs --write-system");
   if (args.allow.includes("led") && !args.fixture && !args.ledLedger) throw new Error("--allow led on a live stack needs --led-ledger (crash-safe identify cleanup)");
-  const disabled = args.fixture ? [] : args.allow.filter((cls) => LIVE_ACTUATION_DISABLED[cls]);
-  if (disabled.length) {
-    throw new Error(`live ${disabled.join(" and ")} actuation is disabled until ${disabled.map((cls) => LIVE_ACTUATION_DISABLED[cls]).join(" and ")} ${disabled.length > 1 ? "are" : "is"} fixed; run the live crawl read-only (drop --allow) or use --fixture`);
-  }
   return args;
 }
 
@@ -298,25 +304,24 @@ function createExitGuards({ ledger, outDir, ui, sweepOptions = {}, log = (line) 
     }
     return inflight;
   };
-  const onSignal = (signal, number) => {
-    let handled = false;
-    return async () => {
-      if (handled) return;
-      handled = true;
-      const [writeCleanup, ledCleanup] = await Promise.all([writeRecovery?.stop(), sweep()]);
-      const code = writeCleanup?.ok === false || ledCleanup?.ok === false ? EXIT["cleanup-uncertain"] : 128 + number;
-      writeReceipt(outDir, { status: "interrupted", signal, exitCode: code, ledCleanup, writeCleanup });
+  const stop = new AbortController();
+  let exiting = null;
+  const exit = (receipt, defaultCode) => {
+    if (exiting) return exiting;
+    stop.abort(); // Fence the next target/state and IDENTIFY before the first await.
+    exiting = (async () => {
+      const writeCleanup = await writeRecovery?.stop();
+      const ledCleanup = await sweep();
+      const code = writeCleanup?.ok === false || ledCleanup?.ok === false ? EXIT["cleanup-uncertain"] : defaultCode;
+      writeReceipt(outDir, { ...receipt, exitCode: code, ledCleanup, writeCleanup });
       process.exit(code);
-    };
+    })();
+    return exiting;
   };
-  const onFatal = async (error) => {
-    const [writeCleanup, ledCleanup] = await Promise.all([writeRecovery?.stop(), sweep()]);
-    const code = writeCleanup?.ok === false || ledCleanup?.ok === false ? EXIT["cleanup-uncertain"] : 1;
-    writeReceipt(outDir, { status: "crashed", error: String(error && error.message ? error.message : error).replace(/wss?:\/\/\S+/g, "<cdp-url>").slice(0, 300), exitCode: code, ledCleanup, writeCleanup });
-    process.exit(code);
-  };
+  const onSignal = (signal, number) => () => exit({ status: "interrupted", signal }, 128 + number);
+  const onFatal = (error) => exit({ status: "crashed", error: String(error && error.message ? error.message : error).replace(/wss?:\/\/\S+/g, "<cdp-url>").slice(0, 300) }, 1);
   return {
-    sweep, writeRecovery,
+    sweep, writeRecovery, signal: stop.signal, get exiting() { return exiting; },
     install() {
       process.on("SIGTERM", onSignal("SIGTERM", 15));
       process.on("SIGINT", onSignal("SIGINT", 2));
@@ -385,13 +390,22 @@ async function main() {
   const sweepOptions = { verifyMs: args.ledVerifyMs || 45_000, pollMs: Math.min(3000, Math.max(200, Math.floor((args.ledVerifyMs || 45_000) / 10))) };
   const ledger = args.ledLedger ? new LedLedger(args.ledLedger, { leaseMs: args.ledLeaseMs }) : null;
   if (args.ledSweep) {
-    const ledCleanup = await sweepLedger(ledger, sweepOptions);
+    const ledCleanup = await sweepLedger(ledger, { ...sweepOptions, quiescedRequest: args.quiescedRequest });
     const code = ledCleanup.ok ? EXIT.ok : EXIT["cleanup-uncertain"];
     writeReceipt(outDir, { status: ledCleanup.ok ? "ok" : "cleanup-uncertain", mode: "led-sweep", exitCode: code, ledCleanup });
     console.log(JSON.stringify(ledCleanup, null, 1));
     return code;
   }
   const guards = createExitGuards({ ledger, outDir, ui: args.fixture ? null : args.ui, sweepOptions }).install();
+  try {
+    return await crawl(args, outDir, ledger, sweepOptions, guards);
+  } finally {
+    // The normal CLI completion must not exit ahead of an interrupt receipt.
+    if (guards.exiting) await guards.exiting;
+  }
+}
+
+async function crawl(args, outDir, ledger, sweepOptions, guards) {
   // Startup sweep: no crawl starts while a previous run's light may be on.
   if (ledger) {
     const startup = await guards.sweep();
@@ -511,7 +525,8 @@ async function main() {
   try {
     context = await browser.newContext({ viewport: null, acceptDownloads: true, serviceWorkers: "block" });
     routesHandle = await installRoutes(context, {
-      guard, origins, cache, stats, ledger,
+      guard, origins, cache, stats, ledger, signal: guards.signal,
+      onLedError: () => { if (crawler) crawler.aborted ||= "LED request failed"; },
       fixture: handler,
       local: handler ? null : liveOffline,
     });
@@ -523,7 +538,7 @@ async function main() {
       }
     })();
     crawler = new Crawler({
-      context, cdpFactory: (page) => context.newCDPSession(page), guard, inventory, outDir, widths,
+      context, cdpFactory: (page) => context.newCDPSession(page), guard, inventory, outDir, widths, signal: guards.signal,
       allow: args.allow, confirmPreview: Boolean(args.confirmPreview), downloads: Boolean(args.downloads),
       axeSource: args.axe && axePath ? fs.readFileSync(axePath, "utf8") : null,
       baselineDir: args.baseline ? path.resolve(args.baseline) : null, fixtureMode: Boolean(fixture), cache,

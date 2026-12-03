@@ -75,11 +75,30 @@ function fakeAppliance({ holdIdentify = null } = {}) {
       const led = /^\/api\/slots\/(\d+)\/led$/.exec(url.pathname);
       response.setHeader("Content-Type", "application/json");
       if (led && request.method === "POST") {
-        const action = JSON.parse(body || "{}").action;
+        const payload = JSON.parse(body || "{}");
+        const action = payload.action;
+        const leaseBootEpoch = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        if (action === "ISSUE") {
+          return response.end(JSON.stringify({
+            ok: true,
+            lease_issued: true,
+            slot: Number(led[1]),
+            requested_active: false,
+            lease_generation: payload.lease_generation,
+            lease_boot_epoch: leaseBootEpoch,
+          }));
+        }
         if (action === "IDENTIFY" && holdIdentify) await holdIdentify;
         if (action === "IDENTIFY") lit.add(led[1]);
         else lit.delete(led[1]);
-        return response.end(JSON.stringify({ ok: true, identify_active: action === "IDENTIFY" }));
+        return response.end(JSON.stringify({
+          ok: true,
+          slot: Number(led[1]),
+          identify_active: action === "IDENTIFY",
+          requested_active: action === "IDENTIFY",
+          lease_generation: payload.lease_generation,
+          lease_boot_epoch: leaseBootEpoch,
+        }));
       }
       if (url.pathname === "/api/inventory") {
         return response.end(JSON.stringify({ slots: [5, 6].map((slot) => ({ slot, state: "healthy", identify_active: lit.has(String(slot)) })) }));
@@ -121,7 +140,7 @@ function shiftLeaseWallFields(file, ms) {
   fs.writeFileSync(file, JSON.stringify(doc));
 }
 
-const CLEAR_LINE = /^POST \/api\/slots\/5\/led\?system_id=sys-a&enclosure_id=enc-1 \{"action":"CLEAR"\}/;
+const CLEAR_LINE = /^POST \/api\/slots\/5\/led\?system_id=sys-a&enclosure_id=enc-1 \{"action":"CLEAR","lease_generation":"[^"]+"(?:,"lease_boot_epoch":"[^"]+")?\}/;
 
 test("#1131 killing the crawler before the reply leaves its watchdog covering a late identify", async () => {
   const held = Promise.withResolvers();
@@ -141,6 +160,27 @@ test("#1131 killing the crawler before the reply leaves its watchdog covering a 
   } finally {
     held.resolve();
   }
+});
+
+test("#1583 a dead owner's unresolved lease ends the watchdog with a hold", async (t) => {
+  const appliance = await fakeAppliance();
+  const dir = tmpDir("orphan");
+  const file = path.join(dir, "ledger");
+  const owner = 2147483647;
+  const { LedLedger, armedEntry } = req("qa/ui-crawl/ledger");
+  const ledger = new LedLedger(file);
+  ledger.write([{ ...armedEntry(`${appliance.origin}/api/slots/5/led`, "led"), ownerPid: owner, requestId: "lost", pending: true }]);
+  appliance.lit.add("5");
+  const child = spawn(process.execPath, [path.join(root, "qa/ui-crawl/led-watchdog.js"), "--ledger", file, "--owner", String(owner), "--out", dir,
+    "--poll-ms", "20", "--settle-ms", "20", "--recheck-ms", "20", "--max-life-ms", "200"], { timeout: 3000 });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const code = await new Promise((resolve) => child.once("exit", resolve));
+  assert.equal(code, 3, "must exit on its own with cleanup uncertain");
+  const receipt = JSON.parse(fs.readFileSync(path.join(dir, "led-watchdog.json")));
+  assert.equal(receipt.ok, false);
+  assert.equal(receipt.remaining, 1);
+  assert.deepEqual(ledger.entries().map((e) => [e.requestId, e.pending]), [["lost", true]]);
+  assert.equal(appliance.lit.has("5"), false);
 });
 
 // ------------------------------------------------ #1117 monotonic lease ----

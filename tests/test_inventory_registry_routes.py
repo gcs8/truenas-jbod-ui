@@ -435,7 +435,8 @@ class NonApiDiscoveryRouteTests(unittest.IsolatedAsyncioTestCase):
         service, _, _ = self.configure("linux")
         layout, _ = await service.get_current_or_cached_snapshot()
         self.assertTrue(layout.selected_enclosure_id)
-        self.assertEqual(service.cached_export_snapshot(None).selected_enclosure_id, layout.selected_enclosure_id)
+        cached = await service.cached_export_snapshot(None)
+        self.assertEqual(cached.selected_enclosure_id, layout.selected_enclosure_id)
         runtime = await service.get_storage_view_runtime(snapshot=layout, cache_only=True)
         self.assertEqual(runtime.system_id, layout.selected_system_id)
         for reader in (service.get_snapshot, service.get_current_or_cached_snapshot):

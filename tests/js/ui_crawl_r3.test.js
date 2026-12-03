@@ -334,10 +334,29 @@ function fakeAppliance() {
       const led = /^\/api\/slots\/(\d+)\/led$/.exec(url.pathname);
       response.setHeader("Content-Type", "application/json");
       if (led && request.method === "POST") {
-        const action = JSON.parse(body || "{}").action;
+        const payload = JSON.parse(body || "{}");
+        const action = payload.action;
+        const leaseBootEpoch = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        if (action === "ISSUE") {
+          return response.end(JSON.stringify({
+            ok: true,
+            lease_issued: true,
+            slot: Number(led[1]),
+            requested_active: false,
+            lease_generation: payload.lease_generation,
+            lease_boot_epoch: leaseBootEpoch,
+          }));
+        }
         if (action === "IDENTIFY") lit.add(led[1]);
         else lit.delete(led[1]);
-        return response.end(JSON.stringify({ ok: true, identify_active: action === "IDENTIFY" }));
+        return response.end(JSON.stringify({
+          ok: true,
+          slot: Number(led[1]),
+          identify_active: action === "IDENTIFY",
+          requested_active: action === "IDENTIFY",
+          lease_generation: payload.lease_generation,
+          lease_boot_epoch: leaseBootEpoch,
+        }));
       }
       if (url.pathname === "/api/inventory") {
         return response.end(JSON.stringify({ slots: [5, 6].map((slot) => ({ slot, state: "healthy", identify_active: lit.has(String(slot)) })) }));
@@ -395,7 +414,7 @@ test("#1117 SIGKILL mid-identify: the independent watchdog turns the exact bay o
   // The lease in the child is 1500 ms; off must follow within the cap plus a poll.
   await waitFor(() => !appliance.lit.has("5"), () => `still lit after SIGKILL: ${run.out}\n${appliance.seen.map((s) => s.line).join("\n")}`, 6000);
   assert.ok(Date.now() - killedAt < 6000);
-  const clears = appliance.seen.filter((s) => /^POST \/api\/slots\/5\/led\?system_id=sys-a&enclosure_id=enc-1 \{"action":"CLEAR"\}/.test(s.line));
+  const clears = appliance.seen.filter((s) => /^POST \/api\/slots\/5\/led\?system_id=sys-a&enclosure_id=enc-1 \{"action":"CLEAR","lease_generation":"[^"]+"(?:,"lease_boot_epoch":"[^"]+")?\}/.test(s.line));
   assert.ok(clears.length >= 1, "the watchdog cleared the exact system/enclosure/bay");
   await waitFor(() => !pidAlive(watchdogPid), () => "the watchdog did not exit after the owner died and the ledger emptied", 10_000);
   assert.deepEqual(JSON.parse(fs.readFileSync(run.ledger, "utf8")).armed, []);
@@ -480,6 +499,10 @@ test("#1131 a sweep cannot retire a bay while its browser request can still arri
   await installRoutes({ route: async (_, fn) => { handler = fn; } }, { guard, origins: { ui: ORIGIN }, ledger, stats });
   let lit = false;
   let forwards = 0;
+  const forwarded = [];
+  const issued = [];
+  const cleanupBodies = [];
+  const bootEpoch = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
   const send = (action, reply) => handler({
     request: () => ({ method: () => "POST", url: () => ORIGIN + bay, postData: () => JSON.stringify({ action }),
       headers: () => ({}) }),
@@ -487,37 +510,74 @@ test("#1131 a sweep cannot retire a bay while its browser request can still arri
     fetch: async (options) => {
       assert.equal(options.maxRedirects, 0);
       assert.equal(options.maxRetries, 0);
+      const payload = JSON.parse(options.postData);
+      if (payload.action === "ISSUE") {
+        issued.push(payload);
+        return {
+          ok: () => true,
+          dispose: async () => {},
+          json: async () => ({
+            ok: true,
+            lease_issued: true,
+            slot: 5,
+            requested_active: false,
+            lease_generation: payload.lease_generation,
+            lease_boot_epoch: bootEpoch,
+          }),
+        };
+      }
+      forwarded.push({ action, options });
       forwards++;
       return reply;
     },
   });
-  const ack = (active) => ({ ok: () => true, dispose: async () => {}, json: async () => ({ ok: true, slot: 5, requested_active: active }) });
+  const ack = (active, generation) => ({ ok: () => true, dispose: async () => {}, json: async () => ({
+    ok: true, slot: 5, requested_active: active, lease_generation: generation, lease_boot_epoch: bootEpoch,
+  }) });
   let reads = 0;
   const sweep = (onRead = () => {}) => sweepLedger(ledger, { settleMs: 10, fetchImpl: async (_, opts) => {
-    if (opts.method === "POST") lit = false;
-    else { reads++; onRead(); }
-    return { ok: true, json: async () => ({ identify_active: lit, slots: [{ slot: 5, identify_active: lit }] }) };
+    let leaseGeneration;
+    if (opts.method === "POST") {
+      const payload = JSON.parse(opts.body);
+      cleanupBodies.push(payload);
+      leaseGeneration = payload.lease_generation;
+      lit = false;
+    } else { reads++; onRead(); }
+    return { ok: true, json: async () => ({ identify_active: lit, lease_generation: leaseGeneration, slots: [{ slot: 5, identify_active: lit }] }) };
   } });
   const identify = Promise.withResolvers();
   const pending = send("IDENTIFY", identify.promise);
+  await waitFor(() => forwards === 1, () => "IDENTIFY was not forwarded after lease issue");
+  assert.equal(issued.length, 1);
   assert.equal(forwards, 1);
+  const generation = ledger.entries()[0].generation;
+  assert.match(generation, /^[0-9a-f-]{36}$/);
+  assert.equal(issued[0].lease_generation, generation, "ISSUE carries the durable generation");
+  const identifyBody = JSON.parse(forwarded[0].options.postData);
+  assert.equal(identifyBody.lease_generation, generation);
+  assert.equal(identifyBody.lease_boot_epoch, bootEpoch);
   const interrupted = await sweep();
+  assert.equal(cleanupBodies[0].lease_generation, generation);
+  assert.equal(cleanupBodies[0].lease_boot_epoch, bootEpoch);
   assert.equal(interrupted.ok, false, "off before the IDENTIFY reply is not cleanup");
   assert.equal(interrupted.remaining, 1);
-  await send("CLEAR", Promise.resolve(ack(false)));
+  await send("CLEAR", Promise.resolve(ack(false, generation)));
   assert.equal(forwards, 1, "do not forward another request ahead of the outstanding one");
   assert.match(stats.routeErrors.join(), /pending/);
   lit = true; // The admitted IDENTIFY finally took effect after the out-of-band CLEAR.
-  identify.resolve(ack(true));
+  identify.resolve(ack(true, generation));
   await pending;
 
   const clear = Promise.withResolvers();
   let reordered;
   const stale = await sweep(() => { reordered ??= send("CLEAR", clear.promise); });
   assert.equal(forwards, 2);
+  const clearBody = JSON.parse(forwarded[1].options.postData);
+  assert.equal(clearBody.lease_generation, generation, "CLEAR stays bound to the IDENTIFY lease generation");
+  assert.equal(clearBody.lease_boot_epoch, bootEpoch, "CLEAR stays bound to the issuing application boot");
   assert.equal(stale.ok, false, "an earlier sweep cannot remove a newer pending CLEAR");
   assert.equal(stale.remaining, 1);
-  clear.resolve(ack(false));
+  clear.resolve(ack(false, generation));
   await reordered;
   reads = 0;
   const relit = await sweep(() => { if (reads === 2) lit = true; });
@@ -535,9 +595,57 @@ test("#1131 a sweep cannot retire a bay while its browser request can still arri
   assert.equal(readTimes.length, 2);
   assert.ok(readTimes[1] - readTimes[0] >= 9_000_000n, "wait for the settle interval before final readback");
 
-  await send("IDENTIFY", Promise.resolve(ack(false)));
+  await send("IDENTIFY", Promise.resolve(ack(false, "00000000-0000-4000-8000-000000000000")));
   assert.match(stats.routeErrors.at(-1), /not acknowledged/);
   assert.equal((await sweep()).remaining, 1, "a mismatched acknowledgement cannot release a lease");
+});
+
+test("#1583 an application refusal permits settled cleanup, not a successful action", async (t) => {
+  const { LedLedger, sweepLedger } = req("qa/ui-crawl/ledger");
+  const { installRoutes } = req("qa/ui-crawl/transport");
+  for (const [status, notSent] of [[409, true], [503, true], [503, false], [504, false]]) {
+    const dir = tmpDir("refused");
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const ledger = new LedLedger(path.join(dir, "ledger"));
+    ledger.watchdogAlive = () => true;
+    ledger.supervisor = { alive: () => true };
+    const guard = newGuard();
+    const bay = "/api/slots/5/led";
+    guard.openWrites("led", [{ method: "POST", path: bay, body_json: { action: "IDENTIFY" } }]);
+    const stats = { writes: [], routeErrors: [], blocked: [] };
+    let send;
+    let stopped = 0;
+    await installRoutes({ route: async (_, fn) => { send = fn; } }, { guard, origins: { ui: ORIGIN }, ledger, stats, onLedError: () => stopped++ });
+    await send({ request: () => ({ method: () => "POST", url: () => ORIGIN + bay, postData: () => '{"action":"IDENTIFY"}' }),
+      fetch: async () => ({ ok: () => false, status: () => status, headers: () => notSent ? { "x-led-dispatch": "not-started" } : {}, dispose: async () => {} }),
+      abort: async () => {}, fulfill: async () => {} });
+    assert.equal(stats.routeErrors.length, 1);
+    assert.equal(stopped, 1, "the failed press stops the crawl before another state");
+    let reads = 0;
+    const options = { settleMs: 1, fetchImpl: async (_, opts) => {
+      if (opts.method === "POST") {
+        const payload = JSON.parse(opts.body);
+        return Response.json({ identify_active: false, lease_generation: payload.lease_generation });
+      }
+      reads++;
+      return Response.json({ slots: [{ slot: 5, identify_active: false }] });
+    } };
+    const id = ledger.entries()[0].requestId;
+    const { parseArgs } = req("scripts/ui_crawl");
+    const args = ["--out", dir, "--led-ledger", ledger.file, "--quiesced-led-request", id];
+    assert.throws(() => parseArgs(args), /requires --led-sweep/);
+    assert.equal(parseArgs([...args, "--led-sweep"]).quiescedRequest, id);
+    assert.equal((await sweepLedger(ledger, options)).ok, notSent, `HTTP ${status}, not-started=${notSent}`);
+    if (notSent) assert.equal(reads, 2);
+    else {
+      assert.equal((await sweepLedger(ledger, { ...options, quiescedRequest: id })).ok, false, "owner still alive");
+      ledger.update({ requestId: id }, { ownerPid: 2147483647 });
+      assert.equal((await sweepLedger(ledger, { ...options, quiescedRequest: "different-generation" })).ok, false);
+      reads = 0;
+      assert.equal((await sweepLedger(ledger, { ...options, quiescedRequest: id })).ok, true, "operator confirmed quiescence of this generation");
+      assert.equal(reads, 2);
+    }
+  }
 });
 
 test("#1117 the startup sweep also clears an expired lease left by a dead owner", async () => {

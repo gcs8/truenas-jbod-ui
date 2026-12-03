@@ -67,11 +67,77 @@ function cacheable(method, url) {
   return method === "POST" && /\/smart-batch$|^\/api\/history\/scopes\/bundle$/.test(url.pathname);
 }
 
+// A transport error or a gateway response cannot speak for a pending press.
+// Any status with the application's pre-dispatch header is known not to have
+// acted; every other failure remains completion-unknown.
+function ledDispatchNotStarted(response) {
+  return String(response.headers()["x-led-dispatch"] || "").toLowerCase() === "not-started";
+}
+
+function recordLedRefusal(ledger, lease, response) {
+  const status = response.status();
+  const refused = ledDispatchNotStarted(response);
+  ledger.update({ requestId: lease.requestId }, { responseStatus: status, pending: !refused });
+  return { status, refused };
+}
+
+async function issueLedLease(route, ledger, lease) {
+  const response = await route.fetch({
+    maxRedirects: 0,
+    maxRetries: 0,
+    timeout: 60_000,
+    postData: JSON.stringify({ action: "ISSUE", lease_generation: lease.generation }),
+  });
+  try {
+    if (!response.ok()) {
+      const { status, refused } = recordLedRefusal(ledger, lease, response);
+      throw new Error(`LED lease issue answered ${status}; ${refused ? "not dispatched" : "completion unknown"}; lease retained`);
+    }
+    const ack = await response.json();
+    if (ack?.ok !== true || ack.lease_issued !== true || String(ack.slot) !== lease.slot ||
+        ack.lease_generation !== lease.generation || typeof ack.lease_boot_epoch !== "string") {
+      throw new Error("LED lease issue not acknowledged for its generation; lease retained");
+    }
+    ledger.update({ requestId: lease.requestId }, { leaseBootEpoch: ack.lease_boot_epoch });
+    return ack.lease_boot_epoch;
+  } finally {
+    await response.dispose();
+  }
+}
+
+async function forwardLed(route, ledger, lease, body) {
+  let bootEpoch = lease.leaseBootEpoch;
+  if (lease.action === "IDENTIFY") bootEpoch = await issueLedLease(route, ledger, lease);
+  const forwarded = JSON.stringify({
+    ...JSON.parse(body),
+    lease_generation: lease.generation,
+    ...(bootEpoch ? { lease_boot_epoch: bootEpoch } : {}),
+  });
+  const response = await route.fetch({ maxRedirects: 0, maxRetries: 0, timeout: 60_000, postData: forwarded });
+  try {
+    if (!response.ok()) {
+      const { status, refused } = recordLedRefusal(ledger, lease, response);
+      throw new Error(`LED request answered ${status}; ${refused ? "not dispatched" : "completion unknown"}; lease retained`);
+    }
+    const ack = await response.json();
+    if (ack?.ok !== true || String(ack.slot) !== lease.slot ||
+        ack.requested_active !== (lease.action === "IDENTIFY") ||
+        ack.lease_generation !== lease.generation ||
+        (lease.action === "IDENTIFY" && ack.lease_boot_epoch !== bootEpoch)) {
+      throw new Error("LED request not acknowledged for its lease generation; lease retained");
+    }
+    ledger.update({ requestId: lease.requestId }, { pending: false });
+    return await route.fulfill({ response });
+  } finally {
+    await response.dispose();
+  }
+}
+
 // origins: { ui: "http://host:port", history: ..., admin: ..., offline: ... }
 // `fixture` answers every admitted request (CI). `local` may answer a request
 // itself (live mode: downloaded offline copies) and returns false to let it
 // continue to the stack through the read cache.
-async function installRoutes(context, { guard, origins, fixture = null, local = null, cache = null, stats, ledger = null }) {
+async function installRoutes(context, { guard, origins, fixture = null, local = null, cache = null, stats, ledger = null, signal = null, onLedError = () => {} }) {
   const inflight = new Set();
   const serviceFor = (url) => Object.entries(origins).find(([, origin]) => origin && new URL(origin).origin === url.origin)?.[0] || null;
   await context.route("**/*", (route) => {
@@ -98,25 +164,23 @@ async function installRoutes(context, { guard, origins, fixture = null, local = 
       if (WRITE_CLASSES.has(verdict.cls)) {
         if (verdict.cls === "led" && !fixture) {
           if (!ledger) throw new Error("LED request without an LED ledger and watchdog is refused");
-          lease = ledger.arm(armedEntry(url.href, verdict.state), JSON.parse(body).action);
+          const action = JSON.parse(body).action;
+          if (signal?.aborted && action !== "CLEAR") throw new Error("crawl stopping; IDENTIFY refused");
+          lease = ledger.arm(armedEntry(url.href, verdict.state), action);
         }
         stats.writes.push(`${method} ${url.pathname}${url.search}`);
         if (cache) cache.clear();
       }
       if (lease) {
-        // Handoff to the browser is not an acknowledgement. Record the application's
-        // reply before the browser can send its next action. Never replay or redirect.
-        const response = await route.fetch({ maxRedirects: 0, maxRetries: 0, timeout: 60_000 });
         try {
-          const ack = response.ok() && await response.json();
-          if (ack?.ok !== true || String(ack.slot) !== lease.slot || ack.requested_active !== (lease.action === "IDENTIFY")) {
-            throw new Error("LED request not acknowledged; lease retained");
-          }
-          ledger.update({ requestId: lease.requestId }, { pending: false });
-          return await route.fulfill({ response });
-        } finally {
-          await response.dispose();
+          // ISSUE binds the generation to this application-process boot before
+          // IDENTIFY can act. CLEAR reuses the durable generation and boot epoch.
+          await forwardLed(route, ledger, lease, body);
+        } catch (error) {
+          onLedError();
+          throw error;
         }
+        return;
       }
       const info = { method, url, service: serviceFor(url), body: request.postData() };
       if (fixture) return fixture(route, info);
