@@ -333,6 +333,11 @@ BACKUP_7Z_INPUT_BYTES = Gauge(
     labelnames=("operation",),
     namespace=METRICS_NAMESPACE,
 )
+LED_RETIRED_GENERATION_FILTER_SATURATIONS_TOTAL = Counter(
+    "led_retired_generation_filter_saturations_total",
+    "Boot-local retired LED generation filters rotated after reaching a bounded saturation limit.",
+    namespace=METRICS_NAMESPACE,
+)
 
 
 def metrics_enabled() -> bool:
@@ -447,6 +452,11 @@ def install_metrics(app: FastAPI, *, service_name: str, version: str) -> None:
                         "http_request_complete",
                         extra=log_fields,
                     )
+
+
+def observe_led_retired_generation_filter_saturation() -> None:
+    if metrics_enabled():
+        LED_RETIRED_GENERATION_FILTER_SATURATIONS_TOTAL.inc()
 
 
 def observe_backup_operation(

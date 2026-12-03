@@ -21,7 +21,7 @@ import re
 import time
 from collections import Counter
 from contextvars import copy_context
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from types import ModuleType
 from typing import Any, Iterable
@@ -36,6 +36,9 @@ from app.services.core_expander_counters import (
     SMP_MAX_CALLS_PER_REFRESH,
     SMP_MAX_COMMANDS_PER_REFRESH,
     KeptCounterRead,
+    ReadKey,
+    SmpTarget,
+    keep_counter_sample,
     bound_kept_reads,
     build_phy_error_log_command,
     build_phy_error_log_commands,
@@ -340,7 +343,7 @@ class InventorySourceCollectionMixin:
       ``_smp_counter_last_read``, ``_smp_counter_reads``,
       ``_smp_counter_silent_probes``; and reset here by
       ``_reset_smp_counter_plan``: ``_smp_counter_capability_memo``,
-      ``_smp_counter_planned``, ``_smp_counter_queue``,
+      ``_smp_counter_planned``, ``_smp_counter_targets``, ``_smp_counter_queue``,
       ``_smp_counter_started_at``, ``_smp_counter_stopped``.
     """
 
@@ -1052,9 +1055,10 @@ class InventorySourceCollectionMixin:
         ``_smp_counter_stopped`` the expanders whose read ended early (reason,
         PHY).
         """
-        self._smp_counter_planned: dict[str, tuple[int, str]] = {}
-        self._smp_counter_queue: dict[tuple[int, str], list[str]] = {}
-        self._smp_counter_stopped: dict[tuple[int, str], tuple[str, int]] = {}
+        self._smp_counter_planned: dict[str, ReadKey] = {}
+        self._smp_counter_targets: dict[ReadKey, SmpTarget] = {}
+        self._smp_counter_queue: dict[ReadKey, list[str]] = {}
+        self._smp_counter_stopped: dict[ReadKey, tuple[str, int]] = {}
         self._smp_counter_capability_memo: dict[tuple[str, int, int], str | None] = {}
         self._smp_counter_started_at: float | None = None
 
@@ -1076,6 +1080,7 @@ class InventorySourceCollectionMixin:
         """
         planned = dict(getattr(self, "_smp_counter_planned", None) or {})
         stopped = dict(getattr(self, "_smp_counter_stopped", None) or {})
+        targets = self._smp_counter_targets
         self._reset_smp_counter_plan()
         if not planned:
             return
@@ -1083,7 +1088,7 @@ class InventorySourceCollectionMixin:
         by_key = {
             key: item for item in command_results if (key := smp_output_key(item.command)) in planned
         }
-        chunks: dict[tuple[int, str], list[str]] = {}
+        chunks: dict[ReadKey, list[str]] = {}
         for key, expander in planned.items():
             chunks.setdefault(expander, []).append(key)
         kept = dict(getattr(self, "_smp_counter_reads", None) or {})
@@ -1093,6 +1098,8 @@ class InventorySourceCollectionMixin:
                 continue
             device = span[0].split(":")[2]
             stop = stopped.get(expander)
+            target = targets[expander]
+            send_errors: set[int] = set()
             rows: dict[int, Any] = {}
             completed = False
             for key in keys:
@@ -1108,21 +1115,22 @@ class InventorySourceCollectionMixin:
                 if parsed is None or None in compact:
                     parsed = parse_chunk_output(key, None)
                     compact = [compact_counter_row(row) for row in parsed.rows]
+                send_errors.update(parsed.send_errors)
                 for row in compact:
                     rows.setdefault(row[0], row)
                 completed = True
             marker = (stop[0], stop[1], read_at) if stop else None
             previous = kept.get(expander)
             if completed:
-                kept[expander] = KeptCounterRead(device, read_at, tuple(rows[phy] for phy in sorted(rows)), marker)
-            elif previous is not None and previous.device == device:
-                kept[expander] = KeptCounterRead(previous.device, previous.read_at, previous.rows, marker)
+                kept[expander] = keep_counter_sample(target, previous, rows, send_errors, read_at, marker)
+            elif previous is not None and (previous.source_unit, previous.device, previous.num_phys) == (target.unit, device, target.num_phys):
+                kept[expander] = replace(previous, stopped=marker, unreported_candidates=frozenset())
             elif marker is not None:
-                kept[expander] = KeptCounterRead(device, None, (), marker)
+                kept[expander] = KeptCounterRead(device, None, (), marker, target.unit, target.num_phys)
         self._smp_counter_reads = bound_kept_reads(kept, getattr(self, "_smp_counter_last_read", None) or {})
 
-    def expander_counter_reads(self) -> dict[tuple[int, str], KeptCounterRead]:
-        """Kept readings by (unit, expander SAS address) for the fabric view."""
+    def expander_counter_reads(self) -> dict[ReadKey, KeptCounterRead]:
+        """Kept readings by proven expander identity or private HBA route for the fabric view."""
         return dict(getattr(self, "_smp_counter_reads", None) or {})
 
     def _record_smp_counter_capability(self, command_results: list[SSHCommandResult]) -> None:
@@ -1164,7 +1172,7 @@ class InventorySourceCollectionMixin:
         if self._smp_counter_capability == CAPABILITY_DENIED:
             self._smp_counter_checked_at = float("-inf")
 
-    def _smp_counter_read_commands(self, targets: list[Any], command_results: list[SSHCommandResult]) -> list[str]:
+    def _smp_counter_read_commands(self, targets: list[SmpTarget], command_results: list[SSHCommandResult]) -> list[str]:
         """Full reads for the expanders due this refresh (#1088 review).
 
         Each expander is read at most once per SMP_COUNTER_READ_INTERVAL_SECONDS,
@@ -1184,7 +1192,7 @@ class InventorySourceCollectionMixin:
         if {key for key in keys if not key.endswith(":00-00")}:
             return []
         now = self._smp_counter_clock()
-        current = {(target.unit, target.expander_sas_address) for target in targets}
+        current = {target.read_key for target in targets}
         # Expired read times still order the rotation (select_counter_reads
         # applies the interval); only departed expanders are dropped.
         last_read = {
@@ -1202,8 +1210,9 @@ class InventorySourceCollectionMixin:
         budget = SMP_MAX_CALLS_PER_REFRESH - sum(smp_output_calls(key) for key in keys)
         command_budget = SMP_MAX_COMMANDS_PER_REFRESH - len(keys)
         commands: list[str] = []
-        for target in select_counter_reads(targets, last_read, now, budget, command_budget):
-            expander = (target.unit, target.expander_sas_address)
+        for target in select_counter_reads(targets, last_read, now, budget, command_budget, reads=self._smp_counter_reads):
+            expander = target.read_key
+            self._smp_counter_targets[expander] = target
             last_read[expander] = now
             first, *rest = build_phy_error_log_commands(target)
             self._smp_counter_planned[smp_output_key(first)] = expander
@@ -1236,7 +1245,7 @@ class InventorySourceCollectionMixin:
         by_key = {
             key: item for item in command_results if (key := smp_output_key(item.command)) in planned
         }
-        last_sent: dict[tuple[int, str], str] = {}
+        last_sent: dict[ReadKey, str] = {}
         for key, expander in planned.items():
             last_sent[expander] = key
         commands: list[str] = []

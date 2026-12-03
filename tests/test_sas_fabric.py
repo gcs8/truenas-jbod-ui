@@ -6033,6 +6033,145 @@ class CoreExpanderCounterRateLimitTests(unittest.TestCase):
     def calls(self, commands):
         return sum(len(self.phys_in(command)) for command in commands)
 
+    def dual_outputs(self, *, peer_shelf=None, different_width=False):
+        shelf = f"{7001:016x}"
+        peer = SMP_EXPANDERS.split(f"2        {SMP_EXPANDER_B}")[0].replace("0001   0002", "0001   0016")
+        return self.outputs(**{
+            "mprutil -u 0 show enclosures": f"24 {shelf} 000a 0002 SES",
+            "mprutil -u 1 show enclosures": f"24 {peer_shelf or shelf} 000b 0010 SES",
+            "mprutil -u 1 show expanders": peer.replace("4        ", "5        ") if different_width else peer,
+            "mprutil -u 1 show devices": SMP_DEVICES.replace("0002 0", "0010 0").replace("0002 1", "0010 1"),
+        })
+
+    def test_dual_path_reads_once_and_shares_the_actual_source(self):
+        outputs = self.dual_outputs()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            service = self.service(temp_dir)
+            commands, results = self.refresh(service, self.base_results(outputs))
+            self.assertEqual(self.calls(commands), 1 + 4 + 2)  # permission probe plus two physical expanders
+            for data, reads in (({i.command: i.stdout for i in results}, None), (outputs, service.expander_counter_reads())):
+                fabric = self.fabric(data, "granted", reads=reads)
+                views = [n.raw["phy_error_counters"] for n in fabric.nodes if n.kind == "expander" and n.raw["sas_address"] == SMP_EXPANDER_A]
+                self.assertEqual(len(views), 2)
+                self.assertEqual([v["measured_phys"] for v in views], [4, 4])
+                self.assertEqual([v["device"] for v in views], ["pass10", "pass10"])
+                self.assertEqual(views[0]["rows"], views[1]["rows"])
+            self.assertEqual(self.refresh(service, self.base_results(outputs))[0], [])
+
+    def test_disk_address_collision_is_not_a_direct_smp_route(self):
+        from app.services.core_expander_counters import discover_smp_targets
+
+        # A's disk has B's address but it is not an SMP target. It routes to A.
+        outputs = self.dual_outputs()
+        key = "mprutil -u 0 show devices"
+        disk_address = next(line.split()[2] for line in outputs[key].splitlines() if line.startswith("00   10 "))
+        outputs[key] = outputs[key].replace(disk_address, SMP_EXPANDER_B)
+        targets = discover_smp_targets(outputs)
+        self.assertEqual({(t.unit, t.expander_sas_address): t.device for t in targets}, {
+            (0, SMP_EXPANDER_A): "pass10", (1, SMP_EXPANDER_A): "pass99", (0, SMP_EXPANDER_B): "pass30",
+        })
+
+    def test_absent_or_conflicting_enclosure_or_width_never_shares(self):
+        for change in ("missing", "different", "ambiguous", "width", "zero"):
+            outputs = self.dual_outputs(peer_shelf=f"{7002:016x}" if change == "different" else None, different_width=change == "width")
+            key = "mprutil -u 1 show enclosures"
+            if change == "missing":
+                del outputs[key]
+            elif change == "ambiguous":
+                outputs[key] += f"\n24 {7002:016x} 000c 0010 SES"
+            elif change == "zero":
+                for key in (key, "mprutil -u 0 show enclosures"):
+                    outputs[key] = outputs[key].replace(f"{7001:016x}", "0" * 16)
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as temp_dir:
+                service = self.service(temp_dir)
+                service._smp_counter_capability = "granted"
+                commands, _ = self.refresh(service, self.base_results(outputs))
+                self.assertEqual(self.calls(commands), 11 if change == "width" else 10)
+                # With only one route's output the other path cannot inherit it.
+                outputs[f"echo tnj-smp-phy-error-log:0:{SMP_EXPANDER_A}:pass10:00-00 ; ..."] = _smp_output(0, SMP_EXPANDER_A, "pass10", {0: _smp_frame(0)})
+                peer = next(n for n in self.fabric(outputs).nodes if n.kind == "expander" and n.raw["unit"] == 1)
+                self.assertEqual(peer.raw["phy_error_counters"]["rows"], [])
+
+    def test_departed_route_does_not_replay_old_rows_or_bypass_the_interval(self):
+        from app.services.core_expander_counters import SMP_COUNTER_READ_INTERVAL_SECONDS
+
+        outputs = self.dual_outputs()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            service = self.service(temp_dir)
+            service._smp_counter_capability = "granted"
+            now = [1.0]
+            service._smp_counter_clock = lambda: now[0]
+            self.refresh(service, self.base_results(outputs))
+            del outputs["mprutil -u 0 show devices"]
+            self.assertEqual(self.refresh(service, self.base_results(outputs))[0], [])
+            fabric = self.fabric(outputs, reads=service.expander_counter_reads())
+            for node in fabric.nodes:
+                if node.kind == "expander":
+                    self.assertEqual(node.raw["phy_error_counters"]["rows"], [])
+            now[0] += SMP_COUNTER_READ_INTERVAL_SECONDS
+            commands, _ = self.refresh(service, self.base_results(outputs))
+            self.assertEqual(self.calls(commands), 4)
+            self.assertIn("smpcmd pass99 ", commands[0])
+
+    def test_failed_route_uses_proven_peer_only_when_next_due(self):
+        from app.services.core_expander_counters import SMP_COUNTER_READ_INTERVAL_SECONDS
+
+        base = self.base_results(self.dual_outputs())
+        with tempfile.TemporaryDirectory() as temp_dir:
+            service = self.service(temp_dir)
+            service._smp_counter_capability = "granted"
+            now = [1.0]
+            service._smp_counter_clock = lambda: now[0]
+            answer = self.answer
+            def fail_first(command, refuse):
+                if "smpcmd pass10 " in command:
+                    return SSHCommandResult(command=command, ok=False, stderr="synthetic failure")
+                return answer(command, refuse)
+            with patch.object(self, "answer", side_effect=fail_first):
+                commands, _ = self.refresh(service, base)
+            self.assertEqual(self.calls(commands), 6)
+            self.assertEqual(self.refresh(service, base)[0], [])
+            now[0] += SMP_COUNTER_READ_INTERVAL_SECONDS
+            commands, _ = self.refresh(service, base)
+            self.assertEqual(self.calls(commands), 6)
+            self.assertTrue(any("smpcmd pass99 " in cmd for cmd in commands))
+            fabric = self.fabric(self.dual_outputs(), reads=service.expander_counter_reads())
+            views = [n.raw["phy_error_counters"] for n in fabric.nodes if n.kind == "expander" and n.raw["sas_address"] == SMP_EXPANDER_A]
+            self.assertEqual([(v["device"], v["measured_phys"]) for v in views], [("pass99", 4)] * 2)
+
+    def test_only_repeated_unattached_phy_send_errors_are_labelled_and_retried(self):
+        from app.services.core_expander_counters import SMP_COUNTER_READ_INTERVAL_SECONDS
+
+        outputs = self.outputs()
+        base = self.base_results(outputs)
+        now = [1.0]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            service = self.service(temp_dir)
+            service._smp_counter_clock = lambda: now[0]
+            service._smp_counter_capability = "granted"
+            answer = self.answer
+            for interval in range(3):
+                def mixed(command, refuse):
+                    if "smpcmd pass10 " not in command or interval == 2:
+                        return answer(command, refuse)
+                    payload = {0: _smp_frame(0), 1: "camcontrol: error sending command\n",  # attached
+                               2: "camcontrol: error sending command\n", 3: "other error\n"}
+                    return SSHCommandResult(command=command, ok=True, stdout=_smp_output(0, SMP_EXPANDER_A, "pass10", payload))
+                with patch.object(self, "answer", side_effect=mixed):
+                    commands, _ = self.refresh(service, base)
+                self.assertEqual(self.calls(commands), 6)
+                fabric = self.fabric(outputs, "granted", reads=service.expander_counter_reads())
+                node = self.expander(fabric, SMP_EXPANDER_A)
+                counters = node.raw["phy_error_counters"]
+                self.assertEqual(counters["unknown_phys"], (3, 2, 0)[interval])
+                self.assertEqual(counters.get("not_reported_phys", 0), int(interval == 1))
+                if interval == 1:
+                    self.assertIn("1 not reported by the expander", node.metrics["phy_error_counters"])
+                    row = counters["rows"][2]
+                    self.assertEqual(row["counter_state"], "not_reported")
+                    self.assertIsNone(row["invalid_dword_count"])
+                now[0] += SMP_COUNTER_READ_INTERVAL_SECONDS
+
     def test_forced_refreshes_in_a_loop_stay_under_the_call_ceiling_and_the_read_interval(self):
         import app.services.core_expander_counters as counters
 

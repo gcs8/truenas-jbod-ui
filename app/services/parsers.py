@@ -13,6 +13,7 @@ from app.config import normalize_text  # noqa: F401 - re-exported for parser cal
 from app.config import normalize_value_text  # noqa: F401 - kept importable from parsers
 from app.services.core_expander_counters import smp_output_key
 from app.services.ses_merge_index import ShelfIdentityIndex
+from app.services.placement_index import AMBIGUOUS, UNIQUE, PlacementIndex
 from app.services.ses_presence import (
     DescriptorPresence, Presence, SOURCE_STRENGTH as SES_EVIDENCE_SOURCE_STRENGTH, reduce_presence,
 )
@@ -3331,8 +3332,46 @@ def extract_enclosure_slot_candidates(
     return {slot: payload for slot, (_, payload) in scored.items()}, selected_meta
 
 
+class _ZpoolMemberClaims:
+    def __init__(self) -> None:
+        self._claims: PlacementIndex[None] = PlacementIndex()
+        self._members: dict[str, ZpoolMember] = {}
+
+    @staticmethod
+    def _display_order(member: ZpoolMember) -> tuple[bool, bool, str]:
+        # One row can be displayed. Prefer the spare inventory, then its
+        # INUSE report; use the pool name to break a shared spare tie.
+        return member.vdev_class != "spare", member.health != "INUSE", member.pool_name
+
+    def add(self, member: ZpoolMember, disk: str | None, *aliases: str | None) -> None:
+        leaf = member.raw_name.removeprefix("/dev/")
+        # A replacing vdev can list da3/old beside the new da3. Neither a
+        # derived alias nor an API disk field identifies today's da3 as old.
+        if leaf.endswith("/old"):
+            keys = {leaf.lower()}
+        else:
+            keys = {key for alias in aliases for key in normalize_lookup_keys(alias)}
+        # A spare may belong to multiple pools. Without API disk identity,
+        # a path is evidence local to the reporting pool, not a shared disk.
+        owner = disk.removeprefix("/dev/") if disk else (member.pool_name, leaf)
+        for key in keys:
+            self._claims.add("disk", key, owner, None)
+            if member.vdev_class != "spare":
+                self._claims.add("nonspare_pool", key, member.pool_name, None)
+            previous = self._members.get(key)
+            if previous is None or self._display_order(member) <= self._display_order(previous):
+                self._members[key] = member
+
+    def unique(self) -> dict[str, ZpoolMember]:
+        return {
+            key: member for key, member in self._members.items()
+            if self._claims.resolve("disk", (key,)).state == UNIQUE
+            and self._claims.resolve("nonspare_pool", (key,)).state != AMBIGUOUS
+        }
+
+
 def parse_zpool_status(output: str) -> dict[str, ZpoolMember]:
-    members: dict[str, ZpoolMember] = {}
+    members = _ZpoolMemberClaims()
     current_pool: str | None = None
     current_class = "data"
     in_config = False
@@ -3414,10 +3453,9 @@ def parse_zpool_status(output: str) -> dict[str, ZpoolMember]:
             raw_name=name,
             raw_path=name if name.startswith("/dev/") else None,
         )
-        for key in normalize_lookup_keys(name):
-            members[key] = member
+        members.add(member, name, name)
 
-    return members
+    return members.unique()
 
 
 def parse_zpool_pool_states(output: str) -> dict[str, str]:
@@ -3451,7 +3489,7 @@ def parse_pool_query_topology(pools: list[dict[str, Any]]) -> dict[str, ZpoolMem
     and calibration much more informative on systems where `enclosure.query` is empty.
     """
 
-    members: dict[str, ZpoolMember] = {}
+    members = _ZpoolMemberClaims()
     class_names = {
         "data": "data",
         "cache": "cache",
@@ -3494,9 +3532,8 @@ def parse_pool_query_topology(pools: list[dict[str, Any]]) -> dict[str, ZpoolMem
                 raw_name=str(path or device or disk or guid or ""),
                 raw_path=path,
             )
-            for candidate in (path, device, disk, str(guid) if guid is not None else None):
-                for key in normalize_lookup_keys(candidate):
-                    members[key] = member
+            guid_key = str(guid) if guid is not None else None
+            members.add(member, disk, path, device, disk, guid_key)
             return
 
         for child in children:
@@ -3532,7 +3569,7 @@ def parse_pool_query_topology(pools: list[dict[str, Any]]) -> dict[str, ZpoolMem
                     if is_composite:
                         composite_vdev_index += 1
 
-    return members
+    return members.unique()
 
 
 def parse_smart_test_results(results: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
