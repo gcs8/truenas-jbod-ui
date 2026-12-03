@@ -475,6 +475,41 @@ class ServiceAccountBootstrapServiceTests(unittest.TestCase):
             self.assertNotIn(write, read_only)
             self.assertIn(write, opted_in)
 
+    def test_requested_write_variants_are_removed_on_every_platform(self) -> None:
+        write_variants = [
+            "sudo -n /usr/bin/midclt call disk.multipath_sync",
+            "sudo -n /usr/local/bin/midclt call disk.sync_all",
+            "sudo -n /usr/bin/sg_ses --dev-slot-num 3 --set ident /dev/sg2",
+            "sudo -n /usr/bin/sg_ses --index=3 --set=locate /dev/sg2",
+            "sudo -n /usr/bin/sg_ses --index 3 --clear locate /dev/sg2",
+            "sudo -n /usr/sbin/sesutil locate /dev/ses0 3 on",
+            "sudo -n /usr/sbin/sesutil fault /dev/ses0 3 on",
+        ]
+        normalized_variants = {
+            ServiceAccountBootstrapService._normalize_requested_sudo_command(command)
+            for command in write_variants
+        }
+        self.assertNotIn(None, normalized_variants)
+
+        for platform in ("core", "scale", "linux", "quantastor"):
+            with self.subTest(platform=platform):
+                read_only = ServiceAccountBootstrapService._resolve_sudo_commands(
+                    platform,
+                    write_variants,
+                )
+                opted_in = ServiceAccountBootstrapService._resolve_sudo_commands(
+                    platform,
+                    write_variants,
+                    allow_write_commands=True,
+                )
+                for command in normalized_variants:
+                    self.assertNotIn(command, read_only)
+                    if command not in account_bootstrap.WRITE_SUDO_COMMANDS_BY_PLATFORM[platform]:
+                        self.assertNotIn(command, opted_in)
+                for canonical_write in account_bootstrap.WRITE_SUDO_COMMANDS_BY_PLATFORM[platform]:
+                    self.assertNotIn(canonical_write, read_only)
+                    self.assertIn(canonical_write, opted_in)
+
     def test_sudoers_rendering_has_no_write_grants_until_opted_in(self) -> None:
         read_only = ServiceAccountBootstrapService._build_sudoers_content("jbodmap", "scale")
         opted_in = ServiceAccountBootstrapService._build_sudoers_content(
