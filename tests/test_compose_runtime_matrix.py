@@ -48,6 +48,46 @@ class ComposeRuntimeMatrixContractTests(unittest.TestCase):
         self.assertEqual(run.call_args.kwargs, {"check": True, "env": environment,
                                               "capture_output": True, "text": True, "timeout": 300})
 
+    def test_diagnostics_attempt_both_commands_and_account_for_failures(self) -> None:
+        module = self.load_matrix_module()
+        prefix = ("docker", "compose", "-p", "synthetic")
+        commands = [(*prefix, "ps", "--all"), (*prefix, "logs", "--no-color", "--timestamps", "--tail", "200")]
+        with (patch.object(module.subprocess, "run", side_effect=[
+                module.subprocess.TimeoutExpired("sensitive command", 30), Mock(returncode=3)]) as run,
+              self.assertRaises(RuntimeError) as raised):
+            module._safe_diagnostics(prefix)
+        self.assertEqual([tuple(c.args[0]) for c in run.call_args_list], commands)
+        self.assertEqual([c.kwargs.get("timeout") for c in run.call_args_list], [30, 30])
+        self.assertIn("ps", str(raised.exception))
+        self.assertIn("deadline", str(raised.exception))
+        self.assertIn("logs", str(raised.exception))
+        self.assertIn("3", str(raised.exception))
+        self.assertNotIn("sensitive", str(raised.exception))
+
+    def test_down_and_root_cleanup_have_deadlines_and_retain_recovery_on_timeout(self) -> None:
+        module = self.load_matrix_module()
+        prefix = ("docker", "compose", "-p", "synthetic")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "variant"
+            root.mkdir()
+            for hung in ("down", "rm"):
+                calls = []
+                def transport(command, **kwargs):
+                    calls.append((tuple(command), kwargs.get("timeout")))
+                    if hung in command:
+                        raise module.subprocess.TimeoutExpired("sensitive command", 90)
+                    return Mock(returncode=0)
+                with (self.subTest(hung=hung), patch.object(module.subprocess, "run", side_effect=transport),
+                      patch.object(module, "_assert_compose_resources_removed") as readback,
+                      self.assertRaisesRegex(RuntimeError, "deadline")):
+                    module._cleanup_variant(prefix, root)
+                readback.assert_called_once_with("synthetic")
+                expected: list[tuple[tuple[str, ...], int]] = [((*prefix, "down", "--volumes", "--remove-orphans"), 90)]
+                if hung == "rm":
+                    expected.append((("sudo", "rm", "-rf", str(root)), 90))
+                self.assertEqual(calls, expected)
+                self.assertTrue(root.is_dir())
+
     def test_matrix_covers_every_supported_sidecar_combination(self) -> None:
         module = self.load_matrix_module()
 
@@ -842,7 +882,7 @@ sys.argv = sys.argv[:3]
         ):
             module._cleanup_variant(prefix, Path("/private/scratch/missing-variant"))
         self.assertEqual(
-            run.call_args_list[0].args[0],
+            tuple(run.call_args_list[0].args[0]),
             (*prefix, "down", "--volumes", "--remove-orphans"),
         )
 

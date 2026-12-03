@@ -347,6 +347,23 @@ class ComposeRuntimeReadinessContractTests(unittest.TestCase):
         self.matrix = load_file("matrix_readiness_contract", SCRIPT)
         self.ports = self.matrix.Ports(19080, 19081, 19082)
 
+    def test_producer_readiness_backs_off_after_each_reply_mismatch(self):
+        producer = load_file("fixture_source", ROOT / "tests/fixtures/compose-runtime-source.py")
+        replies = [{"msg": "connected", "session": "compose-runtime"},
+                   {"msg": "result", "id": "auth", "result": True},
+                   {"msg": "result", "id": "enclosures", "result": producer.RESPONSES["enclosure.query"]}]
+        for index in range(len(replies)):
+            connection = Mock()
+            connection.recv.side_effect = [json.dumps(reply) for reply in [*replies[:index], {}, *replies]]
+            events = []
+            def connect(*args, **kwargs):
+                events.append("connect")
+                return contextlib.nullcontext(connection)
+            with (self.subTest(index=index), patch.object(producer, "connect", side_effect=connect),
+                  patch.object(producer.time, "sleep", side_effect=events.append)):
+                producer.check(19443)
+                self.assertEqual(events, ["connect", 0.1, "connect"])
+
     def test_changed_default_system_refuses_before_any_mapping_write(self):
         inventory = {"selected_system_id": "another-system", "selected_enclosure_id": None,
                      "slots": [{"slot": 0, "mapping_revision": "a" * 64}]}

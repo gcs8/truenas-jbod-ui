@@ -48,25 +48,30 @@ def handle(connection):
         connection.send(json.dumps(response))
 
 
+def _ready(connection):
+    connection.send(json.dumps({"msg": "connect", "version": "1", "support": ["1"]}))
+    if json.loads(connection.recv(timeout=1)) != {"msg": "connected", "session": "compose-runtime"}:
+        return False
+    connection.send(json.dumps({"msg": "method", "id": "auth", "method": "auth.login_with_api_key",
+                                "params": ["synthetic-compose-source-key"]}))
+    if json.loads(connection.recv(timeout=1)) != {"msg": "result", "id": "auth", "result": True}:
+        return False
+    connection.send(json.dumps({"msg": "method", "id": "enclosures", "method": "enclosure.query"}))
+    return json.loads(connection.recv(timeout=1)) == {
+        "msg": "result", "id": "enclosures", "result": RESPONSES["enclosure.query"],
+    }
+
+
 def check(port):
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
         try:
             with connect(f"ws://127.0.0.1:{port}/websocket", open_timeout=1, close_timeout=1) as connection:
-                connection.send(json.dumps({"msg": "connect", "version": "1", "support": ["1"]}))
-                if json.loads(connection.recv(timeout=1)) != {"msg": "connected", "session": "compose-runtime"}:
-                    continue
-                connection.send(json.dumps({"msg": "method", "id": "auth", "method": "auth.login_with_api_key",
-                                            "params": ["synthetic-compose-source-key"]}))
-                if json.loads(connection.recv(timeout=1)) != {"msg": "result", "id": "auth", "result": True}:
-                    continue
-                connection.send(json.dumps({"msg": "method", "id": "enclosures", "method": "enclosure.query"}))
-                if json.loads(connection.recv(timeout=1)) == {
-                    "msg": "result", "id": "enclosures", "result": RESPONSES["enclosure.query"],
-                }:
+                if _ready(connection):
                     return
-        except (OSError, TimeoutError):
-            time.sleep(0.1)
+        except OSError:
+            pass
+        time.sleep(0.1)
     raise RuntimeError("Synthetic mapping source did not become ready.")
 
 

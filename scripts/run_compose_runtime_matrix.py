@@ -51,6 +51,8 @@ MATRIX_CONTAINER_NAMES = {
 SYNTHETIC_BACKUP_PASSPHRASE = "synthetic-compose-matrix-backup-passphrase"
 SCHEDULER_WAIT_SECONDS = 90
 COMMAND_TIMEOUT_SECONDS = 300
+DIAGNOSTIC_TIMEOUT_SECONDS = 30
+CLEANUP_TIMEOUT_SECONDS = 90
 MAPPING_WAIT_SECONDS = 30
 SUCCESS_MARKER = (
     "compose_runtime_matrix=ok variants=8 ui_alias_cycles=5 "
@@ -268,20 +270,24 @@ def _run(
     command: Sequence[str],
     *,
     capture_output: bool = False,
+    check: bool = True,
+    timeout: int | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    if timeout is None:
+        timeout = COMMAND_TIMEOUT_SECONDS
     try:
         return subprocess.run(
             list(command),
-            check=True,
+            check=check,
             env=_child_environment(),
             capture_output=capture_output,
             text=True,
-            timeout=COMMAND_TIMEOUT_SECONDS,
+            timeout=timeout,
         )
     except subprocess.TimeoutExpired:
         # Commands and their output can contain local paths or credentials.
         raise RuntimeError(
-            f"Matrix command exceeded its {COMMAND_TIMEOUT_SECONDS}-second deadline."
+            f"Matrix command exceeded its {timeout}-second deadline."
         ) from None
 
 
@@ -1357,12 +1363,19 @@ def _verify_admin_initial_setup(root: Path, prefix: Sequence[str], ports: Ports)
 
 
 def _safe_diagnostics(prefix: Sequence[str]) -> None:
-    subprocess.run((*prefix, "ps", "--all"), check=False, env=_child_environment())
-    subprocess.run(
-        (*prefix, "logs", "--no-color", "--timestamps", "--tail", "200"),
-        check=False,
-        env=_child_environment(),
-    )
+    failures = []
+    for args in (("ps", "--all"), ("logs", "--no-color", "--timestamps", "--tail", "200")):
+        try:
+            result = _run((*prefix, *args), check=False, timeout=DIAGNOSTIC_TIMEOUT_SECONDS)
+        except RuntimeError as exc:
+            failures.append(f"{args[0]}: {exc}")
+        except OSError:
+            failures.append(f"{args[0]}: could not start command")
+        else:
+            if result.returncode:
+                failures.append(f"{args[0]}: exit {result.returncode}")
+    if failures:
+        raise RuntimeError("; ".join(failures))
 
 
 def _assert_compose_resources_removed(project: str) -> None:
@@ -1418,11 +1431,7 @@ def _cleanup_after_run(step: Callable[[], None], description: str) -> bool:
 def _remove_runtime_root(runtime_root: Path, *, require_empty: bool = False) -> None:
     if require_empty and runtime_root.exists() and next(runtime_root.iterdir(), None) is not None:
         raise RuntimeError(f"Compose matrix recovery configuration retained at {runtime_root}")
-    cleanup = subprocess.run(
-        ("sudo", "rm", "-rf", str(runtime_root)),
-        check=False,
-        env=_child_environment(),
-    )
+    cleanup = _run(("sudo", "rm", "-rf", str(runtime_root)), check=False, timeout=CLEANUP_TIMEOUT_SECONDS)
     if cleanup.returncode != 0 or runtime_root.exists():
         raise RuntimeError("Compose matrix runtime-root cleanup failed.")
 
@@ -1430,8 +1439,8 @@ def _remove_runtime_root(runtime_root: Path, *, require_empty: bool = False) -> 
 def _cleanup_variant(prefix: Sequence[str], root: Path) -> None:
     down_error: BaseException | None = None
     try:
-        result = subprocess.run((*prefix, "down", "--volumes", "--remove-orphans"),
-                                check=False, env=_child_environment())
+        result = _run((*prefix, "down", "--volumes", "--remove-orphans"),
+                      check=False, timeout=CLEANUP_TIMEOUT_SECONDS)
         if result.returncode != 0:
             raise RuntimeError("Compose matrix variant cleanup failed.")
     except BaseException as error:
