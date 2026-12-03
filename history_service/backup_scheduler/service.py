@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import contextlib
 import copy
-import ctypes
 import errno
 import fcntl
 import hashlib
@@ -88,6 +87,7 @@ from history_service.backup_archive.transport import (
     open_target,
     transport_encrypted,
 )
+from history_service.rename_noreplace import rename_noreplace_in as _rename_noreplace_in
 from history_service.scheduled_backup import ScheduledBackupRunner
 
 logger = logging.getLogger(__name__)
@@ -1960,7 +1960,6 @@ def _remove_stale_keeper_scratch(state_dir: Path) -> None:
 _DIRECTORY_OPEN_FLAGS = (
     os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 )
-_RENAME_NOREPLACE = 1
 _STATE_FOLDER_REFUSED = (
     "Backup fetch refused: the scheduler state folder is not a private directory of the scheduler account "
     "(a real directory, not a link, owned by it and not writable by others)."
@@ -2059,26 +2058,6 @@ def _make_fetch_workspace(root: int) -> tuple[str, int]:
             raise
         return name, held
     raise FileExistsError(errno.EEXIST, "No unused fetch workspace name was found.")
-
-
-def _rename_noreplace_in(root: int, source: str, target: str) -> None:
-    """Rename one entry inside ``root`` without replacing another name."""
-
-    libc = ctypes.CDLL(None, use_errno=True)
-    renameat2 = getattr(libc, "renameat2", None)
-    if renameat2 is None:
-        raise OSError(errno.ENOSYS, "renameat2 is unavailable")
-    renameat2.argtypes = [
-        ctypes.c_int,
-        ctypes.c_char_p,
-        ctypes.c_int,
-        ctypes.c_char_p,
-        ctypes.c_uint,
-    ]
-    renameat2.restype = ctypes.c_int
-    if renameat2(root, os.fsencode(source), root, os.fsencode(target), _RENAME_NOREPLACE) != 0:
-        error_number = ctypes.get_errno()
-        raise OSError(error_number, os.strerror(error_number), source, target)
 
 
 def _remove_fetch_workspace(root: int, name: str, descriptor: int) -> None:

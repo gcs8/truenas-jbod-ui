@@ -1344,7 +1344,9 @@ def recover_segmented_restore(
             reader.verify_catalog_segments()
         except ValueError as exc:
             raise ValueError("Segmented restore candidate generation integrity check failed.") from exc
-        remainder_report = restore_remainders.settle(sorted(retired_paths), artifacts, apply=apply)
+        remainder_report = restore_remainders.settle(
+            sorted(retired_paths), artifacts, transaction_id=journal["transaction_id"], apply=apply,
+        )
         if not apply:
             return {
                 **remainder_report,
@@ -1424,7 +1426,9 @@ def recover_segmented_restore(
                 "The configuration from before the interrupted restore is no longer "
                 "available, so recovery cannot return to it; every file was kept.",
             )
-    remainder_report = restore_remainders.settle(sorted(retired_paths), artifacts, apply=apply)
+    remainder_report = restore_remainders.settle(
+        sorted(retired_paths), artifacts, transaction_id=journal["transaction_id"], apply=apply,
+    )
     if not apply:
         return {
             **remainder_report,

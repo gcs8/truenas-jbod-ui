@@ -610,7 +610,13 @@ class InterruptedRestoreRecoveryTests(unittest.TestCase):
         dry = self._recover(target, apply=False)
         self.assertEqual(_tree_snapshot(target.root), before)
         self.assertCountEqual(dry.get("retired_remainders", []), [*reports, str(segments)])
-        first = self._recover(target)
+        first_code, first, _ = self._recover_with_command(target, apply=True)
+        with self.subTest(receipt="dry run"):
+            self.assertEqual(dry.get("would_reclaim"), sorted([hot.name, tls.name]))
+            self.assertNotIn("reclaimed", dry)
+        with self.subTest(receipt="apply"):
+            self.assertEqual(first.get("reclaimed"), sorted([hot.name, tls.name]))
+            self.assertNotIn("would_reclaim", first)
         self.assertCountEqual(first["retired_remainders"], dry["retired_remainders"])
         self.assertIn("manually", first["manual_step"])
         self.assertFalse(hot.exists())
@@ -629,8 +635,68 @@ class InterruptedRestoreRecoveryTests(unittest.TestCase):
         before = _tree_snapshot(target.root)
         code, retry, _ = self._recover_with_command(target, apply=True)
         self.assertEqual(code, INCOMPLETE_EXIT)
+        self.assertEqual(first_code, code, "the first apply must report the same hold as a fresh retry")
         self.assertCountEqual(retry["retired_remainders"], first["retired_remainders"])
         self.assertEqual(_tree_snapshot(target.root), before)
+
+    @unittest.skipUnless(hasattr(os, "fork"), "needs fork to model process loss")
+    def test_reclaim_resumes_after_last_child_unlink(self) -> None:
+        target = self._target()
+        self._crash_committed(target)
+        journal, _ = read_activation_journal(activation_pending_path(target.hot))
+        hot = self._parked_history(target, journal["transaction_id"])["hot"]
+        wrapper = hot.parent / ".segmented-restore-retired-legacy"
+        wrapper.mkdir(mode=0o700)
+        hot.rename(wrapper / hot.name)
+        original_unlink = os.unlink
+
+        def crash_after_unlink(name, *, dir_fd=None):
+            original_unlink(name, dir_fd=dir_fd)
+            if name == hot.name and dir_fd is not None:
+                os._exit(CRASH_EXIT)
+
+        pid = os.fork()
+        if pid == 0:
+            try:
+                with patch.object(os, "unlink", crash_after_unlink):
+                    self._recover(target)
+            finally:
+                os._exit(UNEXPECTED_EXIT)
+        _, status = os.waitpid(pid, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(status), CRASH_EXIT)
+        [empty] = map(Path, self._remainders(target))
+        self.assertEqual(list(empty.iterdir()), [])
+        dry = self._recover(target, apply=False)
+        self.assertEqual(dry.get("retired_remainders", []), [])
+        self.assertEqual(dry["would_reclaim"], [empty.name])
+        self.assertTrue(empty.is_dir())
+        self.assertIn(journal["transaction_id"], empty.name)
+
+        # The retry must not use the name as authority over any contents.
+        unexpected = empty / "keep"
+        unexpected.write_bytes(b"unrecorded")
+        self.assertEqual(self._recover(target, apply=False)["retired_remainders"], [str(empty)])
+        unexpected.unlink()
+        empty.chmod(0o755)
+        self.assertEqual(self._recover(target, apply=False)["retired_remainders"], [str(empty)])
+        empty.chmod(0o700)
+        # Neither the correct name on a different directory nor the correct
+        # inode under another transaction's name proves this empty wrapper.
+        parked = empty.rename(empty.with_name("unrelated"))
+        empty.mkdir(mode=0o700)
+        self.assertEqual(self._recover(target, apply=False)["retired_remainders"], [str(empty)])
+        empty.rmdir()
+        empty.symlink_to(parked, target_is_directory=True)
+        self.assertEqual(self._recover(target, apply=False)["retired_remainders"], [str(empty)])
+        empty.unlink()
+        wrong = parked.rename(empty.with_name(empty.name.replace(journal["transaction_id"], "other")))
+        self.assertEqual(self._recover(target, apply=False)["retired_remainders"], [str(wrong)])
+        wrong.rename(empty)
+        code, result, stderr = self._recover_with_command(target, apply=True)
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(result["reclaimed"], [empty.name])
+        self.assertEqual(self._remainders(target), [])
+        self.assertEqual(self._assert_one_generation(target, result, label="reclaim retry"), "candidate")
 
     @unittest.skipUnless(hasattr(os, "fork"), "needs fork to model process loss")
     def test_partial_retired_segment_tree_is_reclaimed(self) -> None:
