@@ -590,7 +590,6 @@
   "runtime_controls": [],
   "render_gaps": [
     {"key": "#export-estimate-retry", "reason": "Shown after the export estimate exhausts its busy retries; the crawl fixture returns an estimate."},
-    {"key": "[data-path-pill]", "reason": "Multipath member pills render only for a selected bay that has multipath members; the crawl fixtures have none yet. qa/ui-a11y-narrow-layout.spec.js renders them on a synthetic multipath bay and checks keyboard reveal (#1112)."},
     {"key": "#backup-import-file", "reason": "Hidden file input; its visible pick button #backup-import-pick-button is rendered and audited."},
     {"key": "#mapping-import-file", "reason": "Hidden file input; its visible button #import-mappings-button is rendered and audited."},
     {"key": "#setup-esxi-host-prep-file", "reason": "Hidden file input; its visible pick button #setup-esxi-host-prep-pick-button is rendered (admin.system-form.esxi)."},
@@ -610,7 +609,6 @@
     {"key": "#upgrade-notice-dismiss", "reason": "Shown only after a version upgrade; qa/upgrade-notice.spec.js renders and exercises it."},
     {"key": "[data-bundle-type]", "reason": "Backup/debug path pills come from the admin state's bundle path groups, which the synthetic admin bootstrap does not include."},
     {"key": "[data-path-key]", "reason": "Same as [data-bundle-type]."},
-    {"key": "[data-export-enclosure-id]", "reason": "Per-enclosure export choices appear only on systems with more than one enclosure; the fixture has one."},
     {"key": "[data-fabric-breadcrumb]", "reason": "Trace breadcrumbs need a multi-hop trace the public demo fabric does not have."},
     {"key": "[data-runtime-action]", "reason": "Container controls need the admin runtime API, which the synthetic fixture does not answer (and their actions are forbidden)."},
     {"key": "[data-runtime-behavior-key]", "reason": "Runtime behaviour editor needs the admin runtime API, which the synthetic fixture does not answer."},

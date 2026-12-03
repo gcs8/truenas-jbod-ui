@@ -306,7 +306,7 @@ class DeterministicPublicDemoContractTests(unittest.TestCase):
         payload = json.loads((ROOT / FIXTURE_PATH).read_text(encoding="utf-8"))
         payload["ambient_local_value"] = "must fail closed"
 
-        self.assertEqual(fixture.schema_version, 1)
+        self.assertEqual(fixture.schema_version, 2)
         self.assertEqual(fixture.provenance, "synthetic")
         with self.assertRaises(ValidationError):
             fixture_module.PublicDemoFixture.model_validate(payload)
@@ -326,7 +326,7 @@ class DeterministicPublicDemoContractTests(unittest.TestCase):
     def test_fixture_models_the_two_production_spares_as_one_synthetic_group(self) -> None:
         fixture_module = importlib.import_module("app.services.public_demo_fixture")
         fixture = fixture_module.load_public_demo_fixture(ROOT / FIXTURE_PATH)
-        spare_slots = [slot for slot in fixture.slots if slot.vdev_class == "spare"]
+        spare_slots = [slot for slot in fixture.scope().slots if slot.vdev_class == "spare"]
 
         self.assertEqual([slot.slot for slot in spare_slots], [42, 43])
         self.assertEqual(

@@ -72,7 +72,7 @@
   <section class="panel snapshot-banner">
     <div class="snapshot-banner-copy">
       <div class="snapshot-banner-badge">{% if snapshot_is_demo %}Demo data{% else %}Offline copy{% endif %}</div>
-      <h2 id="snapshot-banner-title">{{ snapshot_export_meta.scope_label or snapshot.selected_enclosure_label or "Enclosure" }} - captured <span id="snapshot-banner-captured">{{ snapshot_export_meta.generated_at or snapshot.last_updated }}</span></h2>
+      <h2 id="snapshot-banner-title">{% if demo_systems_json %}Offline system catalog{% else %}{{ snapshot_export_meta.scope_label or snapshot.selected_enclosure_label or "Enclosure" }}{% endif %} - captured <span id="snapshot-banner-captured">{{ snapshot_export_meta.generated_at or snapshot.last_updated }}</span></h2>
       <p class="subtle">
         {% if snapshot_is_demo %}Nothing here is live. Click bays, open history, try the heat map.{% else %}This is a saved copy, not live data. Live actions are off; search, bay details and history still work.{% endif %}
       </p>
@@ -80,8 +80,8 @@
     <div class="snapshot-banner-meta">
       <div class="summary-card compact">
         <span class="summary-label">Includes</span>
-        <span class="summary-value">{{ snapshot_bay_count }} bays{% if snapshot_export_meta.enclosure_count and snapshot_export_meta.enclosure_count > 1 %}, {{ snapshot_export_meta.enclosure_count }} enclosures{% endif %}{% if snapshot_export_meta.storage_view_count %}, {{ snapshot_export_meta.storage_view_count }} views{% endif %}</span>
-        <span class="summary-note">{{ snapshot_export_meta.system_label or "Selected system" }}</span>
+        <span class="summary-value">{% if demo_systems_json %}{{ snapshot.systems | length }} systems{% else %}{{ snapshot_bay_count }} bays{% if snapshot_export_meta.enclosure_count and snapshot_export_meta.enclosure_count > 1 %}, {{ snapshot_export_meta.enclosure_count }} enclosures{% endif %}{% if snapshot_export_meta.storage_view_count %}, {{ snapshot_export_meta.storage_view_count }} views{% endif %}{% endif %}</span>
+        <span class="summary-note">{% if demo_systems_json %}Choose a system above{% else %}{{ snapshot_export_meta.system_label or "Selected system" }}{% endif %}</span>
       </div>
       <div class="summary-card compact">
         <span class="summary-label">History window</span>
@@ -114,7 +114,7 @@
       </div>
       <div class="summary-card compact">
         <span class="summary-label">Contents</span>
-        <span class="summary-value">{{ snapshot_export_meta.metric_sample_count or 0 }} samples, {{ snapshot_export_meta.smart_summary_count or 0 }} SMART summaries, {{ snapshot_event_count }} event{% if snapshot_event_count != 1 %}s{% endif %}</span>
+        <span class="summary-value">{% if demo_systems_json %}Sample history and SMART details{% else %}{{ snapshot_export_meta.metric_sample_count or 0 }} samples, {{ snapshot_export_meta.smart_summary_count or 0 }} SMART summaries, {{ snapshot_event_count }} event{% if snapshot_event_count != 1 %}s{% endif %}{% endif %}</span>
         <span class="summary-note">{% if snapshot_export_meta.history_coverage_note %}{{ snapshot_export_meta.history_coverage_note }}{% elif snapshot_export_meta.downsampling_label and snapshot_export_meta.downsampling_label != "None" %}history thinned: {{ snapshot_export_meta.downsampling_label }}{% else %}full history detail{% endif %}</span>
       </div>
       </section>
@@ -710,6 +710,8 @@
   window.APP_BOOTSTRAP = {
     snapshot: {{ initial_snapshot_json | script_json_text }},
     storageViewsRuntime: {{ initial_storage_view_runtime_json | script_json_text }},
+{% if demo_systems_json %}    preloadedDemoSystems: {{ demo_systems_json | script_json_text }},
+{% endif %}
     layoutRows: {{ snapshot.layout_rows | tojson }},
     refreshIntervalSeconds: {{ snapshot.refresh_interval_seconds }},
     appVersion: {{ app_version | tojson }},

@@ -209,7 +209,7 @@ def inject_visible_build_identity(html: str, *, source_revision: str, build_id: 
         '      <div class="summary-card compact">\n'
         '        <span class="summary-label">Redaction</span>\n'
         '        <span class="summary-value">Synthetic IDs</span>\n'
-        '        <span class="summary-note">Made-up disks, serials and hosts. Nothing here comes from a real system.</span>\n'
+        '        <span class="summary-note">Disk models and capacities describe hardware. Identifiers and measurements are synthetic.</span>\n'
         "      </div>"
     )
     if html.count(marker) != 1:

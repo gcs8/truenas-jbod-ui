@@ -93,6 +93,9 @@
   const restoredHistoryIoChartMode = snapshotMode
     ? (bootstrap.initialHistoryIoChartMode === "average" ? "average" : "total")
     : normalizePersistedIoChartMode(persistedHistoryUi?.ioChartMode);
+  const demoSystems = snapshotMode && bootstrap.preloadedDemoSystems
+    ? new Map([[bootstrap.snapshot.selected_system_id, bootstrap], ...Object.entries(bootstrap.preloadedDemoSystems)])
+    : null;
   const preloadedHistoryBySlot = bootstrap.preloadedHistoryBySlot || {};
   const preloadedSmartSummariesBySlot = bootstrap.preloadedSmartSummariesBySlot || {};
   const preloadedSnapshotsByEnclosure = bootstrap.preloadedSnapshotsByEnclosure || {};
@@ -9817,6 +9820,7 @@
         kvRowIfMeaningful("Namespace NGUID", formatNamespaceNguidValue(smartEntry), true),
         kvRowIfMeaningful("Pool", storageViewSlot.pool_name),
         kvRowIfMeaningful("Vdev", storageViewSlot.vdev_name),
+        kvRowIfMeaningful("Class", storageViewSlot.vdev_class),
         kvRowIfMeaningful(
           state.snapshotMode ? "Health at capture" : "Health",
           formatSlotHealth(storageViewSlot.health),
@@ -11137,6 +11141,33 @@
     return ordered;
   }
 
+  function showOfflineSystem(id) {
+    const packet = demoSystems?.get(id);
+    if (!packet || state.selectedSystemId === id) return;
+    invalidateSmartRequests();
+    resetHeatmapHistoryCache();
+    resetSasFabricData();
+    state.sasFabric.open = false;
+    state.sasFabric.data = packet.preloadedSasFabric || null;
+    state.selectionEpoch = (state.selectionEpoch || 0) + 1;
+    state.selectedSlot = null;
+    state.hoveredSlot = null;
+    state.selectedStorageViewRuntimeId = "";
+    state.storageViewsRuntime = packet.storageViewsRuntime;
+    state.smartSummaries = {};
+    state.preloadedSnapshotsByEnclosure = packet.preloadedSnapshotsByEnclosure;
+    state.preloadedSmartSummariesBySlot = packet.preloadedSmartSummariesBySlot || {};
+    state.preloadedSnapshotSmartSummaries = packet.preloadedSnapshotSmartSummaries;
+    state.preloadedStorageViewSmartSummaries = packet.preloadedStorageViewSmartSummaries;
+    state.history.panelOpen = false;
+    state.history.panelRequestToken += 1;
+    state.history.slotCache = packet.preloadedHistoryBySlot;
+    state.history.counts = packet.preloadedHistorySummary.counts;
+    state.history.collector = packet.preloadedHistorySummary.collector;
+    applySnapshot(cloneJsonValue(packet.snapshot));
+    renderAll();
+  }
+
   function renderSelectors() {
     const systems = state.snapshot.systems || [];
     const enclosures = state.snapshot.enclosures || [];
@@ -11162,7 +11193,7 @@
       if (state.selectedSystemId) {
         systemSelect.value = state.selectedSystemId;
       }
-      systemSelect.disabled = state.snapshotMode || systems.length <= 1;
+      systemSelect.disabled = (state.snapshotMode && !demoSystems) || systems.length <= 1;
       syncSelectTitle(systemSelect);
       showSelectAsTextInSnapshot(systemSelect, systemSelectStatic);
     }
@@ -12684,10 +12715,23 @@
   refreshButton.addEventListener("click", () => {
     void requestManualRefresh();
   });
+  if (demoSystems) {
+    const restoreSystem = () => showOfflineSystem(demoSystems.has(window.location.hash.slice(1))
+      ? window.location.hash.slice(1) : bootstrap.snapshot.selected_system_id);
+    window.addEventListener("hashchange", restoreSystem);
+    restoreSystem();
+  }
   if (systemSelect) {
     systemSelect.addEventListener("change", async (event) => {
       syncSelectTitle(systemSelect);
       const nextSystemId = event.target.value || null;
+      if (state.snapshotMode) {
+        if (demoSystems?.has(nextSystemId)) {
+          window.location.hash = nextSystemId;
+          showOfflineSystem(nextSystemId);
+        }
+        return;
+      }
       if (nextSystemId !== state.selectedSystemId && !confirmMappingDraftDiscard()) {
         renderSelectors();
         return;
@@ -12756,6 +12800,11 @@
         const selectedEnclosureId = rawValue.startsWith("enclosure:")
           ? rawValue.slice("enclosure:".length)
           : (rawValue || state.snapshot.selected_enclosure_id || null);
+        if (demoSystems) {
+          const fabric = demoSystems.get(state.selectedSystemId)?.preloadedSasFabric;
+          resetSasFabricData();
+          state.sasFabric.data = fabric?.selected_enclosure_id === selectedEnclosureId ? fabric : null;
+        }
         if (selectedEnclosureId && !applyPreloadedSnapshotForEnclosureId(selectedEnclosureId)) {
           state.selectedEnclosureId = selectedEnclosureId;
         }
