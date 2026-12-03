@@ -9,7 +9,7 @@ import threading
 from datetime import datetime
 from typing import Any
 
-from history_service.domain import MetricSample, SlotStateRecord
+from history_service.domain import MetricSample, SlotStateRecord, history_utc_instant
 from history_service.operation_bounds import ALLOWED_HISTORY_METRICS
 
 # A century of continuous operation is a generous ceiling for a physical disk.
@@ -293,8 +293,11 @@ def apply_observations(payload: dict, encoded: str | None) -> dict:
             if name not in payload["latest_values"]:
                 continue
             samples = payload["metrics"][name]
-            if samples and samples[0]["observed_at"] > marker["observed_at"]:
-                continue
+            if samples:
+                sample_at = history_utc_instant(samples[0].get("observed_at"))
+                marker_at = history_utc_instant(marker["observed_at"])
+                if sample_at is not None and marker_at is not None and sample_at > marker_at:
+                    continue
             current[name] = marker
             payload["latest_values"][name] = None
     if current:

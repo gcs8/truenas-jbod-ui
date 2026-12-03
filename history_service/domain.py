@@ -75,6 +75,19 @@ def isoformat_utc(value: datetime | None = None) -> str:
     return (value or utcnow()).astimezone(timezone.utc).isoformat()
 
 
+def history_utc_instant(value: object) -> datetime | None:
+    """Exact UTC instant of an offset-aware history timestamp, if orderable."""
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            return None
+        return parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+
+
 def normalize_text(value: Any) -> str | None:
     if value is None:
         return None

@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
 from app.services.storage_writability import host_repair_path  # noqa: F401 - store_schema reads it here
-from history_service.domain import MetricSample, SlotEvent, SlotStateRecord
+from history_service.domain import MetricSample, SlotEvent, SlotStateRecord, history_utc_instant
 from history_service.hot_summary_counts import (
     SUMMARY_TABLE_KEYS,
     HotSystemSummaryCounts,
@@ -827,15 +827,8 @@ def _history_utc_instant(value: object) -> str | None:
     millisecond and would merge distinct samples (#1204).
     """
 
-    if not isinstance(value, str):
-        return None
-    try:
-        parsed = datetime.fromisoformat(value)
-        if parsed.tzinfo is None or parsed.utcoffset() is None:
-            return None
-        return parsed.astimezone(timezone.utc).replace(tzinfo=None).isoformat(timespec="microseconds")
-    except (ValueError, OverflowError):
-        return None
+    instant = history_utc_instant(value)
+    return instant.replace(tzinfo=None).isoformat(timespec="microseconds") if instant is not None else None
 
 
 class HistoryStore:

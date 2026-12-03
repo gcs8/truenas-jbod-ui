@@ -252,6 +252,30 @@ class SmartMetricFailureTests(unittest.TestCase):
         for corrupt in corrupt_values.values():
             self.assertNotIn(corrupt, str(observation_logger.warning.call_args))
 
+    def test_only_a_provably_newer_sample_supersedes_an_outage(self) -> None:
+        from history_service.metric_observations import apply_observations
+
+        utc_marker = "2026-11-14T12:00:00+00:00"
+        for sample_at, marker_at, keep_reading in (
+            ("2026-11-14T20:00:00+09:00", utc_marker, False),
+            ("2026-11-14T07:00:00.000001-05:00", utc_marker, True),
+            ("2026-11-14T21:00:00+09:00", utc_marker, False),
+            (utc_marker, "2026-11-14T07:30:00-05:00", False),
+            ("2026-11-15T20:00:00", utc_marker, False),
+            ("not-a-time", utc_marker, False),
+        ):
+            with self.subTest(sample_at=sample_at, marker_at=marker_at):
+                name = "temperature_c"
+                sample = {"value": 31, "observed_at": sample_at}
+                marker = {"state": "unavailable", "observed_at": marker_at}
+                bundle = apply_observations(
+                    {"latest_values": {name: 31}, "metrics": {name: [sample.copy()]}},
+                    json.dumps({name: marker}),
+                )
+                self.assertEqual(bundle["latest_values"][name], 31 if keep_reading else None)
+                self.assertEqual(bundle.get("metric_observations", {}), {} if keep_reading else {name: marker})
+                self.assertEqual(bundle["metrics"][name], [sample])
+
     def test_latest_metric_observation_is_not_a_lifetime_sample(self) -> None:
         from history_service.segment_reader import SegmentedHistoryReader
 
