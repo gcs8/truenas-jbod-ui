@@ -1,12 +1,10 @@
 "use strict";
 
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
 
-const source = fs.readFileSync(path.resolve(__dirname, "../../app/static/app.js"), "utf8");
+const source = require("./helpers/main_page_source").mainPageSource();
 const descriptor = "SANITIZED-DESCRIPTOR 4T";
 const unknown = {
   slot: 0, slot_index: 0, slot_label: "00", present: true, occupied: true,

@@ -40,6 +40,7 @@ OFFLINE_IMAGE_INPUTS: dict[Path, str] = {
 INLINE_SOURCE_WRAPPERS: dict[Path, tuple[str, str]] = {
     Path("app/static/app.js"): ("<script>\n", "\n</script>"),
     Path("app/static/app_smart_formatters.js"): ('<script data-inline-source="app_smart_formatters.js">\n', "\n</script>"),
+    Path("app/static/app_storage_view_tiles.js"): ('<script data-inline-source="app_storage_view_tiles.js">\n', "\n</script>"),
     Path("app/static/style.css"): ("<style>\n", "\n</style>"),
 }
 # This module as it existed at a recorded revision. Like the input
@@ -209,7 +210,7 @@ def inject_visible_build_identity(html: str, *, source_revision: str, build_id: 
         '      <div class="summary-card compact">\n'
         '        <span class="summary-label">Redaction</span>\n'
         '        <span class="summary-value">Synthetic IDs</span>\n'
-        '        <span class="summary-note">Made-up disks, serials and hosts. Nothing here comes from a real system.</span>\n'
+        '        <span class="summary-note">Disk models and capacities describe hardware. Identifiers and measurements are synthetic.</span>\n'
         "      </div>"
     )
     if html.count(marker) != 1:

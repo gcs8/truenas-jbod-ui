@@ -437,7 +437,8 @@ async def build() -> dict:
     settings = Settings()
     fixture = load_public_demo_fixture()
     bundle = build_public_demo_snapshot_bundle(fixture=fixture, settings=settings)
-    history = PublicDemoHistoryBackend(fixture)
+    scope = fixture.scope()
+    history = PublicDemoHistoryBackend(scope)
     snapshot = bundle.primary_snapshot
     slots = [slot.slot for slot in snapshot.slots]
     scope_history = await history.get_scope_history(
@@ -497,7 +498,7 @@ async def build() -> dict:
     # map's rate metrics and timeline read the view's own history
     # (heatmapHistoryScopeRequest -> ui:/api/storage-views/{view_id}/history),
     # shaped like the route's answer (histories keyed by display slot).
-    for view in fixture.storage_views:
+    for view in scope.storage_views:
         indices = [slot.slot_index for slot in view.slots]
         view_history = await history.get_scope_history(
             system_id=snapshot.selected_system_id,

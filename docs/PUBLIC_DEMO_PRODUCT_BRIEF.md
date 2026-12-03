@@ -18,7 +18,7 @@ This is a desktop operator application. Mobile and tablet layouts are unsupporte
 
 The checked artifact supports these offline actions:
 
-- select the synthetic 60-bay enclosure and two saved or virtual views;
+- select the 60-bay enclosure and two saved or virtual views;
 - select populated and empty slots with pointer or keyboard input;
 - inspect model, serial, pool, temperature, and topology fields;
 - open the preloaded history panel and change its metric or time window;
@@ -35,7 +35,9 @@ A successful demo check proves only that the checked public fixture renders and 
 
 ## Fixture strategy
 
-`tests/fixtures/public_demo/public_demo.json` is the only data input. Its schema allows one synthetic TrueNAS CORE system, a synthetic 60-bay enclosure, deterministic disks and gaps, two synthetic views, preloaded history, and a bounded fabric summary. Identifiers use explicit `demo-*` and `DEMO-*` forms.
+`tests/fixtures/public_demo/public_demo.json` is the only data input. The next stable build includes a system selector for TrueNAS CORE, TrueNAS SCALE and QuantaStor HA. Each system has its own enclosure layouts, saved views, SMART details and sample history. The two HA head selections show the same shared disks, not two independent sets.
+
+The project owner chose to mirror a real deployment's hardware: chassis geometry, drive models, capacities, vdev layout and known path wiring. Every identifier, name, serial, address and telemetry value is synthetic. The 6048R and 2028R profiles stand in for the unconfirmed SCALE and QuantaStor chassis faces; the fixture omits unverified pool memberships and cable routes.
 
 `app/services/public_demo_fixture.py` rejects unknown fields and values that do not match the fixture contract. `scripts/build_public_demo.py` ignores ambient app configuration and local runtime state. `scripts/public_demo_inputs.py` declares the complete source graph. The generated artifact embeds a hash for every declared input.
 
