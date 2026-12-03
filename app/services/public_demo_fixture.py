@@ -308,19 +308,19 @@ class DemoScope:
     enclosure: DemoShelf
 
     @property
-    def slots(self):
+    def slots(self) -> list[PublicDemoSlot]:
         return self.enclosure.slots
 
     @property
-    def storage_views(self):
+    def storage_views(self) -> list[PublicDemoStorageView]:
         return self.system.storage_views
 
     @property
-    def generated_at(self):
+    def generated_at(self) -> datetime:
         return self.catalog.generated_at
 
     @property
-    def history_sample_offsets_hours(self):
+    def history_sample_offsets_hours(self) -> list[int]:
         return self.catalog.history_sample_offsets_hours
 
 
@@ -433,7 +433,6 @@ def build_public_demo_sas_fabric(
         )
     ]
     controllers: list[dict[str, Any]] = []
-    expanders: list[dict[str, Any]] = []
     enclosures: list[dict[str, Any]] = []
     paths: list[dict[str, Any]] = []
     traces: list[SasFabricTrace] = []
@@ -554,7 +553,7 @@ def build_public_demo_sas_fabric(
         nodes=nodes,
         traces=traces,
         controllers=controllers,
-        expanders=expanders,
+        expanders=[],
         enclosures=enclosures,
         paths=paths,
         warnings=[
@@ -574,13 +573,13 @@ def build_public_demo_snapshot_bundle(
     source = catalog.scope(system_id)
     shelves = [_build_demo_shelf(catalog.scope(source.system.id, shelf.id), settings) for shelf in source.system.enclosures]
     primary = shelves[0]
-    snapshots = {b.primary_snapshot.selected_enclosure_id: b.primary_snapshot for b in shelves}
+    snapshots = {shelf.id: b.primary_snapshot for shelf, b in zip(source.system.enclosures, shelves)}
     options = [snapshot.enclosures[0] for snapshot in snapshots.values()]
     for snapshot in snapshots.values():
         snapshot.enclosures = options
         snapshot.summary.enclosure_count = len(options)
     return PublicDemoSnapshotBundle(primary.primary_snapshot, snapshots, primary.smart_summary_cache,
-                                    {b.primary_snapshot.selected_enclosure_id: b.smart_summary_cache for b in shelves},
+                                    {shelf.id: b.smart_summary_cache for shelf, b in zip(source.system.enclosures, shelves)},
                                     primary.storage_view_runtime, primary.storage_view_smart_summary_cache, primary.sas_fabric)
 
 
@@ -705,7 +704,10 @@ def _offline_system_packet(catalog: PublicDemoFixture, system: DemoSystem, setti
             index = item.slot if isinstance(item, PublicDemoSlot) else item.slot_index
             histories[f"{system.id}|{selection}|{index}"] = _history_payload(
                 scope, item, slot=index, system_id=system.id, enclosure_id=selection)
+    tracked = [h for h in histories.values() if h["available"]]
     return {
+        "preloadedHistorySummary": {"counts": {"tracked_slots": len(tracked), "metric_sample_count": sum(
+            sum(h["sample_counts"].values()) for h in tracked)}, "collector": {"last_completed_at": scope.generated_at.isoformat()}},
         "snapshot": bundle.primary_snapshot.model_dump(mode="json", exclude_none=True),
         "storageViewsRuntime": bundle.storage_view_runtime.model_dump(mode="json", exclude_none=True),
         "preloadedSnapshotsByEnclosure": {k: v.model_dump(mode="json", exclude_none=True)

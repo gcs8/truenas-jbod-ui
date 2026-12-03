@@ -222,7 +222,7 @@ test("public demo static artifact is explorable without a live backend", async (
   await expect(page.locator("#detail-kv-grid")).toContainText(multi ? "SAMSUNG MZILT3T8HALS/007" : "Demo Flash SSD 4TB");
   await expect(page.locator("#detail-kv-grid")).toContainText("DEMO-SN-CORE-0057");
   await expect(page.locator("#detail-kv-grid")).toContainText("mirror-8");
-  await expect(page.locator("#multipath-context")).toContainText("when the copy was saved");
+  await expect(page.locator("#multipath-context")).toContainText(multi ? "Active HBA" : "when the copy was saved");
   await expect(page.locator("#multipath-context")).not.toContainText("currently");
   await page.locator("#history-toggle-button").click();
   await expect(page.locator("#history-metric-grid")).toContainText("Temperature");

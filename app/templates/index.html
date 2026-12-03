@@ -710,7 +710,8 @@
   window.APP_BOOTSTRAP = {
     snapshot: {{ initial_snapshot_json | script_json_text }},
     storageViewsRuntime: {{ initial_storage_view_runtime_json | script_json_text }},
-    {% if demo_systems_json %}preloadedDemoSystems: {{ demo_systems_json | script_json_text }},{% endif %}
+{% if demo_systems_json %}    preloadedDemoSystems: {{ demo_systems_json | script_json_text }},
+{% endif %}
     layoutRows: {{ snapshot.layout_rows | tojson }},
     refreshIntervalSeconds: {{ snapshot.refresh_interval_seconds }},
     appVersion: {{ app_version | tojson }},

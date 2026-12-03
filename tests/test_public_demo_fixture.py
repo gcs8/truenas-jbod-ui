@@ -166,7 +166,7 @@ class CurrentSourceDemoArtifactTests(unittest.TestCase):
         "preloadedHistoryBySlot", "preloadedSmartSummariesBySlot",
         "preloadedSnapshotsByEnclosure", "preloadedSnapshotSmartSummaries",
         "preloadedStorageViewSmartSummaries", "preloadedHistorySummary",
-        "preloadedSasFabric",
+        "preloadedSasFabric", "preloadedDemoSystems",
     )
 
     @classmethod

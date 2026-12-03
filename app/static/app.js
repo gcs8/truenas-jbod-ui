@@ -11161,6 +11161,8 @@
     state.history.panelOpen = false;
     state.history.panelRequestToken += 1;
     state.history.slotCache = packet.preloadedHistoryBySlot;
+    state.history.counts = packet.preloadedHistorySummary.counts;
+    state.history.collector = packet.preloadedHistorySummary.collector;
     applySnapshot(cloneJsonValue(packet.snapshot));
     renderAll();
   }
@@ -12797,6 +12799,11 @@
         const selectedEnclosureId = rawValue.startsWith("enclosure:")
           ? rawValue.slice("enclosure:".length)
           : (rawValue || state.snapshot.selected_enclosure_id || null);
+        if (demoSystems) {
+          const fabric = demoSystems.get(state.selectedSystemId)?.preloadedSasFabric;
+          resetSasFabricData();
+          state.sasFabric.data = fabric?.selected_enclosure_id === selectedEnclosureId ? fabric : null;
+        }
         if (selectedEnclosureId && !applyPreloadedSnapshotForEnclosureId(selectedEnclosureId)) {
           state.selectedEnclosureId = selectedEnclosureId;
         }
