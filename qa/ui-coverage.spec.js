@@ -176,6 +176,14 @@ async function runChecksOn(page, html) {
   return page.evaluate(pageChecks, {});
 }
 
+test("a narrow range of a non-temperature metric is not a temperature alarm spread", async ({ page }) => {
+  const { findings, heat } = await runChecksOn(page, DEFECTS_HTML.replace(
+    "<option selected>Temperature</option>", "<option selected>Power-On Hours</option>",
+  ).replace("37 C</span>", "101 hr</span>").replace("36 C</span>", "100 hr</span>"));
+  expect(heat).toMatchObject({ active: 2, metric: "Power-On Hours", temperature: false });
+  expect(findings.filter(({ type }) => type === "heat-small-range-spread")).toEqual([]);
+});
+
 test("valid band rendering passes: 49 C warm next to 50 C warning, and labels on their own painted chips", async ({ page }) => {
   const api = appHeatApi();
   // The fixture models Codex's two cases on the real HDD defaults.

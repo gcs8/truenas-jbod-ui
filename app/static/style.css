@@ -1128,8 +1128,7 @@ textarea {
   width: 92px;
 }
 
-.heatmap-playback-field,
-.heatmap-colour-field {
+.heatmap-playback-field {
   width: 112px;
 }
 
@@ -4883,7 +4882,7 @@ button.fabric-trace-crumb:hover {
    dot keeps its colour and a fault or locate light still reads (#925). */
 .slot-tile:is(.peer-dimmed, .fabric-dimmed)::before,
 .slot-tile:is(.peer-dimmed, .fabric-dimmed)::after,
-.slot-tile:is(.peer-dimmed, .fabric-dimmed) > :not(.slot-status-led) {
+.slot-tile:is(.peer-dimmed, .fabric-dimmed):not(.heatmap-active, .heatmap-missing) > :not(.slot-status-led) {
   filter: var(--bay-dim-filter);
 }
 
@@ -4901,9 +4900,14 @@ button.fabric-trace-crumb:hover {
   opacity: 0.42;
 }
 
-.slot-tile.filtered-out {
+.slot-tile.filtered-out:not(.heatmap-active, .heatmap-missing) {
   opacity: 0.18;
   filter: saturate(0.75);
+}
+
+/* Dim the tray rather than fading both sides of a heat label's contrast pair. */
+.slot-tile.filtered-out:is(.heatmap-active, .heatmap-missing)::before {
+  opacity: 0.18;
 }
 
 .slot-tile::before {
@@ -5024,6 +5028,7 @@ button.fabric-trace-crumb:hover {
   background: rgb(var(--heatmap-surface-rgb));
   color: rgb(var(--heatmap-text-rgb));
   box-shadow: inset 0 0 0 1px rgba(var(--heatmap-text-rgb), 0.32);
+  opacity: 1;
 }
 
 /* #1103: app.js sets these for coloured tiles (WCAG AA text). */
@@ -5285,14 +5290,14 @@ button.fabric-trace-crumb:hover {
     inset 0 0 0 1px rgba(7, 18, 30, 0.34);
 }
 
-.chassis-shell[data-face-style="nvme-carrier"] .slot-tile.storage-view-slot-nvme-absolute.peer-dimmed .storage-view-runtime-card--nvme,
-.nvme-carrier-canvas .slot-tile.storage-view-slot-nvme-absolute.peer-dimmed .storage-view-runtime-card--nvme {
+.chassis-shell[data-face-style="nvme-carrier"] .slot-tile.storage-view-slot-nvme-absolute.peer-dimmed:not(.heatmap-active, .heatmap-missing) .storage-view-runtime-card--nvme,
+.nvme-carrier-canvas .slot-tile.storage-view-slot-nvme-absolute.peer-dimmed:not(.heatmap-active, .heatmap-missing) .storage-view-runtime-card--nvme {
   filter: saturate(0.42) brightness(0.76);
   opacity: 0.52;
 }
 
-.chassis-shell[data-face-style="nvme-carrier"] .slot-tile.storage-view-slot-nvme-absolute.filtered-out,
-.nvme-carrier-canvas .slot-tile.storage-view-slot-nvme-absolute.filtered-out {
+.chassis-shell[data-face-style="nvme-carrier"] .slot-tile.storage-view-slot-nvme-absolute.filtered-out:not(.heatmap-active, .heatmap-missing),
+.nvme-carrier-canvas .slot-tile.storage-view-slot-nvme-absolute.filtered-out:not(.heatmap-active, .heatmap-missing) {
   opacity: 0.16;
 }
 
@@ -5742,8 +5747,8 @@ button.fabric-trace-crumb:hover {
     0 18px 30px rgba(0, 0, 0, 0.2);
 }
 
-.chassis-shell[data-face-style="boot-devices"] .slot-tile.storage-view-slot-boot.peer-dimmed .storage-view-runtime-card--satadom,
-.chassis-shell[data-face-style="boot-devices"] .slot-tile.storage-view-slot-boot.peer-dimmed .storage-view-runtime-card--boot-media {
+.chassis-shell[data-face-style="boot-devices"] .slot-tile.storage-view-slot-boot.peer-dimmed:not(.heatmap-active, .heatmap-missing) .storage-view-runtime-card--satadom,
+.chassis-shell[data-face-style="boot-devices"] .slot-tile.storage-view-slot-boot.peer-dimmed:not(.heatmap-active, .heatmap-missing) .storage-view-runtime-card--boot-media {
   filter: saturate(0.42) brightness(0.76);
   opacity: 0.56;
 }

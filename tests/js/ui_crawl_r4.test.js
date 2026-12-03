@@ -337,7 +337,7 @@ test("#1127 the storage-view SMART read is admitted for a storage-view target (g
   // D-TNJ-20261109-CRAWLER-SWEEP: generated from app.js
   // (ensureStorageViewSmartSummary) for the storage-view scope kind; the
   // heat-map states no longer declare it by hand.
-  const senders = ["main.heatmap", "main.heatmap.temperature", "main.heatmap.relative", "main.heatmap.metric", "main.heatmap.timeline", "main.heatmap.scale-max", "main.heatmap.select"];
+  const senders = ["main.heatmap", "main.heatmap.temperature", "main.heatmap.delta", "main.heatmap.metric", "main.heatmap.timeline", "main.heatmap.scale-max", "main.heatmap.select"];
   for (const id of senders) {
     const rule = readsFor(inventory, states.get(id), "storage-view").find((read) => read.path === VIEW_SMART);
     assert.ok(rule, `${id} admits ${VIEW_SMART} on a storage-view target`);

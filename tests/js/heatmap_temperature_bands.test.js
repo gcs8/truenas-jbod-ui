@@ -277,13 +277,10 @@ test("heat-map text lines use the computed text colour on an opaque surface chip
   }
 });
 
-test("temperature colours default to bands and keep relative min-max as an explicit option", () => {
-  assert.match(TEMPLATE_SOURCE, /id="heatmap-colour-select"/);
-  assert.match(TEMPLATE_SOURCE, /<option value="bands" selected>/);
-  assert.match(TEMPLATE_SOURCE, /<option value="relative">/);
+test("temperature exposes its band legend without an observed-range colour control", () => {
+  assert.doesNotMatch(TEMPLATE_SOURCE, /id="heatmap-colour-select"/);
   assert.match(TEMPLATE_SOURCE, /id="heatmap-legend-bands"/);
   assert.match(TEMPLATE_SOURCE, /id="heatmap-legend-source"/);
-  assert.match(APP_SOURCE, /temperatureScale:\s*"bands"/);
 });
 
 // Load the production context builder with the band helpers, as the
@@ -298,7 +295,7 @@ function contextApi(state, entries) {
     "heatmapAnnualizedRead", "heatmapAnnualizedWrite", "heatmapHistoryRate",
     "buildHeatmapContext", "heatmapMetricDefinitions", "heatmapMetricDefinition",
     "normalizeHeatmapMetricSelection", "heatmapIntensity", "normalizeHeatmapScaleSensitivity",
-    "heatmapTemperatureBandsActive", "normalizeHeatmapTemperatureScale", "summarizeHeatmapTemperatureBands",
+    "summarizeHeatmapTemperatureBands",
     "heatmapTemperatureThresholdKey",
   ], {
     HEATMAP_MIN_SCALE_SENSITIVITY: 0.5, HEATMAP_MAX_SCALE_SENSITIVITY: 2,
@@ -319,9 +316,18 @@ function entry(key, temperature, data = {}) {
   };
 }
 
+test("a single, equal or narrow normal set never stretches to its observed ends", () => {
+  for (const readings of [[35], [35, 35], [34, 35, 36]]) {
+    const entries = readings.map((value, i) => entry(String(i), value));
+    const state = { heatmap: { enabled: true, metric: "temperature_c", sensitivity: 2, temperatureScale: "relative" } };
+    const context = contextApi(state, entries).buildHeatmapContext();
+    assert.deepEqual(Array.from(context.records.values(), (record) => record.band?.id), readings.map(() => "normal"));
+  }
+});
+
 test("the default temperature context colours 48 C and 49 C in the same band", () => {
   const entries = [entry("0", 48), entry("1", 49), entry("2", 60), entry("3", 60, { warning_temperature_c: 55, critical_temperature_c: 65 })];
-  const state = { heatmap: { enabled: true, metric: "temperature_c", sensitivity: 1, temperatureScale: "bands" } };
+  const state = { heatmap: { enabled: true, metric: "temperature_c", sensitivity: 1 } };
   const api = contextApi(state, entries);
   const context = api.buildHeatmapContext();
   assert.equal(context.temperatureBands, true);
@@ -335,20 +341,11 @@ test("the default temperature context colours 48 C and 49 C in the same band", (
   assert.equal(context.bandSummary.primaryCount, 3);
   assert.equal(context.bandSummary.primary.profileId, "hdd");
 
-  state.heatmap.temperatureScale = "relative";
-  const relative = api.buildHeatmapContext();
-  assert.equal(relative.temperatureBands, false);
-  assert.equal(relative.records.get("0").band, undefined);
-  assert.equal(relative.min, 48);
-  assert.equal(relative.max, 60);
-
-  state.heatmap.temperatureScale = "unexpected";
-  assert.equal(api.buildHeatmapContext().temperatureBands, true, "unknown scale values fall back to bands");
 });
 
 test("temperature vs view average uses a fixed symmetric range, not the observed spread", () => {
   const entries = [entry("0", 48), entry("1", 49)];
-  const state = { heatmap: { enabled: true, metric: "temperature_delta_c", sensitivity: 1, temperatureScale: "bands" } };
+  const state = { heatmap: { enabled: true, metric: "temperature_delta_c", sensitivity: 1 } };
   const api = contextApi(state, entries);
   const context = api.buildHeatmapContext();
   assert.equal(context.min, -10);
