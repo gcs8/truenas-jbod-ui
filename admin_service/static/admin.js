@@ -5581,7 +5581,7 @@
       ...(platform === "proxmox" ? {
         token_id: elements.setupProxmoxToken?.value.trim(),
         tls_leaf_sha256: elements.setupProxmoxPin?.value.trim(),
-        token_secret_file: `/run/secrets/proxmox-${elements.setupProxmoxPin?.value.trim()}`,
+        token_secret_file: null,
         verify_ssl: true, api_key: null, api_user: null, api_password: null, enclosure_filter: null,
         ssh_enabled: false, ssh_host: null, ssh_user: null, ssh_password: null, ssh_sudo_password: null,
         ssh_commands: [], ssh_commands_action: "default", ssh_commands_source_system_id: null,

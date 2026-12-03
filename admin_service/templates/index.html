@@ -384,7 +384,7 @@
               <label class="field field-span proxmox-only">
                 <span>Leaf certificate SHA-256 (64 lowercase hex digits)</span>
                 <input id="setup-proxmox-pin" type="text" maxlength="64" spellcheck="false">
-                <span class="subtle">Verify this fingerprint independently. Mount the token secret as /run/secrets/proxmox-&lt;fingerprint&gt; in each collecting service. Do not enter the secret here.</span>
+                <span class="subtle">Verify this fingerprint independently. The saved config derives an endpoint-bound /run/secrets/proxmox-v1-&lt;binding sha256&gt; path; mount that file in each collecting service. Do not enter the secret here.</span>
               </label>
               <label class="field proxmox-hide">
                 <span>API Key</span>

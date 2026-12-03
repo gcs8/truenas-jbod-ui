@@ -198,6 +198,27 @@ TRUENAS_MIDDLEWARE_SOFT_CALL_LIMIT = 10
 CORE_DEFAULT_MAX_CONCURRENT_CALLS = 4
 SCALE_DEFAULT_MAX_CONCURRENT_CALLS = 8
 
+PROXMOX_DEFAULT_API_PORT = 8006
+PROXMOX_TOKEN_SECRET_PREFIX = "/run/secrets/proxmox-v1-"
+
+
+def normalized_proxmox_endpoint(host: str) -> str:
+    """Canonical scheme, host and effective port for a Proxmox API origin."""
+    url = urlsplit(host)
+    hostname = (url.hostname or "").lower().rstrip(".")
+    authority_host = f"[{hostname}]" if ":" in hostname else hostname
+    return f"{url.scheme.lower()}://{authority_host}:{url.port or PROXMOX_DEFAULT_API_PORT}"
+
+
+def proxmox_token_secret_path(host: str, token_id: str | None, tls_leaf_sha256: str | None) -> str:
+    """Stable, filesystem-safe path for one endpoint/token/pin credential binding."""
+    binding = json.dumps(
+        ["proxmox-token-binding-v1", normalized_proxmox_endpoint(host), token_id or "", tls_leaf_sha256 or ""],
+        ensure_ascii=True,
+        separators=(",", ":"),
+    ).encode("ascii")
+    return PROXMOX_TOKEN_SECRET_PREFIX + hashlib.sha256(binding).hexdigest()
+
 
 class TrueNASConfig(BaseModel):
     model_config = ConfigDict(hide_input_in_errors=True)
@@ -247,8 +268,11 @@ class TrueNASConfig(BaseModel):
         if not re.fullmatch(r"[0-9a-f]{64}", self.tls_leaf_sha256 or ""):
             raise ValueError("Proxmox requires a lowercase SHA-256 leaf certificate fingerprint.")
         # A form must never turn an arbitrary mounted file into an HTTP credential.
-        if self.token_secret_file != f"/run/secrets/proxmox-{self.tls_leaf_sha256}":
-            raise ValueError("Mount the token secret as /run/secrets/proxmox-<leaf fingerprint>.")
+        expected_secret_file = proxmox_token_secret_path(self.host, self.token_id, self.tls_leaf_sha256)
+        if self.token_secret_file != expected_secret_file:
+            raise ValueError(
+                "Mount the token secret at the endpoint-bound /run/secrets/proxmox-v1-<binding sha256> path."
+            )
         if self.api_key or self.api_password or self.api_user:
             raise ValueError("Proxmox accepts only a token ID and mounted token secret.")
         return self
@@ -717,6 +741,22 @@ class Settings(BaseModel):
     paths: PathConfig = Field(default_factory=PathConfig)
     profiles: list[EnclosureProfileConfig] = Field(default_factory=list)
     config_file: str = Field(default_factory=_default_config_file)
+
+    @model_validator(mode="after")
+    def validate_proxmox_token_secret_bindings(self) -> "Settings":
+        bindings: set[str] = set()
+        for system in self.systems:
+            if system.truenas.platform != "proxmox":
+                continue
+            binding = system.truenas.token_secret_file
+            if binding is None:
+                raise ValueError("Proxmox token secret binding is missing.")
+            if binding in bindings:
+                raise ValueError(
+                    "Proxmox token secret binding collision: each configured system must have a unique secret path."
+                )
+            bindings.add(binding)
+        return self
 
 
 ENV_OVERRIDES: dict[str, tuple[str, ...]] = {

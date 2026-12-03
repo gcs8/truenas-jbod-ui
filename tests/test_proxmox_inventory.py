@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, patch
 
+from app import config as app_config
 from app.config import PathConfig, Settings, SystemConfig, TrueNASConfig
 from app.models.domain import SystemSetupRequest
 from app.services import proxmox_api as pve
@@ -30,10 +31,47 @@ CONFIG = dict(
     verify_ssl=True,
     token_id=ID,
     tls_leaf_sha256=PIN,
-    token_secret_file=f"/run/secrets/proxmox-{PIN}",
+    token_secret_file=app_config.proxmox_token_secret_path("https://fixture.invalid:8006", ID, PIN),
 )
 MEMBERS = ["paper-moon", "velvet-kite"]
 DISK = "/dev/nvme7n4"
+
+
+class ProxmoxSecretBindingTests(unittest.TestCase):
+    @staticmethod
+    def _config(host: str) -> TrueNASConfig:
+        return TrueNASConfig.model_validate({
+            **CONFIG,
+            "host": host,
+            "token_secret_file": app_config.proxmox_token_secret_path(host, ID, PIN),
+        })
+
+    def test_same_pin_and_token_on_distinct_endpoints_have_distinct_secret_paths(self):
+        first = self._config("https://cluster-a.fixture.invalid:8006")
+        second = self._config("https://cluster-b.fixture.invalid:8006")
+        self.assertNotEqual(first.token_secret_file, second.token_secret_file)
+
+    def test_settings_reject_two_systems_with_the_same_secret_binding(self):
+        first = self._config("https://cluster.fixture.invalid")
+        second = self._config("https://CLUSTER.fixture.invalid:8006/")
+        self.assertEqual(first.token_secret_file, second.token_secret_file)
+        with self.assertRaisesRegex(ValueError, "Proxmox token secret binding collision"):
+            Settings(systems=[
+                SystemConfig(id="cluster-a", truenas=first),
+                SystemConfig(id="cluster-b", truenas=second),
+            ])
+
+    def test_runtime_refuses_a_secret_path_from_another_endpoint_binding(self):
+        first = self._config("https://cluster-a.fixture.invalid:8006")
+        second = self._config("https://cluster-b.fixture.invalid:8006")
+        wrong_binding = second.model_copy(update={"token_secret_file": first.token_secret_file})
+        token_reader = Mock(return_value="wrong-cluster-secret")
+        transport = Mock(side_effect=AssertionError("transport must not open"))
+        with patch.object(pve, "read_token_secret", token_reader), patch.object(pve, "HTTPSConnection", transport):
+            with self.assertRaisesRegex(pve.ReadFailure, "token binding"):
+                pve.ProxmoxClient(wrong_binding).collect()
+        token_reader.assert_not_called()
+        transport.assert_not_called()
 
 
 class MountedTokenTests(unittest.TestCase):
@@ -361,10 +399,12 @@ class ProxmoxInventoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertCountEqual(self.sent, self.responses)
 
     def test_setup_round_trip_and_unsafe_configs(self):
+        setup_values: dict[str, Any] = {k: v for k, v in CONFIG.items() if k != "host"}
+        setup_values["token_secret_file"] = "/run/secrets/proxmox-v1-" + "0" * 64
         payload = SystemSetupRequest(
             label="Paper cluster",
             truenas_host=CONFIG["host"],
-            **{k: v for k, v in CONFIG.items() if k != "host"},
+            **setup_values,
         )
         path = self.root / "settings.yaml"
         system, _ = SystemSetupService(str(path)).save_system(payload)

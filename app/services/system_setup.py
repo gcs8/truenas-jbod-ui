@@ -26,6 +26,7 @@ from app.config import (
     is_placeholder_known_hosts_path,
     known_hosts_placeholder_paths,
     normalize_text,
+    proxmox_token_secret_path,
 )
 from app.models.domain import SystemSetupRequest, trim_optional_text
 from app.secret_files import write_text_atomically
@@ -816,7 +817,10 @@ class SystemSetupService:
                 ),
                 "platform": payload.platform,
                 "token_id": payload.token_id if payload.platform == "proxmox" else None,
-                "token_secret_file": payload.token_secret_file if payload.platform == "proxmox" else None,
+                "token_secret_file": (
+                    proxmox_token_secret_path(truenas_host or "", payload.token_id, payload.tls_leaf_sha256)
+                    if payload.platform == "proxmox" else None
+                ),
                 "tls_leaf_sha256": payload.tls_leaf_sha256 if payload.platform == "proxmox" else None,
                 "verify_ssl": payload.verify_ssl,
                 "tls_ca_bundle_path": tls_ca_bundle_path,

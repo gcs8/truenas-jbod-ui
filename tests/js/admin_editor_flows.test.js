@@ -768,7 +768,7 @@ test("Proxmox enrollment sends only token-file credentials and no chassis or SSH
     setupProxmoxPin: { value: pin }, setupSshEnabled: { checked: true }, setupBmcEnabled: { checked: true },
   });
   assert.equal(payload.token_id, "viewer@pve!inventory");
-  assert.equal(payload.token_secret_file, `/run/secrets/proxmox-${pin}`);
+  assert.equal(payload.token_secret_file, null);
   assert.equal(payload.tls_leaf_sha256, pin);
   assert.equal(payload.verify_ssl, true);
   assert.equal(payload.api_password, null);

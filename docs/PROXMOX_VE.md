@@ -7,14 +7,32 @@ entry per member. Include the port in the HTTPS URL (normally 8006).
 
 Use a privilege-separated read-only API token. The ID is `user@realm!token`;
 the secret belongs in a regular file, not in YAML, a URL or a form field.
-Mount it read-only in each service that collects inventory. The filename is
-`/run/secrets/proxmox-<fingerprint>`, where the suffix is the 64 lowercase hex
-digits of the endpoint's independently verified SHA-256 leaf certificate
-fingerprint. The app checks the certificate chain and server name, then the
-leaf fingerprint on the same connection, before sending the token. Use the
-existing PEM trust and TLS name fields for a private CA. On certificate
-rotation, verify the new fingerprint, update the mount and change the pin.
-Redirects are not followed, even to the same origin.
+Mount it read-only in each service that collects inventory. Its stable,
+filesystem-safe path is `/run/secrets/proxmox-v1-<binding sha256>`, where the
+suffix is the lowercase SHA-256 hex digest of this compact ASCII JSON array:
+
+```text
+["proxmox-token-binding-v1","<normalized endpoint>","<token ID>","<leaf pin>"]
+```
+
+The normalized endpoint contains only scheme, host and effective port: the
+scheme and host are lowercase, one trailing DNS dot is removed, IPv6 hosts stay
+bracketed, and an omitted port becomes `8006`. For example,
+`https://PVE.EXAMPLE.TEST/` becomes `https://pve.example.test:8006`. The Admin
+save path derives this value on the server; for a YAML deployment, calculate the
+literal with the same shipping helper:
+
+```bash
+python -c 'from app.config import proxmox_token_secret_path as p; print(p("https://pve.example.test:8006", "viewer@pve!inventory", "<64-lowercase-hex-pin>"))'
+```
+
+The app requires the configured file to match that endpoint/token/pin binding,
+rejects duplicate paths across configured systems, and rechecks the binding
+before reading the file. The app checks the certificate chain and server name,
+then the leaf fingerprint on the same connection, before sending the token. Use
+the existing PEM trust and TLS name fields for a private CA. On endpoint, token
+ID, or certificate rotation, calculate and mount the new path before changing
+the config. Redirects are not followed, even to the same origin.
 
 Grant only the audit privileges needed for the inventory the token should
 see. User and token grants intersect. Disk and SMART reads can require

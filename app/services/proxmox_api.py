@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from urllib.parse import urlencode, urlsplit
 
-from app.config import TrueNASConfig
+from app.config import TrueNASConfig, normalized_proxmox_endpoint, proxmox_token_secret_path
 from app.services.tls_context import (
     HostnameOverrideHTTPSConnection as HTTPSConnection,
     build_tls_client_context,
@@ -59,7 +59,7 @@ class ReadFailure(Exception):
 
 
 def read_token_secret(path: str) -> str:
-    # The config admits only the mounted filename bound to this certificate.
+    # The caller admits only the mounted filename bound to this endpoint/token/pin.
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as handle:
@@ -71,6 +71,13 @@ def read_token_secret(path: str) -> str:
     if not re.fullmatch(rb"[!-~]{1,1022}(?:\r?\n)?", value):
         raise ReadFailure("invalid token file")
     return value.rstrip(b"\r\n").decode("ascii")
+
+
+def read_bound_token(config: TrueNASConfig) -> str:
+    expected = proxmox_token_secret_path(config.host, config.token_id, config.tls_leaf_sha256)
+    if config.token_secret_file != expected:
+        raise ReadFailure("invalid token binding")
+    return read_token_secret(expected)
 
 
 @dataclass
@@ -122,9 +129,9 @@ def unsigned(value: object) -> int | None:
 
 
 def proxmox_request_destination(config: TrueNASConfig) -> tuple[str, str | None]:
-    url = urlsplit(config.host)
-    authority = url.netloc if url.port is not None else f"{url.netloc}:8006"
-    return f"https://{authority}/api2/json", config.tls_server_name or url.hostname
+    endpoint = normalized_proxmox_endpoint(config.host)
+    url = urlsplit(endpoint)
+    return endpoint + "/api2/json", config.tls_server_name or url.hostname
 
 
 def _remaining(deadline: float) -> float:
@@ -234,9 +241,8 @@ class ProxmoxClient:
         exposing the exception text or interrupting the rest of the collection.
         """
         config = self.config
+        secret = read_bound_token(config)
         context = build_tls_client_context(config)
-        assert config.token_secret_file is not None
-        secret = read_token_secret(config.token_secret_file)
         deadline = time.monotonic() + min(max(1, config.timeout_seconds), 300)
 
         def get(route):
