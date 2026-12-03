@@ -633,7 +633,7 @@ class HistoryCollector:
             self._set_collection_activity(f"collecting SMART metrics for {scope_label} ({scope_index}/{len(scopes)})")
             smart_started = time.perf_counter()
             self._enter_failure_stage("smart_read", scope.system_id)
-            batch_failure_state = None
+            batch_failure_reason = None
             try:
                 summaries = await self._fetch_smart_summaries(scope, present_slots, force_fresh=scope_collect_slow)
             except HistoryCollectionStopping:
@@ -666,7 +666,9 @@ class HistoryCollector:
                 for slot in present_slots:
                     failed_debts[slot] = bay_debts.get(slot, frozenset()) | attempted_kinds
                 self._set_pending_smart_metric_bays(scope_key, failed_debts)
-                batch_failure_state = "refused" if isinstance(exc, HistorySourceError) and exc.status_code in (401, 403) else "unavailable"
+                # This credential belongs to History. A UI rejection says nothing about the disks.
+                batch_failure_reason = ("ui_api_auth_failed" if isinstance(exc, HistorySourceError)
+                                        and exc.status_code in (401, 403) else "smart_batch_failed")
                 summaries = {}
             else:
                 self._record_collection_stage(
@@ -692,7 +694,7 @@ class HistoryCollector:
             for record in records_by_slot.values():
                 summary = summaries.get(record.slot)
                 if not isinstance(summary, dict):
-                    summary = {"available": False, "unavailable_reason": batch_failure_state or "unavailable"}
+                    summary = {"available": False, "unavailable_reason": "unavailable"}
                 if summary.get("available") is not False and not summary.get("unavailable_reason"):
                     read_slots.add(record.slot)
                 if summary.get("unavailable_since"):
@@ -710,7 +712,8 @@ class HistoryCollector:
                     if previous_temperature is None or temperature > previous_temperature:
                         smart_temperatures[evidence_key] = temperature
                 states = {}
-                metric_samples.extend(self._build_metric_samples(record, summary, observed_at, fields, states=states))
+                metric_samples.extend(self._build_metric_samples(record, summary, observed_at, fields,
+                                                                 states=states, reason_code=batch_failure_reason))
                 if (states.get("power_on_hours") or {}).get("state") == "invalid":
                     self.invalid_power_on_hours_count += 1
                 observation_updates.append((json.dumps(states), record.system_id, record.enclosure_key, record.slot))
@@ -728,7 +731,7 @@ class HistoryCollector:
                     scope_index=scope_index,
                     sample_count=len(metric_samples),
                 )
-            if batch_failure_state:
+            if batch_failure_reason:
                 continue
             smart_scopes_succeeded += 1
             collected_kinds = {
@@ -2337,8 +2340,10 @@ class HistoryCollector:
         return temperature if math.isfinite(temperature) else None
 
     def _build_metric_samples(self, slot_record: SlotStateRecord, summary: dict[str, Any], observed_at: str,
-                              field_names: tuple[str, ...], *, states: dict | None = None) -> list[MetricSample]:
-        return build_metric_samples(slot_record, summary, observed_at, field_names, states=states, logger=logger)
+                              field_names: tuple[str, ...], *, states: dict | None = None,
+                              reason_code: str | None = None) -> list[MetricSample]:
+        return build_metric_samples(slot_record, summary, observed_at, field_names, states=states,
+                                    reason_code=reason_code, logger=logger)
 
     async def _enumerate_scopes(
         self,

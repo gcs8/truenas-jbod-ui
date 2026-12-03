@@ -138,6 +138,59 @@ class SmartMetricFailureTests(unittest.TestCase):
                     self.assertEqual(single.get("metric_observations"), bulk.get("metric_observations"))
                 self.assertEqual(self.collector.status().get("invalid_power_on_hours_count"), sum(n <= i for n in (3, 4)))
 
+    def test_smart_source_failures_reach_the_history_row(self) -> None:
+        import json
+        from app.config import Settings, SSHConfig, SystemConfig, TrueNASConfig
+        from app.models.domain import InventorySnapshot, SlotView
+        from app.services.ssh_probe import SSHCommandResult, SSHLocalFailure
+        from app.services.truenas_ws import TrueNASAPIError
+        from tests.inventory_fixtures import build_inventory_service
+
+        scope = self.healthy
+        self.collector._enumerate_scopes = AsyncMock(return_value=[scope])
+        cases = (
+            ("scale", "timeout", "unavailable"), ("scale", "sudo_denied", "refused"),
+            ("linux", "connection_refused", "unavailable"), ("linux", "sudo_password_required", "refused"),
+            ("core", "internal_error", "unavailable"), ("core", "auth_failed", "refused"),
+            ("quantastor", "timeout", "unavailable"), ("quantastor", "destination_not_approved", "refused"),
+            ("scale", "channel_refused", "refused"), ("scale", "host_key_rejected", "refused"),
+            ("scale", "protocol_error", "unavailable"), ("scale", "no_output", "unavailable"),
+            ("quantastor", "no_result", "unavailable"), ("scale", "no_result", "unavailable"),
+        )
+        for platform, kind, expected in cases:
+            with self.subTest(platform=platform, kind=kind), tempfile.TemporaryDirectory() as directory:
+                service = build_inventory_service(
+                    Settings(), SystemConfig(id=scope.system_id, truenas=TrueNASConfig.model_validate({"platform": platform}),
+                                             ssh=SSHConfig(enabled=True)), AsyncMock(), AsyncMock(), directory,
+                )
+                slot = SlotView(slot=0, slot_label="00", row_index=0, column_index=0, present=True,
+                                serial="SERIAL-da0", enclosure_id=scope.enclosure_id, device_name="da0",
+                                smart_device_names=["da0"], raw_status={"disk_raw": {}})
+                service.get_snapshot = AsyncMock(return_value=InventorySnapshot(
+                    slots=[slot], refresh_interval_seconds=30, selected_enclosure_id=scope.enclosure_id))
+                service.truenas_client.fetch_disk_smartctl.side_effect = TrueNASAPIError("synthetic API failure")
+
+                async def failed_commands(planner, *, initial_commands, host):
+                    if kind == "no_result":
+                        return []
+                    return [SSHCommandResult(command=initial_commands[0], ok=False, exit_code=1,
+                                             local_failure=None if kind == "no_output" else SSHLocalFailure(kind))]
+
+                service._run_ssh_planned_commands = AsyncMock(side_effect=failed_commands)
+
+                async def fetch_batch(path, *, body, **kwargs):
+                    self.assertEqual(path, "/api/slots/smart-batch")
+                    items = await service.get_slot_smart_summaries(json.loads(body)["slots"], scope.enclosure_id)
+                    return {"summaries": [item.model_dump(mode="json") for item in items]}
+
+                self.collector._fetch_json = AsyncMock(side_effect=fetch_batch)
+                asyncio.run(self.collector.run_once(force_fast=True, force_slow=True, include_due_intervals=False))
+                service._run_ssh_planned_commands.assert_awaited()
+                bundle = self.store.get_slot_history_bundle(scope.system_id, scope.enclosure_id, 0,
+                                                            metric_limits={"power_on_hours": 2})
+                self.assertEqual(bundle["metric_observations"]["power_on_hours"]["state"], expected)
+                self.assertEqual(bundle["metrics"]["power_on_hours"], [])
+
     def test_a_rejected_request_and_an_omitted_bay_are_not_device_absence(self) -> None:
         self.collector._enumerate_scopes = AsyncMock(return_value=[self.healthy])
         limits = {"power_on_hours": 8, "temperature_c": 8}
@@ -145,12 +198,19 @@ class SmartMetricFailureTests(unittest.TestCase):
             self.collector._fetch_smart_summaries = AsyncMock(side_effect=[result])
             asyncio.run(self.collector.run_once(force_fast=True, force_slow=slow, include_due_intervals=False))
         collect(_summary())
-        with self.assertRaises(HistorySourceError):
-            collect(HistorySourceError.rejected("synthetic denial", status_code=403))
+        for status_code in (401, 403):
+            with self.subTest(status_code=status_code), self.assertRaises(HistorySourceError):
+                collect(HistorySourceError.rejected("synthetic denial", status_code=status_code))
+            bundle = self.store.get_slot_history_bundle("healthy-system", "enc-a", 0, metric_limits=limits)
+            for name in limits:
+                marker = bundle["metric_observations"][name]
+                self.assertEqual(marker["state"], "unavailable")
+                self.assertEqual(marker["reason_code"], "ui_api_auth_failed")
         collect({}, slow=False)
         bundle = self.store.get_slot_history_bundle("healthy-system", "enc-a", 0, metric_limits=limits)
         self.assertEqual(bundle["latest_values"], dict.fromkeys(limits))
-        self.assertEqual(bundle["metric_observations"]["power_on_hours"]["state"], "refused")
+        self.assertEqual(bundle["metric_observations"]["power_on_hours"]["reason_code"], "ui_api_auth_failed")
+        self.assertNotIn("reason_code", bundle["metric_observations"]["temperature_c"])
         self.assertEqual(bundle["metric_observations"]["temperature_c"]["state"], "unavailable")
         self.assertEqual(bundle["sample_counts"], dict.fromkeys(limits, 1))
 

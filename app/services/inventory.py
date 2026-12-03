@@ -237,6 +237,7 @@ from app.services import snapshot_export
 from app.services.export_inventory_recovery import ExportInventory, ExportInventoryRecoveries, ExportInventoryUnavailable
 from app.services.inventory_snapshot_reads import FailedDiscovery, InventoryDiscoveryUnavailable, InventorySnapshotReadMixin
 from app.services.slot_detail_store import SlotDetailCacheEntry, SlotDetailStore
+from app.services.smart_read_failure import SmartFailureReason, SmartSshFailure, smart_failure_reason
 from app.services.smartctl_status import smartctl_exit_flags
 from app.services.supermicro_bmc import BMCInventory, SupermicroBMCService, bmc_request_url
 from app.services.supermicro_bmc import _normalize_bmc_host as normalize_bmc_host
@@ -1724,32 +1725,6 @@ SMART_SSH_REMOTE_FAILURE_MESSAGE = "SMART data collection over SSH failed."
 
 def _public_device_path(device_path: str) -> str:
     return device_path if _PUBLIC_DEVICE_PATH.fullmatch(device_path) else "this disk"
-
-
-class SmartSshFailure(str):
-    """A SMART-over-SSH failure, with its origin recorded where it is produced.
-
-    Only ``public_message`` is shown to the operator. ``kind`` and a real
-    remote ``exit_status``, when known, are the facts used in the service log.
-    """
-
-    kind: str
-    public_message: str | None
-    exit_status: int | None
-
-    def __new__(
-        cls,
-        text: str,
-        *,
-        kind: str,
-        public_message: str | None = None,
-        exit_status: int | None = None,
-    ) -> "SmartSshFailure":
-        failure = super().__new__(cls, text)
-        failure.kind = kind
-        failure.public_message = public_message
-        failure.exit_status = exit_status if isinstance(exit_status, int) and not isinstance(exit_status, bool) else None
-        return failure
 
 
 def _smart_ssh_failure_public_message(error: str) -> str:
@@ -7244,14 +7219,17 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                 slot_view, loaded_entries=await batch.entries(),
             )
 
-        async def merge_fallback(fallback: SmartSummaryView, *, failed: bool = False) -> SmartSummaryView | None:
+        async def merge_fallback(fallback: SmartSummaryView, reason: SmartFailureReason | None = None) -> SmartSummaryView | None:
             persisted = await persisted_summary()
-            if failed:
-                fallback.unavailable_reason = "refused"
+            if reason is not None:
+                fallback.unavailable_reason = reason
                 if self._admit_smart_summary_to_saved_row(slot_view, fallback, expected_generation=generation_token, cache_key=cache_key):
                     await persist(fallback)
             if persisted is not None:
-                if failed or persisted.unavailable_since:
+                if reason is not None:
+                    # Last-known readings may supplement the answer, not a past read's refusals.
+                    persisted = persisted.model_copy(update={"unread_fields": []})
+                if reason is not None or persisted.unavailable_since:
                     fallback.unavailable_since = fallback.unavailable_since or persisted.unavailable_since
                     fallback.unavailable_reason = fallback.unavailable_reason or persisted.unavailable_reason
                     if persisted.available:
@@ -7279,7 +7257,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                 and candidates
                 and self._summary_needs_ssh_enrichment(summary, slot_view, candidates)
             ):
-                ssh_summary, _ssh_error = await self._fetch_smart_summary_over_ssh(
+                ssh_summary, ssh_error = await self._fetch_smart_summary_over_ssh(
                     candidates,
                     hosts=self._build_quantastor_preferred_hosts(slot_view),
                     device_type=smartctl_device_type,
@@ -7289,8 +7267,8 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                     if ssh_summary.available:
                         summary.unavailable_reason = None
                     summary = self._merge_missing_smart_fields(summary, self._merge_smart_summary(slot_view, ssh_summary))
-                elif _ssh_error and not summary.available:
-                    summary.unavailable_reason = "refused"
+                elif not summary.available:
+                    summary.unavailable_reason = smart_failure_reason(ssh_error)
             if self._admit_smart_summary_to_saved_row(
                 slot_view,
                 summary,
@@ -7361,11 +7339,12 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                     else "No SMART data is available for this bay."
                 ),
             )
-            cached_fallback = await merge_fallback(fallback, failed=True)
+            cached_fallback = await merge_fallback(fallback, smart_failure_reason(error_message))
             self._observe_smart_summary_request("fallback")
             return cached_fallback or fallback
 
         last_error: str | None = None
+        reason: SmartFailureReason = "unavailable"
         api_summary: SmartSummaryView | None = None
         api_candidate: str | None = None
         for candidate in candidates:
@@ -7378,6 +7357,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             except TrueNASAPIError as exc:
                 log_failure(logger, "SMART API collection", exc)
                 last_error = public_smart_failure_message(exc)
+                reason = smart_failure_reason(exc)
                 continue
 
             api_summary = self._merge_smart_summary(
@@ -7405,7 +7385,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                         self._parse_smart_payload_for_slot(slot_view, enrichment_payload, text=True),
                     )
             if self._summary_prefers_core_ssh_json(api_summary, slot_view, candidates):
-                ssh_summary, _ssh_error = await self._fetch_smart_summary_over_ssh(
+                ssh_summary, ssh_error = await self._fetch_smart_summary_over_ssh(
                     candidates,
                     device_type=smartctl_device_type,
                     slot_view=slot_view,
@@ -7415,6 +7395,8 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                         self._merge_smart_summary(slot_view, ssh_summary),
                         api_summary,
                     )
+                elif not api_summary.available:
+                    api_summary.unavailable_reason = smart_failure_reason(ssh_error)
             if api_summary.transport_protocol is None and transport != "unknown":
                 api_summary.transport_protocol = transport
 
@@ -7447,15 +7429,16 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                     self._observe_inventory_cache_metrics()
                 self._observe_smart_summary_request("ssh-live")
                 return ssh_summary
+            reason = smart_failure_reason(ssh_error)
+            last_error = _smart_ssh_failure_public_message(ssh_error) if ssh_error else None
             if ssh_error:
                 _log_smart_ssh_failure(ssh_error)
-                last_error = _smart_ssh_failure_public_message(ssh_error)
 
         fallback = self._fallback_smart_summary(
             slot_view,
             last_error or "SMART summary is unavailable for this slot.",
         )
-        cached_fallback = await merge_fallback(fallback, failed=True)
+        cached_fallback = await merge_fallback(fallback, reason)
         self._observe_smart_summary_request("fallback")
         return cached_fallback or fallback
 
@@ -7633,6 +7616,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                             slot_lookup.get(slot),
                             public_smart_failure_message(exc),
                         )
+                        summary.unavailable_reason = smart_failure_reason(exc)
                     return SmartBatchItem(slot=slot, summary=summary)
 
             async def complete_batch() -> list[SmartBatchItem]:
@@ -12204,7 +12188,8 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                     else ""
                 ),
             )
-            fallback.unavailable_reason = "refused" if summary.unread_fields else "absent"
+            # Only the fields named below were reported and refused; the others were absent.
+            fallback.unavailable_reason = "absent"
             fallback.unread_fields = summary.unread_fields
             return fallback
         return summary

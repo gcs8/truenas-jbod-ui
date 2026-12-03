@@ -2,8 +2,8 @@
 
 The fixtures in ``tests/fixtures/history_released_schemas/`` are the exact
 ``SCHEMA`` strings from ``history_service/store.py`` at the release tags
-v0.8.0, v0.21.2 and v0.22.2 (v0.23.0 has the same text as v0.22.2). The tests
-here check three things:
+v0.8.0, v0.21.2, v0.22.2 and v0.24.0 (v0.23.0 has the same text as v0.22.2).
+The tests cover three upgrade and rollback contracts:
 
 * Every supported predecessor upgrades, and reopening it afterwards is
   idempotent. Row contents, identity keys, the counter table and
@@ -14,7 +14,8 @@ here check three things:
 * A database this build upgraded still takes the released v0.22.2 ``SCHEMA``
   and an old-shaped insert, so the previous image can read it and keeps the
   post-upgrade rows. The same file stamped newer than this build is refused
-  before any write.
+  before any write. The v0.24.0 fixture also exercises the lazy observation
+  column and the compatibility of writes after rollback.
 
 All databases are synthetic and live in a temporary directory.
 """
@@ -40,7 +41,7 @@ from history_service.store import CURRENT_SCHEMA_VERSION, HistoryStore
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "history_released_schemas"
-RELEASED_SCHEMAS = ("v0.8.0", "v0.21.2", "v0.22.2")
+RELEASED_SCHEMAS = ("v0.8.0", "v0.21.2", "v0.22.2", "v0.24.0")
 
 requires_posix_migration_lock = unittest.skipUnless(
     importlib.util.find_spec("fcntl") is not None,
@@ -282,6 +283,11 @@ class ReleasedSchemaUpgradeTests(unittest.TestCase):
                 "history_maintenance_state",
             ),
         }
+        # v0.24.0 added chronological indexes, not tables. Pin the full tagged SCHEMA.
+        expected["v0.24.0"] = expected["v0.22.2"]
+        released_schema = (FIXTURES / "v0.24.0.sql").read_text(encoding="utf-8")
+        self.assertEqual(hashlib.sha256(released_schema.encode()).hexdigest(),
+                         "8705d0c6f16c276d3420dbae18aa0081e491eec483dd99136087643b86474920")
         for release, tables in expected.items():
             with self.subTest(release=release):
                 path = self._database(f"shape-{release}", release)

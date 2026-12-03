@@ -49,7 +49,7 @@ def valid_lifetime(value: Any) -> bool:
 
 def build_metric_samples(slot_record: SlotStateRecord, summary: dict[str, Any], observed_at: str,
                          field_names: tuple[str, ...], *, states: dict | None = None,
-                         logger: logging.Logger) -> list[MetricSample]:
+                         reason_code: str | None = None, logger: logging.Logger) -> list[MetricSample]:
     samples = []
     unread = summary.get("unread_fields")
     reason = summary.get("unavailable_reason")
@@ -72,7 +72,8 @@ def build_metric_samples(slot_record: SlotStateRecord, summary: dict[str, Any], 
             state = "invalid"
         if states is not None:
             # Null in a JSON merge patch clears a preceding non-reading on recovery.
-            states[field_name] = {"state": state, "observed_at": observed_at} if state else None
+            # An omitted nested key would retain a prior batch failure's reason in json_patch.
+            states[field_name] = {"state": state, "observed_at": observed_at, "reason_code": reason_code} if state else None
         if state:
             continue
         value_integer = int(value) if isinstance(value, int) else None
