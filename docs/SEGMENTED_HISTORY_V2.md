@@ -167,8 +167,33 @@ docker compose run --rm --entrypoint python enclosure-history scripts/migrate_se
 Recovery is phase-bound. It restores or finalizes only when the live source
 matches a digest allowed by the durable journal. A divergent live database is
 preserved and recovery fails. A segment published immediately before a crash is
-removed only when its filename, size, digest, inode, and one-link or two-link
+retired only when its filename, size, digest, inode, and one-link or two-link
 publication state match the journal.
+
+If rollback stops while publishing its marker, startup cancels an unstarted
+rollback. Repeating the explicit rollback instead completes it. A catalog
+still linked to its publisher's temporary name is verified against its sealed
+segments before rollback reconciles the names. Unexpected links or files
+stop rollback before the hot database is replaced.
+
+Migration recovery retains displaced History files in `.migration-quarantine`
+inside the segments directory. The receipt identifies the quarantine and the
+publisher names reconciled during rollback. Allow room for the pre-rollback hot
+database. Keep the quarantine until the recovered History has been verified;
+it is not an active catalog or a substitute for a backup.
+
+A crash before publication can leave a lone `.catalog-XXXXXXXX.json` or
+`.migration-pending-XXXXXXXX.json`. Rollback lists recognized temporaries on
+its dry run and moves them to quarantine on `--apply` without using their
+contents. They must belong to the user running rollback. Markers must be `0600`;
+for catalogs, `0600` is the initial mode and `0640` is the publication mode.
+
+If rollback names a temporary with unexpected ownership or permissions (for
+example, a marker from an older root-run container), leave the service and all
+writers stopped. Record its name, ownership and links. Verify it is not the
+active catalog, marker, or a linked peer. Only then have an administrator move
+the named file intact to a private location outside the segments directory and
+repeat the dry run. Do not delete it or change its permissions to pass the check.
 
 ### Leftover staging artifact
 
