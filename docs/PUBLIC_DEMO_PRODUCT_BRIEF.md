@@ -25,8 +25,9 @@ The checked artifact supports these offline actions:
 - turn on heat-map mode and scrub the preloaded timeline;
 - open the saved Connections summary, then choose **Open full page** to explore
   Storage Lanes, Impact Map, Physical Trace, Disk Path and Topology. The map
-  shows synthetic disk-port identities and controller-local PHYs. It cannot
-  refresh, read SMART from a host, or rename equipment.
+  shows which controller reaches each bay and whether that member is active or
+  passive. Expanders, cables and PHYs read as not read. It cannot refresh, read
+  SMART from a host, or rename equipment.
 
 The artifact makes no API request. Refresh, setup, export, disk-sync, mapping, locator, and LED controls are absent, disabled, or hidden. Browser tests fail if an offline interaction contacts another origin or exposes an actionable live-only control.
 
@@ -40,9 +41,9 @@ A successful demo check proves only that the checked public fixture renders and 
 
 `tests/fixtures/public_demo/public_demo.json` is the only data input. The next stable build includes a system selector for TrueNAS CORE, TrueNAS SCALE and QuantaStor HA. Each system has its own enclosure layouts, saved views, SMART details and sample history. The two HA head selections show the same shared disks, not two independent sets.
 
-The CORE top-loader also has a saved wiring map for the full Storage Fabric page. Its two controller path groups and their active and passive members follow the saved bays. Its expander chain, cables and PHY numbers are an invented example, labeled as such on the page. Other enclosures and systems do not borrow it.
+The CORE top-loader also opens the full Storage Fabric page. It shows the two controller path groups and the active and passive members of the saved bays. Expanders, cable routes and PHYs were not captured, so the page reports them as not read and draws no cable. Other enclosures and systems do not get this page.
 
-The project owner chose to mirror a real deployment's hardware: chassis geometry, drive models, capacities, vdev layout and known path wiring. Every identifier, name, serial, address and telemetry value is synthetic. The 6048R and 2028R profiles stand in for the unconfirmed SCALE and QuantaStor chassis faces; the fixture omits unverified pool memberships. Apart from the labeled CORE example, it draws no cable routes.
+The project owner chose to mirror a real deployment's hardware: chassis geometry, drive models, capacities, vdev layout and known path wiring. Every identifier, name, serial, address and telemetry value is synthetic. The 6048R and 2028R profiles stand in for the unconfirmed SCALE and QuantaStor chassis faces; the fixture omits unverified pool memberships and cable routes.
 
 `app/services/public_demo_fixture.py` rejects unknown fields and values that do not match the fixture contract. `scripts/build_public_demo.py` ignores ambient app configuration and local runtime state. `scripts/public_demo_inputs.py` declares the complete source graph. The generated artifact embeds a hash for every declared input.
 

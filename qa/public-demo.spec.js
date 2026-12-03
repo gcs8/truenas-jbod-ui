@@ -63,6 +63,10 @@ for (const [width, height] of currentSourceDemo ? [[1280, 720], [1920, 1080]] : 
     await page.locator("#sas-fabric-toggle-button").click();
     const open = page.locator("#demo-open-fabric");
     await open.click();
+    // Only controller membership was captured: no cable is drawn and the
+    // uncaptured expanders read as not read, never as zero.
+    await expect(page.locator("#fabric-summary-expanders")).toHaveText("not read");
+    await expect(page.locator("#demo-storage-fabric")).toContainText("Expanders, cables and PHYs were not captured.");
     for (const [mode, title, selector] of [
       ["lanes", "Storage Lanes", ".fabric-lane-board"], ["impact", "Impact Map", ".fabric-impact-card"],
       ["trace", "Physical Trace", ".fabric-trace-grid"], ["disk", "Disk Path", ".disk-path-view"],

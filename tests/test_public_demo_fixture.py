@@ -599,15 +599,13 @@ class PublicDemoFixtureTests(unittest.IsolatedAsyncioTestCase):
                 own_paths = {p["id"] for p in fabric.paths if slot.slot in p["slots"]}
                 self.assertEqual({i for i in trace.node_ids if i.startswith("path:")}, own_paths)
                 self.assertTrue({"host", bay} <= set(trace.node_ids) <= nodes)
-                # As in the live producer, only the bay's own paths and the
-                # physical enclosure that holds it link into the bay.
-                feeds = {links[i].source for i in trace.link_ids if links[i].target == bay}
-                holders = {e["id"] for e in fabric.enclosures if slot.slot in e["related_slots"]}
-                self.assertEqual({s for s in feeds if s.startswith("path:")}, own_paths)
-                self.assertEqual(feeds - own_paths, holders)
-        # Each controller's observation of a dual-pathed bay stays on its canonical trace.
-        self.assertEqual([(row["controller"], row["state"]) for row in traces["bay:57"].metrics["mpr_devices"]],
+                self.assertEqual({links[i].source for i in trace.link_ids if links[i].target == bay}, own_paths)
+        # Each controller's observation of a bay lives on that bay's own trace,
+        # as in the live producer. Topology reports any bay trace that names
+        # no bay node as not drawn, so the demo emits none.
+        self.assertEqual([(m["controller"], m["state"]) for m in traces["bay:57"].metrics["path_states"]],
                          [("demo-hba-0", "passive"), ("demo-hba-1", "active")])
+        self.assertEqual({t.id for t in fabric.traces if t.kind == "bay"} - nodes, set())
 
     def test_top_loader_path_states_agree_in_bays_and_fabric(self) -> None:
         bundle = build_public_demo_snapshot_bundle()
@@ -736,12 +734,21 @@ class PublicDemoFixtureTests(unittest.IsolatedAsyncioTestCase):
             for slot_number in path["slots"]
         ]
         self.assertEqual(sorted(lane_one), sorted(lane_two))
-        self.assertEqual(len(set(lane_one)), 45)
-        self.assertEqual(len(lane_one), len(set(lane_one)))
-        self.assertEqual(len(lane_two), len(set(lane_two)))
+        self.assertEqual(len(lane_one), 45)
+
+        kinds = {node["kind"] for node in payload["nodes"]}
+        self.assertEqual(kinds, {"host", "controller", "path", "ses-enclosure", "bay"})
+        self.assertEqual(
+            sorted(trace["kind"] for trace in payload["traces"] if trace["kind"] != "bay"),
+            ["path", "path", "path"],
+        )
         # Standby members stay passive; the demo invents no failed path.
+        self.assertEqual(sum(trace["kind"] == "bay" for trace in payload["traces"]), 60)
         self.assertIn("bay:57", {trace["id"] for trace in payload["traces"]})
-        self.assertEqual([p["state"] for p in payload["paths"]], ["active", "passive", "active"])
+        self.assertEqual(
+            [path["state"] for path in payload["paths"]],
+            ["active", "passive", "active"],
+        )
         self.assertTrue(all(node["status"] == "online" for node in payload["nodes"] if node["kind"] == "controller"))
         seeds = {c.id: c for c in load_public_demo_fixture().scope().enclosure.storage_fabric.controllers}
         self.assertEqual([p["display_label"] for p in payload["paths"]],
@@ -749,57 +756,31 @@ class PublicDemoFixtureTests(unittest.IsolatedAsyncioTestCase):
                           for g in seeds[p["controller"]].paths if p["id"].endswith(":" + g.id)])
         self.assertEqual({c["name"]: c["display_label"] for c in payload["controllers"]},
                          {key: seed.label for key, seed in seeds.items()})
-        # Two populated bays report no member. A saved example cannot vouch that
-        # the controller read was whole, so they stay in the inventory group.
-        self.assertNotIn("controller_read", payload["raw"])
+        # Expanders, cables and PHYs were never captured: they read as not
+        # read, and populated bays without a member stay in the inventory group.
+        self.assertEqual(payload["raw"]["controller_read"], {"counts": {"expanders": "not_read"}})
         # mprutil reports adapter temperature as text such as "43 C"; the
         # topology hover reads only that form.
         self.assertEqual({c["name"]: c["temperature"] for c in payload["controllers"]},
                          {key: f"{seed.temperature_c} C" for key, seed in seeds.items()})
 
-    def test_wiring_refuses_unbounded_or_ambiguous_endpoint_evidence(self) -> None:
+    def test_storage_fabric_map_draws_only_verified_membership(self) -> None:
+        """Only which controller reaches each bay, and in which state, is known."""
+        fabric = build_public_demo_sas_fabric()
+        self.assertEqual(fabric.expanders, [])
+        self.assertEqual({link.kind for link in fabric.links}, {"host-controller", "controller-path", "path-bay"})
+        self.assertTrue(all(link.reported_lanes is None for link in fabric.links))
+        for controller in fabric.controllers:
+            self.assertFalse({"sas_address", "phy_rows", "board", "chip"} & controller.keys())
+        scope = load_public_demo_fixture().scope()
+        members = {slot.slot: {f"controller:demo-hba-{i}" for i in slot.controllers} for slot in scope.slots}
+        for trace in fabric.traces:
+            if trace.id == f"bay:{trace.slots[0]}" and trace.kind == "bay":
+                self.assertEqual({n for n in trace.node_ids if n.startswith("controller:")}, members[trace.slots[0]])
         source = json.loads(PUBLIC_DEMO_FIXTURE_PATH.read_text(encoding="utf-8"))
-        chip = source["systems"][0]["enclosures"][0]["storage_fabric"]["wiring"]["domains"][0]["expanders"][0]
-        for field, invalid in (("parent", 0), ("ports", chip["ports"] * 61),
-                               ("lanes", [chip["lanes"][0]] * 2), ("enclosure", 127),
-                               ("sas_address", "not-a-fixture-field")):
-            with self.subTest(field=field):
-                from unittest.mock import patch
-                with patch.dict(chip, {field: invalid}), self.assertRaises(ValidationError):
-                    PublicDemoFixture.model_validate(source)
-
-    def test_standalone_wiring_has_owned_dual_ports_and_reciprocal_lanes(self) -> None:
-        payload = build_public_demo_sas_fabric()
-        cables = [edge for edge in payload.links if edge.kind in {"controller-expander", "expander-expander"}]
-        self.assertCountEqual([edge.kind for edge in cables], ["controller-expander"] * 2 + ["expander-expander"] * 2)
-        expected = {s.slot: bool(s.device_name) for s in load_public_demo_fixture().scope().slots}
-        self.assertEqual({n.slot: n.metrics.get("present") for n in payload.nodes if n.kind == "bay"}, expected)
-        endpoints = {n.id: n for n in payload.nodes}
-        for cable in cables:
-            source, target = endpoints[cable.source], endpoints[cable.target]
-            hba = source.kind == "controller"
-            for lane in cable.reported_lanes.lanes:
-                upstream = next(r for r in source.raw["phy_rows" if hba else "phys"] if r["phy"] == lane.source_phy)
-                downstream = next(r for r in target.raw["phys"] if r["phy"] == lane.target_phy)
-                self.assertEqual(upstream.get("device_handle" if hba else "dev_handle"), target.raw["dev_handle"])
-                self.assertEqual(downstream.get("dev_handle"), upstream["controller_handle"] if hba else source.raw["dev_handle"])
-            self.assertEqual(cable.reported_lanes.lane_count, 8)
-            self.assertEqual(len(set(cable.reported_lanes.source_phys)), 8)
-            self.assertEqual(len(set(cable.reported_lanes.target_phys)), 8)
-        joined = [t for t in payload.traces if t.kind == "bay" and t.metrics.get("mpr_devices")]
-        self.assertEqual(len(joined), 45)
-        ports = set()
-        nodes = {n.id: n for n in payload.nodes}
-        for bay in joined:
-            rows = bay.metrics["mpr_devices"]
-            self.assertEqual(len(rows), 2)
-            self.assertEqual(len({r["controller"] for r in rows}), 2)
-            for row in rows:
-                expander = nodes[row["expander_ids"][0]]
-                self.assertEqual(expander.controller_id, "controller:" + row["controller"])
-                self.assertEqual(sum(phy.get("dev_handle") == row["handle"] for phy in expander.raw["phys"]), 1)
-                ports.add(row["sas_address"])
-        self.assertEqual(len(ports), 90)
+        source["systems"][0]["enclosures"][0]["storage_fabric"]["wiring"] = {"domains": []}
+        with self.assertRaises(ValidationError):
+            PublicDemoFixture.model_validate(source)
 
     def test_public_demo_html_embeds_the_frozen_storage_fabric(self) -> None:
         bundle = build_public_demo_snapshot_bundle()

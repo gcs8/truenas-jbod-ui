@@ -48,7 +48,6 @@ from app.models.domain import (
 )
 from app.script_json import register_script_json_filters
 from app.services.profile_registry import ProfileRegistry
-from app.services.public_demo_wiring import DemoWiring, build_wiring_snapshot
 from app.services.snapshot_export import SnapshotExportService
 from app.services.storage_view_templates import get_storage_view_template
 from app.services.storage_views import (
@@ -209,7 +208,6 @@ class PublicDemoFabricController(FixtureModel):
 
 
 class PublicDemoStorageFabric(FixtureModel):
-    wiring: DemoWiring | None = None
     controllers: list[PublicDemoFabricController] = Field(min_length=2, max_length=2)
 
     @model_validator(mode="after")
@@ -234,13 +232,6 @@ class DemoShelf(PublicDemoEnclosure):
         if [s.slot for s in self.slots] != list(range(expected)):
             raise ValueError("bay sequence does not match the profile")
         if self.storage_fabric:
-            wiring = self.storage_fabric.wiring
-            if wiring:
-                if {n for group in wiring.enclosure_bays for n in group} != {s.slot for s in self.slots}:
-                    raise ValueError("wiring must cover the selected enclosure")
-                wired = {d.controller: {n for chip in d.expanders for n, _ in chip.ports} for d in wiring.domains}
-                if wired != {c.id: set(c.slot_numbers) for c in self.storage_fabric.controllers}:
-                    raise ValueError("wired ports must match controller bay membership")
             for slot in self.slots:
                 paths = [i for i, c in enumerate(self.storage_fabric.controllers) if slot.slot in c.slot_numbers]
                 if paths != slot.controllers:
@@ -469,8 +460,6 @@ def build_public_demo_sas_fabric(
     seed = source.enclosure.storage_fabric
     if seed is None:
         return None
-    if seed.wiring is not None:
-        return build_wiring_snapshot(source, seed.wiring, member_device=_demo_member_device)
     slots_by_number = {slot.slot: slot for slot in source.slots}
 
     nodes: list[SasFabricNode] = [
@@ -524,7 +513,8 @@ def build_public_demo_sas_fabric(
                 status="degraded" if degraded else "online",
                 related_slots=controller_slots,
                 metrics={
-                    "temperature": controller.temperature_c,
+                    # mprutil reports adapter temperature as text, as here.
+                    "temperature": f"{controller.temperature_c} C",
                     "firmware": controller.firmware,
                     "path_counts": path_counts,
                 },
@@ -538,7 +528,7 @@ def build_public_demo_sas_fabric(
                 "display_label": controller.label,
                 "device": controller.device,
                 "firmware": controller.firmware,
-                "temperature": controller.temperature_c,
+                "temperature": f"{controller.temperature_c} C",
                 "related_slots": controller_slots,
                 "path_counts": path_counts,
             }
@@ -611,20 +601,6 @@ def build_public_demo_sas_fabric(
                     "controller": controller.id, "state": path.state,
                     "device_name": _demo_member_device(slot, len(members)),
                 })
-                traces.append(
-                    SasFabricTrace(
-                        id=f"bay:{controller.id}:{slot_number}",
-                        label=f"Bay {slot_number:02d}",
-                        kind="bay",
-                        node_ids=[controller_id, enclosure_id],
-                        slots=[slot_number],
-                        metrics={
-                            "state": path.state,
-                            "occupied": slot.state != SlotState.empty,
-                        },
-                        evidence=["Owner-approved hardware mirror"],
-                    )
-                )
 
     traces.extend(bays.values())
     traces.sort(key=lambda trace: (trace.kind != "path", trace.id))
@@ -646,9 +622,14 @@ def build_public_demo_sas_fabric(
         enclosures=enclosures,
         paths=paths,
         warnings=[
-            "This offline map mirrors known paths. Controller names, addresses and readings are synthetic.",
+            "This offline map mirrors known paths: which controller reaches each bay, and whether that "
+            "member is active or passive. Expanders, cables and PHYs were not captured. Controller "
+            "names, addresses and readings are synthetic.",
         ],
-        raw={"fabric_domain": "sas_fabric", "fabric_kind": "core_mpr"},
+        # Expanders, cables and PHYs were never captured, so they read as not
+        # read rather than as an empty or invented chain.
+        raw={"fabric_domain": "sas_fabric", "fabric_kind": "core_mpr",
+             "controller_read": {"counts": {"expanders": "not_read"}}},
     )
 
 

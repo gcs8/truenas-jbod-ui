@@ -46,7 +46,8 @@ test("the generated public demo embeds a frozen fabric payload that lights the b
     "a standby path remains passive in the exported map"
   );
   assert.ok(payload.paths.every((entry) => ["active", "passive"].includes(entry.state)), "no invented failure");
-  assert.equal(payload.expanders.length, 4);
+  assert.equal(payload.expanders.length, 0, "no expander or cable is invented");
+  assert.deepEqual(payload.raw.controller_read.counts, { expanders: "not_read" });
 
   const laneSlots = new Map();
   for (const entry of payload.paths) {
@@ -54,7 +55,7 @@ test("the generated public demo embeds a frozen fabric payload that lights the b
     entry.slots.forEach((slotNumber) => seen.add(slotNumber));
     laneSlots.set(entry.controller, seen);
   }
-  assert.equal(laneSlots.size, 2, "two controller domains");
+  assert.equal(laneSlots.size, 2, "two controller presentations");
   for (const [controller, slots] of laneSlots) {
     assert.ok(slots.size > 0 && slots.size < 60, `${controller} must light some bays and dim others`);
   }
@@ -63,14 +64,14 @@ test("the generated public demo embeds a frozen fabric payload that lights the b
   // empty placeholders; populated bays outside a lane become the dim ones.
   const laneOne = laneSlots.get("demo-hba-0");
   assert.equal(laneOne.has(45), false, "bay 45 is empty and outside lane one");
-  assert.equal(laneOne.has(57), true, "bay 57 has a member on each controller");
+  assert.equal(laneOne.has(57), true, "bay 57 has a path on each controller");
   assert.deepEqual(laneOne, laneSlots.get("demo-hba-1"));
   assert.equal(laneOne.size, 45);
 
-  assert.ok(
-    payload.traces.some((trace) => trace.id === "bay:57"),
-    "the capture clicks bay 57, so its bay trace must exist"
-  );
+  // Each controller's observation stays on the bay's own trace (path_states
+  // below); a bay trace naming no bay node would be reported as not drawn.
+  const bayNodes = new Set(payload.nodes.filter((node) => node.kind === "bay").map((node) => node.id));
+  assert.deepEqual(payload.traces.filter((trace) => trace.kind === "bay" && !bayNodes.has(trace.id)), []);
   const bay = payload.traces.find(trace => trace.id === "bay:57");
   assert.ok(bay, "clicking a bay looks up its unqualified trace ID");
   assert.deepEqual(bay.slots, [57]);

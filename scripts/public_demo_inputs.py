@@ -39,7 +39,6 @@ PUBLIC_DEMO_INPUT_PATHS: tuple[Path, ...] = tuple(
             Path("app/templates/base.html"),
             Path("app/templates/index.html"),
             Path("app/templates/sas_fabric.html"),
-            Path("app/services/public_demo_wiring.py"),
             Path("app/static/public_demo_fabric.js"),
             Path("app/static/sas_fabric_topology.css"),
             Path("app/static/sas_fabric_transport.js"),
