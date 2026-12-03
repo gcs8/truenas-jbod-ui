@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
-from history_service.segment_catalog import PublicationLink, hash_descriptor, open_regular_file, require_unchanged
+from history_service.segment_catalog import PublicationLink, file_identity, hash_descriptor, open_regular_file, require_unchanged
 
 QUARANTINE = ".migration-quarantine"
 logger = logging.getLogger(__name__)
@@ -89,7 +89,7 @@ def park(path: Path, st: os.stat_result) -> None:
         name = _name(path, st)
         parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            if os.stat(path.name, dir_fd=parent, follow_symlinks=False) != st:
+            if file_identity(os.stat(path.name, dir_fd=parent, follow_symlinks=False)) != file_identity(st):
                 raise ValueError("History migration artifact changed before quarantine.")
             try:
                 os.link(path.name, name, src_dir_fd=parent, dst_dir_fd=fd, follow_symlinks=False)

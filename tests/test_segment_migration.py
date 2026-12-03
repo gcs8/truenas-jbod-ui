@@ -265,6 +265,97 @@ migration.rollback_segmented_history(source=Path(source), segments_directory=Pat
                 self.assertIn(marker_bytes, retained)
                 self.assertIn(hot, retained)
 
+    def test_unlinked_catalog_after_forward_crash_survives_recovery_and_rollback(self) -> None:
+        script = '''
+import os, sys
+from pathlib import Path
+from history_service import segment_migration as migration
+link = os.link
+def interrupt(src, dst, *args, **kwargs):
+    if Path(dst).name == "catalog.json":
+        os._exit(73)
+    return link(src, dst, *args, **kwargs)
+os.link = interrupt
+migration.migrate_segmented_history(source=Path(sys.argv[1]), segments_directory=Path(sys.argv[2]),
+                                   cutoff="2025-01-02T00:00:00+00:00", key_id="test-key-1", apply=True)
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            source, segments = Path(tmp) / "history.db", Path(tmp) / "segments"
+            self._create_source_database(source)
+            original = source.read_bytes()
+            result = subprocess.run([sys.executable, "-c", script, str(source), str(segments)],
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 73, result.stderr)
+            temporary, = segments.glob(".catalog-*.json")
+            old_catalog = temporary.read_bytes()
+            self.assertIn("segments", json.loads(old_catalog))
+            self.assertFalse((segments / "catalog.json").exists())
+            for state in ("forward-rolled-back", "orphan-snapshot-removed"):
+                receipt = segment_migration.recover_pending_migration(source=source, segments_directory=segments, apply=True)
+                self.assertEqual(receipt["recovery_state"], state)
+                self.assertEqual(source.read_bytes(), original)
+            segment_migration.migrate_segmented_history(source=source, segments_directory=segments,
+                                                        cutoff="2025-01-02T00:00:00+00:00", key_id="test-key-2", apply=True)
+            before, hot = self._tree_snapshot(segments), source.read_bytes()
+            for apply in (False, True):
+                receipt = segment_migration.rollback_segmented_history(source=source, segments_directory=segments, apply=apply)
+                self.assertIn(temporary.name, receipt["publication_temporaries"])
+                if not apply:
+                    self.assertEqual(self._tree_snapshot(segments), before)
+                    self.assertEqual(source.read_bytes(), hot)
+            self.assertEqual(source.read_bytes(), original)
+            self.assertFalse(temporary.exists())
+            saved, = Path(receipt["quarantine_directory"]).glob(f"*-{temporary.name}")
+            self.assertEqual(saved.read_bytes(), old_catalog)
+
+    def test_untrusted_publication_temporary_names_manual_quarantine_before_mutation(self) -> None:
+        for prefix, mode, foreign_owner in ((".catalog-", 0o660, False), (".migration-pending-", 0o640, False),
+                                            (".migration-pending-", 0o600, True)):
+            with self.subTest(prefix=prefix, mode=mode, foreign_owner=foreign_owner), tempfile.TemporaryDirectory() as tmp:
+                source, segments, _ = self._rollback_fixture(Path(tmp))
+                temp = segments / f"{prefix}12345678.json"
+                temp.write_bytes(b"keep this file")
+                temp.chmod(mode)
+                before, hot = self._tree_snapshot(segments), source.read_bytes()
+                lstat = Path.lstat
+
+                def observed(path):
+                    st = lstat(path)
+                    if foreign_owner and path == temp:
+                        fields = list(st)
+                        fields[stat.ST_UID] = st.st_uid + 1
+                        return os.stat_result(fields)
+                    return st
+
+                for apply in (False, True):
+                    with patch.object(Path, "lstat", observed), self.assertRaises(ValueError) as refused:
+                        segment_migration.rollback_segmented_history(source=source, segments_directory=segments, apply=apply)
+                    self.assertIn(temp.name, str(refused.exception))
+                    self.assertIn("manually quarantine", str(refused.exception))
+                    self.assertEqual(self._tree_snapshot(segments), before)
+                    self.assertEqual(source.read_bytes(), hot)
+
+    def test_quarantine_ignores_atime_but_checks_nanosecond_identity(self) -> None:
+        for key in ("st_atime_ns", "st_mtime_ns", "st_ctime_ns"):
+            with self.subTest(key=key), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "artifact"
+                path.write_bytes(b"retain")
+                st = path.lstat()
+                fields = list(st)
+                ns = {name: getattr(st, name) for name in ("st_atime_ns", "st_mtime_ns", "st_ctime_ns")}
+                if key == "st_atime_ns":
+                    # Model an earlier read timestamp independently of mount policy.
+                    fields[stat.ST_ATIME] = ns[key] = 0
+                    segment_migration.quarantine.park(path, os.stat_result(fields, ns))
+                    self.assertFalse(path.exists())
+                    retained, = (path.parent / ".migration-quarantine").iterdir()
+                    self.assertEqual(retained.read_bytes(), b"retain")
+                else:
+                    ns[key] -= 1
+                    with self.assertRaisesRegex(ValueError, "changed before quarantine"):
+                        segment_migration.quarantine.park(path, os.stat_result(fields, ns))
+                    self.assertEqual(path.read_bytes(), b"retain")
+
     def test_legacy_catalog_pair_is_quarantined_on_rollback_and_recovery(self) -> None:
         for recovery in (False, True):
             with self.subTest(recovery=recovery), tempfile.TemporaryDirectory() as tmp:
@@ -272,6 +363,11 @@ migration.rollback_segmented_history(source=Path(source), segments_directory=Pat
                 catalog = segments / "catalog.json"
                 peer = segments / ".catalog-12345678.json"
                 os.link(catalog, peer)
+                # A distinct catalog temp created before chmod/write must not be
+                # interpreted as JSON or confused with the linked publisher peer.
+                unpublished = segments / ".catalog-12ab34_c.json"
+                unpublished.touch(mode=0o600)
+                unpublished.write_bytes(b"{")
                 metadata = catalog.read_bytes()
                 sealed = (segments / "segment-0001.sqlite3").read_bytes()
                 action = segment_migration.recover_pending_migration if recovery else segment_migration.rollback_segmented_history
@@ -280,12 +376,15 @@ migration.rollback_segmented_history(source=Path(source), segments_directory=Pat
                 self.assertEqual(source.read_bytes(), hot)
                 self.assertTrue(catalog.samefile(peer))
                 self.assertFalse((segments / ".migration-quarantine").exists())
+                self.assertEqual(unpublished.read_bytes(), b"{")
                 receipt = action(source=source, segments_directory=segments, apply=True)
-                self.assertIn(peer.name, json.dumps(receipt))
+                self.assertCountEqual(receipt["publication_temporaries"], [peer.name, unpublished.name])
                 self.assertEqual(source.read_bytes(), original)
                 self.assertFalse(catalog.exists())
                 self.assertFalse(peer.exists())
+                self.assertFalse(unpublished.exists())
                 retained = [p.read_bytes() for p in (segments / ".migration-quarantine").iterdir()]
+                self.assertIn(b"{", retained)
                 self.assertIn(metadata, retained)
                 self.assertIn(sealed, retained)
 
@@ -355,8 +454,10 @@ migration.rollback_segmented_history(source=Path(source), segments_directory=Pat
                     before = self._tree_snapshot(segments)
                     action = segment_migration.recover_pending_migration if recovery else segment_migration.rollback_segmented_history
                     for apply in (False, True):
-                        with self.assertRaises(ValueError):
+                        with self.assertRaises(ValueError) as refused:
                             action(source=source, segments_directory=segments, apply=apply)
+                        if not foreign_link:
+                            self.assertIn('"unexpected"', str(refused.exception))
                         self.assertEqual(source.read_bytes(), hot)
                         self.assertEqual(self._tree_snapshot(segments), before)
 

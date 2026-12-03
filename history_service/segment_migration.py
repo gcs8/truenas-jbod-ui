@@ -22,6 +22,7 @@ from history_service.segment_catalog import (
     PublicationLink,
     SEGMENT_ID_PATTERN,
     describe_names,
+    file_identity,
     open_regular_file,
     path_entry_exists,
     publication_link,
@@ -929,10 +930,11 @@ def _retire_rollback_artifact(
         while chunk := os.read(descriptor, 1024 * 1024):
             digest.update(chunk)
         current = os.stat(record["file_name"], dir_fd=directory_fd, follow_symlinks=False)
-        if digest.hexdigest() != record["sha256"] or current != os.fstat(descriptor) or (
-            current.st_dev, current.st_ino, current.st_mode, current.st_size, current.st_mtime_ns
-        ) != (
-            metadata.st_dev, metadata.st_ino, metadata.st_mode, metadata.st_size, metadata.st_mtime_ns
+        opened_identity = file_identity(metadata)
+        if (
+            digest.hexdigest() != record["sha256"]
+            or file_identity(current) != opened_identity
+            or file_identity(os.fstat(descriptor)) != opened_identity
         ):
             raise ValueError("Segmented history rollback cleanup integrity check failed.")
         if remove:
@@ -950,8 +952,9 @@ def _require_rollback_cleanup_files(
     expected = {record["file_name"] for record in inventory}
     quarantine.check_quarantine(directory)
     expected.update({MIGRATION_PENDING_MARKER, ".v1-rollback.sqlite3", quarantine.QUARANTINE, *temporary_names})
-    if any(path.name not in expected for path in directory.iterdir()):
-        raise ValueError("Segmented history rollback cleanup found an unauthenticated file.")
+    unexpected = scan_folder(directory, role="segments folder", matches=lambda name: name not in expected)
+    if unexpected:
+        raise ValueError(f"Segmented history rollback cleanup found an unauthenticated file: {describe_names(unexpected)}.")
     # Validate the whole surviving set before retiring any member.
     for record in inventory:
         _retire_rollback_artifact(directory, record, remove=False, catalog_link=catalog_link)
@@ -1034,18 +1037,23 @@ def _rollback_publications(
         ("catalog.json", catalog_link), (MIGRATION_PENDING_MARKER, marker_link),
     ) if link is not None]
     peers = [link.temporary.name for _, link in links]
-    # Older recovery could clear the canonical marker and leave its unpublished
-    # name behind. Never interpret a lone temporary as a migration decision.
+    # A crash before link() can leave an unpublished catalog or marker. Retain
+    # its bytes without interpreting them as a catalog or migration decision.
     leftovers = {}
     for name in scan_folder(directory, role="segments folder", matches=lambda name: bool(
-        re.fullmatch(r"\.migration-pending-[a-z0-9_]{8}\.json", name)
+        re.fullmatch(r"\.(?:catalog|migration-pending)-[a-z0-9_]{8}\.json", name)
     )):
         if name in peers:
             continue
         path = directory / name
         st = path.lstat()
-        if st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o600:
-            raise ValueError("Segmented history marker temporary is invalid.")
+        # mkstemp creates both as 0600; the catalog writer then applies SEGMENT_FILE_MODE.
+        modes = (0o600, SEGMENT_FILE_MODE) if name.startswith(".catalog-") else (0o600,)
+        if st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) not in modes:
+            raise ValueError(
+                f"Segmented history temporary {describe_names([name])} has unexpected ownership or permissions. "
+                "Quiesce History, verify the file is inactive, then manually quarantine it before retrying."
+            )
         quarantine.check_park(path, st)
         leftovers[path] = st
     names = (*peers, *(path.name for path in leftovers))

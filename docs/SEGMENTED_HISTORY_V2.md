@@ -182,6 +182,19 @@ publisher names reconciled during rollback. Allow room for the pre-rollback hot
 database. Keep the quarantine until the recovered History has been verified;
 it is not an active catalog or a substitute for a backup.
 
+A crash before publication can leave a lone `.catalog-XXXXXXXX.json` or
+`.migration-pending-XXXXXXXX.json`. Rollback lists recognized temporaries on
+its dry run and moves them to quarantine on `--apply` without using their
+contents. They must belong to the user running rollback. Markers must be `0600`;
+for catalogs, `0600` is the initial mode and `0640` is the publication mode.
+
+If rollback names a temporary with unexpected ownership or permissions (for
+example, a marker from an older root-run container), leave the service and all
+writers stopped. Record its name, ownership and links. Verify it is not the
+active catalog, marker, or a linked peer. Only then have an administrator move
+the named file intact to a private location outside the segments directory and
+repeat the dry run. Do not delete it or change its permissions to pass the check.
+
 ### Leftover staging artifact
 
 An unauthenticated staging error lists every unexpected
