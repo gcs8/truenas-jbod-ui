@@ -235,7 +235,8 @@ from app.services.ssh_probe import (
 from app.services import snapshot_export
 from app.services.export_inventory_recovery import ExportInventory, ExportInventoryRecoveries, ExportInventoryUnavailable
 from app.services.inventory_refresh_waits import (
-    SnapshotRefreshWaitTimeout, SnapshotStateBusyError, _await_retained, _BackgroundRefreshTicket, await_background_refresh,
+    SnapshotRefreshOutcome, SnapshotRefreshResultUnavailable, SnapshotRefreshWaitTimeout, SnapshotStateBusyError, _await_retained,
+    _BackgroundRefreshTicket, _SnapshotWaitBudget, await_background_refresh, bounded_refresh_deadline,
 )
 from app.services.inventory_snapshot_reads import (
     FailedDiscovery, InventoryDiscoveryUnavailable, InventorySnapshotReadMixin, discovery_failure_reason, ssh_disk_list_read,
@@ -1301,24 +1302,6 @@ _snapshot_build_source_publications: ContextVar[list[SourcePublication] | None] 
 _snapshot_background_refresh: ContextVar[bool] = ContextVar("snapshot_background_refresh", default=False)
 
 
-@dataclass(slots=True)
-class _SnapshotWaitBudget:
-    """Seconds one user request has spent queued behind background work."""
-
-    waited: float = 0.0
-    # A user Refresh joins a running refresh instead of answering busy at
-    # SNAPSHOT_REFRESH_WAIT_SECONDS (#1139); set at its first such wait.
-    join_until: float | None = None
-    # Set by shared_wait_budget(): every snapshot read in the block draws on
-    # this one budget instead of starting its own (#1144).
-    shared: bool = False
-
-    def join_deadline(self, now: float) -> float:
-        if self.join_until is None:
-            self.join_until = now + BACKGROUND_REFRESH_DEADLINE_SECONDS
-        return self.join_until
-
-
 # Set inside each supervised background refresh worker (#1125). A worker whose
 # ticket is abandoned keeps running until it can stop, but never publishes.
 _background_refresh_ticket: ContextVar[_BackgroundRefreshTicket | None] = ContextVar(
@@ -1337,9 +1320,9 @@ _user_refresh: ContextVar[bool] = ContextVar("user_refresh", default=False)
 def user_refresh(enabled: bool = True):
     """Mark reads in this block as a user's Refresh (#1139).
 
-    A Refresh that finds a background refresh running waits for it, up to that
-    refresh's own deadline, instead of answering busy after the short user
-    wait bound. A bay-assignment save's or clear's pre-write read joins the
+    A Refresh allows the longer of the short user wait and the worker's
+    remaining deadline, capped at one background deadline from the first
+    wait. A bay-assignment save's or clear's pre-write read joins the
     same way (#1141). Other reads keep the short bound.
     """
     token = _user_refresh.set(enabled)
@@ -2044,7 +2027,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         # probe goes to another expander (#1088 review).
         self._smp_counter_silent_probes: set[tuple[int, str]] = set()
         self._reset_smp_counter_plan()
-        self._snapshot_refresh_tasks: dict[str, asyncio.Task[None]] = {}
+        self._snapshot_refresh_tasks: dict[str, asyncio.Task[SnapshotRefreshOutcome]] = {}
         self._source_bundle_refresh_task: asyncio.Task[InventorySourceBundle | None] | None = None
         # Source generation the shared background source task started under.
         self._source_bundle_refresh_generation = -1
@@ -2265,14 +2248,13 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             expires = self._cache_until.get(key)
             needs_current = _user_refresh.get() and (force_refresh or expires is None or utcnow() >= expires)
             if ((needs_current or (not force_refresh and previous is None))
-                    and await self._join_snapshot_refresh(key)):
+                    and (outcome := await self._join_snapshot_refresh(key)) is not None):
                 if selected_enclosure_id is not None and self._canonical_enclosure_options is not None:
                     self._validate_enclosure_selection(selected_enclosure_id, self._canonical_enclosure_options)
                 key = selected_enclosure_id or self._canonical_default_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY
                 snapshot = self._cache.get(key)
                 if snapshot is None or snapshot is previous or key in self._snapshot_invalidated:
-                    # A completed worker need not have published a usable snapshot.
-                    raise SnapshotRefreshWaitTimeout(first_read=self._source_bundle is None and not self._cache)
+                    raise SnapshotRefreshResultUnavailable(outcome)
                 self._touch_snapshot_key(key)
                 add_perf_metadata(snapshot_cache="hit-after-wait", snapshot_cache_key=key)
                 self._observe_inventory_snapshot_request("hit-after-wait")
@@ -2310,27 +2292,29 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                 )
         return result
 
-    async def _join_snapshot_refresh(self, key: str) -> bool:
+    async def _join_snapshot_refresh(self, key: str) -> SnapshotRefreshOutcome | None:
         task = self._snapshot_refresh_tasks.get(key)
         if task is None or task.done() or task.cancelling():
-            return False
+            return None
         budget = _snapshot_wait_budget.get() or _SnapshotWaitBudget()
         started = asyncio.get_running_loop().time()
         self._begin_snapshot_activity(key)
         try:
-            await self._await_background_refresh(task, until=budget.join_deadline(started))
+            return await self._await_background_refresh(
+                task, until=budget.join_deadline(started, BACKGROUND_REFRESH_DEADLINE_SECONDS),
+                floor=started + SNAPSHOT_REFRESH_WAIT_SECONDS if _user_refresh.get() else None,
+            )
         finally:
             self._finish_snapshot_activity(key)
             budget.waited += asyncio.get_running_loop().time() - started
-        return True
 
     async def _await_background_refresh(
-        self, task: asyncio.Task[RetainedResultT], *, until: float | None = None,
+        self, task: asyncio.Task[RetainedResultT], *, until: float | None = None, floor: float | None = None,
     ) -> RetainedResultT:
         return await await_background_refresh(
             task, ticket=self._background_refresh_workers.get(task),
             deadline=until if until is not None else asyncio.get_running_loop().time() + BACKGROUND_REFRESH_DEADLINE_SECONDS,
-            first_read=lambda: self._source_bundle is None and not self._cache,
+            first_read=lambda: self._source_bundle is None and not self._cache, floor=floor,
         )
 
     def _background_refresh_overdue(self) -> bool:
@@ -2375,8 +2359,8 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         its own work between waits is not counted (#1125).
 
         A user's Refresh, and a bay-assignment write's pre-write read (#1141),
-        join the running refresh instead: they may wait until that refresh's
-        deadline, and at most BACKGROUND_REFRESH_DEADLINE_SECONDS in total from
+        join the running refresh instead: allow at least the short wait for
+        a near-deadline worker, but at most BACKGROUND_REFRESH_DEADLINE_SECONDS from
         the first such wait (#1139). It then reuses what the
         running refresh published when that meets its freshness requirement.
         An abandoned refresh is not waited on beyond the short bound.
@@ -2391,12 +2375,16 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         started = loop.time()
         wait_seconds = SNAPSHOT_REFRESH_WAIT_SECONDS - budget.waited
         if _user_refresh.get():
-            join_until = budget.join_deadline(started)
+            join_until = budget.join_deadline(started, BACKGROUND_REFRESH_DEADLINE_SECONDS)
             running_deadlines = [
                 ticket.deadline for ticket in self._background_refresh_workers.values() if not ticket.abandoned
             ]
             if running_deadlines:
-                wait_seconds = min(max(running_deadlines), join_until) - started
+                wait_seconds = bounded_refresh_deadline(
+                    max(running_deadlines), ceiling=join_until, floor=started + SNAPSHOT_REFRESH_WAIT_SECONDS,
+                ) - started
+            else:
+                wait_seconds = min(wait_seconds, join_until - started)
         try:
             async with asyncio.timeout(max(0.0, wait_seconds)):
                 await lock.acquire()
@@ -3050,7 +3038,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             task.cancel()
             self._mark_snapshot_invalidated(cache_key, fence=True)
 
-            def _finish_invalidation(completed: asyncio.Task[None], *, key: str = cache_key) -> None:
+            def _finish_invalidation(completed: asyncio.Task[SnapshotRefreshOutcome], *, key: str = cache_key) -> None:
                 if self._snapshot_refresh_tasks.get(key) is completed:
                     self._snapshot_refresh_tasks.pop(key, None)
                 # A request that began after this invalidation may already have
@@ -5062,8 +5050,10 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         inventory = self._peek_export_inventory(enclosure_id)
         if inventory is None or (view_inputs and self._opening_order_inputs_for(inventory[0]) is None):
             key = enclosure_id or self._canonical_default_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY
-            if await self._join_snapshot_refresh(key):
+            if (outcome := await self._join_snapshot_refresh(key)) is not None:
                 inventory = self._peek_export_inventory(enclosure_id)
+                if inventory is None:
+                    raise SnapshotRefreshResultUnavailable(outcome)
         if inventory is None:
             self._schedule_missing_export_inventory(enclosure_id)
             raise SnapshotRefreshWaitTimeout(first_read=self._source_bundle is None and not self._cache)
@@ -5455,7 +5445,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         )
         self._snapshot_refresh_tasks[cache_key] = task
 
-        def _cleanup(completed: asyncio.Task[None], *, key: str = cache_key) -> None:
+        def _cleanup(completed: asyncio.Task[SnapshotRefreshOutcome], *, key: str = cache_key) -> None:
             _unregister(completed)
             if key in self._snapshot_invalidated or key not in self._cache:
                 self._remove_snapshot_state_key(key)
@@ -5469,13 +5459,14 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
 
     async def _background_snapshot_refresh(
         self, cache_key: str, *, default_selection: bool = False, read_layout: Callable[[], Awaitable[None]] | None = None,
-    ) -> None:
+    ) -> SnapshotRefreshOutcome:
+        """Report worker failure to joiners; they check publication for their own layout."""
         background_token = _snapshot_background_refresh.set(True)
         try:
             if read_layout is not None:
                 await read_layout()
                 self._observe_background_snapshot_refresh("completed", "export-layout")
-                return
+                return SnapshotRefreshOutcome.COMPLETED
             observed_snapshot_publication = self._snapshot_published_sequence.get(cache_key, -1)
             source_task = self._schedule_background_source_bundle_refresh()
             # A shared source task that began before the invalidation which
@@ -5490,7 +5481,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             if source_bundle is None:
                 # The source refresh already logged its own failure.
                 self._observe_background_snapshot_refresh("source-unavailable", "source-refresh-failed")
-                return
+                return SnapshotRefreshOutcome.FAILED
             minimum_source_publication = source_bundle.publication
             if (
                 cache_key not in self._snapshot_invalidated
@@ -5500,7 +5491,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             ):
                 logger.debug("Background snapshot refresh reused a newer publication.")
                 self._observe_background_snapshot_refresh("reused", "newer-publication")
-                return
+                return SnapshotRefreshOutcome.COMPLETED
             result = await self._get_snapshot_result(
                 force_refresh=True,
                 selected_enclosure_id=None if default_selection or cache_key == SNAPSHOT_NO_ENCLOSURE_KEY else cache_key,
@@ -5508,6 +5499,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                 minimum_source_publication=minimum_source_publication,
             )
             self._observe_background_snapshot_refresh("completed", str(getattr(result, "cache_state", "unknown")))
+            return SnapshotRefreshOutcome.COMPLETED
         except SupersededSnapshotRefreshError as exc:
             # Another enclosure published newer topology first, possibly while
             # this build saved its bay details, and the cached value cannot
@@ -5516,6 +5508,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             # Not an error (#928, #1169).
             logger.debug("Background snapshot refresh was superseded (reason=%s).", exc.reason)
             self._observe_background_snapshot_refresh("superseded", exc.reason)
+            return SnapshotRefreshOutcome.COMPLETED
         except SnapshotStateBusyError as exc:
             if not _background_refresh_abandoned():
                 # ``reason`` is a fixed token the raising branch set.
@@ -5525,9 +5518,11 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                 # Already reported when it was abandoned (#1125).
                 logger.info("Discarded the late result of an abandoned snapshot refresh.")
                 self._observe_background_snapshot_refresh("abandoned", exc.reason)
+            return SnapshotRefreshOutcome.FAILED
         except Exception as exc:  # noqa: BLE001 - background refreshes should stay best-effort.
             log_failure(logger, "Background snapshot refresh", exc, level=logging.ERROR)
             self._observe_background_snapshot_refresh("failed", "unexpected")
+            return SnapshotRefreshOutcome.FAILED
         finally:
             _snapshot_background_refresh.reset(background_token)
 

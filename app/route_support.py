@@ -59,7 +59,7 @@ from app.services.inventory import (
     UnknownEnclosureError,
     public_smart_failure_message,
 )
-from app.services.inventory_refresh_waits import SnapshotRefreshJoinTimeout
+from app.services.inventory_refresh_waits import SnapshotRefreshJoinTimeout, SnapshotRefreshResultUnavailable
 from app.services.inventory_registry import InventoryRegistry, SystemNotConfiguredError
 from app.services.ssh_probe import SSH_CONNECTION_IDLE_SECONDS
 from app.services.mapping_store import (
@@ -143,6 +143,7 @@ EXCEPTION_RESPONSES: dict[type[Exception], ErrorResponseSpec] = {
     SnapshotStateBusyError: ErrorResponseSpec(status_code=503, retry_after_seconds=1),
     # A request stopped waiting on a background refresh that is still running (#1125).
     SnapshotRefreshWaitTimeout: ErrorResponseSpec(status_code=503, retry_after_seconds=2),
+    SnapshotRefreshResultUnavailable: ErrorResponseSpec(status_code=503, retry_after_seconds=2),
     InventoryDiscoveryUnavailable: ErrorResponseSpec(status_code=503),
     ExportInventoryUnavailable: ErrorResponseSpec(
         status_code=503, detail="The inventory refresh did not provide the data needed for this estimate. "
@@ -923,15 +924,17 @@ async def readback_after_write(
     options: dict[str, Any] = {} if force_refresh is None else {"force_refresh": force_refresh}
     try:
         snapshot = await service.get_snapshot(**options, selected_enclosure_id=enclosure_id)
-    except SnapshotRefreshWaitTimeout as exc:
+    except (SnapshotRefreshWaitTimeout, SnapshotRefreshResultUnavailable) as exc:
+        problem = (exc.summary if isinstance(exc, SnapshotRefreshResultUnavailable)
+                   else "The inventory refresh has not finished.")
         if fallback is None:
             raise HTTPException(
                 status_code=503,
-                detail=f"{change} The inventory is still refreshing, so reload the page in a moment to see it.",
+                detail=f"{change} {problem} Reload the page in a moment to see it.",
                 headers={"Retry-After": "2"},
             ) from exc
         warning = (
-            f"{change} The inventory refresh has not finished, so the bays shown are from before "
+            f"{change} {problem} The bays shown are from before "
             "this change. Reload the page in a moment to see it."
         )
         return fallback.model_copy(update={"warnings": [warning, *fallback.warnings]}), warning
@@ -955,8 +958,10 @@ async def resolve_read_layout_slots(
     try:
         return await resolve_layout_slots(service, selected_enclosure_id), "verified"
     except HTTPException as exc:
-        # A joined read that timed out is retryable, not an unknown layout.
-        if exc.status_code != 503 or isinstance(exc.__cause__, SnapshotRefreshJoinTimeout):
+        # A joined read with no result is retryable, not an unknown layout.
+        if exc.status_code != 503 or isinstance(
+            exc.__cause__, (SnapshotRefreshJoinTimeout, SnapshotRefreshResultUnavailable),
+        ):
             raise
         return None, "unavailable"
 

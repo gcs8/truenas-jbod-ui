@@ -473,6 +473,109 @@ class UserRefreshDuringARunningRefreshTests(RefreshDeadlineTests):
         self.assertEqual(len(self.appliance.calls), 2)
 
 
+class JoinedRefreshOutcomeTests(RefreshDeadlineTests):
+    async def test_refresh_lock_wait_uses_the_short_floor_but_not_past_the_total_cap(self) -> None:
+        loop = asyncio.get_running_loop()
+        # Capture the timer armed at acquisition, without waiting five minutes.
+        for user, remaining, cap_left, expected in (
+            (True, 1, 300, 5), (True, 17, 300, 17), (True, 1, 2, 2),
+            (True, 500, 300, 300), (False, 1, 300, 5), (False, 17, 300, 5),
+        ):
+            with self.subTest(user=user, remaining=remaining, cap_left=cap_left):
+                now = loop.time()
+                ticket = inventory_module._BackgroundRefreshTicket(deadline=now + remaining)
+                with (patch.dict(self.service._background_refresh_workers, {asyncio.current_task(): ticket}),
+                      patch.object(inventory_module, "SNAPSHOT_REFRESH_WAIT_SECONDS", 5),
+                      inventory_module.user_refresh(user), patch.object(loop, "time", return_value=now),
+                      patch.object(loop, "call_at", wraps=loop.call_at) as arm):
+                    budget = inventory_module._snapshot_wait_budget.get()
+                    assert budget is not None
+                    budget.join_until = now + cap_left
+                    async with self.service._wait_for_snapshot_state(asyncio.Lock()):
+                        self.assertEqual(arm.call_args.args[0], now + expected)
+
+    async def test_near_deadline_refresh_can_receive_the_workers_publication(self) -> None:
+        await self.start_hung_page_refresh()
+        worker = self.service._snapshot_refresh_tasks[SHELF]
+        # Model the last turn before retirement. Its publication is ready to
+        # finish, but the waiting request will need more than that one turn.
+        self.service._background_refresh_workers[worker].deadline = asyncio.get_running_loop().time()
+        asyncio.get_running_loop().call_soon(self.appliance.answer.set)
+        async with asyncio.timeout(ANSWER_CEILING_SECONDS):
+            with inventory_module.user_refresh():
+                snapshot = await self.service.get_snapshot(force_refresh=True, selected_enclosure_id=SHELF)
+        self.assertIn(LATE_MARKER, snapshot.warnings)
+        self.assertEqual(self.appliance.reads, 2)
+
+    async def joined_response(self, release):
+        request = asyncio.create_task(call_app(
+            self.application, "GET", "/api/inventory", query=f"system_id={SYSTEM_ID}&enclosure_id={SHELF}&force=true",
+        ))
+        try:
+            await wait_for_condition(lambda: self.service._snapshot_activity.get(SHELF), timeout=HANG_TIMEOUT_SECONDS)
+        finally:
+            release.set()
+        status, headers, body = await asyncio.wait_for(request, timeout=HANG_TIMEOUT_SECONDS)
+        self.assertEqual((status, headers.get("retry-after")), (503, "2"), body[:300])
+        return json.loads(body)["detail"]
+
+    async def test_join_reports_failed_source_instead_of_a_running_refresh(self) -> None:
+        release = asyncio.Event()
+
+        async def fail_source():
+            await asyncio.wait_for(release.wait(), timeout=HANG_TIMEOUT_SECONDS)
+            raise ConnectionError("synthetic failure")
+
+        with (patch.object(self.service, "_collect_inventory_source_bundle", side_effect=fail_source),
+              patch.object(self.service, "_observe_background_snapshot_refresh") as observe,
+              self.assertLogs(inventory_module.logger, "ERROR")):
+            self.service._schedule_background_snapshot_refresh(SHELF)
+            detail = await self.joined_response(release)
+        observe.assert_called_once_with("source-unavailable", "source-refresh-failed")
+        self.assertIn("refresh failed", detail)
+        self.assertNotIn("synthetic failure", detail)
+
+    async def test_join_reports_export_layout_that_published_no_snapshot(self) -> None:
+        release = asyncio.Event()
+
+        async def read_layout():
+            await asyncio.wait_for(release.wait(), timeout=HANG_TIMEOUT_SECONDS)
+
+        self.service._schedule_background_snapshot_refresh(SHELF, read_layout=read_layout)
+        self.assertIn("produced no snapshot", await self.joined_response(release))
+
+    async def test_failed_join_after_a_write_still_acknowledges_the_stored_change(self) -> None:
+        service = AsyncMock()
+        service.get_snapshot.side_effect = inventory_module.SnapshotRefreshResultUnavailable(inventory_module.SnapshotRefreshOutcome.FAILED)
+
+        async def readback(fallback):
+            return await route_support.readback_after_write(
+                service, enclosure_id=SHELF, force_refresh=None, change="Restored the bay assignments.", fallback=fallback,
+            )
+
+        view, warning = await readback(self.service._cache[SHELF])
+        assert warning is not None
+        self.assertIn("Restored the bay assignments. The inventory refresh failed", warning)
+        self.assertIn("from before this change", warning)
+        self.assertEqual(view.warnings[0], warning)
+        with self.assertRaises(route_support.HTTPException) as refused:
+            await readback(None)
+        self.assertEqual((refused.exception.status_code, refused.exception.headers), (503, {"Retry-After": "2"}))
+        self.assertIn("Restored the bay assignments. The inventory refresh failed", refused.exception.detail)
+
+    async def test_worker_source_wait_timeout_is_logged_and_counted_as_busy(self) -> None:
+        await self.start_hung_source_refresh()
+        source = self.service._source_bundle_refresh_task
+        self.service._background_refresh_workers[source].deadline = asyncio.get_running_loop().time()
+        with (patch.object(self.service, "_observe_background_snapshot_refresh") as observe,
+              self.assertLogs(inventory_module.logger, "ERROR") as logs):
+            self.service._schedule_background_snapshot_refresh(SHELF)
+            await asyncio.wait_for(self.service._snapshot_refresh_tasks[SHELF], timeout=HANG_TIMEOUT_SECONDS)
+        observe.assert_called_once_with("busy", "wait-timeout")
+        self.assertIn("Background snapshot refresh failed (reason=wait-timeout).", logs.records[0].getMessage())
+        self.assertFalse(source.done(), "a wait timeout must not cancel the source")
+
+
 class MappingWriteDuringARunningRefreshTests(RefreshDeadlineTests):
     """A bay-assignment save or clear during a slow page refresh joins it (#1141).
 

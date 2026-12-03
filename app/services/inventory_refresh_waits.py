@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
+from enum import Enum, auto
 from typing import TypeVar
 
 RetainedResultT = TypeVar("RetainedResultT")
@@ -44,6 +45,44 @@ class SnapshotRefreshJoinTimeout(SnapshotRefreshWaitTimeout):
     """The selected layout's running worker did not finish before its deadline."""
 
 
+class SnapshotRefreshOutcome(Enum):
+    COMPLETED = auto()
+    FAILED = auto()
+
+
+class SnapshotRefreshResultUnavailable(SnapshotStateBusyError):
+    """The joined worker finished, but this request has no usable snapshot."""
+
+    def __init__(self, outcome: SnapshotRefreshOutcome) -> None:
+        failed = outcome is SnapshotRefreshOutcome.FAILED
+        self.reason = "refresh-failed" if failed else "no-snapshot"
+        action = "failed" if failed else "produced no snapshot for this enclosure"
+        self.summary = f"The inventory refresh {action}."
+        Exception.__init__(self, f"{self.summary} Try again in a moment.")
+
+
+@dataclass(slots=True)
+class _SnapshotWaitBudget:
+    """Seconds one user request has spent queued behind background work."""
+
+    waited: float = 0.0
+    # A user Refresh joins a running refresh instead of answering busy at
+    # SNAPSHOT_REFRESH_WAIT_SECONDS (#1139); set at its first such wait.
+    join_until: float | None = None
+    # Set by shared_wait_budget(): every snapshot read in the block draws on
+    # this one budget instead of starting its own (#1144).
+    shared: bool = False
+
+    def join_deadline(self, now: float, ceiling_seconds: float) -> float:
+        if self.join_until is None:
+            self.join_until = now + ceiling_seconds
+        return self.join_until
+
+
+def bounded_refresh_deadline(worker_deadline: float, *, ceiling: float, floor: float | None = None) -> float:
+    return min(ceiling, worker_deadline if floor is None else max(worker_deadline, floor))
+
+
 @dataclass(slots=True)
 class _BackgroundRefreshTicket:
     """One background refresh run; set ``abandoned`` once its deadline passed."""
@@ -70,10 +109,12 @@ async def _await_retained(future: asyncio.Future[RetainedResultT]) -> RetainedRe
 
 async def await_background_refresh(
     task: asyncio.Task[RetainedResultT], *, ticket: _BackgroundRefreshTicket | None,
-    deadline: float, first_read: Callable[[], bool],
+    deadline: float, first_read: Callable[[], bool], floor: float | None = None,
 ) -> RetainedResultT:
     """A stuck worker keeps its permit and publication fence, not its waiter."""
-    timeout = asyncio.timeout_at(min(deadline, ticket.deadline) if ticket else deadline)
+    if ticket is not None:
+        deadline = bounded_refresh_deadline(ticket.deadline, ceiling=deadline, floor=floor)
+    timeout = asyncio.timeout_at(deadline)
     try:
         async with timeout:
             result = await _await_retained(task)
