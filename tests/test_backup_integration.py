@@ -776,12 +776,12 @@ class SchedulerPreservationTests(SchedulerTestBase):
             original = peer.open_file
 
             @contextlib.contextmanager
-            def opened_smb(path, mode="rb"):
+            def opened_smb(path, mode="rb", **kwargs):
                 if mode == "rb":
                     with body:
                         yield body
                 else:
-                    with original(path, mode=mode) as stream:
+                    with original(path, mode=mode, **kwargs) as stream:
                         yield stream
 
             patcher = patch.object(peer, "open_file", side_effect=opened_smb)

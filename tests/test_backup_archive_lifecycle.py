@@ -209,6 +209,47 @@ class ArtifactCatalogTests(CatalogCase):
         verified = self.catalog.mark_verified(record.artifact_id, sha256=record.sha256, size=record.size)
         self.assertTrue(verified.verified)
 
+    def test_deletion_claim_blocks_verify_unverify_and_clear_preserve(self) -> None:
+        # Keep a newer verified copy so the older records can be claimed.
+        self.catalog.add(make_record(0, verified=True), now=NOW)
+        unverified = self.catalog.add(make_record(1, verified=False), now=NOW)
+        verified = self.catalog.add(make_record(2, verified=True), now=NOW)
+
+        self.catalog.claim_deletion(unverified, actor="scheduler", now=NOW)
+        self.catalog.claim_deletion(verified, actor="scheduler", now=NOW)
+
+        with self.assertRaisesRegex(CatalogError, "being deleted"):
+            self.catalog.mark_verified(unverified.artifact_id, sha256=unverified.sha256, size=unverified.size, now=NOW)
+        self.assertFalse(self.catalog.get(unverified.artifact_id).verified)
+
+        with self.assertRaisesRegex(CatalogError, "being deleted"):
+            self.catalog.mark_unverified(verified.artifact_id)
+        self.assertTrue(self.catalog.get(verified.artifact_id).verified)
+
+        with self.assertRaisesRegex(CatalogError, "being deleted"):
+            self.catalog.clear_preserve(verified.artifact_id, actor="admin", reason="stale unpin", now=NOW)
+        self.assertEqual(self.catalog.preserve_history(verified.artifact_id), [])
+
+        # Releasing the claim restores normal state transitions.
+        self.catalog.release_deletion(unverified.artifact_id)
+        self.catalog.release_deletion(verified.artifact_id)
+        self.assertTrue(
+            self.catalog.mark_verified(
+                unverified.artifact_id, sha256=unverified.sha256, size=unverified.size, now=NOW
+            ).verified
+        )
+        self.assertFalse(self.catalog.mark_unverified(verified.artifact_id).verified)
+        self.catalog.set_preserve(verified.artifact_id, reason="keep", actor="admin", now=NOW)
+        self.assertFalse(self.catalog.clear_preserve(verified.artifact_id, actor="admin", now=NOW).preserved)
+
+        for action in (
+            lambda: self.catalog.mark_verified("unknown"),
+            lambda: self.catalog.mark_unverified("unknown"),
+            lambda: self.catalog.clear_preserve("unknown", actor="admin"),
+        ):
+            with self.assertRaisesRegex(CatalogError, "not catalogued"):
+                action()
+
     def test_record_deletion_tombstones_with_time_reason_actor(self) -> None:
         record = self.catalog.add(make_record(1, change_ids=("c1",)), now=NOW)
         tombstone = self.catalog.record_deletion(record.artifact_id, reason="manual", actor="op", now=NOW)
@@ -529,6 +570,40 @@ class LifecycleApplyTests(CatalogCase):
         self.assertEqual(tombstone.record.artifact_id, first.artifact_id)
         self.assertFalse(tombstone.record.preserved)
         self.assertEqual(self.catalog.claimed_deletions(), [])
+
+    def test_verify_unverify_and_unpreserve_during_delete_are_refused_and_tombstone_succeeds(self) -> None:
+        plan = self.manager.plan(NOW)
+        first = plan.items[0].record
+        catalog = self.catalog
+        remote = self.remote
+        self_test = self
+
+        class RacingVerifyTarget:
+            def list(self, prefix: str = ""):
+                return remote.list(prefix)
+
+            def delete(self, name: str) -> None:
+                # Concurrent readback and un-preserve calls must not mutate the
+                # claimed row or break record_deletion(expected=record).
+                with self_test.assertRaisesRegex(CatalogError, "being deleted"):
+                    catalog.mark_verified(first.artifact_id, sha256=first.sha256, size=first.size, now=NOW)
+                with self_test.assertRaisesRegex(CatalogError, "being deleted"):
+                    catalog.mark_unverified(first.artifact_id)
+                with self_test.assertRaisesRegex(CatalogError, "being deleted"):
+                    catalog.clear_preserve(first.artifact_id, actor="admin", now=NOW)
+                remote.delete(name)
+
+        racing = RacingVerifyTarget()
+        result = self.manager.apply(
+            GroomingPlan(generated_at=NOW, items=plan.items[:1]),
+            lambda loc: racing if loc == first.location else self.resolver(loc),
+        )
+        self.assertTrue(result.complete, result)
+        [tombstone] = self.catalog.tombstones()
+        self.assertEqual(tombstone.record.artifact_id, first.artifact_id)
+        self.assertEqual(tombstone.record.verified, first.verified)
+        self.assertEqual(self.catalog.claimed_deletions(), [])
+        self.assertEqual(self.catalog.preserve_history(first.artifact_id), [])
 
     def test_failed_delete_releases_claim(self) -> None:
         plan = self.manager.plan(NOW)

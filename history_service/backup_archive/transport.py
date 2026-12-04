@@ -1027,39 +1027,54 @@ def _import_smbclient() -> Any:
 class SmbTarget(_TargetBase):
     provider = "smb"
 
-    def __init__(self, client: Any, base: str, *, encrypted: bool) -> None:
+    def __init__(
+        self,
+        client: Any,
+        base: str,
+        *,
+        encrypted: bool,
+        connection_cache: dict[str, Any] | None = None,
+        port: int = 445,
+    ) -> None:
         self._client = client
         self._base = base
         self._encrypted = encrypted
+        self._connection_cache: dict[str, Any] = {} if connection_cache is None else connection_cache
+        self._port = port
 
     @property
     def transport_encrypted(self) -> bool:
         return self._encrypted
 
+    def _smb_kwargs(self) -> dict[str, Any]:
+        return {"connection_cache": self._connection_cache, "port": self._port}
+
     def _path(self, *parts: str) -> str:
         return "\\".join((self._base, *parts)) if parts else self._base
 
     def _ensure_dir(self, path: str) -> None:
-        self._client.makedirs(path, exist_ok=True)
-        if not stat.S_ISDIR(self._client.stat(path).st_mode):
+        kwargs = self._smb_kwargs()
+        self._client.makedirs(path, exist_ok=True, **kwargs)
+        if not stat.S_ISDIR(self._client.stat(path, **kwargs).st_mode):
             raise ArchiveTransportError("SMB archive path is not a directory.")
 
     def put(self, local_path: Path, name: str) -> StoredObject:
         parts = validate_object_name(name)
         final = self._path(*parts)
         partial = final + PARTIAL_SUFFIX
+        kwargs = self._smb_kwargs()
         self._ensure_dir(self._path(*parts[:-1]))
         with _open_local_source(local_path) as (source, _size):
             try:
-                with self._client.open_file(partial, mode="wb") as remote:
+                with self._client.open_file(partial, mode="wb", **kwargs) as remote:
                     size, sha = _copy_stream(source, remote.write)
-                with self._client.open_file(partial, mode="rb") as readback:
+                with self._client.open_file(partial, mode="rb", **kwargs) as readback:
                     back_size, back_sha = _hash_stream(readback, expected_size=size)
                 _check_readback("SMB", size, sha, back_size, back_sha)
-                self._client.replace(partial, final)
+                self._client.replace(partial, final, **kwargs)
             except BaseException:
                 try:
-                    self._client.remove(partial)
+                    self._client.remove(partial, **kwargs)
                 except OSError:
                     logger.warning("SMB archive could not remove an incomplete upload.")
                 raise
@@ -1074,7 +1089,7 @@ class SmbTarget(_TargetBase):
     def _walk(self, relative: str, results: list[RemoteObject]) -> None:
         path = self._path(*relative.split("/")) if relative else self._base
         try:
-            entries = sorted(self._client.scandir(path), key=lambda item: item.name)
+            entries = sorted(self._client.scandir(path, **self._smb_kwargs()), key=lambda item: item.name)
         except OSError as exc:
             if not relative and _is_missing(exc):
                 return
@@ -1095,13 +1110,13 @@ class SmbTarget(_TargetBase):
 
     def get(self, name: str, local_path: DownloadDestination, *, limit: int | None = None) -> tuple[int, str]:
         path = self._path(*validate_object_name(name))
-        with self._client.open_file(path, mode="rb") as remote, _download_destination(local_path) as target:
+        with self._client.open_file(path, mode="rb", **self._smb_kwargs()) as remote, _download_destination(local_path) as target:
             return _copy_stream(remote, target.write, limit)
 
     def delete(self, name: str) -> None:
         parts = validate_object_name(name)
         try:
-            self._client.remove(self._path(*parts))
+            self._client.remove(self._path(*parts), **self._smb_kwargs())
         except OSError as exc:
             if not _is_missing(exc):
                 raise
@@ -1115,24 +1130,41 @@ def _open_smb(settings: ArchiveTargetSettings) -> Iterator[SmbTarget]:
     if username and settings.domain and "\\" not in username and "@" not in username:
         username = f"{settings.domain}\\{username}"
     port = settings.effective_port or 445
-    client.register_session(
-        settings.hostname,
-        username=username,
-        password=password,
-        port=port,
-        encrypt=True if settings.smb_encrypt else None,
-        connection_timeout=settings.timeout_seconds,
-    )
+    connection_cache: dict[str, Any] = {}
     try:
+        client.register_session(
+            settings.hostname,
+            username=username,
+            password=password,
+            port=port,
+            encrypt=True if settings.smb_encrypt else None,
+            connection_timeout=settings.timeout_seconds,
+            connection_cache=connection_cache,
+        )
         base = "\\".join((f"\\\\{settings.hostname}\\{settings.share}", *normalized_root_parts(settings.root)))
-        target = SmbTarget(client, base, encrypted=settings.smb_encrypt)
+        target = SmbTarget(
+            client,
+            base,
+            encrypted=settings.smb_encrypt,
+            connection_cache=connection_cache,
+            port=port,
+        )
         target._ensure_dir(base)
         yield target
     finally:
         try:
-            client.delete_session(settings.hostname, port=port)
-        except Exception:  # best-effort disconnect; the session cache is per process
+            client.delete_session(settings.hostname, port=port, connection_cache=connection_cache)
+        except Exception:  # best-effort disconnect of this instance's private session cache
             logger.warning("SMB archive session could not be closed cleanly.")
+        if connection_cache:
+            reset = getattr(client, "reset_connection_cache", None)
+            if callable(reset):
+                try:
+                    reset(fail_on_error=False, connection_cache=connection_cache)
+                except Exception:
+                    logger.warning("SMB archive connection cache could not be cleared cleanly.")
+            else:
+                connection_cache.clear()
 
 
 # --------------------------------------------------------------------------
