@@ -17,6 +17,7 @@ wires them up. Until then the archive tier is disabled.
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import stat
@@ -36,6 +37,25 @@ _SHARE_RE = re.compile(r"^[A-Za-z0-9_$][A-Za-z0-9._$ -]{0,79}$")
 _BUCKET_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
 
 DEFAULT_PORTS = {"ftp": 21, "sftp": 22, "smb": 445}
+_OPTIONAL_STRING_FIELDS = (
+    "hostname",
+    "username",
+    "password_file",
+    "known_hosts_path",
+    "private_key_file",
+    "private_key_passphrase_file",
+    "share",
+    "domain",
+    "export_path",
+    "mount_options",
+    "mount_parent",
+    "bucket",
+    "region",
+    "endpoint_url",
+    "access_key_id_file",
+    "secret_access_key_file",
+)
+_BOOL_FIELDS = ("use_tls", "trust_on_first_use", "smb_encrypt")
 
 
 class ArchiveConfigError(ValueError):
@@ -127,7 +147,8 @@ def _require(condition: bool, message: str) -> None:
 def normalized_root_parts(root: str) -> tuple[str, ...]:
     """Split an app-owned root into validated segments (no '.', '..', or empty)."""
 
-    text = str(root or "").strip()
+    _require(isinstance(root, str), "Archive target root directory must be text.")
+    text = root.strip()
     _require(bool(text), "Archive target root directory is required.")
     _require("\\" not in text and "\x00" not in text, "Archive target root must use '/' separators.")
     parts = tuple(part for part in PurePosixPath(text).parts if part not in {"/", ""})
@@ -204,12 +225,38 @@ def filesystem_roots_overlap(
 
 
 def validate_settings(settings: ArchiveTargetSettings) -> None:
-    _require(bool(_TARGET_ID_RE.match(settings.target_id or "")), "Archive target id is invalid.")
-    _require(settings.provider in PROVIDERS, f"Unsupported archive provider: {settings.provider!r}")
+    _require(
+        isinstance(settings.target_id, str) and bool(_TARGET_ID_RE.match(settings.target_id)),
+        "Archive target id is invalid.",
+    )
+    _require(
+        isinstance(settings.provider, str) and settings.provider in PROVIDERS,
+        f"Unsupported archive provider: {settings.provider!r}",
+    )
+    _require(isinstance(settings.root, str), "Archive target root directory must be text.")
     normalized_root_parts(settings.root)
-    _require(settings.timeout_seconds > 0, "Archive target timeout must be positive.")
+    for field_name in _OPTIONAL_STRING_FIELDS:
+        value = getattr(settings, field_name)
+        _require(value is None or isinstance(value, str), f"Archive target {field_name} must be text.")
+    for field_name in _BOOL_FIELDS:
+        _require(
+            isinstance(getattr(settings, field_name), bool),
+            f"Archive target {field_name} must be true or false.",
+        )
+    _require(
+        isinstance(settings.timeout_seconds, (int, float))
+        and not isinstance(settings.timeout_seconds, bool)
+        and math.isfinite(settings.timeout_seconds)
+        and settings.timeout_seconds > 0,
+        "Archive target timeout must be a positive finite number.",
+    )
     if settings.port is not None:
-        _require(0 < int(settings.port) < 65536, "Archive target port is out of range.")
+        _require(
+            isinstance(settings.port, int)
+            and not isinstance(settings.port, bool)
+            and 1 <= settings.port <= 65535,
+            "Archive target port is out of range.",
+        )
     provider = settings.provider
     if provider == "filesystem":
         _require(settings.root.startswith("/"), "Filesystem archive root must be an absolute path.")

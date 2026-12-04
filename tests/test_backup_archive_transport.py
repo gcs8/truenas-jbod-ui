@@ -214,6 +214,97 @@ class SettingsTests(_TempCase):
         self.assertTrue(transport_encrypted(make(provider="s3", **s3)))
         self.assertFalse(transport_encrypted(make(provider="s3", endpoint_url="http://minio.example.test", **s3)))
 
+    def test_boolean_settings_require_actual_bools(self) -> None:
+        base_by_field = {
+            "use_tls": {"provider": "ftp", "root": "b", "hostname": "ftp.example.test"},
+            "trust_on_first_use": {
+                "provider": "sftp",
+                "root": "b",
+                "hostname": "sftp.example.test",
+                "username": "backup",
+                "known_hosts_path": "/k",
+                "password_file": "/p",
+            },
+            "smb_encrypt": {"provider": "smb", "root": "b", "hostname": "smb.example.test", "share": "backups"},
+        }
+        for field_name, base in base_by_field.items():
+            for bad in ("false", "true", 0, 1, None, ["false"]):
+                with self.subTest(field=field_name, value=bad), self.assertRaises(ArchiveConfigError):
+                    ArchiveTargetSettings(target_id="t", **{**base, field_name: bad})
+
+    def test_string_settings_reject_non_string_values(self) -> None:
+        cases = [
+            {"target_id": 123, "provider": "filesystem", "root": "/b"},
+            {"target_id": "t", "provider": ["filesystem"], "root": "/b"},
+            {"target_id": "t", "provider": "filesystem", "root": 123},
+            {"target_id": "t", "provider": "filesystem", "root": None},
+            {"target_id": "t", "provider": "ftp", "root": "b", "hostname": 123},
+            {"target_id": "t", "provider": "nfs", "root": "b", "hostname": "nfs.example.test", "export_path": 123},
+            {
+                "target_id": "t",
+                "provider": "nfs",
+                "root": "b",
+                "hostname": "nfs.example.test",
+                "export_path": "/export",
+                "mount_parent": 123,
+            },
+            {
+                "target_id": "t",
+                "provider": "nfs",
+                "root": "b",
+                "hostname": "nfs.example.test",
+                "export_path": "/export",
+                "mount_options": ["vers=4"],
+            },
+            {
+                "target_id": "t",
+                "provider": "s3",
+                "root": "b",
+                "bucket": "bucket-one",
+                "access_key_id_file": "/a",
+                "secret_access_key_file": "/b",
+                "endpoint_url": 123,
+            },
+            {
+                "target_id": "t",
+                "provider": "s3",
+                "root": "b",
+                "bucket": 2024,
+                "access_key_id_file": "/a",
+                "secret_access_key_file": "/b",
+            },
+            {"target_id": "t", "provider": "smb", "root": "b", "hostname": "smb.example.test", "share": 123},
+        ]
+        for kwargs in cases:
+            with self.subTest(kwargs=kwargs), self.assertRaises(ArchiveConfigError):
+                ArchiveTargetSettings(**kwargs)
+
+    def test_port_requires_integer_in_valid_range(self) -> None:
+        for good in (None, 1, 22, 65535):
+            with self.subTest(port=good):
+                settings = ArchiveTargetSettings(
+                    target_id="t", provider="ftp", root="b", hostname="ftp.example.test", port=good
+                )
+                self.assertEqual(settings.port, good)
+        for bad in ("22", "abc", True, False, 22.5, 0, -1, 65536, [22]):
+            with self.subTest(port=bad), self.assertRaises(ArchiveConfigError):
+                ArchiveTargetSettings(
+                    target_id="t", provider="ftp", root="b", hostname="ftp.example.test", port=bad
+                )
+
+    def test_timeout_seconds_requires_positive_finite_number(self) -> None:
+        for good in (1, 0.5, 30.0):
+            with self.subTest(timeout=good):
+                settings = ArchiveTargetSettings(
+                    target_id="t", provider="filesystem", root="/b", timeout_seconds=good
+                )
+                self.assertEqual(settings.timeout_seconds, good)
+        for bad in (float("nan"), float("inf"), float("-inf"), True, False, "30", None, 0, -5.0):
+            with self.subTest(timeout=bad), self.assertRaises(ArchiveConfigError):
+                ArchiveTargetSettings(
+                    target_id="t", provider="filesystem", root="/b", timeout_seconds=bad
+                )
+
 
 # --------------------------------------------------------------------------
 # Filesystem: real temp directories end to end
@@ -511,6 +602,67 @@ class FilesystemTargetTests(_TempCase):
         self.assertEqual(list(local.iterdir()), [])
         self.assertEqual(list(physical_remote.iterdir()), [])
         self.assertEqual(source.read_bytes(), b"do not duplicate")
+
+    def test_local_archive_overlap_is_rejected_before_creating_directories(self) -> None:
+        local = self.tmp / "local"
+        local.mkdir()
+        alias = self.tmp / "alias-to-local"
+        alias.symlink_to(local, target_is_directory=True)
+        for candidate in (local / "nested" / "sub", alias / "nested" / "sub"):
+            with self.subTest(candidate=candidate):
+                target = transport.LocalDirectoryTarget(candidate, local_archive_root=local)
+                with self.assertRaisesRegex(ArchiveTransportError, "must not overlap the local archive root"):
+                    target.list()
+                self.assertEqual(list(local.iterdir()), [])
+
+    def test_confined_root_rejects_symlink_and_non_directory_before_mkdir(self) -> None:
+        base = self.tmp / "mount"
+        base.mkdir()
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        (base / "link").symlink_to(outside, target_is_directory=True)
+        (base / "dangling").symlink_to(outside / "missing", target_is_directory=True)
+        (base / "plain-file").write_bytes(b"data")
+
+        for candidate in (
+            base / "link" / "nested",
+            base / "dangling" / "nested",
+            base / "plain-file" / "nested",
+            outside / "nested",
+        ):
+            with self.subTest(candidate=candidate):
+                target = transport.LocalDirectoryTarget(candidate, confine_to=base)
+                with self.assertRaises(ArchiveTransportError):
+                    target.list()
+                self.assertEqual(list(outside.iterdir()), [])
+
+    def test_ensure_root_uses_0750_mode_and_wraps_dangling_symlink_as_transport_error(self) -> None:
+        real_mkdir = os.mkdir
+        recorded_modes: list[int] = []
+
+        def spy_mkdir(path, mode=0o777, *args, **kwargs):
+            recorded_modes.append(mode)
+            return real_mkdir(path, mode, *args, **kwargs)
+
+        confined_base = self.tmp / "confined"
+        confined_base.mkdir()
+        unconfined_root = self.tmp / "unconfined" / "nested"
+        confined_root = confined_base / "namespace" / "archive"
+        with mock.patch.object(os, "mkdir", side_effect=spy_mkdir):
+            transport.LocalDirectoryTarget(unconfined_root).list()
+            transport.LocalDirectoryTarget(confined_root, confine_to=confined_base).list()
+        self.assertTrue(recorded_modes)
+        self.assertEqual(set(recorded_modes), {0o750})
+        for created in (unconfined_root.parent, unconfined_root, confined_root.parent, confined_root):
+            self.assertEqual(stat.S_IMODE(created.stat().st_mode) & 0o007, 0)
+
+        dangling = self.tmp / "dangling-root"
+        dangling.symlink_to(self.tmp / "missing-target")
+        for candidate in (dangling, dangling / "nested"):
+            with self.subTest(candidate=candidate):
+                target = transport.LocalDirectoryTarget(candidate)
+                with self.assertRaises(ArchiveTransportError):
+                    target.list()
 
 
 # --------------------------------------------------------------------------
