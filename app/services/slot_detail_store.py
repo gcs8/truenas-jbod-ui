@@ -99,7 +99,8 @@ class SlotDetailCacheEntry(BaseModel):
                 "unavailable_reason": self.unavailable_reason, "message": note}
 
 
-_StatKey = tuple[int, int, int, int]
+_StatKey = tuple[int, int, int, int, int]
+_FileIdentityKey = tuple[int, int, int, int]
 
 
 class SlotDetailStore:
@@ -114,13 +115,36 @@ class SlotDetailStore:
         self._cached_entries: dict[str, SlotDetailCacheEntry] = {}
         self._cached_dumped: dict[str, dict[str, Any]] = {}
         self._cached_content_json: dict[str, str] = {}
+        self._internal_read_thread: int | None = None
         self._write_context: tuple[dict[int, dict[str, Any]], dict[int, str]] | None = None
 
     @staticmethod
     def _stat_key_from_result(stat_result: os.stat_result) -> _StatKey | None:
         if not stat.S_ISREG(stat_result.st_mode):
             return None
-        return (stat_result.st_dev, stat_result.st_ino, stat_result.st_mtime_ns, stat_result.st_size)
+        return (
+            stat_result.st_dev,
+            stat_result.st_ino,
+            stat_result.st_size,
+            stat_result.st_mtime_ns,
+            stat_result.st_ctime_ns,
+        )
+
+    @staticmethod
+    def _clone_entry(entry: SlotDetailCacheEntry) -> SlotDetailCacheEntry:
+        return entry.model_copy(deep=True)
+
+    @classmethod
+    def _clone_entries(cls, entries: Mapping[str, SlotDetailCacheEntry]) -> dict[str, SlotDetailCacheEntry]:
+        return {key: cls._clone_entry(entry) for key, entry in entries.items()}
+
+    def _load_all_internal(self) -> dict[str, SlotDetailCacheEntry]:
+        previous = self._internal_read_thread
+        self._internal_read_thread = threading.get_ident()
+        try:
+            return self.load_all()
+        finally:
+            self._internal_read_thread = previous
 
     def _current_stat_key(self) -> tuple[bool, _StatKey | None]:
         try:
@@ -142,14 +166,16 @@ class SlotDetailStore:
         return f"{system_id or 'default_system'}:{enclosure_id or 'default'}:{slot}"
 
     def load_all(self) -> dict[str, SlotDetailCacheEntry]:
+        internal_read = self._internal_read_thread == threading.get_ident()
         exists, pre_stat = self._current_stat_key()
         if not exists:
             self._invalidate_cache()
             return {}
         if pre_stat is not None:
             with self._cache_lock:
-                if self._cached_stat == pre_stat:
-                    return dict(self._cached_entries)
+                cached = self._cached_entries if self._cached_stat == pre_stat else None
+            if cached is not None:
+                return dict(cached) if internal_read else self._clone_entries(cached)
 
         try:
             # Binary, so the budget counts encoded bytes; decoded as UTF-8.
@@ -188,9 +214,10 @@ class SlotDetailStore:
             if post_stat == pre_stat:
                 with self._cache_lock:
                     self._cached_stat = pre_stat
-                    self._cached_entries = dict(loaded)
+                    self._cached_entries = loaded
                     self._cached_dumped = {}
                     self._cached_content_json = {}
+                return dict(loaded) if internal_read else self._clone_entries(loaded)
         return loaded
 
     @staticmethod
@@ -221,7 +248,7 @@ class SlotDetailStore:
                     return
 
         with self._lock:
-            current = self.load_all()
+            current = self._load_all_internal()
             with self._cache_lock:
                 cached_entries = self._cached_entries if self._cached_stat is not None else {}
                 cached_dumped = self._cached_dumped if self._cached_stat is not None else {}
@@ -330,7 +357,7 @@ class SlotDetailStore:
         """
         with self._lock:
             try:
-                current = self.load_all()
+                current = self._load_all_internal()
             except (AttributeError, TypeError, ValidationError):
                 return 0
             legacy_fields = self._holds_mapping_owned_fields(current)
@@ -377,12 +404,13 @@ class SlotDetailStore:
             "updated_at": utcnow().isoformat(),
             "slot_details": next_dumped,
         }
-        written_stat: list[_StatKey | None] = [None]
+        written_identity: list[_FileIdentityKey | None] = [None]
 
         def write_payload(handle: Any) -> None:
             json.dump(payload, handle, sort_keys=True, separators=(",", ":"))
             handle.flush()
-            written_stat[0] = self._stat_key_from_result(os.fstat(handle.fileno()))
+            stat_key = self._stat_key_from_result(os.fstat(handle.fileno()))
+            written_identity[0] = None if stat_key is None else stat_key[:4]
 
         # The store lock still owns the reload/merge/write. A caller's generation
         # guard serializes just publication with invalidation, not JSON I/O.
@@ -397,15 +425,21 @@ class SlotDetailStore:
             return
 
         _exists, post_stat = self._current_stat_key()
-        if written_stat[0] is not None and post_stat == written_stat[0]:
+        # rename(2) advances st_ctime_ns on POSIX, so match the published inode
+        # identity (dev, ino, size, mtime_ns) and cache the full post-rename stat.
+        if (
+            written_identity[0] is not None
+            and post_stat is not None
+            and post_stat[:4] == written_identity[0]
+        ):
             clean_entries: dict[str, SlotDetailCacheEntry] = {}
             for key, value in entries.items():
-                if value._dropped_mapping_fields:
-                    clean = value.model_copy()
+                if value is cached_entries.get(key) and not value._dropped_mapping_fields:
+                    clean_entries[key] = value
+                else:
+                    clean = self._clone_entry(value)
                     clean._dropped_mapping_fields = False
                     clean_entries[key] = clean
-                else:
-                    clean_entries[key] = value
             with self._cache_lock:
                 self._cached_stat = post_stat
                 self._cached_entries = clean_entries

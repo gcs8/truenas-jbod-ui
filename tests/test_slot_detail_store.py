@@ -5,9 +5,11 @@ import os
 import stat
 import tempfile
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from app.config import PathConfig, Settings, SystemConfig, TrueNASConfig
@@ -504,15 +506,22 @@ class SlotDetailStoreCacheAndCompactJsonTests(unittest.TestCase):
             updated = self._entry(slot=0, smart_fields={"available": True, "temperature": 42})
             with patch.object(SlotDetailStore, "_dump_entry", wraps=SlotDetailStore._dump_entry) as dump:
                 cold_store.save_entries([updated], expected_entries=baseline)
-            # Only the 12 entries dumped at most once each for first write (not 4x per entry),
-            # and a second 1-slot update dumps ONLY the 1 changed entry!
-            self.assertLessEqual(dump.call_count, 13)
+            # First write after cold load dumps each cached slot at most once plus
+            # the changed slot's defensive baseline copy and replacement entry.
+            self.assertLessEqual(dump.call_count, 14)
 
             baseline2 = cold_store.load_all()
             updated2 = self._entry(slot=0, smart_fields={"available": True, "temperature": 43})
             with patch.object(SlotDetailStore, "_dump_entry", wraps=SlotDetailStore._dump_entry) as dump2:
                 cold_store.save_entries([updated2], expected_entries=baseline2)
-            self.assertEqual(dump2.call_count, 1)
+            # Subsequent 1-slot update with expected_entries dumps only the 1 slot's
+            # defensive baseline copy and updated entry, never the 11 unchanged slots.
+            self.assertEqual(dump2.call_count, 2)
+
+            updated3 = self._entry(slot=0, smart_fields={"available": True, "temperature": 44})
+            with patch.object(SlotDetailStore, "_dump_entry", wraps=SlotDetailStore._dump_entry) as dump3:
+                cold_store.save_entries([updated3])
+            self.assertEqual(dump3.call_count, 1)
 
     def test_stat_cache_invalidates_on_external_edit_inode_change_mtime_change_and_removal(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -604,6 +613,125 @@ class SlotDetailStoreCacheAndCompactJsonTests(unittest.TestCase):
             reloaded = SlotDetailStore(str(path)).load_all()
             self.assertEqual(reloaded["system-a:enc-1:0"], updated)
             self.assertEqual(len(reloaded), 10)
+
+    def test_mutating_loaded_or_saved_entries_does_not_corrupt_cache_or_skip_saves(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "slot_detail_cache.json"
+            initial = self._entry(
+                slot=0,
+                slot_fields={
+                    "model": "model-0",
+                    "serial": "SN-0000",
+                    "smart_device_names": ["da0"],
+                },
+            )
+            store = SlotDetailStore(str(path))
+            store.save_entries([initial])
+
+            # Mutating the object passed to save_entries after saving must not
+            # corrupt the in-memory cache or skip a subsequent save of it.
+            initial.slot_fields["model"] = "post-save-mutation"
+            initial.slot_fields["smart_device_names"].append("da99")
+            cached_after_save_mutation = store.load_all()["system-a:enc-1:0"]
+            self.assertEqual(cached_after_save_mutation.slot_fields["model"], "model-0")
+            self.assertEqual(cached_after_save_mutation.slot_fields["smart_device_names"], ["da0"])
+
+            # Mutating a cold-miss load_all() result must not corrupt the cache.
+            cold_store = SlotDetailStore(str(path))
+            cold_entry = cold_store.load_all()["system-a:enc-1:0"]
+            cold_entry.slot_fields["model"] = "cold-mutated"
+            cold_entry.slot_fields["smart_device_names"].append("da1")
+            cold_entry.identifiers.append("extra-id")
+            cold_entry.smart_fields["temperature"] = 77
+
+            warm_entry = cold_store.load_all()["system-a:enc-1:0"]
+            self.assertEqual(warm_entry.slot_fields["model"], "model-0")
+            self.assertEqual(warm_entry.slot_fields["smart_device_names"], ["da0"])
+            self.assertEqual(warm_entry.identifiers, ["disk-0"])
+            self.assertEqual(warm_entry.smart_fields["temperature"], 31)
+
+            # Mutating a warm-hit load_all() / get_entry() result must neither
+            # corrupt subsequent reads nor cause save_entries() to skip writing.
+            warm_entry.slot_fields["model"] = "warm-mutated"
+            warm_entry.slot_fields["smart_device_names"].append("da2")
+            warm_entry.smart_fields["temperature"] = 55
+            again = cold_store.load_all()["system-a:enc-1:0"]
+            self.assertEqual(again.slot_fields["model"], "model-0")
+            self.assertEqual(again.slot_fields["smart_device_names"], ["da0"])
+            self.assertEqual(again.smart_fields["temperature"], 31)
+
+            with patch.object(cold_store, "_write", wraps=cold_store._write) as write:
+                cold_store.save_entries([warm_entry])
+            self.assertEqual(write.call_count, 1)
+
+            persisted = SlotDetailStore(str(path)).load_all()["system-a:enc-1:0"]
+            self.assertEqual(persisted.slot_fields["model"], "warm-mutated")
+            self.assertEqual(persisted.slot_fields["smart_device_names"], ["da0", "da2"])
+            self.assertEqual(persisted.smart_fields["temperature"], 55)
+
+            # A second mutation of the saved object must also persist, not be skipped.
+            warm_entry.smart_fields["temperature"] = 66
+            with patch.object(cold_store, "_write", wraps=cold_store._write) as write_again:
+                cold_store.save_entries([warm_entry])
+            self.assertEqual(write_again.call_count, 1)
+            self.assertEqual(
+                SlotDetailStore(str(path)).load_all()["system-a:enc-1:0"].smart_fields["temperature"],
+                66,
+            )
+
+    def test_stat_cache_invalidates_on_same_size_restored_mtime_in_place_edit(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "slot_detail_cache.json"
+            store = SlotDetailStore(str(path))
+            store.save_entries([self._entry(slot=0, smart_fields={"available": True, "temperature": 31})])
+            self.assertEqual(store.load_all()["system-a:enc-1:0"].smart_fields["temperature"], 31)
+
+            before_bytes = path.read_bytes()
+            before_stat = path.stat()
+            edited_bytes = before_bytes.replace(b'"temperature":31', b'"temperature":88', 1)
+            self.assertEqual(len(edited_bytes), len(before_bytes))
+            self.assertNotEqual(edited_bytes, before_bytes)
+
+            def overwrite_and_restore_mtime() -> os.stat_result:
+                with path.open("r+b") as handle:
+                    handle.write(edited_bytes)
+                    handle.flush()
+                os.utime(path, ns=(before_stat.st_atime_ns, before_stat.st_mtime_ns))
+                return path.stat()
+
+            if os.name == "posix":
+                # Wait briefly if needed so coarse filesystem ticks advance st_ctime_ns.
+                after_stat = overwrite_and_restore_mtime()
+                deadline = time.monotonic() + 0.25
+                while after_stat.st_ctime_ns == before_stat.st_ctime_ns and time.monotonic() < deadline:
+                    time.sleep(0.005)
+                    after_stat = overwrite_and_restore_mtime()
+                self.assertEqual(
+                    (after_stat.st_dev, after_stat.st_ino, after_stat.st_size, after_stat.st_mtime_ns),
+                    (before_stat.st_dev, before_stat.st_ino, before_stat.st_size, before_stat.st_mtime_ns),
+                )
+                self.assertNotEqual(after_stat.st_ctime_ns, before_stat.st_ctime_ns)
+                with patch("app.services.slot_detail_store.json.load", wraps=json.load) as json_load:
+                    reloaded = store.load_all()
+                self.assertEqual(json_load.call_count, 1)
+                self.assertEqual(reloaded["system-a:enc-1:0"].smart_fields["temperature"], 88)
+            else:
+                after_stat = overwrite_and_restore_mtime()
+                bumped_stat = SimpleNamespace(
+                    st_mode=after_stat.st_mode,
+                    st_dev=before_stat.st_dev,
+                    st_ino=before_stat.st_ino,
+                    st_size=before_stat.st_size,
+                    st_mtime_ns=before_stat.st_mtime_ns,
+                    st_ctime_ns=before_stat.st_ctime_ns + 1,
+                )
+                with (
+                    patch("app.services.slot_detail_store.os.stat", return_value=bumped_stat),
+                    patch("app.services.slot_detail_store.json.load", wraps=json.load) as json_load,
+                ):
+                    reloaded = store.load_all()
+                self.assertEqual(json_load.call_count, 1)
+                self.assertEqual(reloaded["system-a:enc-1:0"].smart_fields["temperature"], 88)
 
 
 if __name__ == "__main__":
