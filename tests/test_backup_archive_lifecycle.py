@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hashlib
 import os
@@ -326,6 +327,29 @@ class ArtifactCatalogTests(CatalogCase):
         self.assertIsNotNone(unverified)
         self.assertFalse(unverified.verified)
         self.assertIsNone(self.catalog.get(to_unverify.artifact_id))
+
+    def test_unclaimed_verified_fence_excludes_claimed_unverified_and_blocks_peer_writer(self) -> None:
+        newest = self.catalog.add(make_record(0, verified=True), now=NOW)
+        claimed = self.catalog.add(make_record(1, verified=True), now=NOW)
+        unverified = self.catalog.add(make_record(2, verified=True), now=NOW)
+        tombstoned = self.catalog.add(make_record(3, verified=True), now=NOW)
+        records = [newest, claimed, unverified, tombstoned]
+
+        with ArtifactCatalog(self.catalog.path) as peer:
+            peer._connection.execute("PRAGMA busy_timeout = 50")
+            peer.claim_deletion(claimed, actor="other-worker", now=NOW)
+            peer.mark_unverified(unverified.artifact_id)
+            peer.record_deletion(tombstoned.artifact_id, reason="groom", actor="other-worker", now=NOW)
+
+            with self.catalog.unclaimed_verified_fence(records) as count:
+                self.assertEqual(count, 1)
+                with self.assertRaises(sqlite3.OperationalError):
+                    peer.claim_deletion(newest, actor="other-worker", now=NOW)
+
+            # Once the fence exits, the peer connection can write again.
+            peer.release_deletion(claimed.artifact_id)
+            with self.catalog.unclaimed_verified_fence(records) as count:
+                self.assertEqual(count, 2)
 
     def test_record_deletion_tombstones_with_time_reason_actor(self) -> None:
         record = self.catalog.add(make_record(1, change_ids=("c1",)), now=NOW)
@@ -690,6 +714,70 @@ class LifecycleApplyTests(CatalogCase):
         self.assertFalse(self.catalog.is_deletion_claimed(failing.artifact_id))
         pinned = self.catalog.set_preserve(failing.artifact_id, reason="keep", actor="admin")
         self.assertTrue(pinned.preserved)
+
+    def test_cancelled_before_delete_releases_claim_and_preserves_object_and_plan(self) -> None:
+        plan = self.manager.plan(NOW)
+        target_item = next(item for item in plan.items if item.record.location == "nas-1")
+        record = target_item.record
+        remote = self.remote
+        cancel_once = {"fire": True}
+
+        class CancellingTarget:
+            def list(self, prefix: str = ""):
+                return remote.list(prefix)
+
+            def delete(self, name: str) -> None:
+                if name == record.name and cancel_once["fire"]:
+                    cancel_once["fire"] = False
+                    raise asyncio.CancelledError("cancelled before remote object removal")
+                remote.delete(name)
+
+        cancelling = CancellingTarget()
+        single_plan = GroomingPlan(generated_at=NOW, items=(target_item,))
+        with self.assertRaises(asyncio.CancelledError):
+            self.manager.apply(
+                single_plan,
+                lambda loc: cancelling if loc == "nas-1" else self.resolver(loc),
+            )
+
+        self.assertIn(record.name, remote.objects)
+        self.assertEqual(remote.deleted, [])
+        self.assertFalse(self.catalog.is_deletion_claimed(record.artifact_id))
+        self.assertEqual(self.catalog.claimed_deletions(), [])
+        self.assertIsNotNone(self.catalog.get(record.artifact_id))
+        self.assertIn(record.artifact_id, [item.record.artifact_id for item in self.manager.plan(NOW).items])
+
+        # A subsequent apply cleanly removes and tombstones the item.
+        resumed = self.manager.apply(
+            single_plan,
+            lambda loc: cancelling if loc == "nas-1" else self.resolver(loc),
+        )
+        self.assertTrue(resumed.complete, resumed)
+        self.assertNotIn(record.name, remote.objects)
+        self.assertIsNone(self.catalog.get(record.artifact_id))
+
+    def test_cancelled_after_delete_during_record_deletion_keeps_claim_held(self) -> None:
+        plan = self.manager.plan(NOW)
+        target_item = next(item for item in plan.items if item.record.location == "nas-1")
+        record = target_item.record
+        single_plan = GroomingPlan(generated_at=NOW, items=(target_item,))
+        original_record_deletion = self.catalog.record_deletion
+
+        def cancel_on_record_deletion(*args, **kwargs):
+            raise asyncio.CancelledError("cancelled after target removal")
+
+        self.catalog.record_deletion = cancel_on_record_deletion  # type: ignore[method-assign]
+        try:
+            with self.assertRaises(asyncio.CancelledError):
+                self.manager.apply(single_plan, self.resolver)
+        finally:
+            self.catalog.record_deletion = original_record_deletion  # type: ignore[method-assign]
+
+        # Object was already deleted on the target, so the claim must remain held.
+        self.assertNotIn(record.name, self.remote.objects)
+        self.assertTrue(self.catalog.is_deletion_claimed(record.artifact_id))
+        self.assertEqual([r.artifact_id for r, _, _ in self.catalog.claimed_deletions()], [record.artifact_id])
+        self.assertNotIn(record.artifact_id, [item.record.artifact_id for item in self.manager.plan(NOW).items])
 
     def test_claim_left_by_crash_is_visible_and_excluded_from_plans(self) -> None:
         plan = self.manager.plan(NOW)

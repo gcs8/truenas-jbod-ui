@@ -29,7 +29,7 @@ import secrets
 import sqlite3
 import stat
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -651,6 +651,40 @@ class ArtifactCatalog:
                 "SELECT deletion_claimed_at FROM artifacts WHERE artifact_id = ?", (artifact_id,)
             ).fetchone()
         return row is not None and row[0] is not None
+
+    @contextmanager
+    def unclaimed_verified_fence(self, records: Iterable[ArtifactRecord]) -> Iterator[int]:
+        """Count ``records`` that are still live, verified, matching, and unclaimed under ``BEGIN IMMEDIATE``.
+
+        The write transaction stays open until the context exits so a concurrent
+        worker on another SQLite connection cannot claim, tombstone, or unverify
+        one of the counted copies between the check and the caller's action.
+        """
+
+        unique = {record.artifact_id: record for record in records}
+        artifact_ids = list(unique)
+        with self._write() as connection:
+            count = 0
+            for offset in range(0, len(artifact_ids), 500):
+                batch = artifact_ids[offset : offset + 500]
+                placeholders = ", ".join("?" for _ in batch)
+                rows = connection.execute(
+                    f"SELECT {self._COLUMNS} FROM artifacts "
+                    f"WHERE artifact_id IN ({placeholders}) "
+                    "AND verified = 1 AND deletion_claimed_at IS NULL",
+                    batch,
+                ).fetchall()
+                for row in rows:
+                    current = self._record_from_row(row)
+                    expected = unique[current.artifact_id]
+                    if (
+                        current.backup_class == expected.backup_class
+                        and current.location == expected.location
+                        and current.size == expected.size
+                        and current.sha256 == expected.sha256
+                    ):
+                        count += 1
+            yield count
 
     def record_deletion(
         self,

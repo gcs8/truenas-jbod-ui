@@ -921,12 +921,13 @@ class BackupScheduler:
             logger.warning("Backup grooming failed after %s backup (%s).", backup_class, type(exc).__name__)
         if can_replace_history and grooming_succeeded:
             try:
-                full_copy_count = self._verified_local_full_count(local_digests)
-                sidecar_keep = max(0, HISTORY_REPLACEMENT_COPIES - full_copy_count)
-                removed = self._remove_replaced_history_snapshots(
-                    record.created_at,
-                    keep_count=sidecar_keep,
-                )
+                verified_fulls = self._verify_local_full_candidates(local_digests)
+                with self.catalog.unclaimed_verified_fence(verified_fulls) as full_copy_count:
+                    sidecar_keep = max(0, HISTORY_REPLACEMENT_COPIES - full_copy_count)
+                    removed = self._remove_replaced_history_snapshots(
+                        record.created_at,
+                        keep_count=sidecar_keep,
+                    )
             except Exception as exc:  # noqa: BLE001 - the verified FULL remains valid if cleanup fails
                 logger.warning(
                     "Older history sidecar copies could not be removed after the verified FULL (%s).",
@@ -1001,8 +1002,8 @@ class BackupScheduler:
             metadata.st_ctime_ns,
         )
 
-    def _verified_local_full_count(self, digests: _LocalReads | None = None) -> int:
-        """Local FULLs with history whose bytes match the catalog right now (#1188).
+    def _verify_local_full_candidates(self, digests: _LocalReads | None = None) -> list[ArtifactRecord]:
+        """Digest-check candidate local FULLs with history outside any catalog write lock (#1188).
 
         Candidates are checked newest first with a bounded size-and-SHA-256
         read. ``digests`` carries the local FULL reads grooming's keeper check
@@ -1021,7 +1022,7 @@ class BackupScheduler:
         local = LocalBackupDirectory(self.paths.local_dir)
         prior = dict(digests or {})
         unused = set(prior)
-        count = 0
+        verified: list[ArtifactRecord] = []
         attempts = len(prior)
         downgraded = False
         for artifact in reversed(self.catalog.list(backup_class="full", location=LOCAL_LOCATION)):
@@ -1057,12 +1058,17 @@ class BackupScheduler:
                     continue
                 downgraded = True
                 continue
-            if self.catalog.is_deletion_claimed(artifact.artifact_id) or self.catalog.get(artifact.artifact_id) is None:
-                continue
-            count += 1
+            verified.append(artifact)
         if downgraded:
             self._write_status()
-        return count
+        return verified
+
+    def _verified_local_full_count(self, digests: _LocalReads | None = None) -> int:
+        """Local FULLs with history whose bytes match and remain unclaimed in the catalog."""
+
+        verified = self._verify_local_full_candidates(digests)
+        with self.catalog.unclaimed_verified_fence(verified) as count:
+            return count
 
     @staticmethod
     def _open_snapshot_directory(root: Path) -> int | None:

@@ -2719,6 +2719,69 @@ class SchedulerTests(SchedulerTestBase):
         self.assertTrue(status["classes"]["full"]["ok"])
         self.assertEqual(status["classes"]["full"]["artifact_id"], second.artifact_id)
 
+    def test_concurrent_sqlite_deletion_claim_cannot_cost_last_history_sidecar(self) -> None:
+        import sqlite3
+        from history_service.backup_archive.catalog import ArtifactCatalog
+
+        scheduler = self.make({"full": {"enabled": True, "local_keep": 20}})
+        earlier = []
+        for _ in range(13):
+            earlier.append(scheduler.run_now("full"))
+            self.now += timedelta(days=1)
+
+        sidecar = self._paths.history_backup_dir / "history-20260922T030000Z.sqlite3"
+        sidecar.parent.mkdir(parents=True, exist_ok=True)
+        sidecar.write_bytes(b"last required sidecar snapshot")
+        stamp = (self.now - timedelta(days=2)).timestamp()
+        os.utime(sidecar, (stamp, stamp))
+
+        # Interleaving 1: a second SQLite connection claims one of the 14 FULLs
+        # right after candidate digest checks finish and before sidecar cleanup
+        # acquires the catalog write fence. Cleanup must count 13 and keep the sidecar.
+        with ArtifactCatalog(scheduler.catalog.path) as peer:
+            real_verify = scheduler._verify_local_full_candidates
+            claimed = {"done": False}
+
+            def verify_then_peer_claim(digests=None):
+                verified = real_verify(digests)
+                if not claimed["done"]:
+                    claimed["done"] = True
+                    peer.claim_deletion(earlier[0], actor="other-worker", now=self.now)
+                return verified
+
+            with patch.object(scheduler, "_verify_local_full_candidates", side_effect=verify_then_peer_claim):
+                fourteenth = scheduler.run_now("full")
+
+            self.assertEqual(scheduler.catalog.get(fourteenth.artifact_id), fourteenth)
+            self.assertTrue(scheduler.catalog.is_deletion_claimed(earlier[0].artifact_id))
+            self.assertTrue(sidecar.exists(), "concurrent SQLite deletion claim cost the last required sidecar")
+            self.assertEqual(scheduler._verified_local_full_count(), 13)
+
+            # Interleaving 2: while sidecar removal runs inside the catalog write fence,
+            # a second SQLite connection cannot claim a FULL until cleanup commits.
+            peer.release_deletion(earlier[0].artifact_id)
+            self.now += timedelta(days=1)
+            peer._connection.execute("PRAGMA busy_timeout = 50")
+            real_remove = scheduler._remove_replaced_history_snapshots
+            blocked_errors: list[sqlite3.OperationalError] = []
+
+            def remove_while_probing_peer(replacement_at, *, keep_count):
+                try:
+                    peer.claim_deletion(earlier[0], actor="other-worker", now=self.now)
+                except sqlite3.OperationalError as exc:
+                    blocked_errors.append(exc)
+                return real_remove(replacement_at, keep_count=keep_count)
+
+            with patch.object(scheduler, "_remove_replaced_history_snapshots", side_effect=remove_while_probing_peer):
+                scheduler.run_now("full")
+
+            self.assertEqual(len(blocked_errors), 1, "sidecar cleanup must hold SQLite BEGIN IMMEDIATE against peer claims")
+            self.assertIn("locked", str(blocked_errors[0]).lower())
+            self.assertFalse(sidecar.exists())
+            # After the fence commits, peer claims succeed normally.
+            peer.claim_deletion(earlier[0], actor="other-worker", now=self.now)
+            self.assertTrue(scheduler.catalog.is_deletion_claimed(earlier[0].artifact_id))
+
     def test_unverified_remote_copy_is_a_failed_run_and_never_catalogued(self) -> None:
         import dataclasses
 

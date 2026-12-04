@@ -480,6 +480,9 @@ class LifecycleManager:
             except Exception as exc:  # noqa: BLE001 - reported, not swallowed
                 self.catalog.release_deletion(record.artifact_id)
                 return stop(describe_error(exc))
+            except BaseException:
+                self.catalog.release_deletion(record.artifact_id)
+                raise
             try:
                 reason = f"{item.kind}: {item.reason}"
                 if gone:
