@@ -1088,18 +1088,22 @@ class SmbTarget(_TargetBase):
 
     def _walk(self, relative: str, results: list[RemoteObject]) -> None:
         path = self._path(*relative.split("/")) if relative else self._base
+        kwargs = self._smb_kwargs()
         try:
-            entries = sorted(self._client.scandir(path, **self._smb_kwargs()), key=lambda item: item.name)
+            entries = sorted(self._client.scandir(path, **kwargs), key=lambda item: item.name)
         except OSError as exc:
             if not relative and _is_missing(exc):
                 return
             raise
         for entry in entries:
             child = f"{relative}/{entry.name}" if relative else entry.name
-            if entry.is_dir():
+            entry_path = getattr(entry, "path", None) or f"{path}\\{entry.name}"
+            if entry.is_dir(follow_symlinks=False):
                 self._walk(child, results)
-            elif entry.is_file() and _is_listable_name(child):
-                info = entry.stat()
+            elif entry.is_file(follow_symlinks=False) and _is_listable_name(child):
+                info = self._client.lstat(entry_path, **kwargs)
+                if not stat.S_ISREG(info.st_mode):
+                    continue
                 results.append(
                     RemoteObject(
                         name=child,

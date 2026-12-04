@@ -438,6 +438,14 @@ class ArtifactCatalog:
             ).fetchall()
         return [row[0] for row in rows]
 
+    def _record_for_id(self, connection: sqlite3.Connection, artifact_id: str) -> ArtifactRecord:
+        row = connection.execute(
+            f"SELECT {self._COLUMNS} FROM artifacts WHERE artifact_id = ?", (artifact_id,)
+        ).fetchone()
+        if row is None:
+            raise CatalogError("Artifact is not catalogued.")
+        return self._record_from_row(row)
+
     def _require_unclaimed(self, connection: sqlite3.Connection, artifact_id: str, action: str) -> None:
         row = connection.execute(
             "SELECT deletion_claimed_at FROM artifacts WHERE artifact_id = ?", (artifact_id,)
@@ -471,7 +479,8 @@ class ArtifactCatalog:
                 "VALUES (?, 'preserve', ?, ?, ?)",
                 (artifact_id, reason, actor, stamp),
             )
-        return self.get(artifact_id)  # type: ignore[return-value]
+            record = self._record_for_id(connection, artifact_id)
+        return record
 
     def clear_preserve(
         self, artifact_id: str, *, actor: str, reason: str = "", now: datetime | None = None
@@ -497,7 +506,8 @@ class ArtifactCatalog:
                 "VALUES (?, 'unpreserve', ?, ?, ?)",
                 (artifact_id, reason, actor, stamp),
             )
-        return self.get(artifact_id)  # type: ignore[return-value]
+            record = self._record_for_id(connection, artifact_id)
+        return record
 
     def preserve_history(self, artifact_id: str | None = None) -> list[PreserveEvent]:
         where, params = ("WHERE artifact_id = ?", (artifact_id,)) if artifact_id else ("", ())
@@ -544,7 +554,8 @@ class ArtifactCatalog:
                 == 0
             ):
                 raise CatalogError("Artifact is being deleted and can no longer be verified.")
-        return self.get(artifact_id)  # type: ignore[return-value]
+            record = self._record_for_id(connection, artifact_id)
+        return record
 
     def mark_unverified(self, artifact_id: str) -> ArtifactRecord:
         """Record a failed readback: clear the copy's ``verified`` catalogue flag.
@@ -564,7 +575,8 @@ class ArtifactCatalog:
                 == 0
             ):
                 raise CatalogError("Artifact is being deleted and can no longer be marked unverified.")
-        return self.get(artifact_id)  # type: ignore[return-value]
+            record = self._record_for_id(connection, artifact_id)
+        return record
 
     def claim_deletion(
         self,

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import sqlite3
@@ -249,6 +250,82 @@ class ArtifactCatalogTests(CatalogCase):
         ):
             with self.assertRaisesRegex(CatalogError, "not catalogued"):
                 action()
+
+    def test_state_updates_return_record_read_inside_write_transaction_on_post_commit_tombstone(self) -> None:
+        # Keep a newer copy so older rows can be tombstoned cleanly right after commit.
+        self.catalog.add(make_record(0, verified=True), now=NOW)
+        original_write = self.catalog._write
+
+        def run_with_post_commit_delete(
+            artifact_id: str,
+            action,
+            *,
+            tombstone: bool = True,
+        ):
+            armed = {"fire": True}
+
+            @contextlib.contextmanager
+            def racing_write():
+                with original_write() as connection:
+                    yield connection
+                if armed["fire"]:
+                    armed["fire"] = False
+                    if tombstone:
+                        with ArtifactCatalog(self.catalog.path) as peer:
+                            peer.record_deletion(artifact_id, reason="concurrent groom", actor="scheduler", now=NOW)
+                    else:
+                        with ArtifactCatalog(self.catalog.path) as peer:
+                            with peer._write() as peer_conn:
+                                peer_conn.execute("DELETE FROM artifacts WHERE artifact_id = ?", (artifact_id,))
+
+            self.catalog._write = racing_write  # type: ignore[method-assign]
+            try:
+                return action()
+            finally:
+                self.catalog._write = original_write  # type: ignore[method-assign]
+
+        pinned = self.catalog.add(
+            make_record(1, preserved=True, preserve_reason="hold", preserved_by="admin"), now=NOW
+        )
+        unpinned = run_with_post_commit_delete(
+            pinned.artifact_id,
+            lambda: self.catalog.clear_preserve(pinned.artifact_id, actor="admin", reason="release", now=NOW),
+        )
+        self.assertIsNotNone(unpinned)
+        self.assertEqual(unpinned.artifact_id, pinned.artifact_id)
+        self.assertFalse(unpinned.preserved)
+        self.assertIsNone(self.catalog.get(pinned.artifact_id))
+
+        to_pin = self.catalog.add(make_record(2, verified=True), now=NOW)
+        preserved = run_with_post_commit_delete(
+            to_pin.artifact_id,
+            lambda: self.catalog.set_preserve(to_pin.artifact_id, reason="keep", actor="admin", now=NOW),
+            tombstone=False,
+        )
+        self.assertIsNotNone(preserved)
+        self.assertTrue(preserved.preserved)
+        self.assertEqual(preserved.preserve_reason, "keep")
+        self.assertIsNone(self.catalog.get(to_pin.artifact_id))
+
+        to_verify = self.catalog.add(make_record(3, verified=False), now=NOW)
+        verified = run_with_post_commit_delete(
+            to_verify.artifact_id,
+            lambda: self.catalog.mark_verified(
+                to_verify.artifact_id, sha256=to_verify.sha256, size=to_verify.size, now=NOW
+            ),
+        )
+        self.assertIsNotNone(verified)
+        self.assertTrue(verified.verified)
+        self.assertIsNone(self.catalog.get(to_verify.artifact_id))
+
+        to_unverify = self.catalog.add(make_record(4, verified=True), now=NOW)
+        unverified = run_with_post_commit_delete(
+            to_unverify.artifact_id,
+            lambda: self.catalog.mark_unverified(to_unverify.artifact_id),
+        )
+        self.assertIsNotNone(unverified)
+        self.assertFalse(unverified.verified)
+        self.assertIsNone(self.catalog.get(to_unverify.artifact_id))
 
     def test_record_deletion_tombstones_with_time_reason_actor(self) -> None:
         record = self.catalog.add(make_record(1, change_ids=("c1",)), now=NOW)
