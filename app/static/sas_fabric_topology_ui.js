@@ -2594,11 +2594,15 @@ function placeTip(root, tip) {
       // Nearest first; the right of the item before its left.
       let cost = Math.hypot(dx, dy) + ((box.left + box.right) / 2 < centre ? 24 : 0);
       if (best && cost >= best.cost) return;
+      let overlap = 0;
       for (const [other, weight] of obstacles) {
-        cost += weight * shared(box, other);
+        const area = shared(box, other);
+        if (!area) continue;
+        overlap += area;
+        cost += weight * area;
         if (best && cost >= best.cost) return;
       }
-      best = { cost, box };
+      best = { cost, box, overlap };
     };
     const clampX = (x) => Math.min(lastX, Math.max(room.left, x));
     const clampY = (y) => Math.min(lastY, Math.max(room.top, y));
@@ -2618,7 +2622,8 @@ function placeTip(root, tip) {
       const cMax = Math.max(0, Math.min(maxCol, Math.ceil((anchor.right - room.left) / 16)));
       const rMin = Math.max(0, Math.min(maxRow, Math.floor((anchor.top - height - room.top) / 16)));
       const rMax = Math.max(0, Math.min(maxRow, Math.ceil((anchor.bottom - room.top) / 16)));
-      const maxRings = Math.min(TIP_SEARCH_MAX_RINGS, Math.max(cMin, maxCol - cMax, rMin, maxRow - rMax));
+      const fullRings = Math.max(cMin, maxCol - cMax, rMin, maxRow - rMax);
+      const maxRings = Math.min(TIP_SEARCH_MAX_RINGS, fullRings);
       for (let ring = 0; ring <= maxRings; ring += 1) {
         if (best && ring > 1 && (ring - 1) * 16 >= best.cost) break;
         const leftCol = Math.max(0, cMin - ring), rightCol = Math.min(maxCol, cMax + ring);
@@ -2632,14 +2637,18 @@ function placeTip(root, tip) {
           if (rightCol !== leftCol) evaluate(colX(rightCol), rowY(row));
         }
       }
-      if (!best || best.cost >= TIP_KEEP_OFF) {
-        for (let top = room.top; ; top = Math.min(lastY, top + 64)) {
-          for (let left = room.left; ; left = Math.min(lastX, left + 64)) {
+      const scanGrid = (step) => {
+        for (let top = room.top; ; top = Math.min(lastY, top + step)) {
+          for (let left = room.left; ; left = Math.min(lastX, left + step)) {
             evaluate(left, top);
             if (left >= lastX) break;
           }
           if (top >= lastY) break;
         }
+      };
+      if (maxRings < fullRings && (!best || (best.overlap > 0 && best.cost > (maxRings - 1) * 16))) {
+        scanGrid(64);
+        if (!best || (best.overlap > 0 && best.cost > (maxRings - 1) * 16)) scanGrid(16);
       }
     }
     live.tipBox = best.box;
@@ -2740,6 +2749,7 @@ function attach(container, searchInput, searchStatus, hooks = {}) {
     listen();
     if (container.dataset?.topologyAttached) return;
     if (container.dataset) container.dataset.topologyAttached = "true";
+    let hoverFromLeave = false;
     const hover = (event) => {
       if (live.container !== container) return;
       const ref = refFromElement(event.target);
@@ -2748,10 +2758,11 @@ function attach(container, searchInput, searchStatus, hooks = {}) {
       const hoverElement = event.target?.closest?.("[data-topo-port], [data-topo-link], [data-topo-bay], [data-topo-node], [data-topo-tier]") || null;
       const nextPointer = event.type === "mouseover" && Number.isFinite(event.clientX) ? { x: event.clientX, y: event.clientY } : null;
       live.quiet = null;
-      if (sameRef(ref, live.hover) && hoverElement === live.hoverElement && (!nextPointer || live.pointer || live.tipBox)) {
+      if (!hoverFromLeave && sameRef(ref, live.hover) && hoverElement === live.hoverElement && (!nextPointer || live.pointer || live.tipBox)) {
         if (nextPointer) live.pointer = nextPointer;
         return;
       }
+      hoverFromLeave = false;
       cancelTipFrame();
       live.hover = ref;
       // The hover card is placed for this item, and off the pointer if any.
@@ -2765,6 +2776,7 @@ function attach(container, searchInput, searchStatus, hooks = {}) {
       const nextElement = next ? event.relatedTarget?.closest?.("[data-topo-port], [data-topo-link], [data-topo-bay], [data-topo-node], [data-topo-tier]") || null : null;
       if (sameRef(next, live.hover) && nextElement === live.hoverElement) return;
       cancelTipFrame();
+      hoverFromLeave = Boolean(next);
       live.hover = next;
       live.hoverElement = nextElement;
       if (!live.hover) live.pointer = null;
