@@ -16513,7 +16513,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                     raise moved from exc
                 raise
             except LedSessionBusyError as exc:
-                if host_index:
+                if locate_attempted:
                     exc.not_dispatched = False  # An earlier path may have switched the bay.
                 raise
             except TrueNASAPIError as exc:

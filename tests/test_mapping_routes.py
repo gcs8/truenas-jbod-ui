@@ -1781,6 +1781,138 @@ class MappingImportRouteTests(unittest.TestCase):
                 else:
                     self.assertNotIn("X-LED-Dispatch", raised.exception.headers or {})
 
+    def test_led_failed_preflight_then_busy_second_host_preserves_not_dispatched_and_refuses_clear(self) -> None:
+        from app.services.inventory import LedSessionBusyError
+
+        gate = app_routes._LedLeaseGenerationGate()
+        with patch.object(app_routes, "_LedLeaseGenerationGate", return_value=gate):
+            route: Any = next(
+                item
+                for item in app_routes.build_router().routes
+                if getattr(item, "path", "") == "/api/slots/{slot}/led"
+            )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            key = ("system-ses-busy", "enc-ses-busy", 2)
+            generation = uuid4()
+            settings = Settings()
+            system = SystemConfig(
+                id="system-ses-busy",
+                truenas=TrueNASConfig(platform="scale"),
+                ssh=SSHConfig(
+                    enabled=True,
+                    host="scale-a.example.test",
+                    extra_hosts=["scale-b.example.test"],
+                    username="jbodmap",
+                ),
+            )
+            service = InventoryService(
+                settings,
+                system,
+                AsyncMock(),
+                AsyncMock(),
+                None,
+                MappingStore(str(Path(temp_dir) / "mappings.json")),
+                ProfileRegistry(settings),
+                SlotDetailStore(str(Path(temp_dir) / "slot-details.json")),
+            )
+            slot_view = SlotView(
+                slot=2,
+                slot_label="03",
+                row_index=0,
+                column_index=2,
+                enclosure_id="enc-ses-busy",
+                led_supported=True,
+                led_backend="scale_sg_ses",
+                ssh_ses_device="/dev/sg27",
+                ssh_ses_element_id=0,
+                ssh_ses_targets=[
+                    {
+                        "ses_device": "/dev/sg27",
+                        "ses_element_id": 0,
+                        "ses_slot_number": 0,
+                        "enclosure_id": "synthetic-shelf-a",
+                        "ssh_host": "scale-a.example.test",
+                    },
+                    {
+                        "ses_device": "/dev/sg28",
+                        "ses_element_id": 0,
+                        "ses_slot_number": 0,
+                        "enclosure_id": "synthetic-shelf-a",
+                        "ssh_host": "scale-b.example.test",
+                    },
+                ],
+            )
+            service._cache["enc-ses-busy"] = InventorySnapshot(
+                selected_system_id="system-ses-busy",
+                selected_enclosure_id="enc-ses-busy",
+                slots=[slot_view],
+                refresh_interval_seconds=30,
+            )
+            service.require_bootstrap_writes = Mock()  # type: ignore[method-assign]
+            service._ssh_destination_authority_approved = Mock(return_value=True)  # type: ignore[method-assign]
+            service._ssh_probe_for_host = Mock(return_value=None)  # type: ignore[method-assign]
+            service.schedule_led_snapshot_refresh = Mock()  # type: ignore[method-assign]
+            commands_seen: list[tuple[str | None, list[str]]] = []
+
+            async def fake_sequence(host, preflight_commands, *, then=None):
+                commands_seen.append((host, list(preflight_commands)))
+                if host == "scale-a.example.test":
+                    err = TrueNASAPIError("synthetic shelf read failed")
+                    err.not_dispatched = True
+                    raise err
+                busy = LedSessionBusyError("SSH admission busy.")
+                busy.not_dispatched = True
+                raise busy
+
+            service._run_led_ssh_sequence = AsyncMock(side_effect=fake_sequence)  # type: ignore[method-assign]
+            registry = Mock()
+            registry.has_system.return_value = True
+            registry.get_service.return_value = service
+
+            async def scenario() -> None:
+                boot_epoch = await gate.issue(key=key, generation=generation)
+                with (
+                    patch.object(app_routes, "get_inventory_registry", return_value=registry),
+                    patch.object(app_routes, "add_perf_metadata"),
+                ):
+                    with self.assertRaises(HTTPException) as identify_err:
+                        await route.endpoint(
+                            slot=2,
+                            payload=LedRequest(
+                                action=LedAction.identify,
+                                lease_generation=generation,
+                                lease_boot_epoch=boot_epoch,
+                            ),
+                            request=Request({"type": "http"}),
+                            system_id="system-ses-busy",
+                            enclosure_id="enc-ses-busy",
+                        )
+                    self.assertEqual(identify_err.exception.status_code, 503)
+                    self.assertEqual((identify_err.exception.headers or {}).get("X-LED-Dispatch"), "not-started")
+                    target = gate._targets[key]
+                    self.assertFalse(target["identified"])
+                    self.assertIsNotNone(target["current_expires"])
+
+                    # Evict snapshot cache: cache-miss CLEAR must be refused and send no commands.
+                    service._cache.clear()
+                    with self.assertRaises(HTTPException) as clear_err:
+                        await route.endpoint(
+                            slot=2,
+                            payload=LedRequest(
+                                action=LedAction.clear,
+                                lease_generation=generation,
+                                lease_boot_epoch=boot_epoch,
+                            ),
+                            request=Request({"type": "http"}),
+                            system_id="system-ses-busy",
+                            enclosure_id="enc-ses-busy",
+                        )
+                    self.assertEqual(clear_err.exception.status_code, 404)
+                    self.assertEqual(clear_err.exception.headers, {"X-LED-Dispatch": "not-started"})
+                    self.assertEqual(len(commands_seen), 2)
+
+            asyncio.run(scenario())
+
     def test_led_clear_without_readback_retires_and_does_not_exhaust_64_bay_cap(self) -> None:
         gate = app_routes._LedLeaseGenerationGate()
         no_readback_clear = {
