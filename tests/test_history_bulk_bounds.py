@@ -19,9 +19,14 @@ from fastapi import HTTPException
 from starlette.requests import Request
 
 from history_service import main as history_main
+from history_service import scope_history_queries
 from history_service.operation_bounds import MAX_RESPONSE_BYTES, MAX_TARGETS
 from history_service.segment_catalog import MIGRATION_PENDING_MARKER, activation_pending_path
-from history_service.store import HistoryStore
+from history_service.store import (
+    ROLLUP_COUNTER_METRICS,
+    ROLLUP_TO_SAMPLE_PROJECTION,
+    HistoryStore,
+)
 
 
 SINCE = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
@@ -707,6 +712,321 @@ class HistoryReadAdmissionTests(unittest.IsolatedAsyncioTestCase):
             loop.set_exception_handler(previous_handler)
 
         self.assertEqual(loop_errors, [])
+
+
+class ScopeHistoryUnionAllTests(unittest.TestCase):
+    def test_union_all_matches_window_fallback_across_ties_bounds_metrics_and_rollups(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            database_path = Path(temp_dir) / "history.db"
+            store = HistoryStore(str(database_path))
+            now = datetime.now(timezone.utc).replace(microsecond=0)
+            since = (now - timedelta(hours=72)).isoformat()
+            tied_ts = (now - timedelta(minutes=10)).isoformat()
+            older_ts = (now - timedelta(hours=1)).isoformat()
+            before_since = (now - timedelta(hours=96)).isoformat()
+            hourly_ts = (now - timedelta(hours=4)).isoformat()
+            hourly_last_ts = (now - timedelta(hours=3, minutes=5)).isoformat()
+            daily_ts = (now - timedelta(hours=48)).isoformat()
+            daily_last_ts = (now - timedelta(hours=25)).isoformat()
+
+            with sqlite3.connect(database_path) as connection:
+                # Slot 0: empty; Slot 1: exact cap; Slot 2: tied timestamps + overflow + old row;
+                # Slot 3: partial raw + hourly/daily rollups (gauge + counter).
+                connection.executemany(
+                    """
+                    INSERT INTO slot_events (
+                        observed_at, system_id, enclosure_key, enclosure_id, slot, slot_label,
+                        event_type, current_value, details_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'state', ?, '{}')
+                    """,
+                    [
+                        (older_ts, "sys-a", "enc-a", "enc-a", 1, "01", "s1-old"),
+                        (tied_ts, "sys-a", "enc-a", "enc-a", 1, "01", "s1-new"),
+                        (before_since, "sys-a", "enc-a", "enc-a", 1, "01", "s1-before-since"),
+                        (tied_ts, "sys-a", "enc-a", "enc-a", 2, "02", "s2-tie-1"),
+                        (tied_ts, "sys-a", "enc-a", "enc-a", 2, "02", "s2-tie-2"),
+                        (tied_ts, "sys-a", "enc-a", "enc-a", 2, "02", "s2-tie-3"),
+                        (tied_ts, "sys-a", "enc-other", "enc-other", 2, "02", "other-scope"),
+                    ],
+                )
+                connection.executemany(
+                    """
+                    INSERT INTO metric_samples (
+                        observed_at, system_id, enclosure_key, enclosure_id, slot, slot_label,
+                        metric_name, value_integer, value_real
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        (older_ts, "sys-a", "enc-a", "enc-a", 1, "01", "temperature_c", None, 31.5),
+                        (tied_ts, "sys-a", "enc-a", "enc-a", 1, "01", "temperature_c", None, 32.5),
+                        (before_since, "sys-a", "enc-a", "enc-a", 1, "01", "temperature_c", None, 99.0),
+                        (tied_ts, "sys-a", "enc-a", "enc-a", 2, "02", "temperature_c", 40, None),
+                        (tied_ts, "sys-a", "enc-a", "enc-a", 2, "02", "temperature_c", 41, None),
+                        (tied_ts, "sys-a", "enc-a", "enc-a", 2, "02", "temperature_c", 42, None),
+                        (tied_ts, "sys-a", "enc-a", "enc-a", 2, "02", "temperature_c", 43, None),
+                        (tied_ts, "sys-a", "enc-a", "enc-a", 3, "03", "temperature_c", 35, None),
+                        (tied_ts, "sys-a", "enc-a", "enc-a", 3, "03", "bytes_read", 1000, None),
+                        (tied_ts, "sys-a", "enc-other", "enc-other", 2, "02", "temperature_c", 88, None),
+                    ],
+                )
+                connection.executemany(
+                    """
+                    INSERT INTO metric_rollups (
+                        bucket_start, bucket_seconds, system_id, enclosure_key, enclosure_id,
+                        slot, slot_label, metric_name, sample_count, value_sum, value_min,
+                        value_max, last_value, last_observed_at, disk_identity_key
+                    ) VALUES (?, ?, 'sys-a', 'enc-a', 'enc-a', 3, '03', ?, 2, ?, 30.0, 34.0, ?, ?, '')
+                    """,
+                    [
+                        (hourly_ts, 3600, "temperature_c", 66.0, 33.0, hourly_last_ts),
+                        (daily_ts, 86400, "temperature_c", 62.0, 31.0, daily_last_ts),
+                        (hourly_ts, 3600, "bytes_read", 1800.0, 900.0, hourly_last_ts),
+                        (daily_ts, 86400, "bytes_read", 1600.0, 800.0, daily_last_ts),
+                    ],
+                )
+                connection.commit()
+
+            arguments: dict[str, Any] = {
+                "slots": [3, 0, 2, 1, 2],
+                "event_limit": 2,
+                "metric_limits": {"temperature_c": 3, "bytes_read": 3},
+                "since": since,
+            }
+            union_payload = store.list_scope_history("sys-a", "enc-a", **arguments)
+            with patch.object(scope_history_queries, "SCOPE_HISTORY_UNION_MAX_SLOTS", 0):
+                fallback_payload = store.list_scope_history("sys-a", "enc-a", **arguments)
+
+            self.assertEqual(union_payload, fallback_payload)
+            self.assertEqual(list(union_payload), [0, 1, 2, 3])
+            self.assertEqual([e["current_value"] for e in union_payload[2]["events"]], ["s2-tie-3", "s2-tie-2"])
+            self.assertEqual(union_payload[2]["coverage"]["events"], "truncated")
+            self.assertEqual(union_payload[1]["coverage"]["events"], "complete")
+            self.assertEqual(
+                [s["value"] for s in union_payload[2]["metrics"]["temperature_c"]],
+                [43, 42, 41],
+            )
+            self.assertEqual(union_payload[2]["coverage"]["metrics"]["temperature_c"], "truncated")
+            self.assertEqual(
+                [s["value"] for s in union_payload[3]["metrics"]["temperature_c"]],
+                [35, 33.0, 31.0],
+            )
+            self.assertEqual(
+                [s["value"] for s in union_payload[3]["metrics"]["bytes_read"]],
+                [1000, 900.0, 800.0],
+            )
+            for slot_payload in union_payload.values():
+                for row in (
+                    *slot_payload["events"],
+                    *slot_payload["metrics"]["temperature_c"],
+                    *slot_payload["metrics"]["bytes_read"],
+                ):
+                    self.assertTrue({"bounded_count", "row_number", "remaining"}.isdisjoint(row))
+
+    def test_union_all_uses_scope_indexes_and_single_select_per_query(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = HistoryStore(str(Path(temp_dir) / "history.db"))
+            now = datetime.now(timezone.utc).replace(microsecond=0)
+            since = (now - timedelta(hours=24)).isoformat()
+
+            with closing(store._connect()) as connection:
+                events_sql, events_params = scope_history_queries.build_scope_events_query(
+                    "sys-a",
+                    "enc-a",
+                    slot_numbers=[0, 1, 2],
+                    event_limit=5,
+                    since=since,
+                )
+                events_plan = [
+                    str(row[3])
+                    for row in connection.execute(f"EXPLAIN QUERY PLAN {events_sql}", events_params).fetchall()
+                ]
+                self.assertEqual(
+                    sum("USING INDEX idx_slot_events_scope " in line for line in events_plan),
+                    3,
+                    events_plan,
+                )
+
+                metrics_sql, metrics_params = scope_history_queries.build_scope_metric_samples_query(
+                    "sys-a",
+                    "enc-a",
+                    slot_numbers=[0, 1, 2],
+                    metric_name="temperature_c",
+                    limit=5,
+                    since=since,
+                )
+                metrics_plan = [
+                    str(row[3])
+                    for row in connection.execute(f"EXPLAIN QUERY PLAN {metrics_sql}", metrics_params).fetchall()
+                ]
+                self.assertEqual(
+                    sum("USING INDEX idx_metric_samples_scope " in line for line in metrics_plan),
+                    3,
+                    metrics_plan,
+                )
+
+                rollups_sql, rollups_params = scope_history_queries.build_scope_metric_rollups_query(
+                    "sys-a",
+                    "enc-a",
+                    quotas=[(0, 4, None), (1, 2, now.isoformat())],
+                    metric_name="temperature_c",
+                    bucket_seconds=3600,
+                    since=since,
+                    projection_sql=ROLLUP_TO_SAMPLE_PROJECTION,
+                    counter_metrics=ROLLUP_COUNTER_METRICS,
+                    where_clauses=["system_id = ?", "enclosure_key = ?"],
+                    parameters=["sys-a", "enc-a"],
+                )
+                rollups_plan = [
+                    str(row[3])
+                    for row in connection.execute(f"EXPLAIN QUERY PLAN {rollups_sql}", rollups_params).fetchall()
+                ]
+                self.assertEqual(
+                    sum("USING INDEX idx_metric_rollups_scope " in line for line in rollups_plan),
+                    2,
+                    rollups_plan,
+                )
+
+            select_statements: list[str] = []
+            connection_count = 0
+            original_connect = store._connect
+
+            def traced_connect():
+                nonlocal connection_count
+                connection_count += 1
+                connection = original_connect()
+                connection.set_trace_callback(
+                    lambda statement: select_statements.append(statement)
+                    if statement.lstrip().upper().startswith("SELECT")
+                    else None
+                )
+                return connection
+
+            with patch.object(store, "_connect", side_effect=traced_connect):
+                store.list_scope_history(
+                    "sys-a",
+                    "enc-a",
+                    slots=[0, 1, 2, 3, 4],
+                    event_limit=5,
+                    metric_limits={"temperature_c": 5, "bytes_read": 5},
+                    since=since,
+                )
+
+            self.assertEqual(connection_count, 1)
+            event_selects = [sql for sql in select_statements if "FROM slot_events" in sql]
+            metric_selects = [sql for sql in select_statements if "FROM metric_samples" in sql]
+            rollup_selects = [
+                sql
+                for sql in select_statements
+                if "FROM metric_rollups" in sql and "GROUP BY slot, metric_name" not in sql
+            ]
+            self.assertEqual(len(event_selects), 1)
+            self.assertEqual(len(metric_selects), 2)
+            self.assertEqual(len(rollup_selects), 4)
+            for sql in (*event_selects, *metric_selects, *rollup_selects):
+                self.assertIn("UNION ALL", sql)
+                self.assertNotIn("ROW_NUMBER()", sql)
+
+    def test_scope_history_falls_back_cleanly_above_compound_select_limit(self) -> None:
+        self.assertLess(scope_history_queries.SCOPE_HISTORY_UNION_MAX_SLOTS, 500)
+        at_cap_sql, _ = scope_history_queries.build_scope_metric_samples_query(
+            "sys-a",
+            "enc-a",
+            slot_numbers=list(range(scope_history_queries.SCOPE_HISTORY_UNION_MAX_SLOTS)),
+            metric_name="temperature_c",
+            limit=2,
+            since=SINCE,
+        )
+        over_cap_sql, _ = scope_history_queries.build_scope_metric_samples_query(
+            "sys-a",
+            "enc-a",
+            slot_numbers=list(range(scope_history_queries.SCOPE_HISTORY_UNION_MAX_SLOTS + 1)),
+            metric_name="temperature_c",
+            limit=2,
+            since=SINCE,
+        )
+        self.assertIn("UNION ALL", at_cap_sql)
+        self.assertNotIn("ROW_NUMBER()", at_cap_sql)
+        self.assertIn("ROW_NUMBER()", over_cap_sql)
+        self.assertNotIn("UNION ALL", over_cap_sql)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            database_path = Path(temp_dir) / "history.db"
+            store = HistoryStore(str(database_path))
+            now = datetime.now(timezone.utc).replace(microsecond=0)
+            since = (now - timedelta(hours=24)).isoformat()
+            slot_count = 520  # Exceeds SQLite's default SQLITE_MAX_COMPOUND_SELECT (500).
+            with sqlite3.connect(database_path) as connection:
+                connection.executemany(
+                    """
+                    INSERT INTO slot_events (
+                        observed_at, system_id, enclosure_key, enclosure_id, slot, slot_label,
+                        event_type, current_value, details_json
+                    ) VALUES (?, 'sys-a', 'enc-a', 'enc-a', ?, ?, 'state', ?, '{}')
+                    """,
+                    [
+                        ((now - timedelta(minutes=3)).isoformat(), 0, "000", "slot0-a"),
+                        ((now - timedelta(minutes=2)).isoformat(), 519, "519", "slot519-a"),
+                        ((now - timedelta(minutes=1)).isoformat(), 519, "519", "slot519-b"),
+                        (now.isoformat(), 519, "519", "slot519-c"),
+                    ],
+                )
+                connection.executemany(
+                    """
+                    INSERT INTO metric_samples (
+                        observed_at, system_id, enclosure_key, enclosure_id, slot, slot_label,
+                        metric_name, value_integer
+                    ) VALUES (?, 'sys-a', 'enc-a', 'enc-a', ?, ?, 'temperature_c', ?)
+                    """,
+                    [
+                        ((now - timedelta(minutes=3)).isoformat(), 0, "000", 30),
+                        ((now - timedelta(minutes=2)).isoformat(), 519, "519", 40),
+                        ((now - timedelta(minutes=1)).isoformat(), 519, "519", 41),
+                        (now.isoformat(), 519, "519", 42),
+                    ],
+                )
+                connection.commit()
+
+            select_statements: list[str] = []
+            original_connect = store._connect
+
+            def traced_connect():
+                connection = original_connect()
+                connection.set_trace_callback(
+                    lambda statement: select_statements.append(statement)
+                    if statement.lstrip().upper().startswith("SELECT")
+                    else None
+                )
+                return connection
+
+            with patch.object(store, "_connect", side_effect=traced_connect):
+                payload = store.list_scope_history(
+                    "sys-a",
+                    "enc-a",
+                    slots=list(range(slot_count)),
+                    event_limit=2,
+                    metric_limits={"temperature_c": 2},
+                    since=since,
+                )
+
+            self.assertEqual(len(payload), slot_count)
+            self.assertEqual([e["current_value"] for e in payload[0]["events"]], ["slot0-a"])
+            self.assertEqual(payload[0]["coverage"]["events"], "complete")
+            self.assertEqual(
+                [e["current_value"] for e in payload[519]["events"]],
+                ["slot519-c", "slot519-b"],
+            )
+            self.assertEqual(payload[519]["coverage"]["events"], "truncated")
+            self.assertEqual(
+                [s["value"] for s in payload[519]["metrics"]["temperature_c"]],
+                [42, 41],
+            )
+            self.assertEqual(payload[519]["coverage"]["metrics"]["temperature_c"], "truncated")
+            event_selects = [sql for sql in select_statements if "FROM slot_events" in sql]
+            metric_selects = [sql for sql in select_statements if "FROM metric_samples" in sql]
+            self.assertEqual(len(event_selects), 1)
+            self.assertEqual(len(metric_selects), 1)
+            self.assertIn("ROW_NUMBER()", event_selects[0])
+            self.assertIn("ROW_NUMBER()", metric_selects[0])
 
 
 if __name__ == "__main__":

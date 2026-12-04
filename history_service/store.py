@@ -29,6 +29,11 @@ from history_service.hot_summary_counts import (
     sqlite_order,
 )
 from history_service.operation_bounds import validate_store_scope_request
+from history_service.scope_history_queries import (
+    build_scope_events_query,
+    build_scope_metric_rollups_query,
+    build_scope_metric_samples_query,
+)
 from history_service.metric_observations import (
     apply_observations,
     has_observation_column,
@@ -4211,6 +4216,8 @@ class HistoryStore:
         connection: sqlite3.Connection,
         payload_by_slot: dict[int, dict[str, Any]],
         *,
+        system_id: str,
+        enclosure_key: str,
         where_clauses: list[str],
         parameters: list[Any],
         metric_name: str,
@@ -4236,43 +4243,19 @@ class HistoryStore:
             if not quotas:
                 continue
 
-            quota_values = ", ".join("(?, ?, ?)" for _ in quotas)
-            quota_parameters = [value for quota in quotas for value in quota]
-            rollup_where = [
-                *where_clauses,
-                "metric_name = ?",
-                "bucket_seconds = ?",
-                "(quotas.boundary IS NULL OR CASE"
-                f" WHEN metric_name IN ({_ROLLUP_COUNTER_METRICS_SQL})"
-                " THEN last_observed_at ELSE bucket_start END < quotas.boundary)",
-            ]
-            rollup_parameters = [*quota_parameters, *parameters, metric_name, bucket_seconds]
-            if since is not None:
-                rollup_where.append("bucket_start >= ?")
-                rollup_parameters.append(since)
-            rows = connection.execute(
-                f"""
-                WITH quotas(slot_number, remaining, boundary) AS (
-                    VALUES {quota_values}
-                )
-                SELECT *
-                FROM (
-                    SELECT
-{_indent_sql(ROLLUP_TO_SAMPLE_PROJECTION, 4)},
-                        quotas.remaining AS remaining,
-                        ROW_NUMBER() OVER (
-                            PARTITION BY slot, metric_name
-                            ORDER BY bucket_start DESC
-                        ) AS row_number
-                    FROM metric_rollups
-                    JOIN quotas ON quotas.slot_number = metric_rollups.slot
-                    WHERE {' AND '.join(rollup_where)}
-                )
-                WHERE row_number <= remaining
-                ORDER BY slot, observed_at DESC
-                """,
-                rollup_parameters,
-            ).fetchall()
+            rollup_sql, rollup_parameters = build_scope_metric_rollups_query(
+                system_id,
+                enclosure_key,
+                quotas=quotas,
+                metric_name=metric_name,
+                bucket_seconds=bucket_seconds,
+                since=since,
+                projection_sql=ROLLUP_TO_SAMPLE_PROJECTION,
+                counter_metrics=ROLLUP_COUNTER_METRICS,
+                where_clauses=where_clauses,
+                parameters=parameters,
+            )
+            rows = connection.execute(rollup_sql, rollup_parameters).fetchall()
             for item in cls._metric_rows_to_payload(rows):
                 item.pop("remaining", None)
                 item.pop("row_number", None)
@@ -4370,38 +4353,22 @@ class HistoryStore:
                     if coverage[row["metric_name"]] != "truncated":
                         coverage[row["metric_name"]] = "unknown"
 
-            # Rank with the existing streaming window, then bound its output
-            # BEFORE counting. A full-partition COUNT would retain all omitted
-            # rows in SQLite's MEMORY temp store. Only cap + one sentinel per
-            # partition enters either count window below; the outer filter
-            # keeps the sentinel out of hydration and the response row budget.
-            # bounded_count is overflow evidence, never an exact source total.
+            # Bound each slot to cap + one overflow sentinel via per-slot
+            # index-backed UNION ALL arms (falling back to the windowed
+            # ROW_NUMBER() query above SQLite's compound-SELECT budget).
+            # Only cap + one sentinel per partition enters COUNT(*) OVER, and
+            # the outer LIMIT keeps the sentinel out of Python hydration and
+            # the response row budget. bounded_count is overflow evidence,
+            # never an exact source total.
             if event_limit > 0:
-                event_where_clauses = [*where_clauses]
-                event_parameters = [*parameters]
-                if since:
-                    event_where_clauses.append("observed_at >= ?")
-                    event_parameters.append(since)
-                event_rows = connection.execute(
-                    f"""
-                    SELECT *
-                    FROM (
-                        SELECT *, COUNT(*) OVER (PARTITION BY slot) AS bounded_count
-                        FROM (
-                            SELECT *, ROW_NUMBER() OVER (
-                                PARTITION BY slot
-                                ORDER BY observed_at DESC, id DESC
-                            ) AS row_number
-                            FROM slot_events
-                            WHERE {' AND '.join(event_where_clauses)}
-                        )
-                        WHERE row_number <= ?
-                    )
-                    WHERE row_number <= ?
-                    ORDER BY slot, observed_at DESC, id DESC
-                    """,
-                    [*event_parameters, event_limit + 1, event_limit],
-                ).fetchall()
+                event_sql, event_parameters = build_scope_events_query(
+                    system_id,
+                    enclosure_key,
+                    slot_numbers=slot_numbers,
+                    event_limit=event_limit,
+                    since=since,
+                )
+                event_rows = connection.execute(event_sql, event_parameters).fetchall()
                 for row in event_rows:
                     item = dict(row)
                     slot = int(item["slot"])
@@ -4412,31 +4379,15 @@ class HistoryStore:
                     payload_by_slot[slot]["events"].append(item)
 
             for metric_name, limit in metric_limits.items():
-                metric_where_clauses = [*where_clauses, "metric_name = ?"]
-                metric_parameters = [*parameters, metric_name]
-                if since:
-                    metric_where_clauses.append("observed_at >= ?")
-                    metric_parameters.append(since)
-                metric_rows = connection.execute(
-                    f"""
-                    SELECT *
-                    FROM (
-                        SELECT *, COUNT(*) OVER (PARTITION BY slot, metric_name) AS bounded_count
-                        FROM (
-                            SELECT *, ROW_NUMBER() OVER (
-                                PARTITION BY slot, metric_name
-                                ORDER BY observed_at DESC, id DESC
-                            ) AS row_number
-                            FROM metric_samples
-                            WHERE {' AND '.join(metric_where_clauses)}
-                        )
-                        WHERE row_number <= ?
-                    )
-                    WHERE row_number <= ?
-                    ORDER BY slot, observed_at DESC, id DESC
-                    """,
-                    [*metric_parameters, limit + 1, limit],
-                ).fetchall()
+                metric_sql, metric_parameters = build_scope_metric_samples_query(
+                    system_id,
+                    enclosure_key,
+                    slot_numbers=slot_numbers,
+                    metric_name=metric_name,
+                    limit=limit,
+                    since=since,
+                )
+                metric_rows = connection.execute(metric_sql, metric_parameters).fetchall()
                 for row in metric_rows:
                     item = dict(row)
                     slot = int(item["slot"])
@@ -4448,6 +4399,8 @@ class HistoryStore:
                 self._append_scope_metric_rollups(
                     connection,
                     payload_by_slot,
+                    system_id=system_id,
+                    enclosure_key=enclosure_key,
                     where_clauses=where_clauses,
                     parameters=parameters,
                     metric_name=metric_name,
