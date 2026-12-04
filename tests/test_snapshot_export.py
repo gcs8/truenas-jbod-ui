@@ -29,6 +29,7 @@ from app.models.domain import (
     SlotState,
     SlotView,
     SourceStatus,
+    StorageViewBindingRequest,
     StorageViewRuntimePayload,
     StorageViewRuntimeSlot,
     StorageViewRuntimeView,
@@ -3230,6 +3231,165 @@ class SnapshotRedactorIdentifierKeyTests(unittest.TestCase):
         )
         self.assertNotIn("unvr", json.dumps(redacted))
         self.assertNotIn('"252"', json.dumps(redacted))
+
+    def test_storage_view_runtime_identifiers_and_binding_lists_are_redacted(self) -> None:
+        snapshot = build_snapshot()
+        runtime = StorageViewRuntimePayload(
+            system_id="secondary-node-01",
+            system_label="Secondary Storage Node",
+            views=[
+                StorageViewRuntimeView(
+                    id="secondary-view",
+                    label="Secondary View",
+                    kind="nvme_carrier",
+                    template_id="nvme-4",
+                    slot_layout=[[0]],
+                    source="inventory_binding",
+                    backing_enclosure_id="offline-shelf-02",
+                    backing_enclosure_label="Offline Expansion Shelf",
+                    binding=StorageViewBindingRequest(
+                        mode="serial",
+                        target_system_id="peer-node-03",
+                        enclosure_ids=["offline-shelf-02", "secondary-shelf-03"],
+                        serials=["ABSENTBOUND9001", "ACTIVEBOUND9002"],
+                    ),
+                    notes=[
+                        "Bound to ABSENTBOUND9001 on offline-shelf-02 / Offline Expansion Shelf for peer-node-03",
+                    ],
+                    matched_count=1,
+                    slot_count=1,
+                    slots=[
+                        StorageViewRuntimeSlot(
+                            slot_index=0,
+                            slot_label="Bay 1",
+                            target_system_id="peer-node-03",
+                            target_system_label="Peer Storage Node",
+                            occupied=True,
+                            state="matched",
+                            source="snapshot_slot",
+                            snapshot_slot=0,
+                            snapshot_enclosure_id="offline-shelf-02",
+                            serial="ACTIVEBOUND9002",
+                        ),
+                    ],
+                ),
+            ],
+        )
+        runtime_payload = runtime.model_dump(mode="json")
+        redactor = SnapshotRedactor(snapshot, {}, {}, extra_payloads=[runtime_payload])
+        redacted = redactor.redact_object(runtime_payload)
+        serialized = json.dumps(redacted)
+
+        for raw_identifier in (
+            "secondary-node-01",
+            "Secondary Storage Node",
+            "offline-shelf-02",
+            "Offline Expansion Shelf",
+            "secondary-shelf-03",
+            "peer-node-03",
+            "Peer Storage Node",
+            "ABSENTBOUND9001",
+            "ACTIVEBOUND9002",
+        ):
+            self.assertNotIn(raw_identifier, serialized)
+
+        view = redacted["views"][0]
+        slot = view["slots"][0]
+        self.assertRegex(redacted["system_id"], r"^host-\d{2}$")
+        self.assertRegex(redacted["system_label"], r"^host-\d{2}$")
+        self.assertRegex(view["backing_enclosure_id"], r"^enc-\d{2}$")
+        self.assertRegex(view["backing_enclosure_label"], r"^enc-\d{2}$")
+        self.assertEqual(view["binding"]["enclosure_ids"][0], view["backing_enclosure_id"])
+        self.assertEqual(slot["snapshot_enclosure_id"], view["backing_enclosure_id"])
+        self.assertRegex(view["binding"]["enclosure_ids"][1], r"^enc-\d{2}$")
+        self.assertNotEqual(view["binding"]["enclosure_ids"][1], view["backing_enclosure_id"])
+        self.assertRegex(view["binding"]["target_system_id"], r"^host-\d{2}$")
+        self.assertEqual(slot["target_system_id"], view["binding"]["target_system_id"])
+        self.assertRegex(slot["target_system_label"], r"^host-\d{2}$")
+        self.assertEqual(view["binding"]["serials"], ["...9001", "...9002"])
+        self.assertEqual(slot["serial"], "...9002")
+        self.assertEqual(
+            view["notes"][0],
+            f"Bound to ...9001 on {view['backing_enclosure_id']} / "
+            f"{view['backing_enclosure_label']} for {view['binding']['target_system_id']}",
+        )
+
+    def test_storage_view_runtime_export_redacts_identifiers_end_to_end(self) -> None:
+        snapshot = build_snapshot()
+        runtime = StorageViewRuntimePayload(
+            system_id="host-01",
+            system_label="Offline System Label",
+            views=[
+                StorageViewRuntimeView(
+                    id="offline-view",
+                    label="Offline View",
+                    kind="nvme_carrier",
+                    template_id="nvme-4",
+                    slot_layout=[[0]],
+                    source="inventory_binding",
+                    backing_enclosure_id="enc-01",
+                    backing_enclosure_label="Offline Enclosure Label",
+                    binding=StorageViewBindingRequest(
+                        mode="serial",
+                        target_system_id="target-host-99",
+                        enclosure_ids=["enc-01", "offline-enc-99"],
+                        serials=["ABSENTSERIAL7777", "BOUNDSERIAL8888"],
+                    ),
+                    matched_count=1,
+                    slot_count=1,
+                    slots=[
+                        StorageViewRuntimeSlot(
+                            slot_index=0,
+                            slot_label="Bay 1",
+                            target_system_id="target-host-99",
+                            target_system_label="Target Host Label",
+                            occupied=True,
+                            state="matched",
+                            source="snapshot_slot",
+                            snapshot_slot=0,
+                            snapshot_enclosure_id="enc-01",
+                            serial="BOUNDSERIAL8888",
+                        ),
+                    ],
+                ),
+            ],
+        )
+        exporter = SnapshotExportService(Settings(), FakeHistoryBackend(), templates)  # type: ignore[arg-type]
+        rendered = asyncio.run(
+            exporter.build_enclosure_snapshot_html(
+                request=build_request(),
+                snapshot=snapshot,
+                storage_view_runtime=runtime,
+                selected_slot=None,
+                history_window_hours=None,
+                io_chart_mode="total",
+                redact_sensitive=True,
+            )
+        )
+        marker = "    storageViewsRuntime: "
+        offset = rendered.html.index(marker) + len(marker)
+        embedded_runtime = json.JSONDecoder().raw_decode(rendered.html[offset:])[0]
+
+        for raw_identifier in (
+            "Offline System Label",
+            "Offline Enclosure Label",
+            "target-host-99",
+            "Target Host Label",
+            "offline-enc-99",
+            "ABSENTSERIAL7777",
+            "BOUNDSERIAL8888",
+        ):
+            self.assertNotIn(raw_identifier, rendered.html)
+
+        view = embedded_runtime["views"][0]
+        slot = view["slots"][0]
+        self.assertNotEqual(embedded_runtime["system_id"], "host-01")
+        self.assertNotEqual(view["backing_enclosure_id"], "enc-01")
+        self.assertEqual(view["binding"]["enclosure_ids"][0], view["backing_enclosure_id"])
+        self.assertEqual(slot["snapshot_enclosure_id"], view["backing_enclosure_id"])
+        self.assertEqual(slot["target_system_id"], view["binding"]["target_system_id"])
+        self.assertEqual(view["binding"]["serials"], ["...7777", "...8888"])
+        self.assertEqual(slot["serial"], "...8888")
 
 
 class SnapshotRedactorHostnameFormTests(unittest.TestCase):

@@ -556,13 +556,34 @@ class SnapshotRedactor:
         parent = str(path[-2]).lower() if len(path) >= 2 else ""
         grandparent = str(path[-3]).lower() if len(path) >= 3 else ""
 
-        if leaf in SERIAL_PATH_KEYS:
+        if leaf in SERIAL_PATH_KEYS or parent == "serials":
             return "serial"
         if leaf in PARTIAL_ID_PATH_KEYS:
             return "partial_id"
-        if leaf in {"selected_system_id", "selected_system_label", "system_id"}:
+        if leaf in {
+            "selected_system_id",
+            "selected_system_label",
+            "system_id",
+            "system_label",
+            "target_system_id",
+            "target_system_label",
+        }:
             return "system"
-        if leaf in {"selected_enclosure_id", "selected_enclosure_label", "selected_enclosure_name", "enclosure_id", "enclosure_label", "enclosure_name"}:
+        if (
+            leaf
+            in {
+                "selected_enclosure_id",
+                "selected_enclosure_label",
+                "selected_enclosure_name",
+                "enclosure_id",
+                "enclosure_label",
+                "enclosure_name",
+                "backing_enclosure_id",
+                "backing_enclosure_label",
+                "snapshot_enclosure_id",
+            }
+            or parent == "enclosure_ids"
+        ):
             return "enclosure"
         if parent == "systems" and leaf in {"id", "label"}:
             return "system"

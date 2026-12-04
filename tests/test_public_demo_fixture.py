@@ -415,6 +415,46 @@ class CurrentSourceDemoArtifactTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stderr.strip(), "invalid public demo APP_BOOTSTRAP data")
 
+    def test_private_ipv4_detector_requires_four_octets_and_boundaries(self) -> None:
+        for benign in (
+            "10.0.1",
+            "version 10.20.30 release",
+            ".".join(("10", "1", "2", "3", "4")),
+            ".".join(("1", "10", "1", "2", "3")),
+            ".".join(("192", "168", "1", "1", "5")),
+        ):
+            with self.subTest(benign=benign):
+                self.reseal(self.clean_html + f"\n<!-- {benign} -->\n")
+                result = run_checker(self.demo_dir, "--require-current")
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+        for private_ip in (
+            ".".join(("10", "1", "2", "3")),
+            ".".join(("172", "16", "0", "1")),
+            ".".join(("192", "168", "1", "1")),
+        ):
+            with self.subTest(private_ip=private_ip):
+                self.reseal(self.clean_html + f"\n<!-- {private_ip} -->\n")
+                result = run_checker(self.demo_dir, "--require-current")
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stderr.strip(), "found private IPv4 address")
+                self.assertNotIn(private_ip, result.stderr)
+
+    def test_sensitive_pattern_diagnostics_are_value_free(self) -> None:
+        cases = (
+            (".".join(("10", "20", "30", "40")), "found private IPv4 address", ".".join(("10", "20", "30", "40"))),
+            ('{"password":"synthetic-control"}', "found non-empty credential value", "synthetic-control"),
+            ("-----BEGIN " + "PRIVATE KEY-----", "found private key block", "BEGIN"),
+            ("OPENSSH " + "PRIVATE KEY", "found OpenSSH key material", "PRIVATE KEY"),
+        )
+        for injection, expected, secret_fragment in cases:
+            with self.subTest(expected=expected):
+                self.reseal(self.clean_html + "\n" + injection)
+                result = run_checker(self.demo_dir, "--require-current")
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stderr.strip(), expected)
+                self.assertNotIn(secret_fragment, result.stderr)
+
 
 class PublicDemoBuildScriptTests(unittest.TestCase):
     def test_current_source_fixture_imports_under_synthetic_win32_without_fcntl(self) -> None:
