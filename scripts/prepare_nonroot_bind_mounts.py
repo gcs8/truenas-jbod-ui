@@ -16,7 +16,7 @@ APP_CONFIG_PATHS = ("config.yaml", "runtime-overrides.yaml", "profiles.yaml", "s
 # Keep in sync with the ./writer-fence:/run/writer-fence:ro Compose mounts and
 # app/writer_fence.py (CONTRIBUTING.md "Things that must move together").
 WRITER_FENCE_NAME = "writer-fence"
-WRITER_FENCE_MODE = 0o755
+WRITER_FENCE_MODE = 0o750
 MAX_ENTRIES = 100_000
 MAX_TREE_DEPTH = 256
 DESCRIPTOR_RESERVE = 64
@@ -483,7 +483,7 @@ class WriterFenceBusy(RuntimeError):
 
 
 @contextlib.contextmanager
-def writer_fence(root: Path) -> Iterator[os.stat_result]:
+def writer_fence(root: Path, *, gid: int | None = None) -> Iterator[os.stat_result]:
     """Hold ROOT/writer-fence exclusively, or refuse at once (#884).
 
     Fenced containers hold a shared flock on the same directory for their whole
@@ -518,9 +518,12 @@ def writer_fence(root: Path) -> Iterator[os.stat_result]:
                 f"a fenced writer holds {fence_path}; stop the Compose services "
                 "(COMPOSE_PROFILES='*' docker compose down) and any host job holding the fence, then retry"
             ) from exc
-        if stat.S_IMODE(os.fstat(fence_descriptor).st_mode) != WRITER_FENCE_MODE:
-            # Undo a restrictive umask or pre-existing mode: non-root containers must open it to lock.
+        fence_stat = os.fstat(fence_descriptor)
+        if stat.S_IMODE(fence_stat.st_mode) != WRITER_FENCE_MODE:
+            # Keep host access restricted to owner + container group (0o750), never world-openable.
             os.fchmod(fence_descriptor, WRITER_FENCE_MODE)
+        if gid is not None and fence_stat.st_gid != gid:
+            os.fchown(fence_descriptor, -1, gid)
         yield root_metadata
     finally:
         _close_descriptor(fence_descriptor)
@@ -528,7 +531,7 @@ def writer_fence(root: Path) -> Iterator[os.stat_result]:
 
 def apply_with_writer_fence(root: Path, *, uid: int, gid: int) -> OwnershipEntries:
     """Inventory and apply ownership inside one exclusive writer-fence window."""
-    with writer_fence(root) as fenced_root:
+    with writer_fence(root, gid=gid) as fenced_root:
         entries = inventory(root)
         if not _same_inode(entries.root_metadata, fenced_root):
             raise ValueError(f"deployment root changed after the writer fence was taken: {entries.root}")

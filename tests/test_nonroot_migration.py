@@ -952,28 +952,38 @@ class NonRootWriterFenceTests(unittest.TestCase):
             os.umask(previous)
         metadata = self.fence.stat(follow_symlinks=False)
         self.assertTrue(stat.S_ISDIR(metadata.st_mode))
-        self.assertEqual(stat.S_IMODE(metadata.st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE(metadata.st_mode), 0o750)
         self.assertTrue(self._try_exclusive())
 
     def test_apply_normalizes_preexisting_writer_fence_permissions(self) -> None:
-        for initial_mode in (0o700, 0o750, 0o775):
+        for initial_mode in (0o700, 0o755, 0o775):
             with self.subTest(initial_mode=oct(initial_mode)):
                 self.fence.mkdir(exist_ok=True)
                 self.fence.chmod(initial_mode)
                 fence_ino = self.fence.stat(follow_symlinks=False).st_ino
                 fchmod_modes: list[tuple[int, int]] = []
+                fchown_calls: list[tuple[int, int, int]] = []
+                target_gid = os.getgid() + 1
 
                 def recording_fchmod(descriptor, mode):
                     fchmod_modes.append((os.fstat(descriptor).st_ino, mode))
                     return self.REAL_FCHMOD(descriptor, mode)
 
-                with patch.object(MODULE.os, "fchmod", side_effect=recording_fchmod):
-                    MODULE.apply_with_writer_fence(self.root, uid=os.getuid(), gid=os.getgid())
+                def recording_fchown(descriptor, uid, gid):
+                    fchown_calls.append((os.fstat(descriptor).st_ino, uid, gid))
+                    return None
+
+                with (
+                    patch.object(MODULE.os, "fchmod", side_effect=recording_fchmod),
+                    patch.object(MODULE.os, "fchown", side_effect=recording_fchown),
+                ):
+                    MODULE.apply_with_writer_fence(self.root, uid=os.getuid(), gid=target_gid)
 
                 metadata = self.fence.stat(follow_symlinks=False)
                 self.assertTrue(stat.S_ISDIR(metadata.st_mode))
-                self.assertEqual(stat.S_IMODE(metadata.st_mode), 0o755)
-                self.assertIn((fence_ino, 0o755), fchmod_modes)
+                self.assertEqual(stat.S_IMODE(metadata.st_mode), 0o750)
+                self.assertIn((fence_ino, 0o750), fchmod_modes)
+                self.assertIn((fence_ino, -1, target_gid), fchown_calls)
                 self.assertTrue(self._try_exclusive())
 
     def test_apply_does_not_chmod_preexisting_restrictive_fence_while_busy(self) -> None:
