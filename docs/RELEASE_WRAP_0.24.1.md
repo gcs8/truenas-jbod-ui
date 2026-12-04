@@ -8,10 +8,10 @@ Previous release tag: `v0.24.0`
 Checklist: [`docs/RELEASE_CHECKLIST.md`](RELEASE_CHECKLIST.md)
 
 Release branch: `release/v0.24.1`. Original base: `b1139c68d9b0ad8fa26c50fa28ddb311ec16c466`.
-The recut includes `68a8274bd56f2d6ab2b19dbcd078a74d9ab123d8`. Release source: `c504dda82ea919ffa8bbdf3b69158cc896c971c3`. Planned tag: `v0.24.1`.
+Recut base: `0ee9f26bb31f9c0c8d89fde3e2ff3c0b7fd95d25`. Release source: `cfa5be00098425f8c8dc8bcff30b2ac3179c6f5d`. Planned tag: `v0.24.1`.
 The release must use a merge commit so the public demo's recorded source remains reachable. No tag or release has been published.
 
-Changelog coverage: pass (35 PRs)
+Changelog coverage: pass (36 PRs)
 
 ## Checklist evidence
 
@@ -29,7 +29,7 @@ Changelog coverage: pass (35 PRs)
 | Restored Linux QA perf harnesses | yes | Three-iteration application and history trails on a restored Linux QA stack still pending. | Blocked | |
 | Snapshot/export/offline artifact gate | yes | Snapshot estimate and alternate packaging from a restored stack still pending. | Blocked | |
 | Windows portable suite | yes | Native portable source check still pending. | Blocked | |
-| Docs/wiki/public-demo gate | yes | [Capture run](https://github.com/gcs8/truenas-jbod-ui/actions/runs/47251201079) reproduced both PNGs byte-for-byte. The maintainer approved the [exact pixels](PUBLIC_SCREENSHOT_REVIEW.md) on December 3 at about 9:55 PM ET. Both controller groups keep uncaptured expander and enclosure details unread. Source, privacy and browser receipts are being reconciled. | Blocked | |
+| Docs/wiki/public-demo gate | yes | [Capture run](https://github.com/gcs8/truenas-jbod-ui/actions/runs/47254770098) reproduced both PNGs byte-for-byte. The maintainer passed both [exact images](PUBLIC_SCREENSHOT_REVIEW.md) on December 3 at about 10:20 PM ET. The setup link is readable and has a keyboard focus style. Both controller groups keep uncaptured expander and enclosure details unread. | Pass | |
 | Docs/wiki/public-demo publication | yes | Pending owner publication: external wiki, public demo | Blocked | |
 | GHCR publish verification | yes | Requires the release workflow and immutable digest readback after the tag is published. | Blocked | |
 | Deployment refresh/sniff tests | yes | Requires GHCR publication, rollback preflight and runtime readback for both the live installation and the additional test installation. Neither installation has been changed. | Blocked | |
