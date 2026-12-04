@@ -213,6 +213,19 @@ test("public demo static artifact is explorable without a live backend", async (
     await expect(disclosure).toContainText("Every identifier, name, serial, address and telemetry value is synthetic.");
   }
   await expect(page.locator(".snapshot-banner-badge")).toContainText("Demo data");
+  const setupLink = page.getByRole("link", { name: "Build a new installation" });
+  await expect(setupLink).toBeVisible();
+  await expect(setupLink).toHaveClass(/\bsnapshot-banner-link\b/);
+  await expect(setupLink).toHaveCSS("text-decoration-line", "underline");
+  await expect.poll(() => setupLink.evaluate(link => {
+    const color = new Option().style;
+    color.color = getComputedStyle(link).getPropertyValue("--selected").trim();
+    return getComputedStyle(link).color === color.color;
+  })).toBe(true);
+  await page.keyboard.press("Tab");
+  await setupLink.focus();
+  await expect(setupLink).toBeFocused();
+  await expect(setupLink).toHaveCSS("outline-width", "2px");
   await expect(page.locator("#header-summary")).toContainText(multi ? "Demo 60-Bay Top Loader" : "A 60-bay JBOD with made-up disks.");
   await expect(page.locator(".snapshot-banner-meta")).toContainText("Captured");
   await expect(page.locator(".snapshot-banner-meta")).toContainText(multi ? "3 systems" : "60 bays, 2 views");
