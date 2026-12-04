@@ -4335,13 +4335,13 @@ class HistoryStore:
             if metric_limits:
                 scope_count_limits: dict[str, int] | None = None
                 if 1 <= len(slot_numbers) <= SCOPE_HISTORY_UNION_MAX_SLOTS:
-                    max_metric_limit = max(metric_limits.values(), default=0)
-                    scope_count_limits = {
-                        "metric_samples": min_rows_for_union_all(len(slot_numbers), max_metric_limit),
-                        "metric_rollups": min_rows_for_union_all(len(slot_numbers), max_metric_limit),
-                    }
+                    scope_count_limits = {}
                     if event_limit > 0:
                         scope_count_limits["slot_events"] = min_rows_for_union_all(len(slot_numbers), event_limit)
+                    for metric_name, limit in metric_limits.items():
+                        threshold = min_rows_for_union_all(len(slot_numbers), limit)
+                        scope_count_limits[f"metric_samples:{metric_name}"] = threshold
+                        scope_count_limits[f"metric_rollups:{metric_name}"] = threshold
                 coverage_sql, coverage_parameters = build_scope_coverage_query(
                     system_id,
                     enclosure_key,
@@ -4413,7 +4413,7 @@ class HistoryStore:
                     metric_name=metric_name,
                     limit=limit,
                     since=since,
-                    table_row_count=table_counts.get("metric_samples", 0),
+                    table_row_count=table_counts.get(f"metric_samples:{metric_name}", 0),
                 )
                 metric_rows = connection.execute(metric_sql, metric_parameters).fetchall()
                 for row in metric_rows:
@@ -4439,7 +4439,7 @@ class HistoryStore:
                     limit=limit,
                     since=since,
                     eligible_slots=rollup_slots_by_metric.get(metric_name, set()),
-                    table_row_count=table_counts.get("metric_rollups", 0),
+                    table_row_count=table_counts.get(f"metric_rollups:{metric_name}", 0),
                 )
         for slot, payload in payload_by_slot.items():
             metrics = payload.setdefault("metrics", {})

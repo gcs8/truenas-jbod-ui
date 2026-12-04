@@ -1075,7 +1075,13 @@ class ScopeHistoryUnionAllTests(unittest.TestCase):
             self.assertEqual(len(metric_selects), 2)
             # Only temperature_c has rollup rows (2 passes: 3600s and 86400s); bytes_read has 0.
             self.assertEqual(len(rollup_selects), 2)
-            for sql in (*event_selects, *metric_selects, *rollup_selects):
+            # temperature_c is dense -> UNION ALL; absent bytes_read stays on ROW_NUMBER().
+            temp_selects = [sql for sql in metric_selects if "'temperature_c'" in sql]
+            bytes_selects = [sql for sql in metric_selects if "'bytes_read'" in sql]
+            self.assertEqual(len(temp_selects), 1)
+            self.assertEqual(len(bytes_selects), 1)
+            self.assertIn("ROW_NUMBER()", bytes_selects[0])
+            for sql in (*event_selects, *temp_selects, *rollup_selects):
                 self.assertIn("UNION ALL", sql)
                 self.assertNotIn("ROW_NUMBER()", sql)
                 self.assertNotIn("COUNT(*) OVER", sql)
@@ -1558,6 +1564,73 @@ class ScopeHistoryUnionAllTests(unittest.TestCase):
                 any("SCAN metric_rollups" in line for line in plan),
                 plan,
             )
+            # Ensure quotas (json_each) drives the join once BEFORE the rollup index seek.
+            quota_scan_indices = [i for i, line in enumerate(plan) if "json_each" in line]
+            rollup_seek_indices = [
+                i for i, line in enumerate(plan) if "SEARCH metric_rollups USING INDEX idx_metric_rollups_scope" in line
+            ]
+            self.assertEqual(len(quota_scan_indices), 1, plan)
+            self.assertTrue(rollup_seek_indices and quota_scan_indices[0] < rollup_seek_indices[0], plan)
+
+            # 3. Substantial history older than `since` + an absent metric must stay on ROW_NUMBER().
+            with sqlite3.connect(database_path) as connection:
+                old_base = now - timedelta(days=30)
+                old_rows = [
+                    (
+                        (old_base - timedelta(seconds=offset)).isoformat(),
+                        "sys-a",
+                        "enc-sparse",
+                        "enc-sparse",
+                        offset % 347,
+                        f"{offset % 347:03d}",
+                        "temperature_c",
+                        28 + (offset % 4),
+                    )
+                    for offset in range(24000)
+                ]
+                connection.executemany(
+                    """
+                    INSERT INTO metric_samples (
+                        observed_at, system_id, enclosure_key, enclosure_id, slot, slot_label,
+                        metric_name, value_integer
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    old_rows,
+                )
+                connection.commit()
+
+            aged_selects: list[str] = []
+
+            def traced_aged_connect():
+                connection = original_connect()
+                connection.set_trace_callback(
+                    lambda statement: aged_selects.append(statement)
+                    if statement.lstrip().upper().startswith("SELECT")
+                    else None
+                )
+                return connection
+
+            with patch.object(store, "_connect", side_effect=traced_aged_connect):
+                aged_payload = store.list_scope_history(
+                    "sys-a",
+                    "enc-sparse",
+                    slots=sparse_slots,
+                    event_limit=1,
+                    metric_limits={"temperature_c": 2, "bytes_read": 2},
+                    since=since,
+                )
+            self.assertEqual(len(aged_payload), 347)
+            self.assertEqual(aged_payload[0]["metrics"]["temperature_c"][0]["value"], 30)
+            self.assertEqual(aged_payload[0]["metrics"]["bytes_read"], [])
+            aged_metric_selects = [
+                sql
+                for sql in aged_selects
+                if "FROM metric_samples" in sql and "GROUP BY slot, metric_name" not in sql
+            ]
+            self.assertEqual(len(aged_metric_selects), 2)
+            for sql in aged_metric_selects:
+                self.assertIn("ROW_NUMBER()", sql)
+                self.assertNotIn("UNION ALL", sql)
             rollup_payload = store.list_scope_history(
                 "sys-a",
                 "enc-rollup",
