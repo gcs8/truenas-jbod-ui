@@ -316,6 +316,16 @@ textarea {
   margin-top: 8px;
 }
 
+.snapshot-banner-link {
+  color: var(--selected);
+  text-decoration: underline;
+}
+
+.snapshot-banner-link:focus-visible {
+  outline: 2px solid var(--selected);
+  outline-offset: 2px;
+}
+
 .snapshot-banner-meta {
   flex: 1 1 360px;
   display: grid;
