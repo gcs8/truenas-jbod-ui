@@ -474,6 +474,22 @@ class ScheduledBackupRunnerTests(unittest.TestCase):
                 app_gid=10001,
             )
 
+    def test_full_destination_keeps_last_verified_archive_and_reports_failure(self) -> None:
+        runner = self._runner(retention_count=1)
+        first = runner.run_once()
+        self.workspace.mkdir()
+        self.artifact_path.write_bytes(b"next")
+        usage = shutil.disk_usage(self.destination)._replace(free=1)
+        with patch.object(shutil, "disk_usage", return_value=usage), self.assertRaisesRegex(
+            ValueError, "Scheduled backup needs about 4 bytes free.*1 bytes is available"
+        ):
+            runner.run_once()
+        status = json.loads(self.status_file.read_text())
+        self.assertEqual(status["failure_count"], 1)
+        self.assertEqual(status["success_count"], 1)
+        self.assertEqual([p.name for p in self._published_archives()], [first["last_artifact_name"]])
+        self.assertFalse(any(p.suffix == ".tmp" for p in self.destination.iterdir()))
+
     def test_failure_writes_sanitized_durable_status_and_preserves_last_success(self) -> None:
         runner = self._runner()
         first = runner.run_once()

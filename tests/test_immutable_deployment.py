@@ -1330,7 +1330,7 @@ class ImmutableDeploymentTests(unittest.TestCase):
         self.assertIn("scripts/update_immutable_deployment.py update", runbook)
         self.assertIn("--compose docker-compose.yml=compose.yaml", runbook)
         self.assertIn("--project-name truenas-jbod-ui", runbook)
-        self.assertIn("--profile history", runbook)
+        self.assertIn("COMPOSE_PROFILES=history", runbook)
         self.assertIn("--service enclosure-ui", runbook)
         self.assertIn("scripts/update_immutable_deployment.py verify", runbook)
         self.assertIn("scripts/update_immutable_deployment.py rollback", runbook)

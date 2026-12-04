@@ -71,7 +71,8 @@ first, then restore.`
 
 A hot-only deployment exports backup schema 1. A deployment with `HISTORY_SEGMENT_CATALOG_PATH` exports schema 2. Schema 2 includes the hot database, every immutable segment, and the complete catalog generation. Restore validates every member and stages the hot database and segment directory as one rollback-capable transaction. The target must configure `HISTORY_SEGMENT_CATALOG_PATH` before restoring schema 2.
 
-Each immutable segment is limited to 1.5 GiB. Allow temporary-disk and archive space for the hot database plus every active segment. 7z uses normal compression with one worker thread. Each 7z verify, list, or extract operation has a 10-minute limit. The create step allows 10 minutes or one second per 512 KiB of staged input, whichever is longer, up to 4 hours.
+The segment writer seals files up to 1.5 GiB each; file-backed FULL restore does not impose that ceiling on an existing segment. Allow temporary-disk and archive space for the hot database plus every active segment.
+Free-space checks are best-effort: another process can use the same disk space after a check succeeds.
 
 The base Compose file keeps large temporary workspaces on disk-backed scratch
 inside an existing state mount. `TMPDIR` points history work at `/app/history`,
@@ -185,7 +186,7 @@ A deployment with a `0600` catalog or segments needs one bounded permission repa
 before adopting a separate backup UID. This is explicit non-root setup, not a
 requirement for root-owned state with the root-compatible base and root backup.
 
-1. Run `docker compose down`.
+1. Run `COMPOSE_PROFILES='*' docker compose down`.
 2. Verify that the history root, `history.db`, `segments/catalog.json`, and cataloged `segment-*.sqlite3` paths point to the intended directories and regular files.
 3. Set the history root owner to `APP_UID:APP_GID` and mode `0770`.
 4. Set the writable `history.db` owner and group to the same identity and mode `0660`.
@@ -198,10 +199,11 @@ Do not recursively relax rollback snapshots, pending journals, or unrelated hist
 
 ### Run and verify one backup
 
-Run a backup manually before enabling a timer:
+Run a backup manually before enabling a timer. Naming the worker selects it for
+this run; you do not need to list `backup` in `COMPOSE_PROFILES` for a timer:
 
 ```bash
-docker compose --profile backup run --rm enclosure-backup
+docker compose run --rm enclosure-backup
 ```
 
 The runner writes private `0600` archives, validates the archive through restore preflight, avoids overwriting an existing name, writes `0640` status, and prunes only files that match its owned filename pattern.
@@ -236,15 +238,11 @@ See [Segmented history v2](https://github.com/gcs8/truenas-jbod-ui/blob/main/doc
 
 ## Automatic backup archive and remote targets
 
-> **Deployment scope: current-source checkout only.** The scheduler commands in
-> this section require the source checkout's `docker-compose.yml` and, for NFS,
-> `docker-compose.backup-nfs.yml`. They do not apply to the beginner install's `compose.yaml`:
-> that flow downloads the v0.22.2 base Compose file, which has no scheduler
-> service or profile, and an image-only update cannot add a Compose service.
-> This current-source qualification does not claim that the released
-> v0.22.2 or v0.23.0 deployment path includes a qualified scheduler migration.
-> Preserve local Compose customization and keep the scheduler disabled on those
-> installs until an explicit migration path is published.
+The beginner install's `compose.yaml` from v0.24.0 includes the scheduler. For
+NFS targets, download the matching `docker-compose.backup-nfs.yml` overlay.
+An image-only update cannot add a service to an older Compose file. On a
+v0.22.2 or v0.23.0 deployment without a scheduler, keep your local Compose
+customizations; these instructions do not qualify a scheduler migration.
 
 The backup scheduler is an optional long-running sidecar,
 `enclosure-backup-scheduler`. It takes two kinds of backup, keeps a catalogue
@@ -308,6 +306,13 @@ encrypted with the passphrase file and checked before they are catalogued.
 > format. In the admin Backup page, pick `7-Zip (.7z)` as the file format
 > before exporting an encrypted backup that includes history.
 
+File-backed FULL backups have no fixed size ceiling for the history database or sealed segments.
+Set `BACKUP_MAX_BYTES` to a positive byte count to limit both the packed file and the sum of
+its expanded payload bytes. Leave it blank to use available disk space. Restore checks space
+in the staging folder before extraction and verifies the member list, sizes and SHA-256 hashes.
+Small manifest and settings parser limits and compression-ratio checks still apply. Older
+versions may reject a backup that exceeds their size limits, including portable 7z backups.
+
 `tar.zst` is much faster for a large history database. On a synthetic 2 GiB
 history database (4 CPUs):
 
@@ -328,15 +333,7 @@ and records, for each phase, `address_space_inherited_bytes` and the
 finish). The older field `per_process_address_space_limit_bytes` is kept and
 equals the budget, not the limit.
 
-`7z` spends most of a full backup compressing on one core, so its create step
-gets 10 minutes or one second per 512 KiB of staged input, whichever is longer,
-up to 4 hours (about 7 GiB). The 512 KiB/s floor sits below the single-core
-rates measured on synthetic history (about 3.6 MiB/s for mixed text and
-0.95 MiB/s for mostly random data). The export log and the
-`truenas_jbod_ui_backup_7z_deadline_seconds` metric show the deadline used.
-Verify, list and extract steps still stop after 10 minutes. That is why
-`tar.zst` is the default. Choose `7z` if you may need to
-restore on an older app version or open the file with 7-Zip.
+Each 7z step gets at least 10 minutes, or one second per 512 KiB of work, whichever is longer. Creation uses the staged input size; listing uses the packed archive size. Verification and restore extract members with a budget based on the larger of the packed size and the validated total expanded size. Even reading just the manifest may require decoding an entire solid block. There is no four-hour cutoff. The export log and `truenas_jbod_ui_backup_7z_deadline_seconds` metric report the create budget.
 
 The `tar.zst` file checks every 1 MiB chunk before using it, so a wrong
 passphrase, a damaged or truncated file, or reordered data is refused before
@@ -426,7 +423,7 @@ admin checks the whole section with the scheduler's own rules before saving,
 writes `config.yaml` atomically, refuses the save when the file changed since
 the editor opened, and records a `backups.policy.save` entry in the config-change
 journal. Restart the scheduler to apply a save:
-`docker compose --profile backup-scheduler restart enclosure-backup-scheduler`.
+`docker compose restart enclosure-backup-scheduler`.
 
 - Values set in the environment (the table above) are locked in the editor,
   show the value the scheduler uses, and name their variable. When
@@ -579,6 +576,7 @@ it listed.
 
 ### Deploy
 
+Add `backup-scheduler` to `COMPOSE_PROFILES` in `.env` to include it in future updates.
 Run these from the Compose folder. `backup_uid` must be the user the scheduler
 runs as: `0` with the base file, or your `BACKUP_UID` (default `1000`) with the
 non-root overlay. The status directory must be owned by that user, as for the
@@ -590,7 +588,7 @@ app_gid="${APP_GID:-10001}"
 sudo install -d -o "$backup_uid" -g "$app_gid" -m 0700 ./backups
 sudo install -d -o "$backup_uid" -g "$app_gid" -m 2750 ./backup-status
 sudo install -d -o "$backup_uid" -g "$app_gid" -m 2770 ./backup-journal ./backup-api
-docker compose --profile backup-scheduler up -d enclosure-backup-scheduler
+docker compose up -d enclosure-backup-scheduler
 ```
 
 If `./backup-status` already exists for the one-shot runner, keep its owner;
@@ -620,8 +618,8 @@ Mounting NFS needs `CAP_SYS_ADMIN`, so it is a separate opt-in overlay that
 grants the capability to the backup scheduler only:
 
 ```bash
-docker compose -f docker-compose.yml -f docker-compose.backup-nfs.yml \
-  --profile backup-scheduler up -d enclosure-backup-scheduler
+docker compose -f compose.yaml -f docker-compose.backup-nfs.yml \
+  up -d enclosure-backup-scheduler
 ```
 
 The share is mounted for the length of one job and unmounted afterwards. The

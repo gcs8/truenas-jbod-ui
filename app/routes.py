@@ -113,6 +113,7 @@ from app.services.history_backend import (
     HistoryBackendBusyError,  # noqa: F401  (kept importable here)
     HistoryBackendPolicyError,  # noqa: F401  (kept importable here)
 )
+from app.compose_profiles import HISTORY_OFF_DETAIL
 from app.services.history_status import project_public_collector_status  # noqa: F401  (kept importable here)
 from app.services.inventory import (
     InventoryService,
@@ -1830,7 +1831,7 @@ def build_router() -> APIRouter:
                 *known_hosts_warnings_for(request),
                 *ssh_key_warnings_for(request),
                 *config_reload_problems(request, include_restart_notice=False),
-                *([history_problem] if history_problem else []),
+                *([history_problem] if history_problem and history_problem != HISTORY_OFF_DETAIL else []),
                 *backup_problems,
             ],
         )
@@ -1843,6 +1844,8 @@ def build_router() -> APIRouter:
                 other = registry.peek_service(system.id)
                 snapshot = other.peek_cached_snapshot() if other is not None else None
             systems.append(build_system_health_entry(system.id, system.label, snapshot, default=is_default))
+        if history_problem == HISTORY_OFF_DETAIL:
+            payload["history"] = history_problem
         payload["scope"] = "default_system"
         payload["systems"] = systems
         return JSONResponse(payload, status_code=health_status_code(payload))

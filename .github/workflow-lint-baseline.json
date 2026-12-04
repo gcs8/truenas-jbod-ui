@@ -32,16 +32,6 @@
       "confidence": "Medium",
       "source_sha256": "3e9463eebba792591ac1a99cffd4e6e59ad27beff966c66ceb4b19b318c7d34a",
       "reason": "The admission job requires the base workflow. Its permissions are read-only. It fetches public Git objects without checkout, runs only the helper at the workflow revision, and never imports candidate tests or tools. Only the live label, source ref update and pull request head can authorize reported removals."
-    },
-    {
-      "rule": "template-injection",
-      "path": ".github/workflows/publish-public-demo.yml",
-      "line": 149,
-      "column": 24,
-      "severity": "Informational",
-      "confidence": "Low",
-      "source_sha256": "88bdc23227a8d0b5b1c711ef71c960fc69850dc337f12a0b1ba1ff8e5edef64c",
-      "reason": "This informational, low-confidence finding interpolates the Pages URL from the pinned deploy-pages action, not pull-request content. Readback only runs on workflow_dispatch after the Pages deployment. This lane preserves publication and readback behavior; any change to the complete workflow requires fresh review."
     }
   ]
 }

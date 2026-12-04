@@ -39,7 +39,7 @@ MOVED = (
     "_run_7z_prompt_command",
     "_raise_for_7z_failure",
 )
-# Recorded on the commit before the move.
+# Released signatures, with optional listing ceilings since #1673.
 RELEASED_SIGNATURES = {
     "_build_7z_archive_to_path": (
         "function",
@@ -53,8 +53,8 @@ RELEASED_SIGNATURES = {
     ),
     "_validate_7z_listed_entries": (
         "classmethod",
-        "(entries: 'list[dict[str, str]]', *, archive_size: 'int', member_limit: 'int' = 1610612736, "
-        "expanded_limit: 'int' = 2147483648) -> 'None'",
+        "(entries: 'list[dict[str, str]]', *, archive_size: 'int', member_limit: 'int | None' = 1610612736, "
+        "expanded_limit: 'int | None' = 2147483648) -> 'None'",
     ),
     "_validate_7z_listing_against_manifest": (
         "classmethod",
@@ -70,7 +70,7 @@ RELEASED_SIGNATURES = {
     "_run_7z_command": (
         "function",
         "(self, args: 'list[str]', *, cwd: 'Path | None' = None, passphrase: 'str | None' = None, "
-        "timeout_seconds: 'float | None' = None) -> 'subprocess.CompletedProcess[str]'",
+        "timeout_seconds: 'float') -> 'subprocess.CompletedProcess[str]'",
     ),
     "_run_7z_prompt_command": (
         "staticmethod",
@@ -84,8 +84,8 @@ RELEASED_SIGNATURES = {
     ),
 }
 # sha256 of the JSON list of every str/bytes literal repr in the eleven methods, in this
-# order and in `ast.walk` order, recorded on the commit before the move.
-RELEASED_LITERALS_SHA256 = "f6f9ee20dcd7c6f86db8f97e481944ef4ee832ba5047ec72126d85d4a35f3be1"
+# order and in `ast.walk` order, updated for the capacity checks in #1673.
+RELEASED_LITERALS_SHA256 = "cd03ddd4597a6f393301a0e545af8369e5e4fdf94595c0bbae0cb2de8e2cf2d2"
 SYNTHETIC_PASSPHRASE = "synthetic split passphrase 7"
 OK = subprocess.CompletedProcess(["7z"], 0, stdout="Everything is Ok", stderr="")
 
@@ -153,7 +153,7 @@ class Backup7zModuleShapeTests(unittest.TestCase):
             for node in ast.walk(functions[name])
             if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes))
         ]
-        self.assertEqual(len(literals), 152)
+        self.assertEqual(len(literals), 161)
         self.assertEqual(hashlib.sha256(json.dumps(literals).encode()).hexdigest(), RELEASED_LITERALS_SHA256)
 
 
@@ -187,7 +187,7 @@ class Backup7zLateBindingTests(unittest.TestCase):
         missing = self.temp_dir / "no-such-7z"
         with patch.object(system_backup, "SEVEN_ZIP_BINARY", str(missing)):
             with self.assertRaisesRegex(ValueError, "requires the '7z' command inside the container image"):
-                _service()._run_7z_command(["i"])
+                _service()._run_7z_command(["i"], timeout_seconds=7)
 
     def test_a_replaced_timeout_on_the_module_and_prompt_on_the_class_reach_the_runner(self) -> None:
         prompt = MagicMock(return_value=OK)
@@ -196,7 +196,8 @@ class Backup7zLateBindingTests(unittest.TestCase):
             patch.object(system_backup, "SEVEN_ZIP_BINARY", "synthetic-7z"),
             patch.object(SystemBackupService, "_run_7z_prompt_command", prompt),
         ):
-            result = _service()._run_7z_command(["l", "bundle.7z"], passphrase=SYNTHETIC_PASSPHRASE)
+            result = _service()._run_7z_command(["l", "bundle.7z"], passphrase=SYNTHETIC_PASSPHRASE,
+                                                timeout_seconds=system_backup.seven_zip_timeout_seconds(0))
         self.assertIs(result, OK)
         prompt.assert_called_once_with(
             ["synthetic-7z", "l", "bundle.7z"],
@@ -241,7 +242,7 @@ class Backup7zLateBindingTests(unittest.TestCase):
         input_bytes = len(b"{}") + len(member.content or b"")
         deadline.assert_called_once_with(input_bytes)
         observe.assert_called_once_with(operation="create", input_bytes=input_bytes, deadline_seconds=4321)
-        self.assertEqual(logger.info.call_args.args[1:], (input_bytes, 4321, 512 * 1024, 4 * 60 * 60))
+        self.assertEqual(logger.info.call_args.args[1:], (input_bytes, 4321, 512 * 1024))
         command = service._run_7z_command.call_args.args[0]
         self.assertEqual(command[:6], ["a", "-t7z", "-y", "-bd", "-p", "-mhe=on"])
         self.assertNotIn(SYNTHETIC_PASSPHRASE, command)
@@ -249,6 +250,55 @@ class Backup7zLateBindingTests(unittest.TestCase):
         service._raise_for_7z_failure.assert_called_once_with(
             OK, "Portable 7z backup export failed.", passphrase=SYNTHETIC_PASSPHRASE
         )
+
+    def test_list_and_solid_extractions_get_separate_size_scaled_deadlines(self) -> None:
+        # Use the real listing/manifest reader. Only 7z I/O and elapsed time
+        # are simulated; no large archive, long wait or global clock patch.
+        service = _service()
+        archive = self.temp_dir / "bundle.7z"
+        archive.write_bytes(b"z" * 701)
+        body = b"#" * 2000
+        name = "config/config.yaml"
+        member = {"key": "config_file", "group_key": "config_file", "archive_path": name,
+                  "size_bytes": len(body), "sha256": hashlib.sha256(body).hexdigest()}
+        manifest = {"format": system_backup.BUNDLE_FORMAT, "schema_version": 1, "files": [member]}
+        metadata = json.dumps(manifest).encode()
+        listing = _listing(
+            {"Path": "manifest.json", "Size": str(len(metadata)), "Packed Size": "42", "Encrypted": "+"},
+            {"Path": name, "Size": str(len(body)), "Packed Size": "", "Encrypted": "+"},
+        )
+        expanded = len(body) + len(metadata)
+        elapsed = 0
+        budgets = []
+
+        def codec(command, *, passphrase=None, timeout_seconds=None):
+            nonlocal elapsed
+            budget = system_backup.SEVEN_ZIP_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
+            budgets.append(budget)
+            deadline = elapsed + budget
+            if command[0] == "l":
+                elapsed += 701
+                result = subprocess.CompletedProcess(command, 0, stdout=listing, stderr="")
+            else:
+                # Even extracting just manifest.json may decode the full solid block.
+                elapsed += expanded
+                out = next(Path(arg[2:]) for arg in command if arg.startswith("-o"))
+                (out / "manifest.json").write_bytes(metadata)
+                if command[-1] != "manifest.json":
+                    (out / "config").mkdir()
+                    (out / name).write_bytes(body)
+                result = OK
+            self.assertLessEqual(elapsed, deadline, f"{command[0]} ran past its deadline")
+            return result
+
+        with (patch.object(system_backup, "SEVEN_ZIP_CREATE_MIN_BYTES_PER_SECOND", 1),
+              patch.object(service, "_run_7z_command", side_effect=codec)):
+            service._validate_export_archive(archive, "7z", expanded_archive_size=None,
+                                             passphrase="synthetic", manifest=manifest)
+            _, extracted, _, _ = service._read_7z_archive(archive_path=archive, workspace=self.temp_dir / "read",
+                                                          passphrase="synthetic")
+        self.assertEqual(extracted["config_file"].read_bytes(), body)
+        self.assertEqual(budgets, [701, 701, expanded, expanded])
 
     def test_a_replaced_manifest_limit_and_instance_runner_reach_the_read_step(self) -> None:
         archive = self.temp_dir / "bundle.7z"
@@ -324,11 +374,14 @@ class Backup7zNativeTests(unittest.TestCase):
                 service._build_7z_archive_to_path(
                     [member], b"{}", archive, passphrase=SYNTHETIC_PASSPHRASE
                 )
-                listed = service._run_7z_command(["l", "-slt", str(archive)], passphrase=SYNTHETIC_PASSPHRASE)
+                timeout = system_backup.seven_zip_timeout_seconds(archive.stat().st_size)
+                listed = service._run_7z_command(["l", "-slt", str(archive)], passphrase=SYNTHETIC_PASSPHRASE,
+                                                 timeout_seconds=timeout)
                 service._raise_for_7z_failure(listed, "listing", passphrase=SYNTHETIC_PASSPHRASE)
                 entries = service._seven_zip_listed_entries(listed.stdout, archive)
                 wrong = service._run_7z_command(
-                    ["x", str(archive), f"-o{root / 'out'}", "-y", "-bd"], passphrase="synthetic wrong passphrase"
+                    ["x", str(archive), f"-o{root / 'out'}", "-y", "-bd"], passphrase="synthetic wrong passphrase",
+                    timeout_seconds=timeout,
                 )
                 with self.assertRaises(ValueError) as raised:
                     service._raise_for_7z_failure(

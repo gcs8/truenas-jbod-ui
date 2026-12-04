@@ -297,7 +297,7 @@ test("at the auto-stop time the banner warns but the clock alone does not declar
 
   assert.equal(
     banner.textContent,
-    "The auto-stop time has passed. If saving stops working, run docker compose --profile admin up -d enclosure-admin, then reload this page."
+    "The auto-stop time has passed. If saving stops working, run docker compose up -d enclosure-admin, then reload this page."
   );
   assert.equal(banner.children[0].tagName, "CODE");
   assert.ok(banner.classList.contains("is-warning"));
@@ -332,7 +332,7 @@ test("once a request fails after the expiry the banner explains how to start adm
 
   assert.equal(
     banner.textContent,
-    "Admin has stopped (it stops itself after 1 hour). To start it again run docker compose --profile admin up -d enclosure-admin, then reload this page."
+    "Admin has stopped (it stops itself after 1 hour). To start it again run docker compose up -d enclosure-admin, then reload this page."
   );
   assert.equal(banner.children[0].tagName, "CODE");
   assert.ok(banner.classList.contains("is-error"));

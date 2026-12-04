@@ -193,7 +193,7 @@ HISTORY_REFRESH_TOKEN=<a long random string>
 HISTORY_PUBLIC_ORIGIN=http://your-docker-host:8081
 ```
 
-Recreate the service with `docker compose --profile history up -d`. Prometheus
+Recreate the service with `docker compose up -d`. Prometheus
 scrapes `/metrics` without the token; the token authenticates refresh requests.
 
 Binding a service to `0.0.0.0` makes it reachable on every available interface unless host or network controls restrict it. Review that exposure before enabling the setting.
@@ -235,7 +235,7 @@ Allowed `operation` values: `inspect`, `import`, or `unknown`. Allowed `outcome`
 | `truenas_jbod_ui_backup_7z_deadline_seconds` | `operation` | Deadline, in seconds, applied to the latest portable 7z create step in this process |
 | `truenas_jbod_ui_backup_7z_input_bytes` | `operation` | Staged input bytes of that 7z create step |
 
-The 7z create deadline is 600 seconds or the staged input divided by 512 KiB/s, whichever is longer, capped at 4 hours. The only `operation` value is `create`. A process that does not serve `/metrics`, such as the scheduled backup job, logs the same values in its `Portable 7z create deadline` line instead.
+The 7z create deadline is 600 seconds or the staged input divided by 512 KiB/s, whichever is longer, with no fixed upper limit. The only `operation` value is `create`. A process that does not serve `/metrics`, such as the scheduled backup job, logs the same values in its `Portable 7z create deadline` line instead.
 
 Request IDs never become metric labels. Metric labels also omit paths, archive names, system identifiers, credentials, request content, and exception messages.
 

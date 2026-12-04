@@ -3,7 +3,7 @@
 # only when a target uses provider: nfs:
 #
 #   docker compose -f docker-compose.yml -f docker-compose.backup-nfs.yml \
-#     --profile backup-scheduler up -d
+#     up -d enclosure-backup-scheduler
 #
 # mount(2) needs CAP_SYS_ADMIN, and Docker's default AppArmor profile denies
 # mounts, so this overlay grants SYS_ADMIN and disables AppArmor for the

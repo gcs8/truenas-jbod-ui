@@ -984,6 +984,16 @@ class CIWorkflowContractTests(unittest.TestCase):
         self.assertIn("PUBLIC_DEMO_URL:", publish)
         self.assertIn("--grep \"published public demo\"", publish)
 
+    def test_pages_readback_checks_llms_without_shell_template_interpolation(self) -> None:
+        workflow = yaml.safe_load(self.read(PUBLISH_PUBLIC_DEMO_WORKFLOW))
+        readback = workflow["jobs"]["readback"]
+        self.assertEqual(readback["if"], "github.event_name == 'workflow_dispatch'")
+        step = next(step for step in readback["steps"] if step["name"] == "Require exact anonymous Pages bytes")
+        self.assertEqual(step["env"]["PAGES_URL"], "${{ needs.deploy.outputs.page_url }}")
+        self.assertNotIn("${{", step["run"])
+        self.assertIn('--url "$PAGES_URL"', step["run"])
+        self.assertIn("--llms public-demo/llms.txt", step["run"])
+
     def test_public_demo_source_revision_jobs_checkout_full_history(self) -> None:
         expected_jobs = {
             CI_WORKFLOW: ("python-unittest", "python-source", "fixture-browser"),

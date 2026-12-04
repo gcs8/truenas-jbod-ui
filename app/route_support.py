@@ -46,6 +46,7 @@ from app.models.domain import (
 )
 from app.perf import add_perf_metadata, perf_stage
 from app.script_json import register_script_json_filters
+from app.compose_profiles import HISTORY_OFF_DETAIL, history_profile_off, profile_selected
 from app.services.history_backend import HistoryBackendClient
 from app.services.inventory import (
     SYSTEM_RETENTION_MAX_ENCLOSURES,
@@ -835,6 +836,7 @@ def build_index_context(
         "admin_launch_url": admin_launch_url,
         "system_notice": system_notice,
         "admin_launch_stopped": admin_launch_stopped,
+        "admin_profile_omitted": admin_launch_stopped and profile_selected("admin", settings.admin.service_url or "") is False,
         "write_policy": write_policy,
         "write_policy_json": json.dumps(write_policy),
     }
@@ -1255,11 +1257,9 @@ HISTORY_COMPOSE_SERVICE_HOST = "enclosure-history"
 def _probe_history_service(service_url: str, timeout_seconds: float) -> str | None:
     """Return one plain problem line for the history sidecar, or None.
 
-    When the URL names the default Compose service (``enclosure-history``) and
-    that name does not resolve, the optional history container is simply not
-    deployed: Docker only resolves service names of running containers, and the
-    default Compose file sets the URL even when the history profile is off. That
-    case is not reported. Any other host that does not resolve is a problem.
+    A missing Compose service name is informational when its profile is off,
+    and a problem when selected. Preserve the legacy default for deployments
+    that supply no profile information. A reachable service always wins.
     Everything that fails is outside this container, so it can only ever
     degrade health, never take it down.
     """
@@ -1279,7 +1279,9 @@ def _probe_history_service(service_url: str, timeout_seconds: float) -> str | No
     except urllib.error.URLError as exc:
         if isinstance(exc.reason, socket.gaierror):
             host = (urllib.parse.urlsplit(service_url).hostname or "").lower()
-            if host == HISTORY_COMPOSE_SERVICE_HOST:
+            if history_profile_off(service_url, exc.reason):
+                return HISTORY_OFF_DETAIL
+            if host == HISTORY_COMPOSE_SERVICE_HOST and profile_selected("history", service_url) is None:
                 return None
             return f"{HISTORY_UNAVAILABLE_PROBLEM}: its host name does not resolve."
         if isinstance(exc.reason, ConnectionRefusedError):
