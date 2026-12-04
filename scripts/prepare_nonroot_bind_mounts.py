@@ -10,7 +10,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 APP_RECURSIVE_ROOTS = ("data", "history", "logs")
-APP_CONFIG_PATHS = ("config.yaml", "ssh", "tls")
+APP_CONFIG_PATHS = ("config.yaml", "runtime-overrides.yaml", "profiles.yaml", "storage-ca.pem", "ssh", "tls")
 # Keep in sync with the ./writer-fence:/run/writer-fence:ro Compose mounts and
 # app/writer_fence.py (CONTRIBUTING.md "Things that must move together").
 WRITER_FENCE_NAME = "writer-fence"
@@ -494,9 +494,7 @@ def writer_fence(root: Path) -> Iterator[os.stat_result]:
         try:
             os.mkdir(WRITER_FENCE_NAME, WRITER_FENCE_MODE, dir_fd=root_descriptor)
         except FileExistsError:
-            created = False
-        else:
-            created = True
+            pass
         fence_descriptor, _ = _bind_child(
             root_descriptor,
             WRITER_FENCE_NAME,
@@ -507,9 +505,6 @@ def writer_fence(root: Path) -> Iterator[os.stat_result]:
     finally:
         _close_descriptor(root_descriptor)
     try:
-        if created:
-            # Undo a restrictive umask: non-root containers must open it to lock.
-            os.fchmod(fence_descriptor, WRITER_FENCE_MODE)
         try:
             fcntl.flock(fence_descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
@@ -517,6 +512,9 @@ def writer_fence(root: Path) -> Iterator[os.stat_result]:
                 f"a fenced writer holds {fence_path}; stop the Compose services "
                 "(COMPOSE_PROFILES='*' docker compose down) and any host job holding the fence, then retry"
             ) from exc
+        if stat.S_IMODE(os.fstat(fence_descriptor).st_mode) != WRITER_FENCE_MODE:
+            # Undo a restrictive umask or pre-existing mode: non-root containers must open it to lock.
+            os.fchmod(fence_descriptor, WRITER_FENCE_MODE)
         yield root_metadata
     finally:
         _close_descriptor(fence_descriptor)
