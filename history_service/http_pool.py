@@ -13,6 +13,7 @@ import urllib.parse
 import urllib.request
 import urllib.response
 from collections import deque
+from dataclasses import dataclass
 from typing import Any
 
 from history_service.diagnostics import HistorySourceError
@@ -39,6 +40,33 @@ _STDLIB_URLOPEN = urllib.request.urlopen
 
 class _ResponseTooLargeError(ValueError):
     """Raised when an HTTP response exceeds the configured inbound byte cap."""
+
+
+class _TruncatedResponseError(ValueError):
+    """Raised when a fixed-length HTTP response ends before delivering all declared bytes."""
+
+
+@dataclass(frozen=True, slots=True)
+class _HttpHopResponse:
+    status_code: int
+    headers: Any
+    body: bytes
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Return 3xx responses directly so KeepAliveHttpJsonClient enforces redirect policy."""
+
+    def http_error_302(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+    ) -> Any:
+        return fp
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
 def _close_quietly(connection: http.client.HTTPConnection) -> None:
@@ -73,14 +101,62 @@ def _proxy_applies(scheme: str, authority: str) -> bool:
         return True
 
 
-def _check_content_length(headers: Any, *, max_bytes: int, method: str, url: str) -> None:
+def _get_header(headers: Any, name: str) -> str | None:
+    if headers is None or not hasattr(headers, "get"):
+        return None
+    value = headers.get(name)
+    if isinstance(value, str):
+        return value
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
+    lower_name = name.lower()
+    if hasattr(headers, "items"):
+        try:
+            for key, item_value in headers.items():
+                if isinstance(key, str) and key.lower() == lower_name:
+                    if isinstance(item_value, str):
+                        return item_value
+                    if isinstance(item_value, int) and not isinstance(item_value, bool):
+                        return str(item_value)
+        except TypeError:
+            pass
+    return None
+
+
+def _expected_fixed_content_length(
+    headers: Any,
+    *,
+    method: str,
+    status_code: int | None,
+) -> int | None:
+    if method.upper() == "HEAD":
+        return None
+    if status_code is not None and (status_code in {204, 304} or 100 <= status_code < 200):
+        return None
     if headers is None:
-        return
-    raw_length = headers.get("Content-Length")
+        return None
+    transfer_encoding = _get_header(headers, "Transfer-Encoding")
+    if transfer_encoding and "chunked" in transfer_encoding.lower():
+        return None
+    content_encoding = _get_header(headers, "Content-Encoding")
+    if content_encoding and content_encoding.strip().lower() not in {"", "identity"}:
+        return None
+    raw_length = _get_header(headers, "Content-Length")
+    if raw_length is None:
+        return None
+    try:
+        declared = int(raw_length.strip())
+    except ValueError:
+        return None
+    return declared if declared >= 0 else None
+
+
+def _check_content_length(headers: Any, *, max_bytes: int, method: str, url: str) -> None:
+    raw_length = _get_header(headers, "Content-Length")
     if raw_length is None:
         return
     try:
-        declared = int(str(raw_length).strip())
+        declared = int(raw_length.strip())
     except ValueError:
         return
     if declared > max_bytes:
@@ -89,35 +165,76 @@ def _check_content_length(headers: Any, *, max_bytes: int, method: str, url: str
         )
 
 
-def _read_bounded_body(reader: Any, *, max_bytes: int, method: str, url: str) -> bytes:
+def _read_bounded_body(
+    reader: Any,
+    *,
+    max_bytes: int,
+    method: str,
+    url: str,
+    headers: Any = None,
+    status_code: int | None = None,
+) -> bytes:
     limit = max(1, int(max_bytes))
+    http_response = reader if isinstance(reader, http.client.HTTPResponse) else getattr(reader, "fp", None)
+    if not isinstance(http_response, http.client.HTTPResponse):
+        http_response = None
+    expected_http_length = http_response.length if http_response is not None else None
+    effective_headers = (
+        headers
+        if headers is not None
+        else (http_response.headers if http_response is not None else getattr(reader, "headers", None))
+    )
+    expected_header_length = (
+        None
+        if http_response is not None
+        else _expected_fixed_content_length(
+            effective_headers,
+            method=method,
+            status_code=status_code,
+        )
+    )
     if not isinstance(reader, (io.IOBase, urllib.response.addbase)):
         chunk = reader.read(limit + 1)
         if not chunk:
-            return b""
-        if isinstance(chunk, str):
-            chunk = chunk.encode("utf-8", errors="replace")
-        if len(chunk) > limit:
-            raise _ResponseTooLargeError(
-                f"{method} {url} response exceeded limit of {limit} bytes"
+            body = b""
+        else:
+            if isinstance(chunk, str):
+                chunk = chunk.encode("utf-8", errors="replace")
+            if len(chunk) > limit:
+                raise _ResponseTooLargeError(
+                    f"{method} {url} response exceeded limit of {limit} bytes"
+                )
+            body = chunk
+    else:
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            remaining = (limit + 1) - total
+            chunk = reader.read(min(_READ_CHUNK_BYTES, remaining))
+            if not chunk:
+                break
+            if isinstance(chunk, str):
+                chunk = chunk.encode("utf-8", errors="replace")
+            total += len(chunk)
+            if total > limit:
+                raise _ResponseTooLargeError(
+                    f"{method} {url} response exceeded limit of {limit} bytes"
+                )
+            chunks.append(chunk)
+        body = b"".join(chunks)
+
+    if http_response is not None:
+        if (http_response.length is not None and http_response.length > 0) or (
+            expected_http_length is not None and len(body) != expected_http_length
+        ):
+            raise _TruncatedResponseError(
+                f"{method} {url} response truncated: read {len(body)} of {expected_http_length} declared bytes"
             )
-        return chunk
-    chunks: list[bytes] = []
-    total = 0
-    while True:
-        remaining = (limit + 1) - total
-        chunk = reader.read(min(_READ_CHUNK_BYTES, remaining))
-        if not chunk:
-            break
-        if isinstance(chunk, str):
-            chunk = chunk.encode("utf-8", errors="replace")
-        total += len(chunk)
-        if total > limit:
-            raise _ResponseTooLargeError(
-                f"{method} {url} response exceeded limit of {limit} bytes"
-            )
-        chunks.append(chunk)
-    return b"".join(chunks)
+    elif expected_header_length is not None and len(body) != expected_header_length:
+        raise _TruncatedResponseError(
+            f"{method} {url} response truncated: read {len(body)} of {expected_header_length} declared bytes"
+        )
+    return body
 
 
 def _decode_and_validate_json_payload(raw_body: bytes, *, method: str, url: str) -> dict[str, Any]:
@@ -314,6 +431,8 @@ class KeepAliveHttpJsonClient:
             scheme = parsed.scheme.lower()
             host = parsed.hostname
             authority = _authority_for_proxy(parsed)
+            port = parsed.port or (443 if scheme == "https" else (80 if scheme == "http" else 0))
+            key = (scheme, host or "", port)
             if (
                 self._urlopen_patched()
                 or scheme not in {"http", "https"}
@@ -322,7 +441,7 @@ class KeepAliveHttpJsonClient:
                 or parsed.password is not None
                 or _proxy_applies(scheme, authority)
             ):
-                return self._fetch_via_urlopen(
+                hop = self._fetch_via_urlopen(
                     url=current_url,
                     path=path,
                     params=params,
@@ -332,87 +451,93 @@ class KeepAliveHttpJsonClient:
                     timeout_seconds=timeout_seconds,
                     max_response_bytes=self._max_response_bytes,
                 )
-
-            port = parsed.port or (443 if scheme == "https" else 80)
-            key = (scheme, host, port)
-            request_target = parsed.path or "/"
-            if parsed.query:
-                request_target = f"{request_target}?{parsed.query}"
-            send_headers = dict(current_headers)
-            lower_keys = {header_name.lower() for header_name in send_headers}
-            if "connection" not in lower_keys:
-                send_headers["Connection"] = "keep-alive"
-            if "accept" not in lower_keys:
-                send_headers["Accept"] = "application/json"
-            if current_body is not None and "content-length" not in lower_keys:
-                send_headers["Content-Length"] = str(len(current_body))
-
-            can_retry_stale = current_method.upper() in _IDEMPOTENT_RETRY_METHODS
-            max_attempts = 2 if can_retry_stale else 1
-            raw_body = b""
-            status_code = 0
-            response_headers: Any = None
-            for attempt in range(max_attempts):
-                conn, reused = self._acquire(key, timeout_seconds)
-                reusable = False
-                try:
-                    if not reused and conn.sock is None:
-                        conn.connect()
-                        _enable_tcp_nodelay(conn)
-                    conn.request(current_method, request_target, body=current_body, headers=send_headers)
-                    with contextlib.closing(conn.getresponse()) as response:
-                        status_code = response.status
-                        response_headers = response.headers
-                        _check_content_length(
-                            response_headers,
-                            max_bytes=self._max_response_bytes,
-                            method=current_method,
-                            url=current_url,
-                        )
-                        raw_body = _read_bounded_body(
-                            response,
-                            max_bytes=self._max_response_bytes,
-                            method=current_method,
-                            url=current_url,
-                        )
-                        reusable = (
-                            not response.will_close
-                            and response.version >= 11
-                            and conn.sock is not None
-                        )
-                except _ResponseTooLargeError as exc:
-                    _close_quietly(conn)
-                    raise HistorySourceError.bad_payload(str(exc)) from exc
-                except _STALE_REUSED_CONNECTION_ERRORS as exc:
-                    _close_quietly(conn)
-                    if reused and can_retry_stale and attempt == 0:
-                        continue
-                    raise HistorySourceError.unreachable(
-                        f"{current_method} {current_url} failed: {exc}"
-                    ) from exc
-                except TimeoutError as exc:
-                    _close_quietly(conn)
-                    raise HistorySourceError.timeout(
-                        f"{current_method} {current_url} timed out after {timeout_seconds}s",
-                        timeout_seconds=timeout_seconds,
-                    ) from exc
-                except (OSError, http.client.HTTPException) as exc:
-                    _close_quietly(conn)
-                    raise HistorySourceError.unreachable(
-                        f"{current_method} {current_url} failed: {exc}"
-                    ) from exc
-
-                if reusable:
-                    self._release(key, conn)
-                else:
-                    _close_quietly(conn)
-                break
+                if isinstance(hop, dict):
+                    return hop
+                status_code = hop.status_code
+                response_headers = hop.headers
+                raw_body = hop.body
             else:
-                raise HistorySourceError.unreachable(
-                    f"{current_method} {current_url} failed: exhausted connection retry"
-                )
+                request_target = parsed.path or "/"
+                if parsed.query:
+                    request_target = f"{request_target}?{parsed.query}"
+                send_headers = dict(current_headers)
+                lower_keys = {header_name.lower() for header_name in send_headers}
+                if "connection" not in lower_keys:
+                    send_headers["Connection"] = "keep-alive"
+                if "accept" not in lower_keys:
+                    send_headers["Accept"] = "application/json"
+                if current_body is not None and "content-length" not in lower_keys:
+                    send_headers["Content-Length"] = str(len(current_body))
 
-            location = response_headers.get("Location") if response_headers is not None else None
+                can_retry_stale = current_method.upper() in _IDEMPOTENT_RETRY_METHODS
+                max_attempts = 2 if can_retry_stale else 1
+                raw_body = b""
+                status_code = 0
+                response_headers = None
+                for attempt in range(max_attempts):
+                    conn, reused = self._acquire(key, timeout_seconds)
+                    reusable = False
+                    try:
+                        if not reused and conn.sock is None:
+                            conn.connect()
+                            _enable_tcp_nodelay(conn)
+                        conn.request(current_method, request_target, body=current_body, headers=send_headers)
+                        with contextlib.closing(conn.getresponse()) as response:
+                            status_code = response.status
+                            response_headers = response.headers
+                            _check_content_length(
+                                response_headers,
+                                max_bytes=self._max_response_bytes,
+                                method=current_method,
+                                url=current_url,
+                            )
+                            raw_body = _read_bounded_body(
+                                response,
+                                max_bytes=self._max_response_bytes,
+                                method=current_method,
+                                url=current_url,
+                                headers=response_headers,
+                                status_code=status_code,
+                            )
+                            reusable = (
+                                not response.will_close
+                                and response.version >= 11
+                                and conn.sock is not None
+                                and (response.length is None or response.length == 0)
+                            )
+                    except (_ResponseTooLargeError, _TruncatedResponseError) as exc:
+                        _close_quietly(conn)
+                        raise HistorySourceError.bad_payload(str(exc)) from exc
+                    except _STALE_REUSED_CONNECTION_ERRORS as exc:
+                        _close_quietly(conn)
+                        if reused and can_retry_stale and attempt == 0:
+                            continue
+                        raise HistorySourceError.unreachable(
+                            f"{current_method} {current_url} failed: {exc}"
+                        ) from exc
+                    except TimeoutError as exc:
+                        _close_quietly(conn)
+                        raise HistorySourceError.timeout(
+                            f"{current_method} {current_url} timed out after {timeout_seconds}s",
+                            timeout_seconds=timeout_seconds,
+                        ) from exc
+                    except (OSError, http.client.HTTPException) as exc:
+                        _close_quietly(conn)
+                        raise HistorySourceError.unreachable(
+                            f"{current_method} {current_url} failed: {exc}"
+                        ) from exc
+
+                    if reusable:
+                        self._release(key, conn)
+                    else:
+                        _close_quietly(conn)
+                    break
+                else:
+                    raise HistorySourceError.unreachable(
+                        f"{current_method} {current_url} failed: exhausted connection retry"
+                    )
+
+            location = _get_header(response_headers, "Location")
             if status_code in _REDIRECT_STATUS_CODES and location:
                 if redirect_hop >= self._max_redirects:
                     raise HistorySourceError.unreachable(
@@ -438,7 +563,7 @@ class KeepAliveHttpJsonClient:
                     params=params,
                     status_code=status_code,
                     detail=detail,
-                    retry_after=response_headers.get("Retry-After") if response_headers is not None else None,
+                    retry_after=_get_header(response_headers, "Retry-After"),
                 )
             return _decode_and_validate_json_payload(raw_body, method=current_method, url=current_url)
 
@@ -446,8 +571,9 @@ class KeepAliveHttpJsonClient:
             f"{current_method} {current_url} exceeded maximum redirects ({self._max_redirects})"
         )
 
-    @staticmethod
+    @classmethod
     def _fetch_via_urlopen(
+        cls,
         *,
         url: str,
         path: str,
@@ -457,7 +583,7 @@ class KeepAliveHttpJsonClient:
         headers: dict[str, str],
         timeout_seconds: int | float,
         max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
-    ) -> dict[str, Any]:
+    ) -> _HttpHopResponse:
         request = urllib.request.Request(
             url,
             data=body,
@@ -465,9 +591,19 @@ class KeepAliveHttpJsonClient:
             headers=headers,
         )
         try:
-            with urllib.request.urlopen(request, timeout=timeout_seconds) as response:
+            if cls._urlopen_patched():
+                response_ctx = urllib.request.urlopen(request, timeout=timeout_seconds)
+            else:
+                opener = urllib.request.build_opener(_NoRedirectHandler())
+                response_ctx = opener.open(request, timeout=timeout_seconds)
+            with response_ctx as response:
+                raw_status = getattr(response, "status", None)
+                if not isinstance(raw_status, int) or isinstance(raw_status, bool):
+                    raw_status = getattr(response, "code", None)
+                status_code = raw_status if isinstance(raw_status, int) and not isinstance(raw_status, bool) else 200
+                response_headers = getattr(response, "headers", None)
                 _check_content_length(
-                    getattr(response, "headers", None),
+                    response_headers,
                     max_bytes=max_response_bytes,
                     method=method,
                     url=url,
@@ -477,8 +613,15 @@ class KeepAliveHttpJsonClient:
                     max_bytes=max_response_bytes,
                     method=method,
                     url=url,
+                    headers=response_headers,
+                    status_code=status_code,
                 )
-        except _ResponseTooLargeError as exc:
+                return _HttpHopResponse(
+                    status_code=status_code,
+                    headers=response_headers,
+                    body=raw_body,
+                )
+        except (_ResponseTooLargeError, _TruncatedResponseError) as exc:
             raise HistorySourceError.bad_payload(str(exc)) from exc
         except urllib.error.HTTPError as exc:
             try:
@@ -493,24 +636,21 @@ class KeepAliveHttpJsonClient:
                     max_bytes=max_response_bytes,
                     method=method,
                     url=url,
+                    headers=exc.headers,
+                    status_code=exc.code,
                 )
-            except _ResponseTooLargeError as size_exc:
-                raise HistorySourceError.bad_payload(str(size_exc)) from size_exc
+            except (_ResponseTooLargeError, _TruncatedResponseError) as payload_exc:
+                raise HistorySourceError.bad_payload(str(payload_exc)) from payload_exc
             finally:
                 try:
                     exc.close()
                 except Exception:  # noqa: BLE001 - best-effort error stream cleanup.
                     pass
-            detail = raw_error.decode("utf-8", errors="replace")
-            raise _build_rejected_error(
-                method=method,
-                url=url,
-                path=path,
-                params=params,
-                status_code=exc.code,
-                detail=detail,
-                retry_after=exc.headers.get("Retry-After") if exc.headers else None,
-            ) from exc
+            return _HttpHopResponse(
+                status_code=int(exc.code),
+                headers=exc.headers,
+                body=raw_error,
+            )
         except urllib.error.URLError as exc:
             raise HistorySourceError.unreachable(f"{method} {url} failed: {exc.reason}") from exc
         except TimeoutError as exc:
@@ -518,5 +658,5 @@ class KeepAliveHttpJsonClient:
                 f"{method} {url} timed out after {timeout_seconds}s",
                 timeout_seconds=timeout_seconds,
             ) from exc
-
-        return _decode_and_validate_json_payload(raw_body, method=method, url=url)
+        except (OSError, http.client.HTTPException) as exc:
+            raise HistorySourceError.unreachable(f"{method} {url} failed: {exc}") from exc
