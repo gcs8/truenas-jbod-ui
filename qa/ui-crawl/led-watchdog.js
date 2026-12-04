@@ -81,6 +81,34 @@ async function run(args) {
       // the exit status still carries the result
     }
   };
+  const markClearing = (entry) => {
+    try {
+      ledger.update({ ...targetOf(entry), requestId: entry.requestId }, {
+        watchdogClearingAt: new Date().toISOString(),
+        watchdogClearingMono: monoNow(),
+        watchdogClearingBootId: bootId(),
+        watchdogClearingRequestId: entry.requestId,
+        watchdogClearedAt: null,
+        watchdogClearedRequestId: null,
+      });
+    } catch {
+      // the clear goes ahead regardless
+    }
+  };
+  const markClearFinished = (entry, verified) => {
+    try {
+      ledger.update({ ...targetOf(entry), requestId: entry.requestId }, {
+        watchdogClearingAt: null,
+        watchdogClearingMono: null,
+        watchdogClearingBootId: null,
+        watchdogClearingRequestId: null,
+        watchdogClearedAt: verified ? new Date().toISOString() : null,
+        watchdogClearedRequestId: verified ? entry.requestId : null,
+      });
+    } catch {
+      // the ledger is re-read on the next poll
+    }
+  };
   const verifyOptions = { verifyMs: args.verifyMs, pollMs: Math.min(3000, Math.max(100, Math.floor(args.verifyMs / 10))) };
   // The heartbeat runs on its own timer, so a long out-of-band CLEAR never
   // makes the watchdog look dead to the crawler.
@@ -116,16 +144,13 @@ async function run(args) {
         const reason = ownerGone ? "owner-gone" : "lease-expired";
         if (!last?.verified) {
           // Tell the crawler's supervisor this lease is being cleared (a slow
-          // CLEAR + verify is not an overrun).
-          try {
-            ledger.update({ ...targetOf(entry), requestId: entry.requestId }, { watchdogClearingAt: new Date().toISOString() });
-          } catch {
-            // the clear goes ahead regardless
-          }
+          // CLEAR + verify is not an overrun), and clear the stamp when done
+          // so a failed clear never leaves a stale stamp behind.
+          markClearing(entry);
           const outcome = await clearAndVerify(entry, verifyOptions);
           handled.set(key, { ...generation, at: monoNow(), verified: outcome.verified });
           receipt.cleared.push({ slot: entry.slot, system_id: entry.system_id, enclosure_id: entry.enclosure_id, reason, verified: outcome.verified, detail: outcome.detail, at: new Date().toISOString() });
-          if (outcome.verified) ledger.update({ ...targetOf(entry), requestId: entry.requestId }, { watchdogClearedAt: new Date().toISOString() });
+          markClearFinished(entry, outcome.verified);
           save();
           continue;
         }
@@ -134,9 +159,11 @@ async function run(args) {
         const readAt = monoNow();
         const read = await readIdentify(entry);
         if (read.off !== true) {
+          markClearing(entry);
           const outcome = await clearAndVerify(entry, verifyOptions);
           handled.set(key, { ...generation, at: monoNow(), verified: outcome.verified, settledFrom: outcome.verified ? monoNow() : null });
           receipt.cleared.push({ slot: entry.slot, system_id: entry.system_id, enclosure_id: entry.enclosure_id, reason: `${reason}-again`, verified: outcome.verified, detail: outcome.detail, at: new Date().toISOString() });
+          markClearFinished(entry, outcome.verified);
           save();
           continue;
         }

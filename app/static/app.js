@@ -3157,6 +3157,9 @@
   function writePolicyControls() {
     const controls = [
       ...ledButtons,
+      ...(typeof diskInventorySyncButtons !== "undefined" && Array.isArray(diskInventorySyncButtons)
+        ? diskInventorySyncButtons
+        : []),
       clearMappingButton,
       importMappingsButton,
       enclosureAliasEditButton,
@@ -3306,6 +3309,9 @@
     state.writePolicy = nextPolicy;
     renderWritePolicyNotice();
     syncWritePolicyControls();
+    if (typeof renderDiskInventorySyncControls === "function") {
+      renderDiskInventorySyncControls();
+    }
     renderReadUiAuth();
   }
 
@@ -11753,6 +11759,9 @@
       setStatus("Select a system before syncing its TrueNAS disk inventory.", "error");
       return;
     }
+    if (typeof writeBlockedByPolicy === "function" && writeBlockedByPolicy()) {
+      return;
+    }
     if (state.diskInventorySync[mode]) return;
     const sequence = state.diskInventorySync.sequence = (state.diskInventorySync.sequence || 0) + 1;
     const owner = { mode, systemId, sequence, result: null };
@@ -11836,7 +11845,18 @@
           result = await fetchJson(`/api/systems/${encodeURIComponent(systemId)}/disk-inventory-sync?job_id=${result.job_id}`, {
             method: "GET", readUiAuth: true,
           });
-        } catch (_error) {
+        } catch (error) {
+          const rejected = typeof handleWriteRejection === "function"
+            ? handleWriteRejection(error)
+            : (Number(error?.status) === 401 || Number(error?.status) === 403);
+          if (rejected) {
+            result = {
+              state: "UNKNOWN",
+              job_id: result?.job_id,
+              message: `Could not check the disk sync job: ${error?.message || error}`,
+            };
+            break;
+          }
           result = { state: "UNKNOWN", job_id: result?.job_id,
             message: "The disk sync job's state is unknown. Checking again; TrueNAS will queue a new sync if requested." };
         }
@@ -11853,6 +11873,9 @@
       }
     } catch (error) {
       window.clearInterval(progressTimerId);
+      if (typeof handleWriteRejection === "function") {
+        handleWriteRejection(error);
+      }
       publish({ state: "FAILED", message: `TrueNAS disk inventory sync failed: ${error.message || error}` });
     } finally {
       window.clearInterval(progressTimerId);

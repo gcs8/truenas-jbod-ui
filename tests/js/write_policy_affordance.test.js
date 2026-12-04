@@ -143,6 +143,7 @@ const AUTH_FUNCTIONS = [
 function buildHarness(writePolicy) {
   const statuses = [];
   const ledButtons = [control("led-identify"), control("led-clear")];
+  const diskInventorySyncButtons = [control("disk-sync-multipath"), control("disk-sync-full")];
   const clearMappingButton = control("clear-mapping");
   const importMappingsButton = control("import-mappings");
   const enclosureAliasEditButton = control("alias-edit");
@@ -156,6 +157,7 @@ function buildHarness(writePolicy) {
   const fns = loadFunctions(POLICY_FUNCTIONS, {
     state,
     ledButtons,
+    diskInventorySyncButtons,
     clearMappingButton,
     importMappingsButton,
     enclosureAliasEditButton,
@@ -170,6 +172,7 @@ function buildHarness(writePolicy) {
   });
   const controls = [
     ...ledButtons,
+    ...diskInventorySyncButtons,
     clearMappingButton,
     importMappingsButton,
     enclosureAliasEditButton,
@@ -429,6 +432,9 @@ test("every guarded write handler checks the policy first and reports rejections
     assert.match(source, /if \(writeBlockedByPolicy\(\)\) \{/, `${name} must refuse a write the policy forbids`);
     assert.match(source, /handleWriteRejection\(error\)/, `${name} must apply a 401/403 rejection`);
   }
+  const diskSyncSource = functionSource(APP_SOURCE, "runDiskInventorySync");
+  assert.match(diskSyncSource, /writeBlockedByPolicy\(\)/, "runDiskInventorySync must refuse a write the policy forbids");
+  assert.match(diskSyncSource, /handleWriteRejection\(error\)/, "runDiskInventorySync must apply a 401/403 rejection");
   assert.match(functionSource(APP_SOURCE, "setMappingFormEnabled"), /syncWritePolicyControls\(\)/);
   assert.match(APP_SOURCE, /writePolicy: normalizeWritePolicy\(bootstrap\.writePolicy\)/);
   assert.match(TEMPLATE, /id="write-policy-notice"/);
@@ -849,4 +855,86 @@ test("a policy refresh keeps the configured public origin for wrong-origin guida
     write_policy: { enabled: true, mode: "basic", reason: "", public_origin: "https://jbod.example.test" },
   });
   assert.equal(state.writePolicy.publicOrigin, "https://jbod.example.test");
+});
+
+test("applyWritePolicy locks and unlocks disk-sync buttons in lockstep with write capability", () => {
+  const makeSyncButton = (mode) => ({
+    ...control(`disk-sync-${mode}`),
+    dataset: { diskInventorySyncMode: mode },
+    classList: classList([]),
+    textContent: "",
+  });
+  const multipathButton = makeSyncButton("multipath");
+  const fullButton = makeSyncButton("full");
+  const diskInventorySyncButtons = [multipathButton, fullButton];
+  const diskInventorySyncControls = { classList: classList(["hidden"]) };
+  const state = {
+    snapshotMode: false,
+    selectedSystemId: "system-a",
+    snapshot: {
+      selected_system_id: "system-a",
+      capabilities: { write_rules_installed: { status: "available" } },
+      sources: { ssh: { enabled: true, ok: true } },
+    },
+    diskInventorySync: { inFlight: false },
+    writePolicy: { enabled: true, mode: "basic", reason: "", publicOrigin: "" },
+    writeAuthorization: "Basic synthetic",
+    writeAuthPending: false,
+    writeAuthRequestToken: 0,
+  };
+  const fns = loadFunctions([
+    ...POLICY_FUNCTIONS,
+    "signOutReadUi",
+    "diskInventorySyncPlatformSupported",
+    "diskInventorySyncModeSpec",
+    "bootstrapWriteReason",
+    "ledBootstrapWriteReason",
+    "diskInventorySyncModeAvailability",
+    "renderDiskInventorySyncControls",
+  ], {
+    state,
+    document: { getElementById: () => null },
+    currentPlatform: () => "core",
+    ledButtons: [control("led-identify")],
+    diskInventorySyncControls,
+    diskInventorySyncButtons,
+    clearMappingButton: control("clear-mapping"),
+    importMappingsButton: control("import-mappings"),
+    enclosureAliasEditButton: control("alias-edit"),
+    enclosureAliasClear: control("alias-clear"),
+    mappingForm: null,
+    enclosureAliasForm: null,
+    writePolicyNotice: { textContent: "", classList: classList(["hidden"]) },
+    readUiAuthPanel: null,
+    readUiAuthUsername: null,
+    readUiAuthPassword: null,
+    setStatus() {},
+  });
+
+  fns.renderDiskInventorySyncControls();
+  assert.equal(multipathButton.disabled, false);
+  assert.equal(fullButton.disabled, false);
+
+  // Signing out locks disk-sync buttons immediately without requiring renderAll().
+  fns.signOutReadUi();
+  assert.equal(state.writePolicy.enabled, false);
+  for (const button of diskInventorySyncButtons) {
+    assert.equal(button.disabled, true);
+    assert.equal(button.title, "Sign in to make changes.");
+    assert.equal(button.getAttribute("aria-describedby"), "write-policy-notice");
+  }
+
+  // Re-enabling write policy unlocks disk-sync buttons again when SSH and grants allow it.
+  fns.applyWritePolicy({ enabled: true, mode: "basic", reason: "" });
+  for (const button of diskInventorySyncButtons) {
+    assert.equal(button.disabled, false);
+    assert.equal(button.getAttribute("aria-describedby"), null);
+  }
+
+  // Re-enabling write policy must not unlock buttons that are independently unavailable (SSH off).
+  fns.applyWritePolicy({ enabled: false, mode: "basic", reason: "Sign in to make changes." });
+  state.snapshot.sources.ssh.enabled = false;
+  fns.applyWritePolicy({ enabled: true, mode: "basic", reason: "" });
+  assert.equal(fullButton.disabled, true);
+  assert.match(fullButton.title, /SSH is off/);
 });
