@@ -86,6 +86,8 @@ ADDRESS_TRAILING_COLON_FOLLOW_PATTERN = re.compile(r"\s+[A-Za-z0-9]")
 # Trailing DNS labels appended to a hostname token, so a redacted host swallows
 # its own domain suffix instead of leaving it behind.
 FQDN_CONTINUATION_PATTERN = r"(?:\.[A-Za-z0-9-]+)*"
+_ModelDumpCache = dict[int, tuple[Any, dict[str, Any]]]
+_CompiledTokenRule = tuple[str, str, bool, bool, bool, Callable[[re.Match[str]], str]]
 SERIAL_PATH_KEYS = {"serial", "serial_hint"}
 PARTIAL_ID_PATH_KEYS = {
     "gptid",
@@ -407,17 +409,19 @@ class SnapshotRedactor:
         extra_payloads: list[Any] | None = None,
         extra_snapshots: list[InventorySnapshot] | None = None,
         configured_hostnames: list[str] | None = None,
-        _precomputed_snapshot_dumps: dict[int, dict[str, Any]] | None = None,
+        _precomputed_snapshot_dumps: _ModelDumpCache | None = None,
     ) -> None:
         self.serial_values: list[str] = []
         self.partial_identifier_values: list[str] = []
-        self._precomputed_snapshot_dumps = _precomputed_snapshot_dumps or {}
+        self._precomputed_snapshot_dumps: _ModelDumpCache = _precomputed_snapshot_dumps or {}
         self._token_replacements: list[tuple[str, str]] = []
-        self._tokens_dirty = False
-        self._compiled_token_pattern: re.Pattern[str] | None = None
-        self._compiled_token_replacer: Callable[[re.Match[str]], str] | None = None
+        self._token_pattern_cache: dict[tuple[str, bool, bool], re.Pattern[str]] = {}
+        self._compiled_token_prefilter: re.Pattern[str] | None = None
+        self._compiled_token_rules: list[_CompiledTokenRule] = []
+        self._compiled_has_configured = False
         self._compiled_token_ready = False
         self._compiled_token_count = -1
+        self._non_system_dotted_tokens: set[str] = set()
         alias_snapshots = [snapshot, *(extra_snapshots or [])]
         self.configured_hostname_values = list(dict.fromkeys(configured_hostnames or []))
         self.configured_hostname_keys = {hostname.casefold() for hostname in self.configured_hostname_values}
@@ -428,10 +432,7 @@ class SnapshotRedactor:
                 *self._configured_hostname_short_forms(self.configured_hostname_values),
             )
         }
-        snapshot_payloads = [
-            self._precomputed_snapshot_dumps.get(id(candidate)) or candidate.model_dump(mode="json")
-            for candidate in alias_snapshots
-        ]
+        snapshot_payloads = [self._dump_snapshot(candidate) for candidate in alias_snapshots]
         payloads = [
             *snapshot_payloads,
             history_cache,
@@ -455,31 +456,31 @@ class SnapshotRedactor:
         self.serial_suffix_counts = Counter(self._serial_suffix(value) for value in distinct_serials if self._serial_suffix(value))
         self.token_replacements = self._build_token_replacements()
 
+    def _dump_snapshot(self, snapshot: InventorySnapshot) -> dict[str, Any]:
+        entry = self._precomputed_snapshot_dumps.get(id(snapshot))
+        if entry is not None and entry[0] is snapshot:
+            return entry[1]
+        return snapshot.model_dump(mode="json")
+
     @property
     def token_replacements(self) -> list[tuple[str, str]]:
-        if self._tokens_dirty:
-            self._token_replacements = self._build_token_replacements()
-            self._tokens_dirty = False
-            self._invalidate_compiled_token_matcher()
         return self._token_replacements
 
     @token_replacements.setter
     def token_replacements(self, value: list[tuple[str, str]]) -> None:
         self._token_replacements = list(value)
-        self._tokens_dirty = False
         self._invalidate_compiled_token_matcher()
 
     def _invalidate_compiled_token_matcher(self) -> None:
-        self._compiled_token_pattern = None
-        self._compiled_token_replacer = None
+        self._compiled_token_prefilter = None
+        self._compiled_token_rules = []
+        self._compiled_has_configured = False
         self._compiled_token_ready = False
         self._compiled_token_count = -1
+        self._non_system_dotted_tokens = set()
 
     def redact_snapshot(self, snapshot: InventorySnapshot) -> InventorySnapshot:
-        dumped = self._precomputed_snapshot_dumps.get(id(snapshot))
-        if dumped is None:
-            dumped = snapshot.model_dump(mode="json")
-        redacted = self.redact_object(dumped)
+        redacted = self.redact_object(self._dump_snapshot(snapshot))
         return InventorySnapshot.model_validate(redacted)
 
     def redact_history_cache(self, history_cache: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -777,17 +778,16 @@ class SnapshotRedactor:
         return sorted(replacements.items(), key=lambda item: len(item[0]), reverse=True)
 
     @staticmethod
-    def _build_trie_pattern(tokens: Iterable[str], *, dotted_tokens: set[str] | None = None) -> str:
-        """Build a prefix-compressed, longest-match regex alternation iteratively."""
-        dotted = dotted_tokens or set()
-        root: list[Any] = [{}, False, False]  # [children, is_plain, is_dotted]
+    def _build_trie_pattern(tokens: Iterable[str]) -> str:
+        """Build a prefix-compressed regex alternation iteratively for prefiltering."""
+        root: list[Any] = [{}, False]  # [children, is_terminal]
         for token in tokens:
             if not token:
                 continue
             node = root
             for ch in token:
-                node = node[0].setdefault(ch, [{}, False, False])
-            node[2 if token in dotted else 1] = True
+                node = node[0].setdefault(ch, [{}, False])
+            node[1] = True
 
         results: dict[int, str] = {}
         stack: list[tuple[list[Any], bool]] = [(root, False)]
@@ -812,9 +812,7 @@ class SnapshotRedactor:
                 branches.append(single_chars[0] if len(single_chars) == 1 else f"[{''.join(single_chars)}]")
 
             children_pat = "" if not branches else (branches[0] if len(branches) == 1 else f"(?:{'|'.join(branches)})")
-            if node[2]:
-                pattern = f"(?:{children_pat}|{FQDN_CONTINUATION_PATTERN})" if children_pat else FQDN_CONTINUATION_PATTERN
-            elif node[1] and children_pat:
+            if node[1] and children_pat:
                 is_atom = len(branches) == 1 and (
                     (len(single_chars) == 1 and branches[0] == single_chars[0])
                     or (len(single_chars) > 1 and branches[0].startswith("[") and branches[0].endswith("]"))
@@ -825,99 +823,86 @@ class SnapshotRedactor:
             results[id(node)] = pattern
         return results[id(root)]
 
-    def _get_compiled_token_matcher(
+    def _get_token_pattern(
         self,
-    ) -> tuple[re.Pattern[str] | None, Callable[[re.Match[str]], str] | None]:
-        if self._tokens_dirty:
-            self._token_replacements = self._build_token_replacements()
-            self._tokens_dirty = False
-            self._invalidate_compiled_token_matcher()
+        original: str,
+        is_configured: bool,
+        is_dotted_system: bool,
+    ) -> re.Pattern[str]:
+        cache_key = (original, is_configured, is_dotted_system)
+        pattern = self._token_pattern_cache.get(cache_key)
+        if pattern is None:
+            if is_configured:
+                # Swallow any domain suffix so a short configured host also
+                # covers its FQDN. `-`/`_` continuations stay excluded because
+                # `nas01-mgmt` is a different host.
+                pattern = re.compile(
+                    rf"(?<![A-Za-z0-9_.-]){re.escape(original)}{FQDN_CONTINUATION_PATTERN}(?![A-Za-z0-9_-])",
+                    re.IGNORECASE,
+                )
+            else:
+                continuation = FQDN_CONTINUATION_PATTERN if is_dotted_system else ""
+                pattern = re.compile(
+                    rf"(?<![A-Za-z0-9]){re.escape(original)}{continuation}(?![A-Za-z0-9])"
+                )
+            self._token_pattern_cache[cache_key] = pattern
+        return pattern
+
+    def _get_compiled_token_plan(
+        self,
+    ) -> tuple[re.Pattern[str] | None, list[_CompiledTokenRule], bool]:
         if self._compiled_token_ready and self._compiled_token_count == len(self._token_replacements):
-            return self._compiled_token_pattern, self._compiled_token_replacer
+            return (
+                self._compiled_token_prefilter,
+                self._compiled_token_rules,
+                self._compiled_has_configured,
+            )
 
         configured_tokens: list[str] = []
-        configured_replacements: dict[str, str] = {}
-        exact_replacements: dict[str, str] = {}
-        dotted_replacements: dict[str, str] = {}
         cs_tokens: list[str] = []
+        rules: list[_CompiledTokenRule] = []
+        non_system_dotted: set[str] = set()
 
         for original, replacement in self._token_replacements:
-            if not original:
-                continue
-            folded = original.casefold()
-            if folded in self.configured_hostname_keys:
-                if folded not in configured_replacements:
-                    configured_replacements[folded] = replacement
-                    configured_tokens.append(original)
-            else:
-                if original not in exact_replacements:
-                    exact_replacements[original] = replacement
-                    cs_tokens.append(original)
-                if "." in original and original in self.system_aliases and original not in dotted_replacements:
-                    dotted_replacements[original] = replacement
+            is_configured = original.casefold() in self.configured_hostname_keys
+            if is_configured:
+                configured_tokens.append(original)
+                rules.append(
+                    (original, original.lower(), original.isascii(), True, False, lambda _m, r=replacement: r)
+                )
+            elif original:
+                is_dotted_system = "." in original and original in self.system_aliases
+                if "." in original and not is_dotted_system:
+                    non_system_dotted.add(original)
+                cs_tokens.append(original)
+                rules.append(
+                    (original, "", True, False, is_dotted_system, lambda _m, r=replacement: r)
+                )
 
-        dotted_set = set(dotted_replacements)
-        configured_folded = list(configured_replacements)
-        cs_before_host: list[str] = []
-        cs_after_host: list[str] = []
-        if configured_folded:
-            for token in cs_tokens:
-                folded_tok = token.casefold()
-                if any(len(folded_tok) > len(h) and folded_tok.startswith(h) for h in configured_folded):
-                    cs_before_host.append(token)
-                else:
-                    cs_after_host.append(token)
-        else:
-            cs_after_host = cs_tokens
-
+        # Build a strict-superset prefilter regex so strings containing no
+        # redactable token skip the ordered per-token pass in one scan.
         branches: list[str] = []
-        if cs_before_host:
-            branches.append(rf"(?<![A-Za-z0-9])(?:{self._build_trie_pattern(cs_before_host, dotted_tokens=dotted_set)})(?![A-Za-z0-9])")
         if configured_tokens:
-            trie_hosts = [h.lower() for h in configured_tokens if all(len(c.lower()) == 1 for c in h)]
-            host_parts = [re.escape(h) for h in configured_tokens if not all(len(c.lower()) == 1 for c in h)]
-            if trie_hosts:
-                host_parts.append(self._build_trie_pattern(trie_hosts))
+            ascii_hosts = [h.lower() for h in configured_tokens if h and h.isascii()]
+            host_parts = [re.escape(h) for h in configured_tokens if not h or not h.isascii()]
+            if ascii_hosts:
+                host_parts.append(self._build_trie_pattern(ascii_hosts))
             host_body = host_parts[0] if len(host_parts) == 1 else f"(?:{'|'.join(host_parts)})"
-            # Swallow any domain suffix so a short configured host also covers
-            # its FQDN. `-`/`_` continuations stay excluded (`nas01-mgmt` is distinct).
-            branches.append(rf"(?<![A-Za-z0-9_.-])(?i:{host_body}){FQDN_CONTINUATION_PATTERN}(?![A-Za-z0-9_-])")
-        if cs_after_host:
-            branches.append(rf"(?<![A-Za-z0-9])(?:{self._build_trie_pattern(cs_after_host, dotted_tokens=dotted_set)})(?![A-Za-z0-9])")
+            branches.append(rf"(?<![A-Za-z0-9_.-])(?i:{host_body})(?![A-Za-z0-9_-])")
+        if cs_tokens:
+            branches.append(rf"(?<![A-Za-z0-9])(?:{self._build_trie_pattern(cs_tokens)})(?![A-Za-z0-9])")
 
-        if not branches:
-            self._compiled_token_pattern = None
-            self._compiled_token_replacer = None
-            self._compiled_token_ready = True
-            self._compiled_token_count = len(self._token_replacements)
-            return None, None
-
-        compiled_pattern = re.compile("|".join(branches))
-
-        def replace_match(match: re.Match[str]) -> str:
-            matched = match.group(0)
-            replacement = exact_replacements.get(matched)
-            if replacement is not None:
-                return replacement
-            if configured_replacements:
-                replacement = configured_replacements.get(matched.casefold())
-                if replacement is not None:
-                    return replacement
-            if "." in matched and (dotted_replacements or configured_replacements):
-                dot_pos = matched.rfind(".")
-                while dot_pos > 0:
-                    prefix = matched[:dot_pos]
-                    replacement = dotted_replacements.get(prefix) or configured_replacements.get(prefix.casefold())
-                    if replacement is not None:
-                        return replacement
-                    dot_pos = matched.rfind(".", 0, dot_pos)
-            return matched
-
-        self._compiled_token_pattern = compiled_pattern
-        self._compiled_token_replacer = replace_match
+        self._compiled_token_prefilter = re.compile("|".join(branches)) if branches else None
+        self._compiled_token_rules = rules
+        self._compiled_has_configured = bool(configured_tokens)
         self._compiled_token_ready = True
         self._compiled_token_count = len(self._token_replacements)
-        return compiled_pattern, replace_match
+        self._non_system_dotted_tokens = non_system_dotted
+        return (
+            self._compiled_token_prefilter,
+            self._compiled_token_rules,
+            self._compiled_has_configured,
+        )
 
     def _redact_string(self, value: str, path: tuple[Any, ...]) -> str:
         normalized = value.strip()
@@ -935,9 +920,23 @@ class SnapshotRedactor:
             return value if self._is_zero_identifier_sentinel(normalized) else self._mask_partial_identifier(normalized)
 
         redacted = value
-        token_pattern, token_replacer = self._get_compiled_token_matcher()
-        if token_pattern is not None and token_replacer is not None:
-            redacted = token_pattern.sub(token_replacer, redacted)
+        prefilter, token_rules, has_configured = self._get_compiled_token_plan()
+        if prefilter is not None and prefilter.search(redacted) is not None:
+            redacted_lower = redacted.lower() if (has_configured and redacted.isascii()) else ""
+            for original, token_lower, is_ascii, is_configured, is_dotted_system, replacer in token_rules:
+                if is_configured:
+                    if not (is_ascii and redacted.isascii()) or token_lower in redacted_lower:
+                        updated = self._get_token_pattern(original, True, False).sub(replacer, redacted)
+                        if updated != redacted:
+                            redacted = updated
+                            if redacted.isascii():
+                                redacted_lower = redacted.lower()
+                elif original in redacted:
+                    updated = self._get_token_pattern(original, False, is_dotted_system).sub(replacer, redacted)
+                    if updated != redacted:
+                        redacted = updated
+                        if has_configured and redacted.isascii():
+                            redacted_lower = redacted.lower()
         if "." in redacted and "-" in redacted:
             redacted = IPV4_RANGE_PATTERN.sub(self._redact_ipv4_range_match, redacted)
         if "." in redacted or ":" in redacted:
@@ -1022,8 +1021,8 @@ class SnapshotRedactor:
         self.raw_identifier_reservations.add(normalized.casefold())
         minted = self._next_identifier_alias(aliases, prefix)
         aliases[normalized] = minted
-        self._tokens_dirty = True
-        self._invalidate_compiled_token_matcher()
+        if aliases is self.system_aliases and normalized in self._non_system_dotted_tokens:
+            self._invalidate_compiled_token_matcher()
         return minted
 
     def _next_identifier_alias(self, aliases: dict[str, str], prefix: str) -> str:
@@ -1330,15 +1329,16 @@ class SnapshotExportService:
     @staticmethod
     def _dump_model_cached(
         model: Any,
-        dump_cache: dict[int, dict[str, Any]] | None,
+        dump_cache: _ModelDumpCache | None,
     ) -> dict[str, Any]:
         if dump_cache is None:
             return model.model_dump(mode="json")
         key = id(model)
-        dumped = dump_cache.get(key)
-        if dumped is None:
-            dumped = model.model_dump(mode="json")
-            dump_cache[key] = dumped
+        entry = dump_cache.get(key)
+        if entry is not None and entry[0] is model:
+            return entry[1]
+        dumped = model.model_dump(mode="json")
+        dump_cache[key] = (model, dumped)
         return dumped
 
     async def build_enclosure_snapshot_html(
@@ -1365,11 +1365,11 @@ class SnapshotExportService:
         identifier_policy_note: str | None = None,
         partial_preview: bool = False,
         _coordinated: bool = False,
-        _dump_cache: dict[int, dict[str, Any]] | None = None,
+        _dump_cache: _ModelDumpCache | None = None,
         _precomputed_render_key: str | None = None,
     ) -> RenderedSnapshotExport:
         if not _coordinated:
-            dump_cache: dict[int, dict[str, Any]] = {}
+            dump_cache: _ModelDumpCache = {}
             render_key_holder: list[str] = []
             shared_kwargs: dict[str, Any] = {
                 "snapshot": snapshot, "smart_summary_cache": smart_summary_cache,
@@ -1547,7 +1547,7 @@ class SnapshotExportService:
         generated_at: datetime,
         identifier_policy_label: str | None,
         identifier_policy_note: str | None,
-        dump_cache: dict[int, dict[str, Any]],
+        dump_cache: _ModelDumpCache,
     ) -> dict[str, Any]:
         base_smart_summary_cache = {
             str(slot_number): summary
@@ -2286,7 +2286,7 @@ class SnapshotExportService:
         snapshot: InventorySnapshot,
         *,
         history_window_hours: int | None,
-        _dump_cache: dict[int, dict[str, Any]] | None = None,
+        _dump_cache: _ModelDumpCache | None = None,
     ) -> dict[str, dict[str, Any]]:
         if not self.history_backend.configured:
             return {}
@@ -2366,7 +2366,7 @@ class SnapshotExportService:
         snapshots_by_enclosure: dict[str, InventorySnapshot],
         *,
         history_window_hours: int | None,
-        _dump_cache: dict[int, dict[str, Any]] | None = None,
+        _dump_cache: _ModelDumpCache | None = None,
     ) -> dict[str, dict[str, Any]]:
         if hasattr(self.history_backend, "get_scopes_history") and snapshots_by_enclosure:
             window_hours = history_window_hours if isinstance(history_window_hours, int) else 8760
@@ -2419,7 +2419,7 @@ class SnapshotExportService:
         storage_view_runtime: StorageViewRuntimePayload,
         *,
         history_window_hours: int | None,
-        _dump_cache: dict[int, dict[str, Any]] | None = None,
+        _dump_cache: _ModelDumpCache | None = None,
     ) -> dict[str, dict[str, Any]]:
         if not self.history_backend.configured:
             return {}
@@ -2800,7 +2800,7 @@ class SnapshotExportService:
         storage_view_runtime: StorageViewRuntimePayload | None,
         storage_view_smart_summary_cache: dict[str, dict[str, dict[str, Any]]] | None,
         configured_hostnames: list[str] | None,
-        _dump_cache: dict[int, dict[str, Any]] | None = None,
+        _dump_cache: _ModelDumpCache | None = None,
     ) -> int:
         retained_bytes = cls._compact_json_size_bytes(cls._dump_model_cached(snapshot, _dump_cache))
         retained_bytes += cls._compact_json_size_bytes(smart_summary_cache or {})
@@ -2845,7 +2845,7 @@ class SnapshotExportService:
         generated_at: datetime | None,
         identifier_policy_label: str | None,
         identifier_policy_note: str | None,
-        _dump_cache: dict[int, dict[str, Any]] | None = None,
+        _dump_cache: _ModelDumpCache | None = None,
     ) -> str:
         self._validate_configured_hostnames(configured_hostnames)
         normalized_storage_view_id, normalized_slot = self._normalize_initial_selection(
@@ -3074,7 +3074,7 @@ class SnapshotExportService:
     def _build_snapshot_signature(
         cls,
         snapshot: InventorySnapshot,
-        _dump_cache: dict[int, dict[str, Any]] | None = None,
+        _dump_cache: _ModelDumpCache | None = None,
     ) -> str:
         if _dump_cache is not None:
             full_payload = cls._dump_model_cached(snapshot, _dump_cache)
@@ -3138,7 +3138,7 @@ class SnapshotExportService:
     def _live_enclosure_snapshots_fingerprint(
         cls,
         live_enclosure_snapshots: dict[str, InventorySnapshot] | None,
-        _dump_cache: dict[int, dict[str, Any]] | None = None,
+        _dump_cache: _ModelDumpCache | None = None,
     ) -> str:
         normalized_snapshots = {
             str(enclosure_id): cls._build_snapshot_signature(snapshot, _dump_cache)
@@ -3160,7 +3160,7 @@ class SnapshotExportService:
     def _storage_view_runtime_fingerprint(
         cls,
         storage_view_runtime: StorageViewRuntimePayload | None,
-        _dump_cache: dict[int, dict[str, Any]] | None = None,
+        _dump_cache: _ModelDumpCache | None = None,
     ) -> str:
         payload = cls._dump_model_cached(storage_view_runtime, _dump_cache) if storage_view_runtime is not None else {}
         rendered = json.dumps(payload, sort_keys=True, separators=(",", ":"))
@@ -3188,7 +3188,7 @@ class SnapshotExportService:
         cls,
         snapshot: InventorySnapshot,
         configured_hostnames: list[str] | None,
-        _dump_cache: dict[int, dict[str, Any]] | None = None,
+        _dump_cache: _ModelDumpCache | None = None,
     ) -> str:
         payload = (
             f"{cls._build_snapshot_signature(snapshot, _dump_cache)}|"
@@ -3216,7 +3216,7 @@ class SnapshotExportService:
         generated_at: datetime | None,
         identifier_policy_label: str | None,
         identifier_policy_note: str | None,
-        _dump_cache: dict[int, dict[str, Any]] | None = None,
+        _dump_cache: _ModelDumpCache | None = None,
     ) -> str:
         return "|".join(
             [
@@ -3246,7 +3246,7 @@ class SnapshotExportService:
     def _sas_fabric_fingerprint(
         cls,
         sas_fabric: SasFabricSnapshot | None,
-        _dump_cache: dict[int, dict[str, Any]] | None = None,
+        _dump_cache: _ModelDumpCache | None = None,
     ) -> str:
         if sas_fabric is None:
             return "none"
@@ -3259,7 +3259,7 @@ class SnapshotExportService:
         snapshot: InventorySnapshot,
         *,
         history_window_hours: int | None,
-        _dump_cache: dict[int, dict[str, Any]] | None = None,
+        _dump_cache: _ModelDumpCache | None = None,
     ) -> str:
         window = history_window_hours if history_window_hours is not None else "all"
         return f"history|window={window}|{self._build_snapshot_signature(snapshot, _dump_cache)}"
