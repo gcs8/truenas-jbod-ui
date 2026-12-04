@@ -845,7 +845,7 @@ class HistoryDashboardRouteTests(unittest.TestCase):
             MagicMock(),
         )
 
-        with patch("history_service.collector.urllib.request.urlopen", side_effect=TimeoutError("timed out")):
+        with patch("history_service.http_pool.KeepAliveHttpJsonClient._open_fallback", side_effect=TimeoutError("timed out")):
             with self.assertRaises(RuntimeError) as captured:
                 collector._fetch_json_sync(
                     "/api/slots/smart-batch",
@@ -870,7 +870,7 @@ class HistoryDashboardRouteTests(unittest.TestCase):
 
         with (
             request_context("d" * 32),
-            patch("history_service.collector.urllib.request.urlopen", return_value=response) as urlopen,
+            patch("history_service.http_pool.KeepAliveHttpJsonClient._open_fallback", return_value=response) as urlopen,
         ):
             payload = collector._fetch_json_sync("/healthz", {}, "GET", None, {})
 
@@ -10257,7 +10257,7 @@ class HistoryCollectorContractTests(unittest.IsolatedAsyncioTestCase):
             await self.collector._fetch_inventory()
         self.assertEqual(self.calls, [])
         # The executor may pick up an already-admitted request after stop.
-        with patch("history_service.collector.urllib.request.urlopen", return_value=io.BytesIO(b"{}")) as outbound:
+        with patch("history_service.http_pool.KeepAliveHttpJsonClient._open_fallback", return_value=io.BytesIO(b"{}")) as outbound:
             with self.assertRaises(HistoryCollectionStopping):
                 HistoryCollector._fetch_json_sync(self.collector, "/api/inventory", {}, "GET", None, {})
             outbound.assert_not_called()
@@ -10476,7 +10476,7 @@ class HistoryStartupProgressTests(unittest.IsolatedAsyncioTestCase):
         replies = [self._inventory_refusal(retry_after="5"), io.BytesIO(json.dumps(snapshot).encode()),
                    io.BytesIO(json.dumps(smart).encode())]
         with (
-            patch("urllib.request.urlopen", side_effect=replies) as fetch,
+            patch("history_service.http_pool.KeepAliveHttpJsonClient._open_fallback", side_effect=replies) as fetch,
             patch("history_service.collector.asyncio.sleep", new_callable=AsyncMock) as wait,
         ):
             frame, = await self._background_passes(1)
@@ -10501,7 +10501,7 @@ class HistoryStartupProgressTests(unittest.IsolatedAsyncioTestCase):
                 self.collector = HistoryCollector(self.settings, self.store)
                 replies = [*refusals, AssertionError("unexpected inventory retry")]
                 with (
-                    patch("urllib.request.urlopen", side_effect=replies) as fetch,
+                    patch("history_service.http_pool.KeepAliveHttpJsonClient._open_fallback", side_effect=replies) as fetch,
                     patch("history_service.collector.asyncio.sleep", new_callable=AsyncMock) as wait,
                     self.assertLogs("history_service.collector", level="ERROR"),
                 ):
@@ -10536,7 +10536,7 @@ class HistoryStartupProgressTests(unittest.IsolatedAsyncioTestCase):
             reply = self._source(url.path, params, request.method, request.data, {}, timeout)
             return io.BytesIO(json.dumps(reply).encode())
 
-        with patch("urllib.request.urlopen", side_effect=urlopen):
+        with patch("history_service.http_pool.KeepAliveHttpJsonClient._open_fallback", side_effect=urlopen):
             await self.collector.run_once(force_fast=True, force_slow=True, include_due_intervals=False)
         self.assertEqual(inventory_reads, [None, "system-b"])
         status = self.collector.status()
@@ -10558,7 +10558,7 @@ class HistoryStartupProgressTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(changes=changes):
                 body = io.BytesIO(json.dumps({**failure, **changes}).encode())
                 refusal = urllib.error.HTTPError("/api/inventory", 503, "unavailable", Message(), body)
-                with (patch("urllib.request.urlopen", side_effect=refusal) as fetch,
+                with (patch("history_service.http_pool.KeepAliveHttpJsonClient._open_fallback", side_effect=refusal) as fetch,
                       self.assertRaises(HistorySourceError) as caught):
                     await self.collector._enumerate_scopes(force_inventory=False)
                 self.assertEqual(caught.exception.kind, "source_rejected")
@@ -11265,7 +11265,7 @@ class HistoryCollectorDiagnosticsTests(unittest.TestCase):
         collector = self._collector()
 
         with patch(
-            "history_service.collector.urllib.request.urlopen",
+            "history_service.http_pool.KeepAliveHttpJsonClient._open_fallback",
             side_effect=urllib.error.URLError("Connection refused"),
         ):
             with self.assertRaises(HistorySourceError) as caught:
@@ -11279,7 +11279,7 @@ class HistoryCollectorDiagnosticsTests(unittest.TestCase):
         collector = self._collector()
 
         with patch(
-            "history_service.collector.urllib.request.urlopen",
+            "history_service.http_pool.KeepAliveHttpJsonClient._open_fallback",
             side_effect=TimeoutError(),
         ):
             with self.assertRaises(HistorySourceError) as timed_out:
@@ -11296,7 +11296,7 @@ class HistoryCollectorDiagnosticsTests(unittest.TestCase):
             headers,
             io.BytesIO(b"secret-token=abc"),
         )
-        with patch("history_service.collector.urllib.request.urlopen", side_effect=rejection):
+        with patch("history_service.http_pool.KeepAliveHttpJsonClient._open_fallback", side_effect=rejection):
             with self.assertRaises(HistorySourceError) as rejected:
                 collector._fetch_json_sync("/api/slots", {}, "GET", None, {}, None)
         self.assertIsNone(rejected.exception.retry_after_seconds)

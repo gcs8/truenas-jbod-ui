@@ -121,7 +121,7 @@ class FreshDeadlineSettingsTests(unittest.TestCase):
 
 class FreshSmartDeadlineTests(unittest.TestCase):
     def _fetch(self, collector: HistoryCollector, ui: _SlowMainUI, *, force_fresh: bool, scope=None):
-        with patch("history_service.collector.urllib.request.urlopen", side_effect=ui):
+        with patch("history_service.http_pool.KeepAliveHttpJsonClient._open_fallback", side_effect=ui):
             return asyncio.run(collector._fetch_smart_summaries(scope or _scope(), [0, 1], force_fresh=force_fresh))
 
     def test_a_legacy_generic_timeout_does_not_cap_a_fresh_smart_batch(self) -> None:
@@ -167,7 +167,7 @@ class FreshEnumerationDeadlineTests(unittest.TestCase):
         collector = _collector(request_timeout_seconds=20)
         ui = _SlowMainUI(60)
 
-        with patch("history_service.collector.urllib.request.urlopen", side_effect=ui):
+        with patch("history_service.http_pool.KeepAliveHttpJsonClient._open_fallback", side_effect=ui):
             asyncio.run(collector._fetch_inventory(force=True))
             asyncio.run(collector._fetch_inventory(system_id="core-a", force=True))
             asyncio.run(collector._fetch_storage_views(system_id="core-a", force=True))
@@ -179,7 +179,7 @@ class FreshEnumerationDeadlineTests(unittest.TestCase):
         collector = _collector(request_timeout_seconds=20)
         ui = _SlowMainUI(1)
 
-        with patch("history_service.collector.urllib.request.urlopen", side_effect=ui):
+        with patch("history_service.http_pool.KeepAliveHttpJsonClient._open_fallback", side_effect=ui):
             asyncio.run(collector._fetch_inventory(force=False))
             asyncio.run(collector._fetch_storage_views(system_id="core-a", force=False))
 
@@ -199,7 +199,7 @@ class AbandonedFreshReadTests(unittest.TestCase):
         clock = [1000.0]
 
         with (
-            patch("history_service.collector.urllib.request.urlopen", side_effect=ui),
+            patch("history_service.http_pool.KeepAliveHttpJsonClient._open_fallback", side_effect=ui),
             patch("history_service.collector.time.monotonic", side_effect=lambda: clock[0]),
         ):
             with self.assertRaises(HistorySourceError):
@@ -235,7 +235,7 @@ class AbandonedFreshReadTests(unittest.TestCase):
         slow = _SlowMainUI(500)
 
         with (
-            patch("history_service.collector.urllib.request.urlopen", side_effect=slow),
+            patch("history_service.http_pool.KeepAliveHttpJsonClient._open_fallback", side_effect=slow),
             patch("history_service.collector.time.monotonic", side_effect=lambda: clock[0]),
         ):
             with self.assertRaises(HistorySourceError):
@@ -244,7 +244,7 @@ class AbandonedFreshReadTests(unittest.TestCase):
         fast = _SlowMainUI(1)
         clock[0] += 30
         with (
-            patch("history_service.collector.urllib.request.urlopen", side_effect=fast),
+            patch("history_service.http_pool.KeepAliveHttpJsonClient._open_fallback", side_effect=fast),
             patch("history_service.collector.time.monotonic", side_effect=lambda: clock[0]),
             self.assertLogs("history_service.collector", level="INFO") as logs,
         ):
@@ -266,7 +266,7 @@ class AbandonedFreshReadTests(unittest.TestCase):
         ui = _SlowMainUI({"/api/slots/smart-batch": 500})
 
         with (
-            patch("history_service.collector.urllib.request.urlopen", side_effect=ui),
+            patch("history_service.http_pool.KeepAliveHttpJsonClient._open_fallback", side_effect=ui),
             patch("history_service.collector.time.monotonic", side_effect=lambda: clock[0]),
         ):
             with self.assertRaises(HistorySourceError):
@@ -274,7 +274,7 @@ class AbandonedFreshReadTests(unittest.TestCase):
         clock[0] += 121
         fast = _SlowMainUI(1)
         with (
-            patch("history_service.collector.urllib.request.urlopen", side_effect=fast),
+            patch("history_service.http_pool.KeepAliveHttpJsonClient._open_fallback", side_effect=fast),
             patch("history_service.collector.time.monotonic", side_effect=lambda: clock[0]),
         ):
             asyncio.run(collector._fetch_smart_summaries(_scope(), [0], force_fresh=True))
@@ -1429,7 +1429,7 @@ class KeepAliveHttpPoolTests(unittest.IsolatedAsyncioTestCase):
             # urllib fallback success response enforces max_response_bytes.
             oversized_body = b'{"ok":true,"pad":"' + (b"y" * 2048) + b'"}'
             with patch(
-                "history_service.http_pool.urllib.request.urlopen",
+                "history_service.http_pool.KeepAliveHttpJsonClient._open_fallback",
                 return_value=io.BytesIO(oversized_body),
             ):
                 with self.assertRaises(HistorySourceError) as caught_urllib:
@@ -1452,7 +1452,7 @@ class KeepAliveHttpPoolTests(unittest.IsolatedAsyncioTestCase):
                 hdrs={},
                 fp=io.BytesIO(b"Z" * 2048),
             )
-            with patch("history_service.http_pool.urllib.request.urlopen", side_effect=http_err):
+            with patch("history_service.http_pool.KeepAliveHttpJsonClient._open_fallback", side_effect=http_err):
                 with self.assertRaises(HistorySourceError) as caught_err:
                     pool.fetch_json(
                         url=f"{self.base_url}/error",
@@ -1770,6 +1770,78 @@ class KeepAliveHttpPoolTests(unittest.IsolatedAsyncioTestCase):
                     )
                 self.assertEqual(caught_urllib.exception.kind, "source_bad_payload")
                 self.assertIn("truncated", str(caught_urllib.exception))
+        finally:
+            pool.close_all()
+
+    def test_wrapped_stdlib_urlopen_never_bypasses_no_redirect_opener(self) -> None:
+        orig_urlopen = urllib.request.urlopen
+        wrapped_calls: list[str] = []
+
+        def delegating_wrapper(req, *args, **kwargs):
+            wrapped_calls.append(getattr(req, "full_url", str(req)))
+            return orig_urlopen(req, *args, **kwargs)
+
+        pool = KeepAliveHttpJsonClient(max_connections_per_origin=2, max_redirects=2, max_response_bytes=512)
+        proxy_env = {
+            "http_proxy": self.base_url,
+            "HTTP_PROXY": self.base_url,
+            "no_proxy": "",
+            "NO_PROXY": "",
+        }
+        try:
+            with (
+                patch("urllib.request.urlopen", side_effect=delegating_wrapper),
+                patch.dict(os.environ, proxy_env, clear=False),
+            ):
+                # 307 POST preserves method/body and never calls the wrapped urllib.request.urlopen.
+                res_307 = pool.fetch_json(
+                    url="http://origin-a.invalid:8001/redirect-307",
+                    path="/redirect-307",
+                    params={},
+                    method="POST",
+                    body=b'{"slots":[2]}',
+                    headers={
+                        "Content-Type": "application/json",
+                        "Authorization": "Bearer secret-token",
+                        "Cookie": "sid=secret",
+                    },
+                    timeout_seconds=5,
+                )
+                self.assertEqual(res_307, {"ok": True, "method": "POST", "echo": '{"slots":[2]}'})
+                self.assertEqual(wrapped_calls, [])
+
+                # Cross-origin redirect still strips Authorization/Cookie even with urlopen wrapped.
+                self.server.requests.clear()
+                res_x = pool.fetch_json(
+                    url="http://origin-a.invalid:8001/redirect-cross-origin",
+                    path="/redirect-cross-origin",
+                    params={},
+                    method="GET",
+                    body=None,
+                    headers={"Authorization": "Bearer secret-token", "Cookie": "sid=secret"},
+                    timeout_seconds=5,
+                )
+                self.assertEqual(res_x["ok"], True)
+                self.assertEqual(len(self.server.requests), 2)
+                self.assertNotIn("authorization", self.server.requests[1][3])
+                self.assertNotIn("cookie", self.server.requests[1][3])
+                self.assertEqual(wrapped_calls, [])
+
+                # Oversized intermediate 3xx body is still rejected without following Location.
+                self.server.requests.clear()
+                with self.assertRaises(HistorySourceError) as cap_err:
+                    pool.fetch_json(
+                        url="http://origin-a.invalid:8001/redirect-oversized-fixed",
+                        path="/redirect-oversized-fixed",
+                        params={},
+                        method="GET",
+                        body=None,
+                        headers={},
+                        timeout_seconds=5,
+                    )
+                self.assertEqual(cap_err.exception.kind, "source_bad_payload")
+                self.assertEqual([(m, p) for m, p, _q, _h in self.server.requests], [("GET", "/redirect-oversized-fixed")])
+                self.assertEqual(wrapped_calls, [])
         finally:
             pool.close_all()
 
