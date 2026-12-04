@@ -1117,7 +1117,6 @@
                 "device": "demo-mpr0",
                 "firmware": "00.00.00.00",
                 "temperature_c": 47,
-                "enclosure_label": "Demo SES Enclosure Front",
                 "paths": [
                   {
                     "id": "demo-path-a",
@@ -1186,7 +1185,6 @@
                 "device": "demo-mpr1",
                 "firmware": "00.00.00.00",
                 "temperature_c": 44,
-                "enclosure_label": "Demo SES Enclosure Rear",
                 "paths": [
                   {
                     "id": "demo-path-c",

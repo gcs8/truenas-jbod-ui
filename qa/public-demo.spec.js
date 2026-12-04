@@ -47,6 +47,100 @@ function resolveSlotFocusArtifact() {
   return resolveArtifactPath(process.env.SLOT_FOCUS_ARTIFACT);
 }
 
+// The checked-in artifact is rebuilt only at release time, so these run against
+// the current-source build that ordinary CI makes, never the publication bytes.
+const currentSourceDemo = Boolean(process.env.PUBLIC_DEMO_ARTIFACT)
+  && path.resolve(repoRoot, process.env.PUBLIC_DEMO_ARTIFACT) !== path.resolve(repoRoot, "public-demo/index.html");
+for (const [width, height] of currentSourceDemo ? [[1280, 720], [1920, 1080]] : []) {
+  test(`saved Storage Fabric pages at ${width} use no network`, async ({ page }) => {
+    await page.setViewportSize({ width, height });
+    const requests = [], errors = [];
+    const captureDir = process.env.PUBLIC_DEMO_FABRIC_SCREENSHOTS;
+    const url = pathToFileURL(resolvePublicDemoArtifact()).href;
+    page.on("request", request => { if (request.url() !== url) requests.push(request.url()); });
+    page.on("pageerror", error => errors.push(error.message));
+    await page.goto(url);
+    await page.locator("#sas-fabric-toggle-button").click();
+    const open = page.locator("#demo-open-fabric");
+    await open.click();
+    // Only controller membership was captured: no cable is drawn and the
+    // uncaptured expanders read as not read, never as zero.
+    await expect(page.locator("#fabric-summary-expanders")).toHaveText("not read");
+    await expect(page.locator("#fabric-summary-enclosures")).toHaveText("not read");
+    await expect(page.locator("#demo-storage-fabric")).toContainText("Expanders, SES enclosures, cables and PHYs were not captured.");
+    for (const [mode, title, selector] of [
+      ["lanes", "Storage Lanes", ".fabric-lane-board"], ["impact", "Impact Map", ".fabric-impact-card"],
+      ["trace", "Physical Trace", ".fabric-trace-grid"], ["disk", "Disk Path", ".disk-path-view"],
+      ["topology", "Topology", "svg.fabric-topology-svg"],
+    ]) {
+      await page.locator(`#fabric-mode-${mode}`).click();
+      await expect(page.locator("#fabric-map-title")).toHaveText(title);
+      await expect(page.locator(`#fabric-map-panel ${selector}`).first()).toBeVisible();
+      await expect(page.locator("#fabric-refresh-button")).toBeDisabled();
+      // No mode names an SES or expander hop that was never captured.
+      await expect(page.locator("#fabric-map-panel")).not.toContainText(/Enclosure (Front|Rear)/i);
+      if (mode === "disk") {
+        await page.locator('#fabric-map-panel .disk-path-view [data-fabric-trace="bay:0"]').first().click();
+        const hops = page.locator("#fabric-map-panel .disk-path-card").filter({
+          has: page.locator(".disk-path-kind", { hasText: /^Expander \/ SES$/ }),
+        });
+        await expect(hops).toHaveCount(2);
+        for (const hop of await hops.all()) await expect(hop.locator("strong")).toHaveText("Expander not read");
+        await expect(page.locator("#fabric-map-panel .disk-path-view")).toContainText("Demo HBA 0");
+        await expect(page.locator("#fabric-map-panel .disk-path-view")).toContainText("Demo HBA 1");
+      }
+      await expect(page.locator("#fabric-status-text")).toHaveText("This offline copy shows a saved connection map. It cannot refresh.");
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+      if (captureDir) {
+        await page.locator(mode === "topology" ? "svg.fabric-topology-svg" : "#fabric-map-title")
+          .evaluate(el => el.scrollIntoView({ block: "start" }));
+        await page.screenshot({ path: path.join(captureDir, `fabric-${width}-${mode}.png`), animations: "disabled" });
+      }
+    }
+    await page.locator("#fabric-back-button").click();
+    await expect(open).toBeFocused();
+    await page.locator("#enclosure-select").selectOption("enclosure:demo-core-front");
+    await expect(open).toBeHidden();
+    await page.locator("#system-select").selectOption("demo-scale");
+    await expect(open).toBeHidden();
+    await expect(page.locator("#demo-storage-fabric")).toBeHidden();
+    expect(errors).toEqual([]);
+    expect(requests).toEqual([]);
+  });
+}
+
+if (currentSourceDemo) {
+  // History can return to the map's fragment after another shelf was chosen.
+  // The saved map belongs to the CORE top-loader alone, so it must not open then.
+  test("browser Back never opens the saved map over another shelf", async ({ page }) => {
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    await page.goto(pathToFileURL(resolvePublicDemoArtifact()).href);
+    const enclosures = page.locator("#enclosure-select");
+    const fabricPage = page.locator("#demo-storage-fabric");
+    const enclosurePage = page.locator("body > .app-shell");
+    const open = page.locator("#demo-open-fabric");
+    await page.locator("#sas-fabric-toggle-button").click();
+    await open.click();
+    await expect(fabricPage).toBeVisible();
+    await page.locator("#fabric-back-button").click();
+    await expect(enclosurePage).toBeVisible();
+    await enclosures.selectOption("enclosure:demo-core-front");
+    await page.goBack();
+    await expect(enclosures).toHaveValue("enclosure:demo-core-front");
+    await expect(fabricPage).toBeHidden();
+    await expect(enclosurePage).toBeVisible();
+    await expect(open).toBeHidden();
+    // The top-loader's map still opens from its own button afterwards.
+    await enclosures.selectOption("enclosure:demo-enclosure-60");
+    if (!await page.locator("#sas-fabric-panel").isVisible()) await page.locator("#sas-fabric-toggle-button").click();
+    await open.click();
+    await expect(fabricPage).toBeVisible();
+    await expect(enclosurePage).toBeHidden();
+    expect(errors).toEqual([]);
+  });
+}
+
 async function startPagesServer(artifactPath) {
   const payload = fs.readFileSync(artifactPath);
   const requests = [];
@@ -204,9 +298,7 @@ test("public demo static artifact is explorable without a live backend", async (
   await expect(firstLayout.locator(".sas-fabric-bay-edge-label")).toHaveText("System front / latch edge");
   await expect(page.locator("#sas-fabric-lanes .sas-fabric-bay-overflow")).toHaveCount(0);
 
-  // Lane one owns bays 0-44: those are selectable chips, and the bays it does
-  // not own are placeholders - dim where the fixture has a disk, empty where
-  // it does not.
+  // Both builds keep occupied and empty placeholders for bays outside a lane.
   await expect(firstLayout.locator('button.sas-fabric-bay-chip[data-sas-fabric-slot="0"]')).toHaveCount(1);
   await expect(firstLayout.locator('button.sas-fabric-bay-chip[data-sas-fabric-slot="57"]')).toHaveCount(multi ? 1 : 0);
   await expect(firstLayout.locator("span.sas-fabric-bay-chip.is-outside")).not.toHaveCount(0);
@@ -393,7 +485,7 @@ test("public demo desktop accessibility contract holds at supported viewports", 
     await page.setViewportSize(viewport);
     await page.goto(demoURL, { waitUntil: "load" });
     await expect(page.locator("main")).toHaveCount(1);
-    await expect(page.locator("h1")).toHaveCount(1);
+    await expect(page.getByRole("heading", { level: 1 })).toHaveCount(1);
     await expect(page.locator("#enclosure-select")).toHaveAccessibleName(/enclosure|view/i);
     await expect(page.locator("#slot-scroll-hint")).toBeHidden();
     const geometry = await page.evaluate(() => ({
