@@ -68,6 +68,12 @@ Format (see CONTRIBUTING.md, "Changelog And Release Notes"):
   path wiring. All identifiers, names, serials, addresses and telemetry values
   are synthetic. Built-in profiles stand in for unconfirmed chassis faces (#1661).
 - Added a project logo to the README and a matching favicon to the main and admin UIs (#1665).
+- The public demo’s CORE top-loader now opens a saved Storage Fabric page with
+  Storage Lanes, Impact Map, Physical Trace, Disk Path and Topology. All five
+  views work from the downloaded HTML file without a live connection. The page
+  shows which controller reaches each bay and whether that member is active or
+  passive; expanders, SES enclosures, cables and PHYs were not captured and
+  read as not read (#1664).
 
 ### Changed
 
