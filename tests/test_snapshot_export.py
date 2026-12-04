@@ -3763,24 +3763,29 @@ class SnapshotExportPerformanceAndParityTests(unittest.IsolatedAsyncioTestCase):
         snapshot = build_snapshot()
         snapshot.systems = [
             SystemOption(id="box.dept", label="box.dept", platform="linux"),
+            SystemOption(id="tn.lab", label="tn.lab", platform="linux"),
         ]
         snapshot.selected_system_id = "box.dept"
         snapshot.selected_system_label = "box.dept"
         snapshot.enclosures = [
-            EnclosureOption(id="nas01.shelf", label="box.dept.enc", raw_label="shelf+[01](a.b)$^?"),
-            EnclosureOption(id="rack\\1*test", label="rack\\1*test"),
+            EnclosureOption(id="nas01.mgmt", label="Front Shelf", raw_label="shelf+[01](a.b)$^?"),
+            EnclosureOption(id="nas01.shelf", label="box.dept.enc", raw_label="rack\\1*test"),
         ]
         snapshot.slots[0].serial = "SANITIZED-ALPHA-123456"
         snapshot.slots[0].raw_status = {"serial_hint": "SANITIZED-ALPHA"}
         redactor = SnapshotRedactor(
             snapshot,
+            {"0": {"serial": "SER 654321"}},
             {},
-            {},
-            configured_hostnames=["nas01.lab.invalid", "nas01"],
+            configured_hostnames=["nas01.mgmt.example.com", "nas01.lab.invalid", "nas01"],
         )
 
         samples = [
+            "nas01.mgmt.example.com",  # Case A: FQDN host vs shorter non-host prefix
+            "nas01.Front Shelf",  # Case B: host prefix + space-bearing token
+            "tn.lab.SER 654321",  # Case C: dotted system alias + serial with space
             "polled NAS01.LAB.INVALID and nas01.extra.invalid at 192.0.2.10",
+            "polled nas01.lab.\u0131nvalid non-ascii casefold edge",
             "nas01-mgmt and xnas01 stay literal while nas01:22 redacts",
             "enclosure nas01.shelf on box.dept.enc and box.dept.other and box.dept",
             "special chars shelf+[01](a.b)$^? and rack\\1*test in message",
@@ -3790,9 +3795,10 @@ class SnapshotExportPerformanceAndParityTests(unittest.IsolatedAsyncioTestCase):
         ]
         for text in samples:
             with self.subTest(text=text):
-                expected = self._reference_redact_string(redactor, text)
-                actual = redactor.redact_object(text)
-                self.assertEqual(actual, expected)
+                self.assertEqual(redactor.redact_object(text), self._reference_redact_string(redactor, text))
+        self.assertEqual(redactor.redact_object("nas01.mgmt.example.com"), redactor.system_aliases["nas01"])
+        self.assertEqual(redactor.redact_object("nas01.Front Shelf"), redactor.system_aliases["nas01"])
+        self.assertEqual(redactor.redact_object("tn.lab.SER 654321"), f"{redactor.system_aliases['tn.lab']}....4321")
 
         # After warm-up, redacting additional strings must not recompile regexes.
         with patch.object(snapshot_export.re, "compile", wraps=re.compile) as compile_spy:
@@ -3803,23 +3809,49 @@ class SnapshotExportPerformanceAndParityTests(unittest.IsolatedAsyncioTestCase):
                 )
         compile_spy.assert_not_called()
 
+        # Deterministic 5,000-case differential fuzz against the exact sequential reference.
+        import random
+
+        rng = random.Random(1719)
+        atoms = [
+            "nas01", "NAS01", "nas01.mgmt", "nas01.mgmt.example.com", "NAS01.LAB.INVALID",
+            "Front Shelf", "tn.lab", "tn.lab.extra", "box.dept", "box.dept.enc",
+            "SER 654321", "SANITIZED-ALPHA", "SANITIZED-ALPHA-123456",
+            "shelf+[01](a.b)$^?", "rack\\1*test", "nas01-mgmt", "xnas01", "192.0.2.10", "clean", "foo",
+        ]
+        seps = ["", ".", "-", "_", " ", ":", "/", ".extra."]
+        for _ in range(5000):
+            parts = [rng.choice(atoms) for _ in range(rng.randint(1, 4))]
+            text = "".join(p + (rng.choice(seps) if i + 1 < len(parts) else "") for i, p in enumerate(parts))
+            self.assertEqual(redactor.redact_object(text), self._reference_redact_string(redactor, text), msg=text)
+
     def test_precompiled_redactor_invalidates_cache_on_dynamic_token_registration(self) -> None:
         redactor = SnapshotRedactor(build_snapshot(), {}, {})
         self.assertEqual(redactor.redact_object("baseline prose"), "baseline prose")
+        before_tokens = list(redactor.token_replacements)
 
-        minted = redactor.redact_object({"system_id": "late-node.example.test"})["system_id"]
-        self.assertRegex(minted, r"^host-\d{2}$")
-        self.assertEqual(
-            redactor.redact_object("retrying late-node.example.test now"),
-            f"retrying {minted} now",
-        )
+        with patch.object(snapshot_export.re, "compile", wraps=re.compile) as compile_spy:
+            minted = redactor.redact_object({"enclosure_id": "2"})["enclosure_id"]
+            again = redactor.redact_object({"enclosure_id": "2"})["enclosure_id"]
+            prose = redactor.redact_object("bay 2 ok")
+        compile_spy.assert_not_called()
+        self.assertRegex(minted, r"^enc-\d{2}$")
+        self.assertEqual(again, minted)
+        self.assertEqual(redactor.token_replacements, before_tokens)
+        self.assertEqual(prose, "bay 2 ok")
 
         redactor.enclosure_aliases["late-shelf-99"] = "enc-99"
         redactor.token_replacements = redactor._build_token_replacements()
-        self.assertEqual(
-            redactor.redact_object("moved disk into late-shelf-99"),
-            "moved disk into enc-99",
-        )
+        self.assertEqual(redactor.redact_object("moved disk into late-shelf-99"), "moved disk into enc-99")
+
+    def test_dump_model_cached_rejects_stale_id_collision(self) -> None:
+        snap_a, snap_b = build_snapshot(), build_snapshot()
+        snap_b.selected_system_label = "Different Host"
+        cache: dict[int, tuple[Any, dict[str, Any]]] = {id(snap_b): (snap_a, {"stale": True})}
+        dumped = SnapshotExportService._dump_model_cached(snap_b, cache)
+        self.assertEqual(dumped["selected_system_label"], "Different Host")
+        redactor = SnapshotRedactor(snap_a, {}, {}, _precomputed_snapshot_dumps={id(snap_b): (snap_a, {"stale": True})})
+        self.assertEqual(redactor._dump_snapshot(snap_b)["selected_system_label"], "Different Host")
 
     async def test_oversize_redacted_export_redacts_history_once_and_deduplicates_model_dumps(self) -> None:
         snapshot = build_snapshot()
