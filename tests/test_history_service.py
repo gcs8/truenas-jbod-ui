@@ -8617,7 +8617,7 @@ class HistoryCollectorTests(unittest.TestCase):
         )
         self.assertEqual(
             collector._fetch_storage_views.await_args.kwargs,  # type: ignore[attr-defined]
-            {"system_id": "archive-core", "force": True},
+            {"system_id": "archive-core", "force": False},
         )
 
     def test_enumerate_scopes_appends_storage_views_after_enclosure_walk(self) -> None:
@@ -8672,7 +8672,7 @@ class HistoryCollectorTests(unittest.TestCase):
         )
         collector._fetch_storage_views.assert_awaited_once_with(  # type: ignore[attr-defined]
             system_id="archive-core",
-            force=True,
+            force=False,
         )
 
     def test_enumerate_scopes_can_use_cached_inventory_for_lazy_fast_passes(self) -> None:
@@ -10269,34 +10269,48 @@ class HistoryCollectorContractTests(unittest.IsolatedAsyncioTestCase):
                 self.collector._stopping.clear()
                 self.calls.clear()
                 entered, release = threading.Event(), threading.Event()
+                in_flight_lock = threading.Condition()
+                in_flight = 0
                 original = self._source
 
                 def gated(path, params, *args):
-                    failure = None
+                    nonlocal in_flight
+                    with in_flight_lock:
+                        in_flight += 1
                     try:
-                        result = original(path, params, *args)
-                    except HistorySourceError as exc:
-                        failure, result = exc, None
-                    matches = {
-                        "root": path == "/api/inventory" and not params.get("system_id"),
-                        "system": path == "/api/inventory" and params.get("system_id") == "system-a"
-                                  and not params.get("enclosure_id"),
-                        "enclosure": path == "/api/inventory" and params.get("enclosure_id") == "enc-b",
-                        "view": path == "/api/storage-views",
-                        "smart": path.endswith("smart-batch"),
-                        "view-smart": "storage-views" in path and path.endswith("smart-batch"),
-                        "legacy-fallback": "storage-views" in path and path.endswith("smart-batch"),
-                        "legacy-smart": "storage-views" in path and path.endswith("/smart"),
-                    }
-                    if matches[boundary.removesuffix("-error")] and not entered.is_set():
-                        entered.set()
-                        if not release.wait(3):
-                            raise AssertionError("Synthetic request was not released")
-                        if boundary.endswith("-error"):
-                            failure = HistorySourceError.unreachable("Synthetic late failure")
-                    if failure:
-                        raise failure
-                    return result
+                        failure = None
+                        try:
+                            result = original(path, params, *args)
+                        except HistorySourceError as exc:
+                            failure, result = exc, None
+                        matches = {
+                            "root": path == "/api/inventory" and not params.get("system_id"),
+                            "system": path == "/api/inventory" and params.get("system_id") == "system-b"
+                                      and not params.get("enclosure_id"),
+                            "enclosure": path == "/api/inventory" and params.get("enclosure_id") == "enc-b",
+                            "view": path == "/api/storage-views",
+                            "smart": path.endswith("smart-batch"),
+                            "view-smart": "storage-views" in path and path.endswith("smart-batch"),
+                            "legacy-fallback": "storage-views" in path and path.endswith("smart-batch"),
+                            "legacy-smart": "storage-views" in path and path.endswith("/smart"),
+                        }
+                        if matches[boundary.removesuffix("-error")] and not entered.is_set():
+                            entered.set()
+                            if not release.wait(3):
+                                raise AssertionError("Synthetic request was not released")
+                            if boundary.endswith("-error"):
+                                failure = HistorySourceError.unreachable("Synthetic late failure")
+                        if failure:
+                            raise failure
+                        return result
+                    finally:
+                        with in_flight_lock:
+                            in_flight -= 1
+                            in_flight_lock.notify_all()
+
+                def wait_for_single_gated_call() -> bool:
+                    with in_flight_lock:
+                        return in_flight_lock.wait_for(lambda: in_flight == 1, timeout=3)
 
                 with (
                     patch.object(self.collector, "_fetch_json_sync", side_effect=gated),
@@ -10308,13 +10322,14 @@ class HistoryCollectorContractTests(unittest.IsolatedAsyncioTestCase):
                     stopping = None
                     try:
                         self.assertTrue(await asyncio.to_thread(entered.wait, 3))
-                        at_stop = list(self.calls)
-                        before = self.store.counts()
-                        writes_at_stop = (slot_writes.call_count, metric_writes.call_count, retention_writes.call_count)
                         stopping = asyncio.create_task(self.collector.stop())
                         await asyncio.sleep(0)
                         self.assertTrue(self.collector._stopping.is_set())
                         self.assertFalse(stopping.done())
+                        self.assertTrue(await asyncio.to_thread(wait_for_single_gated_call))
+                        at_stop = list(self.calls)
+                        before = self.store.counts()
+                        writes_at_stop = (slot_writes.call_count, metric_writes.call_count, retention_writes.call_count)
                         release.set()
                         with self.assertRaises(HistoryCollectionStopping):
                             await asyncio.wait_for(worker, 3)
