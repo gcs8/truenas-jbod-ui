@@ -175,16 +175,17 @@ Slot13          -       -                         -                    Not Insta
                     {"slot": 10, "descriptor": "Slot 10", "value": "sdcardreader present on /dev/sdb", "status": "OK"},
                     {"slot": 11, "descriptor": "Slot 11", "dev": "/dev/disk/by-id/ata-example-da12", "status": "OK"},
                     {"slot": 12, "descriptor": "Slot 12", "dev": "gptid/aaaa1202-da12-4000-8000-000000000004", "status": "OK"},
+                    {"slot": 13, "descriptor": "Slot 13", "value": "/dev/disk/by-id/ata-example resolves to /dev/sdb", "status": "OK"},
                 ],
             }],
         }]
-        candidates, _meta = parsers.extract_enclosure_slot_candidates(enclosures, None, 13, 0)
+        candidates, _meta = parsers.extract_enclosure_slot_candidates(enclosures, None, 14, 0)
         self.assertEqual(
-            [candidates[slot]["device_hint"] for slot in range(13)],
+            [candidates[slot]["device_hint"] for slot in range(14)],
             [
                 "sda", "sdz", "sdaa", "sdaz", "sdaaaa", "sdaaaa1",
                 None, None, None, None, "sdb",
-                "disk/by-id/ata-example-da12", "gptid/aaaa1202-da12-4000-8000-000000000004",
+                "disk/by-id/ata-example-da12", "gptid/aaaa1202-da12-4000-8000-000000000004", "sdb",
             ],
         )
 
