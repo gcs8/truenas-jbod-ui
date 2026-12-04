@@ -280,6 +280,7 @@ class MprExpanderMissingRateColumnTests(unittest.TestCase):
         header = f"1 {0x5000:016x} 0009 0001 0016 1"
         for bad_row in (
             "     0       0      000a       12     Unk    SAS Target",
+            "     0       0      0010       12     Unk    SAS Target",
             "     0       0      000a       12.012.0 12.0 SAS Target",
             "     0       0      000a       12.0Unk  12.0 SAS Target",
         ):
@@ -288,14 +289,19 @@ class MprExpanderMissingRateColumnTests(unittest.TestCase):
                 self.assertEqual(exp["phys"], [])
                 self.assertIsNone(exp["linked_phys"])
                 self.assertIsNone(exp["device_counts"])
-        # Control: the complete three-rate row parses and marks the table complete.
-        [control] = parse_mpr_expanders(f"{header}\n     0       0      000a       12     3.0    Unk    SAS Target\n")
-        self.assertEqual(control["linked_phys"], 1)
-        self.assertEqual(control["device_counts"], {"SAS Target": 1})
-        self.assertEqual(
-            (control["phys"][0]["speed"], control["phys"][0]["min"], control["phys"][0]["max"]),
-            ("12", "3.0", "Unk"),
-        )
+        # Controls: complete three-rate rows on both hex and decimal handles, plus genuine short row.
+        for handle in ("000a", "0010"):
+            with self.subTest(control_handle=handle):
+                [control] = parse_mpr_expanders(f"{header}\n     0       0      {handle}       12     3.0    Unk    SAS Target\n")
+                self.assertEqual(control["linked_phys"], 1)
+                self.assertEqual(control["device_counts"], {"SAS Target": 1})
+                self.assertEqual(
+                    (control["phys"][0]["speed"], control["phys"][0]["min"], control["phys"][0]["max"]),
+                    ("12", "3.0", "Unk"),
+                )
+        [short_control] = parse_mpr_expanders(f"{header}\n     0                                3.0    12.0   No Device\n")
+        self.assertEqual(short_control["linked_phys"], 0)
+        self.assertEqual(short_control["device_counts"], {"No Device": 1})
 
 
 if __name__ == "__main__":

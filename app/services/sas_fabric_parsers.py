@@ -341,14 +341,15 @@ def _match_mpr_expander_phy_line(line: str) -> dict[str, str | None] | None:
         and speed_end is not None
     ):
         full = _mpr_phy_min_max_and_device(line, _skip_whitespace(line, speed_end))
-        if full is not None:
-            row.update(
-                remote_phy=line[fields_start:remote_end],
-                dev_handle=line[handle_start:handle_end],
-                speed=line[speed_start:speed_end],
-            )
-            row["min"], row["max"], row["device"] = full
-            return row
+        if full is None:
+            return None
+        row.update(
+            remote_phy=line[fields_start:remote_end],
+            dev_handle=line[handle_start:handle_end],
+            speed=line[speed_start:speed_end],
+        )
+        row["min"], row["max"], row["device"] = full
+        return row
 
     short = _mpr_phy_min_max_and_device(line, fields_start)
     if short is None:

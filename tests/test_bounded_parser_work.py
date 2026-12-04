@@ -746,7 +746,7 @@ class LinearGrowthAssertions(unittest.TestCase):
 # The patterns these parsers used before this change, kept as the reference
 # for the exactness tests below.
 _REFERENCE_EXPANDER_PHY_PATTERN = re.compile(
-    r"^\s*(\d+)\s+(?:(\d+)\s+([0-9a-fA-F]{4})\s+([\d.]+|\?\?\?|Unk)\s+)?([\d.]+|\?\?\?|Unk)\s+([\d.]+|\?\?\?|Unk)\s+(.+?)\s*$"
+    r"^\s*(\d+)\s+(?:(\d+)\s+([0-9a-fA-F]{4})\s+([\d.]+|\?\?\?|Unk)\s+|(?!\d+\s+[0-9a-fA-F]{4}\s+(?:[\d.]+|\?\?\?|Unk)\s))([\d.]+|\?\?\?|Unk)\s+([\d.]+|\?\?\?|Unk)\s+(.+?)\s*$"
 )
 _REFERENCE_PCICONF_ATTRIBUTE_PATTERN = re.compile(r"([A-Za-z0-9_]+)=([^\s]+)")
 _REFERENCE_SYSCTL_ATTRIBUTE_PATTERN = re.compile(r"([a-zA-Z_]+)=([^\s]+)")
