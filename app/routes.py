@@ -585,7 +585,13 @@ class _LedLeaseGenerationGate:
                             else "Another locate-light lease generation is active for this bay."
                         )
                         raise self._refusal(detail)
-                    result = await operation()
+                    try:
+                        result = await operation()
+                    except BaseException as exc:
+                        if getattr(exc, "not_dispatched", False) is not True:
+                            target["identified"] = True
+                            target["current_expires"] = None
+                        raise
                     target["identified"] = True
                     target["current_expires"] = None
                     return result
@@ -595,19 +601,21 @@ class _LedLeaseGenerationGate:
                             "This clear does not match the active locate-light lease generation."
                         )
                     result = await operation()
-                    if isinstance(result, dict) and result.get("identify_active") is True:
-                        previous_retry = target["clear_retry"]
-                        if previous_retry is not None and previous_retry != generation_text:
-                            self._retire(target, previous_retry)
+                    previous_retry = target["clear_retry"]
+                    if previous_retry is not None and previous_retry != generation_text:
+                        self._retire(target, previous_retry)
+                    clear_unconfirmed = isinstance(result, dict) and (
+                        ("identify_active" in result and result.get("identify_active") is not False)
+                        or result.get("confirmed") is False
+                        or bool(result.get("partial"))
+                    )
+                    if clear_unconfirmed:
                         if target["current"] == generation_text:
                             target["current"] = None
                             target["identified"] = False
                             target["current_expires"] = None
                         target["clear_retry"] = generation_text
                     else:
-                        previous_retry = target["clear_retry"]
-                        if previous_retry is not None and previous_retry != generation_text:
-                            self._retire(target, previous_retry)
                         self._retire(target, generation_text)
                     return result
                 raise self._refusal(

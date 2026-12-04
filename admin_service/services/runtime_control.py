@@ -305,19 +305,19 @@ class DockerRuntimeService:
                 payload["version_probe_error"] = str(exc)
 
     def _probe_running_version(self, livez_url: str) -> str:
-        request = urllib.request.Request(
-            livez_url,
-            headers=request_id_headers(
-                {
-                    "Accept": "application/json",
-                    "User-Agent": "truenas-jbod-admin/runtime-version-probe",
-                }
-            ),
-        )
         try:
+            request = urllib.request.Request(
+                livez_url,
+                headers=request_id_headers(
+                    {
+                        "Accept": "application/json",
+                        "User-Agent": "truenas-jbod-admin/runtime-version-probe",
+                    }
+                ),
+            )
             with urllib.request.urlopen(request, timeout=self.settings.container_version_probe_timeout_seconds) as response:
                 payload = json.load(response)
-        except OSError as exc:
+        except (OSError, http.client.HTTPException, ValueError) as exc:
             raise DockerRuntimeError(f"Version probe failed for {livez_url}: {exc}.") from exc
         if not isinstance(payload, dict):
             raise DockerRuntimeError(f"Version probe returned an invalid JSON payload for {livez_url}.")

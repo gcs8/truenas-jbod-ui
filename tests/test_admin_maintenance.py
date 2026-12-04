@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import http.client
+import io
+import json
 import os
 import shutil
 import stat
@@ -657,6 +659,87 @@ class DockerControlTimeoutTests(unittest.TestCase):
 
         with self.assertRaisesRegex(DockerRuntimeError, "not mounted"):
             service.running_container_keys(("ui", "history"))
+
+    def test_probe_running_version_normalizes_http_and_json_errors(self) -> None:
+        service = self._service(30)
+        url = "http://enclosure-ui:8000/livez"
+
+        for label, side_effect in (
+            ("bad_status_line", http.client.BadStatusLine("malformed status")),
+            ("incomplete_read", http.client.IncompleteRead(b'{"version":', 4)),
+        ):
+            with self.subTest(case=label):
+                with (
+                    patch(
+                        "admin_service.services.runtime_control.urllib.request.urlopen",
+                        side_effect=side_effect,
+                    ),
+                    self.assertRaises(DockerRuntimeError) as raised,
+                ):
+                    service._probe_running_version(url)
+                self.assertIn("Version probe failed", str(raised.exception))
+                self.assertIs(raised.exception.__cause__, side_effect)
+
+        for label, body, expected_cause in (
+            ("non_json_html", b"<html>502 Bad Gateway</html>", json.JSONDecodeError),
+            ("invalid_utf8", b"\x80\x81", UnicodeDecodeError),
+        ):
+            with self.subTest(case=label):
+                response = MagicMock()
+                response.__enter__.return_value = io.BytesIO(body)
+                with (
+                    patch(
+                        "admin_service.services.runtime_control.urllib.request.urlopen",
+                        return_value=response,
+                    ),
+                    self.assertRaises(DockerRuntimeError) as raised,
+                ):
+                    service._probe_running_version(url)
+                self.assertIn("Version probe failed", str(raised.exception))
+                self.assertIsInstance(raised.exception.__cause__, expected_cause)
+
+        with self.subTest(case="malformed_url"):
+            with self.assertRaises(DockerRuntimeError) as raised:
+                service._probe_running_version("not-a-valid-url")
+            self.assertIn("Version probe failed", str(raised.exception))
+            self.assertIsInstance(raised.exception.__cause__, ValueError)
+
+    def test_status_payload_degrades_cleanly_on_non_json_or_malformed_livez(self) -> None:
+        service = self._service(30)
+        running_ui = [
+            {
+                "Names": [f"/{service.settings.container_ui_name}"],
+                "State": "running",
+                "Status": "Up 5 minutes (healthy)",
+            }
+        ]
+        def make_non_json_response(*_args: Any, **_kwargs: Any) -> MagicMock:
+            response = MagicMock()
+            response.__enter__.return_value = io.BytesIO(b"service starting")
+            return response
+
+        for label, urlopen_kwargs in (
+            ("non_json", {"side_effect": make_non_json_response}),
+            ("http_exception", {"side_effect": http.client.BadStatusLine("bad line")}),
+        ):
+            with self.subTest(case=label):
+                with (
+                    patch("admin_service.services.runtime_control.Path.exists", return_value=True),
+                    patch.object(service, "_request_json", return_value=running_ui),
+                    patch(
+                        "admin_service.services.runtime_control.urllib.request.urlopen",
+                        **urlopen_kwargs,
+                    ),
+                ):
+                    payload = service.status_payload()
+                    keys = service.running_container_keys(("ui",))
+
+                self.assertTrue(payload["available"])
+                self.assertEqual(payload["version_state"], "partial")
+                ui_entry = next(item for item in payload["containers"] if item["key"] == "ui")
+                self.assertIsNone(ui_entry["running_version"])
+                self.assertIn("Version probe failed", ui_entry["version_probe_error"])
+                self.assertEqual(keys, ["ui"])
 
 
 if __name__ == "__main__":
