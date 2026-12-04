@@ -845,7 +845,7 @@ class HistoryDashboardRouteTests(unittest.TestCase):
             MagicMock(),
         )
 
-        with patch("history_service.collector.urllib.request.urlopen", side_effect=TimeoutError("timed out")):
+        with patch("history_service.http_pool.KeepAliveHttpJsonClient._open_fallback", side_effect=TimeoutError("timed out")):
             with self.assertRaises(RuntimeError) as captured:
                 collector._fetch_json_sync(
                     "/api/slots/smart-batch",
@@ -870,7 +870,7 @@ class HistoryDashboardRouteTests(unittest.TestCase):
 
         with (
             request_context("d" * 32),
-            patch("history_service.collector.urllib.request.urlopen", return_value=response) as urlopen,
+            patch("history_service.http_pool.KeepAliveHttpJsonClient._open_fallback", return_value=response) as urlopen,
         ):
             payload = collector._fetch_json_sync("/healthz", {}, "GET", None, {})
 
@@ -10257,7 +10257,7 @@ class HistoryCollectorContractTests(unittest.IsolatedAsyncioTestCase):
             await self.collector._fetch_inventory()
         self.assertEqual(self.calls, [])
         # The executor may pick up an already-admitted request after stop.
-        with patch("history_service.collector.urllib.request.urlopen", return_value=io.BytesIO(b"{}")) as outbound:
+        with patch("history_service.http_pool.KeepAliveHttpJsonClient._open_fallback", return_value=io.BytesIO(b"{}")) as outbound:
             with self.assertRaises(HistoryCollectionStopping):
                 HistoryCollector._fetch_json_sync(self.collector, "/api/inventory", {}, "GET", None, {})
             outbound.assert_not_called()
@@ -10269,34 +10269,48 @@ class HistoryCollectorContractTests(unittest.IsolatedAsyncioTestCase):
                 self.collector._stopping.clear()
                 self.calls.clear()
                 entered, release = threading.Event(), threading.Event()
+                in_flight_lock = threading.Condition()
+                in_flight = 0
                 original = self._source
 
                 def gated(path, params, *args):
-                    failure = None
+                    nonlocal in_flight
+                    with in_flight_lock:
+                        in_flight += 1
                     try:
-                        result = original(path, params, *args)
-                    except HistorySourceError as exc:
-                        failure, result = exc, None
-                    matches = {
-                        "root": path == "/api/inventory" and not params.get("system_id"),
-                        "system": path == "/api/inventory" and params.get("system_id") == "system-a"
-                                  and not params.get("enclosure_id"),
-                        "enclosure": path == "/api/inventory" and params.get("enclosure_id") == "enc-b",
-                        "view": path == "/api/storage-views",
-                        "smart": path.endswith("smart-batch"),
-                        "view-smart": "storage-views" in path and path.endswith("smart-batch"),
-                        "legacy-fallback": "storage-views" in path and path.endswith("smart-batch"),
-                        "legacy-smart": "storage-views" in path and path.endswith("/smart"),
-                    }
-                    if matches[boundary.removesuffix("-error")] and not entered.is_set():
-                        entered.set()
-                        if not release.wait(3):
-                            raise AssertionError("Synthetic request was not released")
-                        if boundary.endswith("-error"):
-                            failure = HistorySourceError.unreachable("Synthetic late failure")
-                    if failure:
-                        raise failure
-                    return result
+                        failure = None
+                        try:
+                            result = original(path, params, *args)
+                        except HistorySourceError as exc:
+                            failure, result = exc, None
+                        matches = {
+                            "root": path == "/api/inventory" and not params.get("system_id"),
+                            "system": path == "/api/inventory" and params.get("system_id") == "system-b"
+                                      and not params.get("enclosure_id"),
+                            "enclosure": path == "/api/inventory" and params.get("enclosure_id") == "enc-b",
+                            "view": path == "/api/storage-views",
+                            "smart": path.endswith("smart-batch"),
+                            "view-smart": "storage-views" in path and path.endswith("smart-batch"),
+                            "legacy-fallback": "storage-views" in path and path.endswith("smart-batch"),
+                            "legacy-smart": "storage-views" in path and path.endswith("/smart"),
+                        }
+                        if matches[boundary.removesuffix("-error")] and not entered.is_set():
+                            entered.set()
+                            if not release.wait(3):
+                                raise AssertionError("Synthetic request was not released")
+                            if boundary.endswith("-error"):
+                                failure = HistorySourceError.unreachable("Synthetic late failure")
+                        if failure:
+                            raise failure
+                        return result
+                    finally:
+                        with in_flight_lock:
+                            in_flight -= 1
+                            in_flight_lock.notify_all()
+
+                def wait_for_single_gated_call() -> bool:
+                    with in_flight_lock:
+                        return in_flight_lock.wait_for(lambda: in_flight == 1, timeout=3)
 
                 with (
                     patch.object(self.collector, "_fetch_json_sync", side_effect=gated),
@@ -10308,13 +10322,14 @@ class HistoryCollectorContractTests(unittest.IsolatedAsyncioTestCase):
                     stopping = None
                     try:
                         self.assertTrue(await asyncio.to_thread(entered.wait, 3))
-                        at_stop = list(self.calls)
-                        before = self.store.counts()
-                        writes_at_stop = (slot_writes.call_count, metric_writes.call_count, retention_writes.call_count)
                         stopping = asyncio.create_task(self.collector.stop())
                         await asyncio.sleep(0)
                         self.assertTrue(self.collector._stopping.is_set())
                         self.assertFalse(stopping.done())
+                        self.assertTrue(await asyncio.to_thread(wait_for_single_gated_call))
+                        at_stop = list(self.calls)
+                        before = self.store.counts()
+                        writes_at_stop = (slot_writes.call_count, metric_writes.call_count, retention_writes.call_count)
                         release.set()
                         with self.assertRaises(HistoryCollectionStopping):
                             await asyncio.wait_for(worker, 3)
@@ -10461,7 +10476,7 @@ class HistoryStartupProgressTests(unittest.IsolatedAsyncioTestCase):
         replies = [self._inventory_refusal(retry_after="5"), io.BytesIO(json.dumps(snapshot).encode()),
                    io.BytesIO(json.dumps(smart).encode())]
         with (
-            patch("urllib.request.urlopen", side_effect=replies) as fetch,
+            patch("history_service.http_pool.KeepAliveHttpJsonClient._open_fallback", side_effect=replies) as fetch,
             patch("history_service.collector.asyncio.sleep", new_callable=AsyncMock) as wait,
         ):
             frame, = await self._background_passes(1)
@@ -10486,7 +10501,7 @@ class HistoryStartupProgressTests(unittest.IsolatedAsyncioTestCase):
                 self.collector = HistoryCollector(self.settings, self.store)
                 replies = [*refusals, AssertionError("unexpected inventory retry")]
                 with (
-                    patch("urllib.request.urlopen", side_effect=replies) as fetch,
+                    patch("history_service.http_pool.KeepAliveHttpJsonClient._open_fallback", side_effect=replies) as fetch,
                     patch("history_service.collector.asyncio.sleep", new_callable=AsyncMock) as wait,
                     self.assertLogs("history_service.collector", level="ERROR"),
                 ):
@@ -10521,7 +10536,7 @@ class HistoryStartupProgressTests(unittest.IsolatedAsyncioTestCase):
             reply = self._source(url.path, params, request.method, request.data, {}, timeout)
             return io.BytesIO(json.dumps(reply).encode())
 
-        with patch("urllib.request.urlopen", side_effect=urlopen):
+        with patch("history_service.http_pool.KeepAliveHttpJsonClient._open_fallback", side_effect=urlopen):
             await self.collector.run_once(force_fast=True, force_slow=True, include_due_intervals=False)
         self.assertEqual(inventory_reads, [None, "system-b"])
         status = self.collector.status()
@@ -10543,7 +10558,7 @@ class HistoryStartupProgressTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(changes=changes):
                 body = io.BytesIO(json.dumps({**failure, **changes}).encode())
                 refusal = urllib.error.HTTPError("/api/inventory", 503, "unavailable", Message(), body)
-                with (patch("urllib.request.urlopen", side_effect=refusal) as fetch,
+                with (patch("history_service.http_pool.KeepAliveHttpJsonClient._open_fallback", side_effect=refusal) as fetch,
                       self.assertRaises(HistorySourceError) as caught):
                     await self.collector._enumerate_scopes(force_inventory=False)
                 self.assertEqual(caught.exception.kind, "source_rejected")
@@ -11250,7 +11265,7 @@ class HistoryCollectorDiagnosticsTests(unittest.TestCase):
         collector = self._collector()
 
         with patch(
-            "history_service.collector.urllib.request.urlopen",
+            "history_service.http_pool.KeepAliveHttpJsonClient._open_fallback",
             side_effect=urllib.error.URLError("Connection refused"),
         ):
             with self.assertRaises(HistorySourceError) as caught:
@@ -11264,7 +11279,7 @@ class HistoryCollectorDiagnosticsTests(unittest.TestCase):
         collector = self._collector()
 
         with patch(
-            "history_service.collector.urllib.request.urlopen",
+            "history_service.http_pool.KeepAliveHttpJsonClient._open_fallback",
             side_effect=TimeoutError(),
         ):
             with self.assertRaises(HistorySourceError) as timed_out:
@@ -11281,7 +11296,7 @@ class HistoryCollectorDiagnosticsTests(unittest.TestCase):
             headers,
             io.BytesIO(b"secret-token=abc"),
         )
-        with patch("history_service.collector.urllib.request.urlopen", side_effect=rejection):
+        with patch("history_service.http_pool.KeepAliveHttpJsonClient._open_fallback", side_effect=rejection):
             with self.assertRaises(HistorySourceError) as rejected:
                 collector._fetch_json_sync("/api/slots", {}, "GET", None, {}, None)
         self.assertIsNone(rejected.exception.retry_after_seconds)

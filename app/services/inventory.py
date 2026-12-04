@@ -2404,6 +2404,14 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                     sequence=observed_source_publication.sequence + 1,
                     sg_cache_generation=observed_source_publication.sg_cache_generation + 1,
                 )
+        elif (
+            required_source_publication is None
+            and force_refresh
+            and not refresh_sources
+            and self._source_bundle is not None
+            and utcnow() < self._source_bundle_until
+        ):
+            required_source_publication = self._source_bundle.publication
         source_publications: list[SourcePublication] = []
         discovery_detail_commits: list[Callable[[Callable[[], bool]], Awaitable[None]]] = []
         discovery_fence: list[int] = []
@@ -2490,7 +2498,26 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         cached = self._cache.get(cache_key)
         cache_until = self._cache_until.get(cache_key, datetime.min.replace(tzinfo=timezone.utc))
         now = utcnow()
+        current_source = self._source_bundle
+        source_bundle_fresh = current_source is not None and now < self._source_bundle_until
+        cached_matches_current_source = (
+            not source_bundle_fresh
+            or self._snapshot_meets_source_requirement(cache_key, current_source.publication)
+        )
         if not force_refresh and cached and now < cache_until:
+            self._touch_snapshot_key(cache_key)
+            add_perf_metadata(snapshot_cache="hit", snapshot_cache_key=cache_key)
+            self._observe_inventory_snapshot_request("hit")
+            return CacheResult(cached, "hit")
+        if (
+            force_refresh
+            and not refresh_sources
+            and cached
+            and now < cache_until
+            and source_bundle_fresh
+            and cached_matches_current_source
+            and self._snapshot_meets_source_requirement(cache_key, required_source_publication)
+        ):
             self._touch_snapshot_key(cache_key)
             add_perf_metadata(snapshot_cache="hit", snapshot_cache_key=cache_key)
             self._observe_inventory_snapshot_request("hit")
@@ -2508,6 +2535,12 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                 cached = self._cache.get(cache_key)
                 cache_until = self._cache_until.get(cache_key, datetime.min.replace(tzinfo=timezone.utc))
                 now = utcnow()
+                current_source = self._source_bundle
+                source_bundle_fresh = current_source is not None and now < self._source_bundle_until
+                cached_matches_current_source = (
+                    not source_bundle_fresh
+                    or self._snapshot_meets_source_requirement(cache_key, current_source.publication)
+                )
                 if (
                     cached is not None
                     and self._snapshot_published_sequence.get(cache_key, -1) != observed_snapshot_publication
@@ -2527,7 +2560,19 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                     and self._snapshot_invalidated_since(cache_key, invalidation_fence)
                 ):
                     raise SnapshotStateBusyError(reason="invalidated")
-                if not force_refresh and cached and now < cache_until:
+                if (
+                    cached
+                    and now < cache_until
+                    and (
+                        not force_refresh
+                        or (
+                            not refresh_sources
+                            and source_bundle_fresh
+                            and cached_matches_current_source
+                            and self._snapshot_meets_source_requirement(cache_key, required_source_publication)
+                        )
+                    )
+                ):
                     self._touch_snapshot_key(cache_key)
                     add_perf_metadata(snapshot_cache="hit-after-wait", snapshot_cache_key=cache_key)
                     self._observe_inventory_snapshot_request("hit-after-wait")
@@ -3737,6 +3782,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         self,
         *,
         force_refresh: bool = False,
+        force_source_refresh: bool | None = None,
         selected_enclosure_id: str | None = None,
         snapshot: InventorySnapshot | None = None,
         require_discovery: bool = False,
@@ -3756,12 +3802,18 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         """
         if cache_only and snapshot is None:
             snapshot = await self.cached_export_snapshot(selected_enclosure_id)
-        active_snapshot = snapshot or await self.get_snapshot(
-            force_refresh=force_refresh,
-            selected_enclosure_id=selected_enclosure_id,
-            allow_stale_cache=not force_refresh,
-            require_discovery=require_discovery,
-        )
+        if snapshot is not None:
+            active_snapshot = snapshot
+        else:
+            active_kwargs: dict[str, Any] = {
+                "force_refresh": force_refresh,
+                "selected_enclosure_id": selected_enclosure_id,
+                "allow_stale_cache": not force_refresh,
+                "require_discovery": require_discovery,
+            }
+            if force_source_refresh is not None:
+                active_kwargs["force_source_refresh"] = force_source_refresh
+            active_snapshot = await self.get_snapshot(**active_kwargs)
         if self.system.truenas.platform == "proxmox":
             return proxmox_inventory.view_runtime(self.system, active_snapshot, include_view_order)
         active_inputs = self._opening_order_inputs_for(active_snapshot)
@@ -3783,7 +3835,8 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         else:
             # Legacy snapshots without an association serialize via the normal provider.
             source_bundle = await self._get_inventory_source_bundle(
-                force_refresh=force_refresh, allow_stale_cache=not force_refresh,
+                force_refresh=force_refresh if force_source_refresh is None else force_source_refresh,
+                allow_stale_cache=not force_refresh,
             )
         inferred_profile_id = active_snapshot.selected_profile.id if active_snapshot.selected_profile else None
         storage_views = resolve_system_storage_views(
@@ -3824,11 +3877,22 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             target_system_id = self._storage_view_target_system_id(storage_view, active_snapshot)
             if target_system_id not in target_snapshots:
                 try:
-                    target_snapshots[target_system_id] = (
-                        await self.cached_export_snapshot(target_system_id) if cache_only
-                        else await self.get_snapshot(force_refresh=force_refresh, selected_enclosure_id=target_system_id,
-                                                     allow_stale_cache=not force_refresh)
-                    )
+                    if cache_only:
+                        target_snapshots[target_system_id] = await self.cached_export_snapshot(target_system_id)
+                    elif force_refresh:
+                        # Reuse the cached source bundle while unexpired within its TTL, or refresh sources if expired.
+                        target_snapshots[target_system_id] = await self.get_snapshot(
+                            force_refresh=True,
+                            selected_enclosure_id=target_system_id,
+                            allow_stale_cache=False,
+                            force_source_refresh=False,
+                        )
+                    else:
+                        target_snapshots[target_system_id] = await self.get_snapshot(
+                            force_refresh=False,
+                            selected_enclosure_id=target_system_id,
+                            allow_stale_cache=True,
+                        )
                 except UnknownEnclosureError:
                     shown_in_main_ui = storage_view.enabled and storage_view.render.show_in_main_ui is not False
                     if not tolerate_hidden_view_targets or shown_in_main_ui:
