@@ -1785,13 +1785,14 @@ class BackupScheduler:
                         f"(limit {MAX_ABANDONED_FETCH_WORKSPACES}). The scheduler log names the reasons; "
                         "remove them from the scheduler state folder."
                     )
+                pending = self._pending_fetch_bytes(root)
                 try:
-                    free = _scratch_free_bytes(self.paths.state_dir)
+                    free = _scratch_free_bytes(self.paths.state_dir, dir_fd=root)
                 except OSError as exc:
                     raise FetchWorkspaceError(
                         "Backup fetch refused: could not check free disk space in scheduler state."
                     ) from exc
-                available = max(0, free - self._pending_fetch_bytes(root))
+                available = max(0, free - pending)
                 needed = required_bytes + KEEPER_SCRATCH_HEADROOM_BYTES
                 if available < needed:
                     raise FetchWorkspaceError(
@@ -2212,9 +2213,14 @@ def _reclaim_fetch_workspace(root: int, name: str, owner: int | None) -> str | N
         os.close(descriptor)
 
 
-def _scratch_free_bytes(path: Path) -> int:
-    """Bytes available to unprivileged writers on the filesystem holding ``path``."""
+def _scratch_free_bytes(path: Path, *, dir_fd: int | None = None) -> int:
+    """Bytes available to unprivileged writers on the filesystem holding ``path`` or ``dir_fd``."""
 
+    if dir_fd is not None:
+        fstatvfs = getattr(os, "fstatvfs", None)
+        if fstatvfs is not None:
+            stats = fstatvfs(dir_fd)
+            return stats.f_bavail * (stats.f_frsize or stats.f_bsize)
     return shutil.disk_usage(path).free
 
 

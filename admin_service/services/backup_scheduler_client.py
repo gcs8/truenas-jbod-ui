@@ -177,6 +177,7 @@ class BackupSchedulerClient:
         destination: BinaryIO,
         *,
         preflight: Callable[[int | None], None] | None = None,
+        before_write: Callable[[int, int], None] | None = None,
         max_bytes: int | None = None,
     ) -> SchedulerResponse:
         """Copy an archive into ``destination``; on HTTP errors return the JSON detail instead."""
@@ -203,8 +204,11 @@ class BackupSchedulerClient:
             if raw_length is not None:
                 stripped_length = raw_length.strip()
                 if stripped_length.isascii() and stripped_length.isdecimal():
-                    expected_length = int(stripped_length)
-                else:
+                    try:
+                        expected_length = int(stripped_length)
+                    except ValueError:
+                        expected_length = None
+                if expected_length is None:
                     return SchedulerResponse(
                         status=502,
                         payload={"detail": "The backup scheduler returned an invalid Content-Length."},
@@ -236,6 +240,8 @@ class BackupSchedulerClient:
                         status=502,
                         payload={"detail": "The downloaded backup did not match its recorded checksum."},
                     )
+                if before_write is not None:
+                    before_write(next_received, len(chunk))
                 # Keep local destination writes outside the scheduler transport
                 # handler so local ENOSPC/I/O failures stay local errors.
                 destination.write(chunk)

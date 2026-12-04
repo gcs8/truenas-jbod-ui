@@ -359,6 +359,138 @@ class FetchWorkspaceReclaimTests(_FetchWorkspaceBase):
             with self.scheduler.materialize(local.artifact_id) as (_record, handle):
                 self.assertEqual(hashlib.sha256(handle.read()).hexdigest(), local.sha256)
 
+    def test_materialize_preflight_samples_reservations_before_free_space_during_concurrent_writes(self) -> None:
+        # Budget fits one copy + headroom, but is 1 byte short of two full copies + headroom.
+        initial_free = 2 * self.remote.size + service.KEEPER_SCRATCH_HEADROOM_BYTES - 1
+        original_open_target = self.scheduler._open_configured_target
+        original_pending = self.scheduler._pending_fetch_bytes
+        entered, allow_write, wrote_done, release = (
+            threading.Event(),
+            threading.Event(),
+            threading.Event(),
+            threading.Event(),
+        )
+        errors: list[BaseException] = []
+
+        @contextlib.contextmanager
+        def staged_open_target(target):
+            with original_open_target(target) as remote:
+                original_get = remote.get
+
+                def staged_get(name, dest, **kwargs):
+                    entered.set()
+                    if not allow_write.wait(5):
+                        raise AssertionError("staged remote.get timed out waiting to write")
+                    result = original_get(name, dest, **kwargs)
+                    wrote_done.set()
+                    if not release.wait(5):
+                        raise AssertionError("staged remote.get timed out waiting for release")
+                    return result
+
+                with mock.patch.object(remote, "get", side_effect=staged_get):
+                    yield remote
+
+        def first_fetch() -> None:
+            try:
+                with mock.patch.object(self.scheduler, "_open_configured_target", side_effect=staged_open_target):
+                    with self.scheduler.materialize(self.remote.artifact_id) as (_record, handle):
+                        handle.read()
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        def active_written_bytes() -> int:
+            total = 0
+            for workspace in self.workspaces():
+                archive = self.state_dir / workspace / service._FETCH_WORKSPACE_FILE
+                if archive.exists():
+                    total += archive.stat().st_size
+            return total
+
+        def trigger_concurrent_write_once() -> None:
+            if not allow_write.is_set():
+                allow_write.set()
+                self.assertTrue(wrote_done.wait(5), "concurrent fetch did not finish writing")
+
+        # Admission for the first fetch sees full initial_free before the second starts.
+        with mock.patch.object(service, "_scratch_free_bytes", return_value=initial_free):
+            worker = threading.Thread(target=first_fetch, daemon=True)
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(5), "first fetch did not reach remote.get")
+                order: list[str] = []
+
+                def observe_pending(root: int) -> int:
+                    order.append("pending")
+                    value = original_pending(root)
+                    trigger_concurrent_write_once()
+                    return value
+
+                def observe_free(path: Path, *, dir_fd: int | None = None) -> int:
+                    order.append("free")
+                    self.assertIsInstance(dir_fd, int)
+                    free = initial_free - active_written_bytes()
+                    trigger_concurrent_write_once()
+                    return free
+
+                with mock.patch.object(
+                    self.scheduler, "_pending_fetch_bytes", side_effect=observe_pending
+                ), mock.patch.object(service, "_scratch_free_bytes", side_effect=observe_free):
+                    with self.assertRaises(service.FetchWorkspaceError), self.scheduler.materialize(
+                        self.remote.artifact_id
+                    ):
+                        self.fail("concurrent in-progress write caused admission overcommit")
+                self.assertEqual(order, ["pending", "free"])
+                self.assertEqual(len(self.workspaces()), 1)
+            finally:
+                allow_write.set()
+                release.set()
+                worker.join(timeout=5)
+        self.assertEqual(errors, [])
+        self.assertEqual(self.workspaces(), [])
+
+    def test_materialize_preflight_queries_free_space_via_pinned_descriptor(self) -> None:
+        state_stat = self.state_dir.stat()
+        seen_fds: list[int] = []
+        real_fstatvfs = os.fstatvfs
+
+        def recording_fstatvfs(fd: int):
+            self.assertIsInstance(fd, int)
+            self.assertTrue(os.path.samestat(os.fstat(fd), state_stat))
+            seen_fds.append(fd)
+            return real_fstatvfs(fd)
+
+        # On POSIX, admission uses os.fstatvfs(root) and never calls shutil.disk_usage(state_dir).
+        with mock.patch.object(service.os, "fstatvfs", side_effect=recording_fstatvfs), mock.patch.object(
+            service.shutil, "disk_usage", side_effect=AssertionError("must not resolve state_dir pathname")
+        ):
+            self.assertEqual(hashlib.sha256(self.fetch()).hexdigest(), self.remote.sha256)
+        self.assertEqual(len(seen_fds), 1)
+
+        # Insufficient fstatvfs capacity refuses via descriptor without pathname fallback.
+        low_stats = mock.Mock(f_bavail=1, f_frsize=4096, f_bsize=4096)
+        with mock.patch.object(service.os, "fstatvfs", return_value=low_stats), mock.patch.object(
+            service.shutil, "disk_usage", side_effect=AssertionError("must not resolve state_dir pathname")
+        ):
+            with self.assertRaises(service.FetchWorkspaceError), self.scheduler.materialize(self.remote.artifact_id):
+                self.fail("insufficient fstatvfs space yielded a copy")
+            self.assertEqual(self.workspaces(), [])
+
+        # An fstatvfs OSError raises FetchWorkspaceError without falling back to pathname lookup.
+        with mock.patch.object(service.os, "fstatvfs", side_effect=OSError("fstatvfs failed")), mock.patch.object(
+            service.shutil, "disk_usage", side_effect=AssertionError("must not fall back to pathname on OSError")
+        ):
+            with self.assertRaises(service.FetchWorkspaceError), self.scheduler.materialize(self.remote.artifact_id):
+                self.fail("fstatvfs failure yielded a copy")
+            self.assertEqual(self.workspaces(), [])
+
+        # Platforms lacking os.fstatvfs fall back cleanly to shutil.disk_usage(path).
+        fake_usage = mock.Mock(free=self.remote.size + service.KEEPER_SCRATCH_HEADROOM_BYTES)
+        with mock.patch.object(service.os, "fstatvfs", None), mock.patch.object(
+            service.shutil, "disk_usage", return_value=fake_usage
+        ) as disk_usage:
+            self.assertEqual(service._scratch_free_bytes(self.state_dir, dir_fd=0), fake_usage.free)
+            disk_usage.assert_called_once_with(self.state_dir)
+
 
 # Another process acting on the state folder. Commands arrive as JSON lines and
 # each is answered with one line, so a test can stop the scheduler at an exact

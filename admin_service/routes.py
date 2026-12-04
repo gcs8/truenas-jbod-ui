@@ -1644,14 +1644,24 @@ def build_router(admin_settings: Any) -> APIRouter:
                     0o600,
                 )
                 with os.fdopen(descriptor, "wb") as handle:
+                    def before_write(total: int, chunk_size: int) -> None:
+                        if total > chunk_size:
+                            handle.flush()
+                        try:
+                            backup_capacity.require_space(workspace, total + chunk_size, body_description)
+                        except ValueError as exc:
+                            raise HTTPException(status_code=507, detail=str(exc)) from exc
+
                     result = client.download_to(
                         artifact_id,
                         handle,
                         preflight=preflight,
+                        before_write=before_write,
                         max_bytes=max_bytes,
                     )
-                    handle.flush()
-                    os.fsync(handle.fileno())
+                    if result.status == 200:
+                        handle.flush()
+                        os.fsync(handle.fileno())
                 if result.status == 200 and declared_length and declared_length[-1] is None:
                     try:
                         backup_capacity.require_space(

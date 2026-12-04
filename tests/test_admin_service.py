@@ -689,6 +689,40 @@ class AdminLifecycleOwnershipTests(unittest.TestCase):
                     self.assertEqual(rejected.exception.status_code, 507)
                     self.assertTrue(all(not path.exists() for path in workspaces))
 
+                    # 3b. Lengthless response hitting low free space mid-stream -> 507 before full write
+                    stream_chunk = 64
+                    # Budget fits chunk 1 (64+64=128) and chunk 2 (128+64=192 <= 256-64), then refuses chunk 3 (192+64=256 > 256-128).
+                    budget = 4 * stream_chunk
+                    written_sizes: list[int] = []
+
+                    def shrinking_disk_usage(folder):
+                        staged = Path(folder) / "bundle.archive"
+                        on_disk = staged.stat().st_size if staged.exists() else 0
+                        written_sizes.append(on_disk)
+                        return SimpleNamespace(total=budget * 2, used=on_disk, free=max(0, budget - on_disk))
+
+                    with patch("admin_service.services.backup_scheduler_client.CHUNK_SIZE", stream_chunk), patch(
+                        "history_service.backup_capacity.shutil.disk_usage", side_effect=shrinking_disk_usage,
+                    ), patch.object(
+                        client, "_connection", return_value=FakeConnection(build_http(archive, length=None))
+                    ):
+                        with self.assertRaises(HTTPException) as rejected:
+                            await inspect_route("a" * 32, make_request())
+                    self.assertEqual(rejected.exception.status_code, 507)
+                    self.assertEqual(written_sizes, [0, stream_chunk, 2 * stream_chunk])
+                    self.assertLess(max(written_sizes), len(archive))
+                    self.assertTrue(all(not path.exists() for path in workspaces))
+
+                    # 3c. Oversized decimal Content-Length -> 502 (not 500 ValueError)
+                    oversized_raw = (
+                        f"HTTP/1.0 200 OK\r\nContent-Length: {'9' * 5000}\r\n\r\n".encode("ascii") + archive
+                    )
+                    with patch.object(client, "_connection", return_value=FakeConnection(oversized_raw)):
+                        with self.assertRaises(HTTPException) as rejected:
+                            await inspect_route("a" * 32, make_request())
+                    self.assertEqual(rejected.exception.status_code, 502)
+                    self.assertTrue(all(not path.exists() for path in workspaces))
+
                     # 4. Local ENOSPC during destination.write -> 507 (NOT 503 scheduler unavailable)
                     class FailingWriter:
                         def __init__(self, exc: OSError) -> None:

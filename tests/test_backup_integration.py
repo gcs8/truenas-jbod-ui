@@ -3434,13 +3434,33 @@ class AdminProxyTests(unittest.TestCase):
         self.assertLessEqual(len(sink.getvalue()), len(archive) - 1)
         self.assertTrue(conn.closed)
 
-        # Invalid Content-Length is rejected upfront without writing bytes.
+        # Invalid and oversized decimal Content-Length values are rejected upfront without writing bytes.
+        for bad_raw in ("-5", "9" * 5000):
+            with self.subTest(bad_length=bad_raw[:16]):
+                sink = io.BytesIO()
+                conn = FakeConnection(raw_response(archive, length=bad_raw))
+                with patch.object(client, "_connection", return_value=conn):
+                    bad_length = client.download_to("abc123", sink)
+                self.assertEqual(bad_length.status, 502)
+                self.assertIn("invalid Content-Length", bad_length.payload["detail"])
+                self.assertEqual(sink.getvalue(), b"")
+                self.assertTrue(conn.closed)
+
+        # before_write runs before each chunk write and aborts cleanly when it raises.
+        seen_chunks: list[tuple[int, int]] = []
         sink = io.BytesIO()
-        conn = FakeConnection(raw_response(archive, length="-5"))
-        with patch.object(client, "_connection", return_value=conn):
-            bad_length = client.download_to("abc123", sink)
-        self.assertEqual(bad_length.status, 502)
-        self.assertEqual(sink.getvalue(), b"")
+        conn = FakeConnection(raw_response(archive, length=None))
+        with patch.object(client_module, "CHUNK_SIZE", 64), patch.object(client, "_connection", return_value=conn):
+            def stop_on_second(total: int, chunk_size: int) -> None:
+                seen_chunks.append((total, chunk_size))
+                if len(seen_chunks) == 2:
+                    raise RuntimeError("mid-stream space guard")
+
+            with self.assertRaisesRegex(RuntimeError, "mid-stream space guard"):
+                client.download_to("abc123", sink, before_write=stop_on_second)
+        self.assertEqual(seen_chunks, [(64, 64), (128, 64)])
+        self.assertEqual(len(sink.getvalue()), 64)
+        self.assertTrue(conn.closed)
 
         # Local ENOSPC during destination.write() must NOT be wrapped as SchedulerUnavailableError.
         class FullSink:
