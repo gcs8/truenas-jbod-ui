@@ -187,6 +187,138 @@ class ImportPublicationBindingTests(refusal._ImportRootCleanup):
             HistoryStore(str(self.live), recover_unreadable_database=False)
         self.assertEqual(startup_counts, [[]])
 
+    def test_admin_import_pre_counter_backup_installs_triggers_and_survives_mutations_and_reimport(self) -> None:
+        from admin_service import route_support
+        from admin_service.services.maintenance import AdminMaintenanceService
+
+        schema = Path(__file__).parent / "fixtures" / "history_released_schemas" / "v0.21.2.sql"
+        source = self.root / "pre-counter-triggers.sqlite3"
+        with closing(sqlite3.connect(source)) as db:
+            db.executescript(schema.read_text(encoding="utf-8"))
+            db.execute(
+                "INSERT INTO metric_samples (observed_at, system_id, enclosure_key, slot, "
+                "slot_label, metric_name, value_integer) VALUES (?, 'system', 'enclosure', 0, 'slot', 'temp', 30)",
+                (self.ORDINARY,),
+            )
+            db.execute(
+                "INSERT INTO slot_events (observed_at, system_id, enclosure_key, slot, "
+                "slot_label, event_type, details_json) VALUES (?, 'system', 'enclosure', 0, 'slot', 'change', '{}')",
+                (self.ORDINARY,),
+            )
+            db.commit()
+        archive = self.root / "pre-counter-triggers.zip"
+        _write_bundle(archive, source.read_bytes(), segmented=False)
+        with patch.object(route_support, "get_history_settings", return_value=self.target.history_settings):
+            self.target.store = route_support.get_history_store.__wrapped__()
+        admin = AdminMaintenanceService(self.target, None, clean_backup_targets=())
+        with patch.object(HistoryStore, "_initialize_schema", side_effect=AssertionError("admin ran schema startup")):
+            admin.import_bundle_from_file(archive)
+
+        with closing(sqlite3.connect(self.live)) as db:
+            triggers = dict(
+                db.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY name").fetchall()
+            )
+            self.assertEqual(
+                set(triggers),
+                {
+                    "count_slot_events_insert",
+                    "count_slot_events_delete",
+                    "count_metric_samples_insert",
+                    "count_metric_samples_delete",
+                },
+            )
+            self.assertFalse(HistoryStore._has_table(db, "metric_rollups"))
+            # Mutate before history startup: triggers must keep history_table_counts exact.
+            db.execute("DELETE FROM metric_samples")
+            db.execute(
+                "INSERT INTO slot_events (observed_at, system_id, enclosure_key, slot, "
+                "slot_label, event_type, details_json) VALUES (?, 'system', 'enclosure', 1, 'slot', 'change', '{}')",
+                (self.ORDINARY,),
+            )
+            db.commit()
+            self.assertEqual(
+                dict(db.execute("SELECT table_name, row_count FROM history_table_counts")),
+                {"slot_events": 2, "metric_samples": 0, "metric_rollups": 0},
+            )
+
+        # Re-exporting and re-importing before history startup must not hit ImportCountError.
+        reexport = self.target.export_bundle_to_file(packaging="zip")
+        self.addCleanup(reexport.cleanup)
+        admin.import_bundle_from_file(reexport.path)
+        with closing(sqlite3.connect(self.live)) as db:
+            self.assertEqual(
+                dict(db.execute("SELECT table_name, row_count FROM history_table_counts")),
+                {"slot_events": 2, "metric_samples": 0, "metric_rollups": 0},
+            )
+
+        # Starting history service finishes schema migration idempotently without recounting,
+        # and trigger SQL matches a fresh database byte-for-byte.
+        fresh = self.root / "fresh-reference.sqlite3"
+        HistoryStore(str(fresh), recover_unreadable_database=False)
+        with closing(sqlite3.connect(fresh)) as db:
+            expected_triggers = dict(
+                db.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY name").fetchall()
+            )
+        real_sync = HistoryStore._synchronize_table_counts
+        startup_counts = []
+
+        def track_sync(db):
+            counted = real_sync(db)
+            startup_counts.append(counted)
+            return counted
+
+        with patch.object(HistoryStore, "_synchronize_table_counts", staticmethod(track_sync)):
+            HistoryStore(str(self.live), recover_unreadable_database=False)
+        self.assertEqual(startup_counts, [[]])
+        with closing(sqlite3.connect(self.live)) as db:
+            self.assertEqual(
+                dict(db.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY name").fetchall()),
+                expected_triggers,
+            )
+
+    def test_admin_import_unseeded_backup_with_missing_triggers_keeps_counts_exact_on_delete(self) -> None:
+        source = refusal._history_database(self.root / "unseeded-no-triggers.sqlite3", [self.ORDINARY] * 2)
+        with closing(sqlite3.connect(source)) as db:
+            db.execute("DELETE FROM history_table_counts")
+            for name, in db.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall():
+                db.execute(f"DROP TRIGGER {name}")
+            db.commit()
+        archive = self.root / "unseeded-no-triggers.zip"
+        _write_bundle(archive, source.read_bytes(), segmented=False)
+        self.target.store = HistoryStore(str(self.live), initialize=False, recover_unreadable_database=False)
+        self.target.import_bundle_from_file(archive)
+
+        summary = self.target.store.delete_system_history("synthetic-system")
+        self.assertEqual(summary["metric_sample_count"], 2)
+        with closing(sqlite3.connect(self.live)) as db:
+            self.assertEqual(
+                dict(db.execute("SELECT table_name, row_count FROM history_table_counts")),
+                {"slot_events": 0, "metric_samples": 0, "metric_rollups": 0},
+            )
+        reexport = self.target.export_bundle_to_file(packaging="zip")
+        self.addCleanup(reexport.cleanup)
+        self.target.import_bundle_from_file(reexport.path)
+
+    def test_initialize_false_open_of_pre_counter_database_does_not_write(self) -> None:
+        schema = Path(__file__).parent / "fixtures" / "history_released_schemas" / "v0.21.2.sql"
+        legacy = self.root / "readonly-pre-counter.sqlite3"
+        with closing(sqlite3.connect(legacy)) as db:
+            db.executescript(schema.read_text(encoding="utf-8"))
+            db.commit()
+        before = legacy.read_bytes()
+        os.chmod(legacy, 0o444)
+        self.addCleanup(os.chmod, legacy, 0o600)
+
+        store = HistoryStore(str(legacy), initialize=False, recover_unreadable_database=False)
+        with store._read_connection() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM metric_samples").fetchone()[0], 0)
+            self.assertFalse(HistoryStore._has_table(db, "history_table_counts"))
+            self.assertEqual(
+                db.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall(),
+                [],
+            )
+        self.assertEqual(legacy.read_bytes(), before)
+
     def test_import_refuses_large_counter_name_without_loading_it(self) -> None:
         source = refusal._history_database(self.root / "large-name.sqlite3", [self.ORDINARY])
         with closing(sqlite3.connect(source)) as db:

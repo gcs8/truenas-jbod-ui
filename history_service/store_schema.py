@@ -21,6 +21,23 @@ from types import ModuleType
 from typing import Any
 
 
+def _ensure_table_count_triggers(store_module: ModuleType, connection: sqlite3.Connection) -> None:
+    """Install count maintenance triggers for every counted table present."""
+
+    for table_name in store_module.HISTORY_COUNTED_TABLES:
+        if not store_module.HistoryStore._has_table(connection, table_name):
+            continue
+        for action, delta in (("insert", "+ 1"), ("delete", "- 1")):
+            connection.execute(
+                f"CREATE TRIGGER IF NOT EXISTS count_{table_name}_{action}\n"
+                f"AFTER {action.upper()} ON {table_name} BEGIN\n"
+                f"    UPDATE history_table_counts\n"
+                f"    SET row_count = row_count {delta}\n"
+                f"    WHERE table_name = '{table_name}';\n"
+                f"END"
+            )
+
+
 def _synchronize_table_counts(store_module: ModuleType, connection: sqlite3.Connection) -> list[str]:
     """Seed a missing counter row from a full count; triggers keep seeded rows exact.
 

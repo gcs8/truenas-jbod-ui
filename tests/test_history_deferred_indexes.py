@@ -1889,6 +1889,7 @@ class HistorySqliteTemporaryDirectoryTests(unittest.TestCase):
 # instance helpers, the store) to the moved code, which looks every store-module
 # name up at call time.
 _MOVED_STATIC_HELPERS = (
+    "_ensure_table_count_triggers",
     "_synchronize_table_counts",
     "_rowid_span",
     "_has_table",

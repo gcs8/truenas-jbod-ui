@@ -2060,6 +2060,10 @@ class HistoryStore:
         connection.executemany("INSERT INTO history_table_counts (table_name, row_count) VALUES (?, ?)", seeds)
 
     @staticmethod
+    def _ensure_table_count_triggers(connection: sqlite3.Connection) -> None:
+        store_schema._ensure_table_count_triggers(_STORE_MODULE, connection)
+
+    @staticmethod
     def _synchronize_table_counts(connection: sqlite3.Connection) -> list[str]:
         return store_schema._synchronize_table_counts(_STORE_MODULE, connection)
 
@@ -2969,10 +2973,11 @@ class HistoryStore:
                 if self._initialize_enabled:
                     self._initialize_schema(migration_lock_held=True, import_seeds=import_seeds)
                 elif import_seeds:
-                    # Admin skips schema startup. Install only the verified counters
-                    # here so the history service won't need to recount on restart.
+                    # Admin skips schema startup. Install the verified counters and
+                    # count triggers so mutations keep them exact before restart.
                     with closing(self._connect(migration_lock_held=True)) as connection, connection:
                         connection.execute(f"CREATE TABLE IF NOT EXISTS history_table_counts {_COUNT_TABLE_COLUMNS}")
+                        self._ensure_table_count_triggers(connection)
                         self._seed_import_counts(connection, import_seeds)
         finally:
             if temp_fd is not None:
