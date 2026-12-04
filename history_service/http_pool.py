@@ -35,7 +35,6 @@ _IDEMPOTENT_RETRY_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
 _CROSS_ORIGIN_STRIP_HEADERS = frozenset({"authorization", "cookie"})
 _BODY_STRIP_HEADERS = frozenset({"content-length", "content-type"})
-_STDLIB_URLOPEN = urllib.request.urlopen
 
 
 class _ResponseTooLargeError(ValueError):
@@ -407,8 +406,9 @@ class KeepAliveHttpJsonClient:
             _close_quietly(evicted)
 
     @staticmethod
-    def _urlopen_patched() -> bool:
-        return urllib.request.urlopen is not _STDLIB_URLOPEN
+    def _open_fallback(request: urllib.request.Request, timeout: int | float) -> Any:
+        opener = urllib.request.build_opener(_NoRedirectHandler())
+        return opener.open(request, timeout=timeout)
 
     def fetch_json(
         self,
@@ -434,7 +434,7 @@ class KeepAliveHttpJsonClient:
             port = parsed.port or (443 if scheme == "https" else (80 if scheme == "http" else 0))
             key = (scheme, host or "", port)
             if (
-                self._urlopen_patched()
+                self._open_fallback is not _DEFAULT_OPEN_FALLBACK
                 or scheme not in {"http", "https"}
                 or not host
                 or parsed.username is not None
@@ -591,11 +591,7 @@ class KeepAliveHttpJsonClient:
             headers=headers,
         )
         try:
-            if cls._urlopen_patched():
-                response_ctx = urllib.request.urlopen(request, timeout=timeout_seconds)
-            else:
-                opener = urllib.request.build_opener(_NoRedirectHandler())
-                response_ctx = opener.open(request, timeout=timeout_seconds)
+            response_ctx = cls._open_fallback(request, timeout=timeout_seconds)
             with response_ctx as response:
                 raw_status = getattr(response, "status", None)
                 if not isinstance(raw_status, int) or isinstance(raw_status, bool):
@@ -660,3 +656,6 @@ class KeepAliveHttpJsonClient:
             ) from exc
         except (OSError, http.client.HTTPException) as exc:
             raise HistorySourceError.unreachable(f"{method} {url} failed: {exc}") from exc
+
+
+_DEFAULT_OPEN_FALLBACK = KeepAliveHttpJsonClient._open_fallback
