@@ -65,7 +65,6 @@ from history_service.system_backup import (
     SEGMENT_FILE_MODE,
     SEVEN_ZIP_SIGNATURE,
     SEVEN_ZIP_CREATE_MIN_BYTES_PER_SECOND,
-    SEVEN_ZIP_MAX_TIMEOUT_SECONDS,
     SEVEN_ZIP_TIMEOUT_SECONDS,
     seven_zip_create_timeout_seconds,
     SLOT_DETAIL_FILE_KEY,
@@ -3819,7 +3818,7 @@ class SystemBackupServiceTests(unittest.TestCase):
             patch("history_service.system_backup.subprocess.Popen", return_value=process),
         ):
             with self.assertRaisesRegex(ValueError, "command output exceeded"):
-                self.backup_service._run_7z_command(["l", "bundle.7z"])
+                self.backup_service._run_7z_command(["l", "bundle.7z"], timeout_seconds=10)
         self.assertTrue(process.killed)
 
     def test_7z_timeout_allows_restore_grade_full_history_archives(self) -> None:
@@ -3842,18 +3841,12 @@ class SystemBackupServiceTests(unittest.TestCase):
         self.assertGreater(seven_zip_create_timeout_seconds(2 * 1024 * 1024 * 1024), SEVEN_ZIP_TIMEOUT_SECONDS)
 
     def test_7z_create_deadline_ceiling_holds(self) -> None:
+        """The ceiling on run time scales with the work, even beyond four hours."""
         floor = SEVEN_ZIP_CREATE_MIN_BYTES_PER_SECOND
-        ceiling_bytes = SEVEN_ZIP_MAX_TIMEOUT_SECONDS * floor
-        self.assertEqual(SEVEN_ZIP_MAX_TIMEOUT_SECONDS, 4 * 60 * 60)
-        self.assertEqual(seven_zip_create_timeout_seconds(ceiling_bytes), SEVEN_ZIP_MAX_TIMEOUT_SECONDS)
-        for input_bytes in (ceiling_bytes + 1, 1024**4):
-            with self.subTest(input_bytes=input_bytes):
-                self.assertEqual(seven_zip_create_timeout_seconds(input_bytes), SEVEN_ZIP_MAX_TIMEOUT_SECONDS)
-        # An input at the old expanded ceiling still gets a scaled deadline.
-        self.assertLess(
-            seven_zip_create_timeout_seconds(LEGACY_EXPANDED_LIMIT),
-            SEVEN_ZIP_MAX_TIMEOUT_SECONDS,
-        )
+        old_ceiling = 4 * 60 * 60
+        for size in (old_ceiling * floor, old_ceiling * floor + 1, 1024**4):
+            with self.subTest(size=size):
+                self.assertEqual(seven_zip_create_timeout_seconds(size), -(-size // floor))
         for invalid in (-1, 1.5, True, None):
             with self.subTest(invalid=invalid):
                 with self.assertRaises(ValueError):
@@ -4247,8 +4240,12 @@ time.sleep(30)
                 patch("history_service.system_backup.SEVEN_ZIP_TIMEOUT_SECONDS", 10),
             ):
                 for command in commands:
+                    # This direct native `t` control knows the real fixture size;
+                    # production verifies payloads through manifest-bound extraction.
+                    size = max(source.stat().st_size, archive.stat().st_size if archive.exists() else 0)
                     result = self.backup_service._run_7z_command(
                         command, cwd=self.temp_dir, passphrase=secret,
+                        timeout_seconds=system_backup_module.seven_zip_timeout_seconds(size),
                     )
                     self.assertEqual(result.returncode, 0, result.stdout)
                     self.assertNotIn(secret, result.stdout)
@@ -4290,7 +4287,7 @@ sys.stdout.flush()
         with patch("history_service.system_backup.SEVEN_ZIP_BINARY", str(fake_7z)):
             result = self.backup_service._run_7z_command(
                 ["l", "bundle.7z"],
-                passphrase=passphrase,
+                passphrase=passphrase, timeout_seconds=10,
             )
 
         self.assertEqual(result.returncode, 0)
@@ -4353,7 +4350,7 @@ sys.stdout.flush()
             with self.assertRaisesRegex(ValueError, "line breaks"):
                 self.backup_service._run_7z_command(
                     ["l", "bundle.7z"],
-                    passphrase="synthetic\nsecret",
+                    passphrase="synthetic\nsecret", timeout_seconds=10,
                 )
 
         popen.assert_not_called()

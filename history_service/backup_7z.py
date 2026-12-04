@@ -77,11 +77,10 @@ def _build_7z_archive_to_path(
         )
         backup_module.logger.info(
             "Portable 7z create deadline: input_bytes=%d deadline_seconds=%d "
-            "floor_bytes_per_second=%d ceiling_seconds=%d",
+            "floor_bytes_per_second=%d",
             input_bytes,
             timeout_seconds,
             backup_module.SEVEN_ZIP_CREATE_MIN_BYTES_PER_SECOND,
-            backup_module.SEVEN_ZIP_MAX_TIMEOUT_SECONDS,
         )
         result = self._run_7z_command(
             command,
@@ -126,6 +125,7 @@ def _read_7z_archive(
         list_result = self._run_7z_command(
             list_command,
             passphrase=prompt_passphrase,
+            timeout_seconds=backup_module.seven_zip_timeout_seconds(archive_size),
         )
         self._raise_for_7z_failure(
             list_result,
@@ -167,6 +167,10 @@ def _read_7z_archive(
         if int(manifest_entry["Size"]) > backup_module.MAX_MANIFEST_BYTES:
             raise ValueError("Backup bundle manifest exceeds its size limit.")
 
+        # A manifest-only extraction can still decode a whole solid block. Base
+        # both extraction budgets on the ratio-checked listing, not the selector.
+        expanded_size = expanded_payload + int(manifest_entry["Size"])
+        extract_timeout = backup_module.seven_zip_timeout_seconds(max(archive_size, expanded_size))
         backup_module.backup_capacity.require_space(extract_dir, int(manifest_entry["Size"]), "Restore")
         manifest_extract_command = [
             "x",
@@ -181,6 +185,7 @@ def _read_7z_archive(
         manifest_extract_result = self._run_7z_command(
             manifest_extract_command,
             passphrase=prompt_passphrase,
+            timeout_seconds=extract_timeout,
         )
         self._raise_for_7z_failure(
             manifest_extract_result,
@@ -207,7 +212,7 @@ def _read_7z_archive(
         if any(self._is_7z_directory_entry(entry) and entry["Path"] not in directories for entry in listed_entries):
             raise ValueError("Backup bundle archive contains a directory not required by its manifest.")
 
-        backup_module.backup_capacity.require_space(extract_dir, expanded_payload + int(manifest_entry["Size"]), "Restore")
+        backup_module.backup_capacity.require_space(extract_dir, expanded_size, "Restore")
         extract_command = [
             "x",
             str(archive_path),
@@ -220,6 +225,7 @@ def _read_7z_archive(
         extract_result = self._run_7z_command(
             extract_command,
             passphrase=prompt_passphrase,
+            timeout_seconds=extract_timeout,
         )
         self._raise_for_7z_failure(
             extract_result,
@@ -476,9 +482,8 @@ def _run_7z_command(
     *,
     cwd: Path | None = None,
     passphrase: str | None = None,
-    timeout_seconds: float | None = None,
+    timeout_seconds: float,
 ) -> subprocess.CompletedProcess[str]:
-    timeout = backup_module.SEVEN_ZIP_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
     try:
         command = [backup_module.SEVEN_ZIP_BINARY, *args]
         if passphrase is not None:
@@ -486,7 +491,7 @@ def _run_7z_command(
                 command,
                 cwd=cwd,
                 passphrase=passphrase,
-                timeout_seconds=timeout,
+                timeout_seconds=timeout_seconds,
             )
         process = subprocess.Popen(
             command,
@@ -532,7 +537,7 @@ def _run_7z_command(
         stdout_thread.start()
         stderr_thread.start()
         try:
-            returncode = process.wait(timeout=timeout)
+            returncode = process.wait(timeout=timeout_seconds)
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait()

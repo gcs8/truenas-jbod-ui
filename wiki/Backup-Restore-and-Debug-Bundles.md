@@ -71,7 +71,8 @@ first, then restore.`
 
 A hot-only deployment exports backup schema 1. A deployment with `HISTORY_SEGMENT_CATALOG_PATH` exports schema 2. Schema 2 includes the hot database, every immutable segment, and the complete catalog generation. Restore validates every member and stages the hot database and segment directory as one rollback-capable transaction. The target must configure `HISTORY_SEGMENT_CATALOG_PATH` before restoring schema 2.
 
-Each immutable segment is limited to 1.5 GiB. Allow temporary-disk and archive space for the hot database plus every active segment. 7z uses normal compression with one worker thread. Each 7z verify, list, or extract operation has a 10-minute limit. The create step allows 10 minutes or one second per 512 KiB of staged input, whichever is longer, up to 4 hours.
+The segment writer seals files up to 1.5 GiB each; file-backed FULL restore does not impose that ceiling on an existing segment. Allow temporary-disk and archive space for the hot database plus every active segment.
+Free-space checks are best-effort: another process can use the same disk space after a check succeeds.
 
 The base Compose file keeps large temporary workspaces on disk-backed scratch
 inside an existing state mount. `TMPDIR` points history work at `/app/history`,
@@ -335,15 +336,7 @@ and records, for each phase, `address_space_inherited_bytes` and the
 finish). The older field `per_process_address_space_limit_bytes` is kept and
 equals the budget, not the limit.
 
-`7z` spends most of a full backup compressing on one core, so its create step
-gets 10 minutes or one second per 512 KiB of staged input, whichever is longer,
-up to 4 hours (about 7 GiB). The 512 KiB/s floor sits below the single-core
-rates measured on synthetic history (about 3.6 MiB/s for mixed text and
-0.95 MiB/s for mostly random data). The export log and the
-`truenas_jbod_ui_backup_7z_deadline_seconds` metric show the deadline used.
-Verify, list and extract steps still stop after 10 minutes. That is why
-`tar.zst` is the default. Choose `7z` if you may need to
-restore on an older app version or open the file with 7-Zip.
+Each 7z step gets at least 10 minutes, or one second per 512 KiB of work, whichever is longer. Creation uses the staged input size; listing uses the packed archive size. Verification and restore extract members with a budget based on the larger of the packed size and the validated total expanded size. Even reading just the manifest may require decoding an entire solid block. There is no four-hour cutoff. The export log and `truenas_jbod_ui_backup_7z_deadline_seconds` metric report the create budget.
 
 The `tar.zst` file checks every 1 MiB chunk before using it, so a wrong
 passphrase, a damaged or truncated file, or reordered data is refused before

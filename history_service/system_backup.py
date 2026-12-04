@@ -310,15 +310,10 @@ ENCRYPTED_BACKUP_SCRYPT_N = 2**15
 ENCRYPTED_BACKUP_SCRYPT_R = 8
 ENCRYPTED_BACKUP_SCRYPT_P = 1
 SEVEN_ZIP_TIMEOUT_SECONDS = 600
-# The portable 7z FULL writer stays single-threaded LZMA2 (-mx=5 -mmt=1), so its
-# create step scales with the staged input. Its deadline is the base above or the
-# input divided by a conservative measured throughput floor, whichever is longer,
-# never above the hard ceiling. A synthetic history-schema SQLite file compressed
-# at about 3.7 MiB/s (mixed text) and 0.95 MiB/s (mostly random) on one 2.3 GHz
-# Xeon core; the floor sits below both for slower or busier hosts. Below about
-# 300 MiB of input the deadline stays 600 s. List, test and extract keep 600 s.
+# Single-threaded LZMA2 creation measured 0.95–3.7 MiB/s on synthetic history
+# on a 2.3 GHz Xeon. Use the same conservative floor for reading and writing;
+# small operations get the 600 s minimum, not a fixed maximum for large ones.
 SEVEN_ZIP_CREATE_MIN_BYTES_PER_SECOND = 512 * 1024
-SEVEN_ZIP_MAX_TIMEOUT_SECONDS = 4 * 60 * 60
 SEVEN_ZIP_BINARY = "7z"
 MAX_BACKUP_ARCHIVE_BYTES = 256 * 1024 * 1024
 # Debug bundles may materialize scrubbed content; keep their old allocation budgets.
@@ -2435,13 +2430,17 @@ class _PreadView:
         return data
 
 
-def seven_zip_create_timeout_seconds(input_bytes: int) -> int:
-    """Deadline for one portable 7z create step over ``input_bytes`` of staged input."""
+def seven_zip_timeout_seconds(input_bytes: int) -> int:
+    """Time budget for one 7z operation on a known number of bytes."""
 
     if type(input_bytes) is not int or input_bytes < 0:
         raise ValueError("Portable 7z input size must be a non-negative byte count.")
     scaled = -(-input_bytes // SEVEN_ZIP_CREATE_MIN_BYTES_PER_SECOND)
-    return min(max(SEVEN_ZIP_TIMEOUT_SECONDS, scaled), SEVEN_ZIP_MAX_TIMEOUT_SECONDS)
+    return max(SEVEN_ZIP_TIMEOUT_SECONDS, scaled)
+
+
+# Existing callers of the create policy use the same size-based budget.
+seven_zip_create_timeout_seconds = seven_zip_timeout_seconds
 
 
 class SystemBackupService:
@@ -5532,6 +5531,7 @@ class SystemBackupService:
             list_result = self._run_7z_command(
                 command,
                 passphrase=prompt_passphrase,
+                timeout_seconds=seven_zip_timeout_seconds(archive_size),
             )
             self._raise_for_7z_failure(
                 list_result,
@@ -7061,7 +7061,7 @@ class SystemBackupService:
         *,
         cwd: Path | None = None,
         passphrase: str | None = None,
-        timeout_seconds: float | None = None,
+        timeout_seconds: float,
     ) -> subprocess.CompletedProcess[str]:
         return backup_7z._run_7z_command(
             _SYSTEM_BACKUP_MODULE,
