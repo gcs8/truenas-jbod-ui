@@ -540,7 +540,7 @@ class AdminLifecycleOwnershipTests(unittest.TestCase):
                 runtime, backup, service, receipts = self._fixture(directory)
                 handles, workspaces = [], []
                 outcome = "ok"
-                def download(artifact_id, handle):
+                def download(artifact_id, handle, **_kwargs):
                     handles.append(handle)
                     # The production handle is fd-backed; the acquisition prefix
                     # is private and this test redirects only that workspace.
@@ -599,6 +599,165 @@ class AdminLifecycleOwnershipTests(unittest.TestCase):
                     self.assertEqual(backup.operations, [("import", [])])
         asyncio.run(exercise())
 
+    def test_catalog_restore_enforces_size_limit_space_preflight_and_local_enospc(self):
+        import errno as errno_module
+        import http.client
+        import io
+        from admin_service.services.backup_scheduler_client import BackupSchedulerClient
+
+        archive = b"synthetic-catalog-archive-" * 32
+        digest = hashlib.sha256(archive).hexdigest()
+
+        class FakeSocket:
+            def __init__(self, raw: bytes) -> None:
+                self.raw = raw
+
+            def makefile(self, *_args, **_kwargs):
+                return io.BytesIO(self.raw)
+
+        class FakeConnection:
+            def __init__(self, raw: bytes) -> None:
+                self.raw = raw
+
+            def request(self, *_args, **_kwargs) -> None:
+                return None
+
+            def getresponse(self):
+                response = http.client.HTTPResponse(FakeSocket(self.raw))
+                response.begin()
+                return response
+
+            def close(self) -> None:
+                return None
+
+        def build_http(body: bytes, *, length: int | None) -> bytes:
+            lines = [
+                "HTTP/1.0 200 OK",
+                'Content-Disposition: attachment; filename="full.archive"',
+                f"X-Backup-Sha256: {digest}",
+            ]
+            if length is not None:
+                lines.append(f"Content-Length: {length}")
+            return ("\r\n".join(lines) + "\r\n\r\n").encode("ascii") + body
+
+        async def exercise():
+            with tempfile.TemporaryDirectory() as directory:
+                runtime, backup, service, receipts = self._fixture(directory)
+                workspaces: list[Path] = []
+                original_mkdtemp = tempfile.mkdtemp
+
+                def make_workspace(*args, **kwargs):
+                    if kwargs.get("prefix") == "truenas-jbod-ui-admin-catalog-":
+                        path = original_mkdtemp(dir=directory, prefix="catalog-")
+                        workspaces.append(Path(path))
+                        return path
+                    return original_mkdtemp(*args, **kwargs)
+
+                client = BackupSchedulerClient("/nonexistent/scheduler.sock")
+                inspect_route = self._endpoint("/api/admin/backups/{artifact_id}/restore/inspect")
+
+                with self._patches(runtime, backup, service, receipts), patch(
+                    "admin_service.routes.get_backup_scheduler_client", return_value=client,
+                ), patch("admin_service.routes.tempfile.mkdtemp", side_effect=make_workspace):
+                    # 1. Content-Length > BACKUP_MAX_BYTES -> 413
+                    with patch.dict(os.environ, {"BACKUP_MAX_BYTES": str(len(archive) - 1)}), patch.object(
+                        client, "_connection", return_value=FakeConnection(build_http(archive, length=len(archive)))
+                    ):
+                        with self.assertRaises(HTTPException) as rejected:
+                            await inspect_route("a" * 32, make_request())
+                    self.assertEqual(rejected.exception.status_code, 413)
+                    self.assertIn("BACKUP_MAX_BYTES", rejected.exception.detail)
+                    self.assertTrue(all(not path.exists() for path in workspaces))
+
+                    # 2. Missing Content-Length exceeding BACKUP_MAX_BYTES while streaming -> 413
+                    with patch.dict(os.environ, {"BACKUP_MAX_BYTES": str(len(archive) - 1)}), patch.object(
+                        client, "_connection", return_value=FakeConnection(build_http(archive, length=None))
+                    ):
+                        with self.assertRaises(HTTPException) as rejected:
+                            await inspect_route("a" * 32, make_request())
+                    self.assertEqual(rejected.exception.status_code, 413)
+                    self.assertIn("BACKUP_MAX_BYTES", rejected.exception.detail)
+                    self.assertTrue(all(not path.exists() for path in workspaces))
+
+                    # 3. Insufficient free space for 2 * Content-Length -> 507
+                    usage = SimpleNamespace(total=len(archive) * 4, used=len(archive) * 3, free=len(archive) * 2 - 1)
+                    with patch("history_service.backup_capacity.shutil.disk_usage", return_value=usage), patch.object(
+                        client, "_connection", return_value=FakeConnection(build_http(archive, length=len(archive)))
+                    ):
+                        with self.assertRaises(HTTPException) as rejected:
+                            await inspect_route("a" * 32, make_request())
+                    self.assertEqual(rejected.exception.status_code, 507)
+                    self.assertTrue(all(not path.exists() for path in workspaces))
+
+                    # 4. Local ENOSPC during destination.write -> 507 (NOT 503 scheduler unavailable)
+                    class FailingWriter:
+                        def __init__(self, exc: OSError) -> None:
+                            self._exc = exc
+
+                        def __enter__(self):
+                            return self
+
+                        def __exit__(self, *_args):
+                            return False
+
+                        def write(self, _chunk: bytes) -> int:
+                            raise self._exc
+
+                        def flush(self) -> None:
+                            return None
+
+                        def fileno(self) -> int:
+                            return 0
+
+                    def open_failing_writer(exc: OSError):
+                        def _fdopen(fd, *_args, **_kwargs):
+                            os.close(fd)
+                            return FailingWriter(exc)
+
+                        return _fdopen
+
+                    with patch.object(
+                        client, "_connection", return_value=FakeConnection(build_http(archive, length=len(archive)))
+                    ), patch("admin_service.routes.os.fdopen", side_effect=open_failing_writer(OSError(errno_module.ENOSPC, "No space left on device"))):
+                        with self.assertRaises(HTTPException) as rejected:
+                            await inspect_route("a" * 32, make_request())
+                    self.assertEqual(rejected.exception.status_code, 507)
+                    self.assertNotIn("scheduler service is not available", rejected.exception.detail)
+                    self.assertTrue(all(not path.exists() for path in workspaces))
+
+                    # 5. Platform-absence simulation (EDQUOT removed): ENOSPC stays 507,
+                    # unrelated EACCES/EIO/errno-less OSError stay 500 (not 507, not 503).
+                    with patch.dict(vars(errno_module)):
+                        if hasattr(errno_module, "EDQUOT"):
+                            delattr(errno_module, "EDQUOT")
+                        for exc, expected_status in (
+                            (OSError(errno_module.ENOSPC, "No space left on device"), 507),
+                            (OSError(errno_module.EACCES, "Permission denied"), 500),
+                            (OSError(errno_module.EIO, "Input/output error"), 500),
+                            (OSError("untyped local storage failure"), 500),
+                        ):
+                            with patch.object(
+                                client, "_connection", return_value=FakeConnection(build_http(archive, length=len(archive)))
+                            ), patch("admin_service.routes.os.fdopen", side_effect=open_failing_writer(exc)):
+                                with self.assertRaises(HTTPException) as rejected:
+                                    await inspect_route("a" * 32, make_request())
+                            self.assertEqual(rejected.exception.status_code, expected_status)
+                            self.assertNotIn("scheduler service is not available", rejected.exception.detail)
+                            self.assertTrue(all(not path.exists() for path in workspaces))
+
+                    # 6. EDQUOT (when defined on this platform) maps to 507.
+                    quota_errno = getattr(errno_module, "EDQUOT", None)
+                    if quota_errno is not None:
+                        with patch.object(
+                            client, "_connection", return_value=FakeConnection(build_http(archive, length=len(archive)))
+                        ), patch("admin_service.routes.os.fdopen", side_effect=open_failing_writer(OSError(quota_errno, "Disk quota exceeded"))):
+                            with self.assertRaises(HTTPException) as rejected:
+                                await inspect_route("a" * 32, make_request())
+                        self.assertEqual(rejected.exception.status_code, 507)
+                        self.assertTrue(all(not path.exists() for path in workspaces))
+
+        asyncio.run(exercise())
+
     def test_catalog_restore_cancellation_drains_acquisition_before_cleanup(self):
         import os
         from admin_service.services.backup_scheduler_client import SchedulerUnavailableError
@@ -624,7 +783,7 @@ class AdminLifecycleOwnershipTests(unittest.TestCase):
                             if not release.wait(5):
                                 raise AssertionError("catalog open release timed out")
                     return original_open(path, flags, *args, **kwargs)
-                def download(artifact_id, handle):
+                def download(artifact_id, handle, **_kwargs):
                     handles.append(handle)
                     try:
                         if phase == "download":

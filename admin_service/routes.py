@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import secrets
@@ -121,6 +122,12 @@ from app.services.quantastor_api import QuantastorRESTClient
 from app.services.ssh_key_manager import SSHKeyManager  # noqa: F401  (kept importable here)
 from app.services.system_setup import _CONFIG_WRITE_LOCK, SystemSetupService
 from app.services.tls_context import host_uses_tls  # noqa: F401  (kept importable here)
+from history_service import backup_capacity
+
+
+def _is_storage_capacity_error(exc: OSError) -> bool:
+    quota_errno = getattr(errno, "EDQUOT", None)
+    return exc.errno == errno.ENOSPC or (quota_errno is not None and exc.errno == quota_errno)
 
 
 # History-summary scans allowed to hold worker threads at once, so a slow scan
@@ -1594,9 +1601,41 @@ def build_router(admin_settings: Any) -> APIRouter:
 
     def catalog_archive_source(artifact_id: str) -> Any:
         async def source(_request: Request, body_description: str) -> Path:
+            try:
+                max_bytes = backup_capacity.operator_limit()
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            too_large_detail = (
+                f"{body_description} exceeds the configured BACKUP_MAX_BYTES of {max_bytes}."
+                if max_bytes is not None
+                else f"{body_description} request body is too large."
+            )
             client = get_backup_scheduler_client()
-            workspace = Path(tempfile.mkdtemp(prefix="truenas-jbod-ui-admin-catalog-"))
+            try:
+                workspace = Path(tempfile.mkdtemp(prefix="truenas-jbod-ui-admin-catalog-"))
+            except OSError as exc:
+                if _is_storage_capacity_error(exc):
+                    raise HTTPException(
+                        status_code=507,
+                        detail=f"{body_description} failed: insufficient free disk space or quota in temporary storage.",
+                    ) from exc
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"{body_description} could not create temporary backup storage.",
+                ) from exc
             archive_path = workspace / "bundle.archive"
+            declared_length: list[int | None] = []
+
+            def preflight(content_length: int | None) -> None:
+                declared_length.append(content_length)
+                if content_length is None:
+                    return
+                if max_bytes is not None and content_length > max_bytes:
+                    raise HTTPException(status_code=413, detail=too_large_detail)
+                try:
+                    backup_capacity.require_space(workspace, 2 * content_length, body_description)
+                except ValueError as exc:
+                    raise HTTPException(status_code=507, detail=str(exc)) from exc
 
             def fetch() -> Any:
                 descriptor = os.open(
@@ -1605,9 +1644,21 @@ def build_router(admin_settings: Any) -> APIRouter:
                     0o600,
                 )
                 with os.fdopen(descriptor, "wb") as handle:
-                    result = client.download_to(artifact_id, handle)
+                    result = client.download_to(
+                        artifact_id,
+                        handle,
+                        preflight=preflight,
+                        max_bytes=max_bytes,
+                    )
                     handle.flush()
                     os.fsync(handle.fileno())
+                if result.status == 200 and declared_length and declared_length[-1] is None:
+                    try:
+                        backup_capacity.require_space(
+                            workspace, archive_path.stat().st_size, body_description
+                        )
+                    except ValueError as exc:
+                        raise HTTPException(status_code=507, detail=str(exc)) from exc
                 return result
 
             try:
@@ -1616,6 +1667,18 @@ def build_router(admin_settings: Any) -> APIRouter:
                 archive_path.unlink(missing_ok=True)
                 workspace.rmdir()
                 raise HTTPException(status_code=503, detail=scheduler_unavailable_detail) from None
+            except OSError as exc:
+                archive_path.unlink(missing_ok=True)
+                workspace.rmdir()
+                if _is_storage_capacity_error(exc):
+                    raise HTTPException(
+                        status_code=507,
+                        detail=f"{body_description} failed: insufficient free disk space or quota in temporary storage.",
+                    ) from exc
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"{body_description} could not write the temporary backup copy.",
+                ) from exc
             except BaseException:
                 archive_path.unlink(missing_ok=True)
                 workspace.rmdir()
@@ -1623,9 +1686,11 @@ def build_router(admin_settings: Any) -> APIRouter:
             if result.status != 200:
                 archive_path.unlink(missing_ok=True)
                 workspace.rmdir()
+                if result.status == 413:
+                    raise HTTPException(status_code=413, detail=too_large_detail)
                 detail = result.payload.get("detail") if isinstance(result.payload, dict) else None
                 raise HTTPException(
-                    status_code=result.status if result.status in (404, 409, 502, 503) else 502,
+                    status_code=result.status if result.status in (404, 409, 413, 502, 503) else 502,
                     detail=str(detail or f"{body_description} could not read the backup."),
                 )
             return archive_path

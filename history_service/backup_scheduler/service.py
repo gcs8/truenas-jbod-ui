@@ -255,6 +255,7 @@ class BackupScheduler:
         self._state_lock = threading.RLock()
         self._running: dict[str, str] | None = None
         self._plans: dict[str, _PlanEntry] = {}
+        self._active_fetch_reservations: dict[str, int] = {}
         self._status: dict[str, Any] = {"classes": {}, "targets": {}}
         paths.local_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         paths.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1699,7 +1700,7 @@ class BackupScheduler:
         target = self.policy.target(record.location)
         if target is None:
             raise ArtifactNotFoundError("The target holding this copy is no longer configured.")
-        workspace = self._new_fetch_workspace()
+        workspace = self._new_fetch_workspace(required_bytes=record.size)
         try:
             destination = DescriptorDownloadDestination(
                 workspace.descriptor,
@@ -1725,11 +1726,34 @@ class BackupScheduler:
                 # A later fetch reclaims the directory once this lock is gone (#1290).
                 logger.error("Backup fetch workspace could not be removed (%s).", type(exc).__name__)
             finally:
+                reservations = getattr(self, "_active_fetch_reservations", None)
+                if reservations is not None:
+                    lock = getattr(self, "_state_lock", None)
+                    with lock if lock is not None else contextlib.nullcontext():
+                        reservations.pop(workspace.name, None)
                 os.close(workspace.descriptor)
                 os.close(workspace.root)
 
-    def _new_fetch_workspace(self) -> _FetchWorkspace:
-        """Reclaim abandoned fetch workspaces, then make and lock a new one (#1290).
+    def _pending_fetch_bytes(self, root: int) -> int:
+        """Unwritten bytes still expected by concurrent remote fetches in ``root``."""
+
+        reservations = getattr(self, "_active_fetch_reservations", None)
+        if not reservations:
+            return 0
+        lock = getattr(self, "_state_lock", None)
+        with lock if lock is not None else contextlib.nullcontext():
+            active = list(reservations.items())
+        reserved = 0
+        for name, expected_size in active:
+            try:
+                written = os.stat(f"{name}/{_FETCH_WORKSPACE_FILE}", dir_fd=root, follow_symlinks=False).st_size
+            except OSError:
+                written = 0
+            reserved += max(0, expected_size - written)
+        return reserved
+
+    def _new_fetch_workspace(self, *, required_bytes: int = 0) -> _FetchWorkspace:
+        """Reclaim abandoned fetch workspaces, check free space, then make and lock a new one (#1290).
 
         The state folder is opened once and everything below happens relative
         to that descriptor, under the state-folder file lock. The returned
@@ -1738,7 +1762,10 @@ class BackupScheduler:
         the process, which is how a later scan tells a live fetch from
         abandoned work. Refuses with ``FetchWorkspaceLimitError``, before any
         copy is made, while ``MAX_ABANDONED_FETCH_WORKSPACES`` or more
-        abandoned directories could not be reclaimed.
+        abandoned directories could not be reclaimed, and with
+        ``FetchWorkspaceError`` when the state filesystem lacks room for the
+        copy plus ``KEEPER_SCRATCH_HEADROOM_BYTES`` after accounting for active
+        fetches.
         """
 
         root = _open_state_folder(self.paths.state_dir)
@@ -1758,7 +1785,25 @@ class BackupScheduler:
                         f"(limit {MAX_ABANDONED_FETCH_WORKSPACES}). The scheduler log names the reasons; "
                         "remove them from the scheduler state folder."
                     )
+                try:
+                    free = _scratch_free_bytes(self.paths.state_dir)
+                except OSError as exc:
+                    raise FetchWorkspaceError(
+                        "Backup fetch refused: could not check free disk space in scheduler state."
+                    ) from exc
+                available = max(0, free - self._pending_fetch_bytes(root))
+                needed = required_bytes + KEEPER_SCRATCH_HEADROOM_BYTES
+                if available < needed:
+                    raise FetchWorkspaceError(
+                        f"Backup fetch refused: scheduler state needs {needed} bytes free "
+                        f"({required_bytes} bytes plus scratch headroom); {available} bytes is available."
+                    )
                 name, held = _make_fetch_workspace(root)
+                reservations = getattr(self, "_active_fetch_reservations", None)
+                if reservations is not None:
+                    lock = getattr(self, "_state_lock", None)
+                    with lock if lock is not None else contextlib.nullcontext():
+                        reservations[name] = required_bytes
         except BaseException:
             os.close(root)
             raise
