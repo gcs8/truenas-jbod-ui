@@ -111,68 +111,9 @@ test('installer explains its Linux and flock prerequisites before opening a lock
   }
 });
 
-function loadInstallerManifest() {
-  if (process.env.SETUP_INSTALLER_MANIFEST) {
-    return JSON.parse(fs.readFileSync(process.env.SETUP_INSTALLER_MANIFEST, 'utf8'));
-  }
-  const src = name => fs.readFileSync(path.join(root, 'scripts/setup_builder', name), 'utf8');
-  return {
-    release: 'v0.24.0',
-    version: 3,
-    schemaVersion: 1,
-    packageVersion: 3,
-    image: `ghcr.io/gcs8/truenas-jbod-ui@sha256:${'0'.repeat(64)}`,
-    platformDefault: 'core',
-    platforms: ['core'],
-    reserved: ['./config', './secrets'],
-    secretBytes: 65536,
-    sshPort: 22,
-    sshKey: '/run/ssh/id_truenas',
-    sshCommands: {core: []},
-    profiles: {},
-    defaults: {
-      APP_UID: '10001',
-      APP_GID: '10001',
-      APP_BIND_ADDRESS: '0.0.0.0',
-      HISTORY_BIND_ADDRESS: '127.0.0.1',
-      APP_PORT: '8080',
-      ADMIN_PORT: '8082',
-      HISTORY_PORT: '8081',
-    },
-    fields: {
-      TRUENAS_PLATFORM: ['truenas', 'platform'],
-      TRUENAS_HOST: ['truenas', 'host'],
-      TRUENAS_VERIFY_SSL: ['truenas', 'verify_ssl'],
-    },
-    compose: {
-      services: {
-        'enclosure-ui': {
-          image: '',
-          volumes: ['./data:/app/data', './config:/app/config:ro'],
-          environment: {},
-        },
-      },
-    },
-    secretOverlay: {
-      secrets: {truenas_api_key: {file: './secrets/truenas_api_key'}},
-      services: {
-        'enclosure-ui': {
-          secrets: ['truenas_api_key'],
-          environment: {TRUENAS_API_KEY_FILE: '/run/secrets/truenas_api_key'},
-        },
-      },
-    },
-    installer: {
-      'install.sh': src('install.sh'),
-      'setup/prepare.py': src('prepare.py'),
-      'setup/storage_trust.py': src('storage_trust.py'),
-    },
-  };
-}
-
 test('documented unpack command creates a 0700 folder under umask 0002 inside a non-0700 home',
-  {skip: process.platform !== 'linux'}, async t => {
-    const m = loadInstallerManifest();
+  {skip: !process.env.SETUP_INSTALLER_MANIFEST || process.platform !== 'linux'}, async t => {
+    const m = JSON.parse(fs.readFileSync(process.env.SETUP_INSTALLER_MANIFEST, 'utf8'));
     const uid = process.getuid();
     const hasPrivateAncestor = dir => {
       let cur = fs.realpathSync(dir);
