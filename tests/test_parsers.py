@@ -172,13 +172,14 @@ Slot13          -       -                         -                    Not Insta
                     {"slot": 7, "descriptor": "Slot 07", "value": "SDCARD present", "status": "OK"},
                     {"slot": 8, "descriptor": "Slot 08", "value": "sdcard present", "status": "OK"},
                     {"slot": 9, "descriptor": "Slot 09", "value": "sdram present", "status": "OK"},
+                    {"slot": 10, "descriptor": "Slot 10", "value": "sdcardreader present on /dev/sdb", "status": "OK"},
                 ],
             }],
         }]
-        candidates, _meta = parsers.extract_enclosure_slot_candidates(enclosures, None, 10, 0)
+        candidates, _meta = parsers.extract_enclosure_slot_candidates(enclosures, None, 11, 0)
         self.assertEqual(
-            [candidates[slot]["device_hint"] for slot in range(10)],
-            ["sda", "sdz", "sdaa", "sdaz", "sdaaaa", "sdaaaa1", None, None, None, None],
+            [candidates[slot]["device_hint"] for slot in range(11)],
+            ["sda", "sdz", "sdaa", "sdaz", "sdaaaa", "sdaaaa1", None, None, None, None, "sdb"],
         )
 
     def test_glabel_takes_the_provider_from_its_column_not_from_the_label_hex(self) -> None:

@@ -3335,11 +3335,12 @@ def extract_enclosure_slot_candidates(
                 value = candidate.get(key)
                 if not isinstance(value, str):
                     continue
-                if (
-                    (key in ("dev", "device") and DEVICE_NAME_REGEX.fullmatch(value.strip()))
-                    or DEVICE_REGEX.search(value)
-                ):
+                if key in ("dev", "device") and DEVICE_NAME_REGEX.fullmatch(value.strip()):
                     device_hint = normalize_device_name(value)
+                    break
+                matched = DEVICE_REGEX.search(value)
+                if matched:
+                    device_hint = normalize_device_name(matched.group(0))
                     break
 
             scored[slot] = (
