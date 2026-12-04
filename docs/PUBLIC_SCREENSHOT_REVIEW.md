@@ -1,18 +1,20 @@
 # Public screenshot exact-byte review
 
-[Tooling qualification](https://github.com/gcs8/truenas-jbod-ui/actions/runs/46800217458) and the [release recapture](https://github.com/gcs8/truenas-jbod-ui/actions/runs/46812626417) each captured both images twice with byte-identical results. The recapture checked out `6676fd832ff3205b50da3de5674e6324f08fd415` and used the pinned Playwright `v1.65.1-jammy` container, `file://`, UTC, a 1920 × 1080 viewport, and reduced motion. The font probes reported Liberation Sans and WenQuanYi Zen Hei Mono. Both downloaded pairs matched the candidate PNGs and the checked-in PNG copies; `sha256sums.txt` verified. The HTML now records a source revision on `main`; the captured PNG bytes did not change.
+The [pinned tooling qualification](https://github.com/gcs8/truenas-jbod-ui/actions/runs/46800217458) and the [release recapture](https://github.com/gcs8/truenas-jbod-ui/actions/runs/47251201079) each captured both images twice with byte-identical results. The recapture checked out `3b29baa56b1039b4fb5bdd1af7dff7f602330c62` and used the pinned Playwright 1.65.1 Linux image, `file://`, UTC, a 1920 × 1080 viewport, and reduced motion. The browser reported Liberation Sans and WenQuanYi Zen Hei Mono. The downloaded PNGs matched their recorded SHA-256 sums and both capture runs.
 
-Source revision: `c1f369e668dfa4c3c2326707e96760abdb6d3516`
+Source revision: `c504dda82ea919ffa8bbdf3b69158cc896c971c3`
 
-Source artifact SHA-256: `304982faf68af91fa582cb20a946397b798091bfb8573e3bdd090fb4e9dd6a07`
+Source artifact SHA-256: `b7f2dc9afbb7115f344b20c4a15f6e7cae2c32f91554c238b622a03d305de502`
 
 | Image | Dimensions | Bytes | SHA-256 | Pixel review |
 |---|---:|---:|---|---|
-| `public-demo-overview.png` | 1920 × 3403 | 1014503 | `19e020b7e7074824573f2aecc416b79264181b69554aeb6bd70a73d7884a4dd1` | PASS |
-| `public-demo-history.png` | 1920 × 3438 | 879270 | `209d75e390e3f651bbae2ff0bbb4f6ecc8c3f9b3c7009803179fd2d206d17e4c` | PASS |
+| `public-demo-overview.png` | 1920 × 3722 | 1124590 | `6b1363522c72be190b3129dcafea9f68e4ca074623d09fff99cf1c28497d90ce` | PASS |
+| `public-demo-history.png` | 1920 × 3779 | 980043 | `ecd5d382595eeb959dddbf99313f294d8b2ba788d127b385047fe3fa5c954aad` | PASS |
 
-The image review examined both complete PNGs and native-resolution regions of the header, enclosure, selected bay, Connections, and History. Both show version `0.24.0`, an offline saved copy, and explicitly synthetic data. Slot 57 is selected and healthy in the map and details. The overview shows its saved connection trace; History shows five samples over seven days, temperature and read/write charts, and an empty Recent Events panel. The locate light is marked unavailable. The review found no visible private host, path, address, credential or real serial, and no unintended clipping or overlap. Compact bay and trace labels use ellipses; the timestamp and some sidebar labels wrap. The images do not establish button behavior.
+Both PNGs show v0.24.1, an offline saved copy, and synthetic identifiers and telemetry. Slot 57 is selected consistently in the bay map, details, and history. The overview keeps controller, active/passive path, and bay membership evidence, and reports both expander and SES/MPR enclosure layers as **Not read** instead of drawing unverified routes. The History image shows five samples over seven days, temperature and read/write charts, and no recent events. The locate light is unavailable.
+
+The maintainer approved both exact images on December 3, 2026, at about 9:55 PM ET. Native review found no visible private identifier or credential. The compact inventory mini-map can clip the rightmost bay digits; the main map shows the complete labels. Bay and trace labels also use ellipses. The screenshots do not establish interactive behavior.
 
 Final pixel verdict: `PASS`
 
-Agent vision review applies to these exact bytes only. Recapture resets the manifest to `PENDING` and requires a new review.
+Review applies to these exact bytes only. Recapture resets the manifest to `PENDING` and requires a new review.
