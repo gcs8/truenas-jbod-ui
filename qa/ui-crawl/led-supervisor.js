@@ -32,15 +32,47 @@ const { Worker, isMainThread, parentPort, workerData } = require("node:worker_th
 
 const DEFAULT_INTERVAL_MS = 250;
 const DEFAULT_GRACE_MS = 3000;
+const DEFAULT_RECHECK_MS = 5000;
 
 // ------------------------------------------------------------- main thread
 
-async function startLedSupervisor({ ledger, intervalMs = DEFAULT_INTERVAL_MS, graceMs = DEFAULT_GRACE_MS, verifyMs = 45_000, clearingTimeoutMs = Math.max(2000, verifyMs + graceMs), onLost = () => {} }) {
-  const { monoNow } = require("./ledger");
+async function startLedSupervisor({
+  ledger,
+  intervalMs = DEFAULT_INTERVAL_MS,
+  graceMs = DEFAULT_GRACE_MS,
+  verifyMs = 45_000,
+  requestMs = null,
+  recheckMs = DEFAULT_RECHECK_MS,
+  clearingTimeoutMs = null,
+  clearingMaxSpanMs = null,
+  recheckStaleMs = null,
+  onLost = () => {},
+}) {
+  const { monoNow, clearOperationBudgetMs, DEFAULT_CLEAR_REQUEST_MS, DEFAULT_CLEAR_ATTEMPTS } = require("./ledger");
+  const effectiveRequestMs = Number.isFinite(requestMs) && requestMs > 0 ? requestMs : DEFAULT_CLEAR_REQUEST_MS;
+  const effectiveClearingTimeoutMs = Number.isFinite(clearingTimeoutMs) && clearingTimeoutMs > 0
+    ? clearingTimeoutMs
+    : Math.max(2000, effectiveRequestMs + verifyMs + graceMs);
+  const effectiveClearingMaxSpanMs = Number.isFinite(clearingMaxSpanMs) && clearingMaxSpanMs > 0
+    ? clearingMaxSpanMs
+    : Math.max(effectiveClearingTimeoutMs, clearOperationBudgetMs({ attempts: DEFAULT_CLEAR_ATTEMPTS, verifyMs, requestMs: effectiveRequestMs }) + graceMs);
+  const effectiveRecheckStaleMs = Number.isFinite(recheckStaleMs) && recheckStaleMs > 0
+    ? recheckStaleMs
+    : Math.max(intervalMs * 4, recheckMs * 2 + graceMs);
   // Slot 0: the worker's last tick (monotonic ms). Read synchronously by arm().
   const ticks = new Float64Array(new SharedArrayBuffer(8));
   const worker = new Worker(__filename, {
-    workerData: { file: ledger.file, ownerPid: process.pid, intervalMs, graceMs, verifyMs, clearingTimeoutMs, ticks: ticks.buffer },
+    workerData: {
+      file: ledger.file,
+      ownerPid: process.pid,
+      intervalMs,
+      graceMs,
+      verifyMs,
+      clearingTimeoutMs: effectiveClearingTimeoutMs,
+      clearingMaxSpanMs: effectiveClearingMaxSpanMs,
+      recheckStaleMs: effectiveRecheckStaleMs,
+      ticks: ticks.buffer,
+    },
   });
   worker.unref();
   const events = [];
@@ -89,13 +121,19 @@ function watchdogClearedFor(entry) {
   return true;
 }
 
-function watchdogClearingActive(entry, { mono, wall, maxAgeMs, currentBootId } = {}) {
+function watchdogClearingActive(entry, { mono, wall, maxAgeMs, maxSpanMs = null, currentBootId } = {}) {
   if (!entry || !(maxAgeMs > 0)) return false;
   if (entry.watchdogClearingRequestId && entry.requestId && entry.watchdogClearingRequestId !== entry.requestId) return false;
   if (Number.isFinite(entry.watchdogClearingMono)) {
     if ((entry.watchdogClearingBootId ?? entry.bootId ?? null) !== currentBootId) return false;
     const monoAge = mono - entry.watchdogClearingMono;
-    return monoAge >= 0 && monoAge < maxAgeMs;
+    if (!(monoAge >= 0 && monoAge < maxAgeMs)) return false;
+    if (Number.isFinite(entry.watchdogClearingStartedMono)) {
+      const span = mono - entry.watchdogClearingStartedMono;
+      if (span < 0) return false;
+      if (maxSpanMs > 0 && span >= maxSpanMs) return false;
+    }
+    return true;
   }
   if (!entry.watchdogClearingAt) return false;
   const wallAt = Date.parse(entry.watchdogClearingAt);
@@ -104,11 +142,37 @@ function watchdogClearingActive(entry, { mono, wall, maxAgeMs, currentBootId } =
   return wallAge >= 0 && wallAge < maxAgeMs;
 }
 
+function watchdogRecheckFresh(entry, { mono, wall, maxAgeMs, currentBootId } = {}) {
+  if (!watchdogClearedFor(entry) || !(maxAgeMs > 0)) return false;
+  if (entry.watchdogRecheckedRequestId && entry.requestId && entry.watchdogRecheckedRequestId !== entry.requestId) return false;
+  const stampMono = Number.isFinite(entry.watchdogRecheckedMono) ? entry.watchdogRecheckedMono : entry.watchdogClearedMono;
+  if (Number.isFinite(stampMono)) {
+    const stampBootId = entry.watchdogRecheckedBootId ?? entry.watchdogClearedBootId ?? entry.bootId ?? null;
+    if (stampBootId !== currentBootId) return false;
+    const monoAge = mono - stampMono;
+    return monoAge >= 0 && monoAge < maxAgeMs;
+  }
+  const stampWall = Date.parse(entry.watchdogRecheckedAt || entry.watchdogClearedAt);
+  if (!Number.isFinite(stampWall)) return false;
+  const wallAge = wall - stampWall;
+  return wallAge >= 0 && wallAge < maxAgeMs;
+}
+
+function leaseOverrunEligible(entry, { mono, wall, graceMs = DEFAULT_GRACE_MS, currentBootId } = {}) {
+  const { leaseExpired, leaseCapMs, bootId } = require("./ledger");
+  const activeBootId = currentBootId === undefined ? bootId() : currentBootId;
+  if (!leaseExpired(entry, { mono, wall, currentBootId: activeBootId })) return false;
+  if ((entry.bootId ?? null) !== activeBootId || !Number.isFinite(entry.armedMono)) return true;
+  const monoAge = mono - entry.armedMono;
+  if (monoAge < 0) return true;
+  return monoAge >= leaseCapMs(entry) + graceMs;
+}
+
 // ------------------------------------------------------------ worker thread
 
 async function supervise() {
-  const { LedLedger, clearAndVerify, readIdentify, leaseExpired, leaseCapMs, monoNow, bootId, keyOf, targetOf } = require(path.join(__dirname, "ledger"));
-  const { file, ownerPid, intervalMs, graceMs, verifyMs, clearingTimeoutMs } = workerData;
+  const { LedLedger, clearAndVerify, readIdentify, monoNow, bootId, keyOf, targetOf } = require(path.join(__dirname, "ledger"));
+  const { file, ownerPid, intervalMs, graceMs, verifyMs, clearingTimeoutMs, clearingMaxSpanMs, recheckStaleMs } = workerData;
   const ticks = new Float64Array(workerData.ticks);
   const ledger = new LedLedger(file);
   const verifyOptions = { verifyMs, pollMs: Math.min(3000, Math.max(100, Math.floor(verifyMs / 10))), attempts: 3 };
@@ -161,11 +225,30 @@ async function supervise() {
       const wall = Date.now();
       const currentBootId = bootId();
       for (const entry of entries) {
-        if (watchdogClearedFor(entry) || watchdogClearingActive(entry, { mono, wall, maxAgeMs: clearingTimeoutMs, currentBootId })) continue;
-        // The watchdog had the cap plus a grace period to clear it.
-        if (!leaseExpired(entry, { mono, wall }) || (Number.isFinite(entry.armedMono) && mono - entry.armedMono < leaseCapMs(entry) + graceMs)) continue;
+        if (watchdogClearingActive(entry, { mono, wall, maxAgeMs: clearingTimeoutMs, maxSpanMs: clearingMaxSpanMs, currentBootId })) continue;
         const key = keyOf(entry);
         const last = sameGeneration(cleared.get(key), entry);
+        if (watchdogClearedFor(entry)) {
+          if (watchdogRecheckFresh(entry, { mono, wall, maxAgeMs: recheckStaleMs, currentBootId })) continue;
+          // The watchdog cleared the lease once, but its post-clear re-check
+          // progress is stale: run periodic late-IDENTIFY readback from here.
+          if (last && last.verified && mono - last.at < Math.max(500, intervalMs * 4)) continue;
+          const read = await readIdentify(entry, { requestMs: verifyOptions.verifyMs });
+          if (read.off !== true) {
+            const result = await clear(entry, "lease-overrun-again");
+            parentPort.postMessage({
+              type: "lease-overrun-again",
+              detail: "an expired identify lease came back on after the watchdog stopped re-checking it; this crawler cleared it again",
+              results: [result],
+            });
+          } else {
+            cleared.set(key, { requestId: entry.requestId, pending: entry.pending, at: monoNow(), verified: true });
+          }
+          continue;
+        }
+        // The watchdog had the cap plus a grace period to clear it (or the
+        // lease belongs to a prior boot and is immediately eligible).
+        if (!leaseOverrunEligible(entry, { mono, wall, graceMs, currentBootId })) continue;
         if (!last || !last.verified) {
           const result = await clear(entry, "lease-overrun");
           parentPort.postMessage({ type: "lease-overrun", detail: "an identify lease outlived its cap with the watchdog alive; this crawler cleared it and fails", results: [result] });
@@ -193,4 +276,7 @@ if (!isMainThread && workerData && workerData.ticks) {
   });
 }
 
-module.exports = { startLedSupervisor, DEFAULT_INTERVAL_MS, DEFAULT_GRACE_MS, watchdogClearingActive, watchdogClearedFor };
+module.exports = {
+  startLedSupervisor, DEFAULT_INTERVAL_MS, DEFAULT_GRACE_MS, DEFAULT_RECHECK_MS,
+  watchdogClearingActive, watchdogClearedFor, watchdogRecheckFresh, leaseOverrunEligible,
+};

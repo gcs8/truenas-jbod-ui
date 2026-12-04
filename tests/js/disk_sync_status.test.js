@@ -682,3 +682,94 @@ test("runDiskInventorySync refuses to start when writeBlockedByPolicy returns tr
   assert.equal(h.requests.length, 0);
   assert.equal(h.state.diskInventorySync.inFlight, false);
 });
+
+test("delayed GET poll 401 from an older session stops polling without signing out the newly authenticated session", async () => {
+  let rejectPoll;
+  const pendingPoll = new Promise((_resolve, reject) => { rejectPoll = reject; });
+  const rejections = [];
+  const h = harness([
+    { state: "RUNNING", job_id: 23, message: "Job 23 is running." },
+    pendingPoll,
+    { state: "RUNNING", job_id: 23, message: "Must never be polled after stale 401." },
+  ]);
+  h.state.writeAuthRequestToken = 1;
+  h.state.writeAuthorization = "Basic old-session";
+  h.state.writePolicy = { enabled: true, mode: "basic", reason: "" };
+  h.context.handleWriteRejection = (error) => {
+    rejections.push(error);
+    if (error?.status === 401) {
+      h.state.writeAuthorization = null;
+      h.state.writePolicy = { enabled: false, mode: "basic", reason: error.message };
+      return true;
+    }
+    return false;
+  };
+  // Use async fetchJson so pendingPoll resolves/rejects when we trigger it.
+  h.context.fetchJson = async (url, options) => {
+    h.requests.push({ url, options });
+    if (h.requests.length === 1) return { state: "RUNNING", job_id: 23, message: "Job 23 is running." };
+    if (h.requests.length === 2) return pendingPoll;
+    assert.fail("status polling must stop after delayed 401");
+  };
+
+  const runPromise = h.context.run("full", "system-a");
+  // Wait for POST + first GET poll to be issued under token 1.
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(h.requests.length, 2);
+  assert.equal(h.requests[1].options.method, "GET");
+
+  // User signs out and signs into a new session before the old GET poll's 401 returns.
+  h.state.writeAuthRequestToken = 3;
+  h.state.writeAuthorization = "Basic new-session";
+  h.state.writePolicy = { enabled: true, mode: "basic", reason: "" };
+
+  rejectPoll(Object.assign(new Error("Sign in to make changes."), { status: 401 }));
+  await runPromise;
+
+  assert.equal(rejections.length, 0, "stale 401 must not trigger global handleWriteRejection sign-out");
+  assert.equal(h.state.writeAuthorization, "Basic new-session", "new session credentials remain intact");
+  assert.equal(h.state.writePolicy.enabled, true, "new session write policy remains enabled");
+  assert.equal(h.requests.length, 2, "rejected poll observation must stop immediately");
+  assert.equal(h.state.diskInventorySync.observations.size, 0, "rejected observation must clean up");
+  assert.equal(h.state.diskInventorySync.statuses.at(-1).finished, true, "rejected observation is marked finished");
+});
+
+test("delayed POST start 401 from an older session finishes without signing out the newly authenticated session", async () => {
+  let rejectStart;
+  const pendingStart = new Promise((_resolve, reject) => { rejectStart = reject; });
+  const rejections = [];
+  const h = harness([]);
+  h.state.writeAuthRequestToken = 2;
+  h.state.writeAuthorization = "Basic old-session";
+  h.state.writePolicy = { enabled: true, mode: "basic", reason: "" };
+  h.context.handleWriteRejection = (error) => {
+    rejections.push(error);
+    if (error?.status === 401) {
+      h.state.writeAuthorization = null;
+      h.state.writePolicy = { enabled: false, mode: "basic", reason: error.message };
+      return true;
+    }
+    return false;
+  };
+  h.context.fetchJson = async (url, options) => {
+    h.requests.push({ url, options });
+    return pendingStart;
+  };
+
+  const runPromise = h.context.run("full", "system-a");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(h.requests.length, 1);
+
+  // User signs out and signs back in while the older POST is still in flight.
+  h.state.writeAuthRequestToken = 4;
+  h.state.writeAuthorization = "Basic new-session";
+  h.state.writePolicy = { enabled: true, mode: "basic", reason: "" };
+
+  rejectStart(Object.assign(new Error("Main UI authentication required."), { status: 401 }));
+  await runPromise;
+
+  assert.equal(rejections.length, 0, "stale POST 401 must not sign out the newer session");
+  assert.equal(h.state.writeAuthorization, "Basic new-session");
+  assert.equal(h.state.writePolicy.enabled, true);
+  assert.equal(h.state.diskInventorySync.inFlight, false);
+});

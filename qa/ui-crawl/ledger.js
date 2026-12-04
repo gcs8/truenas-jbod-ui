@@ -58,6 +58,20 @@ const MAX_LEASE_MS = 120_000;
 const MIN_LEASE_MS = 500;
 // A watchdog whose heartbeat is older than this is not watching.
 const HEARTBEAT_STALE_MS = 5000;
+const DEFAULT_CLEAR_REQUEST_MS = 60_000;
+const DEFAULT_CLEAR_ATTEMPTS = 3;
+
+function clearOperationBudgetMs({ attempts = DEFAULT_CLEAR_ATTEMPTS, verifyMs = 45_000, pollMs = 3000, requestMs = DEFAULT_CLEAR_REQUEST_MS } = {}) {
+  const tries = Math.max(1, Number(attempts) || DEFAULT_CLEAR_ATTEMPTS);
+  const req = Math.max(100, Number(requestMs) || DEFAULT_CLEAR_REQUEST_MS);
+  const verify = Math.max(0, Number(verifyMs) || 0);
+  const poll = Math.max(50, Number(pollMs) || 3000);
+  let backoff = 0;
+  for (let attempt = 1; attempt < tries; attempt += 1) backoff += Math.min(poll, 2000) * attempt;
+  // Worst case: every attempt uses requestMs + retry backoff, then verifyMs
+  // plus one final readIdentify that started just before the verify deadline.
+  return Math.max(2000, tries * req + backoff + verify + req);
+}
 
 // Milliseconds on CLOCK_MONOTONIC (process.hrtime): the same clock in every
 // process on this host, never stepped by NTP or an operator, and comparable
@@ -108,8 +122,8 @@ function leaseCapMs(entry) {
 // Has this lease run out? Judged on the monotonic clock; the wall clock can
 // only end it early (a forward step clears sooner, which is safe). Without a
 // monotonic stamp from this boot there is nothing trustworthy: expired.
-function leaseExpired(entry, { mono = monoNow(), wall = Date.now() } = {}) {
-  if (!entry || !Number.isFinite(entry.armedMono) || (entry.bootId ?? null) !== bootId()) return true;
+function leaseExpired(entry, { mono = monoNow(), wall = Date.now(), currentBootId = bootId() } = {}) {
+  if (!entry || !Number.isFinite(entry.armedMono) || (entry.bootId ?? null) !== currentBootId) return true;
   const cap = leaseCapMs(entry);
   const age = mono - entry.armedMono;
   if (age < 0 || age >= cap) return true;
@@ -351,7 +365,7 @@ function scopeQuery(entry) {
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // Read the bay's identify state once: { off: bool } or { error }.
-async function readIdentify(entry, { fetchImpl = fetch, requestMs = 60_000 } = {}) {
+async function readIdentify(entry, { fetchImpl = fetch, requestMs = DEFAULT_CLEAR_REQUEST_MS } = {}) {
   try {
     const response = await fetchImpl(`${entry.origin}/api/inventory${scopeQuery(entry)}`, {
       headers: { Accept: "application/json" }, signal: AbortSignal.timeout(requestMs),
@@ -368,7 +382,7 @@ async function readIdentify(entry, { fetchImpl = fetch, requestMs = 60_000 } = {
 }
 
 // Turn one armed light off out of band and verify it reads back off.
-async function clearAndVerify(entry, { fetchImpl = fetch, attempts = 3, verifyMs = 45_000, pollMs = 3000, requestMs = 60_000 } = {}) {
+async function clearAndVerify(entry, { fetchImpl = fetch, attempts = DEFAULT_CLEAR_ATTEMPTS, verifyMs = 45_000, pollMs = 3000, requestMs = DEFAULT_CLEAR_REQUEST_MS } = {}) {
   const result = { target: { path: entry.path, system_id: entry.system_id, enclosure_id: entry.enclosure_id }, slot: entry.slot, cleared: false, verified: false, detail: null };
   for (let attempt = 1; attempt <= attempts && !result.cleared; attempt += 1) {
     try {
@@ -439,6 +453,6 @@ async function sweepLedger(ledger, options = {}) {
 
 module.exports = {
   LedLedger, armedEntry, clearAndVerify, readIdentify, sweepLedger, pidAlive, targetOf, writeDurable, fsyncDir,
-  monoNow, bootId, leaseExpired, leaseCapMs, heartbeatFresh, keyOf, acknowledged,
-  DEFAULT_LEASE_MS, MAX_LEASE_MS, MIN_LEASE_MS, HEARTBEAT_STALE_MS,
+  monoNow, bootId, leaseExpired, leaseCapMs, heartbeatFresh, keyOf, acknowledged, clearOperationBudgetMs,
+  DEFAULT_LEASE_MS, MAX_LEASE_MS, MIN_LEASE_MS, HEARTBEAT_STALE_MS, DEFAULT_CLEAR_REQUEST_MS, DEFAULT_CLEAR_ATTEMPTS,
 };

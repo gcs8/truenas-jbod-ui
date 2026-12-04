@@ -36,10 +36,13 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
-const { LedLedger, clearAndVerify, readIdentify, pidAlive, targetOf, writeDurable, monoNow, bootId, leaseExpired, keyOf, acknowledged } = require("./ledger");
+const {
+  LedLedger, clearAndVerify, readIdentify, pidAlive, targetOf, writeDurable, monoNow, bootId, leaseExpired, keyOf, acknowledged,
+  clearOperationBudgetMs, DEFAULT_CLEAR_REQUEST_MS, DEFAULT_CLEAR_ATTEMPTS,
+} = require("./ledger");
 
 function parseArgs(argv) {
-  const args = { pollMs: 1000, settleMs: 15_000, recheckMs: 5000, verifyMs: 45_000, maxLifeMs: 30 * 60_000 };
+  const args = { pollMs: 1000, settleMs: 15_000, recheckMs: 5000, verifyMs: 45_000, requestMs: DEFAULT_CLEAR_REQUEST_MS, maxLifeMs: 30 * 60_000 };
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i];
     const next = () => argv[++i];
@@ -50,6 +53,7 @@ function parseArgs(argv) {
     else if (flag === "--settle-ms") args.settleMs = Number(next());
     else if (flag === "--recheck-ms") args.recheckMs = Number(next());
     else if (flag === "--verify-ms") args.verifyMs = Number(next());
+    else if (flag === "--request-ms") args.requestMs = Number(next());
     else if (flag === "--max-life-ms") args.maxLifeMs = Number(next());
     else throw new Error(`unknown argument ${flag}`);
   }
@@ -81,15 +85,23 @@ async function run(args) {
       // the exit status still carries the result
     }
   };
-  const markClearing = (entry) => {
+  const markClearing = (entry, startedMono = monoNow()) => {
     try {
+      const nowMono = monoNow();
       ledger.update({ ...targetOf(entry), requestId: entry.requestId }, {
         watchdogClearingAt: new Date().toISOString(),
-        watchdogClearingMono: monoNow(),
+        watchdogClearingMono: nowMono,
+        watchdogClearingStartedMono: startedMono,
         watchdogClearingBootId: bootId(),
         watchdogClearingRequestId: entry.requestId,
         watchdogClearedAt: null,
+        watchdogClearedMono: null,
+        watchdogClearedBootId: null,
         watchdogClearedRequestId: null,
+        watchdogRecheckedAt: null,
+        watchdogRecheckedMono: null,
+        watchdogRecheckedBootId: null,
+        watchdogRecheckedRequestId: null,
       });
     } catch {
       // the clear goes ahead regardless
@@ -97,19 +109,71 @@ async function run(args) {
   };
   const markClearFinished = (entry, verified) => {
     try {
+      const nowIso = verified ? new Date().toISOString() : null;
+      const nowMono = verified ? monoNow() : null;
+      const currentBootId = verified ? bootId() : null;
       ledger.update({ ...targetOf(entry), requestId: entry.requestId }, {
         watchdogClearingAt: null,
         watchdogClearingMono: null,
+        watchdogClearingStartedMono: null,
         watchdogClearingBootId: null,
         watchdogClearingRequestId: null,
-        watchdogClearedAt: verified ? new Date().toISOString() : null,
+        watchdogClearedAt: nowIso,
+        watchdogClearedMono: nowMono,
+        watchdogClearedBootId: currentBootId,
         watchdogClearedRequestId: verified ? entry.requestId : null,
+        watchdogRecheckedAt: nowIso,
+        watchdogRecheckedMono: nowMono,
+        watchdogRecheckedBootId: currentBootId,
+        watchdogRecheckedRequestId: verified ? entry.requestId : null,
       });
     } catch {
       // the ledger is re-read on the next poll
     }
   };
-  const verifyOptions = { verifyMs: args.verifyMs, pollMs: Math.min(3000, Math.max(100, Math.floor(args.verifyMs / 10))) };
+  const markRechecked = (entry) => {
+    try {
+      ledger.update({ ...targetOf(entry), requestId: entry.requestId }, {
+        watchdogRecheckedAt: new Date().toISOString(),
+        watchdogRecheckedMono: monoNow(),
+        watchdogRecheckedBootId: bootId(),
+        watchdogRecheckedRequestId: entry.requestId,
+      });
+    } catch {
+      // the ledger is re-read on the next poll
+    }
+  };
+  const verifyOptions = {
+    attempts: DEFAULT_CLEAR_ATTEMPTS,
+    verifyMs: args.verifyMs,
+    pollMs: Math.min(3000, Math.max(100, Math.floor(args.verifyMs / 10))),
+    requestMs: args.requestMs,
+  };
+  const clearBudgetMs = clearOperationBudgetMs(verifyOptions);
+  const runTrackedClear = async (entry) => {
+    // Tell the crawler's supervisor this lease is being cleared (a slow
+    // CLEAR + verify is not an overrun), refresh ownership while active up to
+    // the bounded clear budget, and clear the stamp in finally so a failed or
+    // hung clear never leaves a stale stamp behind.
+    const startedMono = monoNow();
+    let active = true;
+    markClearing(entry, startedMono);
+    const refreshMs = Math.max(50, Math.min(args.pollMs, 1000));
+    const refreshTimer = setInterval(() => {
+      if (!active) return;
+      if (monoNow() - startedMono >= clearBudgetMs) return;
+      markClearing(entry, startedMono);
+    }, refreshMs);
+    let outcome = null;
+    try {
+      outcome = await clearAndVerify(entry, verifyOptions);
+    } finally {
+      active = false;
+      clearInterval(refreshTimer);
+      markClearFinished(entry, Boolean(outcome && outcome.verified));
+    }
+    return outcome;
+  };
   // The heartbeat runs on its own timer, so a long out-of-band CLEAR never
   // makes the watchdog look dead to the crawler.
   beat();
@@ -143,27 +207,20 @@ async function run(args) {
         if (!expired && !ownerGone) continue;
         const reason = ownerGone ? "owner-gone" : "lease-expired";
         if (!last?.verified) {
-          // Tell the crawler's supervisor this lease is being cleared (a slow
-          // CLEAR + verify is not an overrun), and clear the stamp when done
-          // so a failed clear never leaves a stale stamp behind.
-          markClearing(entry);
-          const outcome = await clearAndVerify(entry, verifyOptions);
+          const outcome = await runTrackedClear(entry);
           handled.set(key, { ...generation, at: monoNow(), verified: outcome.verified });
           receipt.cleared.push({ slot: entry.slot, system_id: entry.system_id, enclosure_id: entry.enclosure_id, reason, verified: outcome.verified, detail: outcome.detail, at: new Date().toISOString() });
-          markClearFinished(entry, outcome.verified);
           save();
           continue;
         }
         // Already cleared once: re-check periodically; a late IDENTIFY is cleared again.
         if (monoNow() - last.at < (ownerGone ? Math.min(args.recheckMs, args.settleMs) : args.recheckMs)) continue;
         const readAt = monoNow();
-        const read = await readIdentify(entry);
+        const read = await readIdentify(entry, { requestMs: args.requestMs });
         if (read.off !== true) {
-          markClearing(entry);
-          const outcome = await clearAndVerify(entry, verifyOptions);
+          const outcome = await runTrackedClear(entry);
           handled.set(key, { ...generation, at: monoNow(), verified: outcome.verified, settledFrom: outcome.verified ? monoNow() : null });
           receipt.cleared.push({ slot: entry.slot, system_id: entry.system_id, enclosure_id: entry.enclosure_id, reason: `${reason}-again`, verified: outcome.verified, detail: outcome.detail, at: new Date().toISOString() });
-          markClearFinished(entry, outcome.verified);
           save();
           continue;
         }
@@ -172,6 +229,8 @@ async function run(args) {
         if (ownerGone && acknowledged(entry) && readAt - (last.settledFrom || last.at) >= args.settleMs) {
           ledger.disarm(entry);
           handled.delete(key);
+        } else {
+          markRechecked(entry);
         }
       }
       if (!ownerAlive) {
