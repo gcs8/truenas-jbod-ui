@@ -226,13 +226,13 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
           cache-dependency-path: |
-            requirements.txt
+            requirements.lock
             requirements-dev.txt
 
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt
+          python -m pip install --require-hashes -r requirements.lock
           python -m pip install -r requirements-dev.txt
           python -m pip check
 
@@ -352,14 +352,15 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
           cache-dependency-path: |
-            requirements.txt
+            requirements.lock
             requirements-dev.txt
 
       # Discovery imports every test module, so it needs the same runtime and
       # development dependencies as the shards.
       - name: Install Python dependencies
         run: |
-          python -m pip install -r requirements.txt -r requirements-dev.txt
+          python -m pip install --require-hashes -r requirements.lock
+          python -m pip install -r requirements-dev.txt
           python -m pip check
 
       - name: Download shard results
@@ -408,10 +409,11 @@ jobs:
           base_python=python
           # Reuse this job's environment only when the base installs the same
           # requirement files; otherwise give the base its own environment.
-          if ! git diff --quiet "$BASE_SHA" HEAD -- requirements.txt requirements-dev.txt; then
+          if ! git diff --quiet "$BASE_SHA" HEAD -- requirements.txt requirements.lock requirements-dev.txt; then
             python -m venv "$RUNNER_TEMP/base-venv"
             base_python="$RUNNER_TEMP/base-venv/bin/python"
-            "$base_python" -m pip install -r "$base_dir/requirements.txt" -r "$base_dir/requirements-dev.txt"
+            "$base_python" -m pip install --require-hashes -r "$base_dir/requirements.lock"
+            "$base_python" -m pip install -r "$base_dir/requirements-dev.txt"
           fi
           # -I plus --root keeps this checkout's app and scripts off the
           # import path while the base's tests are imported.
@@ -1033,12 +1035,12 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: requirements.txt
+          cache-dependency-path: requirements.lock
 
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt
+          python -m pip install --require-hashes -r requirements.lock
           python -m pip check
 
       - name: Set up Node.js
@@ -1086,6 +1088,9 @@ jobs:
             fi
             sleep 1
           done
+          if [ "$ready" != true ]; then
+            cat "$runtime_root/admin.log" >&2 || true
+          fi
           test "$ready" = true
           npx playwright test qa/admin-operations.spec.js
           status="$(git status --short)"
@@ -1164,7 +1169,7 @@ jobs:
 
       - name: Install runtime dependencies
         run: |
-          python -m pip install -r requirements.txt
+          python -m pip install --require-hashes -r requirements.lock
           python -m pip check
 
       - name: Load every setup package with the target release and Docker Compose
@@ -1365,7 +1370,7 @@ jobs:
           # (tests/test_ci_contract.py) holds this pattern to that set, and
           # each runner's unmutated run fails when its tests read a tracked
           # file this pattern misses (tests/mutation/read_trace/).
-          pattern='^(app/.*|history_service/.*|qa/ui-crawl/.*|qa/ui-states\.json|scripts/(build_current_source_browser_fixture|build_ui_crawl_fixture|preview_system_sas_fabric)\.py|tests/js/helpers/.*|tests/js/fabric_topology[^/]*\.test\.js|tests/js/fabric_linux_sas_transport\.test\.js|tests/js/fabric_aggregate_provenance\.test\.js|tests/fixtures/.*|tests/mutation/.*|tests/(__init__|inventory_fixtures|topology_generality_fixtures|test_inventory|test_core_fabric_direct_paths|test_sas_fabric|test_core_fabric_legacy_controller|test_linux_sas_transport|test_fabric_topology_fixture|test_core_adapter_summary_admission|test_topology_mutation_runners|test_history_bulk_bounds|test_snapshot_export|wait_bounds)\.py|package(-lock)?\.json|requirements[^/]*\.txt|\.github/workflows/ci\.yml)$'
+          pattern='^(app/.*|history_service/.*|qa/ui-crawl/.*|qa/ui-states\.json|scripts/(build_current_source_browser_fixture|build_ui_crawl_fixture|preview_system_sas_fabric)\.py|tests/js/helpers/.*|tests/js/fabric_topology[^/]*\.test\.js|tests/js/fabric_linux_sas_transport\.test\.js|tests/js/fabric_aggregate_provenance\.test\.js|tests/fixtures/.*|tests/mutation/.*|tests/(__init__|inventory_fixtures|topology_generality_fixtures|test_inventory|test_core_fabric_direct_paths|test_sas_fabric|test_core_fabric_legacy_controller|test_linux_sas_transport|test_fabric_topology_fixture|test_core_adapter_summary_admission|test_topology_mutation_runners|test_history_bulk_bounds|test_snapshot_export|wait_bounds)\.py|package(-lock)?\.json|requirements[^/]*\.(txt|lock)|\.github/workflows/ci\.yml)$'
           # The changed names go to a file first: a pipe into an early-exiting
           # grep can kill git with SIGPIPE and, under pipefail, skip the run.
           changed="${RUNNER_TEMP:-/tmp}/topology-changed-files.txt"
@@ -1408,14 +1413,14 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: |
-            requirements.txt
+            requirements.lock
             requirements-dev.txt
 
       - name: Install Python dependencies
         if: steps.scope.outputs.run == 'true' && matrix.part == 'backend'
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt
+          python -m pip install --require-hashes -r requirements.lock
           python -m pip install -r requirements-dev.txt
           python -m pip check
 
