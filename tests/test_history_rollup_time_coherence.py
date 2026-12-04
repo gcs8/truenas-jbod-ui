@@ -322,6 +322,38 @@ class RollupTimeCoherenceTests(unittest.TestCase):
             ],
         )
 
+    def test_submicrosecond_canonical_and_compact_offsets_share_one_bucket(self) -> None:
+        submicro = "9994" + "9" * 12
+        canonical = f"2026-11-03T23:59:59.{submicro}+00:00"
+        compact = f"2026-11-03T23:59:59.{submicro}+0000"
+        self.store.insert_metric_samples(
+            [
+                _sample(canonical, 10, metric_name="submicro_boundary"),
+                _sample(compact, 20, metric_name="submicro_boundary"),
+            ]
+        )
+        result = self._retain(batch_size=10)
+        self.assertEqual(result["metric_samples_removed"], 2)
+        hourly = [row for row in self._rollups("submicro_boundary") if row[0] == 3600]
+        daily = [row for row in self._rollups("submicro_boundary") if row[0] == 86400]
+        self.assertEqual(len(hourly), 1)
+        self.assertEqual(hourly[0][2], 2)
+        self.assertEqual(len(daily), 1)
+        self.assertEqual(daily[0][2], 2)
+
+    def test_embedded_nul_timestamp_is_rejected_at_admission(self) -> None:
+        from history_service.domain import history_utc_instant
+        from history_service.system_backup import SystemBackupService
+
+        nul_ts = "2026-11-03\x0005:45:00-0500"
+        self.assertIsNone(history_utc_instant(nul_ts))
+
+        candidate = Path(self._temporary.name) / "nul-timestamp.sqlite3"
+        candidate_store = HistoryStore(str(candidate))
+        candidate_store.insert_metric_samples([_sample(nul_ts, 11, metric_name="nul_ts")])
+        with self.assertRaises(ValueError):
+            SystemBackupService._validate_history_member(candidate)
+
 
 if __name__ == "__main__":
     unittest.main()

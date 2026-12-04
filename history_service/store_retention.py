@@ -26,12 +26,11 @@ from collections.abc import Callable
 from types import ModuleType
 from typing import Any
 
-# SQLite's julianday() parses canonical +HH:MM / Z offsets in C, but returns
-# NULL for restore-admitted ISO-8601 spellings like +0000, -0500, or offsets
-# beyond +-14:59. Fall back to _history_utc_instant() on the raw stored bytes
-# so every restore-admitted timestamp resolves to one consistent Julian day
-# without invoking Python on canonical rows (#1698).
-_JULIANDAY_READING = "COALESCE(julianday({column}), julianday(_history_utc_instant(CAST({column} AS BLOB))))"
+# Normalize every stored timestamp through _history_utc_instant() on the raw
+# stored bytes before julianday() so canonical (+00:00), compact (+0000, -0500,
+# +0530), wide (+15:00), and sub-microsecond spellings share one consistent
+# precision and UTC instant across SQLite versions (#1698).
+_JULIANDAY_READING = "COALESCE(julianday(_history_utc_instant(CAST({column} AS BLOB))), julianday({column}))"
 
 
 def _register_retention_functions(store_module: ModuleType, connection: sqlite3.Connection) -> None:

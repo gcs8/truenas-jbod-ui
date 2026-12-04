@@ -299,6 +299,31 @@ class ImportPublicationBindingTests(refusal._ImportRootCleanup):
         self.addCleanup(reexport.cleanup)
         self.target.import_bundle_from_file(reexport.path)
 
+    def test_admin_import_seeded_backup_with_missing_triggers_installs_triggers(self) -> None:
+        # A backup exported after an earlier admin restore can already hold
+        # accurate history_table_counts rows (so validated_import_counts returns ())
+        # while still missing count triggers.
+        source = refusal._history_database(self.root / "seeded-no-triggers.sqlite3", [self.ORDINARY])
+        with closing(sqlite3.connect(source)) as db:
+            for name, in db.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall():
+                db.execute(f"DROP TRIGGER {name}")
+            db.commit()
+        archive = self.root / "seeded-no-triggers.zip"
+        _write_bundle(archive, source.read_bytes(), segmented=False)
+        self.target.store = HistoryStore(str(self.live), initialize=False, recover_unreadable_database=False)
+        self.target.import_bundle_from_file(archive)
+
+        summary = self.target.store.delete_system_history("synthetic-system")
+        self.assertEqual(summary["metric_sample_count"], 1)
+        with closing(sqlite3.connect(self.live)) as db:
+            self.assertEqual(
+                dict(db.execute("SELECT table_name, row_count FROM history_table_counts")),
+                {"slot_events": 0, "metric_samples": 0, "metric_rollups": 0},
+            )
+        reexport = self.target.export_bundle_to_file(packaging="zip")
+        self.addCleanup(reexport.cleanup)
+        self.target.import_bundle_from_file(reexport.path)
+
     def test_initialize_false_open_of_pre_counter_database_does_not_write(self) -> None:
         schema = Path(__file__).parent / "fixtures" / "history_released_schemas" / "v0.21.2.sql"
         legacy = self.root / "readonly-pre-counter.sqlite3"

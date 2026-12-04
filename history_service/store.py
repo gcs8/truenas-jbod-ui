@@ -2972,13 +2972,15 @@ class HistoryStore:
                 self._journal_mode_identity = None
                 if self._initialize_enabled:
                     self._initialize_schema(migration_lock_held=True, import_seeds=import_seeds)
-                elif import_seeds:
-                    # Admin skips schema startup. Install the verified counters and
-                    # count triggers so mutations keep them exact before restart.
+                elif validated_content is not None or import_seeds:
+                    # Admin skips schema startup. Install count triggers (and any
+                    # verified seeds) so mutations keep counters exact before restart.
                     with closing(self._connect(migration_lock_held=True)) as connection, connection:
-                        connection.execute(f"CREATE TABLE IF NOT EXISTS history_table_counts {_COUNT_TABLE_COLUMNS}")
+                        if import_seeds:
+                            connection.execute(f"CREATE TABLE IF NOT EXISTS history_table_counts {_COUNT_TABLE_COLUMNS}")
                         self._ensure_table_count_triggers(connection)
-                        self._seed_import_counts(connection, import_seeds)
+                        if import_seeds:
+                            self._seed_import_counts(connection, import_seeds)
         finally:
             if temp_fd is not None:
                 os.close(temp_fd)

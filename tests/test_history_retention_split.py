@@ -107,11 +107,11 @@ ROLLUP_CUTOFF = (BASE - timedelta(days=12)).isoformat()
 RELEASED_SQL_SHA256 = "e04eb97dc4ffae3e5418f3103b68c31765c7749831bc503a4017bae342d9dcfb"
 # The same texts once rollup buckets are named from julianday() (#1320) with a
 # normalized UTC instant fallback for restore-admitted offsets (#1698).
-CURRENT_SQL_SHA256 = "55e8848e6a747b635e0afcf36e7c13410b22737ba72c34ff5cf173feff50a7f9"
+CURRENT_SQL_SHA256 = "850c65f2dbf7fc3791f586f66652d910285f05a1495b2a0bd26ba5ab7d831ec2"
 # (released, current) end of each rollup bucket expression.
 BUCKET_READING = ("+00:00', observed_at)", "+00:00', julianday(observed_at))")
 NORMALIZED_JULIANDAY = re.compile(
-    r"COALESCE\(julianday\(([^)]+)\), julianday\(_history_utc_instant\(CAST\(\1 AS BLOB\)\)\)\)"
+    r"COALESCE\(julianday\(_history_utc_instant\(CAST\(([^)]+) AS BLOB\)\)\), julianday\(\1\)\)"
 )
 
 
