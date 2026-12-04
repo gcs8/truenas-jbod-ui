@@ -28,8 +28,10 @@ cd /docker-local/truenas-jbod-ui
 ```bash
 curl -fsSL \
   -o compose.yaml \
-  https://raw.githubusercontent.com/gcs8/truenas-jbod-ui/v0.22.2/docker-compose.yml
+  https://raw.githubusercontent.com/gcs8/truenas-jbod-ui/v0.24.0/docker-compose.yml
 ```
+
+For immutable pins, follow the [source commit and image digest checks](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/AGENT_INSTALL.md#2-check-docker-resolve-the-release-and-prepare-the-files).
 
 ## 3. Add your TrueNAS connection
 
@@ -37,7 +39,8 @@ Create `.env` with the URL and API key for your system:
 
 ```bash
 cat > .env <<'EOF'
-JBOD_UI_IMAGE=ghcr.io/gcs8/truenas-jbod-ui:v0.22.2
+JBOD_UI_IMAGE=ghcr.io/gcs8/truenas-jbod-ui:v0.24.0
+# COMPOSE_PROFILES=history
 TRUENAS_HOST=https://truenas.example.test
 TRUENAS_API_KEY=replace-with-your-api-key
 TRUENAS_PLATFORM=core
@@ -99,26 +102,28 @@ use the controls enabled on that port unless authentication is configured. See
 
 ## Optional history
 
-The app works without the history service. Start it when you want charts and
-saved disk events:
+The app works without history. For charts and saved disk events, uncomment
+`COMPOSE_PROFILES=history` in `.env`, then run:
 
 ```bash
-docker compose --profile history pull
-docker compose --profile history up -d
+docker compose pull
+docker compose up -d
 ```
 
-History listens on `127.0.0.1:8081` by default. Add `COMPOSE_PROFILES=history`
-to `.env` once so that later `docker compose pull` and `docker compose up -d`
-commands include history without the `--profile` flag.
+A shell `COMPOSE_PROFILES` setting takes precedence over `.env`. Run `unset COMPOSE_PROFILES`
+to use the file, then `docker compose config --services` to check the selection.
+History listens on `127.0.0.1:8081` by default. Future updates use the same `.env`.
 
 ## Optional admin UI
 
-Start the admin UI when you want guided system setup, custom profiles, backup
-and restore, or container controls:
+For guided setup, custom profiles, backup and restore, or container controls,
+add `admin` to the comma-separated list in `.env` (for example,
+`COMPOSE_PROFILES=history,admin`). For a one-time session, leave `admin`
+out and start the named service:
 
 ```bash
-docker compose --profile admin pull
-docker compose --profile admin up -d enclosure-admin
+docker compose pull enclosure-admin
+docker compose up -d enclosure-admin
 ```
 
 Open:
@@ -128,7 +133,7 @@ http://your-docker-host:8082
 ```
 
 The admin UI stops itself one hour after it starts. Run the same
-`docker compose --profile admin up -d enclosure-admin` command to start it
+`docker compose up -d enclosure-admin` command to start it
 again.
 
 ## Update
@@ -146,13 +151,10 @@ Editing the pin is required when it names an older version or digest. Keep the
 existing Compose files, configuration, authentication, origins, and bind
 addresses. Do not download a replacement Compose file for a normal image update.
 
-Use the same ordered `-f` files and selected profiles for both commands. If you
-use history, for example, run `docker compose --profile history pull` followed
-by `docker compose --profile history up -d`. Alternatively, retain
-`COMPOSE_PROFILES=history` in `.env` so the three commands above include history.
-Include admin only when you intend it to be running; do not use `--profile '*'`
-to restart dormant admin or one-shot backup jobs. Preserve any existing secrets
-or non-root overlay rather than replacing it with the base file.
+Keep the same ordered `-f` files for both commands, including any secrets or
+non-root overlay. Keep the profiles you want in `.env`, for example
+`COMPOSE_PROFILES=history`. Do not list `admin` or the one-shot `backup` worker
+unless you want the next plain `up` to start them.
 
 Check `docker compose ps` and each enabled service's `/healthz` after startup.
 For rollback to a compatible predecessor, set `JBOD_UI_IMAGE` back to its
@@ -162,16 +164,26 @@ Review release compatibility notes and keep a verified backup before updating.
 
 ## Stop or remove the containers
 
-Stop the app without deleting its saved files:
+To turn off just one component, stop it first (for example,
+`docker compose stop enclosure-history`), then remove its name from the list.
+Editing the list alone does not stop a running container.
+
+To stop the whole project, run the command below from the deployment folder
+with the same project name and Compose files used at startup. The wildcard
+includes services started by name, such as a one-time admin session, even if
+`.env` does not list them. It applies only to this command. It removes the
+project's service containers without deleting saved data:
 
 ```bash
-docker compose down
+COMPOSE_PROFILES='*' docker compose down
 ```
 
 Remove the app folder only when you also want to delete its configuration,
 history, mappings, and backups.
 
 ## Next steps
+
+Using an AI agent? [[Start here|Install-with-an-AI-agent]].
 
 - [[TrueNAS CORE Setup|TrueNAS-CORE-Setup]]
 - [[TrueNAS SCALE Setup|TrueNAS-SCALE-Setup]]

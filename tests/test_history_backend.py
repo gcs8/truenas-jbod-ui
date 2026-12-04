@@ -378,6 +378,40 @@ class HistoryBackendClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("secret", str(payload))
         self.assertNotIn("Traceback", str(payload))
 
+    async def test_compose_history_status_requires_an_omitted_profile_and_missing_service_name(self) -> None:
+        import os
+        import socket
+
+        missing = socket.gaierror(socket.EAI_NONAME, "no such host")
+        off = "History is off (not listed in COMPOSE_PROFILES)."
+        for profiles, host, reason, expected in (
+            ("admin", "enclosure-history", missing, off),
+            ("", "enclosure-history", missing, off),
+            ("history,admin", "enclosure-history", missing, HISTORY_BACKEND_FAILURE_DETAIL),
+            ("*", "enclosure-history", missing, HISTORY_BACKEND_FAILURE_DETAIL),
+            ("admin", "history.example.test", missing, HISTORY_BACKEND_FAILURE_DETAIL),
+            ("", "enclosure-history", ConnectionRefusedError(), HISTORY_BACKEND_FAILURE_DETAIL),
+            ("", "enclosure-history", socket.gaierror(socket.EAI_AGAIN, "try again"), HISTORY_BACKEND_FAILURE_DETAIL),
+        ):
+            client = HistoryBackendClient(HistoryConfig(service_url=f"http://{host}:8001"))
+            with self.subTest(profiles=profiles, host=host, reason=reason), patch.dict(os.environ, {"COMPOSE_PROFILES": profiles}), patch(
+                "urllib.request.urlopen", side_effect=urllib.error.URLError(reason)
+            ):
+                status = await client.get_status()
+                self.assertFalse(status["available"])
+                self.assertEqual(status["detail"], expected)
+
+    async def test_reachable_history_wins_over_an_empty_profile_list(self) -> None:
+        import os
+
+        client = HistoryBackendClient(HistoryConfig(service_url="http://enclosure-history:8001"))
+        with patch.dict(os.environ, {"COMPOSE_PROFILES": ""}), patch.object(
+            client, "_fetch_json", AsyncMock(return_value={"status": "ok"})
+        ):
+            status = await client.get_status()
+        self.assertTrue(status["available"])
+        self.assertIsNone(status["detail"])
+
     async def test_get_status_warning_omits_backend_exception_details(self) -> None:
         client = HistoryBackendClient(
             HistoryConfig(service_url="http://history-backend:8001", timeout_seconds=10)

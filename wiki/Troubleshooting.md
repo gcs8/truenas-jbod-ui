@@ -190,9 +190,10 @@ Before either ownership-repair procedure below:
 - If `HISTORY_SEGMENT_CATALOG_PATH` is set, do not run a recursive change over
   the segmented history tree; follow
   [[Backup, Restore, and Debug Bundles|Backup-Restore-and-Debug-Bundles]] instead.
-- Stop every writer, including the Compose services and any host job that writes
+- Use the same Compose project name and ordered files you used to start the stack.
+  Stop every writer, including the Compose services and any host job that writes
   under this folder, and keep them stopped until the repair finishes.
-  `docker compose down` alone does not stop host jobs or other deployments.
+  `COMPOSE_PROFILES='*' docker compose down` alone does not stop host jobs or other deployments.
 - Keep `config/backup-secrets` excluded and preserve the separate backup identity
   for `backup-status`.
 
@@ -200,7 +201,7 @@ For non-segmented bind mounts, from the folder that holds your Compose files,
 with a published image and no repository checkout:
 
 ```bash
-docker compose down
+COMPOSE_PROFILES='*' docker compose down
 app_uid="${APP_UID:-10001}"
 app_gid="${APP_GID:-10001}"
 backup_uid="${BACKUP_UID:-1000}"
@@ -226,7 +227,7 @@ Run the dry check first. `--apply` takes the deployment writer fence, a
 change. It refuses to start while any service holds the fence, and a service
 started during the run, for example by a concurrent `docker compose up`, waits
 until it finishes. Services started from this release's Compose files hold the
-fence for their whole life, so run `docker compose down` first. Wrap any host job
+fence for their whole life, so run `COMPOSE_PROFILES='*' docker compose down` first. Wrap any host job
 that writes under this folder in `flock --shared ./writer-fence <command>` so it
 takes the same lock.
 
@@ -259,7 +260,7 @@ There is no setting that saves without it. The app log line starting
 
 To repair the lock file's name or permissions:
 
-1. Stop every service that writes mappings: `docker compose down`, plus any
+1. Stop every service that writes mappings: `COMPOSE_PROFILES='*' docker compose down`, plus any
    other deployment or host job that uses the same data folder. Keep them
    stopped until step 4.
 2. Keep the mapping file. Copy `data/slot_mappings.json` somewhere safe first;
@@ -299,7 +300,7 @@ this way, also after a restart, and the host is healthy, move the mapping
 directory to storage whose file locks work, such as a local disk on the Docker
 host:
 
-1. Stop every service that writes mappings (`docker compose down`).
+1. Stop every service that writes mappings (`COMPOSE_PROFILES='*' docker compose down`).
 2. Copy the data folder, with `slot_mappings.json`, to the new location.
 3. Point every `./data` bind mount in your Compose files at the new location.
 4. Start again with `docker compose up -d`.
@@ -352,19 +353,21 @@ Check whether:
 
 ## The history button is missing
 
-The history sidecar is optional. If you expected it to be running:
+The UI reports `History is off (not listed in COMPOSE_PROFILES)` when the
+Compose service name is missing and `.env` does not select it. If you want
+history, add `history` to the list. If it is already listed, check the service:
 
 ```bash
-docker compose --profile history ps
-docker compose --profile history logs --tail=150 enclosure-history
+docker compose ps
+docker compose logs --tail=150 enclosure-history
 curl http://localhost:8081/livez
 ```
 
 Start or update it with:
 
 ```bash
-docker compose --profile history pull
-docker compose --profile history up -d
+docker compose pull
+docker compose up -d
 ```
 
 ## History says permission denied or readonly database
@@ -386,7 +389,7 @@ missing. Set token mode, a token and `HISTORY_PUBLIC_ORIGIN` together as shown i
 container:
 
 ```bash
-docker compose --profile history up -d --force-recreate enclosure-history
+docker compose up -d --force-recreate enclosure-history
 ```
 
 To go back to localhost only, remove `HISTORY_BIND_ADDRESS` from `.env` and
@@ -394,19 +397,19 @@ recreate the container the same way.
 
 ## The admin page is missing
 
-The Admin service is optional. If you expected it to be running:
+The Admin service is optional. Check `COMPOSE_PROFILES` in `.env` if you expected plain `up` to start it:
 
 ```bash
-docker compose --profile admin ps
-docker compose --profile admin logs --tail=150 enclosure-admin
+docker compose ps
+docker compose logs --tail=150 enclosure-admin
 curl http://localhost:8082/livez
 ```
 
 Start or update it with:
 
 ```bash
-docker compose --profile admin pull
-docker compose --profile admin up -d enclosure-admin
+docker compose pull enclosure-admin
+docker compose up -d enclosure-admin
 ```
 
 Then open:

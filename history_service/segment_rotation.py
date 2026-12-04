@@ -1270,7 +1270,7 @@ def recover_pending_rotation(
         # Compose file sets no role, so any other role (or none) must not read
         # as if configuration had been checked.
         command = (
-            "docker compose --profile admin run --rm --no-deps -e APP_SERVICE_ROLE=admin "
+            "docker compose run --rm --no-deps -e APP_SERVICE_ROLE=admin "
             "--entrypoint python enclosure-admin scripts/rotate_segmented_history.py --source "
             f"{shlex.quote(str(source))} --segments-dir "
             f"{shlex.quote(str(segments_directory))} --recover"

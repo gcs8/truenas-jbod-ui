@@ -54,10 +54,10 @@ You need Docker Compose, the URL of your TrueNAS system, and a TrueNAS API key.
 ```bash
 mkdir -p /docker-local/truenas-jbod-ui && cd /docker-local/truenas-jbod-ui
 
-curl -fsSL -o compose.yaml https://raw.githubusercontent.com/gcs8/truenas-jbod-ui/v0.22.2/docker-compose.yml
+curl -fsSL -o compose.yaml https://raw.githubusercontent.com/gcs8/truenas-jbod-ui/v0.24.0/docker-compose.yml
 
 cat > .env <<'EOF'
-JBOD_UI_IMAGE=ghcr.io/gcs8/truenas-jbod-ui:v0.22.2
+JBOD_UI_IMAGE=ghcr.io/gcs8/truenas-jbod-ui:v0.24.0
 TRUENAS_HOST=https://truenas.example.test
 TRUENAS_API_KEY=replace-with-your-api-key
 TRUENAS_PLATFORM=core
@@ -82,37 +82,37 @@ the controls available in that service. Do not publish the ports directly to
 the Internet. Browser mutations must come from the same origin automatically.
 Built-in authentication and explicit public-origin settings are optional.
 
-For a slower walkthrough with health checks and troubleshooting, use the
-[Quick Start guide](wiki/Quick-Start.md).
+See [Quick Start](wiki/Quick-Start.md) for health checks and troubleshooting.
+[Using an AI agent? Start here](docs/AGENT_INSTALL.md). That guide explains how to verify the source commit and image digest.
 
 ## Update
 
 Change `JBOD_UI_IMAGE` in the existing `.env` to the target release tag or
 immutable digest, then run `docker compose pull` and `docker compose up -d`.
-Keep your existing Compose files and pass the same `-f` files and selected
-profiles to both commands so optional history is updated too. Do not activate
-stopped admin or backup services just to update the UI.
+Keep your existing Compose files, including the same ordered `-f` overlays.
+Compose reads `COMPOSE_PROFILES` from `.env` unless the shell sets it.
 
 See the [update and rollback steps](wiki/Quick-Start.md#update). Optional
 hardening is separate from an image update; retain any hardening already chosen.
 
 ## Optional services
 
-The main UI works by itself. Start history for charts and saved disk events:
+The main UI works by itself. For charts and saved disk events, set
+`COMPOSE_PROFILES=history` in `.env`. For guided setup, backups and restore
+alongside history, use `COMPOSE_PROFILES=history,admin`. In either case run:
 
 ```bash
-docker compose --profile history up -d
+docker compose config --services
+docker compose pull && docker compose up -d
 ```
 
-Start the admin UI for guided setup, profile editing, backup and restore, or container controls:
+List `admin` only if you want each `up` to start it. For an occasional setup
+session, leave it out and run `docker compose up -d enclosure-admin` by name.
+Leave `backup` out for a host timer that runs the one-shot worker by name.
 
-```bash
-docker compose --profile admin up -d enclosure-admin
-```
-
-The backup scheduler and Backups page are not in a released deployment yet. In a
-current-source checkout using its matching image and Compose file, the [`backup-scheduler` profile](wiki/Backup-Restore-and-Debug-Bundles.md#automatic-backup-archive-and-remote-targets)
-is off by default; start it with `--profile backup-scheduler`. It creates encrypted config
+The v0.24.0 Compose file and image include the backup scheduler and the admin
+Backups page. The [`backup-scheduler` profile](wiki/Backup-Restore-and-Debug-Bundles.md#automatic-backup-archive-and-remote-targets)
+is off by default; add `backup-scheduler` to `COMPOSE_PROFILES` in `.env`. It creates encrypted config
 backups after changes and scheduled full backups only after you enable those two classes in the backup policy; it can then copy them to filesystem,
 FTP/FTPS, SFTP, SMB, NFS, or S3. The admin
 [Backups page](wiki/Backup-Restore-and-Debug-Bundles.md#editing-from-the-admin-backups-page)

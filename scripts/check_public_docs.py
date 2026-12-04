@@ -28,6 +28,7 @@ COPY_SOURCE_PATTERN = re.compile(r"(?:^|\n)\s*cp\s+(?P<path>[^\s'\"]+)", re.MULT
 COMPOSE_FILE_PATTERN = re.compile(r"docker\s+compose\s+-f\s+(?P<path>[^\s'\"]+)")
 DOCUMENT_PATHS = (Path("README.md"), *tuple(sorted(Path("wiki").glob("*.md"))))
 PROCEDURAL_ENV_KEYS = {
+    "COMPOSE_PROFILES",  # Compose CLI selection; commented out in the shipped .env.example.
     "PATH",
     "PYTHONPATH",
     "PYTHONHASHSEED",
@@ -191,16 +192,19 @@ def check_docs(
 ) -> tuple[CheckReport, list[str]]:
     documents = markdown_documents(root)
     errors: list[str] = []
-    if len(documents) != 26:
-        errors.append(f"expected 26 README/Wiki documents, found {len(documents)}")
+    if len(documents) != 27:
+        errors.append(f"expected 27 README/Wiki documents, found {len(documents)}")
     env_keys = read_env_keys(root)
     local_links = wiki_links = external_links = image_count = yaml_examples = command_paths = config_keys = 0
     prose_patterns = 0
     external_urls: set[str] = set()
     screenshot_refs: set[tuple[str, str]] = set()
 
-    for document in documents:
+    for document in (*documents, root / "public-demo/llms.txt"):
         relative_document = document.relative_to(root).as_posix()
+        if not document.is_file():
+            errors.append(f"missing {relative_document}")
+            continue
         text = document.read_text(encoding="utf-8")
         for label, pattern in UNSLOP_PATTERNS:
             count = len(pattern.findall(text))

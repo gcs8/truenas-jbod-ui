@@ -10,6 +10,7 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
+from app.compose_profiles import HISTORY_OFF_DETAIL, history_profile_off
 from app.config import HistoryConfig
 from app.models.domain import utcnow
 from app.request_context import request_id_headers
@@ -95,11 +96,15 @@ class HistoryBackendClient:
         try:
             payload = await self._fetch_json("/healthz")
         except Exception as exc:  # noqa: BLE001 - surface optional-backend errors as degraded status.
-            logger.warning("History backend status request failed (%s).", _log_reason(exc))
+            cause = exc.__cause__
+            off = (isinstance(exc, HistoryBackendUnavailableError) and isinstance(cause, urllib.error.URLError)
+                   and history_profile_off(self.config.service_url, cause.reason))
+            if not off:
+                logger.warning("History backend status request failed (%s).", _log_reason(exc))
             return {
                 "configured": True,
                 "available": False,
-                "detail": HISTORY_BACKEND_FAILURE_DETAIL,
+                "detail": HISTORY_OFF_DETAIL if off else HISTORY_BACKEND_FAILURE_DETAIL,
                 "counts": {},
                 "collector": {},
                 "scopes": [],

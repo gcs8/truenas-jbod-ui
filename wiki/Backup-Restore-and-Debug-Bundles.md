@@ -186,7 +186,7 @@ A deployment with a `0600` catalog or segments needs one bounded permission repa
 before adopting a separate backup UID. This is explicit non-root setup, not a
 requirement for root-owned state with the root-compatible base and root backup.
 
-1. Run `docker compose down`.
+1. Run `COMPOSE_PROFILES='*' docker compose down`.
 2. Verify that the history root, `history.db`, `segments/catalog.json`, and cataloged `segment-*.sqlite3` paths point to the intended directories and regular files.
 3. Set the history root owner to `APP_UID:APP_GID` and mode `0770`.
 4. Set the writable `history.db` owner and group to the same identity and mode `0660`.
@@ -199,10 +199,11 @@ Do not recursively relax rollback snapshots, pending journals, or unrelated hist
 
 ### Run and verify one backup
 
-Run a backup manually before enabling a timer:
+Run a backup manually before enabling a timer. Naming the worker selects it for
+this run; you do not need to list `backup` in `COMPOSE_PROFILES` for a timer:
 
 ```bash
-docker compose --profile backup run --rm enclosure-backup
+docker compose run --rm enclosure-backup
 ```
 
 The runner writes private `0600` archives, validates the archive through restore preflight, avoids overwriting an existing name, writes `0640` status, and prunes only files that match its owned filename pattern.
@@ -237,15 +238,11 @@ See [Segmented history v2](https://github.com/gcs8/truenas-jbod-ui/blob/main/doc
 
 ## Automatic backup archive and remote targets
 
-> **Deployment scope: current-source checkout only.** The scheduler commands in
-> this section require the source checkout's `docker-compose.yml` and, for NFS,
-> `docker-compose.backup-nfs.yml`. They do not apply to the beginner install's `compose.yaml`:
-> that flow downloads the v0.22.2 base Compose file, which has no scheduler
-> service or profile, and an image-only update cannot add a Compose service.
-> This current-source qualification does not claim that the released
-> v0.22.2 or v0.23.0 deployment path includes a qualified scheduler migration.
-> Preserve local Compose customization and keep the scheduler disabled on those
-> installs until an explicit migration path is published.
+The beginner install's `compose.yaml` from v0.24.0 includes the scheduler. For
+NFS targets, download the matching `docker-compose.backup-nfs.yml` overlay.
+An image-only update cannot add a service to an older Compose file. On a
+v0.22.2 or v0.23.0 deployment without a scheduler, keep your local Compose
+customizations; these instructions do not qualify a scheduler migration.
 
 The backup scheduler is an optional long-running sidecar,
 `enclosure-backup-scheduler`. It takes two kinds of backup, keeps a catalogue
@@ -426,7 +423,7 @@ admin checks the whole section with the scheduler's own rules before saving,
 writes `config.yaml` atomically, refuses the save when the file changed since
 the editor opened, and records a `backups.policy.save` entry in the config-change
 journal. Restart the scheduler to apply a save:
-`docker compose --profile backup-scheduler restart enclosure-backup-scheduler`.
+`docker compose restart enclosure-backup-scheduler`.
 
 - Values set in the environment (the table above) are locked in the editor,
   show the value the scheduler uses, and name their variable. When
@@ -579,6 +576,7 @@ it listed.
 
 ### Deploy
 
+Add `backup-scheduler` to `COMPOSE_PROFILES` in `.env` to include it in future updates.
 Run these from the Compose folder. `backup_uid` must be the user the scheduler
 runs as: `0` with the base file, or your `BACKUP_UID` (default `1000`) with the
 non-root overlay. The status directory must be owned by that user, as for the
@@ -590,7 +588,7 @@ app_gid="${APP_GID:-10001}"
 sudo install -d -o "$backup_uid" -g "$app_gid" -m 0700 ./backups
 sudo install -d -o "$backup_uid" -g "$app_gid" -m 2750 ./backup-status
 sudo install -d -o "$backup_uid" -g "$app_gid" -m 2770 ./backup-journal ./backup-api
-docker compose --profile backup-scheduler up -d enclosure-backup-scheduler
+docker compose up -d enclosure-backup-scheduler
 ```
 
 If `./backup-status` already exists for the one-shot runner, keep its owner;
@@ -620,8 +618,8 @@ Mounting NFS needs `CAP_SYS_ADMIN`, so it is a separate opt-in overlay that
 grants the capability to the backup scheduler only:
 
 ```bash
-docker compose -f docker-compose.yml -f docker-compose.backup-nfs.yml \
-  --profile backup-scheduler up -d enclosure-backup-scheduler
+docker compose -f compose.yaml -f docker-compose.backup-nfs.yml \
+  up -d enclosure-backup-scheduler
 ```
 
 The share is mounted for the length of one job and unmounted afterwards. The

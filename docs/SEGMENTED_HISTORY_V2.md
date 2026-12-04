@@ -205,7 +205,8 @@ as untrusted evidence. A matching filename does not prove that migration or
 rotation created the file.
 
 1. Stop or otherwise quiesce the history service and every history writer or
-   maintenance job.
+   maintenance job. Run `COMPOSE_PROFILES='*' docker compose down` for the deployment and
+   stop any writers outside Compose separately.
 2. Record the exact path and metadata for each reported file before changing
    anything.
 3. Inspect the pending activation journal and active `catalog.json`. Prove that
@@ -907,7 +908,7 @@ Recovery from the history container therefore refuses such a journal with
 `journal-owner-mismatch` or `configuration-target-unavailable`. Run the same
 `scripts/rotate_segmented_history.py --source ... --segments-dir ... --recover`
 arguments shown in the rotation section above through the admin service instead:
-`docker compose --profile admin run --rm --no-deps -e APP_SERVICE_ROLE=admin
+`docker compose run --rm --no-deps -e APP_SERVICE_ROLE=admin
 --entrypoint python enclosure-admin` with no `--user` override, since that
 service mounts configuration, data and history as the identity that ran the
 restore. The command sets the role itself, so it gives the checked receipt on
@@ -923,7 +924,7 @@ place. Recovery then reports `configuration-recovery-incomplete` on every run
 and changes nothing, because without the journal it cannot tell these records
 from ones an edited journal left behind. To settle that case by hand:
 
-1. Stop the services: `docker compose stop`. Keep them stopped until step 6.
+1. Stop the whole project: `COMPOSE_PROFILES='*' docker compose down`. Keep it down until step 6.
 2. Run the recovery dry run through the admin service (the command above,
    without `--apply`). It must exit with status 3, report
    `configuration-recovery-incomplete` and list folders under `folders`. If it
@@ -934,7 +935,7 @@ from ones an edited journal left behind. To settle that case by hand:
    and recover it with the journal.
 4. Save the check below as `check-restore-records.py` and run it through the
    admin service, which takes the folders from the application's settings:
-   `docker compose --profile admin run --rm --no-deps -T --entrypoint python
+   `docker compose run --rm --no-deps -T --entrypoint python
    enclosure-admin - < check-restore-records.py`. It reads only. For each restore
    transaction it prints the decision held by the first folder's record and,
    for the history database, the segments folder and every file the records

@@ -18,6 +18,8 @@ services:
       - .env
     environment:
       # Splits each appliance's max_concurrent_calls between the services (#1072).
+      # Selection hint only; a service started by name or CLI flag is still probed.
+      COMPOSE_PROFILES: ${COMPOSE_PROFILES:-}
       APP_SERVICE_ROLE: ui
       APP_UID: ${APP_UID:-10001}
       APP_GID: ${APP_GID:-10001}
