@@ -1381,7 +1381,7 @@ class ContainerResourceContractTests(unittest.TestCase):
         # explanatory prose. Never execute down: render its selected model instead.
         guides = ("wiki/Quick-Start.md", "wiki/Troubleshooting.md", "wiki/Docker-and-GHCR-Deployment.md",
                   "wiki/Backup-Restore-and-Debug-Bundles.md", "wiki/History-Maintenance-and-Recovery.md",
-                  "wiki/Upgrading.md", "docs/SEGMENTED_HISTORY_V2.md", "scripts/README.md")
+                  "wiki/Upgrading.md", "docs/SEGMENTED_HISTORY_V2.md", "docs/AGENT_INSTALL.md", "scripts/README.md")
         commands = set()
         for guide in guides:
             text = (REPO_ROOT / guide).read_text(encoding="utf-8")

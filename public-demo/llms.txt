@@ -1,0 +1,14 @@
+# TrueNAS JBOD Enclosure UI
+
+> Self-hosted Docker app for viewing disk enclosures, storage paths, and optional history. Use a read-only appliance credential and keep the app on private infrastructure.
+
+## Installation
+
+- [Install with an AI agent](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/AGENT_INSTALL.md): Ordered install, verification, update, rollback, and removal steps with safety limits.
+- [Quick Start](https://github.com/gcs8/truenas-jbod-ui/blob/main/wiki/Quick-Start.md): Manual installation for a single TrueNAS CORE or SCALE system.
+- [Setup builder (when available)](https://github.com/gcs8/truenas-jbod-ui/issues/501): Track the browser-local setup package builder. Use the manual steps until it is available.
+
+## Configuration
+
+- [Advanced configuration](https://github.com/gcs8/truenas-jbod-ui/blob/main/wiki/Advanced-Configuration.md): Authentication, TLS, and application settings.
+- [Configuration reference](https://github.com/gcs8/truenas-jbod-ui/blob/main/config/config.example.yaml): Annotated configuration keys and defaults. Use the copy from the installed release.

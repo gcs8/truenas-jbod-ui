@@ -31,7 +31,7 @@ def normalize_artifact_html(html: str) -> str:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Build the static public demo from the checked-in synthetic fixture and declared source graph.",
+        description="Build the static public demo from the checked-in hardware mirror and declared source graph.",
         epilog="The normal build is deterministic and uses no config, history database, cache, logs, or live systems.",
     )
     parser.add_argument(
@@ -105,7 +105,7 @@ async def run() -> int:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(html, encoding="utf-8", newline="\n")
     print(
-        "Built deterministic synthetic public demo artifact "
+        "Built deterministic public demo artifact "
         f"{output_path} ({len(html.encode('utf-8'))} bytes, generated_at={PUBLIC_DEMO_GENERATED_AT.isoformat()})"
     )
     return 0

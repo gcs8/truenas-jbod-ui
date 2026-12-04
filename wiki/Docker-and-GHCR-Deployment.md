@@ -61,7 +61,7 @@ docker compose up -d
 
 This first-install example pairs the v0.24.0 Compose file and image. Later
 image-only updates preserve the existing compatible Compose file. For immutable
-pins, fetch Compose at the image's source commit and use its registry digest.
+pins, follow the [source commit and image digest checks](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/AGENT_INSTALL.md#2-check-docker-resolve-the-release-and-prepare-the-files).
 
 Open:
 

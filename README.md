@@ -83,7 +83,7 @@ the Internet. Browser mutations must come from the same origin automatically.
 Built-in authentication and explicit public-origin settings are optional.
 
 See [Quick Start](wiki/Quick-Start.md) for health checks and troubleshooting.
-For immutable pins, fetch Compose by source commit and use the matching image digest.
+[Using an AI agent? Start here](docs/AGENT_INSTALL.md). That guide explains how to verify the source commit and image digest.
 
 ## Update
 

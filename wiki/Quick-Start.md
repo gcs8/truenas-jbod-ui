@@ -31,8 +31,7 @@ curl -fsSL \
   https://raw.githubusercontent.com/gcs8/truenas-jbod-ui/v0.24.0/docker-compose.yml
 ```
 
-For immutable pins, fetch the Compose file at the image's source commit and set
-`JBOD_UI_IMAGE` to its registry digest instead of the release tag.
+For immutable pins, follow the [source commit and image digest checks](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/AGENT_INSTALL.md#2-check-docker-resolve-the-release-and-prepare-the-files).
 
 ## 3. Add your TrueNAS connection
 
@@ -183,6 +182,8 @@ Remove the app folder only when you also want to delete its configuration,
 history, mappings, and backups.
 
 ## Next steps
+
+Using an AI agent? [[Start here|Install-with-an-AI-agent]].
 
 - [[TrueNAS CORE Setup|TrueNAS-CORE-Setup]]
 - [[TrueNAS SCALE Setup|TrueNAS-SCALE-Setup]]

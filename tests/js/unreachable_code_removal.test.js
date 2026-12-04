@@ -178,7 +178,7 @@ test("the generic tile callback carries no NVMe arms after the dedicated branch 
   assert.doesNotMatch(generic, /nvme/i, "no NVMe arm after the dedicated branch has returned");
   assert.match(generic, /storage-view-slot-boot/, "the boot-device arm stays");
   assert.match(generic, /buildSatadomRuntimeTileMarkup\(slot, selectedView\)/, "the boot-device markup stays");
-  assert.match(APP_SOURCE, /function buildNvmeRuntimeTileMarkup\(/, "the NVMe renderer stays");
+  assert.match(require("./helpers/main_page_source").mainPageSource(), /function buildNvmeRuntimeTileMarkup\(/, "the NVMe renderer stays");
 });
 
 function sourceFiles(directory, extensions, found = []) {

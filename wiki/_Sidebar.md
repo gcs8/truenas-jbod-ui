@@ -3,6 +3,7 @@
 Getting Started
 
 - [[Quick Start|Quick-Start]]
+- [[Install with an AI agent|Install-with-an-AI-agent]]
 - [[Visual Tour|Visual-Tour]]
 - [[TrueNAS CORE Setup|TrueNAS-CORE-Setup]]
 - [[TrueNAS SCALE Setup|TrueNAS-SCALE-Setup]]
