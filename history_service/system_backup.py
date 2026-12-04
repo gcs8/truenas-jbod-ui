@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import gzip
 import hashlib
 import hmac
 import io
@@ -421,6 +420,8 @@ class BundleMember:
     present: bool
     content: bytes | None
     file_path: Path | None = None
+    verified_size_bytes: int | None = None
+    verified_sha256: str | None = None
 
 
 @dataclass(slots=True)
@@ -460,6 +461,7 @@ class _SegmentedExportSnapshot:
     hot_path: Path
     catalog: dict[str, Any]
     segment_paths: tuple[Path, ...]
+    segment_digests: dict[Path, tuple[int, str]]
 
 
 @dataclass(slots=True)
@@ -2591,6 +2593,7 @@ class SystemBackupService:
             if segmented_snapshot is not None:
                 for segment_path in segmented_snapshot.segment_paths:
                     segment_id = segment_path.stem
+                    verified = segmented_snapshot.segment_digests.get(segment_path)
                     bundle_members.append(
                         BundleMember(
                             key=f"history-segment:{segment_id}",
@@ -2600,6 +2603,8 @@ class SystemBackupService:
                             present=True,
                             content=None,
                             file_path=segment_path,
+                            verified_size_bytes=verified[0] if verified is not None else None,
+                            verified_sha256=verified[1] if verified is not None else None,
                         )
                     )
             manifest = self._build_manifest(
@@ -3332,6 +3337,7 @@ class SystemBackupService:
                 source_snapshot=_ExportSourceSnapshot(workspace / "sources"),
             )
             if segmented_snapshot is not None:
+                segment_digests = segmented_snapshot.segment_digests if scrubber is None else None
                 bundle_members.append(
                     BundleMember(
                         key="history-segment-catalog",
@@ -3342,11 +3348,13 @@ class SystemBackupService:
                         content=self._build_debug_segment_catalog_bytes(
                             segmented_snapshot.catalog,
                             history_segment_paths,
+                            segment_digests=segment_digests,
                         ),
                     )
                 )
                 for segment_path in history_segment_paths:
                     segment_id = segment_path.stem
+                    verified = segment_digests.get(segment_path) if segment_digests is not None else None
                     bundle_members.append(
                         BundleMember(
                             key=f"history-segment:{segment_id}",
@@ -3356,6 +3364,8 @@ class SystemBackupService:
                             present=True,
                             content=None,
                             file_path=segment_path,
+                            verified_size_bytes=verified[0] if verified is not None else None,
+                            verified_sha256=verified[1] if verified is not None else None,
                         )
                     )
             manifest = self._build_manifest(
@@ -4516,13 +4526,13 @@ class SystemBackupService:
     ) -> None:
         """Fail before writing anything when the temp folder cannot hold the export.
 
-        ZIP holds source snapshots and output together. TAR and 7z packaging can
-        additionally hold an uncompressed staging archive. Debug history
-        scrubbing adds one more history-sized file.
+        ZIP and streaming TAR (tar.gz, tar.zst) hold source snapshots and output
+        together. 7z packaging additionally holds an uncompressed staging tree.
+        Debug history scrubbing adds one more history-sized file.
         """
         history_bytes = self._history_source_bytes() if HISTORY_DB_KEY in selected_groups else 0
         payload_bytes = history_bytes + self._non_history_source_bytes(app_settings, selected_groups)
-        copies = 2 if packaging == "zip" else 3
+        copies = 3 if packaging == "7z" else 2
         needed_bytes = copies * payload_bytes
         if scrub_history:
             needed_bytes += history_bytes
@@ -4661,6 +4671,35 @@ class SystemBackupService:
         )
         return Path(backup_path) if backup_path is not None else None
 
+    @staticmethod
+    def _copy_and_hash_segment(
+        source_segment: Path,
+        target_segment: Path,
+    ) -> tuple[int, str]:
+        """Copy an immutable segment into private staging while computing SHA-256 in one pass."""
+        invalid = "Segmented history export segment integrity check failed."
+        digest = hashlib.sha256()
+        copied_bytes = 0
+        out_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        with open_regular_file(source_segment, invalid=invalid, single_link=True) as (src_fd, opened):
+            out_fd = os.open(target_segment, out_flags, 0o600)
+            try:
+                with (
+                    os.fdopen(src_fd, "rb", closefd=False) as source,
+                    os.fdopen(out_fd, "wb") as destination,
+                ):
+                    while chunk := source.read(ARCHIVE_READ_CHUNK_BYTES):
+                        copied_bytes += len(chunk)
+                        digest.update(chunk)
+                        destination.write(chunk)
+                    destination.flush()
+                    os.fsync(destination.fileno())
+                require_unchanged(source_segment, src_fd, opened, changed=invalid)
+            except BaseException:
+                target_segment.unlink(missing_ok=True)
+                raise
+        return copied_bytes, digest.hexdigest()
+
     def _build_segmented_history_snapshot_to_directory(
         self,
         target_dir: Path,
@@ -4673,15 +4712,16 @@ class SystemBackupService:
         segment_root = target_dir / "segments"
         segment_root.mkdir(mode=0o700)
         staged_segments: list[Path] = []
+        segment_digests: dict[Path, tuple[int, str]] = {}
         catalog: dict[str, Any]
-        source_segments: tuple[Path, ...]
         catalog_record: dict[str, Any]
         with history_write_lock(self.store.file_path, blocking=False):
             with self.store._lock:
                 catalog_record = record_restore_file(catalog_path)
-                reader = SegmentedHistoryReader.from_catalog(
+                raw_catalog, catalog_segments, _ = SegmentedHistoryReader.load_catalog_metadata(
                     hot_path=self.store.file_path,
                     catalog_path=catalog_path,
+                    enforce_segment_limit=True,
                 )
                 with closing(self.store._connect(migration_lock_held=True)) as source_connection, closing(
                     sqlite3.connect(hot_path)
@@ -4692,11 +4732,10 @@ class SystemBackupService:
                 os.chmod(hot_path, 0o600)
                 with hot_path.open("rb", buffering=0) as stream:
                     os.fsync(stream.fileno())
-                source_segments = reader.verify_catalog_segments()
-                catalog = dict(reader.catalog_payload())
+                catalog = dict(raw_catalog)
                 if not restore_file_matches(catalog_path, catalog_record):
                     raise ValueError("Segmented history export catalog changed during verification.")
-                referenced_segments = {path.absolute() for path in source_segments}
+                referenced_segments = {segment.path.absolute() for segment in catalog_segments}
                 live_hot_path = self.store.file_path.absolute()
                 unreferenced_segments = [
                     path
@@ -4708,28 +4747,23 @@ class SystemBackupService:
                 ]
                 if unreferenced_segments:
                     raise ValueError("Segmented history export contains an unreferenced segment file.")
-        catalog_segments = catalog.get("segments")
-        if not isinstance(catalog_segments, list):
-            raise ValueError("Segmented history catalog is invalid.")
-        expected_segments = {
-            str(entry.get("file_name")): entry
-            for entry in catalog_segments
-            if isinstance(entry, dict)
-        }
-        for source_segment in source_segments:
-            target_segment = segment_root / source_segment.name
-            shutil.copyfile(source_segment, target_segment)
-            os.chmod(target_segment, 0o600)
-            with target_segment.open("rb", buffering=0) as stream:
-                os.fsync(stream.fileno())
-            expected = expected_segments.get(source_segment.name)
-            if (
-                expected is None
-                or target_segment.stat().st_size != expected.get("size_bytes")
-                or self._extracted_member_sha256(target_segment) != expected.get("sha256")
-            ):
+        for segment in catalog_segments:
+            SegmentedHistoryReader._require_no_sqlite_sidecars(segment.path)
+            target_segment = segment_root / segment.path.name
+            copied_size, actual_sha256 = self._copy_and_hash_segment(
+                segment.path,
+                target_segment,
+            )
+            if copied_size != segment.size_bytes or actual_sha256 != segment.sha256:
+                target_segment.unlink(missing_ok=True)
                 raise ValueError("Segmented history export segment integrity check failed.")
+            SegmentedHistoryReader.verify_segment_coverage(
+                target_segment,
+                coverage_start=segment.coverage_start,
+                coverage_end=segment.coverage_end,
+            )
             staged_segments.append(target_segment)
+            segment_digests[target_segment] = (copied_size, actual_sha256)
         if not restore_file_matches(catalog_path, catalog_record):
             raise ValueError("Segmented history export catalog changed during segment copy.")
         _ImportActivationTransaction._fsync_directory(segment_root)
@@ -4738,22 +4772,31 @@ class SystemBackupService:
             hot_path=hot_path,
             catalog=catalog,
             segment_paths=tuple(staged_segments),
+            segment_digests=segment_digests,
         )
 
     def _build_debug_segment_catalog_bytes(
         self,
         catalog: dict[str, Any],
         segment_paths: tuple[Path, ...],
+        *,
+        segment_digests: Mapping[Path, tuple[int, str]] | None = None,
     ) -> bytes:
         paths_by_name = {path.name: path for path in segment_paths}
         debug_segments: list[dict[str, Any]] = []
         for entry in catalog.get("segments") or []:
             segment_path = paths_by_name[str(entry["file_name"])]
+            cached = segment_digests.get(segment_path) if segment_digests is not None else None
+            if cached is not None and segment_path.stat(follow_symlinks=False).st_size == cached[0]:
+                size_bytes, sha256 = cached
+            else:
+                size_bytes = segment_path.stat().st_size
+                sha256 = self._extracted_member_sha256(segment_path)
             debug_segments.append(
                 {
                     **entry,
-                    "size_bytes": segment_path.stat().st_size,
-                    "sha256": self._extracted_member_sha256(segment_path),
+                    "size_bytes": size_bytes,
+                    "sha256": sha256,
                 }
             )
         debug_catalog = {**catalog, "segments": debug_segments}
@@ -5561,6 +5604,12 @@ class SystemBackupService:
         if not member.present:
             return 0, None
         if member.file_path is not None:
+            if (
+                member.verified_size_bytes is not None
+                and member.verified_sha256 is not None
+                and member.file_path.stat(follow_symlinks=False).st_size == member.verified_size_bytes
+            ):
+                return member.verified_size_bytes, member.verified_sha256
             digest = hashlib.sha256()
             size_bytes = 0
             with member.file_path.open("rb") as source:
@@ -5570,6 +5619,21 @@ class SystemBackupService:
             return size_bytes, digest.hexdigest()
         content = member.content or b""
         return len(content), hashlib.sha256(content).hexdigest()
+
+    @staticmethod
+    def _plan_export_tar_bundle(
+        bundle_members: list[BundleMember],
+        manifest_bytes: bytes,
+    ) -> backup_tar.PlannedTarArchive:
+        planned_items: list[tuple[str, bytes | None, Path | None]] = [
+            ("manifest.json", manifest_bytes, None)
+        ]
+        for member in sorted(
+            (item for item in bundle_members if item.present),
+            key=lambda item: item.archive_path,
+        ):
+            planned_items.append((member.archive_path, member.content, member.file_path))
+        return backup_tar.plan_tar_archive(planned_items)
 
     def _build_archive_to_path(
         self,
@@ -5591,10 +5655,12 @@ class SystemBackupService:
             raise ValueError("Backup bundle manifest exceeds its size limit.")
         if (stream_encrypted or packaging == "7z") and self._is_full_manifest(manifest):
             payload = sum(entry["size_bytes"] for entry in manifest["files"])
-            # At this point snapshots already occupy disk. Room for the plain
-            # stage and packed output, including block rounding and headers.
+            # At this point snapshots already occupy disk. 7z stages an
+            # uncompressed tree before packing; streaming tar.zst writes only
+            # the compressed output directly.
             stage = payload + len(manifest_bytes) + 1024 * (len(bundle_members) + 1) + tarfile.RECORDSIZE
-            backup_capacity.require_space(output_path.parent, 2 * stage + stage // 100, "Export")
+            needed = (2 * stage if packaging == "7z" else stage) + stage // 100
+            backup_capacity.require_space(output_path.parent, needed, "Export")
         else:
             self._validate_export_manifest_non_history_aggregate(manifest, manifest_size=len(manifest_bytes))
         if packaging == "zip":
@@ -5619,44 +5685,31 @@ class SystemBackupService:
         if packaging in {"tar.gz", "tar.zst"}:
             if packaging == "tar.zst" and zstd is None:
                 raise ValueError("tar.zst export requires the optional 'zstandard' dependency.")
-            tar_path = output_path.with_name(f".{output_path.name}.tar.tmp")
-            try:
-                with tarfile.open(tar_path, mode="w") as archive:
-                    self._write_tar_bundle(archive, bundle_members, manifest_bytes)
-                self._validate_export_tar_physical_members(tar_path)
-                tar_size = tar_path.stat().st_size
-                if packaging == "tar.gz":
-                    with tar_path.open("rb") as source, output_path.open("wb") as output:
-                        with gzip.GzipFile(
-                            fileobj=output,
-                            mode="wb",
-                            compresslevel=9,
-                            mtime=0,
-                        ) as compressed:
-                            shutil.copyfileobj(
-                                source,
-                                compressed,
-                                length=ARCHIVE_READ_CHUNK_BYTES,
-                            )
-                elif stream_encrypted:
-                    assert zstd is not None and passphrase
-                    self._write_stream_encrypted_zstd(tar_path, tar_size, output_path, passphrase)
-                else:
-                    assert zstd is not None
-                    with tar_path.open("rb") as source, output_path.open("wb") as output:
-                        with zstd.ZstdCompressor(level=9).stream_writer(
-                            output,
-                            size=tar_size,
-                            closefd=False,
-                        ) as compressed:
-                            shutil.copyfileobj(
-                                source,
-                                compressed,
-                                length=ARCHIVE_READ_CHUNK_BYTES,
-                            )
-            finally:
-                tar_path.unlink(missing_ok=True)
-            return tar_size
+            plan = self._plan_export_tar_bundle(bundle_members, manifest_bytes)
+            self._preflight_tar_archive(
+                plan,
+                member_limit=plan.tar_size,
+                expanded_limit=plan.tar_size,
+                allow_large_pax=True,
+            )
+            return backup_tar.write_compressed_tar_atomically(
+                plan,
+                output_path,
+                packaging=packaging,
+                chunk_size=ARCHIVE_READ_CHUNK_BYTES,
+                zstd_module=zstd,
+                stream_encrypted=stream_encrypted,
+                passphrase=passphrase,
+                sealer_factory=stream_envelope.StreamSealer,
+                zstd_stream_level=STREAM_ENCRYPTED_ZSTD_LEVEL,
+                zstd_stream_threads=STREAM_ENCRYPTED_ZSTD_THREADS,
+                validate_stream_ratio=lambda compressed_in, expanded_size: self._validate_declared_archive_limits(
+                    [(compressed_in, expanded_size)],
+                    compressed_total=compressed_in,
+                    member_limit=None,
+                    expanded_limit=None,
+                ),
+            )
         raise ValueError(f"Unsupported backup packaging '{packaging}'.")
 
     @classmethod
@@ -5727,14 +5780,17 @@ class SystemBackupService:
         manifest_bytes: bytes,
     ) -> None:
         cls._add_tar_member(archive, "manifest.json", manifest_bytes)
-        for member in bundle_members:
-            if not member.present:
-                continue
+        for member in sorted(
+            (item for item in bundle_members if item.present),
+            key=lambda item: item.archive_path,
+        ):
             if member.file_path is None:
                 cls._add_tar_member(archive, member.archive_path, member.content or b"")
                 continue
-            info = tarfile.TarInfo(name=member.archive_path)
-            info.size = member.file_path.stat().st_size
+            info = backup_tar.deterministic_tar_info(
+                member.archive_path,
+                member.file_path.stat().st_size,
+            )
             with member.file_path.open("rb") as source:
                 archive.addfile(info, source)
 
@@ -5827,6 +5883,7 @@ class SystemBackupService:
                         decrypted_archive,
                         passphrase,
                     )
+                    private_archive.unlink()
                     private_archive = decrypted_archive
                 parsed = self._read_plain_archive_file(
                     private_archive,
@@ -5974,10 +6031,10 @@ class SystemBackupService:
 
         tar_path = workspace / "bundle.tar"
         self._decompress_tar_archive_to_file(archive_path, tar_path, packaging)
-        with tar_path.open("rb") as raw_tar:
-            with mmap.mmap(raw_tar.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
-                preflight_tar_paths = self._preflight_tar_archive(mapped)
         try:
+            with tar_path.open("rb") as raw_tar:
+                with mmap.mmap(raw_tar.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
+                    preflight_tar_paths = self._preflight_tar_archive(mapped)
             with tarfile.open(tar_path, mode="r:") as archive:
                 members = self._read_bounded_tar_members(archive)
                 physical_paths = [member.name for member in members if member.isfile()]
@@ -5999,10 +6056,88 @@ class SystemBackupService:
                 )
         except tarfile.TarError as exc:
             raise ValueError("Backup bundle TAR archive is corrupted.") from exc
+        finally:
+            tar_path.unlink(missing_ok=True)
         return manifest, extracted, packaging, {
             "encrypted": False,
             "_cleanup_root": workspace,
         }
+
+    def _stream_extract_file_backed_tar_zst(
+        self,
+        archive_path: Path,
+        *,
+        tar_size: int,
+        extract_dir: Path,
+    ) -> tuple[dict[str, Any], dict[str, ExtractedMember]] | None:
+        """Stream-decompress and extract a manifest-first tar.zst without staging bundle.tar."""
+        assert zstd is not None
+        archive_size = archive_path.stat(follow_symlinks=False).st_size
+        output_limit = min(tar_size, MAX_ARCHIVE_COMPRESSION_RATIO * max(archive_size, 1))
+
+        def admit_manifest(
+            manifest_bytes: bytes, manifest_size: int
+        ) -> tuple[dict[str, Any], dict[str, tuple[str, int]]]:
+            manifest = self._load_manifest(manifest_bytes)
+            self._validate_manifest_before_extraction(manifest, file_backed=True)
+            self._validate_restore_schema_support(manifest)
+            expected_by_path: dict[str, tuple[str, int]] = {}
+            planned_listing: list[dict[str, str]] = [
+                {"Path": "manifest.json", "Size": str(manifest_size)}
+            ]
+            for raw_entry in manifest.get("files", []):
+                if not isinstance(raw_entry, dict):
+                    continue
+                archive_member_path = self._normalize_archive_member_path(
+                    str(raw_entry.get("archive_path") or "")
+                )
+                declared_size = raw_entry.get("size_bytes")
+                if type(declared_size) is not int or declared_size < 0:
+                    raise ValueError("Backup bundle manifest member size is invalid.")
+                key = str(raw_entry.get("key") or archive_member_path).strip()
+                expected_by_path[archive_member_path] = (key, declared_size)
+                planned_listing.append(
+                    {"Path": archive_member_path, "Size": str(declared_size)}
+                )
+            self._validate_7z_listing_against_manifest(planned_listing, manifest)
+            backup_capacity.require_space(
+                extract_dir,
+                sum(size for _, size in expected_by_path.values()),
+                "Restore",
+            )
+            return manifest, expected_by_path
+
+        def finalize_listing(
+            physical_paths: list[str],
+            listed_members: list[dict[str, str]],
+            manifest: dict[str, Any],
+        ) -> None:
+            self._validate_unique_physical_archive_paths(physical_paths)
+            self._validate_supported_physical_archive_paths(physical_paths, manifest)
+            self._validate_7z_listing_against_manifest(listed_members, manifest)
+
+        with archive_path.open("rb") as source:
+            zstd_stream = backup_tar.BoundedZstdStream(
+                source,
+                decompressor=zstd.ZstdDecompressor().decompressobj(read_across_frames=False),
+                output_limit=output_limit,
+                expanded_limit=tar_size,
+                input_chunk_bytes=ZSTD_BOUNDED_INPUT_BYTES,
+                zstd_error=zstd.ZstdError,
+            )
+            return backup_tar.stream_extract_manifest_first_tar(
+                zstd_stream,
+                expected_tar_size=tar_size,
+                extract_dir=extract_dir,
+                max_manifest_bytes=MAX_MANIFEST_BYTES,
+                member_count_limit=MAX_ARCHIVE_MEMBER_COUNT,
+                metadata_limit=MAX_ARCHIVE_METADATA_BYTES,
+                chunk_size=ARCHIVE_READ_CHUNK_BYTES,
+                normalize_path=self._normalize_archive_member_path,
+                safe_child_path=self._safe_child_path,
+                admit_manifest=admit_manifest,
+                finalize_listing=finalize_listing,
+            )
 
     def _read_file_backed_tar_zst(
         self,
@@ -6010,7 +6145,7 @@ class SystemBackupService:
         *,
         workspace: Path,
     ) -> tuple[dict[str, Any], dict[str, ExtractedMember], ArchivePackaging, dict[str, Any]]:
-        """Stage the authenticated zstd frame, then admit its manifest-bound members."""
+        """Stream-extract the authenticated zstd frame into manifest-bound members."""
 
         # Every TJBENC02 producer records the exact TAR size in its zstd frame.
         # Check it before expanding anything, and enforce it on the actual output.
@@ -6026,12 +6161,26 @@ class SystemBackupService:
         if tar_size > MAX_ARCHIVE_COMPRESSION_RATIO * archive_path.stat().st_size:
             raise ValueError("Backup bundle archive compression ratio exceeds its limit.")
         # Framing and manifest are not payload charged to the operator. Bound the
-        # largest possible difference before writing the private TAR copy.
+        # largest possible difference before expanding any member bytes.
         overhead = MAX_ARCHIVE_METADATA_BYTES + MAX_MANIFEST_BYTES + 1024 * MAX_ARCHIVE_MEMBER_COUNT + tarfile.RECORDSIZE
         backup_capacity.check_operator_limit(max(0, tar_size - overhead))
         backup_capacity.require_space(workspace, tar_size, "Restore")
         extract_dir = workspace / "extract"
         extract_dir.mkdir(mode=0o700)
+        streamed = self._stream_extract_file_backed_tar_zst(
+            archive_path,
+            tar_size=tar_size,
+            extract_dir=extract_dir,
+        )
+        if streamed is not None:
+            manifest, extracted = streamed
+            archive_path.unlink(missing_ok=True)
+            return manifest, extracted, "tar.zst", {
+                "encrypted": False,
+                "_cleanup_root": workspace,
+            }
+        # Fallback when a hand-built archive does not place manifest.json first:
+        # stage bundle.tar so manifest checks still precede extraction, then unlink.
         tar_path = workspace / "bundle.tar"
         self._decompress_tar_archive_to_file(
             archive_path,
@@ -6040,11 +6189,10 @@ class SystemBackupService:
             expanded_limit=tar_size,
         )
         if tar_path.stat().st_size != tar_size:
+            tar_path.unlink(missing_ok=True)
             raise ValueError("Backup bundle TAR size does not match its zstd frame.")
         archive_path.unlink()
         try:
-            # Positional reads, not mmap: a multi-GiB tar must fit the 1 GiB
-            # restore address-space budget.
             with tar_path.open("rb", buffering=0) as raw_tar:
                 preflight_tar_paths = self._preflight_tar_archive(
                     _PreadView(raw_tar.fileno()),
@@ -6068,7 +6216,6 @@ class SystemBackupService:
                 )
                 self._validate_restore_schema_support(manifest)
                 self._validate_supported_physical_archive_paths(physical_paths, manifest)
-                # Bind every physical payload size to the same manifest as 7z.
                 self._validate_7z_listing_against_manifest(
                     [{"Path": member.name, "Size": str(member.size)} for member in members],
                     manifest,
@@ -6924,8 +7071,7 @@ class SystemBackupService:
 
     @staticmethod
     def _add_tar_member(archive: tarfile.TarFile, archive_path: str, content: bytes) -> None:
-        info = tarfile.TarInfo(name=archive_path)
-        info.size = len(content)
+        info = backup_tar.deterministic_tar_info(archive_path, len(content))
         archive.addfile(info, io.BytesIO(content))
 
     @classmethod
