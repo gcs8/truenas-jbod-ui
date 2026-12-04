@@ -715,6 +715,20 @@ class CIShardContractTests(unittest.TestCase):
         self.assertEqual(combine["if"], "matrix.python-version == '3.14'")
         self.assertIn("coverage xml -o coverage.xml", combine["run"])
 
+    def test_promtool_and_compileall_are_scoped_to_shard_one_per_python_version(self) -> None:
+        shard_job = self.workflow["jobs"]["python-unittest"]
+        steps_by_name = {step.get("name"): step for step in shard_job["steps"]}
+        for step_name in (
+            "Install pinned promtool",
+            "Validate starter Prometheus alert rules",
+            "Compile Python source",
+        ):
+            with self.subTest(step=step_name):
+                self.assertIn(step_name, steps_by_name)
+                self.assertEqual(steps_by_name[step_name].get("if"), "matrix.shard == '1'")
+        # test_prometheus_alert_rules depends on promtool being installed on its shard.
+        self.assertIn("test_prometheus_alert_rules", run_test_shard.SHARDS["1"])
+
 
 def _flatten(suite: unittest.TestSuite):
     for item in suite:
