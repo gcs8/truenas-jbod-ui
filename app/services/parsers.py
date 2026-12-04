@@ -3335,8 +3335,12 @@ def extract_enclosure_slot_candidates(
                 value = candidate.get(key)
                 if not isinstance(value, str):
                     continue
-                if key in ("dev", "device") and DEVICE_NAME_REGEX.fullmatch(value.strip()):
-                    device_hint = normalize_device_name(value)
+                stripped = value.strip()
+                if is_geom_label_path(stripped) or is_persistent_device_path(stripped):
+                    device_hint = normalize_device_name(stripped)
+                    break
+                if key in ("dev", "device") and DEVICE_NAME_REGEX.fullmatch(stripped):
+                    device_hint = normalize_device_name(stripped)
                     break
                 matched = DEVICE_REGEX.search(value)
                 if matched:
