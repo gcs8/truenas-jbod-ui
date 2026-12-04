@@ -30,10 +30,12 @@ from history_service.hot_summary_counts import (
 )
 from history_service.operation_bounds import validate_store_scope_request
 from history_service.scope_history_queries import (
+    SCOPE_HISTORY_UNION_MAX_SLOTS,
     build_scope_coverage_query,
     build_scope_events_query,
     build_scope_metric_rollups_query,
     build_scope_metric_samples_query,
+    min_rows_for_union_all,
 )
 from history_service.metric_observations import (
     apply_observations,
@@ -4331,6 +4333,15 @@ class HistoryStore:
             # slot-discovery query budget for bounded coverage metadata,
             # rollup presence discovery, and O(1) table row counts.
             if metric_limits:
+                scope_count_limits: dict[str, int] | None = None
+                if 1 <= len(slot_numbers) <= SCOPE_HISTORY_UNION_MAX_SLOTS:
+                    max_metric_limit = max(metric_limits.values(), default=0)
+                    scope_count_limits = {
+                        "metric_samples": min_rows_for_union_all(len(slot_numbers), max_metric_limit),
+                        "metric_rollups": min_rows_for_union_all(len(slot_numbers), max_metric_limit),
+                    }
+                    if event_limit > 0:
+                        scope_count_limits["slot_events"] = min_rows_for_union_all(len(slot_numbers), event_limit)
                 coverage_sql, coverage_parameters = build_scope_coverage_query(
                     system_id,
                     enclosure_key,
@@ -4338,20 +4349,21 @@ class HistoryStore:
                     metric_names=tuple(metric_limits),
                     since=since,
                     include_observations=has_observation_column(connection),
-                    include_table_counts=bool(
-                        connection.execute("PRAGMA table_info(history_table_counts)").fetchone()
-                    ),
+                    scope_count_limits=scope_count_limits,
                 )
                 for row in connection.execute(coverage_sql, coverage_parameters).fetchall():
                     row_slot = int(row["slot"])
                     if row_slot < 0:
                         marker = str(row["markers"] or "")
                         if "=" in marker:
-                            table_name, count_text = marker.split("=", 1)
-                            try:
-                                table_counts[table_name] = int(count_text)
-                            except ValueError:
-                                pass
+                            table_name, marker_value = marker.split("=", 1)
+                            if marker_value == "dense" and scope_count_limits and table_name in scope_count_limits:
+                                table_counts[table_name] = scope_count_limits[table_name]
+                            else:
+                                try:
+                                    table_counts[table_name] = int(marker_value)
+                                except ValueError:
+                                    pass
                         continue
                     if row["markers"]:
                         observations[row_slot] = row["markers"]

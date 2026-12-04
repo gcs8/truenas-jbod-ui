@@ -55,6 +55,18 @@ def _compact_json(value: Any) -> str:
     return json.dumps(value, separators=(",", ":"))
 
 
+_SCOPE_COUNT_TABLES = frozenset({"slot_events", "metric_samples", "metric_rollups"})
+
+
+def min_rows_for_union_all(arm_count: int, row_limit: int) -> int:
+    """Minimum scope-local rows required for per-slot `UNION ALL` to beat `ROW_NUMBER()`."""
+
+    return max(
+        SCOPE_HISTORY_UNION_MIN_TABLE_ROWS,
+        arm_count * max(row_limit + 1, SCOPE_HISTORY_UNION_MIN_ROWS_PER_SLOT),
+    )
+
+
 def should_use_union_all(
     arm_count: int,
     row_limit: int,
@@ -69,11 +81,7 @@ def should_use_union_all(
         return False
     if table_row_count is None:
         return True
-    min_rows = max(
-        SCOPE_HISTORY_UNION_MIN_TABLE_ROWS,
-        arm_count * max(row_limit + 1, SCOPE_HISTORY_UNION_MIN_ROWS_PER_SLOT),
-    )
-    return table_row_count >= min_rows
+    return table_row_count >= min_rows_for_union_all(arm_count, row_limit)
 
 
 def _fallback_scope_where(
@@ -97,9 +105,9 @@ def build_scope_coverage_query(
     metric_names: Sequence[str],
     since: str | None,
     include_observations: bool,
-    include_table_counts: bool,
+    scope_count_limits: dict[str, int] | None = None,
 ) -> tuple[str, list[Any]]:
-    """Return `(sql, parameters)` for bounded rollup-presence, observations, and table counts."""
+    """Return `(sql, parameters)` for bounded rollup-presence, observations, and scope-local density probes."""
 
     where_clauses, parameters = _fallback_scope_where(system_id, enclosure_key, slot_numbers)
     rollup_where = [*where_clauses]
@@ -119,10 +127,15 @@ def build_scope_coverage_query(
             f"WHERE {' AND '.join(where_clauses)} AND metric_observations_json != '{{}}'"
         )
         rollup_parameters.extend(parameters)
-    if include_table_counts:
-        sql += (
-            " UNION ALL SELECT -1, NULL, table_name || '=' || row_count FROM history_table_counts"
-        )
+    if scope_count_limits:
+        for table_name, probe_limit in scope_count_limits.items():
+            if table_name not in _SCOPE_COUNT_TABLES or probe_limit <= 0:
+                continue
+            sql += (
+                f" UNION ALL SELECT -1, NULL, '{table_name}=dense' WHERE EXISTS ("
+                f"SELECT 1 FROM main.{table_name} WHERE system_id = ? AND enclosure_key = ? LIMIT 1 OFFSET ?)"
+            )
+            rollup_parameters.extend((system_id, enclosure_key, int(probe_limit) - 1))
     return sql, rollup_parameters
 
 
@@ -372,28 +385,26 @@ def build_scope_metric_rollups_query(
             return "\nUNION ALL\n".join(arms), union_parameters
 
     counter_metrics_sql = ", ".join(f"'{name}'" for name in counter_metrics)
-    quota_slots = [slot for slot, _, _ in normalized_quotas]
     quotas_json = _compact_json([[slot, remaining, boundary] for slot, remaining, boundary in normalized_quotas])
     rollup_where = [
-        "system_id = ?",
-        "enclosure_key = ?",
-        "slot IN (SELECT value FROM json_each(?))",
-        "metric_name = ?",
-        "bucket_seconds = ?",
+        "metric_rollups.system_id = ?",
+        "metric_rollups.enclosure_key = ?",
+        "metric_rollups.slot = quotas.slot_number",
+        "metric_rollups.metric_name = ?",
+        "metric_rollups.bucket_seconds = ?",
         "(quotas.boundary IS NULL OR CASE"
-        f" WHEN metric_name IN ({counter_metrics_sql})"
-        " THEN last_observed_at ELSE bucket_start END < quotas.boundary)",
+        f" WHEN metric_rollups.metric_name IN ({counter_metrics_sql})"
+        " THEN metric_rollups.last_observed_at ELSE metric_rollups.bucket_start END < quotas.boundary)",
     ]
     rollup_parameters: list[Any] = [
         quotas_json,
         system_id,
         enclosure_key,
-        _compact_json(quota_slots),
         metric_name,
         bucket_seconds,
     ]
     if since is not None:
-        rollup_where.append("bucket_start >= ?")
+        rollup_where.append("metric_rollups.bucket_start >= ?")
         rollup_parameters.append(since)
     sql = f"""
     WITH quotas AS (
@@ -409,11 +420,11 @@ def build_scope_metric_rollups_query(
 {_indent_sql(projection_sql, 2)},
             quotas.remaining AS remaining,
             ROW_NUMBER() OVER (
-                PARTITION BY slot, metric_name
-                ORDER BY bucket_start DESC
+                PARTITION BY metric_rollups.slot, metric_rollups.metric_name
+                ORDER BY metric_rollups.bucket_start DESC
             ) AS row_number
-        FROM metric_rollups
-        JOIN quotas ON quotas.slot_number = metric_rollups.slot
+        FROM quotas
+        CROSS JOIN metric_rollups
         WHERE {' AND '.join(rollup_where)}
     )
     WHERE row_number <= remaining
