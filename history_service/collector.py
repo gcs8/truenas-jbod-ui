@@ -2513,14 +2513,19 @@ class HistoryCollector:
                 else:
                     enclosure_started = time.perf_counter()
                     try:
-                        # Rebuild sibling shelves from the pass's freshly collected source bundle
-                        # (force=true&reuse_sources=true) when the primary refresh actually ran.
+                        # Rebuild sibling shelves with force=true&reuse_sources=true so they reuse the
+                        # cached source bundle while unexpired within its TTL (or refresh if expired).
                         sibling_read = await self._fetch_inventory_read(
                             system_id=system_id,
                             enclosure_id=enclosure_id,
                             force=system_forced_succeeded,
                             reuse_sources=system_forced_succeeded,
                         )
+                        if system_forced_succeeded and not sibling_read.forced_succeeded:
+                            raise HistorySourceError.timeout(
+                                f"Forced inventory read for {system_id} enclosure {enclosure_id} fell back to cached during timeout hold",
+                                timeout_seconds=self._fresh_request_timeout_seconds(),
+                            )
                         snapshot = sibling_read.payload
                     except HistoryCollectionStopping:
                         raise
@@ -2576,7 +2581,7 @@ class HistoryCollector:
         reuse_sources: bool = False,
     ) -> None:
         try:
-            # Rebuild storage views from the system's just-refreshed source bundle without re-forcing the appliance.
+            # Rebuild storage views reusing the cached source bundle while unexpired within its TTL.
             if getattr(self._enumerate_storage_view_scopes, "__func__", None) is HistoryCollector._enumerate_storage_view_scopes:
                 storage_view_scopes = await self._enumerate_storage_view_scopes(
                     system_id,
@@ -2645,22 +2650,21 @@ class HistoryCollector:
         *,
         force: bool = False,
         reuse_sources: bool = False,
-    ) -> dict[str, Any]:
+    ) -> _EnumerationRead:
         if getattr(self._fetch_storage_views, "__func__", None) is HistoryCollector._fetch_storage_views:
             params: dict[str, Any] = {"system_id": system_id}
             if enclosure_id:
                 params["enclosure_id"] = enclosure_id
-            return (
-                await self._fetch_enumeration_result(
-                    "/api/storage-views", params, force=force, reuse_sources=reuse_sources,
-                )
-            ).payload
+            return await self._fetch_enumeration_result(
+                "/api/storage-views", params, force=force, reuse_sources=reuse_sources,
+            )
         kwargs: dict[str, Any] = {"system_id": system_id, "force": force}
         if enclosure_id is not None:
             kwargs["enclosure_id"] = enclosure_id
         if reuse_sources and callable_accepts_kwarg(self._fetch_storage_views, "reuse_sources"):
             kwargs["reuse_sources"] = True
-        return await self._fetch_storage_views(**kwargs)
+        payload = await self._fetch_storage_views(**kwargs)
+        return _EnumerationRead(payload=payload, forced_succeeded=bool(force))
 
     async def _fetch_inventory(
         self,
@@ -2746,15 +2750,20 @@ class HistoryCollector:
         force_inventory: bool = False,
         reuse_sources: bool = False,
     ) -> list[ScopeSnapshot]:
-        payload = await self._fetch_storage_views_read(
+        storage_views_read = await self._fetch_storage_views_read(
             system_id=system_id,
             force=force_inventory,
             reuse_sources=reuse_sources,
         )
+        if force_inventory and not storage_views_read.forced_succeeded:
+            raise HistorySourceError.timeout(
+                f"Forced storage-view read for {system_id} fell back to cached during timeout hold",
+                timeout_seconds=self._fresh_request_timeout_seconds(),
+            )
         return build_storage_view_scopes(
             system_id,
             system_snapshot,
-            payload,
+            storage_views_read.payload,
             slot_occupancy_fn=slot_occupancy,
         )
 

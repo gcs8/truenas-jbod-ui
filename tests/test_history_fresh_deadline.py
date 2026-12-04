@@ -345,6 +345,63 @@ class _LoopbackKeepAliveHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
+        if parsed.path == "/redirect-308":
+            self.send_response(308)
+            self.send_header("Location", "/redirect-target")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if parsed.path == "/redirect-cross-origin":
+            self.send_response(302)
+            self.send_header("Location", "http://origin-b.invalid:8002/redirect-target")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if parsed.path == "/redirect-loop":
+            hop = int((query.get("hop") or ["0"])[0])
+            self.send_response(302)
+            self.send_header("Location", f"/redirect-loop?hop={hop + 1}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if parsed.path == "/redirect-oversized-fixed":
+            body = b"R" * 4096
+            self.send_response(302)
+            self.send_header("Location", "/redirect-target")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+        if parsed.path == "/redirect-oversized-chunked":
+            self.send_response(302)
+            self.send_header("Location", "/redirect-target")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            chunk = b"r" * 512
+            try:
+                for _ in range(10):
+                    self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                    self.wfile.flush()
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+        if parsed.path == "/truncated-fixed":
+            self.close_connection = True
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "40")
+            self.end_headers()
+            try:
+                self.wfile.write(b'{"ok":true}')
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            return
         if parsed.path == "/redirect-target":
             payload = {"ok": True, "method": method, "echo": raw_req_body.decode("utf-8", errors="replace")}
             body = json.dumps(payload).encode("utf-8")
@@ -1018,6 +1075,198 @@ class ForcedRefreshAndParallelEnumerationTests(unittest.IsolatedAsyncioTestCase)
             force_source_refresh=False,
         )
 
+    async def test_forced_pass_marks_incomplete_and_skips_timeout_held_sibling_and_storage_view(self) -> None:
+        # Case A: healthy forced primary (shelf-a) + timeout hold on shelf-b alone.
+        collector = _collector()
+        clock = [3000.0]
+
+        def fake_fetch_sibling_held(path, params, method, body, headers, timeout):  # noqa: ANN001
+            if path == "/api/inventory":
+                enclosure_id = params.get("enclosure_id") or "shelf-a"
+                is_forced = params.get("force") == "true"
+                if enclosure_id == "shelf-b" and is_forced:
+                    raise HistorySourceError.timeout("shelf-b timed out", timeout_seconds=120)
+                tag = "FRESH" if is_forced else "CACHED"
+                return {
+                    "systems": [{"id": "core-a", "label": "Archive CORE"}],
+                    "selected_system_id": "core-a",
+                    "selected_system_label": "Archive CORE",
+                    "selected_system_platform": "core",
+                    "selected_enclosure_id": enclosure_id,
+                    "selected_enclosure_label": f"Shelf {enclosure_id}",
+                    "enclosures": [
+                        {"id": "shelf-a", "label": "Shelf A"},
+                        {"id": "shelf-b", "label": "Shelf B"},
+                    ],
+                    "sources": {"api": {"enabled": True, "ok": True}},
+                    "slots": [{"slot": 0, "present": True, "serial": f"SYNTH-{tag}-{enclosure_id}"}],
+                }
+            return {"system_label": "Archive CORE", "views": []}
+
+        with (
+            patch.object(collector, "_fetch_json_sync", side_effect=fake_fetch_sibling_held),
+            patch("history_service.collector.time.monotonic", side_effect=lambda: clock[0]),
+        ):
+            # Trigger timeout hold on shelf-b alone.
+            with self.assertRaises(HistorySourceError):
+                await collector._fetch_inventory(system_id="core-a", enclosure_id="shelf-b", force=True)
+
+            clock[0] += 30
+            scopes = await collector._enumerate_scopes(force_inventory=True)
+
+        self.assertFalse(collector._scope_enumeration_complete)
+        self.assertEqual([(s.system_id, s.enclosure_id) for s in scopes], [("core-a", "shelf-a")])
+        self.assertEqual(scopes[0].snapshot["slots"][0]["serial"], "SYNTH-FRESH-shelf-a")
+        self.assertTrue(
+            any(
+                entry["system_id"] == "core-a"
+                and entry["enclosure_id"] == "shelf-b"
+                and entry["reason"] == "inventory_unavailable"
+                for entry in collector._unreadable_scopes
+            )
+        )
+
+        # Case B: healthy forced primary + sibling, with timeout hold on /api/storage-views alone.
+        collector_sv = _collector()
+        clock_sv = [4000.0]
+
+        def fake_fetch_sv_held(path, params, method, body, headers, timeout):  # noqa: ANN001
+            is_forced = params.get("force") == "true"
+            if path == "/api/storage-views":
+                if is_forced:
+                    raise HistorySourceError.timeout("storage-views timed out", timeout_seconds=120)
+                return {
+                    "system_label": "Archive CORE",
+                    "views": [
+                        {
+                            "id": "boot-doms",
+                            "label": "Boot SATADOMs",
+                            "source": "inventory_binding",
+                            "backing_enclosure_id": "shelf-a",
+                            "slots": [
+                                {
+                                    "slot_index": 0,
+                                    "slot_label": "BOOT-0",
+                                    "occupied": True,
+                                    "state": "matched",
+                                    "serial": "SYNTH-CACHED-BOOT",
+                                }
+                            ],
+                        }
+                    ],
+                }
+            enclosure_id = params.get("enclosure_id") or "shelf-a"
+            return {
+                "systems": [{"id": "core-a", "label": "Archive CORE"}],
+                "selected_system_id": "core-a",
+                "selected_system_label": "Archive CORE",
+                "selected_system_platform": "core",
+                "selected_enclosure_id": enclosure_id,
+                "selected_enclosure_label": f"Shelf {enclosure_id}",
+                "enclosures": [
+                    {"id": "shelf-a", "label": "Shelf A"},
+                    {"id": "shelf-b", "label": "Shelf B"},
+                ],
+                "sources": {"api": {"enabled": True, "ok": True}},
+                "slots": [{"slot": 0, "present": True, "serial": f"SYNTH-FRESH-{enclosure_id}"}],
+            }
+
+        with (
+            patch.object(collector_sv, "_fetch_json_sync", side_effect=fake_fetch_sv_held),
+            patch("history_service.collector.time.monotonic", side_effect=lambda: clock_sv[0]),
+        ):
+            with self.assertRaises(HistorySourceError):
+                await collector_sv._fetch_storage_views(system_id="core-a", force=True)
+
+            clock_sv[0] += 30
+            sv_scopes = await collector_sv._enumerate_scopes(force_inventory=True)
+
+        self.assertFalse(collector_sv._scope_enumeration_complete)
+        self.assertEqual(
+            [(s.system_id, s.enclosure_id) for s in sv_scopes],
+            [("core-a", "shelf-a"), ("core-a", "shelf-b")],
+        )
+        self.assertTrue(
+            any(
+                entry["system_id"] == "core-a" and entry["reason"] == "storage_views_unavailable"
+                for entry in collector_sv._unreadable_scopes
+            )
+        )
+
+    async def test_reuse_sources_falls_back_to_source_refresh_when_bundle_ttl_expires(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            settings = Settings()
+            settings.app.snapshot_cache_ttl_seconds = 60
+            settings.app.source_bundle_cache_ttl_seconds = 60
+            system = SystemConfig(
+                id="core-a",
+                label="Archive CORE",
+                truenas=TrueNASConfig(platform="core"),
+                ssh=SSHConfig(enabled=False),
+            )
+            current_serial_b = ["SYNTH-B-BEFORE-EXPIRY"]
+
+            async def fetch_all(*_args: Any, **_kwargs: Any) -> TrueNASRawData:
+                return TrueNASRawData(
+                    enclosures=[
+                        {
+                            "id": "shelf-a",
+                            "name": "Shelf A",
+                            "elements": [{"slot": 1, "descriptor": "Slot 1", "dev": "da0", "status": "OK"}],
+                        },
+                        {
+                            "id": "shelf-b",
+                            "name": "Shelf B",
+                            "elements": [{"slot": 1, "descriptor": "Slot 1", "dev": "da1", "status": "OK"}],
+                        },
+                    ],
+                    disks=[
+                        {
+                            "name": "da0",
+                            "serial": "SYNTH-A-1",
+                            "size": 1000,
+                            "enclosure": {"id": "shelf-a", "slot": 0},
+                        },
+                        {
+                            "name": "da1",
+                            "serial": current_serial_b[0],
+                            "size": 1000,
+                            "enclosure": {"id": "shelf-b", "slot": 0},
+                        },
+                    ],
+                    pools=[],
+                    disk_temperatures={},
+                    smart_test_results=[],
+                )
+
+            api_client = AsyncMock()
+            api_client.fetch_all.side_effect = fetch_all
+            service = build_inventory_service(settings, system, api_client, AsyncMock(), temp_dir)
+
+            # Primary forced read collects sources once.
+            shelf_a = await service.get_snapshot(
+                force_refresh=True,
+                selected_enclosure_id="shelf-a",
+                allow_stale_cache=False,
+                require_discovery=True,
+            )
+            self.assertEqual(shelf_a.slots[0].serial, "SYNTH-A-1")
+            self.assertEqual(api_client.fetch_all.await_count, 1)
+
+            # Expire the source bundle TTL immediately before shelf B's reuse_sources read:
+            # reuse_sources=true is TTL-bounded and must fall back to refreshing sources.
+            service._source_bundle_until = datetime.now(timezone.utc) - timedelta(seconds=1)
+            current_serial_b[0] = "SYNTH-B-AFTER-EXPIRY"
+            shelf_b = await service.get_snapshot(
+                force_refresh=True,
+                selected_enclosure_id="shelf-b",
+                allow_stale_cache=False,
+                require_discovery=True,
+                force_source_refresh=False,
+            )
+            self.assertEqual(api_client.fetch_all.await_count, 2)
+            self.assertEqual(shelf_b.slots[0].serial, "SYNTH-B-AFTER-EXPIRY")
+
 
 class KeepAliveHttpPoolTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
@@ -1365,6 +1614,164 @@ class KeepAliveHttpPoolTests(unittest.IsolatedAsyncioTestCase):
                         mock_urlopen.assert_called_once()
                 finally:
                     pool.close_all()
+
+    def test_urllib_fallback_enforces_redirect_controls_for_auth_methods_hops_and_body_cap(self) -> None:
+        proxy_env = {
+            "http_proxy": self.base_url,
+            "HTTP_PROXY": self.base_url,
+            "no_proxy": "",
+            "NO_PROXY": "",
+        }
+        with patch.dict(os.environ, proxy_env, clear=False):
+            # 1. Cross-origin redirect strips Authorization and Cookie while preserving other headers.
+            pool = KeepAliveHttpJsonClient(max_connections_per_origin=2, max_redirects=5)
+            try:
+                res = pool.fetch_json(
+                    url="http://origin-a.invalid:8001/redirect-cross-origin",
+                    path="/redirect-cross-origin",
+                    params={},
+                    method="GET",
+                    body=None,
+                    headers={
+                        "Authorization": "Bearer synth-token",
+                        "Cookie": "sid=synth-cookie",
+                        "X-Trace": "keep-me",
+                    },
+                    timeout_seconds=5,
+                )
+                self.assertEqual(res, {"ok": True, "method": "GET", "echo": ""})
+                self.assertEqual(len(self.server.requests), 2)
+                hop0_headers = self.server.requests[0][3]
+                hop1_headers = self.server.requests[1][3]
+                self.assertEqual(hop0_headers.get("authorization"), "Bearer synth-token")
+                self.assertEqual(hop0_headers.get("cookie"), "sid=synth-cookie")
+                self.assertNotIn("authorization", hop1_headers)
+                self.assertNotIn("cookie", hop1_headers)
+                self.assertEqual(hop1_headers.get("x-trace"), "keep-me")
+
+                # 2. 307 and 308 preserve POST method, body, and Content-Type on urllib fallback.
+                for redirect_path in ("/redirect-307", "/redirect-308"):
+                    with self.subTest(redirect_path=redirect_path):
+                        self.server.requests.clear()
+                        post_res = pool.fetch_json(
+                            url=f"http://origin-a.invalid:8001{redirect_path}",
+                            path=redirect_path,
+                            params={},
+                            method="POST",
+                            body=b'{"slots":[2]}',
+                            headers={"Content-Type": "application/json"},
+                            timeout_seconds=5,
+                        )
+                        self.assertEqual(post_res, {"ok": True, "method": "POST", "echo": '{"slots":[2]}'})
+                        self.assertEqual(
+                            [(m, p) for m, p, _q, _h in self.server.requests],
+                            [("POST", redirect_path), ("POST", "/redirect-target")],
+                        )
+                        self.assertEqual(self.server.requests[1][3].get("content-type"), "application/json")
+
+                # 3. 303 converts POST -> GET and drops body/Content-Type on urllib fallback.
+                self.server.requests.clear()
+                res_303 = pool.fetch_json(
+                    url="http://origin-a.invalid:8001/redirect-303",
+                    path="/redirect-303",
+                    params={},
+                    method="POST",
+                    body=b'{"slots":[3]}',
+                    headers={"Content-Type": "application/json"},
+                    timeout_seconds=5,
+                )
+                self.assertEqual(res_303, {"ok": True, "method": "GET", "echo": ""})
+                self.assertEqual(
+                    [(m, p) for m, p, _q, _h in self.server.requests],
+                    [("POST", "/redirect-303"), ("GET", "/redirect-target")],
+                )
+                self.assertNotIn("content-type", self.server.requests[1][3])
+            finally:
+                pool.close_all()
+
+            # 4. Hop limit enforced identically on urllib fallback.
+            bounded_hops = KeepAliveHttpJsonClient(max_connections_per_origin=2, max_redirects=2)
+            try:
+                self.server.requests.clear()
+                with self.assertRaises(HistorySourceError) as loop_err:
+                    bounded_hops.fetch_json(
+                        url="http://origin-a.invalid:8001/redirect-loop",
+                        path="/redirect-loop",
+                        params={},
+                        method="GET",
+                        body=None,
+                        headers={},
+                        timeout_seconds=5,
+                    )
+                self.assertEqual(loop_err.exception.kind, "source_unreachable")
+                self.assertIn("maximum redirects (2)", str(loop_err.exception))
+                self.assertEqual(len(self.server.requests), 3)
+            finally:
+                bounded_hops.close_all()
+
+            # 5. Oversized intermediate 3xx body cap enforced before following Location.
+            bounded_bytes = KeepAliveHttpJsonClient(max_connections_per_origin=2, max_response_bytes=512)
+            try:
+                for endpoint in ("/redirect-oversized-fixed", "/redirect-oversized-chunked"):
+                    with self.subTest(endpoint=endpoint):
+                        self.server.requests.clear()
+                        with self.assertRaises(HistorySourceError) as cap_err:
+                            bounded_bytes.fetch_json(
+                                url=f"http://origin-a.invalid:8001{endpoint}",
+                                path=endpoint,
+                                params={},
+                                method="GET",
+                                body=None,
+                                headers={},
+                                timeout_seconds=5,
+                            )
+                        self.assertEqual(cap_err.exception.kind, "source_bad_payload")
+                        self.assertIn("512", str(cap_err.exception))
+                        # Must abort on the oversized redirect without following to /redirect-target.
+                        self.assertEqual([(m, p) for m, p, _q, _h in self.server.requests], [("GET", endpoint)])
+            finally:
+                bounded_bytes.close_all()
+
+    def test_truncated_fixed_length_response_raises_and_does_not_pool_connection(self) -> None:
+        pool = KeepAliveHttpJsonClient(max_connections_per_origin=2)
+        try:
+            # Pooled real HTTPResponse declaring Content-Length: 40, delivering 11 bytes of valid JSON before EOF.
+            with self.assertRaises(HistorySourceError) as caught:
+                pool.fetch_json(
+                    url=f"{self.base_url}/truncated-fixed",
+                    path="/truncated-fixed",
+                    params={},
+                    method="GET",
+                    body=None,
+                    headers={},
+                    timeout_seconds=5,
+                )
+            self.assertEqual(caught.exception.kind, "source_bad_payload")
+            self.assertIn("truncated", str(caught.exception))
+            self.assertEqual(pool._pools, {})
+
+            # Same truncated fixed-length response through the urllib fallback path.
+            proxy_env = {
+                "http_proxy": self.base_url,
+                "HTTP_PROXY": self.base_url,
+                "no_proxy": "",
+                "NO_PROXY": "",
+            }
+            with patch.dict(os.environ, proxy_env, clear=False):
+                with self.assertRaises(HistorySourceError) as caught_urllib:
+                    pool.fetch_json(
+                        url="http://origin-a.invalid:8001/truncated-fixed",
+                        path="/truncated-fixed",
+                        params={},
+                        method="GET",
+                        body=None,
+                        headers={},
+                        timeout_seconds=5,
+                    )
+                self.assertEqual(caught_urllib.exception.kind, "source_bad_payload")
+                self.assertIn("truncated", str(caught_urllib.exception))
+        finally:
+            pool.close_all()
 
 
 if __name__ == "__main__":

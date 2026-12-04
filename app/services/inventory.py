@@ -3880,7 +3880,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                     if cache_only:
                         target_snapshots[target_system_id] = await self.cached_export_snapshot(target_system_id)
                     elif force_refresh:
-                        # Sources are already current for this pass; rebuild stale targets without re-reading the appliance.
+                        # Reuse the cached source bundle while unexpired within its TTL, or refresh sources if expired.
                         target_snapshots[target_system_id] = await self.get_snapshot(
                             force_refresh=True,
                             selected_enclosure_id=target_system_id,
