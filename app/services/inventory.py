@@ -3308,16 +3308,23 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         if alias_token is None:
             return None
         try:
-            counter_token = tuple(sorted(expander_counter_reads.items()))
-            hash(counter_token)
+            counter_token = frozenset(expander_counter_reads.items())
         except TypeError:
             return None
+        effective_enclosure_id = snapshot.selected_enclosure_id or selected_enclosure_id
+        selected_enclosure_option_label = next(
+            (option.label for option in snapshot.enclosures if option.id == effective_enclosure_id),
+            None,
+        )
         return (
             self.system.id,
             self.system.label,
             self.system.truenas.platform,
             selected_enclosure_id,
             snapshot.selected_enclosure_id,
+            snapshot.selected_enclosure_label,
+            snapshot.selected_enclosure_name,
+            selected_enclosure_option_label,
             snapshot.generated_at,
             getattr(self, "_snapshot_publication_generation", 0),
             getattr(self, "_snapshot_topology_generation", 0),
@@ -3339,16 +3346,17 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         selected_enclosure_id: str | None,
         expander_counter_capability: str | None,
         expander_counter_reads: dict[ReadKey, KeptCounterRead],
-    ) -> SasFabricSnapshot:
-        aliases = (
-            self.sas_fabric_alias_store.list_aliases(
-                self.system.id,
-                snapshot.selected_enclosure_id or selected_enclosure_id,
-            )
-            if self.sas_fabric_alias_store is not None
-            else []
-        )
-        return build_sas_fabric_snapshot(
+    ) -> tuple[SasFabricSnapshot, bool]:
+        aliases_read_ok = True
+        store = self.sas_fabric_alias_store
+        effective_enclosure_id = snapshot.selected_enclosure_id or selected_enclosure_id
+        if store is None:
+            aliases: list[SasFabricAlias] = []
+        elif hasattr(store, "list_aliases_with_status"):
+            aliases, aliases_read_ok = store.list_aliases_with_status(self.system.id, effective_enclosure_id)
+        else:
+            aliases = store.list_aliases(self.system.id, effective_enclosure_id)
+        fabric = build_sas_fabric_snapshot(
             system=self.system,
             snapshot=snapshot,
             ssh_outputs=source_bundle.ssh_outputs,
@@ -3359,6 +3367,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             expander_counter_capability=expander_counter_capability,
             expander_counter_reads=expander_counter_reads,
         )
+        return fabric, aliases_read_ok
 
     async def get_sas_fabric_snapshot(
         self,
@@ -3394,12 +3403,13 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             if cached is not None and cached[0] is snapshot and cached[1] is source_bundle:
                 cache.move_to_end(cache_key)
                 return cached[2].model_copy(
+                    deep=True,
                     update={
                         "snapshot_cache_state": snapshot_result.cache_state,
                         "source_cache_state": source_bundle_result.cache_state,
-                    }
+                    },
                 )
-        fabric = await asyncio.to_thread(
+        fabric, aliases_read_ok = await asyncio.to_thread(
             self._build_sas_fabric_snapshot_sync,
             snapshot=snapshot,
             source_bundle=source_bundle,
@@ -3407,7 +3417,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             expander_counter_capability=counter_capability,
             expander_counter_reads=counter_reads,
         )
-        if cache_key is not None:
+        if cache_key is not None and aliases_read_ok:
             after_key = self._sas_fabric_cache_key(
                 snapshot=snapshot,
                 source_bundle=source_bundle,
@@ -3416,15 +3426,16 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                 expander_counter_reads=self.expander_counter_reads(),
             )
             if after_key == cache_key:
-                cache[cache_key] = (snapshot, source_bundle, fabric)
+                cache[cache_key] = (snapshot, source_bundle, fabric.model_copy(deep=True))
                 cache.move_to_end(cache_key)
                 while len(cache) > SNAPSHOT_STATE_MAX_ENTRIES:
                     cache.popitem(last=False)
         return fabric.model_copy(
+            deep=True,
             update={
                 "snapshot_cache_state": snapshot_result.cache_state,
                 "source_cache_state": source_bundle_result.cache_state,
-            }
+            },
         )
 
     def _sas_fabric_alias_observation(self) -> tuple[Any, list[InventorySnapshot], set[str]]:

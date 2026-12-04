@@ -1407,7 +1407,7 @@ test("in a board, port marks never overlap their bay, another bay or a label, an
 
 // ---- #1707: hover short-circuiting, obstacle caching, bounded search, rAF ----
 
-function tipHarness({ width = 3840, height = 2160, obstacleCount = 40 } = {}) {
+function tipHarness({ width = 3840, height = 2160, obstacleCount = 40, customObstacles = null, nodeARect = null } = {}) {
   const handlers = new Map();
   const frames = new Map();
   let nextFrameId = 1;
@@ -1440,18 +1440,25 @@ function tipHarness({ width = 3840, height = 2160, obstacleCount = 40 } = {}) {
   };
 
   const { fabric, ids } = H.twoHbaCascade();
-  const nodeA = makeEl({ "data-topo-node": ids.mpr0.hba.id }, { left: 200, top: 200, right: 320, bottom: 260 }, { dataset: { topoNode: ids.mpr0.hba.id } });
+  const nodeA = makeEl({ "data-topo-node": ids.mpr0.hba.id }, nodeARect || { left: 200, top: 200, right: 320, bottom: 260 }, { dataset: { topoNode: ids.mpr0.hba.id } });
   const nodeB = makeEl({ "data-topo-node": ids.mpr1.hba.id }, { left: 600, top: 200, right: 720, bottom: 260 }, { dataset: { topoNode: ids.mpr1.hba.id } });
-  const extras = Array.from({ length: obstacleCount }, (_, index) => {
-    const col = index % 10;
-    const row = Math.floor(index / 10);
-    return makeEl(
-      { "data-topo-bay": `bay:${index}` },
-      { left: 100 + col * 180, top: 400 + row * 120, right: 200 + col * 180, bottom: 460 + row * 120 },
-      { dataset: { topoBay: `bay:${index}` }, isObstacle: true },
-    );
-  });
-  const line = makeEl({ points: "260,260 260,380 400,380" }, { left: 260, top: 260, right: 400, bottom: 380 }, { isLine: true });
+  const linkId = fabric.links.find((item) => item.source === ids.mpr0.hba.id)?.id || fabric.links[0].id;
+  const extras = customObstacles
+    ? customObstacles.map((rect, index) => makeEl({ "data-topo-bay": `bay:${index}` }, rect, { dataset: { topoBay: `bay:${index}` }, isObstacle: true }))
+    : Array.from({ length: obstacleCount }, (_, index) => {
+      const col = index % 10;
+      const row = Math.floor(index / 10);
+      return makeEl(
+        { "data-topo-bay": `bay:${index}` },
+        { left: 100 + col * 180, top: 400 + row * 120, right: 200 + col * 180, bottom: 460 + row * 120 },
+        { dataset: { topoBay: `bay:${index}` }, isObstacle: true },
+      );
+    });
+  const line = makeEl(
+    { "data-topo-link": linkId, points: "260,260 260,380 1800,380 1800,900" },
+    { left: 260, top: 260, right: 1800, bottom: 900 },
+    { dataset: { topoLink: linkId }, isLine: true },
+  );
   const tip = {
     hidden: true,
     innerHTML: "",
@@ -1474,8 +1481,8 @@ function tipHarness({ width = 3840, height = 2160, obstacleCount = 40 } = {}) {
     getBoundingClientRect: () => ({ ...svgFrame }),
     querySelectorAll(selector) {
       stats.qsa += 1;
-      if (selector.includes("polyline.topo-link")) return [line];
-      if (selector.includes(".topo-tier")) return [nodeA, nodeB, ...extras];
+      if (selector.includes("polyline.topo-link")) return customObstacles ? [] : [line];
+      if (selector.includes(".topo-tier")) return customObstacles ? [nodeA, ...extras] : [nodeA, nodeB, ...extras];
       return [];
     },
   };
@@ -1534,7 +1541,7 @@ function tipHarness({ width = 3840, height = 2160, obstacleCount = 40 } = {}) {
   T.render(fabric, { width });
   T.mount(container);
   return {
-    T, fabric, handlers, nodeA, nodeB, tip, stats, frames,
+    T, fabric, handlers, nodeA, nodeB, line, tip, stats, frames,
     get canceledFrames() { return canceledFrames; },
     setSvgOffset(left, top) { svgFrame = { ...svgFrame, left, top, right: left + width, bottom: top + height }; },
     triggerScroll() { scrollHandler?.(); },
@@ -1628,4 +1635,47 @@ test("mousemove tooltip updates are rAF-throttled and canceled on mouseleave and
   h.T.release();
   assert.equal(h.frames.size, 0, "release cancels pending rAF");
   assert.equal(h.canceledFrames, 2);
+});
+
+test("crossing from a node onto a controller cable repositions the tooltip to the new pointer (#1707)", () => {
+  const h = tipHarness({ obstacleCount: 0 });
+  h.handlers.get("mouseover")({ type: "mouseover", target: h.nodeA, clientX: 250, clientY: 220 });
+  const nodeLeft = parseInt(h.tip.style.left, 10);
+  assert.ok(nodeLeft < 600, `initial node tooltip near nodeA (${nodeLeft})`);
+
+  // Browser fires mouseout (adopting destination cable with old pointer) then mouseover at new pointer.
+  h.handlers.get("mouseout")({ type: "mouseout", target: h.nodeA, relatedTarget: h.line });
+  h.handlers.get("mouseover")({ type: "mouseover", target: h.line, clientX: 1800, clientY: 900 });
+  const cableLeft = parseInt(h.tip.style.left, 10);
+  const cableTop = parseInt(h.tip.style.top, 10);
+  assert.ok(Math.abs(cableLeft - 1800) < 300 && Math.abs(cableTop - 900) < 200,
+    `cable tooltip must reposition near (1800, 900), got (${cableLeft}, ${cableTop})`);
+  h.T.release();
+});
+
+test("3840px canvas tooltip fallback refines past 64px coarse grid to avoid obstacle overlap (#1707)", () => {
+  // Padded (+6px) obstacles cover [-6, 1172] and [1392, 3846], leaving a single exact
+  // 220px opening at x=1172 (outside 24 rings from nodeA, between 64px steps 1156 and 1220).
+  const rawObstacles = [
+    { left: 0, top: 0, right: 1166, bottom: 2160 },
+    { left: 1398, top: 0, right: 3840, bottom: 2160 },
+  ];
+  const h = tipHarness({
+    width: 3840,
+    height: 2160,
+    nodeARect: { left: 40, top: 200, right: 160, bottom: 260 },
+    customObstacles: rawObstacles,
+  });
+  h.handlers.get("mouseover")({ type: "mouseover", target: h.nodeA, clientX: 100, clientY: 230 });
+  const tipLeft = parseInt(h.tip.style.left, 10);
+  const tipTop = parseInt(h.tip.style.top, 10);
+  const tipBox = { left: tipLeft, top: tipTop, right: tipLeft + h.tip.offsetWidth, bottom: tipTop + h.tip.offsetHeight };
+  assert.equal(tipLeft, 1172, `expected exact 16px opening at x=1172, got ${tipLeft}`);
+  for (const raw of rawObstacles) {
+    const padded = { left: raw.left - 6, top: raw.top - 6, right: raw.right + 6, bottom: raw.bottom + 6 };
+    const overlapW = Math.min(tipBox.right, padded.right) - Math.max(tipBox.left, padded.left);
+    const overlapH = Math.min(tipBox.bottom, padded.bottom) - Math.max(tipBox.top, padded.top);
+    assert.equal(overlapW > 0 && overlapH > 0, false, `tooltip ${JSON.stringify(tipBox)} overlapped padded obstacle ${JSON.stringify(padded)}`);
+  }
+  h.T.release();
 });

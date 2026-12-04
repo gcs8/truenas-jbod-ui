@@ -7091,31 +7091,39 @@
       const chip = { left, top: chipTop, right: left + chipSize, bottom: chipTop + chipSize };
       return left >= 2 && chip.bottom <= bay.height - 2 && !bay.parts.some((part) => overlaps(chip, part));
     });
-    for (const chipSize of (bays.length > 1 ? [size] : [size, 20, 16, 12]).filter((value) => value <= size)) {
-      const tops = new Set([2]);
-      const rights = new Set([2]);
-      shapes.forEach((bay) => {
-        tops.add(Math.floor(bay.height) - 2 - chipSize);
-        rights.add(Math.floor(bay.width) - 2 - chipSize);
-      });
-      shapes.forEach((bay) => bay.parts.forEach((part) => {
-        tops.add(Math.ceil(part.bottom)).add(Math.floor(part.top) - chipSize);
-        rights.add(Math.ceil(bay.width - part.left)).add(Math.floor(bay.width - part.right) - chipSize);
-        if (bay.maxWidth !== bay.width) {
-          rights.add(Math.ceil(bay.maxWidth - part.left));
-        }
-      }));
-      const order = (values) => [...values].filter((value) => value >= 2).sort((a, b) => a - b);
-      for (const chipTop of order(tops)) {
-        for (const chipRight of order(rights)) {
-          if (checkList(shapes, chipTop, chipRight, chipSize)
-            && (shapes.length === bays.length || checkList(bays, chipTop, chipRight, chipSize))) {
-            return { spot: "free", hits: 0, right: chipRight, top: chipTop, size: chipSize };
+    const scanFree = (list, verify) => {
+      for (const chipSize of (bays.length > 1 ? [size] : [size, 20, 16, 12]).filter((value) => value <= size)) {
+        const tops = new Set([2]);
+        const rights = new Set([2]);
+        list.forEach((bay) => {
+          tops.add(Math.floor(bay.height) - 2 - chipSize);
+          rights.add(Math.floor(bay.width) - 2 - chipSize);
+        });
+        list.forEach((bay) => bay.parts.forEach((part) => {
+          tops.add(Math.ceil(part.bottom)).add(Math.floor(part.top) - chipSize);
+          rights.add(Math.ceil(bay.width - part.left)).add(Math.floor(bay.width - part.right) - chipSize);
+          if (bay.maxWidth !== undefined && bay.maxWidth !== bay.width) {
+            rights.add(Math.ceil(bay.maxWidth - part.left));
+          }
+        }));
+        const order = (values) => [...values].filter((value) => value >= 2).sort((a, b) => a - b);
+        for (const chipTop of order(tops)) {
+          for (const chipRight of order(rights)) {
+            if (checkList(list, chipTop, chipRight, chipSize)
+              && (!verify || checkList(verify, chipTop, chipRight, chipSize))) {
+              return { spot: "free", hits: 0, right: chipRight, top: chipTop, size: chipSize };
+            }
           }
         }
       }
+      return null;
+    };
+    const fastChoice = scanFree(shapes, shapes.length < bays.length ? bays : null);
+    if (fastChoice || shapes.length === bays.length) {
+      return fastChoice;
     }
-    return null;
+    const exactShapes = [...new Map(bays.map((bay) => [JSON.stringify(bay), bay])).values()];
+    return scanFree(exactShapes, null);
   }
 
   let stateChipFrameId = null;

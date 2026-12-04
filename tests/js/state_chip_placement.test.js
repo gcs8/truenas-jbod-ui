@@ -237,6 +237,24 @@ test("quantized obstacle dedup collapses jittered bays without losing subpixel c
   }
 });
 
+test("exact fallback preserves shared state-chip placement when quantized merging narrows an opening (#1707)", () => {
+  // Widths 64 and 64.1875 fall in the same 0.5px quantized bucket; merging
+  // expands left/right obstacles into a synthetic opening narrower than 24px,
+  // but right: 28px clears both real bays and an unobstructed third bay.
+  const bays = [
+    bay(64, 100, [[0, 0, 12, 100], [36, 0, 28, 100]]),
+    bay(64.1875, 100, [[0, 0, 12.1875, 100], [36.1875, 0, 28, 100]]),
+    bay(64, 100, []),
+  ];
+  const choice = choose(bays);
+  assert.ok(choice, "exact fallback recovers shared placement");
+  assert.equal(choice.spot, "free");
+  assert.equal(choice.size, 24);
+  assert.equal(choice.right, 28);
+  assert.equal(choice.hits, 0);
+  assert.ok(clearOfEveryPart(choice, bays), JSON.stringify(choice));
+});
+
 test("fitHeatmapBadges and placeStateChips preserve exact output while batching style reads (#1707)", () => {
   const styleProps = () => {
     const values = new Map();
