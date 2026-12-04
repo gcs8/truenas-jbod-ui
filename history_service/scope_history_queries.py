@@ -127,15 +127,41 @@ def build_scope_coverage_query(
             f"WHERE {' AND '.join(where_clauses)} AND metric_observations_json != '{{}}'"
         )
         rollup_parameters.extend(parameters)
-    if scope_count_limits:
-        for table_name, probe_limit in scope_count_limits.items():
-            if table_name not in _SCOPE_COUNT_TABLES or probe_limit <= 0:
+    if scope_count_limits and slot_numbers:
+        slots_json = _compact_json(list(slot_numbers))
+        for probe_key, probe_limit in scope_count_limits.items():
+            if probe_limit <= 0:
                 continue
+            table_name, sep, metric_name = probe_key.partition(":")
+            if table_name not in _SCOPE_COUNT_TABLES:
+                continue
+            probe_where = [
+                "t.system_id = ?",
+                "t.enclosure_key = ?",
+                "t.slot = slots.value",
+            ]
+            probe_params: list[Any] = [
+                f"{probe_key}=dense",
+                slots_json,
+                system_id,
+                enclosure_key,
+            ]
+            if sep:
+                if table_name == "slot_events":
+                    continue
+                probe_where.append("t.metric_name = ?")
+                probe_params.append(metric_name)
+            if since:
+                time_column = "t.bucket_start" if table_name == "metric_rollups" else "t.observed_at"
+                probe_where.append(f"{time_column} >= ?")
+                probe_params.append(since)
+            probe_params.append(int(probe_limit) - 1)
             sql += (
-                f" UNION ALL SELECT -1, NULL, '{table_name}=dense' WHERE EXISTS ("
-                f"SELECT 1 FROM main.{table_name} WHERE system_id = ? AND enclosure_key = ? LIMIT 1 OFFSET ?)"
+                f" UNION ALL SELECT -1, NULL, ? WHERE EXISTS ("
+                f"SELECT 1 FROM json_each(?) AS slots CROSS JOIN main.{table_name} AS t "
+                f"WHERE {' AND '.join(probe_where)} LIMIT 1 OFFSET ?)"
             )
-            rollup_parameters.extend((system_id, enclosure_key, int(probe_limit) - 1))
+            rollup_parameters.extend(probe_params)
     return sql, rollup_parameters
 
 
