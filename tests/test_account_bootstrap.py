@@ -29,7 +29,12 @@ from admin_service.services.account_bootstrap import (
     saved_sudo_commands_for_system,
 )
 from app.config import SSHConfig, Settings, SystemConfig, TrueNASConfig
-from app.models.domain import LedAction, SystemSetupBootstrapRequest
+from pydantic import ValidationError
+from app.models.domain import (
+    LedAction,
+    SystemSetupBootstrapRequest,
+    SystemSetupSudoPreviewRequest,
+)
 from app.services.inventory import (
     LINUX_BOOT_MEDIA_SMARTCTL_DEVICE_TYPE,
     InventoryService,
@@ -2435,6 +2440,142 @@ class BootstrapPolicyAdmissionTests(unittest.TestCase):
         ):
             with self.subTest(required=required):
                 self.assertIn(required, script)
+
+
+class ServiceUserValidationTests(unittest.TestCase):
+    VALID_USERS = ("a", "_svc", "jbodmap", "jbod_map-01", "a" * 32)
+    INVALID_USERS = (
+        " ",
+        " jbodmap",
+        "jbodmap ",
+        "jbodmap\n",
+        "jbod\nmap",
+        "Jbodmap",
+        "0jbodmap",
+        "-jbodmap",
+        "jbod.map",
+        "jbod/map",
+        "jbod:map",
+        "jbod;map",
+        "jbod'map",
+        'jbod"map',
+        "jbod$map",
+        "jbod`map",
+        "jbod map",
+        "a" * 33,
+    )
+
+    def test_service_user_enforces_posix_allowlist_in_request_models(self) -> None:
+        for valid_user in self.VALID_USERS:
+            with self.subTest(valid_user=valid_user):
+                bootstrap_req = SystemSetupBootstrapRequest(
+                    platform="linux",
+                    host="bootstrap.example.test",
+                    bootstrap_user="root",
+                    bootstrap_password="synthetic-password",
+                    service_user=valid_user,
+                    service_public_key="ssh-ed25519 synthetic",
+                )
+                preview_req = SystemSetupSudoPreviewRequest(
+                    platform="linux",
+                    service_user=valid_user,
+                )
+                self.assertEqual(bootstrap_req.service_user, valid_user)
+                self.assertEqual(preview_req.service_user, valid_user)
+
+        self.assertEqual(
+            SystemSetupSudoPreviewRequest(platform="linux", service_user="").service_user,
+            "jbodmap",
+        )
+        with self.assertRaises(ValidationError):
+            SystemSetupBootstrapRequest(
+                platform="linux",
+                host="bootstrap.example.test",
+                bootstrap_user="root",
+                bootstrap_password="synthetic-password",
+                service_user="",
+                service_public_key="ssh-ed25519 synthetic",
+            )
+
+        for invalid_user in self.INVALID_USERS:
+            with self.subTest(invalid_user=invalid_user):
+                with self.assertRaises(ValidationError):
+                    SystemSetupBootstrapRequest(
+                        platform="linux",
+                        host="bootstrap.example.test",
+                        bootstrap_user="root",
+                        bootstrap_password="synthetic-password",
+                        service_user=invalid_user,
+                        service_public_key="ssh-ed25519 synthetic",
+                    )
+                with self.assertRaises(ValidationError):
+                    SystemSetupSudoPreviewRequest(
+                        platform="linux",
+                        service_user=invalid_user,
+                    )
+
+    def test_service_user_enforces_posix_allowlist_in_bootstrap_service_helpers(self) -> None:
+        sample_sudoers = ServiceAccountBootstrapService._build_sudoers_content("jbodmap", "scale")
+        for invalid_user in ("", *self.INVALID_USERS):
+            with self.subTest(invalid_user=invalid_user):
+                with self.assertRaises(ValueError):
+                    ServiceAccountBootstrapService._sudoers_filename(invalid_user)
+                with self.assertRaises(ValueError):
+                    ServiceAccountBootstrapService._linux_sudo_policy_script(
+                        invalid_user, sample_sudoers
+                    )
+                with self.assertRaises(ValueError):
+                    ServiceAccountBootstrapService._build_sudoers_content(
+                        invalid_user, "scale"
+                    )
+                with self.assertRaises(ValueError):
+                    ServiceAccountBootstrapService.build_sudoers_preview(
+                        invalid_user, "scale"
+                    )
+                with self.assertRaises(ValueError):
+                    ServiceAccountBootstrapService._core_account_lookup_script(
+                        service_user=invalid_user
+                    )
+                with self.assertRaises(ValueError):
+                    ServiceAccountBootstrapService._build_core_midclt_user_create_payload(
+                        invalid_user,
+                        "/bin/sh",
+                        SYNTHETIC_CORE_HOME,
+                        "ssh-ed25519 synthetic",
+                    )
+
+    def test_linux_sudo_policy_script_quotes_sudoers_filename(self) -> None:
+        sample_sudoers = ServiceAccountBootstrapService._build_sudoers_content("jbod_01", "linux")
+        script = ServiceAccountBootstrapService._linux_sudo_policy_script("jbod_01", sample_sudoers)
+        self.assertIn("sudoers_filename=truenas-jbod-ui-jbod_01", script)
+        self.assertIn('sudoers_path="$sudoers_dir/$sudoers_filename"', script)
+
+    def test_core_account_lookup_script_guards_service_user_format(self) -> None:
+        lines = ServiceAccountBootstrapService._core_account_lookup_script()
+        script = "\n".join(lines)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            stubs = root / "bin"
+            stubs.mkdir()
+            calls = root / "calls.log"
+            (stubs / "midclt").write_text(
+                '#!/bin/sh\nprintf "midclt %s\\n" "$*" >> "$CALL_LOG"\n',
+                encoding="utf-8",
+            )
+            (stubs / "midclt").chmod(0o755)
+            for invalid_user in ("", "Jbodmap", "jbod.map", "jbod;map", "a" * 33):
+                with self.subTest(invalid_user=invalid_user):
+                    calls.unlink(missing_ok=True)
+                    completed = subprocess.run(
+                        ["/bin/sh", "-c", f"set -eu\nsvc_user={shlex.quote(invalid_user)}\n{script}"],
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                        env={"PATH": f"{stubs}:/usr/bin:/bin", "CALL_LOG": str(calls)},
+                    )
+                    self.assertNotEqual(completed.returncode, 0)
+                    self.assertFalse(calls.exists())
+                    self.assertIn("Nothing was changed on the host.", completed.stderr)
 
 
 if __name__ == "__main__":
