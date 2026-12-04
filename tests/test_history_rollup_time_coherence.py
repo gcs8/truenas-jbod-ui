@@ -345,14 +345,20 @@ class RollupTimeCoherenceTests(unittest.TestCase):
         from history_service.domain import history_utc_instant
         from history_service.system_backup import SystemBackupService
 
-        nul_ts = "2026-11-03\x0005:45:00-0500"
-        self.assertIsNone(history_utc_instant(nul_ts))
-
-        candidate = Path(self._temporary.name) / "nul-timestamp.sqlite3"
-        candidate_store = HistoryStore(str(candidate))
-        candidate_store.insert_metric_samples([_sample(nul_ts, 11, metric_name="nul_ts")])
-        with self.assertRaises(ValueError):
-            SystemBackupService._validate_history_member(candidate)
+        for index, nul_ts in enumerate(
+            (
+                "2026-11-03\x0005:45:00-0500",
+                "2026-11-03T05:45:00+00:00\x00tail",
+                "2026-11-03T05:45:00.123456+00:00\x00tail",
+            )
+        ):
+            with self.subTest(nul_ts=repr(nul_ts)):
+                self.assertIsNone(history_utc_instant(nul_ts))
+                candidate = Path(self._temporary.name) / f"nul-timestamp-{index}.sqlite3"
+                candidate_store = HistoryStore(str(candidate))
+                candidate_store.insert_metric_samples([_sample(nul_ts, 11, metric_name="nul_ts")])
+                with self.assertRaises(ValueError):
+                    SystemBackupService._validate_history_member(candidate)
 
 
 if __name__ == "__main__":
