@@ -34,6 +34,11 @@ class SasFabricAliasStore:
         self.file_path = Path(file_path)
         self.file_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        self._version = 0
+
+    @property
+    def version(self) -> int:
+        return self._version
 
     def _key(self, system_id: str | None, enclosure_id: str | None, object_id: str) -> str:
         return f"{system_id or 'default_system'}:{enclosure_id or 'system'}:{object_id}"
@@ -132,6 +137,7 @@ class SasFabricAliasStore:
                 current.pop(key)
             current[self._key(saved.system_id, saved.enclosure_id, saved.object_id)] = saved
             self._write(current)
+            self._version += 1
         record_config_change("sas_alias.save", f"{saved.system_id or ''}:{saved.object_id}")
         return saved
 
@@ -159,6 +165,7 @@ class SasFabricAliasStore:
             for key in keys:
                 current.pop(key)
             self._write(current)
+            self._version += 1
         record_config_change("sas_alias.clear", f"{system_id or ''}:{object_id}")
         return True
 
