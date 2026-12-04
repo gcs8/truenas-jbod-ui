@@ -779,6 +779,57 @@ class LifecycleApplyTests(CatalogCase):
         self.assertEqual([r.artifact_id for r, _, _ in self.catalog.claimed_deletions()], [record.artifact_id])
         self.assertNotIn(record.artifact_id, [item.record.artifact_id for item in self.manager.plan(NOW).items])
 
+    def test_cancelled_after_object_removed_inside_delete_keeps_claim_held(self) -> None:
+        plan = self.manager.plan(NOW)
+        target_item = next(item for item in plan.items if item.record.location == "nas-1")
+        record = target_item.record
+        remote = self.remote
+
+        class DeleteThenCancelTarget:
+            def list(self, prefix: str = ""):
+                return remote.list(prefix)
+
+            def delete(self, name: str) -> None:
+                remote.delete(name)
+                raise asyncio.CancelledError("cancelled after object removal before delete returned")
+
+        cancelling = DeleteThenCancelTarget()
+        single_plan = GroomingPlan(generated_at=NOW, items=(target_item,))
+        with self.assertRaises(asyncio.CancelledError):
+            self.manager.apply(
+                single_plan,
+                lambda loc: cancelling if loc == "nas-1" else self.resolver(loc),
+            )
+
+        self.assertNotIn(record.name, remote.objects)
+        self.assertTrue(self.catalog.is_deletion_claimed(record.artifact_id))
+        self.assertEqual([r.artifact_id for r, _, _ in self.catalog.claimed_deletions()], [record.artifact_id])
+        self.assertNotIn(record.artifact_id, [item.record.artifact_id for item in self.manager.plan(NOW).items])
+
+    def test_cancelled_with_unknown_target_outcome_keeps_claim_held(self) -> None:
+        plan = self.manager.plan(NOW)
+        target_item = next(item for item in plan.items if item.record.location == "nas-1")
+        record = target_item.record
+
+        class AmbiguousCancelTarget:
+            def list(self, prefix: str = ""):
+                raise ConnectionError("cannot confirm object state after cancellation")
+
+            def delete(self, name: str) -> None:
+                raise asyncio.CancelledError("cancelled mid-flight")
+
+        cancelling = AmbiguousCancelTarget()
+        single_plan = GroomingPlan(generated_at=NOW, items=(target_item,))
+        with self.assertRaises(asyncio.CancelledError):
+            self.manager.apply(
+                single_plan,
+                lambda loc: cancelling if loc == "nas-1" else self.resolver(loc),
+            )
+
+        self.assertTrue(self.catalog.is_deletion_claimed(record.artifact_id))
+        self.assertEqual([r.artifact_id for r, _, _ in self.catalog.claimed_deletions()], [record.artifact_id])
+        self.assertNotIn(record.artifact_id, [item.record.artifact_id for item in self.manager.plan(NOW).items])
+
     def test_claim_left_by_crash_is_visible_and_excluded_from_plans(self) -> None:
         plan = self.manager.plan(NOW)
         stuck = plan.items[0].record
