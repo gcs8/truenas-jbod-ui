@@ -131,6 +131,16 @@ Format (see CONTRIBUTING.md, "Changelog And Release Notes"):
 - The demo's four-slot M.2 carrier draws the installed module length in each
   slot. Its SMART detail reports the same form factor as the carrier diagram (#1661).
 - File-backed FULL backups can export and restore history beyond the former 4 GiB member and 6 GiB archive limits. Restore checks staging space and manifest integrity before activation. Large 7z operations now get size-based deadlines. Set `BACKUP_MAX_BYTES` to choose a ceiling. Refs #1673 (#1674).
+- Updated the Setup Builder unpack instructions to create `jbod-install` with mode
+  `0700` before extracting `setup.zip`, so the guided installer succeeds under
+  default `umask 0002` inside a non-`0700` home directory while still rejecting
+  group-writable folders (#1684).
+- Released Storage Fabric Topology listeners and cleared the topology body class
+  when returning to the enclosure view in the public demo, redrew Topology at the
+  visible viewport width on return, and ignored Escape and resize events while the
+  Topology container sits inside a hidden ancestor (#1685).
+- Installs from `requirements.txt` no longer pull an incompatible telemetry
+  library that caused requests to fail (#1695).
 
 ### Performance
 
@@ -156,6 +166,10 @@ Format (see CONTRIBUTING.md, "Changelog And Release Notes"):
   cleanup. Kept ambiguous LED requests available for verified recovery without
   editing the ledger, and verified restored drawer mappings against the shelf (#1638).
 - Stabilized the Storage Fabric stale-refresh browser tests by starting the page clock before the fixture's pause point (#1644).
+- Updated GitHub Actions workflows to install runtime Python dependencies with
+  `pip install --require-hashes -r requirements.lock` matching `Dockerfile`,
+  tracked `requirements.lock` in pip caches and topology mutation scope, and
+  dumped the clean-room fixture `admin.log` when readiness times out; see #1692 (#1694).
 
 ## v0.24.0 - 2026-12-01
 

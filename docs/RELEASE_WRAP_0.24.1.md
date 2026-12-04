@@ -8,10 +8,18 @@ Previous release tag: `v0.24.0`
 Checklist: [`docs/RELEASE_CHECKLIST.md`](RELEASE_CHECKLIST.md)
 
 Release branch: `release/v0.24.1`. Original base: `b1139c68d9b0ad8fa26c50fa28ddb311ec16c466`.
-Recut base: `0ee9f26bb31f9c0c8d89fde3e2ff3c0b7fd95d25`. Release source: `cfa5be00098425f8c8dc8bcff30b2ac3179c6f5d`. Planned tag: `v0.24.1`.
+Prior recut base: `0ee9f26bb31f9c0c8d89fde3e2ff3c0b7fd95d25`. Qualified image source: `cfa5be00098425f8c8dc8bcff30b2ac3179c6f5d`. Updated base: `5eef986e52cbb19cdcdcf745ed4eeaf1ef7e7d3c`. Planned tag: `v0.24.1`.
 The release must use a merge commit so the public demo's recorded source remains reachable. No tag or release has been published.
 
-Changelog coverage: pass (36 PRs)
+Changelog coverage: pass (40 PRs)
+
+## Late additions and requalification
+
+CI now installs from the hash-locked dependency list, source installs pin the compatible telemetry API, the setup installer creates its private unpack directory before extraction, and the demo releases Topology when Storage Fabric is hidden. Refs #1694, #1695, #1684, #1685.
+
+Compared with the qualified image source, the Docker context changed in two front-end scripts, the setup-builder model, and the two runtime dependency manifests. The image copies the two Storage Fabric scripts and both manifests, but does not copy the setup-builder model. The source requirements added a telemetry API pin; the lock changed only in comments. Installed versions and hashes, the image build instructions, and backend Python are unchanged.
+
+The restore, performance, snapshot, and test-installation gates stand on their original image receipts. Requalification is limited to the affected Topology and demo behavior, demo artifact and screenshots, setup builder, exact-head CI, and the Windows portable suite because two Python CI test modules changed.
 
 ## Checklist evidence
 
@@ -28,8 +36,8 @@ Changelog coverage: pass (36 PRs)
 | Linux QA restore gate | yes | Both real-size encrypted FULL round trips passed in the offline image drill below. On the local candidate image from `cfa5be00`, separate encrypted default `tar.zst` and explicit `7z` Docker restores passed through the disposable Admin API. Each run covered inspection of the observed format and `0.24.0-rc.5` export source, import, restart survival, aggregate counts, and browser and History readback. Cleanup was verified. A separate live-read-only restore of a `0.22.2` `7z` backup also passed import, restart survival, count reconciliation and live History collection. Each receipt is retained privately. | Pass | |
 | Restored Linux QA perf harnesses | yes | On the restored live-read-only stack, the stock application harness ran nine workflows and the History harness ran four, three iterations each. They used the `release-candidate-linux-qa-restore` and `release-candidate-history-linux-qa-restore` labels, and CSV, JSON and Markdown trails were retained. The application run skipped only the mapping import round trip, which the runtime matrix covers. The harnesses ran serially, after the History collector pass. | Pass | |
 | Snapshot/export/offline artifact gate | yes | Against the restored live-read-only UI, a redacted snapshot estimate matched the downloaded bytes and both size headers for Auto and for forced ZIP packaging. Both exported HTML files opened offline in Chromium with no external request and no page error. | Pass | |
-| Windows portable suite | yes | At `593373c7`, the native portable run exited `0` with a clean checkout at 10:40 PM ET. It ran 1,501 tests with 30 skips and no failures. This supersedes the interrupted run at `96e5c0a8`. | Pass | |
-| Docs/wiki/public-demo gate | yes | [Capture run](https://github.com/gcs8/truenas-jbod-ui/actions/runs/47254770098) reproduced both PNGs byte-for-byte. The maintainer passed both [exact images](PUBLIC_SCREENSHOT_REVIEW.md) on December 3 at about 10:20 PM ET. The setup link is readable and has a keyboard focus style. Both controller groups keep uncaptured expander and enclosure details unread. | Pass | |
+| Windows portable suite | yes | At `593373c7`, the native portable run exited `0` with a clean checkout at 10:40 PM ET. It ran 1,501 tests with 30 skips and no failures. Rerun pending for the changed CI test modules. | Blocked | |
+| Docs/wiki/public-demo gate | yes | The [previous capture](https://github.com/gcs8/truenas-jbod-ui/actions/runs/47254770098) and its [pixel review](PUBLIC_SCREENSHOT_REVIEW.md) apply to the prior demo. The rebuilt demo needs a new capture and maintainer pixel review. | Blocked | |
 | Docs/wiki/public-demo publication | yes | Pending owner publication: external wiki, public demo | Blocked | |
 | GHCR publish verification | yes | Post-publish: requires the release workflow and immutable digest readback after the tag is published. | Blocked | |
 | Deployment refresh/sniff tests | yes | Post-publish: requires GHCR publication, rollback preflight and runtime readback for both the live installation and the additional test installation. Neither installation has adopted this release. | Blocked | |
