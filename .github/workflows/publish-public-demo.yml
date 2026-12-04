@@ -18,6 +18,7 @@ concurrency:
 jobs:
   verify:
     name: Verify static public demo
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     outputs:
       artifact_sha256: ${{ steps.identity.outputs.artifact_sha256 }}
@@ -27,8 +28,26 @@ jobs:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
+
+      - &require-main-tip
+        name: Require dispatched SHA at current main tip
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
+          head=$(git rev-parse --verify HEAD)
+          main=$(git rev-parse --verify refs/remotes/origin/main)
+          if [[ "$head" != "$GITHUB_SHA" ]]; then
+            printf '%s\n' 'Checkout does not match the dispatched SHA.' >&2
+            exit 1
+          fi
+          if [[ "$head" != "$main" ]]; then
+            printf '%s\n' 'Pages publication requires the dispatched SHA to be the current main tip.' >&2
+            exit 1
+          fi
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
@@ -125,7 +144,7 @@ jobs:
 
   deploy:
     name: Deploy to GitHub Pages
-    if: github.event_name == 'workflow_dispatch'
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
     needs: verify
     outputs:
       page_url: ${{ steps.deployment.outputs.page_url }}
@@ -137,13 +156,24 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
+      # Verification or an environment approval can take time. Check the tip again
+      # without checking out repository code in this write-capable job.
+      - name: Recheck main before deployment
+        run: |
+          set -euo pipefail
+          tip=$(git ls-remote --exit-code "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" refs/heads/main)
+          if [[ "$tip" != "$GITHUB_SHA"$'\trefs/heads/main' ]]; then
+            printf '%s\n' 'Main moved after verification. Dispatch again from the current main tip.' >&2
+            exit 1
+          fi
+
       - name: Deploy static demo
         id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5
 
   readback:
     name: Verify published Pages bytes and browser route
-    if: github.event_name == 'workflow_dispatch'
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
     needs:
       - verify
       - deploy
@@ -154,7 +184,10 @@ jobs:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
+
+      - *require-main-tip
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7

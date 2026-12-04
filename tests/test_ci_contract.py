@@ -985,10 +985,76 @@ class CIWorkflowContractTests(unittest.TestCase):
         self.assertIn("PUBLIC_DEMO_URL:", publish)
         self.assertIn("--grep \"published public demo\"", publish)
 
+    def test_pages_jobs_require_main_and_check_out_only_the_event_sha(self) -> None:
+        jobs = yaml.safe_load(self.read(PUBLISH_PUBLIC_DEMO_WORKFLOW))["jobs"]
+        main = "github.ref == 'refs/heads/main'"
+        dispatch = "github.event_name == 'workflow_dispatch'"
+        self.assertEqual(set(jobs), {"verify", "deploy", "readback"})
+        for name, job in jobs.items():
+            with self.subTest(job=name):
+                self.assertEqual(job.get("if"), main if name == "verify" else f"{main} && {dispatch}")
+                checkouts = [s for s in job["steps"] if s.get("uses", "").startswith("actions/checkout@")]
+                if name == "deploy":
+                    self.assertFalse(checkouts)  # The write-capable job never executes repo content.
+                    self.assertEqual(job["permissions"], {"pages": "write", "id-token": "write"})
+                    self.assertEqual(job["needs"], "verify")
+                    self.assertEqual(job["steps"][0]["name"], "Recheck main before deployment")
+                    self.assertNotIn("if", job["steps"][0])
+                    self.assertTrue(job["steps"][1]["uses"].startswith("actions/deploy-pages@"))
+                else:
+                    self.assertEqual(checkouts, [job["steps"][0]])
+                    self.assertEqual(checkouts[0]["with"]["ref"], "${{ github.sha }}")
+                    self.assertIs(checkouts[0]["with"]["persist-credentials"], False)
+                    guard = job["steps"][1]
+                    self.assertEqual(guard["name"], "Require dispatched SHA at current main tip")
+                    self.assertEqual(guard["if"], dispatch)
+
+    @unittest.skipIf(os.name == "nt", "Pages admission runs under Bash on Linux")
+    def test_pages_tip_guards_fail_closed_on_stale_or_unavailable_main(self) -> None:
+        jobs = yaml.safe_load(self.read(PUBLISH_PUBLIC_DEMO_WORKFLOW))["jobs"]
+        steps = {step["name"]: step for job in jobs.values() for step in job["steps"]}
+        self.assertIn("Require dispatched SHA at current main tip", steps)
+        checkout_guard = steps["Require dispatched SHA at current main tip"]["run"]
+        self.assertEqual(checkout_guard, jobs["verify"]["steps"][1]["run"])
+        self.assertEqual(checkout_guard, jobs["readback"]["steps"][1]["run"])
+        deploy_guard = steps["Recheck main before deployment"]["run"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            remote, checkout = root / "project.git", root / "job"
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=root, stderr=subprocess.PIPE, text=True).strip()
+            git("init", "-q", "--bare", "--initial-branch=main", str(remote))
+            git("clone", "-q", str(remote), str(checkout))
+            def advance():
+                git("-C", str(checkout), "-c", "user.name=Test", "-c", "user.email=test@example.test",
+                    "commit", "-qm", "fixture", "--allow-empty")
+                git("-C", str(checkout), "push", "-q", "origin", "HEAD:refs/heads/main")
+                return git("-C", str(checkout), "rev-parse", "HEAD")
+            selected = advance()
+            env = {"PATH": os.environ["PATH"], "HOME": tmp, "GITHUB_SHA": selected,
+                   "GITHUB_SERVER_URL": root.as_uri(), "GITHUB_REPOSITORY": "project"}
+            def check(script, cwd, expected):
+                result = subprocess.run(["bash", "-c", script], cwd=cwd, env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode == 0, expected, result.stderr)
+            check(checkout_guard, checkout, True)
+            check(deploy_guard, root, True)
+            newer = advance()
+            # Leave a stale tracking ref in the checkout. Only a fresh fetch discovers the move.
+            git("-C", str(checkout), "checkout", "--detach", selected)
+            git("-C", str(checkout), "update-ref", "refs/remotes/origin/main", selected)
+            check(checkout_guard, checkout, False)
+            check(deploy_guard, root, False)
+            env["GITHUB_SHA"] = newer
+            check(checkout_guard, checkout, False)  # Remote and event agree, checkout is wrong.
+            git("-C", str(checkout), "checkout", "--detach", newer)
+            remote.rename(root / "unavailable.git")
+            check(checkout_guard, checkout, False)
+            check(deploy_guard, root, False)
+
     def test_pages_readback_checks_llms_without_shell_template_interpolation(self) -> None:
         workflow = yaml.safe_load(self.read(PUBLISH_PUBLIC_DEMO_WORKFLOW))
         readback = workflow["jobs"]["readback"]
-        self.assertEqual(readback["if"], "github.event_name == 'workflow_dispatch'")
+        self.assertEqual(readback["if"], "github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'")
         step = next(step for step in readback["steps"] if step["name"] == "Require exact anonymous Pages bytes")
         self.assertEqual(step["env"]["PAGES_URL"], "${{ needs.deploy.outputs.page_url }}")
         self.assertNotIn("${{", step["run"])

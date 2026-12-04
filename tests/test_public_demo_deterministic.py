@@ -284,7 +284,13 @@ class DeterministicPublicDemoContractTests(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/publish-public-demo.yml").read_text(encoding="utf-8")
 
         self.assertNotIn("if: github.event_name != 'pull_request'", workflow)
-        self.assertEqual(workflow.count("if: github.event_name == 'workflow_dispatch'"), 4)
+        jobs = yaml.safe_load(workflow)["jobs"]
+        dispatch = "github.event_name == 'workflow_dispatch'"
+        for job in ("deploy", "readback"):
+            self.assertEqual(jobs[job]["if"], "github.ref == 'refs/heads/main' && " + dispatch)
+        for label in ("Configure Pages", "Upload Pages artifact"):
+            step = next(s for s in jobs["verify"]["steps"] if s["name"] == label)
+            self.assertEqual(step["if"], dispatch)
 
     def test_docs_define_deterministic_regeneration_and_publication_boundaries(self) -> None:
         public_readme = (ROOT / "public-demo/README.md").read_text(encoding="utf-8")
