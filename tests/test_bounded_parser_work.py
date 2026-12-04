@@ -746,7 +746,7 @@ class LinearGrowthAssertions(unittest.TestCase):
 # The patterns these parsers used before this change, kept as the reference
 # for the exactness tests below.
 _REFERENCE_EXPANDER_PHY_PATTERN = re.compile(
-    r"^\s*(\d+)\s+(?:(\d+)\s+([0-9a-fA-F]{4})\s+([\d.]+)|)\s*([\d.]+|\?\?\?)\s+([\d.]+|\?\?\?)\s+(.+?)\s*$"
+    r"^\s*(\d+)\s+(?:(\d+)\s+([0-9a-fA-F]{4})\s+([\d.]+|\?\?\?|Unk)|)\s*([\d.]+|\?\?\?|Unk)\s+([\d.]+|\?\?\?|Unk)\s+(.+?)\s*$"
 )
 _REFERENCE_PCICONF_ATTRIBUTE_PATTERN = re.compile(r"([A-Za-z0-9_]+)=([^\s]+)")
 _REFERENCE_SYSCTL_ATTRIBUTE_PATTERN = re.compile(r"([a-zA-Z_]+)=([^\s]+)")
@@ -810,18 +810,25 @@ class MprExpanderPhyLineWorkTests(LinearGrowthAssertions):
     def test_phy_lines_match_the_previous_pattern(self) -> None:
         rng = random.Random(1216)
         tokens = (
-            "0", "1", "12", "12.0", "3.0", "6.0", ".", "1.", "..", "٣", "?", "??", "???", "????", "0001", "abcd",
-            "ABCD", "000g", "00001", "x", "SAS", "Target", "Initiator", "No", "Device", "phy", "phy 3", "12.012.0",
-            "3.0???",
+            "0", "1", "12", "12.0", "3.0", "6.0", ".", "1.", "..", "٣", "?", "??", "???", "????", "Unk", "Un",
+            "0001", "abcd", "ABCD", "000g", "00001", "x", "SAS", "Target", "Initiator", "No", "Device", "phy", "phy 3",
+            "12.012.0", "3.0???", "12.0Unk", "Unk12.0",
         )
         cases = [
             "     0       0      000a       12     3.0    12     SAS Target",
+            "     0       0      0010       Unk    3.0    12     SAS Target",
+            "     0       0      000a       Unk    3.0    12     SAS Target",
+            "     0       0      0010       ???    Unk    12     SAS Target",
+            "     0       0      000a       ???    Unk    ???    SAS Target",
             "    10                                3.0    12     No Device",
+            "    10                                Unk    12     No Device",
             "  1   2   0001   12.0   12.0   12.0  ",
             "  1   2   0001   12.0   12.0   12.0 ",
             "  1   2   0001   12.0   12.0   SAS Target",
+            "  1   2   0001   Unk   12.0   SAS Target",
             "  1   2   0001   12.012.0   12.0   x",
             "  1   2   0001   12.0???   12.0   x",
+            "  1   2   0001   12.0Unk   12.0   x",
             "  1   2   0001   1   12.0   x",
             "  1   ???   ???   phy 4",
             "  1   ???   ???  ",
