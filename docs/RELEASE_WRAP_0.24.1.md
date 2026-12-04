@@ -28,7 +28,7 @@ Changelog coverage: pass (36 PRs)
 | Linux QA restore gate | yes | Both real-size encrypted FULL round trips passed in the offline image drill below. The separately required Docker restore through the admin API, service restart, and browser readback have not run. | Blocked | |
 | Restored Linux QA perf harnesses | yes | Three-iteration application and history trails on a restored Linux QA stack still pending. | Blocked | |
 | Snapshot/export/offline artifact gate | yes | Snapshot estimate and alternate packaging from a restored stack still pending. | Blocked | |
-| Windows portable suite | yes | The native Python phase at `96e5c0a8` ran 1,501 tests, with 30 skips and no failures. The full wrapper was stopped in two POSIX crawler fixtures, diagnosed below; the Linux JavaScript job ran both. | Pass | |
+| Windows portable suite | yes | At `593373c7`, the native portable run exited `0` with a clean checkout at 10:40 PM ET. It ran 1,501 tests with 30 skips and no failures. This supersedes the interrupted run at `96e5c0a8`. | Pass | |
 | Docs/wiki/public-demo gate | yes | [Capture run](https://github.com/gcs8/truenas-jbod-ui/actions/runs/47254770098) reproduced both PNGs byte-for-byte. The maintainer passed both [exact images](PUBLIC_SCREENSHOT_REVIEW.md) on December 3 at about 10:20 PM ET. The setup link is readable and has a keyboard focus style. Both controller groups keep uncaptured expander and enclosure details unread. | Pass | |
 | Docs/wiki/public-demo publication | yes | Pending owner publication: external wiki, public demo | Blocked | |
 | GHCR publish verification | yes | Requires the release workflow and immutable digest readback after the tag is published. | Blocked | |
@@ -43,7 +43,7 @@ The first offline run recorded one `source_unreachable` error while History read
 
 The Windows portable Python selection covers 66 modules. The 30 unittest skips retain all 28 from v0.24.0 and add two released-history migration cases that require POSIX `flock`. The source plan excludes the POSIX history/backup import graph, POSIX filesystem and identity assertions, sub-200 ms event-loop timing, Bash-only checks, Linux mutation-runner self-tests, the Linux singleton trial, and the POSIX-only performance baseline.
 
-The Windows `--full` attempt reached the shared `npm run test:unit` stage. Two crawler fixtures stalled before arming their synthetic LED watchdog; terminating the hung test tree produced native exit `1`. Both exact fixture cases reproduced `child never armed` on Windows. The Windows control reproduced `EPERM` in the crawler ledger's directory `fsync`, and Windows lacks `SIGSTOP`. These are POSIX crawler harness prerequisites, not shipped Windows product failures. Both fixtures executed successfully in the Linux JavaScript job. The Windows Python result does not qualify the full Windows wrapper or POSIX contracts.
+At `96e5c0a8` the Windows `--full` attempt reached `npm run test:unit`. Two crawler fixtures stalled before arming their synthetic LED watchdog. The native exit `1` was recorded when the hung test tree was terminated. Both fixture cases reproduced `child never armed` on Windows; the control reproduced `EPERM` in the crawler ledger's directory `fsync`, and Windows lacks `SIGSTOP`. Both cases passed in the Linux JavaScript job. The succeeding run at `593373c7` executed the maintained Windows portable Python selection and returned `0`; it does not qualify the full Windows wrapper or claim POSIX coverage.
 
 ### Real-size offline FULL backup and restore
 
