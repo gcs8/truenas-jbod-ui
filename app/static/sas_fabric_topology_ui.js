@@ -1888,6 +1888,9 @@ const live = {
     mounted: null,
     // The sentences the last render's band can show: { sentences, key }.
     trace: null,
+    // Cached layout geometry for tooltip obstacle avoidance and highlight sweeps.
+    tipObstacles: null,
+    highlightCache: null,
   };
 
 const DEFAULT_HINT = "Hover or focus anything to trace its path; click or press Enter to pin it; click it again, click the background or press Esc to clear.";
@@ -2018,7 +2021,12 @@ function render(fabric, options = {}) {
     }
     if (previous && live.pin === carried && live.pin?.kind === "port") live.pin = followPort(previous, model, live.pin);
     if (!refExists(model, live.pin)) live.pin = null;
+    cancelTipFrame();
+    invalidateTipObstacleCache();
     live.hover = null;
+    live.hoverElement = null;
+    live.pointer = null;
+    live.tipBox = null;
     // The sentences this drawing's band can show, for its one measure.
     const sentences = context.traceSentences(model, { pin: live.pin });
     live.trace = { sentences, key: JSON.stringify(sentences) };
@@ -2054,6 +2062,7 @@ function sizeRoom(box, left, top, boxHeight = null) {
     svg.setAttribute("width", String(width));
     svg.setAttribute("height", String(height));
     svg.setAttribute("viewBox", `${-room.left} ${-room.top} ${width} ${height}`);
+    invalidateTipObstacleCache();
     return room;
   }
 
@@ -2093,6 +2102,7 @@ function reserveFirstRow(box, tier) {
     if (!tier || !matrix || !stage) return;
     const bottom = box.clientTop + matrix.f + matrix.d * (tier.y + tier.h);
     const update = () => {
+      invalidateTipObstacleCache();
       const visible = Math.max(0, Math.min(box.clientHeight, Math.ceil(bottom - box.scrollTop)));
       stage.style.setProperty("--topology-first-row", `${visible}px`);
     };
@@ -2171,6 +2181,8 @@ function mount(container, pageScroll = null) {
         if (box.scrollTop !== top) box.scrollTop = top;
       }
       reserveFirstRow(box, live.model?.tiers[0]);
+      if (typeof box.addEventListener === "function") box.addEventListener("scroll", invalidateTipObstacleCache, { passive: true });
+      invalidateTipObstacleCache();
       // The box's inner width differs from the width the drawing was laid
       // out for (a scroll bar came or went): lay it out once more.
       // Once per inner width while Topology is shown, so a scroll bar that comes and goes cannot loop.
@@ -2205,6 +2217,7 @@ function mount(container, pageScroll = null) {
 const bandWatch = { observer: null, band: null, measurer: null };
 
 function onBandResize(entries) {
+    invalidateTipObstacleCache();
     for (const entry of entries) {
       // The empty measurer is 1em by 1lh (stylesheet): a new font resizes it, also when the band keeps its size.
       if (entry?.target && entry.target === bandWatch.measurer) { holdBand(bandWatch.band); continue; }
@@ -2283,6 +2296,7 @@ function remeasure() {
   }
 
 function onResolution() {
+    invalidateTipObstacleCache();
     watchResolution();
     remeasure();
   }
@@ -2317,8 +2331,13 @@ function release() {
     unwatchBand();
     Object.assign(hold, { key: null, width: null, band: null, px: null });
     hold.cache.clear();
+    cancelTipFrame();
+    invalidateTipObstacleCache();
     live.pin = null;
     live.hover = null;
+    live.hoverElement = null;
+    live.pointer = null;
+    live.tipBox = null;
     live.quiet = null;
     live.scope = null;
     live.firstView = null;
@@ -2415,34 +2434,50 @@ function refFromElement(element) {
     return { kind: "group", id: target.dataset.topoGroup };
   }
 
+function invalidateTipObstacleCache() { live.tipObstacles = null; live.highlightCache = null; }
+
+const HIGHLIGHT_GROUPS = [
+    ["[data-topo-node]", "nodes", "data-topo-node"], ["[data-topo-link]", "links", "data-topo-link"],
+    ["[data-topo-cross]", "links", "data-topo-cross"], ["[data-topo-bay]", "bays", "data-topo-bay"],
+    ["[data-topo-port]", "ports", "data-topo-port"], ["[data-topo-group]", "groups", "data-topo-group"],
+  ];
+
+function highlightEntries(root) {
+    if (live.highlightCache?.root === root) return live.highlightCache;
+    const groups = HIGHLIGHT_GROUPS.map(([selector, set, key]) => [
+      set, Array.from(root.querySelectorAll?.(selector) || []).map((element) => [element, element.getAttribute(key)]),
+    ]);
+    return (live.highlightCache = {
+      root, groups,
+      clear: root.querySelector?.("[data-topology-clear]") || null,
+      pin: root.querySelector?.("[data-topology-pin]") || null,
+      tip: root.querySelector?.("[data-topology-tip]") || null,
+    });
+  }
+
 function applyHighlight() {
     const root = live.container?.querySelector?.(".fabric-topology");
     if (!root || !live.model) return;
     const path = context.activePath(live.model, { hover: live.hover, pin: live.pin, query: live.query });
-    const mark = (selector, set, key) => {
-      root.querySelectorAll(selector).forEach((element) => {
-        const id = element.getAttribute(key);
-        element.classList.toggle("is-on-path", Boolean(path && path[set].has(id)));
-        element.classList.toggle("is-dim", Boolean(path && !path[set].has(id)));
-      });
-    };
-    mark("[data-topo-node]", "nodes", "data-topo-node");
-    mark("[data-topo-link]", "links", "data-topo-link");
-    mark("[data-topo-cross]", "links", "data-topo-cross");
-    mark("[data-topo-bay]", "bays", "data-topo-bay");
-    mark("[data-topo-port]", "ports", "data-topo-port");
-    mark("[data-topo-group]", "groups", "data-topo-group");
-    showTip(root);
-    const clear = root.querySelector("[data-topology-clear]");
+    const cached = highlightEntries(root);
+    for (const [set, items] of cached.groups) {
+      const activeSet = path ? path[set] : null;
+      for (const [element, id] of items) {
+        element.classList.toggle("is-on-path", Boolean(activeSet && activeSet.has(id)));
+        element.classList.toggle("is-dim", Boolean(activeSet && !activeSet.has(id)));
+      }
+    }
+    showTip(root, cached.tip);
+    const clear = cached.clear || root.querySelector?.("[data-topology-clear]");
     if (clear) clear.hidden = !(live.pin || live.query);
     // The line under the legend names what is traced in full, so text a box
     // had to shorten is readable on hover and on keyboard focus alike.
-    const pin = root.querySelector("[data-topology-pin]");
+    const pin = cached.pin || root.querySelector?.("[data-topology-pin]");
     if (pin) pin.textContent = context.traceSentence(live.model, { hover: live.hover, pin: live.pin });
   }
 
-function showTip(root) {
-    const tip = root.querySelector?.("[data-topology-tip]");
+function showTip(root, cachedTip = null) {
+    const tip = cachedTip || root.querySelector?.("[data-topology-tip]");
     if (!tip) return;
     const card = live.hover && live.hover.kind !== "group" ? cardFor(live.model, live.hover) : null;
     if (!card || !card.rows.length) {
@@ -2475,32 +2510,44 @@ function shared(a, b) {
     return w > 0 && h > 0 ? w * h : 0;
   }
 
-const TIP_KEEP_OFF = 1000;
-
-const TIP_ON_PATH = 1;
-
-const TIP_OTHER = 0.03;
+const TIP_KEEP_OFF = 1000, TIP_ON_PATH = 1, TIP_OTHER = 0.03, TIP_SEARCH_MAX_RINGS = 24;
 
 function tipObstacles(root, element) {
     const found = [];
     const svg = root.querySelector(".fabric-topology-svg");
     if (!svg) return found;
-    const weight = (item) => (item.classList.contains("is-on-path") ? TIP_ON_PATH : TIP_OTHER);
-    for (const item of svg.querySelectorAll("[data-topo-node], [data-topo-bay], .topo-link-label, .topo-tier")) {
-      if (item !== element) found.push([grown(item.getBoundingClientRect(), 6), weight(item)]);
-    }
-    // Lines by their pieces: a line's own box is not its shape.
     const frame = svg.getBoundingClientRect();
-    const scale = frame.width / (svg.viewBox?.baseVal?.width || frame.width || 1);
-    for (const line of svg.querySelectorAll("polyline.topo-link")) {
-      const points = String(line.getAttribute("points") || "").trim().split(/\s+/).map((pair) => pair.split(",").map(Number));
-      for (let index = 0; index + 1 < points.length; index += 1) {
-        const [[x1, y1], [x2, y2]] = [points[index], points[index + 1]];
-        found.push([grown({
-          left: frame.left + Math.min(x1, x2) * scale, right: frame.left + Math.max(x1, x2) * scale,
-          top: frame.top + Math.min(y1, y2) * scale, bottom: frame.top + Math.max(y1, y2) * scale,
-        }, 8), weight(line)]);
+    const viewBoxWidth = svg.viewBox?.baseVal?.width || frame.width || 1;
+    let cache = live.tipObstacles;
+    if (!cache || cache.root !== root || cache.svg !== svg || cache.frameLeft !== frame.left || cache.frameTop !== frame.top
+      || cache.frameWidth !== frame.width || cache.frameHeight !== frame.height || cache.viewBoxWidth !== viewBoxWidth) {
+      const items = [];
+      for (const item of svg.querySelectorAll("[data-topo-node], [data-topo-bay], .topo-link-label, .topo-tier")) {
+        items.push([item, grown(item.getBoundingClientRect(), 6)]);
       }
+      // Lines by their pieces: a line's own box is not its shape.
+      const scale = frame.width / viewBoxWidth;
+      const lines = [];
+      for (const line of svg.querySelectorAll("polyline.topo-link")) {
+        const points = String(line.getAttribute("points") || "").trim().split(/\s+/).map((pair) => pair.split(",").map(Number));
+        const boxes = [];
+        for (let index = 0; index + 1 < points.length; index += 1) {
+          const [[x1, y1], [x2, y2]] = [points[index], points[index + 1]];
+          boxes.push(grown({
+            left: frame.left + Math.min(x1, x2) * scale, right: frame.left + Math.max(x1, x2) * scale,
+            top: frame.top + Math.min(y1, y2) * scale, bottom: frame.top + Math.max(y1, y2) * scale,
+          }, 8));
+        }
+        lines.push([line, boxes]);
+      }
+      cache = { root, svg, frameLeft: frame.left, frameTop: frame.top, frameWidth: frame.width, frameHeight: frame.height, viewBoxWidth, items, lines };
+      live.tipObstacles = cache;
+    }
+    const weight = (item) => (item.classList.contains("is-on-path") ? TIP_ON_PATH : TIP_OTHER);
+    for (const [item, box] of cache.items) if (item !== element) found.push([box, weight(item)]);
+    for (const [line, boxes] of cache.lines) {
+      const lineWeight = weight(line);
+      for (const box of boxes) found.push([box, lineWeight]);
     }
     return found;
   }
@@ -2540,21 +2587,69 @@ function placeTip(root, tip) {
     let best = null;
     const lastX = Math.max(room.left, room.right - width);
     const lastY = Math.max(room.top, room.bottom - height);
-    for (let top = room.top; ; top = Math.min(lastY, top + 16)) {
-      for (let left = room.left; ; left = Math.min(lastX, left + 16)) {
-        const box = { left, top, right: left + width, bottom: top + height };
-        const dx = Math.max(anchor.left - box.right, box.left - anchor.right, 0);
-        const dy = Math.max(anchor.top - box.bottom, box.top - anchor.bottom, 0);
-        // Nearest first; the right of the item before its left.
-        let cost = Math.hypot(dx, dy) + ((box.left + box.right) / 2 < centre ? 24 : 0);
-        for (const [other, weight] of obstacles) {
-          cost += weight * shared(box, other);
-          if (best && cost >= best.cost) break;
-        }
-        if (!best || cost < best.cost) best = { cost, box };
-        if (left >= lastX) break;
+    const evaluate = (left, top) => {
+      const box = { left, top, right: left + width, bottom: top + height };
+      const dx = Math.max(anchor.left - box.right, box.left - anchor.right, 0);
+      const dy = Math.max(anchor.top - box.bottom, box.top - anchor.bottom, 0);
+      // Nearest first; the right of the item before its left.
+      let cost = Math.hypot(dx, dy) + ((box.left + box.right) / 2 < centre ? 24 : 0);
+      if (best && cost >= best.cost) return;
+      let overlap = 0;
+      for (const [other, weight] of obstacles) {
+        const area = shared(box, other);
+        if (!area) continue;
+        overlap += area;
+        cost += weight * area;
+        if (best && cost >= best.cost) return;
       }
-      if (top >= lastY) break;
+      best = { cost, box, overlap };
+    };
+    const clampX = (x) => Math.min(lastX, Math.max(room.left, x));
+    const clampY = (y) => Math.min(lastY, Math.max(room.top, y));
+    const midY = (anchor.top + anchor.bottom - height) / 2, midX = (anchor.left + anchor.right - width) / 2;
+    for (const [x, y] of [
+      [anchor.right, anchor.top], [anchor.right, midY], [anchor.right, anchor.bottom - height],
+      [anchor.left, anchor.bottom], [midX, anchor.bottom], [anchor.left, anchor.top - height],
+      [midX, anchor.top - height], [anchor.left - width, anchor.top], [anchor.left - width, midY], [anchor.left - width, anchor.bottom - height],
+    ]) {
+      evaluate(clampX(x), clampY(y));
+      if (best && best.cost === 0) break;
+    }
+    if (!best || best.cost > 0) {
+      const maxCol = Math.ceil(Math.max(0, lastX - room.left) / 16), maxRow = Math.ceil(Math.max(0, lastY - room.top) / 16);
+      const colX = (col) => Math.min(lastX, room.left + col * 16), rowY = (row) => Math.min(lastY, room.top + row * 16);
+      const cMin = Math.max(0, Math.min(maxCol, Math.floor((anchor.left - width - room.left) / 16)));
+      const cMax = Math.max(0, Math.min(maxCol, Math.ceil((anchor.right - room.left) / 16)));
+      const rMin = Math.max(0, Math.min(maxRow, Math.floor((anchor.top - height - room.top) / 16)));
+      const rMax = Math.max(0, Math.min(maxRow, Math.ceil((anchor.bottom - room.top) / 16)));
+      const fullRings = Math.max(cMin, maxCol - cMax, rMin, maxRow - rMax);
+      const maxRings = Math.min(TIP_SEARCH_MAX_RINGS, fullRings);
+      for (let ring = 0; ring <= maxRings; ring += 1) {
+        if (best && ring > 1 && (ring - 1) * 16 >= best.cost) break;
+        const leftCol = Math.max(0, cMin - ring), rightCol = Math.min(maxCol, cMax + ring);
+        const topRow = Math.max(0, rMin - ring), bottomRow = Math.min(maxRow, rMax + ring);
+        for (let col = leftCol; col <= rightCol; col += 1) {
+          evaluate(colX(col), rowY(topRow));
+          if (bottomRow !== topRow) evaluate(colX(col), rowY(bottomRow));
+        }
+        for (let row = topRow + 1; row < bottomRow; row += 1) {
+          evaluate(colX(leftCol), rowY(row));
+          if (rightCol !== leftCol) evaluate(colX(rightCol), rowY(row));
+        }
+      }
+      const scanGrid = (step) => {
+        for (let top = room.top; ; top = Math.min(lastY, top + step)) {
+          for (let left = room.left; ; left = Math.min(lastX, left + step)) {
+            evaluate(left, top);
+            if (left >= lastX) break;
+          }
+          if (top >= lastY) break;
+        }
+      };
+      if (maxRings < fullRings && (!best || (best.overlap > 0 && best.cost > (maxRings - 1) * 16))) {
+        scanGrid(64);
+        if (!best || (best.overlap > 0 && best.cost > (maxRings - 1) * 16)) scanGrid(16);
+      }
     }
     live.tipBox = best.box;
     tip.style.left = `${Math.round(best.box.left - frame.left)}px`;
@@ -2576,7 +2671,12 @@ function searchStatusText() {
     return `${found.matches.length} ${found.matches.length === 1 ? "match" : "matches"}: ${names.join(", ")}${more}.`;
   }
 
-const globals = { listening: false, timer: null, widthTimer: null };
+const globals = { listening: false, timer: null, widthTimer: null, tipFrame: null };
+
+function cancelTipFrame() {
+    if (globals.tipFrame !== null && typeof window !== "undefined" && typeof window.cancelAnimationFrame === "function") window.cancelAnimationFrame(globals.tipFrame);
+    globals.tipFrame = null;
+  }
 
 function cancelWidthTimer() {
     if (globals.widthTimer !== null && typeof window.clearTimeout === "function") window.clearTimeout(globals.widthTimer);
@@ -2584,10 +2684,12 @@ function cancelWidthTimer() {
   }
 
 function clearView(quiet) {
+    cancelTipFrame();
     live.quiet = quiet || null;
     live.pin = null;
     live.hover = null;
     live.hoverElement = null;
+    live.pointer = null;
     clearInput();
     applyHighlight();
     live.hooks.clearSelection?.();
@@ -2601,10 +2703,12 @@ function onEscape(event) {
   }
 
 function onResize() {
+    invalidateTipObstacleCache();
     // The layout takes the box's width: lay it out again when that changes.
     if (globals.timer !== null) window.clearTimeout(globals.timer);
     globals.timer = window.setTimeout(() => {
       globals.timer = null;
+      invalidateTipObstacleCache();
       if (live.container?.querySelector?.(".fabric-topology")) live.hooks.requestRender?.();
     }, 200);
   }
@@ -2627,6 +2731,7 @@ function unlisten() {
     hold.resolution = null;
     if (globals.timer !== null && typeof window.clearTimeout === "function") window.clearTimeout(globals.timer);
     globals.timer = null;
+    cancelTipFrame();
     globals.listening = false;
   }
 
@@ -2636,24 +2741,47 @@ function attach(container, searchInput, searchStatus, hooks = {}) {
     listen();
     if (container.dataset?.topologyAttached) return;
     if (container.dataset) container.dataset.topologyAttached = "true";
+    let hoverFromLeave = false;
     const hover = (event) => {
       if (live.container !== container) return;
       const ref = refFromElement(event.target);
       if (!ref) return;
       if (live.quiet && event.type === "focusin" && sameRef(ref, live.quiet)) return;
+      const hoverElement = event.target?.closest?.("[data-topo-port], [data-topo-link], [data-topo-bay], [data-topo-node], [data-topo-tier]") || null;
+      const nextPointer = event.type === "mouseover" && Number.isFinite(event.clientX) ? { x: event.clientX, y: event.clientY } : null;
       live.quiet = null;
+      if (!hoverFromLeave && sameRef(ref, live.hover) && hoverElement === live.hoverElement && (!nextPointer || live.pointer || live.tipBox)) {
+        if (nextPointer) live.pointer = nextPointer;
+        return;
+      }
+      hoverFromLeave = false;
+      cancelTipFrame();
       live.hover = ref;
       // The hover card is placed for this item, and off the pointer if any.
-      live.hoverElement = event.target?.closest?.("[data-topo-port], [data-topo-link], [data-topo-bay], [data-topo-node], [data-topo-tier]") || null;
-      live.pointer = event.type === "mouseover" && Number.isFinite(event.clientX) ? { x: event.clientX, y: event.clientY } : null;
+      live.hoverElement = hoverElement;
+      live.pointer = nextPointer;
       applyHighlight();
     };
     const leave = (event) => {
       if (live.container !== container || !live.hover) return;
-      live.hover = refFromElement(event.relatedTarget);
-      live.hoverElement = live.hover ? event.relatedTarget?.closest?.("[data-topo-port], [data-topo-link], [data-topo-bay], [data-topo-node], [data-topo-tier]") || null : null;
+      const next = refFromElement(event.relatedTarget);
+      const nextElement = next ? event.relatedTarget?.closest?.("[data-topo-port], [data-topo-link], [data-topo-bay], [data-topo-node], [data-topo-tier]") || null : null;
+      if (sameRef(next, live.hover) && nextElement === live.hoverElement) return;
+      cancelTipFrame();
+      hoverFromLeave = Boolean(next);
+      live.hover = next;
+      live.hoverElement = nextElement;
       if (!live.hover) live.pointer = null;
       applyHighlight();
+    };
+    const flushTipMove = () => {
+      globals.tipFrame = null;
+      if (live.container !== container || !live.hover || !live.pointer || !live.tipBox) return;
+      const near = grown(live.tipBox, 20);
+      if (live.pointer.x < near.left || live.pointer.x > near.right || live.pointer.y < near.top || live.pointer.y > near.bottom) return;
+      const root = container.querySelector(".fabric-topology");
+      const tip = root?.querySelector?.("[data-topology-tip]");
+      if (tip && !tip.hidden) placeTip(root, tip);
     };
     // The card keeps its place while the pointer stays on the item; it moves
     // only when the pointer comes up to it (along a line, say).
@@ -2662,9 +2790,15 @@ function attach(container, searchInput, searchStatus, hooks = {}) {
       live.pointer = { x: event.clientX, y: event.clientY };
       const near = grown(live.tipBox, 20);
       if (event.clientX < near.left || event.clientX > near.right || event.clientY < near.top || event.clientY > near.bottom) return;
-      const root = container.querySelector(".fabric-topology");
-      const tip = root?.querySelector?.("[data-topology-tip]");
-      if (tip && !tip.hidden) placeTip(root, tip);
+      if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+        if (globals.tipFrame === null) globals.tipFrame = window.requestAnimationFrame(flushTipMove);
+      } else {
+        flushTipMove();
+      }
+    });
+    container.addEventListener("mouseleave", () => {
+      if (live.container !== container) return;
+      cancelTipFrame();
     });
     container.addEventListener("mouseover", hover);
     container.addEventListener("focusin", hover);
@@ -2673,6 +2807,7 @@ function attach(container, searchInput, searchStatus, hooks = {}) {
     container.addEventListener("click", (event) => {
       if (live.container !== container) return;
       if (event.target?.closest?.("[data-topology-fit]")) {
+        invalidateTipObstacleCache();
         // Fit puts the fitted drawing at offsets 0/0; Actual size goes back
         // to the offsets held before Fit.
         const box = scrollBox(container);

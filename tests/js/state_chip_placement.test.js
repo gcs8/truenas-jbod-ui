@@ -198,3 +198,216 @@ test("selection passes, renders and heat-map refreshes all re-place the chips", 
   assert.match(place, /grid\.querySelectorAll\("\.slot-tile\[data-slot\]"\)/);
   assert.doesNotMatch(place, /:not\(|selected|peer-highlight|fabric-highlight/);
 });
+
+// ---- #1707: quantized obstacle dedup and batched badge/chip layout parity ----
+
+test("quantized obstacle dedup collapses jittered bays without losing subpixel clearances (#1707)", () => {
+  const jittered = Array.from({ length: 240 }, (_, index) => {
+    const dx = ((index % 5) - 2) * 0.08;
+    const dy = ((index % 3) - 1) * 0.08;
+    return {
+      width: 70 + dx,
+      height: 134 + dy,
+      parts: [
+        [52, 8, 10, 10],
+        [8, 10, 28.5, 22],
+        [8, 88, 28.7, 15],
+        [8, 109, 32, 15],
+        [44, 8, 18, 118],
+      ].map(([left, top, width, height]) => ({
+        left: left + dx,
+        top: top + dy,
+        right: left + width + dx,
+        bottom: top + height + dy,
+      })),
+    };
+  });
+  const choice = choose(jittered);
+  assert.ok(choice, "shared free spot found across 240 jittered bays");
+  assert.equal(choice.spot, "free");
+  assert.equal(choice.size, 24);
+  assert.ok(clearOfEveryPart(choice, jittered), JSON.stringify(choice));
+
+  // Adversarial subpixel width pair: 0.2px width difference must still clear every bay.
+  const narrow = { width: 100.0, height: 60, parts: [{ left: 60, top: 0, right: 98, bottom: 60 }, { left: 0, top: 0, right: 36, bottom: 60 }] };
+  const wider = { width: 100.2, height: 60, parts: [{ left: 60, top: 0, right: 98, bottom: 60 }, { left: 0, top: 0, right: 36, bottom: 60 }] };
+  const pairChoice = choose([narrow, wider]);
+  if (pairChoice) {
+    assert.ok(clearOfEveryPart(pairChoice, [narrow, wider]), JSON.stringify(pairChoice));
+  }
+});
+
+test("exact fallback preserves shared state-chip placement when quantized merging narrows an opening (#1707)", () => {
+  // Widths 64 and 64.1875 fall in the same 0.5px quantized bucket; merging
+  // expands left/right obstacles into a synthetic opening narrower than 24px,
+  // but right: 28px clears both real bays and an unobstructed third bay.
+  const bays = [
+    bay(64, 100, [[0, 0, 12, 100], [36, 0, 28, 100]]),
+    bay(64.1875, 100, [[0, 0, 12.1875, 100], [36.1875, 0, 28, 100]]),
+    bay(64, 100, []),
+  ];
+  const choice = choose(bays);
+  assert.ok(choice, "exact fallback recovers shared placement");
+  assert.equal(choice.spot, "free");
+  assert.equal(choice.size, 24);
+  assert.equal(choice.right, 28);
+  assert.equal(choice.hits, 0);
+  assert.ok(clearOfEveryPart(choice, bays), JSON.stringify(choice));
+});
+
+test("fitHeatmapBadges and placeStateChips preserve exact output while batching style reads (#1707)", () => {
+  const styleProps = () => {
+    const values = new Map();
+    return {
+      borderWidth: "",
+      padding: "",
+      visibility: "",
+      setProperty(name, value) { values.set(name, String(value)); },
+      getPropertyValue(name) { return values.get(name) || ""; },
+      removeProperty(name) { values.delete(name); },
+      snapshot() { return Object.fromEntries(values); },
+    };
+  };
+
+  function buildScenario({ bayCount = 120, tallLongIndex = 95, shortLongIndex = 110, forcePerBay = false } = {}) {
+    let styleCalls = 0;
+    const makeBadge = (tile, value, isTall) => {
+      const badge = {
+        parentElement: tile,
+        className: "slot-heatmap-value",
+        dataset: {},
+        style: styleProps(),
+        textContent: value,
+        get clientWidth() { return isTall ? 29 : 80; },
+        get clientHeight() { return isTall ? 28 : 22; },
+        get scrollWidth() {
+          const fit = this.dataset.fit || "";
+          const charWidth = fit.includes("small") ? 5 : 7;
+          if (fit.includes("vertical")) return 18;
+          return this.textContent.length * charWidth;
+        },
+        get scrollHeight() {
+          const fit = this.dataset.fit || "";
+          if (fit.includes("vertical")) {
+            return this.textContent.length * (fit.includes("small") ? 5 : 7);
+          }
+          return 18;
+        },
+        getBoundingClientRect() {
+          const base = tile.getBoundingClientRect();
+          return isTall
+            ? { left: base.left + 6, top: base.top + 48, right: base.left + 35, bottom: base.top + 76, width: 29, height: 28 }
+            : { left: base.left + 8, top: base.top + 38, right: base.left + 88, bottom: base.top + 60, width: 80, height: 22 };
+        },
+      };
+      return badge;
+    };
+
+    const tiles = Array.from({ length: bayCount }, (_, index) => {
+      const isTall = index < bayCount / 2;
+      const width = isTall ? 41 : 120;
+      const height = isTall ? 134 : 70;
+      const x = (index % 12) * 140;
+      const y = Math.floor(index / 12) * 150;
+      const value = index === tallLongIndex
+        ? "12.3 TB/yr"
+        : index === shortLongIndex
+          ? "99,999 hr"
+          : "32 C";
+      const tile = {
+        className: isTall ? "slot-tile heatmap-active tall-bay" : "slot-tile heatmap-active short-bay",
+        dataset: { slot: String(index) },
+        style: styleProps(),
+        clientLeft: 1,
+        clientTop: 1,
+        clientWidth: width,
+        clientHeight: height,
+        getBoundingClientRect: () => ({ left: x, top: y, right: x + width + 2, bottom: y + height + 2, width: width + 2, height: height + 2 }),
+        querySelectorAll(selector) {
+          if (selector.includes(":scope")) return [];
+          const obstacleList = [badge];
+          if (forcePerBay) {
+            obstacleList.push({
+              className: "slot-latch",
+              style: styleProps(),
+              getBoundingClientRect: () => (index % 2 === 0
+                ? { left: x + 1, top: y + 1, right: x + 1 + Math.floor(width / 2), bottom: y + 1 + height, width: Math.floor(width / 2), height }
+                : { left: x + 1 + Math.ceil(width / 2), top: y + 1, right: x + 1 + width, bottom: y + 1 + height, width: Math.floor(width / 2), height }),
+            });
+          }
+          return obstacleList;
+        },
+      };
+      const badge = makeBadge(tile, value, isTall);
+      tile._badge = badge;
+      return tile;
+    });
+
+    const chassisShell = { dataset: {}, style: styleProps() };
+    const grid = {
+      querySelectorAll(selector) {
+        if (selector.includes("slot-heatmap-value")) return tiles.map((tile) => tile._badge);
+        if (selector === ".slot-tile[data-slot]") return tiles;
+        return [];
+      },
+    };
+    const getComputedStyle = () => {
+      styleCalls += 1;
+      return {
+        "border-left-width": "1px",
+        "border-top-width": "1px",
+        "border-right-width": "1px",
+        "border-bottom-width": "1px",
+        "padding-left": "4px",
+        "padding-top": "4px",
+        "padding-right": "4px",
+        "padding-bottom": "4px",
+        borderRightWidth: "1px",
+        borderBottomWidth: "1px",
+        visibility: "visible",
+      };
+    };
+    const vmSandbox = vm.createContext({
+      Map,
+      Set,
+      Array,
+      Math,
+      Number,
+      Object,
+      parseFloat,
+      grid,
+      chassisShell,
+      getComputedStyle,
+      stateChipFrameId: null,
+      STATE_CHIP_OBSTACLES: ".slot-heatmap-value, .slot-latch",
+    });
+    vm.runInContext(
+      `${functionSource("chooseStateChipSpot")}\n${functionSource("fitHeatmapBadges")}\n${functionSource("placeStateChips")}\nthis.run = placeStateChips;`,
+      vmSandbox,
+    );
+    vmSandbox.run();
+    return { tiles, chassisShell, styleCalls };
+  }
+
+  // Tall bay longest value "12.3 TB/yr" (10 chars) needs compact vertical small / compact small:
+  // at "vertical" (scrollHeight=70>28), "vertical small" (50>28), "compact small" ("12.3 TB", 7*5=35>29),
+  // "compact vertical small" (7*5=35>28), "compact vertical small tight" ("12.3TB", 6*5=30>28 -> applies final step).
+  const shared = buildScenario({ bayCount: 120, tallLongIndex: 47, shortLongIndex: 110 });
+  const tallBadges = shared.tiles.slice(0, 60).map((tile) => tile._badge);
+  const shortBadges = shared.tiles.slice(60).map((tile) => tile._badge);
+  assert.ok(tallBadges.every((badge) => badge.dataset.fit === "compact vertical small tight"));
+  assert.equal(tallBadges[47].textContent, "12.3TB");
+  assert.equal(tallBadges[0].textContent, "32");
+  // Short bay longest value "99,999 hr" (9 chars): 9*7=63 <= 80 fits immediately without stepping down!
+  assert.ok(shortBadges.every((badge) => badge.dataset.fit === undefined));
+  assert.equal(shared.chassisShell.dataset.chipSpot, "corner");
+  assert.equal(shared.chassisShell.dataset.chipSize, 24);
+  // Cached tile/part styles: only 2 tile classes + 2 part visibility keys instead of 120 * 7+ calls!
+  assert.ok(shared.styleCalls <= 10, `expected batched/cached getComputedStyle calls, got ${shared.styleCalls}`);
+
+  // Per-bay fallback when opposite obstructions prevent any shared spot.
+  const perBay = buildScenario({ bayCount: 8, tallLongIndex: -1, shortLongIndex: -1, forcePerBay: true });
+  assert.equal(perBay.chassisShell.dataset.chipSpot, "free");
+  assert.equal(perBay.chassisShell.dataset.chipSize, undefined);
+  assert.ok(perBay.tiles.some((tile) => tile.dataset.chipSize !== undefined || tile.dataset.chipHidden === "true"));
+});

@@ -2376,6 +2376,11 @@ class SasFabricAliasStoreTests(unittest.TestCase):
 
             with patch("app.services.sas_fabric_alias_store.Path.open", side_effect=OSError("synthetic read failure")):
                 self.assertEqual(store.load_all(), {})
+                self.assertEqual(store.load_all_with_status(), ({}, False))
+                self.assertEqual(store.list_aliases_with_status("sys-a"), ([], False))
+            missing_store = SasFabricAliasStore(Path(temp_dir) / "missing_aliases.json")
+            self.assertEqual(missing_store.load_all_with_status(), ({}, True))
+            self.assertEqual(missing_store.list_aliases_with_status("sys-a"), ([], True))
 
     def test_enclosure_alias_overrides_system_alias_for_same_object(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
