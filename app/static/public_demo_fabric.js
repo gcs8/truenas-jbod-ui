@@ -37,10 +37,18 @@
     page.hidden = !show;
     enclosure.hidden = show;
     if (show) {
+      if (!wasOpen) {
+        const topology = document.getElementById("fabric-mode-topology");
+        if (topology && (topology.getAttribute?.("aria-pressed") === "true" || topology.classList?.contains?.("active"))) {
+          topology.click?.();
+        }
+      }
       if (moveFocus) document.getElementById("fabric-mode-lanes").focus();
       window.scrollTo(0, 0);
-    } else if (wasOpen && moveFocus && !open.classList.contains("hidden")) {
-      open.focus();
+    } else if (wasOpen) {
+      window.SasFabricTopology?.release();
+      document.body?.classList?.remove("fabric-topology-mode");
+      if (moveFocus && !open.classList.contains("hidden")) open.focus();
     }
   }
   // The enclosure page's own listeners run first and restore the system.
