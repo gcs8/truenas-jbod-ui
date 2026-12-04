@@ -302,15 +302,19 @@ class LedLedger {
     });
   }
 
-  // Merge fields into matching entries (the watchdog's own bookkeeping).
+  // Merge fields into matching entries (watchdog/supervisor bookkeeping).
+  // When `fields` is a function, it receives the live entry under the lock and
+  // returns an object of fields to merge, or null/undefined to leave untouched.
   update(match, fields) {
     return this.withLock(() => {
       const armed = this.read();
       let changed = 0;
       const next = armed.map((item) => {
         if (!matches(item, match)) return item;
+        const patch = typeof fields === "function" ? fields(item) : fields;
+        if (!patch || typeof patch !== "object") return item;
         changed += 1;
-        return { ...item, ...fields };
+        return { ...item, ...patch };
       });
       if (changed) this.write(next);
       return changed;
@@ -451,8 +455,61 @@ async function sweepLedger(ledger, options = {}) {
   return { at: new Date().toISOString(), armed: armed.length, results, ok: remaining === 0 && results.every((r) => r.verified), remaining };
 }
 
+const EMPTY_CLEARING_CLAIM = Object.freeze({
+  clearingOwner: null,
+  clearingAt: null,
+  clearingMono: null,
+  clearingStartedMono: null,
+  clearingBootId: null,
+  clearingRequestId: null,
+});
+
+// Which actor ("watchdog" or "supervisor") holds an active, bounded clearing
+// ownership claim for this lease request, or null if none / stale / other boot.
+function activeClearingOwner(entry, { mono = monoNow(), wall = Date.now(), maxAgeMs, maxSpanMs = null, currentBootId = bootId() } = {}) {
+  if (!entry || !(maxAgeMs > 0)) return null;
+  if (typeof entry.clearingOwner === "string" && entry.clearingOwner) {
+    if ((entry.clearingRequestId || null) !== (entry.requestId || null)) return null;
+    if (Number.isFinite(entry.clearingMono)) {
+      if ((entry.clearingBootId ?? entry.bootId ?? null) !== currentBootId) return null;
+      const monoAge = mono - entry.clearingMono;
+      if (!(monoAge >= 0 && monoAge < maxAgeMs)) return null;
+      if (Number.isFinite(entry.clearingStartedMono)) {
+        const span = mono - entry.clearingStartedMono;
+        if (span < 0) return null;
+        if (maxSpanMs > 0 && span >= maxSpanMs) return null;
+      }
+      return entry.clearingOwner;
+    }
+    if (!entry.clearingAt) return null;
+    const wallAt = Date.parse(entry.clearingAt);
+    if (!Number.isFinite(wallAt)) return null;
+    const wallAge = wall - wallAt;
+    return wallAge >= 0 && wallAge < maxAgeMs ? entry.clearingOwner : null;
+  }
+  // Legacy / fallback watchdogClearing* fields without unified clearingOwner.
+  if (entry.watchdogClearingRequestId && entry.requestId && entry.watchdogClearingRequestId !== entry.requestId) return null;
+  if (Number.isFinite(entry.watchdogClearingMono)) {
+    if ((entry.watchdogClearingBootId ?? entry.bootId ?? null) !== currentBootId) return null;
+    const monoAge = mono - entry.watchdogClearingMono;
+    if (!(monoAge >= 0 && monoAge < maxAgeMs)) return null;
+    if (Number.isFinite(entry.watchdogClearingStartedMono)) {
+      const span = mono - entry.watchdogClearingStartedMono;
+      if (span < 0) return null;
+      if (maxSpanMs > 0 && span >= maxSpanMs) return null;
+    }
+    return "watchdog";
+  }
+  if (!entry.watchdogClearingAt) return null;
+  const wallAt = Date.parse(entry.watchdogClearingAt);
+  if (!Number.isFinite(wallAt)) return null;
+  const wallAge = wall - wallAt;
+  return wallAge >= 0 && wallAge < maxAgeMs ? "watchdog" : null;
+}
+
 module.exports = {
   LedLedger, armedEntry, clearAndVerify, readIdentify, sweepLedger, pidAlive, targetOf, writeDurable, fsyncDir,
   monoNow, bootId, leaseExpired, leaseCapMs, heartbeatFresh, keyOf, acknowledged, clearOperationBudgetMs,
+  activeClearingOwner, EMPTY_CLEARING_CLAIM,
   DEFAULT_LEASE_MS, MAX_LEASE_MS, MIN_LEASE_MS, HEARTBEAT_STALE_MS, DEFAULT_CLEAR_REQUEST_MS, DEFAULT_CLEAR_ATTEMPTS,
 };

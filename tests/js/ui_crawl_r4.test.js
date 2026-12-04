@@ -560,6 +560,35 @@ test("#1702 watchdogClearingActive, watchdogRecheckFresh, and leaseOverrunEligib
   assert.equal(leaseOverrunEligible(priorBootLease, { mono: nowMono, wall: nowWall, graceMs: 3000, currentBootId: boot }), true, "boot-ID mismatch is immediately eligible without subtracting old armedMono");
   const futureMonoLease = { bootId: boot, armedMono: nowMono + 5000, armedAt: new Date(nowWall - 100).toISOString(), leaseMs: 20_000 };
   assert.equal(leaseOverrunEligible(futureMonoLease, { mono: nowMono, wall: nowWall, graceMs: 3000, currentBootId: boot }), true, "negative monotonic age is immediately eligible");
+
+  // Unified clearing ownership claims (activeClearingOwner) and watchdogProgressedSince.
+  const { activeClearingOwner } = req("qa/ui-crawl/ledger");
+  const { watchdogProgressedSince } = req("qa/ui-crawl/led-supervisor");
+  const supClaim = {
+    requestId: "req-1",
+    bootId: boot,
+    clearingOwner: "supervisor",
+    clearingAt: new Date(nowWall - 200).toISOString(),
+    clearingMono: nowMono - 200,
+    clearingStartedMono: nowMono - 600,
+    clearingBootId: boot,
+    clearingRequestId: "req-1",
+  };
+  assert.equal(activeClearingOwner(supClaim, { mono: nowMono, wall: nowWall, maxAgeMs: 2000, maxSpanMs: 5000, currentBootId: boot }), "supervisor");
+  assert.equal(watchdogClearingActive(supClaim, { mono: nowMono, wall: nowWall, maxAgeMs: 2000, maxSpanMs: 5000, currentBootId: boot }), false);
+  assert.equal(activeClearingOwner({ ...supClaim, clearingOwner: "watchdog" }, { mono: nowMono, wall: nowWall, maxAgeMs: 2000, maxSpanMs: 5000, currentBootId: boot }), "watchdog");
+  assert.equal(watchdogClearingActive({ ...supClaim, clearingOwner: "watchdog" }, { mono: nowMono, wall: nowWall, maxAgeMs: 2000, maxSpanMs: 5000, currentBootId: boot }), true);
+  assert.equal(activeClearingOwner({ ...supClaim, clearingMono: nowMono - 2000 }, { mono: nowMono, wall: nowWall, maxAgeMs: 2000, maxSpanMs: 5000, currentBootId: boot }), null, "aged clearingMono is stale");
+  assert.equal(activeClearingOwner({ ...supClaim, clearingStartedMono: nowMono - 5000 }, { mono: nowMono, wall: nowWall, maxAgeMs: 2000, maxSpanMs: 5000, currentBootId: boot }), null, "clearingStartedMono span cap enforced");
+  assert.equal(activeClearingOwner({ ...supClaim, clearingBootId: "boot-b" }, { mono: nowMono, wall: nowWall, maxAgeMs: 2000, maxSpanMs: 5000, currentBootId: boot }), null, "different boot claim rejected");
+  assert.equal(activeClearingOwner({ ...supClaim, clearingRequestId: "req-old" }, { mono: nowMono, wall: nowWall, maxAgeMs: 2000, maxSpanMs: 5000, currentBootId: boot }), null, "mismatched requestId claim rejected");
+  assert.equal(activeClearingOwner({ ...supClaim, clearingRequestId: null }, { mono: nowMono, wall: nowWall, maxAgeMs: 2000, maxSpanMs: 5000, currentBootId: boot }), null, "missing requestId on unified claim rejected");
+
+  assert.equal(watchdogProgressedSince(clearedFresh, { sinceMono: nowMono - 500, currentBootId: boot }), true, "newer watchdogRecheckedMono counts as progress");
+  assert.equal(watchdogProgressedSince(clearedFresh, { sinceMono: nowMono - 200, currentBootId: boot }), false, "older watchdogRecheckedMono does not count as progress");
+  assert.equal(watchdogProgressedSince({ ...clearedFresh, watchdogRecheckedMono: null, watchdogClearedMono: nowMono - 300 }, { sinceMono: nowMono - 500, currentBootId: boot }), true, "newer watchdogClearedMono counts as progress");
+  assert.equal(watchdogProgressedSince(clearedFresh, { sinceMono: nowMono - 500, currentBootId: "boot-b" }), false, "other boot progress ignored");
+  assert.equal(watchdogProgressedSince({ ...clearedFresh, watchdogClearedRequestId: "req-old", watchdogRecheckedRequestId: "req-old" }, { sinceMono: nowMono - 500, currentBootId: boot }), false, "mismatched requestId progress ignored");
 });
 
 test("#1702 supervisor retries overrun clear after failure and re-checks late IDENTIFY", async () => {
@@ -850,5 +879,246 @@ test("#1702 supervisor recovers late IDENTIFY when watchdog verifies first CLEAR
       await new Promise((resolve) => watchdog.once("exit", resolve));
     }
     appliance.server.close();
+  }
+});
+
+test("#1702 overlapping slow post-clear readIdentify coordinates clearing ownership with zero duplicate CLEAR and no supervisor abort", async (t) => {
+  const lit = new Set(["5"]);
+  let clearCount = 0;
+  let holdPostClearReads = false;
+  const heldReads = [];
+  let holdSecondClear = null;
+  let secondClearArrived = false;
+  const server = http.createServer((request, response) => {
+    let body = "";
+    request.on("data", (chunk) => { body += chunk; });
+    request.on("end", async () => {
+      const url = new URL(request.url, "http://127.0.0.1");
+      response.setHeader("Content-Type", "application/json");
+      const led = /^\/api\/slots\/(\d+)\/led$/.exec(url.pathname);
+      if (led && request.method === "POST") {
+        const payload = JSON.parse(body || "{}");
+        if (payload.action === "CLEAR") {
+          clearCount += 1;
+          if (clearCount === 2 && holdSecondClear) {
+            secondClearArrived = true;
+            await holdSecondClear.promise;
+          }
+          lit.delete(led[1]);
+          return response.end(JSON.stringify({
+            ok: true, slot: Number(led[1]), identify_active: false, requested_active: false, lease_generation: payload.lease_generation,
+          }));
+        }
+      }
+      if (url.pathname === "/api/inventory") {
+        if (holdPostClearReads && heldReads.length < 2) {
+          const gate = Promise.withResolvers();
+          heldReads.push(gate);
+          const identifyActiveAtRead = lit.has("5");
+          await gate.promise;
+          return response.end(JSON.stringify({ slots: [{ slot: 5, state: "healthy", identify_active: identifyActiveAtRead }] }));
+        }
+        return response.end(JSON.stringify({ slots: [{ slot: 5, state: "healthy", identify_active: lit.has("5") }] }));
+      }
+      response.statusCode = 404;
+      return response.end("{}");
+    });
+  });
+  leftovers.push(() => { server.closeAllConnections(); server.close(); });
+  const origin = await new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve(`http://127.0.0.1:${server.address().port}`)));
+
+  const { LedLedger, armedEntry } = req("qa/ui-crawl/ledger");
+  const { startLedSupervisor } = req("qa/ui-crawl/led-supervisor");
+  const dir = tmpDir("overlap-read-identify");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "ledger.json");
+  const ledger = new LedLedger(file, { leaseMs: 500 });
+  const watchdog = spawn(process.execPath, [
+    path.join(root, "qa/ui-crawl/led-watchdog.js"), "--ledger", file, "--owner", String(process.pid), "--out", dir,
+    "--poll-ms", "50", "--settle-ms", "150", "--recheck-ms", "200", "--verify-ms", "1500", "--request-ms", "5000", "--max-life-ms", "10000",
+  ]);
+  leftovers.push(() => watchdog.kill("SIGKILL"));
+  await waitFor(() => ledger.watchdogAlive(process.pid), () => "watchdog did not start heartbeating", 4000);
+
+  const supervisor = await startLedSupervisor({
+    ledger, intervalMs: 40, graceMs: 100, verifyMs: 2000, requestMs: 5000, clearingTimeoutMs: 2000, recheckMs: 200, recheckStaleMs: 420,
+  });
+  try {
+    const lease = ledger.arm(armedEntry(`${origin}/api/slots/5/led?system_id=sys-a&enclosure_id=enc-1`, "main.led"));
+    // Step 1: watchdog completes the initial CLEAR (#1) and stamps watchdogClearedMono.
+    await waitFor(() => {
+      const entry = ledger.entries().find((e) => e.requestId === lease.requestId);
+      return Boolean(entry && entry.watchdogClearedAt && entry.watchdogClearedRequestId === lease.requestId && !lit.has("5"));
+    }, () => `initial clear did not complete: clearCount=${clearCount} entries=${JSON.stringify(ledger.entries())}`, 5000);
+    const firstClearedMono = ledger.entries().find((e) => e.requestId === lease.requestId).watchdogClearedMono;
+    assert.equal(clearCount, 1);
+    assert.deepEqual(supervisor.events, []);
+
+    // Step 2: simulate a late IDENTIFY and hold BOTH post-clear readIdentify()
+    // requests so watchdog (#0) and supervisor (#1) overlap in flight.
+    lit.add("5");
+    holdSecondClear = Promise.withResolvers();
+    holdPostClearReads = true;
+    await waitFor(() => heldReads.length === 2, () => `expected 2 overlapping post-clear reads, saw ${heldReads.length}`, 5000);
+
+    // Release watchdog's read first: watchdog claims clearing ownership and starts CLEAR #2.
+    heldReads[0].resolve();
+    await waitFor(() => {
+      const entry = ledger.entries().find((e) => e.requestId === lease.requestId);
+      return secondClearArrived && entry && entry.clearingOwner === "watchdog" && entry.clearingRequestId === lease.requestId;
+    }, () => `watchdog did not acquire clearing claim for CLEAR #2: clearCount=${clearCount} entries=${JSON.stringify(ledger.entries())}`, 5000);
+    assert.equal(clearCount, 2);
+
+    // Now release supervisor's overlapping slow read (which still reports identify_active: true)
+    // WHILE watchdog holds the clearing claim and CLEAR #2 is in flight.
+    heldReads[1].resolve();
+    await sleep(250);
+    assert.equal(clearCount, 2, "supervisor must not dispatch a duplicate CLEAR while watchdog holds clearing ownership");
+    assert.deepEqual(supervisor.events, [], "supervisor must not emit lease-overrun-again when watchdog owns recovery");
+
+    // Step 3: let watchdog's CLEAR #2 complete and verify off.
+    holdPostClearReads = false;
+    holdSecondClear.resolve();
+    await waitFor(() => {
+      const entry = ledger.entries().find((e) => e.requestId === lease.requestId);
+      return Boolean(
+        entry &&
+        entry.clearingOwner === null &&
+        entry.watchdogClearedAt &&
+        entry.watchdogClearedMono > firstClearedMono &&
+        !lit.has("5")
+      );
+    }, () => `CLEAR #2 did not settle: clearCount=${clearCount} events=${JSON.stringify(supervisor.events)} entries=${JSON.stringify(ledger.entries())}`, 5000);
+
+    // Let several post-recovery ticks run and confirm 2 CLEARs total and zero aborts.
+    await sleep(300);
+    assert.equal(clearCount, 2, "expected exactly 2 CLEARs total (initial CLEAR + watchdog late-IDENTIFY recovery)");
+    assert.deepEqual(supervisor.events, [], "healthy overlapping readIdentify must never abort the crawl");
+    assert.equal(lit.has("5"), false);
+  } finally {
+    for (const gate of heldReads) gate.resolve();
+    if (holdSecondClear) holdSecondClear.resolve();
+    await supervisor.stop();
+    watchdog.kill("SIGKILL");
+    await new Promise((resolve) => watchdog.once("exit", resolve));
+    server.close();
+  }
+});
+
+test("#1702 supervisor skips duplicate CLEAR when slow readIdentify resolves after watchdog already finished recovery, and watchdog defers to active supervisor claim", async (t) => {
+  const lit = new Set(["5"]);
+  let clearCount = 0;
+  let holdPostClearReads = false;
+  const heldReads = [];
+  const server = http.createServer((request, response) => {
+    let body = "";
+    request.on("data", (chunk) => { body += chunk; });
+    request.on("end", async () => {
+      const url = new URL(request.url, "http://127.0.0.1");
+      response.setHeader("Content-Type", "application/json");
+      const led = /^\/api\/slots\/(\d+)\/led$/.exec(url.pathname);
+      if (led && request.method === "POST") {
+        const payload = JSON.parse(body || "{}");
+        if (payload.action === "CLEAR") {
+          clearCount += 1;
+          lit.delete(led[1]);
+          return response.end(JSON.stringify({
+            ok: true, slot: Number(led[1]), identify_active: false, requested_active: false, lease_generation: payload.lease_generation,
+          }));
+        }
+      }
+      if (url.pathname === "/api/inventory") {
+        if (holdPostClearReads && heldReads.length < 2) {
+          const gate = Promise.withResolvers();
+          heldReads.push(gate);
+          const identifyActiveAtRead = lit.has("5");
+          await gate.promise;
+          return response.end(JSON.stringify({ slots: [5, 6].map((slot) => ({ slot, state: "healthy", identify_active: slot === 5 ? identifyActiveAtRead : lit.has(String(slot)) })) }));
+        }
+        return response.end(JSON.stringify({ slots: [5, 6].map((slot) => ({ slot, state: "healthy", identify_active: lit.has(String(slot)) })) }));
+      }
+      response.statusCode = 404;
+      return response.end("{}");
+    });
+  });
+  leftovers.push(() => { server.closeAllConnections(); server.close(); });
+  const origin = await new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve(`http://127.0.0.1:${server.address().port}`)));
+
+  const { LedLedger, armedEntry, monoNow, bootId } = req("qa/ui-crawl/ledger");
+  const { startLedSupervisor } = req("qa/ui-crawl/led-supervisor");
+  const dir = tmpDir("post-finish-overlap");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "ledger.json");
+  const ledger = new LedLedger(file, { leaseMs: 500 });
+  const watchdog = spawn(process.execPath, [
+    path.join(root, "qa/ui-crawl/led-watchdog.js"), "--ledger", file, "--owner", String(process.pid), "--out", dir,
+    "--poll-ms", "50", "--settle-ms", "150", "--recheck-ms", "200", "--verify-ms", "1500", "--request-ms", "5000", "--max-life-ms", "10000",
+  ]);
+  leftovers.push(() => watchdog.kill("SIGKILL"));
+  await waitFor(() => ledger.watchdogAlive(process.pid), () => "watchdog did not start heartbeating", 4000);
+
+  const supervisor = await startLedSupervisor({
+    ledger, intervalMs: 40, graceMs: 100, verifyMs: 2000, requestMs: 5000, clearingTimeoutMs: 2000, recheckMs: 200, recheckStaleMs: 420,
+  });
+  try {
+    const lease = ledger.arm(armedEntry(`${origin}/api/slots/5/led?system_id=sys-a&enclosure_id=enc-1`, "main.led"));
+    await waitFor(() => {
+      const entry = ledger.entries().find((e) => e.requestId === lease.requestId);
+      return Boolean(entry && entry.watchdogClearedAt && entry.watchdogClearedRequestId === lease.requestId && !lit.has("5"));
+    }, () => `initial clear did not complete: ${JSON.stringify(ledger.entries())}`, 5000);
+    const firstClearedMono = ledger.entries().find((e) => e.requestId === lease.requestId).watchdogClearedMono;
+
+    // Hold both reads; let watchdog finish CLEAR #2 AND release its clearing claim
+    // BEFORE releasing supervisor's stale read (which captured identify_active: true).
+    lit.add("5");
+    holdPostClearReads = true;
+    await waitFor(() => heldReads.length === 2, () => `expected 2 overlapping reads, saw ${heldReads.length}`, 5000);
+
+    holdPostClearReads = false;
+    heldReads[0].resolve();
+    await waitFor(() => {
+      const entry = ledger.entries().find((e) => e.requestId === lease.requestId);
+      return Boolean(entry && entry.clearingOwner === null && entry.watchdogClearedMono > firstClearedMono && !lit.has("5"));
+    }, () => `watchdog did not finish CLEAR #2: clearCount=${clearCount} entries=${JSON.stringify(ledger.entries())}`, 5000);
+    assert.equal(clearCount, 2);
+
+    // Release supervisor's stale read after watchdog already cleared & released claim.
+    heldReads[1].resolve();
+    await sleep(300);
+    assert.equal(clearCount, 2, "stale supervisor read after watchdog finished recovery must not dispatch CLEAR");
+    assert.deepEqual(supervisor.events, [], "stale supervisor read must not abort the crawl");
+
+    // Verify watchdog also respects an active supervisor clearing claim on a live owner
+    // (stop the real supervisor worker so only the synthetic supervisor claim holds bay 6).
+    await supervisor.stop();
+    ledger.supervisor = { alive: () => true };
+    const six = ledger.arm(armedEntry(`${origin}/api/slots/6/led?system_id=sys-a&enclosure_id=enc-1`, "main.led"));
+    lit.add("6");
+    const nowMono = monoNow();
+    const skipped = ledger.update({ origin: six.origin, path: six.path, system_id: six.system_id, enclosure_id: six.enclosure_id, requestId: six.requestId }, () => null);
+    assert.equal(skipped, 0, "conditional ledger.update returning null must not modify entry");
+    const claimed = ledger.update({ origin: six.origin, path: six.path, system_id: six.system_id, enclosure_id: six.enclosure_id, requestId: six.requestId }, () => ({
+      clearingOwner: "supervisor",
+      clearingAt: new Date().toISOString(),
+      clearingMono: nowMono,
+      clearingStartedMono: nowMono,
+      clearingBootId: bootId(),
+      clearingRequestId: six.requestId,
+    }));
+    assert.equal(claimed, 1);
+    const clearsBeforeSix = clearCount;
+    await sleep(750); // past 500ms leaseMs + several watchdog polls
+    assert.equal(clearCount, clearsBeforeSix, "watchdog must not dispatch CLEAR while live supervisor holds clearing ownership");
+    // Once the supervisor claim is released, the watchdog promptly clears bay 6.
+    ledger.update({ origin: six.origin, path: six.path, system_id: six.system_id, enclosure_id: six.enclosure_id, requestId: six.requestId }, {
+      clearingOwner: null, clearingAt: null, clearingMono: null, clearingStartedMono: null, clearingBootId: null, clearingRequestId: null,
+    });
+    await waitFor(() => !lit.has("6") && clearCount === clearsBeforeSix + 1, () => `watchdog did not clear bay 6 after claim release: clearCount=${clearCount}`, 4000);
+  } finally {
+    for (const gate of heldReads) gate.resolve();
+    await supervisor.stop();
+    watchdog.kill("SIGKILL");
+    await new Promise((resolve) => watchdog.once("exit", resolve));
+    server.close();
   }
 });
