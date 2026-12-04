@@ -1137,6 +1137,7 @@ jobs:
           - leg: "3"
             smoke: false
             specs: >-
+              qa/setup-builder.spec.js
               qa/heatmap-temperature-bands.spec.js
               qa/ui-a11y-narrow-layout.spec.js
               qa/header-and-disk-path-layout.spec.js
@@ -1165,6 +1166,16 @@ jobs:
         run: |
           python -m pip install -r requirements.txt
           python -m pip check
+
+      - name: Load every setup package with the target release and Docker Compose
+        if: matrix.leg == '3'
+        env:
+          SETUP_INSTALLER_TEST_HOST: ${{ runner.environment }}
+        run: |
+          python scripts/build_setup_builder.py --test-release
+          python scripts/build_setup_builder.py --manifest > "$RUNNER_TEMP/setup-contract.json"
+          SETUP_INSTALLER_MANIFEST="$RUNNER_TEMP/setup-contract.json" SETUP_INSTALLER_VERIFY_OWNERSHIP=1 node --test tests/js/setup_installer.test.js
+          python -I tests/setup_builder_tls.py "$RUNNER_TEMP/setup-contract.json"
 
       - name: Verify checked-in public demo is publishable
         if: matrix.smoke
@@ -1235,6 +1246,7 @@ jobs:
           PLAYWRIGHT_BROWSER_CHANNEL: chrome
           PYTHON: python
           LEG_SPECS: ${{ matrix.specs }}
+          SETUP_BUILDER_CAPTURES: ${{ runner.temp }}/setup-captures
         run: |
           set -euo pipefail
           read -r -a specs <<< "$LEG_SPECS"
@@ -1248,6 +1260,15 @@ jobs:
             printf '%s\n' "$status"
             exit 1
           fi
+
+      - name: Save synthetic setup page screenshots
+        if: matrix.leg == '3' && success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: setup-builder-screenshots
+          path: ${{ runner.temp }}/setup-captures/*.png
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Upload browser report on failure
         if: failure()

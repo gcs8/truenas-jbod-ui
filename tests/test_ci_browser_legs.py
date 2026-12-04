@@ -271,9 +271,18 @@ class FixtureBrowserLegJobTests(unittest.TestCase):
             if str(step.get("uses", "")).startswith("actions/upload-artifact@")
         ]
 
-        self.assertEqual(len(uploads), 1)
-        self.assertEqual(uploads[0]["if"], "failure()")
-        self.assertLessEqual(int(uploads[0]["with"]["retention-days"]), 7)
+        self.assertEqual(len(uploads), 2)
+        by_name = {step["name"]: step for step in uploads}
+        diagnostics = by_name["Upload browser report on failure"]
+        self.assertEqual(diagnostics["if"], "failure()")
+        self.assertEqual(diagnostics["with"]["path"], "playwright-report/")
+        # A successful setup leg may upload only the synthetic page PNGs, never its ZIPs or traces.
+        screenshots = by_name["Save synthetic setup page screenshots"]
+        self.assertEqual(screenshots["if"], "matrix.leg == '3' && success()")
+        self.assertEqual(screenshots["with"]["path"], "${{ runner.temp }}/setup-captures/*.png")
+        self.assertEqual(screenshots["with"]["if-no-files-found"], "error")
+        for upload in uploads:
+            self.assertLessEqual(int(upload["with"]["retention-days"]), 7)
         allowed = ("actions/checkout@", "actions/setup-python@", "actions/setup-node@", "actions/upload-artifact@")
         for step in self.legs["steps"]:
             if "uses" in step:

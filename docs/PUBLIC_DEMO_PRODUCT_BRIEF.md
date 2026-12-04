@@ -6,6 +6,8 @@ The public demo lets a prospective operator inspect the enclosure UI without con
 
 The demo answers a narrow question: does the physical enclosure view, slot detail, saved-view selector, history panel, heat map, and read-only fabric summary make sense before installation?
 
+The separate [setup builder](SETUP_PACKAGE.md) is built for the same Pages site. Its inputs, generated ZIP and publication checks are independent of this demo fixture.
+
 ## Audience
 
 The intended reader runs or evaluates direct-attached storage and wants to see the operator workflow first. The demo is also the public fixture used by maintainers for screenshot, accessibility, desktop-layout, and Pages publication checks.

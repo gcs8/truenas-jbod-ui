@@ -43,6 +43,12 @@ There is no GitHub API token passed to the scanner. Pedantic and auditor
 personas are not enabled. Native finding exits 11 through 14 retain their
 meaning; the gate never uses `--no-exit-codes` or a severity cutoff.
 
+## Pages publication
+
+The `github-pages` environment allows deployments only from the `main` branch. The workflow checks the branch independently in every job. On manual dispatch, verification and readback check out the event SHA, fetch `origin/main`, and stop unless both resolve to that SHA. The deploy job checks the remote main tip again immediately before publishing the verified artifact. It does not check out or run source code. A stale dispatch or a failed lookup must stop publication, not fall back to a cached revision.
+
+`tests.test_ci_contract` checks these job and checkout rules and exercises the shell checks against a disposable Git remote. The release-bound demo artifact and staged builder digest checks remain separate from branch admission.
+
 ## Reviewed findings
 
 `.github/workflow-lint-baseline.json` lists reviewed findings, not

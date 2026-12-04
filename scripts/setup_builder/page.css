@@ -1,0 +1,246 @@
+:root {
+  color-scheme: dark;
+  --bg: #0c1015;
+  --panel: #19212a;
+  --border: #42515e;
+  --text: #f0f4f7;
+  --muted: #bdc8d0;
+  --accent: #84dbd1;
+  font: 16px/1.45 system-ui,sans-serif;
+  color: var(--text);
+  background: var(--bg);
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+}
+header {
+  border-bottom: 1px solid var(--border);
+  background: #151c24;
+}
+.bar,main {
+  max-width: 1120px;
+  margin: auto;
+  padding: 0 28px;
+}
+.bar,.brand,.actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.bar {
+  height: 66px;
+  justify-content: space-between;
+}
+.brand {
+  font-weight: 700;
+}
+.brand svg {
+  width: 36px;
+  height: 36px;
+}
+.tag,.step,.eyebrow {
+  font-size: .83rem;
+  font-weight: 650;
+  letter-spacing: .035em;
+}
+.tag {
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  padding: 4px 10px;
+}
+.eyebrow,.step {
+  color: var(--accent);
+}
+.heading {
+  margin: 34px 0 24px;
+}
+.heading h1 {
+  font-size: clamp(2rem,4vw,3rem);
+  margin: 3px 0;
+  letter-spacing: -.04em;
+}
+.heading p,p {
+  color: var(--muted);
+}
+p {
+  margin: 4px 0 10px;
+}
+.columns {
+  display: grid;
+  grid-template-columns: minmax(0,2.2fr) minmax(235px,1fr);
+  gap: 20px;
+  align-items: start;
+  padding-bottom: 48px;
+}
+.panel {
+  border: 1px solid var(--border);
+  background: var(--panel);
+  border-radius: 14px;
+  padding: 26px;
+}
+.panel h2 {
+  margin: 5px 0 18px;
+  font-size: 1.4rem;
+}
+.aside {
+  background: #121a22;
+}
+.aside ul {
+  list-style: none;
+  padding: 0;
+  color: var(--muted);
+}
+.aside li {
+  margin: 12px 0;
+}
+.aside strong,label,summary,legend {
+  color: var(--text);
+  font-weight: 650;
+}
+hr,details {
+  border: 0;
+  border-top: 1px solid var(--border);
+}
+hr {
+  margin: 24px 0;
+}
+.field,.check {
+  margin: 16px 0;
+}
+label {
+  display: block;
+}
+input:not([type=checkbox]):not([type=radio]),select {
+  font: inherit;
+  width: 100%;
+  color: var(--text);
+  background: #0c141c;
+  border: 1px solid #6a7d8a;
+  border-radius: 6px;
+  padding: 8px 12px;
+  min-height: 42px;
+}
+.tick,.check label {
+  cursor: pointer;
+}
+input[type=checkbox] {
+  accent-color: var(--accent);
+  width: 18px;
+  height: 18px;
+  vertical-align: -3px;
+  margin: 0 6px 0 0;
+}
+summary {
+  padding: 14px 0;
+  cursor: pointer;
+}
+fieldset {
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  margin: 12px 0;
+  padding: 14px;
+}
+fieldset label:not(:first-child) {
+  margin-top: 10px;
+}
+.pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+  margin: 14px 0;
+}
+.actions {
+  flex-wrap: wrap;
+  margin-top: 10px;
+}
+button {
+  font: inherit;
+  font-weight: 700;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  padding: 10px 16px;
+  background: var(--accent);
+  color: #102324;
+  cursor: pointer;
+}
+.secondary {
+  color: var(--text);
+  background: #26343f;
+  border-color: #607483;
+}
+:focus-visible {
+  outline: 3px solid #ffe18b;
+  outline-offset: 3px;
+}
+.error,#feedback {
+  color: #ffc0b4;
+  font-weight: 600;
+}
+[aria-invalid=true] {
+  outline: 2px solid #ff9c87;
+}
+pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: 12px;
+  background: #0e151c;
+  color: #d3f4ee;
+  border-radius: 6px;
+  font-size: .88rem;
+}
+ol {
+  padding-left: 1.4rem;
+}
+ol li {
+  margin: 12px 0;
+}
+#preview {
+  margin-top: 20px;
+}
+#preview pre {
+  max-height: 330px;
+  overflow: auto;
+}
+.radio-choice {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: 8px;
+  cursor: pointer;
+}
+.radio-choice input {
+  width: 1.15rem;
+  height: 1.15rem;
+  margin: .2rem 0 0;
+  accent-color: var(--accent);
+}
+[hidden] {
+  display: none!important;
+}
+@media(max-width:760px) {
+  .columns {
+    grid-template-columns: 1fr;
+  }
+  .panel {
+    padding: 18px;
+  }
+  .bar,main {
+    padding-inline: 14px;
+  }
+  .heading {
+    margin: 22px 0 16px;
+  }
+  .bar {
+    height: 56px;
+  }
+  .brand {
+    gap: 6px;
+  }
+  .tag {
+    font-size: .73rem;
+  }
+}
