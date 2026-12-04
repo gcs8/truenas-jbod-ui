@@ -16348,13 +16348,15 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             preflight = results[0]
             if not preflight.ok:
                 raise self._led_command_failure(
-                    "Could not confirm which shelf this bay's enclosure device belongs to.", preflight
+                    "Could not confirm which shelf this bay's enclosure device belongs to.",
+                    preflight,
+                    not_dispatched=True,
                 )
             reported = parse_sesutil_map_enclosure_ids(preflight.stdout)
             # The device must still be listed and report the shelf it was found
             # on (or, for a shelf with no ID, still report none).
             if target_device not in reported or reported[target_device] != expected_shelf:
-                raise self._led_target_moved(slot_view)
+                raise self._led_target_moved(slot_view, not_dispatched=True)
             return [action_command, readback_command]
 
         results = await self._run_led_ssh_sequence(
@@ -16435,6 +16437,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         paths: list[dict[str, Any]] = []
         sg_action = "--set=ident" if requested_active else "--clear=ident"
         acted_on_another_path = False
+        locate_attempted = False
         for host_index, (target_host, host_targets) in enumerate(by_host.items()):
             # Keep every required path, including failed/unread paths. Omitting
             # one could turn a single off readback into a false global off.
@@ -16477,13 +16480,18 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                 host_targets: list[dict[str, Any]] = host_targets,
                 commands: list[str] = commands,
             ) -> list[str]:
+                nonlocal locate_attempted
                 for target, preflight in zip(host_targets, results, strict=True):
                     if not preflight.ok:
                         raise self._led_command_failure(
-                            "Could not confirm which shelf this bay's enclosure device belongs to.", preflight
+                            "Could not confirm which shelf this bay's enclosure device belongs to.",
+                            preflight,
+                            not_dispatched=not locate_attempted,
                         )
                     if parse_sg_ses_enclosure_logical_id(preflight.stdout) != normalize_text(target.get("enclosure_id")):
-                        raise self._led_target_moved(slot_view)
+                        raise self._led_target_moved(slot_view, not_dispatched=not locate_attempted)
+                if commands:
+                    locate_attempted = True
                 return commands
 
             try:
@@ -16498,9 +16506,11 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                     ) from exc
                 if failures:
                     # No path was switched: keep the earlier paths' failures visible.
-                    raise LedTargetMovedError(
+                    moved = LedTargetMovedError(
                         f"{exc} The other enclosure path also failed.", reason="; ".join(failures)
-                    ) from exc
+                    )
+                    moved.not_dispatched = not locate_attempted
+                    raise moved from exc
                 raise
             except LedSessionBusyError as exc:
                 if host_index:
@@ -16509,9 +16519,13 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             except TrueNASAPIError as exc:
                 # An ordinary preflight failure leaves this host untouched,
                 # but must not discard a confirmed action on another host.
+                if not getattr(exc, "not_dispatched", False):
+                    locate_attempted = True
                 failures.append(self._led_failure_text(exc))
                 continue
             results = results[len(preflight_commands):]
+            if results:
+                locate_attempted = True
             # Only a successful locate command counts as switching this bay.
             acted_on_another_path = acted_on_another_path or any(
                 action_result.ok for action_result, _duration in results[0::2]
@@ -16569,7 +16583,10 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             # A successful command alone is not partial success: at least one
             # successful path must actually read back the requested state.
             if not any(path["identify_active"] is requested_active for path in paths):
-                raise TrueNASAPIError("SSH LED action failed.", reason=" | ".join(failures))
+                error = TrueNASAPIError("SSH LED action failed.", reason=" | ".join(failures))
+                if not locate_attempted:
+                    error.not_dispatched = True
+                raise error
             result.update(partial=True, failures=[failure[:240] for failure in failures[:8]])
         return result
 
@@ -16689,11 +16706,13 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         return any(not normalize_text(target.get("enclosure_id")) for target in targets)
 
     @staticmethod
-    def _led_target_moved(slot_view: SlotView) -> LedTargetMovedError:
-        return LedTargetMovedError(
+    def _led_target_moved(slot_view: SlotView, *, not_dispatched: bool = False) -> LedTargetMovedError:
+        exc = LedTargetMovedError(
             f"The enclosure device for bay {slot_view.slot_label} no longer reports the shelf it was "
             "found on, so its light was not switched. Refresh the page and try again."
         )
+        exc.not_dispatched = not_dispatched
+        return exc
 
     def _forget_led_target(self, slot: int, selected_enclosure_id: str | None) -> None:
         request_scope = selected_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY
@@ -16767,10 +16786,18 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         )
 
     @classmethod
-    def _led_command_failure(cls, message: str, result: SSHCommandResult) -> TrueNASAPIError:
+    def _led_command_failure(
+        cls,
+        message: str,
+        result: SSHCommandResult,
+        *,
+        not_dispatched: bool = False,
+    ) -> TrueNASAPIError:
         """A fixed message; the command's output is only the action reason."""
 
-        return TrueNASAPIError(message, reason=cls._led_command_failure_detail(result))
+        exc = TrueNASAPIError(message, reason=cls._led_command_failure_detail(result))
+        exc.not_dispatched = not_dispatched
+        return exc
 
     @staticmethod
     def _led_failure_text(exc: TrueNASAPIError) -> str:

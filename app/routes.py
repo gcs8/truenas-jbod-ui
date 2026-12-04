@@ -582,6 +582,7 @@ class _LedLeaseGenerationGate:
         action: LedAction,
         operation: Any,
         caller: str = "",
+        require_cleanup_eligible: bool = False,
     ) -> Any:
         if generation is None:
             return await operation()
@@ -633,6 +634,14 @@ class _LedLeaseGenerationGate:
                     if target["current"] not in {None, generation_text}:
                         raise self._refusal(
                             "This clear does not match the active locate-light lease generation."
+                        )
+                    if require_cleanup_eligible and not (
+                        target["clear_retry"] == generation_text
+                        or (target["current"] == generation_text and target["identified"])
+                    ):
+                        raise self._refusal(
+                            "Unknown locate-light enclosure or bay.",
+                            status_code=404,
                         )
                     result = await operation()
                     previous_retry = target["clear_retry"]
@@ -1112,6 +1121,7 @@ def build_router() -> APIRouter:
                 "Issuing a locate-light lease requires a generation."
             )
         lease_key = (service.system.id, enclosure_id, slot)
+        cache_miss_clear = False
         if generation_bound:
             try:
                 target = require_canonical_led_target(service, slot, enclosure_id)
@@ -1128,6 +1138,7 @@ def build_router() -> APIRouter:
                     )
                 ):
                     raise
+                cache_miss_clear = True
             else:
                 if payload.action == LedAction.issue and target.led_backend in InventoryService.SUDO_LED_BACKENDS:
                     await require_appliance_writes(service, led=True)
@@ -1167,6 +1178,7 @@ def build_router() -> APIRouter:
                 action=payload.action,
                 operation=apply_led_action,
                 caller=caller,
+                require_cleanup_eligible=cache_miss_clear,
             )
         except BootstrapWritesUnavailable as exc:
             raise HTTPException(status_code=409, detail=str(exc),
@@ -1196,6 +1208,11 @@ def build_router() -> APIRouter:
             raise HTTPException(
                 status_code=400,
                 detail=_authorized_action_failure_detail(exc, operation="Locate light action"),
+                headers=(
+                    {"X-LED-Dispatch": "not-started"}
+                    if getattr(exc, "not_dispatched", False) is True
+                    else None
+                ),
             ) from exc
         service.schedule_led_snapshot_refresh(enclosure_id=enclosure_id)
         response = {
