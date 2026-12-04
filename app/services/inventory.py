@@ -10407,7 +10407,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                 return
             seen.add(key)
 
-            if re.match(r"^(?:sd|da|ada|nvd)\d+$", key) or re.fullmatch(r"sd[a-z]{1,3}", normalized):
+            if re.match(r"^(?:sd|da|ada|nvd)\d+$", key) or re.fullmatch(r"(?!sd(?:card|ram)$)sd[a-z]+", normalized):
                 direct_candidates.append(normalized)
             elif key.startswith("disk/by-id/scsi-"):
                 stable_candidates.append(normalized)

@@ -1450,10 +1450,19 @@ def parse_smartctl_text_enrichment(output: str) -> dict[str, Any]:
         current_phy = None
         current_phy_header = next_header
 
+    phy_field_order = {
+        "attached_device_type": 0,
+        "negotiated_link_rate": 1,
+        "sas_address": 2,
+        "attached_sas_address": 3,
+    }
+
     def _record_phy_field(field: str, value: str | None) -> None:
         nonlocal current_phy
+        stage = phy_field_order[field]
         if current_phy is not None and (
             field in current_phy
+            or any(phy_field_order[existing] > stage for existing in current_phy)
             or (_has_inactive_sas_phy_marker(current_phy) and _is_active_phy_field(field, value))
             or (_is_active_sas_phy(current_phy) and _is_inactive_phy_field(field, value))
         ):

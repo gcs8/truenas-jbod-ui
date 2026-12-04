@@ -11793,13 +11793,11 @@ Enclosure Status diagnostic page:
             id="quantastor-synth",
             label="Quantastor Synthetic",
             default_profile_id="supermicro-ssg-2028r-shared-front-24",
-            truenas=TrueNASConfig(
-                platform="quantastor",
-                api_user="jbodmap",
-                api_password="synthetic-test-password",
-            ),
+            truenas=TrueNASConfig(platform="quantastor", api_user="jbodmap", api_password="synthetic-test-password"),
             ssh=SSHConfig(enabled=True, host="192.0.2.10", user="jbodmap", commands=[]),
         )
+        by_path = "/dev/disk/by-path/pci-0000:01:00.0-sas-phy0-lun-0"
+        by_path_key = by_path.removeprefix("/dev/")
         with tempfile.TemporaryDirectory() as temp_dir:
             service = InventoryService(
                 settings=settings,
@@ -11810,23 +11808,16 @@ Enclosure Status diagnostic page:
                 mapping_store=MappingStore(Path(temp_dir) / "mappings.json"),
                 profile_registry=ProfileRegistry(settings),
             )
-            smart_devices = service._build_quantastor_smart_devices(
-                disk={
-                    "devicePath": "/dev/disk/by-path/pci-0000:01:00.0-sas-phy0-lun-0",
-                },
-                merged_raw={},
-                cli_hint={"device": "/dev/sdaa"},
-                hw_hint=None,
-                pool_hint=None,
-            )
-
-        self.assertEqual(
-            smart_devices[:2],
-            [
-                "sdaa",
-                "disk/by-path/pci-0000:01:00.0-sas-phy0-lun-0",
-            ],
-        )
+            for raw_dev, expected in (("/dev/sdaa", "sdaa"), ("/dev/sdaaaa", "sdaaaa")):
+                with self.subTest(raw_dev=raw_dev):
+                    smart_devices = service._build_quantastor_smart_devices(
+                        disk={"devicePath": by_path, "name": "sdcard"},
+                        merged_raw={},
+                        cli_hint={"device": raw_dev},
+                        hw_hint=None,
+                        pool_hint=None,
+                    )
+                    self.assertEqual(smart_devices, [expected, by_path_key, "sdcard"])
 
     def test_build_quantastor_smart_devices_preserves_by_id_path_containing_dotted_sd_substring(self) -> None:
         settings = Settings()

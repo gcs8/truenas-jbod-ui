@@ -139,20 +139,20 @@ from app.services.profile_registry import (
 DEVICE_REGEX = re.compile(
     r"(?P<device>"
     r"(?:/dev/)?(?:(?:da|ada|sd|nvd)\d+|nvme\d+(?:n\d+)?|multipath/disk[0-9A-Za-z-]+)(?:p\d+)?"
-    r"|(?<![A-Za-z0-9_./:-])(?:/dev/)?(?-i:sd[a-z]{1,3}\d*)(?![A-Za-z0-9_/-]|[:.][A-Za-z0-9])"
+    r"|(?<![A-Za-z0-9_./:-])(?:/dev/(?-i:(?!sd(?:card|ram)(?![A-Za-z]))sd[a-z]+\d*)|(?-i:(?!sd(?:card|ram)(?![A-Za-z]))sd[a-z]{1,3}\d*))(?![A-Za-z0-9_/-]|[:.][A-Za-z0-9])"
     r")",
     re.IGNORECASE,
 )
 # Same token set as DEVICE_REGEX, but the device may not start inside a longer
-# name. Used only for identity normalization: without the guard the FreeBSD
-# `da<N>` alternative matches the tail of the Linux partition name `sda1` and
-# turns it into the bogus disk key `da1`. Free-text scanners keep
-# the unanchored DEVICE_REGEX.
+# name and allows 4+-letter Linux `sd[a-z]+` disk names (e.g. `sdaaaa`). Used
+# for identity normalization, structured device fields, and whole zpool leaves:
+# without the leading guard the FreeBSD `da<N>` alternative matches inside
+# `sda1` and turns it into `da1`. Free-text scanners keep DEVICE_REGEX.
 DEVICE_NAME_REGEX = re.compile(
     r"(?<![A-Za-z0-9])"
     r"(?P<device>"
     r"(?:/dev/)?(?:(?:da|ada|sd|nvd)\d+|nvme\d+(?:n\d+)?|multipath/disk[0-9A-Za-z-]+)(?:p\d+)?"
-    r"|(?<![A-Za-z0-9_./:-])(?:/dev/)?(?-i:sd[a-z]{1,3}\d*)(?![A-Za-z0-9_/-]|[:.][A-Za-z0-9])"
+    r"|(?<![A-Za-z0-9_./:-])(?:/dev/)?(?-i:(?!sd(?:card|ram)(?![A-Za-z]))sd[a-z]+\d*)(?![A-Za-z0-9_/-]|[:.][A-Za-z0-9])"
     r")",
     re.IGNORECASE,
 )
@@ -3333,7 +3333,12 @@ def extract_enclosure_slot_candidates(
             device_hint = None
             for key in ("dev", "device", "original", "value_raw", "value"):
                 value = candidate.get(key)
-                if isinstance(value, str) and DEVICE_REGEX.search(value):
+                if not isinstance(value, str):
+                    continue
+                if (
+                    (key in ("dev", "device") and DEVICE_NAME_REGEX.fullmatch(value.strip()))
+                    or DEVICE_REGEX.search(value)
+                ):
                     device_hint = normalize_device_name(value)
                     break
 
@@ -3453,7 +3458,13 @@ def parse_zpool_status(output: str) -> dict[str, ZpoolMember]:
         if kind == "pool" or current_pool is None:
             continue
 
-        is_leaf = bool(DEVICE_REGEX.search(name) or GPTID_REGEX.search(name) or name.startswith("/dev/") or GUID_REGEX.match(name))
+        is_leaf = bool(
+            DEVICE_REGEX.search(name)
+            or DEVICE_NAME_REGEX.fullmatch(name.removesuffix("/old"))
+            or GPTID_REGEX.search(name)
+            or name.startswith("/dev/")
+            or GUID_REGEX.match(name)
+        )
         if not is_leaf:
             continue
 

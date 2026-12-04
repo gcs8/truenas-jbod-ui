@@ -125,42 +125,25 @@ Slot13          -       -                         -                    Not Insta
 
     def test_device_regex_and_normalize_handle_linux_sd_letters_without_false_positives(self) -> None:
         for raw, expected in (
-            ("sda", "sda"),
-            ("sdd", "sdd"),
-            ("sdz", "sdz"),
-            ("sdaa", "sdaa"),
-            ("sdaz", "sdaz"),
-            ("/dev/sda", "sda"),
-            ("/dev/sdaa", "sdaa"),
-            ("sda1", "sda1"),
-            ("/dev/sda1", "sda1"),
-            ("sda12", "sda12"),
-            ("sdp1", "sdp1"),
-            ("sdap1", "sdap1"),
-            ("/dev/sdaa2", "sdaa2"),
-            ("da0", "da0"),
-            ("da0p2", "da0"),
-            ("ada0p2", "ada0"),
-            ("ada3p1", "ada3"),
-            ("nvd0", "nvd0"),
-            ("nvme0n1p1", "nvme0n1"),
-            ("/dev/multipath/disk12p2", "multipath/disk12"),
-            ("sd0", "sd0"),
+            ("sda", "sda"), ("sdd", "sdd"), ("sdz", "sdz"), ("sdaa", "sdaa"), ("sdaz", "sdaz"),
+            ("/dev/sda", "sda"), ("/dev/sdaa", "sdaa"), ("sda1", "sda1"), ("/dev/sda1", "sda1"),
+            ("sda12", "sda12"), ("sdp1", "sdp1"), ("sdap1", "sdap1"), ("/dev/sdaa2", "sdaa2"),
+            ("da0", "da0"), ("da0p2", "da0"), ("ada0p2", "ada0"), ("ada3p1", "ada3"), ("nvd0", "nvd0"),
+            ("nvme0n1p1", "nvme0n1"), ("/dev/multipath/disk12p2", "multipath/disk12"), ("sd0", "sd0"),
+            ("/dev/sdaaaa", "sdaaaa"), ("/dev/sdaaaa1", "sdaaaa1"),
         ):
             with self.subTest(raw=raw):
                 self.assertIsNotNone(parsers.DEVICE_REGEX.search(raw))
                 self.assertEqual(normalize_device_name(raw), expected)
 
+        for raw, expected in (("sdaaaa", "sdaaaa"), ("sdaaaa1", "sdaaaa1")):
+            with self.subTest(structured=raw):
+                self.assertIsNotNone(parsers.DEVICE_NAME_REGEX.fullmatch(raw))
+                self.assertEqual(normalize_device_name(raw), expected)
+
         for non_device in (
-            "SSDs",
-            "ssd",
-            "bsd",
-            "msdos",
-            "osdisk",
-            "_SDSSDH3_",
-            "SDRAM OK",
-            "SDCARD present",
-            "sdcard present",
+            "SSDs", "ssd", "bsd", "msdos", "osdisk", "_SDSSDH3_",
+            "SDRAM OK", "SDCARD present", "sdcard present", "sdram present",
             "/dev/disk/by-id/ata-SanDisk_SDSSDH3_1T00",
             "/dev/disk/by-id/scsi-SYNTH.sda.123",
             "disk/by-id/scsi-SYNTH.sda.123",
@@ -173,29 +156,29 @@ Slot13          -       -                         -                    Not Insta
                 self.assertEqual(normalize_device_name(non_device), non_device.removeprefix("/dev/"))
                 self.assertNotIn("sda", normalize_lookup_keys(non_device))
 
-        enclosures = [
-            {
-                "id": "enc-scale",
-                "name": "Synthetic SCALE Enclosure",
+        enclosures = [{
+            "id": "enc-scale",
+            "name": "Synthetic SCALE Enclosure",
+            "elements": [{
+                "name": "Array Device Slot",
                 "elements": [
-                    {
-                        "name": "Array Device Slot",
-                        "elements": [
-                            {"slot": 0, "descriptor": "Slot 00", "dev": "sda", "status": "OK"},
-                            {"slot": 1, "descriptor": "Slot 01", "dev": "sdz", "status": "OK"},
-                            {"slot": 2, "descriptor": "Slot 02", "dev": "sdaa", "status": "OK"},
-                            {"slot": 3, "descriptor": "Slot 03", "dev": "/dev/sdaz", "status": "OK"},
-                            {"slot": 4, "descriptor": "Slot 04", "value": "SDRAM OK", "status": "OK"},
-                            {"slot": 5, "descriptor": "Slot 05", "value": "SDCARD present", "status": "OK"},
-                        ],
-                    }
+                    {"slot": 0, "descriptor": "Slot 00", "dev": "sda", "status": "OK"},
+                    {"slot": 1, "descriptor": "Slot 01", "dev": "sdz", "status": "OK"},
+                    {"slot": 2, "descriptor": "Slot 02", "dev": "sdaa", "status": "OK"},
+                    {"slot": 3, "descriptor": "Slot 03", "dev": "/dev/sdaz", "status": "OK"},
+                    {"slot": 4, "descriptor": "Slot 04", "dev": "sdaaaa", "status": "OK"},
+                    {"slot": 5, "descriptor": "Slot 05", "dev": "/dev/sdaaaa1", "status": "OK"},
+                    {"slot": 6, "descriptor": "Slot 06", "value": "SDRAM OK", "status": "OK"},
+                    {"slot": 7, "descriptor": "Slot 07", "value": "SDCARD present", "status": "OK"},
+                    {"slot": 8, "descriptor": "Slot 08", "value": "sdcard present", "status": "OK"},
+                    {"slot": 9, "descriptor": "Slot 09", "value": "sdram present", "status": "OK"},
                 ],
-            }
-        ]
-        candidates, _meta = parsers.extract_enclosure_slot_candidates(enclosures, None, 6, 0)
+            }],
+        }]
+        candidates, _meta = parsers.extract_enclosure_slot_candidates(enclosures, None, 10, 0)
         self.assertEqual(
-            [candidates[slot]["device_hint"] for slot in range(6)],
-            ["sda", "sdz", "sdaa", "sdaz", None, None],
+            [candidates[slot]["device_hint"] for slot in range(10)],
+            ["sda", "sdz", "sdaa", "sdaz", "sdaaaa", "sdaaaa1", None, None, None, None],
         )
 
     def test_glabel_takes_the_provider_from_its_column_not_from_the_label_hex(self) -> None:
@@ -498,6 +481,18 @@ errors: No known data errors
                 self.assertEqual(parsed[key].topology_label, "tank > raidz2-0 > data")
         self.assertEqual(parsed["sdp"].vdev_class, "spare")
         self.assertEqual(parsed["sdp"].vdev_name, "spares")
+
+        mirror_parsed = parse_zpool_status(
+            "  pool: tank\n state: ONLINE\nconfig:\n\n"
+            "\tNAME        STATE     READ WRITE CKSUM\n"
+            "\ttank        ONLINE       0     0     0\n"
+            "\t  mirror-0  ONLINE       0     0     0\n"
+            "\t    sdaaaa  ONLINE       0     0     0\n"
+            "\t    sdb     ONLINE       0     0     0\n\n"
+            "errors: No known data errors\n"
+        )
+        self.assertEqual(mirror_parsed["sdaaaa"].vdev_name, "mirror-0")
+        self.assertEqual(mirror_parsed["sdb"].vdev_name, "mirror-0")
 
     def test_parse_zpool_status_does_not_publish_sd_alias_from_by_id_persistent_path(self) -> None:
         output = (
@@ -3490,6 +3485,34 @@ Writeback Cache is:   Disabled
         self.assertEqual(parsed_valid_inactive["sas_address"], addr_p0)
         self.assertEqual(parsed_valid_inactive["attached_sas_address"], "0x0")
         self.assertEqual(parsed_valid_inactive["negotiated_link_rate"], "phy disabled")
+
+        headed_addr_only_then_headerless_active = (
+            "Protocol Specific port log page for SAS SSP\n"
+            "relative target port id = 1\n"
+            "  phy identifier = 0\n"
+            f"    SAS address = {addr_p0}\n"
+            "    attached device type: expander device\n"
+            "    negotiated logical link rate: phy enabled; 12 Gbps\n"
+            f"    SAS address = {addr_p1}\n"
+            f"    attached SAS address = {attached_p1}\n"
+        )
+        parsed_split = parse_smartctl_text_enrichment(headed_addr_only_then_headerless_active)
+        self.assertEqual(parsed_split["sas_address"], addr_p1)
+        self.assertEqual(parsed_split["attached_sas_address"], attached_p1)
+        self.assertEqual(parsed_split["negotiated_link_rate"], "phy enabled; 12 Gbps")
+
+        headed_unknown_rate_then_headerless_active = (
+            "  phy identifier = 0\n"
+            "    negotiated logical link rate: phy enabled; unknown\n"
+            "    attached device type: expander device\n"
+            "    negotiated logical link rate: phy enabled; 12 Gbps\n"
+            f"    SAS address = {addr_p1}\n"
+            f"    attached SAS address = {attached_p1}\n"
+        )
+        parsed_rate_split = parse_smartctl_text_enrichment(headed_unknown_rate_then_headerless_active)
+        self.assertEqual(parsed_rate_split["sas_address"], addr_p1)
+        self.assertEqual(parsed_rate_split["attached_sas_address"], attached_p1)
+        self.assertEqual(parsed_rate_split["negotiated_link_rate"], "phy enabled; 12 Gbps")
 
     def test_parse_smartctl_text_enrichment_strips_scsi_identifier_error_suffixes(self) -> None:
         output = """
