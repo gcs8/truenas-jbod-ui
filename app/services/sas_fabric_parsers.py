@@ -335,11 +335,12 @@ def _match_mpr_expander_phy_line(line: str) -> dict[str, str | None] | None:
         and "." not in line[fields_start:remote_end]
         and handle_start > remote_end
         and handle_end < len(line)
+        and line[handle_end].isspace()
         and not line[handle_start:handle_end].strip(_HEX_DIGITS)
         and len(line[handle_start:handle_end]) == 4
-        and speed_start > handle_end
-        and speed_end is not None
     ):
+        if speed_end is None:
+            return None
         full = _mpr_phy_min_max_and_device(line, _skip_whitespace(line, speed_end))
         if full is None:
             return None

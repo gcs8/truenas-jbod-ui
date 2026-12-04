@@ -282,7 +282,9 @@ class MprExpanderMissingRateColumnTests(unittest.TestCase):
             "     0       0      000a       12     Unk    SAS Target",
             "     0       0      0010       12     Unk    SAS Target",
             "     0       0      000a       12.012.0 12.0 SAS Target",
+            "     0       0      0010       12.012.0 12.0 SAS Target",
             "     0       0      000a       12.0Unk  12.0 SAS Target",
+            "     0       0      0010       12.0Unk  12.0 SAS Target",
         ):
             with self.subTest(bad_row=bad_row):
                 [exp] = parse_mpr_expanders(f"{header}\n{bad_row}\n")
