@@ -475,7 +475,8 @@ function reciprocalClash(model, link, lane) {
 // address, and an enclosure and bay number where it reads them.
 function censusPlace(port) {
     const bay = Number.isInteger(port.bay_identifier) ? port.bay_identifier : null;
-    return { address: sasAddressOf(port.remote_sas_address), enclosure: sasAddressOf(port.enclosure_identifier), bay };
+    const enclosure = sasAddressOf(port.enclosure_identifier);
+    return { address: sasAddressOf(port.remote_sas_address), enclosure: enclosure.length === 16 ? enclosure : "", bay };
   }
 
 // Every disk port address no one place identifies, decided once over the

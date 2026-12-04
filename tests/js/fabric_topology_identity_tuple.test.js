@@ -370,3 +370,64 @@ test("a port on a neighbour's expander is not placed on this backplane, whatever
   assert.ok(!ports.some((entry) => entry.status === "pass"), textOf(ports));
   assert.match(textOf(ports), /lands on/, textOf(ports));
 });
+
+test("all-zero enclosure logical IDs across two controllers stay separate and never merge into an all-zero board", () => {
+  const zero16 = "0".repeat(16);
+  for (const zero of [zero16, `0x${zero16}`, `0X${zero16}`]) {
+    const data = core();
+    // Mirror Python project_enclosures() after logical_id() rejects all-zero IDs:
+    // no canonical enclosure:* nodes, only controller-local mpr-enclosure observations.
+    data.fabric.nodes = data.fabric.nodes.filter((entry) => entry.kind !== "enclosure");
+    data.fabric.links = data.fabric.links.filter((link) => !["enclosure-observation", "enclosure-bay", "enclosure-ses"].includes(link.kind));
+    for (const entry of data.fabric.nodes.filter((item) => item.kind === "mpr-enclosure")) {
+      entry.label = zero;
+      entry.raw_id = zero;
+      entry.raw.logical_id = zero;
+      delete entry.raw.physical_enclosure_id;
+    }
+    const built = coreModel(data);
+    const ids = built.nodes.map((entry) => entry.id);
+    assert.ok(!ids.some((id) => id === `enclosure:${zero16}` || id.toLowerCase() === `enclosure:${zero.toLowerCase()}`), `${zero}: ${textOf(ids)}`);
+    assert.ok(ids.includes("mpr-enclosure:controller:mpr0:0002"), `${zero}: missing mpr0 observation`);
+    assert.ok(ids.includes("mpr-enclosure:controller:mpr1:0002"), `${zero}: missing mpr1 observation`);
+  }
+});
+
+test("invalid-width hex inventory enclosure IDs do not mark a valid 16-hex sysfs disk port ambiguous", () => {
+  const zero16 = "0".repeat(16);
+  const sysfsEnc = `5fff${"0".repeat(10)}aa`;
+  const wideHex = `${"12345678".repeat(3)}`;
+  const setBayEnclosure = (item, bay, trace, value) => {
+    const bayNode = node(item.fabric, bay.bayId);
+    const slot = item.options.inventory.slots.find((entry) => entry.slot === bayNode.slot);
+    slot.enclosure_id = value;
+    slot.raw_status = { ...(slot.raw_status || {}), enclosure_id: value };
+    bayNode.metrics.enclosure_id = value;
+    bayNode.raw.enclosure_id = value;
+    const metrics = trace(bay)?.metrics;
+    if (metrics) {
+      metrics.enclosure_id = value;
+      for (const row of Object.values(metrics).filter(Array.isArray).flat()) if (row && "enclosure_id" in row) row.enclosure_id = value;
+    }
+  };
+  for (const invalid of ["1234abcd", "0x1234ABCD", wideHex, zero16, `0x${zero16}`]) {
+    const { item, second, own, trace } = twoBays();
+    setBayEnclosure(item, second, trace, invalid);
+    Object.assign(own(second), { enclosure_identifier: sysfsEnc });
+    const built = model(item);
+    assert.deepEqual([...built.bayById.get(second.bayId).reported.enclosures], [], invalid);
+    const line = said1(built, /101 invalid dword/);
+    assert.match(line, new RegExp(`^${second.label}`), `${invalid}: ${line}`);
+    assert.doesNotMatch(line, /owner not read/, `${invalid}: ${line}`);
+  }
+  // Mixed valid 16-hex enclosure ID on the bay + invalid-width 8-hex ID on its inventory slot
+  // keeps only the valid 16-hex ID instead of treating the bay as torn across two enclosures.
+  const { item, second, own, trace } = twoBays();
+  setBayEnclosure(item, second, trace, sysfsEnc);
+  const bayNode = node(item.fabric, second.bayId);
+  item.options.inventory.slots.find((entry) => entry.slot === bayNode.slot).enclosure_id = "1234abcd";
+  Object.assign(own(second), { enclosure_identifier: sysfsEnc });
+  const built = model(item);
+  assert.deepEqual([...built.bayById.get(second.bayId).reported.enclosures], [sysfsEnc]);
+  assert.match(said1(built, /101 invalid dword/), new RegExp(`^${second.label}`));
+});

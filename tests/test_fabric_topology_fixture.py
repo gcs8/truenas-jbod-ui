@@ -675,6 +675,7 @@ class TransportAddressIdentityTests(unittest.TestCase):
         for slot_enclosure_id in (
             "/dev/sg0",
             "mapped_enclosure_0",
+            "1234abcd",
             f"{sysfs_enc}+{other_enc}",
             f"{sysfs_enc}::drawer_a",
             f"{other_enc}::drawer_a",

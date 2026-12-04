@@ -21,7 +21,7 @@ import json
 import unittest
 
 from app.services.parsers import parse_storcli_physical_drives, storcli_physical_drive_list_complete
-from app.services.sas_fabric_parsers import parse_mpr_device_list
+from app.services.sas_fabric_parsers import parse_mpr_device_list, parse_mpr_expanders
 from tests.test_core_fabric_legacy_controller import (
     DEVICE_ADDRESS,
     DEVICES_HEADING,
@@ -271,6 +271,31 @@ class StorcliUnknownSpeedControlTests(unittest.TestCase):
             [("13", 0, "13:0", "SYNTH-0"), ("13", 1, "13:1", "SYNTH-1")],
         )
         self.assertTrue(storcli_physical_drive_list_complete(reply))
+
+
+class MprExpanderMissingRateColumnTests(unittest.TestCase):
+    """A missing rate column in `mprutil show expanders` never splits speed mid-token."""
+
+    def test_missing_rate_column_marks_phy_table_incomplete(self) -> None:
+        header = f"1 {0x5000:016x} 0009 0001 0016 1"
+        for bad_row in (
+            "     0       0      000a       12     Unk    SAS Target",
+            "     0       0      000a       12.012.0 12.0 SAS Target",
+            "     0       0      000a       12.0Unk  12.0 SAS Target",
+        ):
+            with self.subTest(bad_row=bad_row):
+                [exp] = parse_mpr_expanders(f"{header}\n{bad_row}\n")
+                self.assertEqual(exp["phys"], [])
+                self.assertIsNone(exp["linked_phys"])
+                self.assertIsNone(exp["device_counts"])
+        # Control: the complete three-rate row parses and marks the table complete.
+        [control] = parse_mpr_expanders(f"{header}\n     0       0      000a       12     3.0    Unk    SAS Target\n")
+        self.assertEqual(control["linked_phys"], 1)
+        self.assertEqual(control["device_counts"], {"SAS Target": 1})
+        self.assertEqual(
+            (control["phys"][0]["speed"], control["phys"][0]["min"], control["phys"][0]["max"]),
+            ("12", "3.0", "Unk"),
+        )
 
 
 if __name__ == "__main__":
