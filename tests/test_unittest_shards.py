@@ -632,7 +632,7 @@ class CIShardContractTests(unittest.TestCase):
         self.assertIn('"$RUNNER_TEMP/test-identities/candidate.json"', runs[discover])
         self.assertNotIn("if", gate["steps"][discover])
         # Discovery imports every test module, so the gate installs what the shards install.
-        self.assertIn("-r requirements.txt", runs[install])
+        self.assertIn("--require-hashes -r requirements.lock", runs[install])
         self.assertIn("-r requirements-dev.txt", runs[install])
         self.assertNotIn("unittest_test_counts", CI_WORKFLOW.read_text(encoding="utf-8"))
 

@@ -635,6 +635,106 @@ test("Esc clears pin, trace and inspector, and they stay cleared while focus sta
   assert.match(pin.textContent, /^Tracing: Bay 31/);
 });
 
+test("Esc and resize ignore Topology while its container sits inside a [hidden] ancestor", () => {
+  const documentHandlers = [];
+  const windowHandlers = [];
+  const timers = new Map();
+  let nextTimer = 1;
+  const sandboxWindow = {
+    addEventListener(type, handler) { windowHandlers.push({ type, handler }); },
+    removeEventListener(type, handler) {
+      for (let i = windowHandlers.length - 1; i >= 0; i -= 1) {
+        if (windowHandlers[i].type === type && windowHandlers[i].handler === handler) windowHandlers.splice(i, 1);
+      }
+    },
+    setTimeout(callback) {
+      const id = nextTimer;
+      nextTimer += 1;
+      timers.set(id, callback);
+      return id;
+    },
+    clearTimeout(id) { timers.delete(id); },
+  };
+  const T = H.loadTopology({
+    document: {
+      addEventListener(type, handler) { documentHandlers.push({ type, handler }); },
+      removeEventListener(type, handler) {
+        for (let i = documentHandlers.length - 1; i >= 0; i -= 1) {
+          if (documentHandlers[i].type === type && documentHandlers[i].handler === handler) documentHandlers.splice(i, 1);
+        }
+      },
+    },
+    window: sandboxWindow,
+  });
+  let ancestorHidden = false;
+  const hiddenAncestor = { hidden: true };
+  const pin = { textContent: "" };
+  const root = { querySelector: (selector) => (selector === "[data-topology-pin]" ? pin : null), querySelectorAll: () => [] };
+  const containerHandlers = new Map();
+  const container = {
+    dataset: {},
+    closest: (selector) => (selector === "[hidden]" && ancestorHidden ? hiddenAncestor : null),
+    querySelector: (selector) => (selector === ".fabric-topology" ? root : null),
+    addEventListener: (type, handler) => containerHandlers.set(type, handler),
+  };
+  let cleared = 0;
+  let requested = 0;
+  T.attach(container, null, null, {
+    clearSelection() { cleared += 1; },
+    requestRender() { requested += 1; },
+  });
+  const { fabric } = H.twoHbaCascade();
+  T.render(fabric, {});
+  const bay = {
+    dataset: { topoBay: "bay:30" },
+    closest(selector) { return selector === ".fabric-topology" ? root : /\[data-topo-/.test(selector) ? this : null; },
+  };
+  containerHandlers.get("click")({ type: "click", target: bay });
+  assert.deepEqual({ ...T.view().pin }, { kind: "bay", id: "bay:30" });
+
+  const keydown = () => documentHandlers.find((item) => item.type === "keydown").handler;
+  const resize = () => windowHandlers.find((item) => item.type === "resize").handler;
+  const flushTimers = () => {
+    for (const [id, callback] of [...timers.entries()]) {
+      timers.delete(id);
+      callback();
+    }
+  };
+
+  // While inside a [hidden] ancestor, Escape and resize must be no-ops.
+  ancestorHidden = true;
+  keydown()({ key: "Escape", target: { closest: () => null } });
+  assert.equal(cleared, 0, "Escape inside [hidden] must not clear selection");
+  assert.equal(requested, 0, "Escape inside [hidden] must not trigger requestRender");
+  assert.deepEqual({ ...T.view().pin }, { kind: "bay", id: "bay:30" }, "pin stays untouched while hidden");
+
+  resize()();
+  assert.equal(timers.size, 0, "resize inside [hidden] must not schedule a render timer");
+  flushTimers();
+  assert.equal(requested, 0, "resize inside [hidden] must not trigger requestRender");
+
+  // If resize scheduled a timer while visible and the container is hidden before it fires, it still skips.
+  ancestorHidden = false;
+  resize()();
+  assert.equal(timers.size, 1);
+  ancestorHidden = true;
+  flushTimers();
+  assert.equal(requested, 0, "pending resize timer must not trigger requestRender after ancestor becomes hidden");
+
+  // Once visible again, both resize and Escape work normally.
+  ancestorHidden = false;
+  resize()();
+  assert.equal(timers.size, 1);
+  flushTimers();
+  assert.equal(requested, 1, "visible resize triggers requestRender");
+
+  keydown()({ key: "Escape", target: { closest: () => null } });
+  assert.equal(cleared, 1, "visible Escape clears selection");
+  assert.equal(requested, 2, "visible Escape triggers requestRender");
+  assert.equal(T.view().pin, null);
+  T.release();
+});
+
 // ---- crossings, bands, chains, cost, upward links ---------------------------
 
 test("where two lines cross, the horizontal one has a gap the vertical runs through, and no dot", () => {

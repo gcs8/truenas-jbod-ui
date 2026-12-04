@@ -2594,18 +2594,26 @@ function clearView(quiet) {
     live.hooks.requestRender?.();
   }
 
+function containerHidden() {
+    return Boolean(!live.container || live.container.hidden || live.container.closest?.("[hidden]"));
+  }
+
 function onEscape(event) {
-    if (event.key !== "Escape" || !live.container?.querySelector?.(".fabric-topology")) return;
+    if (event.key !== "Escape" || containerHidden() || !live.container.querySelector?.(".fabric-topology")) return;
     if (event.target?.closest?.("[data-fabric-alias-form]")) return;
     clearView(refFromElement(event.target) || live.hover || live.pin);
   }
 
 function onResize() {
     // The layout takes the box's width: lay it out again when that changes.
-    if (globals.timer !== null) window.clearTimeout(globals.timer);
+    if (globals.timer !== null) {
+      window.clearTimeout(globals.timer);
+      globals.timer = null;
+    }
+    if (containerHidden()) return;
     globals.timer = window.setTimeout(() => {
       globals.timer = null;
-      if (live.container?.querySelector?.(".fabric-topology")) live.hooks.requestRender?.();
+      if (!containerHidden() && live.container.querySelector?.(".fabric-topology")) live.hooks.requestRender?.();
     }, 200);
   }
 
