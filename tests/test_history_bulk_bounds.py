@@ -775,13 +775,22 @@ class ScopeHistoryUnionAllTests(unittest.TestCase):
                         bucket_start, bucket_seconds, system_id, enclosure_key, enclosure_id,
                         slot, slot_label, metric_name, sample_count, value_sum, value_min,
                         value_max, last_value, last_observed_at, disk_identity_key
-                    ) VALUES (?, ?, 'sys-a', 'enc-a', 'enc-a', 3, '03', ?, 2, ?, 30.0, 34.0, ?, ?, '')
+                    ) VALUES (?, ?, 'sys-a', 'enc-a', 'enc-a', 3, '03', ?, 2, ?, 30.0, 34.0, ?, ?, ?)
                     """,
                     [
-                        (hourly_ts, 3600, "temperature_c", 66.0, 33.0, hourly_last_ts),
-                        (daily_ts, 86400, "temperature_c", 62.0, 31.0, daily_last_ts),
-                        (hourly_ts, 3600, "bytes_read", 1800.0, 900.0, hourly_last_ts),
-                        (daily_ts, 86400, "bytes_read", 1600.0, 800.0, daily_last_ts),
+                        (hourly_ts, 3600, "temperature_c", 66.0, 33.0, hourly_last_ts, ""),
+                        (daily_ts, 86400, "temperature_c", 62.0, 31.0, daily_last_ts, ""),
+                        (hourly_ts, 3600, "bytes_read", 1800.0, 900.0, hourly_last_ts, "disk-b"),
+                        (
+                            hourly_ts,
+                            3600,
+                            "bytes_read",
+                            1850.0,
+                            925.0,
+                            (now - timedelta(hours=3, minutes=1)).isoformat(),
+                            "disk-a",
+                        ),
+                        (daily_ts, 86400, "bytes_read", 1600.0, 800.0, daily_last_ts, ""),
                     ],
                 )
                 connection.commit()
@@ -789,12 +798,54 @@ class ScopeHistoryUnionAllTests(unittest.TestCase):
             arguments: dict[str, Any] = {
                 "slots": [3, 0, 2, 1, 2],
                 "event_limit": 2,
-                "metric_limits": {"temperature_c": 3, "bytes_read": 3},
+                "metric_limits": {"temperature_c": 3, "bytes_read": 4},
                 "since": since,
             }
-            union_payload = store.list_scope_history("sys-a", "enc-a", **arguments)
-            with patch.object(scope_history_queries, "SCOPE_HISTORY_UNION_MAX_SLOTS", 0):
+            union_selects: list[str] = []
+            fallback_selects: list[str] = []
+            original_connect = store._connect
+
+            def make_traced_connect(bucket: list[str]):
+                def traced_connect():
+                    connection = original_connect()
+                    connection.set_trace_callback(
+                        lambda statement: bucket.append(statement)
+                        if statement.lstrip().upper().startswith(("SELECT", "WITH"))
+                        else None
+                    )
+                    return connection
+
+                return traced_connect
+
+            with (
+                patch.object(scope_history_queries, "should_use_union_all", return_value=True),
+                patch.object(store, "_connect", side_effect=make_traced_connect(union_selects)),
+            ):
+                union_payload = store.list_scope_history("sys-a", "enc-a", **arguments)
+            with (
+                patch.object(scope_history_queries, "SCOPE_HISTORY_UNION_MAX_SLOTS", 0),
+                patch.object(store, "_connect", side_effect=make_traced_connect(fallback_selects)),
+            ):
                 fallback_payload = store.list_scope_history("sys-a", "enc-a", **arguments)
+
+            self.assertTrue(any("FROM slot_events" in s and "UNION ALL" in s for s in union_selects))
+            self.assertTrue(any("FROM metric_samples" in s and "UNION ALL" in s for s in union_selects))
+            self.assertTrue(
+                any(
+                    "FROM metric_rollups" in s and "GROUP BY slot, metric_name" not in s and "UNION ALL" not in s
+                    # Single-slot rollup arm uses direct index SELECT without ROW_NUMBER().
+                    and "ROW_NUMBER()" not in s
+                    for s in union_selects
+                )
+            )
+            self.assertTrue(any("FROM slot_events" in s and "ROW_NUMBER()" in s for s in fallback_selects))
+            self.assertTrue(any("FROM metric_samples" in s and "ROW_NUMBER()" in s for s in fallback_selects))
+            self.assertTrue(
+                any(
+                    "FROM metric_rollups" in s and "GROUP BY slot, metric_name" not in s and "ROW_NUMBER()" in s
+                    for s in fallback_selects
+                )
+            )
 
             self.assertEqual(union_payload, fallback_payload)
             self.assertEqual(list(union_payload), [0, 1, 2, 3])
@@ -812,7 +863,7 @@ class ScopeHistoryUnionAllTests(unittest.TestCase):
             )
             self.assertEqual(
                 [s["value"] for s in union_payload[3]["metrics"]["bytes_read"]],
-                [1000, 900.0, 800.0],
+                [1000, 925.0, 900.0, 800.0],
             )
             for slot_payload in union_payload.values():
                 for row in (
@@ -822,9 +873,10 @@ class ScopeHistoryUnionAllTests(unittest.TestCase):
                 ):
                     self.assertTrue({"bounded_count", "row_number", "remaining"}.isdisjoint(row))
 
-    def test_union_all_uses_scope_indexes_and_single_select_per_query(self) -> None:
+    def test_union_all_uses_scope_indexes_avoids_outer_temp_btrees_and_gates_on_density(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
-            store = HistoryStore(str(Path(temp_dir) / "history.db"))
+            database_path = Path(temp_dir) / "history.db"
+            store = HistoryStore(str(database_path))
             now = datetime.now(timezone.utc).replace(microsecond=0)
             since = (now - timedelta(hours=24)).isoformat()
 
@@ -836,12 +888,24 @@ class ScopeHistoryUnionAllTests(unittest.TestCase):
                     event_limit=5,
                     since=since,
                 )
+                self.assertNotIn("COUNT(*) OVER", events_sql)
                 events_plan = [
                     str(row[3])
                     for row in connection.execute(f"EXPLAIN QUERY PLAN {events_sql}", events_params).fetchall()
                 ]
                 self.assertEqual(
                     sum("USING INDEX idx_slot_events_scope " in line for line in events_plan),
+                    3,
+                    events_plan,
+                )
+                # Removing COUNT(*) OVER eliminates the outer temp B-tree; only the
+                # bounded LAST TERM tie-break for id DESC on observed_at DESC remains.
+                self.assertFalse(
+                    any(line == "USE TEMP B-TREE FOR ORDER BY" for line in events_plan),
+                    events_plan,
+                )
+                self.assertEqual(
+                    sum(line == "USE TEMP B-TREE FOR LAST TERM OF ORDER BY" for line in events_plan),
                     3,
                     events_plan,
                 )
@@ -854,12 +918,22 @@ class ScopeHistoryUnionAllTests(unittest.TestCase):
                     limit=5,
                     since=since,
                 )
+                self.assertNotIn("COUNT(*) OVER", metrics_sql)
                 metrics_plan = [
                     str(row[3])
                     for row in connection.execute(f"EXPLAIN QUERY PLAN {metrics_sql}", metrics_params).fetchall()
                 ]
                 self.assertEqual(
                     sum("USING INDEX idx_metric_samples_scope " in line for line in metrics_plan),
+                    3,
+                    metrics_plan,
+                )
+                self.assertFalse(
+                    any(line == "USE TEMP B-TREE FOR ORDER BY" for line in metrics_plan),
+                    metrics_plan,
+                )
+                self.assertEqual(
+                    sum(line == "USE TEMP B-TREE FOR LAST TERM OF ORDER BY" for line in metrics_plan),
                     3,
                     metrics_plan,
                 )
@@ -873,8 +947,6 @@ class ScopeHistoryUnionAllTests(unittest.TestCase):
                     since=since,
                     projection_sql=ROLLUP_TO_SAMPLE_PROJECTION,
                     counter_metrics=ROLLUP_COUNTER_METRICS,
-                    where_clauses=["system_id = ?", "enclosure_key = ?"],
-                    parameters=["sys-a", "enc-a"],
                 )
                 rollups_plan = [
                     str(row[3])
@@ -885,23 +957,31 @@ class ScopeHistoryUnionAllTests(unittest.TestCase):
                     2,
                     rollups_plan,
                 )
+                self.assertFalse(
+                    any("TEMP B-TREE" in line for line in rollups_plan),
+                    rollups_plan,
+                )
 
-            select_statements: list[str] = []
+            # Sparse / empty DB must stay on ROW_NUMBER() and skip empty rollups entirely.
+            sparse_selects: list[str] = []
             connection_count = 0
             original_connect = store._connect
 
-            def traced_connect():
-                nonlocal connection_count
-                connection_count += 1
-                connection = original_connect()
-                connection.set_trace_callback(
-                    lambda statement: select_statements.append(statement)
-                    if statement.lstrip().upper().startswith("SELECT")
-                    else None
-                )
-                return connection
+            def make_traced_connect(bucket: list[str]):
+                def traced_connect():
+                    nonlocal connection_count
+                    connection_count += 1
+                    connection = original_connect()
+                    connection.set_trace_callback(
+                        lambda statement: bucket.append(statement)
+                        if statement.lstrip().upper().startswith("SELECT")
+                        else None
+                    )
+                    return connection
 
-            with patch.object(store, "_connect", side_effect=traced_connect):
+                return traced_connect
+
+            with patch.object(store, "_connect", side_effect=make_traced_connect(sparse_selects)):
                 store.list_scope_history(
                     "sys-a",
                     "enc-a",
@@ -912,19 +992,329 @@ class ScopeHistoryUnionAllTests(unittest.TestCase):
                 )
 
             self.assertEqual(connection_count, 1)
-            event_selects = [sql for sql in select_statements if "FROM slot_events" in sql]
-            metric_selects = [sql for sql in select_statements if "FROM metric_samples" in sql]
+            self.assertEqual(len([s for s in sparse_selects if "FROM slot_events" in s]), 1)
+            self.assertEqual(len([s for s in sparse_selects if "FROM metric_samples" in s]), 2)
+            sparse_rollup_selects = [
+                sql
+                for sql in sparse_selects
+                if "FROM metric_rollups" in sql and "GROUP BY slot, metric_name" not in sql
+            ]
+            self.assertEqual(sparse_rollup_selects, [])
+            for sql in sparse_selects:
+                if "FROM slot_events" in sql or "FROM metric_samples" in sql:
+                    self.assertIn("ROW_NUMBER()", sql)
+                    self.assertIn("json_each(", sql)
+
+            # Populate rollups for slots 0 and 1 and simulate dense table counts:
+            # dense reads must use UNION ALL (without COUNT(*) OVER) and query rollups
+            # only for metrics that actually have rollup rows.
+            with sqlite3.connect(database_path) as connection:
+                connection.executemany(
+                    """
+                    INSERT INTO metric_rollups (
+                        bucket_start, bucket_seconds, system_id, enclosure_key, enclosure_id,
+                        slot, slot_label, metric_name, sample_count, value_sum, value_min,
+                        value_max, last_value, last_observed_at, disk_identity_key
+                    ) VALUES (?, 3600, 'sys-a', 'enc-a', 'enc-a', ?, ?, 'temperature_c', 2, 64.0, 31.0, 33.0, 32.0, ?, '')
+                    """,
+                    [
+                        ((now - timedelta(hours=2)).isoformat(), 0, "00", (now - timedelta(hours=1)).isoformat()),
+                        ((now - timedelta(hours=2)).isoformat(), 1, "01", (now - timedelta(hours=1)).isoformat()),
+                    ],
+                )
+                connection.execute("UPDATE history_table_counts SET row_count = 50000")
+                connection.commit()
+
+            dense_selects: list[str] = []
+            connection_count = 0
+            with patch.object(store, "_connect", side_effect=make_traced_connect(dense_selects)):
+                store.list_scope_history(
+                    "sys-a",
+                    "enc-a",
+                    slots=[0, 1, 2, 3, 4],
+                    event_limit=5,
+                    metric_limits={"temperature_c": 5, "bytes_read": 5},
+                    since=since,
+                )
+
+            self.assertEqual(connection_count, 1)
+            event_selects = [sql for sql in dense_selects if "FROM slot_events" in sql]
+            metric_selects = [sql for sql in dense_selects if "FROM metric_samples" in sql]
             rollup_selects = [
                 sql
-                for sql in select_statements
+                for sql in dense_selects
                 if "FROM metric_rollups" in sql and "GROUP BY slot, metric_name" not in sql
             ]
             self.assertEqual(len(event_selects), 1)
             self.assertEqual(len(metric_selects), 2)
-            self.assertEqual(len(rollup_selects), 4)
+            # Only temperature_c has rollup rows (2 passes: 3600s and 86400s); bytes_read has 0.
+            self.assertEqual(len(rollup_selects), 2)
             for sql in (*event_selects, *metric_selects, *rollup_selects):
                 self.assertIn("UNION ALL", sql)
                 self.assertNotIn("ROW_NUMBER()", sql)
+                self.assertNotIn("COUNT(*) OVER", sql)
+
+    def test_sparse_347_slot_stays_on_window_path_and_skips_empty_rollups(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            database_path = Path(temp_dir) / "sparse347.db"
+            store = HistoryStore(str(database_path))
+            now = datetime.now(timezone.utc).replace(microsecond=0)
+            since = (now - timedelta(hours=24)).isoformat()
+            slots = list(range(347))
+            with sqlite3.connect(database_path) as connection:
+                connection.executemany(
+                    """
+                    INSERT INTO metric_samples (
+                        observed_at, system_id, enclosure_key, enclosure_id, slot, slot_label,
+                        metric_name, value_integer
+                    ) VALUES (?, 'sys-a', 'enc-a', 'enc-a', ?, ?, 'temperature_c', ?)
+                    """,
+                    [(now.isoformat(), slot, f"{slot:03d}", 30 + (slot % 10)) for slot in slots],
+                )
+                connection.commit()
+
+            select_statements: list[str] = []
+            original_connect = store._connect
+
+            def traced_connect():
+                connection = original_connect()
+                connection.set_trace_callback(
+                    lambda statement: select_statements.append(statement)
+                    if statement.lstrip().upper().startswith("SELECT")
+                    else None
+                )
+                return connection
+
+            with patch.object(store, "_connect", side_effect=traced_connect):
+                payload = store.list_scope_history(
+                    "sys-a",
+                    "enc-a",
+                    slots=slots,
+                    event_limit=1,
+                    metric_limits={"temperature_c": 2, "bytes_read": 2},
+                    since=since,
+                )
+
+            self.assertEqual(len(payload), 347)
+            self.assertEqual(payload[346]["metrics"]["temperature_c"][0]["value"], 36)
+            self.assertEqual(payload[346]["metrics"]["bytes_read"], [])
+            # 1 coverage/counts query + 1 event query + 2 metric sample queries; 0 rollup queries.
+            self.assertEqual(len(select_statements), 4)
+            for sql in select_statements[1:]:
+                self.assertIn("ROW_NUMBER()", sql)
+                self.assertIn("json_each(", sql)
+
+    def test_union_all_vm_work_stops_early_for_distinct_timestamps_and_preserves_tie_order(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            database_path = Path(temp_dir) / "vm_work.db"
+            store = HistoryStore(str(database_path))
+            now = datetime.now(timezone.utc).replace(microsecond=0)
+            since = (now - timedelta(days=7)).isoformat()
+            slots = list(range(20))
+            with sqlite3.connect(database_path) as connection:
+                batch = [
+                    (
+                        (now - timedelta(seconds=row_index * 30)).isoformat(),
+                        slot,
+                        f"{slot:02d}",
+                        30 + (row_index % 10),
+                    )
+                    for slot in slots
+                    for row_index in range(250)
+                ]
+                connection.executemany(
+                    """
+                    INSERT INTO metric_samples (
+                        observed_at, system_id, enclosure_key, enclosure_id, slot, slot_label,
+                        metric_name, value_integer
+                    ) VALUES (?, 'sys-a', 'enc-a', 'enc-a', ?, ?, 'temperature_c', ?)
+                    """,
+                    batch,
+                )
+                connection.commit()
+
+            def measure_vm_steps(sql: str, params: Any) -> tuple[int, list[sqlite3.Row]]:
+                steps = 0
+
+                def tick() -> int:
+                    nonlocal steps
+                    steps += 1
+                    return 0
+
+                with closing(store._connect()) as connection:
+                    connection.set_progress_handler(tick, 10)
+                    rows = connection.execute(sql, params).fetchall()
+                    connection.set_progress_handler(None, 0)
+                return steps, rows
+
+            union_sql, union_params = scope_history_queries.build_scope_metric_samples_query(
+                "sys-a",
+                "enc-a",
+                slot_numbers=slots,
+                metric_name="temperature_c",
+                limit=5,
+                since=since,
+                table_row_count=5000,
+            )
+            fallback_sql, fallback_params = scope_history_queries.build_scope_metric_samples_query(
+                "sys-a",
+                "enc-a",
+                slot_numbers=slots,
+                metric_name="temperature_c",
+                limit=5,
+                since=since,
+                max_union_slots=0,
+            )
+            self.assertIn("UNION ALL", union_sql)
+            self.assertIn("ROW_NUMBER()", fallback_sql)
+            union_steps, _ = measure_vm_steps(union_sql, union_params)
+            fallback_steps, _ = measure_vm_steps(fallback_sql, fallback_params)
+            self.assertLess(union_steps * 5, fallback_steps, (union_steps, fallback_steps))
+
+            # Identical-timestamp tie group: idx_metric_samples_scope orders equal
+            # timestamps by rowid ASC, so SQLite's bounded LAST TERM tie-break must
+            # inspect the tie group to return the exact highest IDs in id DESC order.
+            tied_ts = (now + timedelta(minutes=1)).isoformat()
+            with sqlite3.connect(database_path) as connection:
+                connection.executemany(
+                    """
+                    INSERT INTO metric_samples (
+                        observed_at, system_id, enclosure_key, enclosure_id, slot, slot_label,
+                        metric_name, value_integer
+                    ) VALUES (?, 'sys-a', 'enc-a', 'enc-a', 0, '00', 'temperature_c', ?)
+                    """,
+                    [(tied_ts, 1000 + value) for value in range(200)],
+                )
+                connection.commit()
+
+            union_payload = store.list_scope_history(
+                "sys-a",
+                "enc-a",
+                slots=slots,
+                event_limit=0,
+                metric_limits={"temperature_c": 5},
+                since=since,
+            )
+            with patch.object(scope_history_queries, "SCOPE_HISTORY_UNION_MAX_SLOTS", 0):
+                fallback_payload = store.list_scope_history(
+                    "sys-a",
+                    "enc-a",
+                    slots=slots,
+                    event_limit=0,
+                    metric_limits={"temperature_c": 5},
+                    since=since,
+                )
+            self.assertEqual(union_payload, fallback_payload)
+            self.assertEqual(
+                [sample["value"] for sample in union_payload[0]["metrics"]["temperature_c"]],
+                [1199, 1198, 1197, 1196, 1195],
+            )
+            self.assertEqual(union_payload[0]["coverage"]["metrics"]["temperature_c"], "truncated")
+
+    def test_large_scope_and_rollup_queries_stay_below_sqlite_variable_limit(self) -> None:
+        # 347-slot rollup UNION ALL deduplicates limits and stays well below 999 SQL variables.
+        quotas_347 = [(slot, 2, f"2026-01-01T00:{slot // 60:02d}:{slot % 60:02d}+00:00") for slot in range(347)]
+        ru_347_sql, ru_347_params = scope_history_queries.build_scope_metric_rollups_query(
+            "sys-a",
+            "enc-a",
+            quotas=quotas_347,
+            metric_name="temperature_c",
+            bucket_seconds=3600,
+            since=SINCE,
+            projection_sql=ROLLUP_TO_SAMPLE_PROJECTION,
+            counter_metrics=ROLLUP_COUNTER_METRICS,
+        )
+        self.assertIn("UNION ALL", ru_347_sql)
+        self.assertLessEqual(len(ru_347_params), scope_history_queries.SCOPE_HISTORY_MAX_SQL_VARIABLES)
+        self.assertLess(len(ru_347_params), 999)
+
+        # If distinct limits + boundaries would push UNION ALL over the variable cap,
+        # build_scope_metric_rollups_query falls back cleanly to json_each() ROW_NUMBER().
+        quotas_over_vars = [
+            (slot, (slot % 100) + 1, f"2026-01-01T00:{slot // 60:02d}:{slot % 60:02d}+00:00")
+            for slot in range(400)
+        ]
+        # 400 slots + 400 boundaries + 100 limits + 5 shared = 905 > 900.
+        ru_over_sql, ru_over_params = scope_history_queries.build_scope_metric_rollups_query(
+            "sys-a",
+            "enc-a",
+            quotas=quotas_over_vars,
+            metric_name="temperature_c",
+            bucket_seconds=3600,
+            since=SINCE,
+            projection_sql=ROLLUP_TO_SAMPLE_PROJECTION,
+            counter_metrics=ROLLUP_COUNTER_METRICS,
+        )
+        self.assertIn("ROW_NUMBER()", ru_over_sql)
+        self.assertIn("json_each(?)", ru_over_sql)
+        self.assertLess(len(ru_over_params), 20)
+
+        # End-to-end 16,384-slot (MAX_TARGETS) request with events, samples, and 1,100 rollup slots
+        # succeeds on SQLite while keeping every single query well below 999 bound variables.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            database_path = Path(temp_dir) / "max_targets.db"
+            store = HistoryStore(str(database_path))
+            now = datetime.now(timezone.utc).replace(microsecond=0)
+            since = (now - timedelta(hours=24)).isoformat()
+            rollup_ts = (now - timedelta(hours=2)).isoformat()
+            rollup_last = (now - timedelta(hours=1)).isoformat()
+            with sqlite3.connect(database_path) as connection:
+                connection.execute(
+                    """
+                    INSERT INTO metric_samples (
+                        observed_at, system_id, enclosure_key, enclosure_id, slot, slot_label,
+                        metric_name, value_integer
+                    ) VALUES (?, 'sys-a', 'enc-a', 'enc-a', 16383, '16383', 'temperature_c', 42)
+                    """,
+                    (now.isoformat(),),
+                )
+                connection.executemany(
+                    """
+                    INSERT INTO metric_rollups (
+                        bucket_start, bucket_seconds, system_id, enclosure_key, enclosure_id,
+                        slot, slot_label, metric_name, sample_count, value_sum, value_min,
+                        value_max, last_value, last_observed_at, disk_identity_key
+                    ) VALUES (?, 3600, 'sys-a', 'enc-a', 'enc-a', ?, ?, 'temperature_c', 2, 70.0, 34.0, 36.0, 35.0, ?, '')
+                    """,
+                    [(rollup_ts, slot, f"{slot:05d}", rollup_last) for slot in range(1100)],
+                )
+                connection.commit()
+
+            max_bound_vars = 0
+            original_connect = store._connect
+
+            class VariableCountingConnection:
+                def __init__(self, inner: sqlite3.Connection) -> None:
+                    self._inner = inner
+
+                def execute(self, sql: str, parameters: Any = ()):
+                    nonlocal max_bound_vars
+                    if isinstance(parameters, (list, tuple, dict)):
+                        max_bound_vars = max(max_bound_vars, len(parameters))
+                    return self._inner.execute(sql, parameters)
+
+                def close(self) -> None:
+                    self._inner.close()
+
+                def __getattr__(self, name: str):
+                    return getattr(self._inner, name)
+
+            with patch.object(store, "_connect", side_effect=lambda: VariableCountingConnection(original_connect())):
+                payload = store.list_scope_history(
+                    "sys-a",
+                    "enc-a",
+                    slots=list(range(16384)),
+                    event_limit=0,
+                    metric_limits={"temperature_c": 2},
+                    since=since,
+                )
+
+            self.assertEqual(len(payload), 16384)
+            self.assertEqual(payload[16383]["metrics"]["temperature_c"][0]["value"], 42)
+            self.assertEqual(payload[0]["metrics"]["temperature_c"][0]["value"], 35.0)
+            self.assertEqual(payload[1099]["metrics"]["temperature_c"][0]["value"], 35.0)
+            self.assertEqual(payload[1100]["metrics"]["temperature_c"], [])
+            self.assertLess(max_bound_vars, 20)
 
     def test_scope_history_falls_back_cleanly_above_compound_select_limit(self) -> None:
         self.assertLess(scope_history_queries.SCOPE_HISTORY_UNION_MAX_SLOTS, 500)
