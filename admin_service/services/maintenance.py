@@ -11,6 +11,7 @@ from typing import Any, Callable
 
 from admin_service.services.runtime_control import DockerRuntimeError, reserve_runtime_targets
 from app.models.domain import DebugBundleExportRequest, SystemBackupExportRequest
+from history_service.backup_capacity import require_space
 from history_service.system_backup import DEBUG_STATE_KEY
 
 logger = logging.getLogger(__name__)
@@ -111,6 +112,7 @@ class AdminMaintenanceService:
                 metadata = os.fstat(descriptor)
                 if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
                     raise ValueError("Backup bundle archive exceeds its size or type limits.")
+                require_space(workspace, metadata.st_size, "Restore")
                 copied = 0
                 with os.fdopen(os.dup(descriptor), "rb", closefd=True) as source, snapshot.open(
                     "xb"

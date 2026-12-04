@@ -65,7 +65,6 @@ from history_service.system_backup import (
     SEGMENT_FILE_MODE,
     SEVEN_ZIP_SIGNATURE,
     SEVEN_ZIP_CREATE_MIN_BYTES_PER_SECOND,
-    SEVEN_ZIP_MAX_TIMEOUT_SECONDS,
     SEVEN_ZIP_TIMEOUT_SECONDS,
     seven_zip_create_timeout_seconds,
     SLOT_DETAIL_FILE_KEY,
@@ -74,12 +73,12 @@ from history_service.system_backup import (
     KNOWN_HOSTS_KEY,
     MAX_BACKUP_ARCHIVE_BYTES,
     MAX_ARCHIVE_MEMBER_COUNT,
-    MAX_FILE_BACKED_ARCHIVE_EXPANDED_BYTES,
-    MAX_FILE_BACKED_ARCHIVE_MEMBER_BYTES,
     SystemBackupService,
     _ImportActivationTransaction,
 )
 
+
+LEGACY_EXPANDED_LIMIT = 6 * 1024**3
 
 MARKER_ALPHA = "marker-alpha"
 MARKER_BRAVO = "marker-bravo"
@@ -2263,6 +2262,128 @@ class SystemBackupServiceTests(unittest.TestCase):
             self.assertFalse(source.exists())
             self.assertEqual(archive.read_bytes(), raw)
 
+    def _exercise_file_backed_size_policy(self, packaging: str) -> None:
+        service, _, segment = self._build_segmented_debug_service()
+        # These obsolete thresholds exist only in this test. Use real codecs and a
+        # real hot + sealed SQLite generation, not a mocked stat or fake archive.
+        with ExitStack() as stack:
+            for name in ("MAX_FILE_BACKED_ARCHIVE_MEMBER_BYTES", "MAX_FILE_BACKED_ARCHIVE_EXPANDED_BYTES",
+                         "MAX_FILE_BACKED_BACKUP_ARCHIVE_BYTES"):
+                stack.enter_context(patch.object(system_backup_module, name, 512, create=True))
+            stack.enter_context(patch("history_service.segment_catalog.MAX_HISTORY_SEGMENT_BYTES", 8192))
+            stack.enter_context(patch.object(system_backup_module, "MAX_ARCHIVE_MEMBER_BYTES", 8192))
+            stack.enter_context(patch.dict(os.environ, {"APP_CONFIG_PATH": str(self.config_path)}))
+            data = os.urandom(16 * 1024)
+            config_member = self.tls_dir / "synthetic.bin"
+            config_member.write_bytes(data)
+            artifact = service.export_scheduled_bundle_to_file(
+                passphrase="synthetic", included_paths=[HISTORY_DB_KEY, TLS_TRUST_KEY], archive_format=packaging,
+            )
+            stack.callback(artifact.cleanup)
+            self.assertGreater(artifact.path.stat().st_size, 512)
+            entries = {e["key"]: e for e in artifact.manifest["files"]}
+            self.assertGreater(entries[HISTORY_DB_KEY]["size_bytes"], 8192)
+            sealed = entries["history-segment:segment-0001"]
+            self.assertGreater(sealed["size_bytes"], 8192)
+            self.assertTrue(service.inspect_bundle_file(artifact.path, passphrase="synthetic")["ok"])
+            with (patch.dict(os.environ, {"BACKUP_MAX_BYTES": str(artifact.path.stat().st_size - 1)}),
+                  patch.object(tempfile, "mkdtemp", side_effect=AssertionError("staged over-ceiling archive")),
+                  self.assertRaisesRegex(ValueError, "BACKUP_MAX_BYTES")):
+                service.inspect_bundle_file(artifact.path, passphrase="synthetic")
+            with patch.dict(os.environ, {"BACKUP_MAX_BYTES": str(artifact.path.stat().st_size)}):
+                with self.assertRaisesRegex(ValueError, "BACKUP_MAX_BYTES"):
+                    service.inspect_bundle_file(artifact.path, passphrase="synthetic")
+                with self.assertRaisesRegex(ValueError, "BACKUP_MAX_BYTES"):
+                    service.export_scheduled_bundle_to_file(
+                        passphrase="synthetic", included_paths=[HISTORY_DB_KEY, TLS_TRUST_KEY], archive_format=packaging,
+                    )
+            if packaging == "7z":
+                tight = shutil.disk_usage(self.temp_dir)._replace(free=artifact.path.stat().st_size * 2)
+                with (patch.object(shutil, "disk_usage", return_value=tight),
+                      patch.object(service, "_run_7z_command", wraps=service._run_7z_command) as native,
+                      self.assertRaisesRegex(ValueError, "Restore needs.*available")):
+                    service.inspect_bundle_file(artifact.path, passphrase="synthetic")
+                extracts = [c.args[0] for c in native.call_args_list if c.args[0][0] == "x"]
+                self.assertEqual([cmd[-1] for cmd in extracts], ["manifest.json"])
+            with patch.object(system_backup_module, "MAX_ARCHIVE_COMPRESSION_RATIO", 1):
+                with self.assertRaisesRegex(ValueError, "compression ratio"):
+                    service.inspect_bundle_file(artifact.path, passphrase="synthetic")
+            config_member.unlink()
+            self.assertTrue(service.import_bundle_from_file(artifact.path, passphrase="synthetic")["ok"])
+            self.assertEqual(config_member.read_bytes(), data)
+            self.assertEqual(hashlib.sha256(segment.read_bytes()).hexdigest(), sealed["sha256"])
+            self.assertEqual([e["id"] for e in service.store.list_slot_events(
+                "synthetic-system", "synthetic-enclosure", 1)], [2, 1])
+
+    def test_file_backed_full_zstd_size_policy(self) -> None:
+        self._exercise_file_backed_size_policy("tar.zst")
+
+    @unittest.skipUnless(shutil.which("7z"), "real 7z executable unavailable")
+    def test_file_backed_full_7z_size_policy(self) -> None:
+        self._exercise_file_backed_size_policy("7z")
+
+    def test_file_backed_tar_accepts_standard_large_member_size_without_reading_body(self) -> None:
+        path = self.temp_dir / "large.tar"
+        self.addCleanup(path.unlink, missing_ok=True)
+        info = tarfile.TarInfo("history/history.sqlite3")
+        info.size = 8 * 1024**3 + 512
+        with path.open("wb") as output:
+            output.write(info.tobuf(format=tarfile.PAX_FORMAT))
+            output.seek(info.size, os.SEEK_CUR)
+            output.write(b"\0" * 1024)
+        self.backup_service._validate_export_tar_physical_members(path)
+        with path.open("rb") as source:
+            physical = self.backup_service._preflight_tar_archive(
+                system_backup_module._PreadView(source.fileno()), member_limit=path.stat().st_size,
+                expanded_limit=path.stat().st_size, allow_large_pax=True,
+            )
+        with tarfile.open(path) as archive:
+            self.assertEqual([(m.name, m.size) for m in archive], [(info.name, info.size)])
+        self.assertEqual(physical, [info.name])
+
+    def test_file_backed_restore_checks_space_before_tar_expansion(self) -> None:
+        artifact = self._export_stream_full("synthetic")
+        self.addCleanup(artifact.cleanup)
+        usage = shutil.disk_usage(self.temp_dir)
+        stage = self.temp_dir / "staging"
+        stage.mkdir(mode=0o700)
+        with (patch.object(tempfile, "tempdir", str(stage)),
+              patch.object(shutil, "disk_usage", return_value=usage._replace(free=artifact.path.stat().st_size * 2)),
+              patch.object(self.backup_service, "_decompress_tar_archive_to_file", side_effect=AssertionError("expanded before preflight")),
+              self.assertRaisesRegex(ValueError, "Restore needs.*available")):
+            self.backup_service.inspect_bundle_file(artifact.path, passphrase="synthetic")
+        self.assertEqual(list(stage.iterdir()), [])
+
+    def test_file_backed_manifest_requires_sizes_and_hashes(self) -> None:
+        artifact = self._export_stream_full("synthetic")
+        self.addCleanup(artifact.cleanup)
+        manifest, extracted, _, metadata = self.backup_service._read_archive_file(artifact.path, passphrase="synthetic")
+        self.addCleanup(shutil.rmtree, metadata["_cleanup_root"])
+        members = [BundleMember(key=e["key"], group_key=e["group_key"], archive_path=e["archive_path"],
+                                source_path=None, present=True, content=None, file_path=Path(str(extracted[e["key"]])))
+                   for e in manifest["files"]]
+        for packaging in ("tar.zst", "7z"):
+            if packaging == "7z" and not shutil.which("7z"):
+                continue
+            for field, replacement in (("sha256", None), ("size_bytes", None), ("sha256", "0" * 64), ("size_bytes", 1)):
+                with self.subTest(packaging=packaging, field=field, replacement=replacement):
+                    altered = dict(manifest, packaging=packaging, files=[dict(e) for e in manifest["files"]])
+                    if replacement is None:
+                        del altered["files"][0][field]
+                    else:
+                        altered["files"][0][field] = replacement
+                    payload = json.dumps(altered).encode()
+                    target = self.temp_dir / f"mutated-{field}-{replacement}.{packaging}"
+                    if packaging == "7z":
+                        self.backup_service._build_7z_archive_to_path(members, payload, target, passphrase="synthetic")
+                    else:
+                        tar_path = self.temp_dir / "altered.tar"
+                        with tarfile.open(tar_path, "w") as archive:
+                            self.backup_service._write_tar_bundle(archive, members, payload)
+                        self.backup_service._write_stream_encrypted_zstd(tar_path, tar_path.stat().st_size, target, "synthetic")
+                    with self.assertRaisesRegex(ValueError, "size|SHA-256"):
+                        self.backup_service.import_bundle_from_file(target, passphrase="synthetic")
+
     def test_stream_encrypted_full_backup_refuses_wrong_passphrase_and_damage(self) -> None:
         passphrase = "fast full damage passphrase"
         artifact = self._export_stream_full(passphrase)
@@ -3697,7 +3818,7 @@ class SystemBackupServiceTests(unittest.TestCase):
             patch("history_service.system_backup.subprocess.Popen", return_value=process),
         ):
             with self.assertRaisesRegex(ValueError, "command output exceeded"):
-                self.backup_service._run_7z_command(["l", "bundle.7z"])
+                self.backup_service._run_7z_command(["l", "bundle.7z"], timeout_seconds=10)
         self.assertTrue(process.killed)
 
     def test_7z_timeout_allows_restore_grade_full_history_archives(self) -> None:
@@ -3720,18 +3841,12 @@ class SystemBackupServiceTests(unittest.TestCase):
         self.assertGreater(seven_zip_create_timeout_seconds(2 * 1024 * 1024 * 1024), SEVEN_ZIP_TIMEOUT_SECONDS)
 
     def test_7z_create_deadline_ceiling_holds(self) -> None:
+        """The ceiling on run time scales with the work, even beyond four hours."""
         floor = SEVEN_ZIP_CREATE_MIN_BYTES_PER_SECOND
-        ceiling_bytes = SEVEN_ZIP_MAX_TIMEOUT_SECONDS * floor
-        self.assertEqual(SEVEN_ZIP_MAX_TIMEOUT_SECONDS, 4 * 60 * 60)
-        self.assertEqual(seven_zip_create_timeout_seconds(ceiling_bytes), SEVEN_ZIP_MAX_TIMEOUT_SECONDS)
-        for input_bytes in (ceiling_bytes + 1, 1024**4):
-            with self.subTest(input_bytes=input_bytes):
-                self.assertEqual(seven_zip_create_timeout_seconds(input_bytes), SEVEN_ZIP_MAX_TIMEOUT_SECONDS)
-        # The largest admitted FULL archive input still gets its scaled deadline.
-        self.assertLess(
-            seven_zip_create_timeout_seconds(MAX_FILE_BACKED_ARCHIVE_EXPANDED_BYTES),
-            SEVEN_ZIP_MAX_TIMEOUT_SECONDS,
-        )
+        old_ceiling = 4 * 60 * 60
+        for size in (old_ceiling * floor, old_ceiling * floor + 1, 1024**4):
+            with self.subTest(size=size):
+                self.assertEqual(seven_zip_create_timeout_seconds(size), -(-size // floor))
         for invalid in (-1, 1.5, True, None):
             with self.subTest(invalid=invalid):
                 with self.assertRaises(ValueError):
@@ -4125,8 +4240,12 @@ time.sleep(30)
                 patch("history_service.system_backup.SEVEN_ZIP_TIMEOUT_SECONDS", 10),
             ):
                 for command in commands:
+                    # This direct native `t` control knows the real fixture size;
+                    # production verifies payloads through manifest-bound extraction.
+                    size = max(source.stat().st_size, archive.stat().st_size if archive.exists() else 0)
                     result = self.backup_service._run_7z_command(
                         command, cwd=self.temp_dir, passphrase=secret,
+                        timeout_seconds=system_backup_module.seven_zip_timeout_seconds(size),
                     )
                     self.assertEqual(result.returncode, 0, result.stdout)
                     self.assertNotIn(secret, result.stdout)
@@ -4168,7 +4287,7 @@ sys.stdout.flush()
         with patch("history_service.system_backup.SEVEN_ZIP_BINARY", str(fake_7z)):
             result = self.backup_service._run_7z_command(
                 ["l", "bundle.7z"],
-                passphrase=passphrase,
+                passphrase=passphrase, timeout_seconds=10,
             )
 
         self.assertEqual(result.returncode, 0)
@@ -4231,7 +4350,7 @@ sys.stdout.flush()
             with self.assertRaisesRegex(ValueError, "line breaks"):
                 self.backup_service._run_7z_command(
                     ["l", "bundle.7z"],
-                    passphrase="synthetic\nsecret",
+                    passphrase="synthetic\nsecret", timeout_seconds=10,
                 )
 
         popen.assert_not_called()
@@ -4557,15 +4676,10 @@ sys.stdout.flush()
             opened_connections[0].close()
 
     def test_restore_limits_cover_production_sized_history_database(self) -> None:
-        production_history_bytes = 3_240_521_728
-
-        self.assertGreaterEqual(
-            MAX_FILE_BACKED_ARCHIVE_MEMBER_BYTES,
-            production_history_bytes,
-        )
-        self.assertGreaterEqual(
-            MAX_FILE_BACKED_ARCHIVE_EXPANDED_BYTES,
-            production_history_bytes + 1024 * 1024 * 1024,
+        size = LEGACY_EXPANDED_LIMIT + 1
+        self.backup_service._validate_7z_listed_entries(
+            [{"Path": "history/history.sqlite3", "Size": str(size), "Packed Size": str(size)}],
+            archive_size=size, member_limit=None, expanded_limit=None,
         )
 
     def test_export_construction_counts_manifest_at_non_history_limit_boundary(self) -> None:
@@ -4680,7 +4794,7 @@ sys.stdout.flush()
             "key": "oversized",
             "group_key": CONFIG_FILE_KEY,
             "archive_path": "config/config.yaml",
-            "size_bytes": 3_240_521_728,
+            "size_bytes": LEGACY_EXPANDED_LIMIT + 1,
             "sha256": "a" * 64,
         }
         manifest = {
@@ -4693,9 +4807,7 @@ sys.stdout.flush()
         with self.assertRaisesRegex(ValueError, "expanded byte limit"):
             self.backup_service._validate_manifest_before_extraction(
                 manifest,
-                member_limit=MAX_FILE_BACKED_ARCHIVE_MEMBER_BYTES,
-                expanded_limit=MAX_FILE_BACKED_ARCHIVE_EXPANDED_BYTES,
-                large_member_group_keys=frozenset({HISTORY_DB_KEY}),
+                file_backed=True,
             )
 
         history_metadata = BACKUP_GROUP_METADATA[HISTORY_DB_KEY]
@@ -4717,9 +4829,7 @@ sys.stdout.flush()
         ]
         self.backup_service._validate_manifest_before_extraction(
             manifest,
-            member_limit=MAX_FILE_BACKED_ARCHIVE_MEMBER_BYTES,
-            expanded_limit=MAX_FILE_BACKED_ARCHIVE_EXPANDED_BYTES,
-            large_member_group_keys=frozenset({HISTORY_DB_KEY}),
+            file_backed=True,
         )
 
     def _assert_7z_oversized_manifest_member_rejected_before_payload_extraction(
@@ -4967,27 +5077,23 @@ sys.stdout.flush()
             present=True,
             content=b"",
         )
-        production_history_bytes = 3_240_521_728
+        production_history_bytes = LEGACY_EXPANDED_LIMIT + 1
 
         with patch.object(
             SystemBackupService,
             "_bundle_member_size_and_digest",
             return_value=(production_history_bytes, "a" * 64),
         ):
-            with self.assertRaisesRegex(ValueError, "expanded byte limit"):
+            with self.assertRaisesRegex(ValueError, "Structured YAML"):
                 self.backup_service._collect_file_specs(
                     [member],
-                    member_limit=MAX_FILE_BACKED_ARCHIVE_MEMBER_BYTES,
-                    expanded_limit=MAX_FILE_BACKED_ARCHIVE_EXPANDED_BYTES,
-                    large_member_group_keys=frozenset({HISTORY_DB_KEY}),
+                    file_backed_full=True,
                 )
 
             member.group_key = HISTORY_DB_KEY
             files = self.backup_service._collect_file_specs(
                 [member],
-                member_limit=MAX_FILE_BACKED_ARCHIVE_MEMBER_BYTES,
-                expanded_limit=MAX_FILE_BACKED_ARCHIVE_EXPANDED_BYTES,
-                large_member_group_keys=frozenset({HISTORY_DB_KEY}),
+                file_backed_full=True,
             )
 
         self.assertEqual(files[0]["size_bytes"], production_history_bytes)

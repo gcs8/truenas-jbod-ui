@@ -600,8 +600,12 @@ class PublicDemoFixtureTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual({i for i in trace.node_ids if i.startswith("path:")}, own_paths)
                 self.assertTrue({"host", bay} <= set(trace.node_ids) <= nodes)
                 self.assertEqual({links[i].source for i in trace.link_ids if links[i].target == bay}, own_paths)
-        self.assertIn("bay:demo-hba-0:57", traces)
-        self.assertIn("bay:demo-hba-1:57", traces)
+        # Each controller's observation of a bay lives on that bay's own trace,
+        # as in the live producer. Topology reports any bay trace that names
+        # no bay node as not drawn, so the demo emits none.
+        self.assertEqual([(m["controller"], m["state"]) for m in traces["bay:57"].metrics["path_states"]],
+                         [("demo-hba-0", "passive"), ("demo-hba-1", "active")])
+        self.assertEqual({t.id for t in fabric.traces if t.kind == "bay"} - nodes, set())
 
     def test_top_loader_path_states_agree_in_bays_and_fabric(self) -> None:
         bundle = build_public_demo_snapshot_bundle()
@@ -733,16 +737,59 @@ class PublicDemoFixtureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(lane_one), 45)
 
         kinds = {node["kind"] for node in payload["nodes"]}
-        self.assertEqual(kinds, {"host", "controller", "path", "ses-enclosure", "bay"})
+        # Only logical membership was captured; no SES or expander hop is drawn.
+        self.assertEqual(kinds, {"host", "controller", "path", "bay"})
         self.assertEqual(
             sorted(trace["kind"] for trace in payload["traces"] if trace["kind"] != "bay"),
             ["path", "path", "path"],
         )
-        self.assertIn("bay:demo-hba-1:57", {trace["id"] for trace in payload["traces"]})
+        # Standby members stay passive; the demo invents no failed path.
+        self.assertEqual(sum(trace["kind"] == "bay" for trace in payload["traces"]), 60)
+        self.assertIn("bay:57", {trace["id"] for trace in payload["traces"]})
         self.assertEqual(
             [path["state"] for path in payload["paths"]],
             ["active", "passive", "active"],
         )
+        self.assertTrue(all(node["status"] == "online" for node in payload["nodes"] if node["kind"] == "controller"))
+        seeds = {c.id: c for c in load_public_demo_fixture().scope().enclosure.storage_fabric.controllers}
+        self.assertEqual([p["display_label"] for p in payload["paths"]],
+                         [f"{seeds[p['controller']].label} / {g.label}" for p in payload["paths"]
+                          for g in seeds[p["controller"]].paths if p["id"].endswith(":" + g.id)])
+        self.assertEqual({c["name"]: c["display_label"] for c in payload["controllers"]},
+                         {key: seed.label for key, seed in seeds.items()})
+        # Expanders, cables and PHYs were never captured: they read as not
+        # read, and populated bays without a member stay in the inventory group.
+        self.assertEqual(payload["raw"]["controller_read"], {"counts": {"expanders": "not_read", "enclosures": "not_read"}})
+        # mprutil reports adapter temperature as text such as "43 C"; the
+        # topology hover reads only that form.
+        self.assertEqual({c["name"]: c["temperature"] for c in payload["controllers"]},
+                         {key: f"{seed.temperature_c} C" for key, seed in seeds.items()})
+
+    def test_storage_fabric_map_draws_only_verified_membership(self) -> None:
+        """Only which controller reaches each bay, and in which state, is known."""
+        fabric = build_public_demo_sas_fabric()
+        self.assertEqual(fabric.expanders, [])
+        # Which SES enclosure or expander each controller reaches was not
+        # captured, so no front or rear hop is attached to any bay.
+        self.assertEqual(fabric.enclosures, [])
+        self.assertFalse({n.kind for n in fabric.nodes} & {"enclosure", "ses-enclosure", "mpr-enclosure", "expander"})
+        self.assertEqual({link.kind for link in fabric.links}, {"host-controller", "controller-path", "path-bay"})
+        self.assertTrue(all(link.reported_lanes is None for link in fabric.links))
+        for controller in fabric.controllers:
+            self.assertFalse({"sas_address", "phy_rows", "board", "chip"} & controller.keys())
+        scope = load_public_demo_fixture().scope()
+        members = {slot.slot: {f"controller:demo-hba-{i}" for i in slot.controllers} for slot in scope.slots}
+        for trace in fabric.traces:
+            if trace.id == f"bay:{trace.slots[0]}" and trace.kind == "bay":
+                self.assertEqual({n for n in trace.node_ids if n.startswith("controller:")}, members[trace.slots[0]])
+        source = json.loads(PUBLIC_DEMO_FIXTURE_PATH.read_text(encoding="utf-8"))
+        source["systems"][0]["enclosures"][0]["storage_fabric"]["wiring"] = {"domains": []}
+        with self.assertRaises(ValidationError):
+            PublicDemoFixture.model_validate(source)
+        source = json.loads(PUBLIC_DEMO_FIXTURE_PATH.read_text(encoding="utf-8"))
+        source["systems"][0]["enclosures"][0]["storage_fabric"]["controllers"][0]["enclosure_label"] = "Demo SES Front"
+        with self.assertRaises(ValidationError):
+            PublicDemoFixture.model_validate(source)
 
     def test_public_demo_html_embeds_the_frozen_storage_fabric(self) -> None:
         bundle = build_public_demo_snapshot_bundle()

@@ -38,7 +38,7 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
-from history_service import backup_7z
+from history_service import backup_7z, backup_capacity, backup_tar
 from history_service.backup_archive import stream_envelope
 # The six JSON limits are re-exported so existing imports keep working. The
 # reader and the duplicate-key tracker read them in history_service.backup_json;
@@ -74,6 +74,7 @@ from app.config import (
 )
 from app.models.domain import ManualMapping, SasFabricAlias
 from app.services.json_state_budget import (
+    MAX_JSON_STATE_FILE_BYTES,
     JsonStateFileRefused,
     JsonStateFileTooLarge,
     check_json_state,
@@ -309,37 +310,53 @@ ENCRYPTED_BACKUP_SCRYPT_N = 2**15
 ENCRYPTED_BACKUP_SCRYPT_R = 8
 ENCRYPTED_BACKUP_SCRYPT_P = 1
 SEVEN_ZIP_TIMEOUT_SECONDS = 600
-# The portable 7z FULL writer stays single-threaded LZMA2 (-mx=5 -mmt=1), so its
-# create step scales with the staged input. Its deadline is the base above or the
-# input divided by a conservative measured throughput floor, whichever is longer,
-# never above the hard ceiling. A synthetic history-schema SQLite file compressed
-# at about 3.7 MiB/s (mixed text) and 0.95 MiB/s (mostly random) on one 2.3 GHz
-# Xeon core; the floor sits below both for slower or busier hosts. Below about
-# 300 MiB of input the deadline stays 600 s. List, test and extract keep 600 s.
+# Single-threaded LZMA2 creation measured 0.95–3.7 MiB/s on synthetic history
+# on a 2.3 GHz Xeon. Use the same conservative floor for reading and writing;
+# small operations get the 600 s minimum, not a fixed maximum for large ones.
 SEVEN_ZIP_CREATE_MIN_BYTES_PER_SECOND = 512 * 1024
-SEVEN_ZIP_MAX_TIMEOUT_SECONDS = 4 * 60 * 60
 SEVEN_ZIP_BINARY = "7z"
 MAX_BACKUP_ARCHIVE_BYTES = 256 * 1024 * 1024
-MAX_FILE_BACKED_BACKUP_ARCHIVE_BYTES = 6 * 1024 * 1024 * 1024
+# Debug bundles may materialize scrubbed content; keep their old allocation budgets.
+DEBUG_ARCHIVE_TOTAL_BYTES = 6 * 1024**3
+DEBUG_HISTORY_MEMBER_BYTES = 4 * 1024**3
+# Bound parser and filesystem metadata objects, independently of data size.
 MAX_ARCHIVE_MEMBER_COUNT = 1024
 MAX_ARCHIVE_MEMBER_BYTES = 1536 * 1024 * 1024
 MAX_ARCHIVE_EXPANDED_BYTES = 2 * 1024 * 1024 * 1024
-MAX_FILE_BACKED_ARCHIVE_MEMBER_BYTES = 4 * 1024 * 1024 * 1024
-MAX_FILE_BACKED_ARCHIVE_EXPANDED_BYTES = 6 * 1024 * 1024 * 1024
 MAX_ARCHIVE_COMPRESSION_RATIO = 200
 # Fast encrypted FULL backups (#397): tar.zst inside the chunked TJBENC02 envelope.
 # Level and worker count are fixed, not scaled from the host CPU count.
 STREAM_ENCRYPTED_ZSTD_LEVEL = 3
 STREAM_ENCRYPTED_ZSTD_THREADS = 2
 FULL_ARCHIVE_FORMATS = ("7z", "tar.zst")
+# Bound untrusted PAX records before the tar parser allocates them.
 MAX_ARCHIVE_METADATA_BYTES = 8 * 1024 * 1024
+# The complete manifest is decoded into Python objects.
 MAX_MANIFEST_BYTES = 4 * 1024 * 1024
+# 7z listing and diagnostic text is buffered in memory.
 MAX_7Z_COMMAND_OUTPUT_BYTES = 8 * 1024 * 1024
 ARCHIVE_READ_CHUNK_BYTES = 1024 * 1024
 ZSTD_BOUNDED_INPUT_BYTES = 32
+# The settings loader builds the whole YAML document in memory.
 MAX_STRUCTURED_YAML_MEMBER_BYTES = 2 * 1024 * 1024
 
 ExtractedMember = bytes | Path
+
+
+def legacy_packed_limit(prefix: bytes) -> int | None:
+    # Encrypted envelopes are classified again after decryption. Plain TAR/ZIP
+    # and unknown uploads must not acquire the file-backed history allowance.
+    if prefix.startswith((SEVEN_ZIP_SIGNATURE, ENCRYPTED_BACKUP_MAGIC)) or stream_envelope.is_stream_envelope(prefix):
+        return None
+    return MAX_BACKUP_ARCHIVE_BYTES
+
+
+def _check_full_metadata_size(group_key: str, size: int) -> None:
+    if group_key in STRUCTURED_YAML_GROUP_KEYS and size > MAX_STRUCTURED_YAML_MEMBER_BYTES:
+        raise ValueError("Structured YAML member exceeds its size limit.")
+    # These JSON state stores read the entire document after activation.
+    if group_key in JSON_STATE_GROUP_KEYS and size > MAX_JSON_STATE_FILE_BYTES:
+        raise ValueError("Backup JSON state member exceeds the application reader size limit.")
 
 
 class _MemberContent(NamedTuple):
@@ -552,6 +569,7 @@ class _ExportSourceSnapshot:
     root: Path | None = None
     member_count: int = 1  # Reserve the manifest before discovering any sources.
     total_bytes: int = 0
+    file_backed_full: bool = False
 
     def admit_entry(self) -> None:
         self.member_count += 1
@@ -568,8 +586,10 @@ class _ExportSourceSnapshot:
     ) -> None:
         if not entry_admitted:
             self.admit_entry()
-        size = len(content)
-        if size > MAX_ARCHIVE_MEMBER_BYTES:
+        self._admit_size(len(content), group_key, archive_path)
+
+    def _admit_size(self, size: int, group_key: str, archive_path: str) -> None:
+        if not self.file_backed_full and size > MAX_ARCHIVE_MEMBER_BYTES:
             raise ValueError("Backup bundle archive member exceeds its expanded byte limit.")
         if (
             group_key in STRUCTURED_YAML_GROUP_KEYS
@@ -577,8 +597,10 @@ class _ExportSourceSnapshot:
             and size > MAX_STRUCTURED_YAML_MEMBER_BYTES
         ):
             raise ValueError("Structured YAML member exceeds its size limit.")
-        if self.total_bytes + size > MAX_ARCHIVE_EXPANDED_BYTES:
+        if not self.file_backed_full and self.total_bytes + size > MAX_ARCHIVE_EXPANDED_BYTES:
             raise ValueError("Backup bundle non-history members exceed the expanded byte limit.")
+        if self.file_backed_full:
+            _check_full_metadata_size(group_key, size)
         self.total_bytes += size
 
     @contextmanager
@@ -605,17 +627,7 @@ class _ExportSourceSnapshot:
             if not entry_admitted:
                 self.admit_entry()
             size = metadata.st_size
-            if size > MAX_ARCHIVE_MEMBER_BYTES:
-                raise ValueError("Backup bundle archive member exceeds its expanded byte limit.")
-            if (
-                group_key in STRUCTURED_YAML_GROUP_KEYS
-                and PurePosixPath(archive_path).suffix in {".yaml", ".yml"}
-                and size > MAX_STRUCTURED_YAML_MEMBER_BYTES
-            ):
-                raise ValueError("Structured YAML member exceeds its size limit.")
-            if self.total_bytes + size > MAX_ARCHIVE_EXPANDED_BYTES:
-                raise ValueError("Backup bundle non-history members exceed the expanded byte limit.")
-            self.total_bytes += size
+            self._admit_size(size, group_key, archive_path)
             yield descriptor, size
             after = os.fstat(descriptor)
             if (metadata.st_size, metadata.st_mtime_ns, metadata.st_ctime_ns) != (
@@ -2418,13 +2430,17 @@ class _PreadView:
         return data
 
 
-def seven_zip_create_timeout_seconds(input_bytes: int) -> int:
-    """Deadline for one portable 7z create step over ``input_bytes`` of staged input."""
+def seven_zip_timeout_seconds(input_bytes: int) -> int:
+    """Time budget for one 7z operation on a known number of bytes."""
 
     if type(input_bytes) is not int or input_bytes < 0:
         raise ValueError("Portable 7z input size must be a non-negative byte count.")
     scaled = -(-input_bytes // SEVEN_ZIP_CREATE_MIN_BYTES_PER_SECOND)
-    return min(max(SEVEN_ZIP_TIMEOUT_SECONDS, scaled), SEVEN_ZIP_MAX_TIMEOUT_SECONDS)
+    return max(SEVEN_ZIP_TIMEOUT_SECONDS, scaled)
+
+
+# Existing callers of the create policy use the same size-based budget.
+seven_zip_create_timeout_seconds = seven_zip_timeout_seconds
 
 
 class SystemBackupService:
@@ -2566,6 +2582,7 @@ class SystemBackupService:
                 selected_groups=selected_groups,
                 source_snapshot=_ExportSourceSnapshot(
                     workspace / "sources",
+                    file_backed_full=history_snapshot_path is not None and (stream_encrypted or normalized_packaging == "7z"),
                     member_count=1 + int(history_snapshot_path is not None) + (
                         len(segmented_snapshot.segment_paths) if segmented_snapshot else 0
                     ),
@@ -2635,7 +2652,7 @@ class SystemBackupService:
                         },
                     }
                 )
-                validate_segmented_manifest(manifest)
+                validate_segmented_manifest(manifest, file_backed=stream_encrypted or normalized_packaging == "7z")
             stem = f"jbod-system-backup-{exported_at.strftime('%Y%m%dT%H%M%SZ')}"
             filename = f"{stem}{ARCHIVE_FILE_SUFFIXES[normalized_packaging]}"
             if stream_encrypted:
@@ -4387,8 +4404,8 @@ class SystemBackupService:
         for folder, needed_bytes in checks:
             try:
                 free_bytes = shutil.disk_usage(folder).free
-            except OSError:
-                continue
+            except OSError as exc:
+                raise ValueError(f"Restore could not check free disk space in {folder}.") from exc
             if free_bytes < needed_bytes:
                 raise ValueError(
                     f"Restore needs about {self._format_size(needed_bytes)} free in {folder}; "
@@ -4401,6 +4418,10 @@ class SystemBackupService:
         try:
             total += self.store.file_path.stat().st_size
         except OSError:
+            pass
+        try:
+            total += Path(f"{self.store.file_path}-wal").stat(follow_symlinks=False).st_size
+        except FileNotFoundError:
             pass
         catalog_path = self.store.segment_catalog_path
         if catalog_path is not None:
@@ -4510,8 +4531,8 @@ class SystemBackupService:
         folder = Path(tempfile.gettempdir())
         try:
             free_bytes = shutil.disk_usage(folder).free
-        except OSError:
-            return
+        except OSError as exc:
+            raise ValueError(f"Export could not check free disk space in {folder}.") from exc
         if free_bytes < needed_bytes:
             raise ValueError(
                 f"Export needs about {self._format_size(needed_bytes)} free in {folder}; "
@@ -5307,8 +5328,12 @@ class SystemBackupService:
         extra_fields: dict[str, Any] | None = None,
         file_backed_history: bool = False,
     ) -> dict[str, Any]:
-        member_limit, expanded_limit = self._expanded_limits_for_packaging(
-            "7z" if file_backed_history else packaging
+        full = (format_name == BUNDLE_FORMAT and (packaging == "7z" or file_backed_history)
+                and any(member.group_key == HISTORY_DB_KEY and member.present for member in bundle_members))
+        member_limit, expanded_limit = (
+            (DEBUG_HISTORY_MEMBER_BYTES, DEBUG_ARCHIVE_TOTAL_BYTES)
+            if format_name == DEBUG_BUNDLE_FORMAT and packaging == "7z"
+            else (MAX_ARCHIVE_MEMBER_BYTES, MAX_ARCHIVE_EXPANDED_BYTES)
         )
         large_member_group_keys = (
             frozenset({HISTORY_DB_KEY}) if packaging == "7z" or file_backed_history else frozenset()
@@ -5331,6 +5356,7 @@ class SystemBackupService:
             "groups": self._collect_group_specs(bundle_groups),
             "files": self._collect_file_specs(
                 bundle_members,
+                file_backed_full=full,
                 member_limit=member_limit,
                 expanded_limit=expanded_limit,
                 large_member_group_keys=large_member_group_keys,
@@ -5365,6 +5391,7 @@ class SystemBackupService:
         expanded_limit: int = MAX_ARCHIVE_EXPANDED_BYTES,
         large_member_group_keys: frozenset[str] = frozenset(),
         non_history_expanded_limit: int = MAX_ARCHIVE_EXPANDED_BYTES,
+        file_backed_full: bool = False,
     ) -> list[dict[str, Any]]:
         if len(bundle_members) + 1 > MAX_ARCHIVE_MEMBER_COUNT:
             raise ValueError("Backup bundle archive contains too many members.")
@@ -5378,7 +5405,9 @@ class SystemBackupService:
                 if member.group_key in large_member_group_keys
                 else min(member_limit, MAX_ARCHIVE_MEMBER_BYTES)
             )
-            if size_bytes > effective_member_limit:
+            if file_backed_full:
+                _check_full_metadata_size(member.group_key, size_bytes)
+            elif size_bytes > effective_member_limit:
                 raise ValueError("Backup bundle archive member exceeds its expanded byte limit.")
             if (
                 member.group_key in STRUCTURED_YAML_GROUP_KEYS
@@ -5387,9 +5416,11 @@ class SystemBackupService:
             ):
                 raise ValueError("Structured YAML member exceeds its size limit.")
             expanded_total += size_bytes
-            if expanded_total > expanded_limit:
+            if file_backed_full:
+                backup_capacity.check_operator_limit(expanded_total)
+            elif expanded_total > expanded_limit:
                 raise ValueError("Backup bundle archive expanded data exceeds its byte limit.")
-            if member.group_key not in large_member_group_keys:
+            if not file_backed_full and member.group_key not in large_member_group_keys:
                 non_history_total += size_bytes
                 if non_history_total > non_history_expanded_limit:
                     raise ValueError(
@@ -5407,14 +5438,14 @@ class SystemBackupService:
             )
         return manifest_files
 
-    @staticmethod
-    def _expanded_limits_for_packaging(packaging: ArchivePackaging) -> tuple[int, int]:
-        if packaging == "7z":
-            return (
-                MAX_FILE_BACKED_ARCHIVE_MEMBER_BYTES,
-                MAX_FILE_BACKED_ARCHIVE_EXPANDED_BYTES,
-            )
-        return MAX_ARCHIVE_MEMBER_BYTES, MAX_ARCHIVE_EXPANDED_BYTES
+    @classmethod
+    def _is_full_manifest(cls, manifest: dict[str, Any]) -> bool:
+        return manifest.get("format") == BUNDLE_FORMAT and any(
+            cls._is_declared_history_manifest_member(
+                manifest, key=str(entry.get("key")), group_key=str(entry.get("group_key")),
+                archive_path=str(entry.get("archive_path")),
+            ) for entry in manifest.get("files", []) if isinstance(entry, dict)
+        )
 
     @classmethod
     def _validate_export_manifest_non_history_aggregate(
@@ -5458,15 +5489,12 @@ class SystemBackupService:
         stream_encrypted: bool = False,
     ) -> None:
         archive_size = archive_path.stat().st_size
-        archive_limit = (
-            MAX_FILE_BACKED_BACKUP_ARCHIVE_BYTES
-            if packaging == "7z" or stream_encrypted
-            else MAX_BACKUP_ARCHIVE_BYTES
-        )
-        if archive_size > archive_limit:
-            raise ValueError(
-                f"Backup bundle archive exceeds the {archive_limit}-byte input limit."
-            )
+        if (packaging == "7z" or stream_encrypted) and self._is_full_manifest(manifest):
+            backup_capacity.check_operator_limit(archive_size)
+        else:
+            archive_limit = DEBUG_ARCHIVE_TOTAL_BYTES if packaging == "7z" else MAX_BACKUP_ARCHIVE_BYTES
+            if archive_size > archive_limit:
+                raise ValueError(f"Backup bundle archive exceeds the {archive_limit}-byte input limit.")
         if packaging == "zip":
             try:
                 with zipfile.ZipFile(archive_path, mode="r") as archive:
@@ -5484,7 +5512,7 @@ class SystemBackupService:
                 raise ValueError("Backup bundle TAR archive size could not be verified.")
             if stream_encrypted:
                 # _write_stream_encrypted_zstd checked the exact compressed
-                # plaintext count. The outer encrypted byte cap is separate above.
+                # plaintext count. The optional packed ceiling is checked above.
                 return
             self._validate_declared_archive_limits(
                 [(archive_size, expanded_archive_size)],
@@ -5503,6 +5531,7 @@ class SystemBackupService:
             list_result = self._run_7z_command(
                 command,
                 passphrase=prompt_passphrase,
+                timeout_seconds=seven_zip_timeout_seconds(archive_size),
             )
             self._raise_for_7z_failure(
                 list_result,
@@ -5520,8 +5549,8 @@ class SystemBackupService:
             self._validate_7z_listed_entries(
                 listed_entries,
                 archive_size=archive_size,
-                member_limit=MAX_FILE_BACKED_ARCHIVE_MEMBER_BYTES,
-                expanded_limit=MAX_FILE_BACKED_ARCHIVE_EXPANDED_BYTES,
+                member_limit=DEBUG_HISTORY_MEMBER_BYTES if manifest.get("format") == DEBUG_BUNDLE_FORMAT else None,
+                expanded_limit=DEBUG_ARCHIVE_TOTAL_BYTES if manifest.get("format") == DEBUG_BUNDLE_FORMAT else None,
             )
             self._validate_7z_listing_against_manifest(listed_entries, manifest)
             return
@@ -5558,10 +5587,16 @@ class SystemBackupService:
             raise ValueError("Fast encrypted backups need tar.zst packaging and a passphrase.")
         output_path.parent.mkdir(parents=True, exist_ok=True)
         manifest_bytes = json.dumps(manifest, indent=2, sort_keys=True).encode("utf-8")
-        self._validate_export_manifest_non_history_aggregate(
-            manifest,
-            manifest_size=len(manifest_bytes),
-        )
+        if len(manifest_bytes) > MAX_MANIFEST_BYTES:
+            raise ValueError("Backup bundle manifest exceeds its size limit.")
+        if (stream_encrypted or packaging == "7z") and self._is_full_manifest(manifest):
+            payload = sum(entry["size_bytes"] for entry in manifest["files"])
+            # At this point snapshots already occupy disk. Room for the plain
+            # stage and packed output, including block rounding and headers.
+            stage = payload + len(manifest_bytes) + 1024 * (len(bundle_members) + 1) + tarfile.RECORDSIZE
+            backup_capacity.require_space(output_path.parent, 2 * stage + stage // 100, "Export")
+        else:
+            self._validate_export_manifest_non_history_aggregate(manifest, manifest_size=len(manifest_bytes))
         if packaging == "zip":
             with zipfile.ZipFile(
                 output_path,
@@ -5655,8 +5690,7 @@ class SystemBackupService:
                 cls._validate_declared_archive_limits(
                     [(sealer.bytes_in, tar_size)],
                     compressed_total=sealer.bytes_in,
-                    member_limit=MAX_FILE_BACKED_ARCHIVE_EXPANDED_BYTES + MAX_ARCHIVE_METADATA_BYTES,
-                    expanded_limit=MAX_FILE_BACKED_ARCHIVE_EXPANDED_BYTES + MAX_ARCHIVE_METADATA_BYTES,
+                    member_limit=None, expanded_limit=None,
                 )
                 sealer.close()
                 output.flush()
@@ -5667,31 +5701,9 @@ class SystemBackupService:
 
     @classmethod
     def _validate_export_tar_physical_members(cls, tar_path: Path) -> None:
-        archive_size = tar_path.stat().st_size
-        if not archive_size or archive_size % 512:
-            raise ValueError("Backup bundle TAR archive framing is invalid.")
-        physical_count = 0
-        cursor = 0
-        with tar_path.open("rb", buffering=0) as archive:
-            while cursor + 512 <= archive_size:
-                archive.seek(cursor)
-                header = archive.read(512)
-                if len(header) != 512:
-                    raise ValueError("Backup bundle TAR archive framing is invalid.")
-                if header == b"\0" * 512:
-                    trailer = archive.read(512)
-                    if trailer != b"\0" * 512:
-                        raise ValueError("Backup bundle TAR archive trailer is truncated.")
-                    return
-                physical_count += 1
-                if physical_count > MAX_ARCHIVE_MEMBER_COUNT:
-                    raise ValueError("Backup bundle archive contains too many members.")
-                member_size = cls._parse_tar_octal(header[124:136], label="member size")
-                padded_size = ((member_size + 511) // 512) * 512
-                cursor += 512 + padded_size
-                if cursor > archive_size:
-                    raise ValueError("Backup bundle TAR member data is truncated.")
-        raise ValueError("Backup bundle TAR archive is missing its trailer.")
+        with tar_path.open("rb", buffering=0) as source:
+            view = _PreadView(source.fileno())
+            cls._preflight_tar_archive(view, member_limit=len(view), expanded_limit=len(view), allow_large_pax=True)
 
     @classmethod
     def _write_zip_bundle_member(
@@ -5759,9 +5771,16 @@ class SystemBackupService:
             if (
                 not stat.S_ISREG(metadata.st_mode)
                 or metadata.st_nlink != 1
-                or metadata.st_size > MAX_FILE_BACKED_BACKUP_ARCHIVE_BYTES
             ):
                 raise ValueError("Backup bundle archive exceeds its size or type limits.")
+            prefix = os.pread(descriptor, 8, 0)
+            encrypted_outer = prefix.startswith(ENCRYPTED_BACKUP_MAGIC) or stream_envelope.is_stream_envelope(prefix)
+            legacy_limit = legacy_packed_limit(prefix)
+            if legacy_limit is None:
+                backup_capacity.check_operator_limit(metadata.st_size)
+            elif metadata.st_size > legacy_limit:
+                raise ValueError(f"Backup bundle archive exceeds the {legacy_limit}-byte input limit.")
+            backup_capacity.require_space(Path(tempfile.gettempdir()), metadata.st_size * (2 if encrypted_outer else 1), "Restore")
             workspace = Path(tempfile.mkdtemp(prefix="truenas-jbod-ui-file-import-"))
             workspace.mkdir(mode=0o700, exist_ok=True)
             private_archive = workspace / "bundle.archive"
@@ -5783,11 +5802,9 @@ class SystemBackupService:
                     destination.flush()
                     os.fsync(destination.fileno())
                 private_archive.chmod(0o600)
-                prefix = os.pread(
-                    descriptor,
-                    max(len(ENCRYPTED_BACKUP_MAGIC), len(SEVEN_ZIP_SIGNATURE)),
-                    0,
-                )
+                with private_archive.open("rb") as staged:
+                    if staged.read(8) != prefix:
+                        raise ValueError("Backup bundle archive changed while being staged.")
                 stream_encrypted = stream_envelope.is_stream_envelope(prefix)
                 encrypted_outer = prefix.startswith(ENCRYPTED_BACKUP_MAGIC) or stream_encrypted
                 if stream_encrypted:
@@ -5797,7 +5814,7 @@ class SystemBackupService:
                             private_archive,
                             decrypted_archive,
                             passphrase,
-                            max_output_bytes=MAX_FILE_BACKED_BACKUP_ARCHIVE_BYTES,
+                            max_output_bytes=metadata.st_size,
                         )
                     except stream_envelope.StreamEnvelopeError as exc:
                         raise ValueError(str(exc)) from None
@@ -5993,12 +6010,26 @@ class SystemBackupService:
         *,
         workspace: Path,
     ) -> tuple[dict[str, Any], dict[str, ExtractedMember], ArchivePackaging, dict[str, Any]]:
-        """Read a decrypted TJBENC02 tar.zst with the same limits as a 7z FULL backup."""
+        """Stage the authenticated zstd frame, then admit its manifest-bound members."""
 
-        if archive_path.stat(follow_symlinks=False).st_size > MAX_FILE_BACKED_BACKUP_ARCHIVE_BYTES:
-            raise ValueError(
-                f"Backup bundle archive exceeds the {MAX_FILE_BACKED_BACKUP_ARCHIVE_BYTES}-byte input limit."
-            )
+        # Every TJBENC02 producer records the exact TAR size in its zstd frame.
+        # Check it before expanding anything, and enforce it on the actual output.
+        if zstd is None:
+            raise ValueError("tar.zst import requires the optional 'zstandard' dependency.")
+        with archive_path.open("rb") as source:
+            try:
+                tar_size = zstd.frame_content_size(source.read(18))
+            except zstd.ZstdError as exc:
+                raise ValueError("Backup bundle tar.zst frame header is invalid.") from exc
+        if tar_size <= 0 or tar_size in (zstd.CONTENTSIZE_UNKNOWN, zstd.CONTENTSIZE_ERROR):
+            raise ValueError("Backup bundle tar.zst frame is missing its expanded size.")
+        if tar_size > MAX_ARCHIVE_COMPRESSION_RATIO * archive_path.stat().st_size:
+            raise ValueError("Backup bundle archive compression ratio exceeds its limit.")
+        # Framing and manifest are not payload charged to the operator. Bound the
+        # largest possible difference before writing the private TAR copy.
+        overhead = MAX_ARCHIVE_METADATA_BYTES + MAX_MANIFEST_BYTES + 1024 * MAX_ARCHIVE_MEMBER_COUNT + tarfile.RECORDSIZE
+        backup_capacity.check_operator_limit(max(0, tar_size - overhead))
+        backup_capacity.require_space(workspace, tar_size, "Restore")
         extract_dir = workspace / "extract"
         extract_dir.mkdir(mode=0o700)
         tar_path = workspace / "bundle.tar"
@@ -6006,8 +6037,10 @@ class SystemBackupService:
             archive_path,
             tar_path,
             "tar.zst",
-            expanded_limit=MAX_FILE_BACKED_ARCHIVE_EXPANDED_BYTES + MAX_ARCHIVE_METADATA_BYTES,
+            expanded_limit=tar_size,
         )
+        if tar_path.stat().st_size != tar_size:
+            raise ValueError("Backup bundle TAR size does not match its zstd frame.")
         archive_path.unlink()
         try:
             # Positional reads, not mmap: a multi-GiB tar must fit the 1 GiB
@@ -6015,14 +6048,12 @@ class SystemBackupService:
             with tar_path.open("rb", buffering=0) as raw_tar:
                 preflight_tar_paths = self._preflight_tar_archive(
                     _PreadView(raw_tar.fileno()),
-                    member_limit=MAX_FILE_BACKED_ARCHIVE_MEMBER_BYTES,
-                    expanded_limit=MAX_FILE_BACKED_ARCHIVE_EXPANDED_BYTES,
+                    member_limit=tar_size, expanded_limit=tar_size, allow_large_pax=True,
                 )
             with tarfile.open(tar_path, mode="r:") as archive:
                 members = self._read_bounded_tar_members(
                     archive,
-                    member_limit=MAX_FILE_BACKED_ARCHIVE_MEMBER_BYTES,
-                    expanded_limit=MAX_FILE_BACKED_ARCHIVE_EXPANDED_BYTES,
+                    member_limit=tar_size, expanded_limit=tar_size,
                 )
                 physical_paths = [member.name for member in members if member.isfile()]
                 if physical_paths != preflight_tar_paths:
@@ -6033,17 +6064,16 @@ class SystemBackupService:
                 )
                 self._validate_manifest_before_extraction(
                     manifest,
-                    member_limit=MAX_FILE_BACKED_ARCHIVE_MEMBER_BYTES,
-                    expanded_limit=MAX_FILE_BACKED_ARCHIVE_EXPANDED_BYTES,
-                    large_member_group_keys=frozenset({HISTORY_DB_KEY}),
+                    file_backed=True,
                 )
                 self._validate_restore_schema_support(manifest)
                 self._validate_supported_physical_archive_paths(physical_paths, manifest)
-                # Same per-member and non-history totals as a 7z FULL backup.
+                # Bind every physical payload size to the same manifest as 7z.
                 self._validate_7z_listing_against_manifest(
                     [{"Path": member.name, "Size": str(member.size)} for member in members],
                     manifest,
                 )
+                backup_capacity.require_space(extract_dir, sum(m.size for m in members), "Restore")
                 extracted = self._extract_manifest_tar_members_to_directory(
                     archive,
                     manifest,
@@ -6195,7 +6225,7 @@ class SystemBackupService:
         *,
         member_limit: int = MAX_ARCHIVE_MEMBER_BYTES,
         expanded_limit: int = MAX_ARCHIVE_EXPANDED_BYTES,
-        large_member_group_keys: frozenset[str] = frozenset(),
+        file_backed: bool = False,
     ) -> None:
         schema_version = manifest.get("schema_version")
         if (
@@ -6205,8 +6235,6 @@ class SystemBackupService:
             raise ValueError(cls._unsupported_schema_message(schema_version))
         if manifest.get("format") != BUNDLE_FORMAT:
             raise ValueError("Backup bundle format is not recognized.")
-        if schema_version == SEGMENTED_BACKUP_SCHEMA_VERSION:
-            validate_segmented_manifest(manifest)
 
         for collection_name in ("groups", "files"):
             collection = manifest.get(collection_name, [])
@@ -6221,6 +6249,9 @@ class SystemBackupService:
                     f"Backup bundle manifest {collection_name} entries must be objects."
                 )
 
+        if schema_version == SEGMENTED_BACKUP_SCHEMA_VERSION:
+            validate_segmented_manifest(manifest, file_backed=file_backed)
+
         seen_group_keys: set[str] = set()
         for raw_group in manifest.get("groups", []):
             group_key = str(raw_group.get("key") or "").strip()
@@ -6233,6 +6264,7 @@ class SystemBackupService:
 
         seen_keys: set[str] = set()
         seen_paths: set[str] = set()
+        full = file_backed and cls._is_full_manifest(manifest)
         declared_total = 0
         for index, raw_entry in enumerate(manifest.get("files", [])):
             raw_archive_path = str(raw_entry.get("archive_path") or "").strip()
@@ -6251,10 +6283,11 @@ class SystemBackupService:
             seen_keys.add(key)
             seen_paths.add(archive_path)
 
+            group_key = str(raw_entry.get("group_key") or raw_entry.get("key") or key).strip()
             declared_history_member = cls._is_declared_history_manifest_member(
                 manifest,
                 key=key,
-                group_key=str(raw_entry.get("group_key") or "").strip(),
+                group_key=group_key,
                 archive_path=archive_path,
             )
             if raw_entry.get("group_key") == HISTORY_DB_KEY and not declared_history_member:
@@ -6263,6 +6296,8 @@ class SystemBackupService:
                 )
 
             expected_size = raw_entry.get("size_bytes")
+            if file_backed and (expected_size is None or raw_entry.get("sha256") is None):
+                raise ValueError("Backup bundle member must declare its size and SHA-256.")
             if expected_size is not None:
                 if (
                     isinstance(expected_size, bool)
@@ -6272,20 +6307,16 @@ class SystemBackupService:
                     raise ValueError(
                         f"Backup bundle member {archive_path} has invalid size metadata."
                     )
-                effective_member_limit = (
-                    member_limit
-                    if (
-                        declared_history_member
-                        and HISTORY_DB_KEY in large_member_group_keys
-                    )
-                    else min(member_limit, MAX_ARCHIVE_MEMBER_BYTES)
-                )
-                if expected_size > effective_member_limit:
+                if full:
+                    _check_full_metadata_size(group_key, expected_size)
+                elif expected_size > member_limit:
                     raise ValueError(
                         f"Backup bundle member {archive_path} exceeds its expanded byte limit."
                     )
                 declared_total += expected_size
-                if declared_total > expanded_limit:
+                if full:
+                    backup_capacity.check_operator_limit(declared_total)
+                elif declared_total > expanded_limit:
                     raise ValueError(
                         "Backup bundle manifest members exceed the expanded byte limit."
                     )
@@ -6303,8 +6334,8 @@ class SystemBackupService:
         entries: list[tuple[int, int]],
         *,
         compressed_total: int | None = None,
-        member_limit: int = MAX_ARCHIVE_MEMBER_BYTES,
-        expanded_limit: int = MAX_ARCHIVE_EXPANDED_BYTES,
+        member_limit: int | None = MAX_ARCHIVE_MEMBER_BYTES,
+        expanded_limit: int | None = MAX_ARCHIVE_EXPANDED_BYTES,
     ) -> None:
         if len(entries) > MAX_ARCHIVE_MEMBER_COUNT:
             raise ValueError("Backup bundle archive contains too many members.")
@@ -6313,7 +6344,7 @@ class SystemBackupService:
         for compressed_size, expanded_size in entries:
             if compressed_size < 0 or expanded_size < 0:
                 raise ValueError("Backup bundle archive contains invalid member size metadata.")
-            if expanded_size > member_limit:
+            if member_limit is not None and expanded_size > member_limit:
                 raise ValueError("Backup bundle archive member exceeds its expanded byte limit.")
             if (
                 compressed_total is None
@@ -6322,7 +6353,7 @@ class SystemBackupService:
                 raise ValueError("Backup bundle archive member compression ratio exceeds its limit.")
             expanded_total += expanded_size
             declared_compressed_total += compressed_size
-            if expanded_total > expanded_limit:
+            if expanded_limit is not None and expanded_total > expanded_limit:
                 raise ValueError("Backup bundle archive expanded data exceeds its byte limit.")
         ratio_denominator = (
             declared_compressed_total
@@ -6479,139 +6510,18 @@ class SystemBackupService:
                 raise ValueError("Backup bundle ZIP archive local records overlap.")
         cls._validate_declared_archive_limits(declared_entries)
 
-    @staticmethod
-    def _parse_tar_octal(field: bytes, *, label: str) -> int:
-        if field and field[0] & 0x80:
-            raise ValueError(f"Backup bundle TAR {label} uses unsupported binary metadata.")
-        stripped = field.rstrip(b"\0 ").lstrip(b" ")
-        if not stripped:
-            return 0
-        if any(byte not in b"01234567" for byte in stripped):
-            raise ValueError(f"Backup bundle TAR {label} is invalid.")
-        return int(stripped, 8)
-
-    @classmethod
-    def _parse_pax_path(cls, payload: bytes) -> str:
-        attributes: dict[str, str] = {}
-        cursor = 0
-        while cursor < len(payload):
-            separator = payload.find(b" ", cursor)
-            if separator <= cursor:
-                raise ValueError("Backup bundle TAR PAX metadata is malformed.")
-            raw_length = payload[cursor:separator]
-            if (
-                not raw_length.isdigit()
-                or len(raw_length) > 20
-                or (len(raw_length) > 1 and raw_length.startswith(b"0"))
-            ):
-                raise ValueError("Backup bundle TAR PAX metadata is malformed.")
-            record_length = int(raw_length)
-            record_end = cursor + record_length
-            if record_length <= separator - cursor + 2 or record_end > len(payload):
-                raise ValueError("Backup bundle TAR PAX metadata is malformed.")
-            record = payload[separator + 1 : record_end]
-            if not record.endswith(b"\n") or b"=" not in record:
-                raise ValueError("Backup bundle TAR PAX metadata is malformed.")
-            raw_key, raw_value = record[:-1].split(b"=", 1)
-            try:
-                key = raw_key.decode("ascii")
-                value = raw_value.decode("utf-8")
-            except UnicodeDecodeError as exc:
-                raise ValueError("Backup bundle TAR PAX metadata is not valid UTF-8.") from exc
-            if key != "path":
-                raise ValueError(f"Backup bundle TAR PAX metadata key is unsupported: {key}")
-            if key in attributes:
-                raise ValueError("Backup bundle TAR PAX metadata contains a duplicate key.")
-            attributes[key] = value
-            cursor = record_end
-        if set(attributes) != {"path"}:
-            raise ValueError("Backup bundle TAR PAX metadata must declare exactly one path.")
-        return cls._normalize_archive_member_path(attributes["path"])
-
     @classmethod
     def _preflight_tar_archive(
-        cls,
-        tar_bytes: Any,
-        *,
-        member_limit: int | None = None,
-        expanded_limit: int | None = None,
+        cls, tar_bytes: Any, *, member_limit: int | None = None,
+        expanded_limit: int | None = None, allow_large_pax: bool = False,
     ) -> list[str]:
-        member_limit = MAX_ARCHIVE_MEMBER_BYTES if member_limit is None else member_limit
-        expanded_limit = MAX_ARCHIVE_EXPANDED_BYTES if expanded_limit is None else expanded_limit
-        if not tar_bytes or len(tar_bytes) % 512:
-            raise ValueError("Backup bundle TAR archive framing is invalid.")
-        paths: list[str] = []
-        expanded_total = 0
-        metadata_total = 0
-        physical_count = 0
-        pending_pax_path: str | None = None
-        cursor = 0
-        while cursor + 512 <= len(tar_bytes):
-            header = tar_bytes[cursor : cursor + 512]
-            if header == b"\0" * 512:
-                if cursor + 1024 > len(tar_bytes) or tar_bytes[cursor + 512 : cursor + 1024] != b"\0" * 512:
-                    raise ValueError("Backup bundle TAR archive trailer is truncated.")
-                if any(tar_bytes[cursor + 1024 :]):
-                    raise ValueError("Backup bundle TAR archive has non-zero trailing data.")
-                if pending_pax_path is not None:
-                    raise ValueError("Backup bundle TAR PAX metadata has no following member.")
-                if not paths:
-                    raise ValueError("Backup bundle TAR archive contains no members.")
-                return paths
-
-            if header[257:263] != b"ustar\0" or header[263:265] != b"00":
-                raise ValueError("Backup bundle TAR archive is not strict USTAR format.")
-            stored_checksum = cls._parse_tar_octal(header[148:156], label="checksum")
-            checksum_header = bytearray(header)
-            checksum_header[148:156] = b" " * 8
-            if sum(checksum_header) != stored_checksum:
-                raise ValueError("Backup bundle TAR archive checksum is invalid.")
-            member_type = header[156:157]
-            if member_type not in {b"0", b"\0", b"x"}:
-                raise ValueError("Backup bundle TAR archive contains an unsupported member type.")
-
-            member_size = cls._parse_tar_octal(header[124:136], label="member size")
-            if member_size > member_limit:
-                raise ValueError("Backup bundle archive member exceeds its expanded byte limit.")
-            expanded_total += member_size
-            if expanded_total > expanded_limit:
-                raise ValueError("Backup bundle archive expanded data exceeds its byte limit.")
-
-            physical_count += 1
-            if physical_count > MAX_ARCHIVE_MEMBER_COUNT:
-                raise ValueError("Backup bundle archive contains too many members.")
-
-            padded_size = ((member_size + 511) // 512) * 512
-            member_data_start = cursor + 512
-            member_data_end = member_data_start + member_size
-            next_cursor = member_data_start + padded_size
-            if next_cursor > len(tar_bytes):
-                raise ValueError("Backup bundle TAR member data is truncated.")
-
-            if member_type == b"x":
-                if pending_pax_path is not None:
-                    raise ValueError("Backup bundle TAR archive has stacked PAX metadata.")
-                metadata_total += member_size
-                if metadata_total > MAX_ARCHIVE_METADATA_BYTES:
-                    raise ValueError("Backup bundle TAR metadata exceeds its byte limit.")
-                pending_pax_path = cls._parse_pax_path(
-                    tar_bytes[member_data_start:member_data_end]
-                )
-                cursor = next_cursor
-                continue
-
-            name_bytes = header[0:100].split(b"\0", 1)[0]
-            prefix_bytes = header[345:500].split(b"\0", 1)[0]
-            try:
-                name = name_bytes.decode("utf-8")
-                prefix = prefix_bytes.decode("utf-8")
-            except UnicodeDecodeError as exc:
-                raise ValueError("Backup bundle TAR member name is not valid UTF-8.") from exc
-            archive_path = pending_pax_path or (f"{prefix}/{name}" if prefix else name)
-            paths.append(cls._normalize_archive_member_path(archive_path))
-            pending_pax_path = None
-            cursor = next_cursor
-        raise ValueError("Backup bundle TAR archive is missing its trailer.")
+        return backup_tar.preflight(
+            tar_bytes, normalize_path=cls._normalize_archive_member_path,
+            member_count_limit=MAX_ARCHIVE_MEMBER_COUNT, metadata_limit=MAX_ARCHIVE_METADATA_BYTES,
+            member_limit=MAX_ARCHIVE_MEMBER_BYTES if member_limit is None else member_limit,
+            expanded_limit=MAX_ARCHIVE_EXPANDED_BYTES if expanded_limit is None else expanded_limit,
+            allow_large_pax=allow_large_pax,
+        )
 
     @classmethod
     def _validate_zip_members(cls, members: list[zipfile.ZipInfo]) -> None:
@@ -6666,8 +6576,8 @@ class SystemBackupService:
         entries: list[dict[str, str]],
         *,
         archive_size: int,
-        member_limit: int = MAX_ARCHIVE_MEMBER_BYTES,
-        expanded_limit: int = MAX_ARCHIVE_EXPANDED_BYTES,
+        member_limit: int | None = MAX_ARCHIVE_MEMBER_BYTES,
+        expanded_limit: int | None = MAX_ARCHIVE_EXPANDED_BYTES,
     ) -> None:
         return backup_7z._validate_7z_listed_entries(
             _SYSTEM_BACKUP_MODULE,
@@ -7086,7 +6996,7 @@ class SystemBackupService:
 
         total = 0
         try:
-            with archive_path.open("rb", buffering=0) as source, output_path.open("xb") as output:
+            with archive_path.open("rb") as source, output_path.open("xb") as output:
                 if packaging == "tar.gz":
                     decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
                     reached_eof = False
@@ -7151,7 +7061,7 @@ class SystemBackupService:
         *,
         cwd: Path | None = None,
         passphrase: str | None = None,
-        timeout_seconds: float | None = None,
+        timeout_seconds: float,
     ) -> subprocess.CompletedProcess[str]:
         return backup_7z._run_7z_command(
             _SYSTEM_BACKUP_MODULE,

@@ -27,6 +27,14 @@ The checked artifact supports these offline actions:
 - turn on heat-map mode and scrub the preloaded timeline;
 - open the read-only Storage Fabric summary that explains why live refresh is unavailable.
 
+The checked-in artifact does not have **Open full page** yet; it arrives with
+the next release's demo rebuild. That build adds a Connections summary link to
+the full Storage Fabric page with Storage Lanes, Impact Map, Physical Trace,
+Disk Path and Topology. The page shows which controller reaches each bay and
+whether that member is active or passive. Expanders, SES enclosures, cables and
+PHYs read as not read. It cannot refresh, read SMART from a host, or rename
+equipment.
+
 The artifact makes no API request. Refresh, setup, export, disk-sync, mapping, locator, and LED controls are absent, disabled, or hidden. Browser tests fail if an offline interaction contacts another origin or exposes an actionable live-only control.
 
 ## Deliberate omissions
@@ -38,6 +46,8 @@ A successful demo check proves only that the checked public fixture renders and 
 ## Fixture strategy
 
 `tests/fixtures/public_demo/public_demo.json` is the only data input. The next stable build includes a system selector for TrueNAS CORE, TrueNAS SCALE and QuantaStor HA. Each system has its own enclosure layouts, saved views, SMART details and sample history. The two HA head selections show the same shared disks, not two independent sets.
+
+The CORE top-loader also opens the full Storage Fabric page. It shows the two controller path groups and the active and passive members of the saved bays. Expanders, SES enclosures, cable routes and PHYs were not captured, so the page reports them as not read and draws no hop or cable between a controller and a bay. Other enclosures and systems do not get this page.
 
 The project owner chose to mirror a real deployment's hardware: chassis geometry, drive models, capacities, vdev layout and known path wiring. Every identifier, name, serial, address and telemetry value is synthetic. The 6048R and 2028R profiles stand in for the unconfirmed SCALE and QuantaStor chassis faces; the fixture omits unverified pool memberships and cable routes.
 

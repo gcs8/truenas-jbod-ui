@@ -2639,6 +2639,12 @@
       return;
     }
     sasFabricPanel.classList.toggle("hidden", !state.sasFabric.open);
+    const demoPage = state.snapshotMode && document.getElementById("demo-open-fabric");
+    if (demoPage) {
+      const map = bootstrap.preloadedSasFabric;
+      demoPage.classList.toggle("hidden", !map || state.selectedSystemId !== map.system_id
+        || state.selectedEnclosureId !== map.selected_enclosure_id || Boolean(state.selectedStorageViewRuntimeId));
+    }
     if (sasFabricToggleButton) {
       sasFabricToggleButton.classList.toggle("active", state.sasFabric.open);
       sasFabricToggleButton.setAttribute("aria-expanded", state.sasFabric.open ? "true" : "false");

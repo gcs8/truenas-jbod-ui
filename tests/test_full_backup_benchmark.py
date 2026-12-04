@@ -244,7 +244,7 @@ raise SystemExit(b.main())
         codec = SystemBackupServiceTests("test_fake_7z_archive_does_not_store_cleartext_passphrase")
         # Real generator and exporter, only ceiling scaled and test codec used.
         # No compression timings or multi-GiB allocation.
-        with patch.object(sb, "MAX_FILE_BACKED_ARCHIVE_MEMBER_BYTES", 2 * self.b.MIB):
+        with patch.object(self.b, "MAX_TARGET_BYTES", 2 * self.b.MIB):
             target = self.b.MIB
             for offset in (1, 4095, 4096, self.b.MIB):
                 with self.subTest(offset=offset), patch.object(sqlite3, "connect", side_effect=AssertionError("allocated before rejection")):
@@ -261,31 +261,30 @@ raise SystemExit(b.main())
 
     def test_production_maximum_metadata_and_preallocation(self):
         from history_service import system_backup as sb
-        maximum = sb.MAX_FILE_BACKED_ARCHIVE_MEMBER_BYTES - self.b.MIB
+        maximum = self.b.MAX_TARGET_BYTES - self.b.MIB
         self.assertEqual(self.b.fixture_limits()["maximum_target_bytes"], maximum)
         for offset in (1, 4095, 4096, self.b.MIB):
             with self.subTest(offset=offset), patch.object(sqlite3, "connect", side_effect=AssertionError("large allocation")):
                 with self.assertRaises(ValueError):
                     self.b.generate_fixture(self.root / "large.db", maximum + offset)
-        for size in (maximum, sb.MAX_FILE_BACKED_ARCHIVE_MEMBER_BYTES):
+        for size in (maximum, self.b.MAX_TARGET_BYTES):
             sb.SystemBackupService._validate_7z_listed_entries(
                 [{"Path": "history/history.db", "Size": str(size), "Packed Size": str(size)}],
-                archive_size=size, member_limit=sb.MAX_FILE_BACKED_ARCHIVE_MEMBER_BYTES,
-                expanded_limit=sb.MAX_FILE_BACKED_ARCHIVE_EXPANDED_BYTES)
-        size = sb.MAX_FILE_BACKED_ARCHIVE_MEMBER_BYTES + 4096
+                archive_size=size, member_limit=self.b.MAX_TARGET_BYTES,
+                expanded_limit=self.b.MAX_TARGET_BYTES)
+        size = self.b.MAX_TARGET_BYTES + 4096
         with self.assertRaises(ValueError):
             sb.SystemBackupService._validate_7z_listed_entries(
                 [{"Path": "history/history.db", "Size": str(size), "Packed Size": str(size)}],
-                archive_size=size, member_limit=sb.MAX_FILE_BACKED_ARCHIVE_MEMBER_BYTES,
-                expanded_limit=sb.MAX_FILE_BACKED_ARCHIVE_EXPANDED_BYTES)
+                archive_size=size, member_limit=self.b.MAX_TARGET_BYTES,
+                expanded_limit=self.b.MAX_TARGET_BYTES)
 
     def test_row_ceiling_and_page_ceiling_clean_failed_fixture(self):
         with patch.object(self.b, "MAX_FIXTURE_ROWS", 65, create=True):
             with self.assertRaisesRegex(ValueError, "row"):
                 self.b.generate_fixture(self.root / "rows.db", self.b.MIB)
         self.assertFalse((self.root / "rows.db").exists())
-        from history_service import system_backup as sb
-        with patch.object(sb, "MAX_FILE_BACKED_ARCHIVE_MEMBER_BYTES", self.b.MIB), patch.object(self.b, "OVERSHOOT_RESERVE_BYTES", 0, create=True):
+        with patch.object(self.b, "MAX_TARGET_BYTES", self.b.MIB), patch.object(self.b, "OVERSHOOT_RESERVE_BYTES", 0, create=True):
             with self.assertRaises((ValueError, sqlite3.DatabaseError)):
                 self.b.generate_fixture(self.root / "pages.db", self.b.MIB)
         self.assertFalse((self.root / "pages.db").exists())
@@ -302,14 +301,13 @@ raise SystemExit(b.main())
                 self.assertEqual(error.exception.code, 2)
 
     def test_large_cli_maps_near_limit_and_prevalidates_before_codec(self):
-        from history_service import system_backup as sb
         with patch.object(shutil, "which", return_value=None), patch("sys.stdout", new_callable=io.StringIO) as out:
             code = self.b.main(["--size-gib", "4", "--allow-large", "--output-root", str(self.root)])
         self.assertEqual(code, 2)
         report = json.loads(out.getvalue())
-        self.assertEqual(report["target_bytes"], sb.MAX_FILE_BACKED_ARCHIVE_MEMBER_BYTES - self.b.MIB)
+        self.assertEqual(report["target_bytes"], self.b.MAX_TARGET_BYTES - self.b.MIB)
         self.assertEqual(report["state"], "blocked")
-        with patch.object(sb, "MAX_FILE_BACKED_ARCHIVE_MEMBER_BYTES", 2 * self.b.MIB), patch.object(shutil, "which", side_effect=AssertionError("codec lookup before validation")), patch("sys.stderr", new_callable=io.StringIO):
+        with patch.object(self.b, "MAX_TARGET_BYTES", 2 * self.b.MIB), patch.object(shutil, "which", side_effect=AssertionError("codec lookup before validation")), patch("sys.stderr", new_callable=io.StringIO):
             with self.assertRaises(SystemExit) as error:
                 self.b.main(["--size-gib", "2", "--allow-large", "--output-root", str(self.root)])
             self.assertEqual(error.exception.code, 2)
@@ -606,6 +604,8 @@ class BenchmarkSourceProvenanceTests(unittest.TestCase):
     MODULES = (
         "history_service/system_backup.py",
         "history_service/backup_7z.py",
+        "history_service/backup_capacity.py",
+        "history_service/backup_tar.py",
         "history_service/backup_json.py",
         "history_service/backup_archive/stream_envelope.py",
     )
