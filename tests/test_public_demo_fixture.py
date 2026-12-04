@@ -737,7 +737,8 @@ class PublicDemoFixtureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(lane_one), 45)
 
         kinds = {node["kind"] for node in payload["nodes"]}
-        self.assertEqual(kinds, {"host", "controller", "path", "ses-enclosure", "bay"})
+        # Only logical membership was captured; no SES or expander hop is drawn.
+        self.assertEqual(kinds, {"host", "controller", "path", "bay"})
         self.assertEqual(
             sorted(trace["kind"] for trace in payload["traces"] if trace["kind"] != "bay"),
             ["path", "path", "path"],
@@ -758,7 +759,7 @@ class PublicDemoFixtureTests(unittest.IsolatedAsyncioTestCase):
                          {key: seed.label for key, seed in seeds.items()})
         # Expanders, cables and PHYs were never captured: they read as not
         # read, and populated bays without a member stay in the inventory group.
-        self.assertEqual(payload["raw"]["controller_read"], {"counts": {"expanders": "not_read"}})
+        self.assertEqual(payload["raw"]["controller_read"], {"counts": {"expanders": "not_read", "enclosures": "not_read"}})
         # mprutil reports adapter temperature as text such as "43 C"; the
         # topology hover reads only that form.
         self.assertEqual({c["name"]: c["temperature"] for c in payload["controllers"]},
@@ -768,6 +769,10 @@ class PublicDemoFixtureTests(unittest.IsolatedAsyncioTestCase):
         """Only which controller reaches each bay, and in which state, is known."""
         fabric = build_public_demo_sas_fabric()
         self.assertEqual(fabric.expanders, [])
+        # Which SES enclosure or expander each controller reaches was not
+        # captured, so no front or rear hop is attached to any bay.
+        self.assertEqual(fabric.enclosures, [])
+        self.assertFalse({n.kind for n in fabric.nodes} & {"enclosure", "ses-enclosure", "mpr-enclosure", "expander"})
         self.assertEqual({link.kind for link in fabric.links}, {"host-controller", "controller-path", "path-bay"})
         self.assertTrue(all(link.reported_lanes is None for link in fabric.links))
         for controller in fabric.controllers:
@@ -779,6 +784,10 @@ class PublicDemoFixtureTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual({n for n in trace.node_ids if n.startswith("controller:")}, members[trace.slots[0]])
         source = json.loads(PUBLIC_DEMO_FIXTURE_PATH.read_text(encoding="utf-8"))
         source["systems"][0]["enclosures"][0]["storage_fabric"]["wiring"] = {"domains": []}
+        with self.assertRaises(ValidationError):
+            PublicDemoFixture.model_validate(source)
+        source = json.loads(PUBLIC_DEMO_FIXTURE_PATH.read_text(encoding="utf-8"))
+        source["systems"][0]["enclosures"][0]["storage_fabric"]["controllers"][0]["enclosure_label"] = "Demo SES Front"
         with self.assertRaises(ValidationError):
             PublicDemoFixture.model_validate(source)
 

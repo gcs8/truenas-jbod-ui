@@ -199,7 +199,6 @@ class PublicDemoFabricController(FixtureModel):
     device: str = Field(pattern=r"^demo-[a-z0-9]+$", max_length=32)
     firmware: str = Field(pattern=r"^[0-9]{2}(?:\.[0-9]{2}){3}$")
     temperature_c: int = Field(ge=0, le=120)
-    enclosure_label: str = Field(min_length=1, max_length=64)
     paths: list[PublicDemoFabricPath] = Field(min_length=1, max_length=4)
 
     @property
@@ -473,7 +472,6 @@ def build_public_demo_sas_fabric(
         )
     ]
     controllers: list[dict[str, Any]] = []
-    enclosures: list[dict[str, Any]] = []
     paths: list[dict[str, Any]] = []
     traces: list[SasFabricTrace] = []
     links: list[SasFabricLink] = []
@@ -533,28 +531,6 @@ def build_public_demo_sas_fabric(
                 "path_counts": path_counts,
             }
         )
-        enclosure_id = f"ses-enclosure:{controller.id}"
-        nodes.append(
-            SasFabricNode(
-                id=enclosure_id,
-                kind="ses-enclosure",
-                label=controller.enclosure_label,
-                display_label=controller.enclosure_label,
-                status="degraded" if degraded else "online",
-                controller_id=controller_id,
-                related_slots=controller_slots,
-                metrics={"slot_count": len(controller_slots)},
-                evidence=["Owner-approved hardware mirror"],
-            )
-        )
-        enclosures.append(
-            {
-                "id": enclosure_id,
-                "label": controller.enclosure_label,
-                "controller_id": controller_id,
-                "related_slots": controller_slots,
-            }
-        )
         host_link = _demo_fabric_link("host", controller_id, "host-controller", controller_slots)
         links.append(host_link)
         for path in controller.paths:
@@ -580,7 +556,7 @@ def build_public_demo_sas_fabric(
                     label=f"{controller.label} / {path.label}",
                     display_label=f"{controller.label} / {path.label}",
                     kind="path",
-                    node_ids=["host", controller_id, path_id, enclosure_id],
+                    node_ids=["host", controller_id, path_id],
                     link_ids=[host_link.id, path_link.id],
                     slots=path_slots,
                     metrics={"state": path.state, "count": len(path_slots)},
@@ -593,7 +569,7 @@ def build_public_demo_sas_fabric(
                 bay_link = _demo_fabric_link(path_id, bay.id, "path-bay", [slot_number],
                                             state=path.state, slot=slot_number)
                 links.append(bay_link)
-                bay.node_ids.extend([controller_id, path_id, enclosure_id])
+                bay.node_ids.extend([controller_id, path_id])
                 bay.link_ids.extend([host_link.id, path_link.id, bay_link.id])
                 # The fixture validates slot.controllers in this same controller order.
                 members = bay.metrics["path_states"]
@@ -619,17 +595,18 @@ def build_public_demo_sas_fabric(
         traces=traces,
         controllers=controllers,
         expanders=[],
-        enclosures=enclosures,
+        enclosures=[],
         paths=paths,
         warnings=[
             "This offline map mirrors known paths: which controller reaches each bay, and whether that "
-            "member is active or passive. Expanders, cables and PHYs were not captured. Controller "
+            "member is active or passive. Expanders, SES enclosures, cables and PHYs were not captured. Controller "
             "names, addresses and readings are synthetic.",
         ],
-        # Expanders, cables and PHYs were never captured, so they read as not
-        # read rather than as an empty or invented chain.
+        # Only logical membership was captured. Which SES enclosure or expander
+        # each controller reaches, and the cables and PHYs between them, read
+        # as not read rather than as an empty or invented chain.
         raw={"fabric_domain": "sas_fabric", "fabric_kind": "core_mpr",
-             "controller_read": {"counts": {"expanders": "not_read"}}},
+             "controller_read": {"counts": {"expanders": "not_read", "enclosures": "not_read"}}},
     )
 
 

@@ -66,7 +66,8 @@ for (const [width, height] of currentSourceDemo ? [[1280, 720], [1920, 1080]] : 
     // Only controller membership was captured: no cable is drawn and the
     // uncaptured expanders read as not read, never as zero.
     await expect(page.locator("#fabric-summary-expanders")).toHaveText("not read");
-    await expect(page.locator("#demo-storage-fabric")).toContainText("Expanders, cables and PHYs were not captured.");
+    await expect(page.locator("#fabric-summary-enclosures")).toHaveText("not read");
+    await expect(page.locator("#demo-storage-fabric")).toContainText("Expanders, SES enclosures, cables and PHYs were not captured.");
     for (const [mode, title, selector] of [
       ["lanes", "Storage Lanes", ".fabric-lane-board"], ["impact", "Impact Map", ".fabric-impact-card"],
       ["trace", "Physical Trace", ".fabric-trace-grid"], ["disk", "Disk Path", ".disk-path-view"],
@@ -76,6 +77,18 @@ for (const [width, height] of currentSourceDemo ? [[1280, 720], [1920, 1080]] : 
       await expect(page.locator("#fabric-map-title")).toHaveText(title);
       await expect(page.locator(`#fabric-map-panel ${selector}`).first()).toBeVisible();
       await expect(page.locator("#fabric-refresh-button")).toBeDisabled();
+      // No mode names an SES or expander hop that was never captured.
+      await expect(page.locator("#fabric-map-panel")).not.toContainText(/Enclosure (Front|Rear)/i);
+      if (mode === "disk") {
+        await page.locator('#fabric-map-panel .disk-path-view [data-fabric-trace="bay:0"]').first().click();
+        const hops = page.locator("#fabric-map-panel .disk-path-card").filter({
+          has: page.locator(".disk-path-kind", { hasText: /^Expander \/ SES$/ }),
+        });
+        await expect(hops).toHaveCount(2);
+        for (const hop of await hops.all()) await expect(hop.locator("strong")).toHaveText("Expander not read");
+        await expect(page.locator("#fabric-map-panel .disk-path-view")).toContainText("Demo HBA 0");
+        await expect(page.locator("#fabric-map-panel .disk-path-view")).toContainText("Demo HBA 1");
+      }
       await expect(page.locator("#fabric-status-text")).toHaveText("This offline copy shows a saved connection map. It cannot refresh.");
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
       if (captureDir) {

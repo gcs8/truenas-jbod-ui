@@ -47,7 +47,8 @@ test("the generated public demo embeds a frozen fabric payload that lights the b
   );
   assert.ok(payload.paths.every((entry) => ["active", "passive"].includes(entry.state)), "no invented failure");
   assert.equal(payload.expanders.length, 0, "no expander or cable is invented");
-  assert.deepEqual(payload.raw.controller_read.counts, { expanders: "not_read" });
+  assert.deepEqual(payload.raw.controller_read.counts, { expanders: "not_read", enclosures: "not_read" });
+  assert.deepEqual(payload.enclosures, [], "no SES or expander hop is invented");
 
   const laneSlots = new Map();
   for (const entry of payload.paths) {
