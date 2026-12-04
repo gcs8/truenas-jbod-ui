@@ -8617,7 +8617,7 @@ class HistoryCollectorTests(unittest.TestCase):
         )
         self.assertEqual(
             collector._fetch_storage_views.await_args.kwargs,  # type: ignore[attr-defined]
-            {"system_id": "archive-core", "force": False},
+            {"system_id": "archive-core", "force": True},
         )
 
     def test_enumerate_scopes_appends_storage_views_after_enclosure_walk(self) -> None:
@@ -8672,7 +8672,7 @@ class HistoryCollectorTests(unittest.TestCase):
         )
         collector._fetch_storage_views.assert_awaited_once_with(  # type: ignore[attr-defined]
             system_id="archive-core",
-            force=False,
+            force=True,
         )
 
     def test_enumerate_scopes_can_use_cached_inventory_for_lazy_fast_passes(self) -> None:
