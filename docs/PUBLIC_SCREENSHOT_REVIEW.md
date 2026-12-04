@@ -2,9 +2,11 @@
 
 The [release recapture](https://github.com/gcs8/truenas-jbod-ui/actions/runs/47433688774) checked out `68b8de64cbfaa7eeb74fae9787bc7ee58be62e0d` and captured each image twice using the pinned Playwright 1.65.1 Linux image, a 1920 × 1080 viewport, and reduced motion. The browser reported Liberation Sans and WenQuanYi Zen Hei Mono. Both PNGs matched their recorded SHA-256 sums, both captures, and the existing documentation and wiki copies.
 
-Source revision: `ba2c9059804948c1aed6b761d2ea4c8aab8a9fc1`
+The [source-rebind recapture](https://github.com/gcs8/truenas-jbod-ui/actions/runs/47444467723) checked out `e7053205e01c6ab8d9165111af264e3bd0b0be34` and reproduced both PNGs twice with the same pinned runtime and fonts. All four checked-in copies match the recapture byte for byte, so the recorded verdict still applies to the same two images.
 
-Source artifact SHA-256: `1e41895895385aed810fc4e87886e24cfbef020573a7ee2fe32454871c1b9128`
+Source revision: `46b9bcc1ebd96687f38b139238814c41b75deadf`
+
+Source artifact SHA-256: `fcd892bc8d794b22a7f9f02dc46cf902afd1c1416c8f409430210568b3daeb9c`
 
 | Image | Dimensions | Bytes | SHA-256 | Pixel review |
 |---|---:|---:|---|---|
