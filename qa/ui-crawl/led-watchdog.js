@@ -112,11 +112,12 @@ async function run(args) {
     });
     return Boolean(holder && holder !== "watchdog" && (holder !== "supervisor" || pidAlive(liveEntry.ownerPid)));
   };
-  const claimClearing = (entry, startedMono, claimBootId, { readStartedMono = null } = {}) => {
-    const nowMono = monoNow();
-    const nowWall = Date.now();
-    const nowIso = new Date(nowWall).toISOString();
-    return ledger.update({ ...targetOf(entry), requestId: entry.requestId }, (liveEntry) => {
+  const claimClearing = (entry, claimBootId, { readStartedMono = null } = {}) => {
+    let claimedStartedMono = null;
+    const updated = ledger.update({ ...targetOf(entry), requestId: entry.requestId }, (liveEntry) => {
+      const nowMono = monoNow();
+      const nowWall = Date.now();
+      const nowIso = new Date(nowWall).toISOString();
       if (otherActorActive(liveEntry, { mono: nowMono, wall: nowWall, currentBootId: claimBootId })) {
         return null;
       }
@@ -129,16 +130,17 @@ async function run(args) {
       ) {
         return null;
       }
+      claimedStartedMono = nowMono;
       return {
         clearingOwner: "watchdog",
         clearingAt: nowIso,
         clearingMono: nowMono,
-        clearingStartedMono: startedMono,
+        clearingStartedMono: nowMono,
         clearingBootId: claimBootId,
         clearingRequestId: liveEntry.requestId,
         watchdogClearingAt: nowIso,
         watchdogClearingMono: nowMono,
-        watchdogClearingStartedMono: startedMono,
+        watchdogClearingStartedMono: nowMono,
         watchdogClearingBootId: claimBootId,
         watchdogClearingRequestId: liveEntry.requestId,
         watchdogClearedAt: null,
@@ -150,13 +152,14 @@ async function run(args) {
         watchdogRecheckedBootId: null,
         watchdogRecheckedRequestId: null,
       };
-    }) > 0;
+    });
+    return updated > 0 ? claimedStartedMono : null;
   };
   const refreshClearing = (entry, startedMono, claimBootId) => {
     try {
-      const nowMono = monoNow();
-      const nowIso = new Date().toISOString();
       ledger.update({ ...targetOf(entry), requestId: entry.requestId }, (liveEntry) => {
+        const nowMono = monoNow();
+        if (nowMono - startedMono >= clearBudgetMs) return null;
         if (
           liveEntry.clearingOwner !== "watchdog" ||
           liveEntry.clearingStartedMono !== startedMono ||
@@ -164,6 +167,7 @@ async function run(args) {
         ) {
           return null;
         }
+        const nowIso = new Date().toISOString();
         return {
           clearingAt: nowIso,
           clearingMono: nowMono,
@@ -177,15 +181,15 @@ async function run(args) {
   };
   const markClearFinished = (entry, startedMono, claimBootId, verified) => {
     try {
-      const nowIso = verified ? new Date().toISOString() : null;
-      const nowMono = verified ? monoNow() : null;
-      const currentBootId = verified ? bootId() : null;
       ledger.update({ ...targetOf(entry), requestId: entry.requestId }, (liveEntry) => {
         const ownsClaim =
           liveEntry.clearingOwner === "watchdog" &&
           liveEntry.clearingStartedMono === startedMono &&
           (liveEntry.clearingBootId ?? null) === claimBootId;
         if (!ownsClaim) return null;
+        const nowIso = verified ? new Date().toISOString() : null;
+        const nowMono = verified ? monoNow() : null;
+        const currentBootId = verified ? bootId() : null;
         return {
           ...EMPTY_CLEARING_CLAIM,
           ...EMPTY_WATCHDOG_CLEARING,
@@ -205,10 +209,10 @@ async function run(args) {
   };
   const markRechecked = (entry) => {
     try {
-      const nowMono = monoNow();
-      const nowWall = Date.now();
       const currentBootId = bootId();
       ledger.update({ ...targetOf(entry), requestId: entry.requestId }, (liveEntry) => {
+        const nowMono = monoNow();
+        const nowWall = Date.now();
         if (otherActorActive(liveEntry, { mono: nowMono, wall: nowWall, currentBootId })) {
           return null;
         }
@@ -227,16 +231,15 @@ async function run(args) {
     // Atomically verify under the ledger lock that this lease request is still
     // armed and unclaimed by the supervisor, claim bounded clearing ownership,
     // refresh while active up to the clear budget, and release in finally.
-    const startedMono = monoNow();
     const claimBootId = bootId();
-    let claimed = false;
+    let startedMono = null;
     try {
-      claimed = claimClearing(entry, startedMono, claimBootId, options);
+      startedMono = claimClearing(entry, claimBootId, options);
     } catch (error) {
       receipt.problems.push(`claim: ${String(error && error.message ? error.message : error).slice(0, 120)}`);
       return null;
     }
-    if (!claimed) return null;
+    if (!Number.isFinite(startedMono)) return null;
     let active = true;
     const refreshMs = Math.max(50, Math.min(args.pollMs, 1000));
     const refreshTimer = setInterval(() => {
