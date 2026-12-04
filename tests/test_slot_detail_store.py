@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 import tempfile
 import threading
 import unittest
@@ -435,6 +437,173 @@ class SlotDetailStorePruneTests(unittest.TestCase):
             self.assertEqual([entry.system_id for entry in remaining.values()], ["new-id"])
             self.assertEqual(len(captured.records), 1)
             self.assertIn("Pruned 2 stale slot-detail cache rows", captured.records[0].getMessage())
+
+
+class SlotDetailStoreCacheAndCompactJsonTests(unittest.TestCase):
+    @staticmethod
+    def _entry(slot: int = 0, **updates) -> SlotDetailCacheEntry:
+        fields = dict(
+            system_id="system-a",
+            enclosure_id="enc-1",
+            slot=slot,
+            identifiers=[f"disk-{slot}"],
+            slot_fields={"model": f"model-{slot}", "serial": f"SN-{slot:04d}"},
+            smart_fields={"available": True, "temperature": 31 + slot, "power_on_hours": 1000 + slot},
+            smart_updated_at="2026-01-01T00:00:00+00:00",
+            collection_binding="synthetic-binding",
+            updated_at="2026-01-01T00:00:00+00:00",
+        )
+        fields.update(updates)
+        return SlotDetailCacheEntry.model_validate(fields)
+
+    def test_stat_cache_hits_avoid_reparsing_and_revalidating_unchanged_file(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "slot_detail_cache.json"
+            store = SlotDetailStore(str(path))
+            entries = [self._entry(slot=index) for index in range(12)]
+            store.save_entries(entries)
+
+            # Writing populated the stat cache, so subsequent reads hit memory
+            # without reopening/parsing the file or re-running Pydantic validation.
+            with (
+                patch("app.services.slot_detail_store.json.load", wraps=json.load) as json_load,
+                patch.object(
+                    SlotDetailCacheEntry,
+                    "model_validate",
+                    wraps=SlotDetailCacheEntry.model_validate,
+                ) as validate,
+            ):
+                first = store.load_all()
+                second = store.load_all()
+
+            self.assertEqual(len(first), 12)
+            self.assertEqual(first, second)
+            self.assertEqual(json_load.call_count, 0)
+            self.assertEqual(validate.call_count, 0)
+
+            # A fresh store parses once, then serves subsequent reads from cache.
+            cold_store = SlotDetailStore(str(path))
+            with (
+                patch("app.services.slot_detail_store.json.load", wraps=json.load) as json_load,
+                patch.object(
+                    SlotDetailCacheEntry,
+                    "model_validate",
+                    wraps=SlotDetailCacheEntry.model_validate,
+                ) as validate,
+            ):
+                loaded_once = cold_store.load_all()
+                loaded_twice = cold_store.load_all()
+
+            self.assertEqual(len(loaded_once), 12)
+            self.assertEqual(loaded_once, loaded_twice)
+            self.assertEqual(json_load.call_count, 1)
+            self.assertEqual(validate.call_count, 12)
+
+            # Batch flush with expected_entries avoids re-dumping unchanged slots.
+            baseline = cold_store.load_all()
+            updated = self._entry(slot=0, smart_fields={"available": True, "temperature": 42})
+            with patch.object(SlotDetailStore, "_dump_entry", wraps=SlotDetailStore._dump_entry) as dump:
+                cold_store.save_entries([updated], expected_entries=baseline)
+            # Only the 12 entries dumped at most once each for first write (not 4x per entry),
+            # and a second 1-slot update dumps ONLY the 1 changed entry!
+            self.assertLessEqual(dump.call_count, 13)
+
+            baseline2 = cold_store.load_all()
+            updated2 = self._entry(slot=0, smart_fields={"available": True, "temperature": 43})
+            with patch.object(SlotDetailStore, "_dump_entry", wraps=SlotDetailStore._dump_entry) as dump2:
+                cold_store.save_entries([updated2], expected_entries=baseline2)
+            self.assertEqual(dump2.call_count, 1)
+
+    def test_stat_cache_invalidates_on_external_edit_inode_change_mtime_change_and_removal(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "slot_detail_cache.json"
+            store = SlotDetailStore(str(path))
+            initial = self._entry(slot=0, smart_fields={"available": True, "temperature": 30})
+            store.save_entries([initial])
+            self.assertEqual(store.load_all()["system-a:enc-1:0"].smart_fields["temperature"], 30)
+
+            # 1. External edit with different content and size.
+            external_payload = {
+                "version": 1,
+                "updated_at": "2026-01-02T00:00:00+00:00",
+                "slot_details": {
+                    "system-a:enc-1:0": self._entry(
+                        slot=0,
+                        smart_fields={"available": True, "temperature": 35, "note": "external-edit"},
+                    ).model_dump(mode="json")
+                },
+            }
+            path.write_text(json.dumps(external_payload), encoding="utf-8")
+            self.assertEqual(store.load_all()["system-a:enc-1:0"].smart_fields["temperature"], 35)
+
+            # 2. Atomic replace (new inode, same byte length).
+            replacement_payload = {
+                "version": 1,
+                "updated_at": "2026-01-02T00:00:00+00:00",
+                "slot_details": {
+                    "system-a:enc-1:0": self._entry(
+                        slot=0,
+                        smart_fields={"available": True, "temperature": 39, "note": "external-edit"},
+                    ).model_dump(mode="json")
+                },
+            }
+            staging = Path(temp_dir) / "replacement.json"
+            staging.write_text(json.dumps(replacement_payload), encoding="utf-8")
+            self.assertEqual(staging.stat().st_size, path.stat().st_size)
+            staging.replace(path)
+            self.assertEqual(store.load_all()["system-a:enc-1:0"].smart_fields["temperature"], 39)
+
+            # 3. mtime_ns change triggers a re-read from disk.
+            before_stat = path.stat()
+            os.utime(path, ns=(before_stat.st_atime_ns, before_stat.st_mtime_ns + 1_000_000))
+            with patch("app.services.slot_detail_store.json.load", wraps=json.load) as json_load:
+                reloaded = store.load_all()
+            self.assertEqual(json_load.call_count, 1)
+            self.assertEqual(reloaded["system-a:enc-1:0"].smart_fields["temperature"], 39)
+
+            # 4. External file removal clears the cached view.
+            path.unlink()
+            self.assertEqual(store.load_all(), {})
+
+    def test_compact_json_serialization_preserves_schema_permissions_and_round_trip(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "slot_detail_cache.json"
+            entries = [self._entry(slot=index) for index in range(10)]
+            legacy_payload = {
+                "version": 1,
+                "updated_at": "2026-01-01T00:00:00+00:00",
+                "slot_details": {
+                    f"system-a:enc-1:{entry.slot}": entry.model_dump(mode="json")
+                    for entry in entries
+                },
+            }
+            pretty_text = json.dumps(legacy_payload, indent=2, sort_keys=True)
+            path.write_text(pretty_text, encoding="utf-8")
+            if os.name != "nt":
+                os.chmod(path, 0o640)
+
+            store = SlotDetailStore(str(path))
+            # Reads legacy indented format identically.
+            loaded_legacy = store.load_all()
+            self.assertEqual(len(loaded_legacy), 10)
+
+            # Rewriting produces compact deterministic JSON and preserves mode + schema.
+            updated = self._entry(slot=0, smart_fields={"available": True, "temperature": 44})
+            store.save_entries([updated])
+            raw_text = path.read_text(encoding="utf-8")
+            self.assertNotIn("\n", raw_text)
+            self.assertLess(len(raw_text), len(pretty_text))
+            parsed = json.loads(raw_text)
+            self.assertEqual(parsed["version"], 1)
+            self.assertIn("updated_at", parsed)
+            self.assertEqual(len(parsed["slot_details"]), 10)
+            self.assertEqual(raw_text, json.dumps(parsed, sort_keys=True, separators=(",", ":")))
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o640)
+
+            reloaded = SlotDetailStore(str(path)).load_all()
+            self.assertEqual(reloaded["system-a:enc-1:0"], updated)
+            self.assertEqual(len(reloaded), 10)
 
 
 if __name__ == "__main__":
