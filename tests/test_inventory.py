@@ -24473,3 +24473,166 @@ class InventorySourceCollectionModuleTests(unittest.IsolatedAsyncioTestCase):
         documented = set(re.findall(r"``([A-Za-z_][A-Za-z0-9_]*)``", mixin.__doc__))
         documented -= {"InventoryService", "_reset_smp_counter_plan"}
         self.assertEqual(documented, (read | literal) - defined)
+
+
+class SasFabricSnapshotCacheTests(unittest.IsolatedAsyncioTestCase):
+    def _make_service(self, temp_dir: str):
+        from app.models.domain import SasFabricAlias
+        from app.services.sas_fabric_alias_store import SasFabricAliasStore
+
+        settings = Settings()
+        system = SystemConfig(id="synthetic-fabric-cache", truenas=TrueNASConfig(platform="core"))
+        service = build_inventory_service(settings, system, AsyncMock(), AsyncMock(), temp_dir)
+        alias_path = Path(temp_dir) / "sas_fabric_aliases.json"
+        service.sas_fabric_alias_store = SasFabricAliasStore(alias_path)
+        self._alias_store_cls = SasFabricAliasStore
+        self._alias_cls = SasFabricAlias
+        snapshot = InventorySnapshot(
+            slots=[],
+            refresh_interval_seconds=30,
+            selected_system_id=system.id,
+            selected_system_platform="core",
+            selected_enclosure_id="enc-a",
+            enclosures=[EnclosureOption(id="enc-a", label="Shelf A")],
+        )
+        bundle = InventorySourceBundle(
+            raw_data=TrueNASRawData(
+                enclosures=[],
+                disks=[],
+                pools=[],
+                disk_temperatures={},
+                smart_test_results=[],
+            ),
+            ssh_outputs={},
+            ssh_collected=False,
+            warnings=[],
+            sources={},
+            scale_ses_data=ParsedSSHData(),
+            quantastor_ses_data=ParsedSSHData(),
+        )
+        return service, alias_path, snapshot, bundle
+
+    async def test_cache_hit_and_invalidation_on_refresh_and_alias_changes(self) -> None:
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            service, alias_path, snapshot, bundle = self._make_service(temp_dir)
+            snapshot_states = iter(["fresh", "hit", "fresh", "hit", "hit", "hit", "hit", "hit", "hit"])
+            source_states = iter(["fresh", "hit", "hit", "hit", "hit", "hit", "hit", "hit", "hit"])
+            service._get_snapshot_result = AsyncMock(
+                side_effect=lambda **_kw: SimpleNamespace(value=snapshot, cache_state=next(snapshot_states))
+            )
+            service._get_inventory_source_bundle_result = AsyncMock(
+                side_effect=lambda **_kw: SimpleNamespace(value=bundle, cache_state=next(source_states))
+            )
+
+            build_calls = 0
+
+            def fake_build(**kwargs):
+                nonlocal build_calls
+                build_calls += 1
+                alias_labels = [item.label for item in (kwargs.get("aliases") or [])]
+                return SasFabricSnapshot(available=True, warnings=alias_labels)
+
+            with patch("app.services.inventory.build_sas_fabric_snapshot", side_effect=fake_build):
+                first = await service.get_sas_fabric_snapshot(selected_enclosure_id="enc-a")
+                self.assertEqual(build_calls, 1)
+                self.assertEqual((first.snapshot_cache_state, first.source_cache_state), ("fresh", "fresh"))
+
+                # Unchanged generation + unchanged alias store -> cache hit with live cache states.
+                second = await service.get_sas_fabric_snapshot(selected_enclosure_id="enc-a")
+                self.assertEqual(build_calls, 1)
+                self.assertEqual((second.snapshot_cache_state, second.source_cache_state), ("hit", "hit"))
+
+                # force_refresh=True bypasses cache and repopulates for subsequent polls.
+                forced = await service.get_sas_fabric_snapshot(force_refresh=True, selected_enclosure_id="enc-a")
+                self.assertEqual(build_calls, 2)
+                self.assertEqual(forced.snapshot_cache_state, "fresh")
+                after_forced = await service.get_sas_fabric_snapshot(selected_enclosure_id="enc-a")
+                self.assertEqual(build_calls, 2)
+                self.assertEqual(after_forced.snapshot_cache_state, "hit")
+
+                # Inventory cache invalidation forces a rebuild on the next poll.
+                service.invalidate_snapshot_cache(reason="test_refresh")
+                await service.get_sas_fabric_snapshot(selected_enclosure_id="enc-a")
+                self.assertEqual(build_calls, 3)
+
+                # Saving and clearing an alias invalidate the cache.
+                service.save_sas_fabric_alias(
+                    object_id="controller:mpr0",
+                    object_kind="controller",
+                    label="Primary HBA",
+                    selected_enclosure_id="enc-a",
+                )
+                with_alias = await service.get_sas_fabric_snapshot(selected_enclosure_id="enc-a")
+                self.assertEqual(build_calls, 4)
+                self.assertEqual(with_alias.warnings, ["Primary HBA"])
+
+                service.save_sas_fabric_alias(
+                    object_id="controller:mpr0",
+                    object_kind="controller",
+                    label=None,
+                    selected_enclosure_id="enc-a",
+                )
+                cleared = await service.get_sas_fabric_snapshot(selected_enclosure_id="enc-a")
+                self.assertEqual(build_calls, 5)
+                self.assertEqual(cleared.warnings, [])
+
+                # External write to the alias store file also invalidates via file stat.
+                self._alias_store_cls(alias_path).save_alias(
+                    self._alias_cls(
+                        system_id=service.system.id,
+                        object_id="controller:mpr0",
+                        object_kind="controller",
+                        label="External Label",
+                    )
+                )
+                external = await service.get_sas_fabric_snapshot(selected_enclosure_id="enc-a")
+                self.assertEqual(build_calls, 6)
+                self.assertEqual(external.warnings, ["External Label"])
+
+    async def test_rebuild_runs_off_event_loop_and_fences_inflight_invalidation(self) -> None:
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            service, _alias_path, snapshot, bundle = self._make_service(temp_dir)
+            service._get_snapshot_result = AsyncMock(
+                return_value=SimpleNamespace(value=snapshot, cache_state="hit")
+            )
+            service._get_inventory_source_bundle_result = AsyncMock(
+                return_value=SimpleNamespace(value=bundle, cache_state="hit")
+            )
+
+            main_tid = threading.get_ident()
+            worker_tids: list[int] = []
+            entered = threading.Event()
+            release = threading.Event()
+
+            def blocking_build(**_kwargs):
+                worker_tids.append(threading.get_ident())
+                if len(worker_tids) == 1:
+                    entered.set()
+                    release.wait(timeout=5.0)
+                return SasFabricSnapshot(available=True, warnings=[f"build-{len(worker_tids)}"])
+
+            with patch("app.services.inventory.build_sas_fabric_snapshot", side_effect=blocking_build):
+                task = asyncio.create_task(service.get_sas_fabric_snapshot(selected_enclosure_id="enc-a"))
+                # Yield on the event loop while the worker thread is blocked to prove non-blocking offload.
+                ticks = 0
+                while not entered.is_set() and ticks < 200:
+                    ticks += 1
+                    await asyncio.sleep(0.005)
+                self.assertTrue(entered.is_set(), "build worker started off-loop")
+                self.assertNotEqual(worker_tids[0], main_tid)
+
+                # Invalidate while build #1 is still in flight; it must not poison the cache.
+                service.invalidate_snapshot_cache(reason="inflight_refresh")
+                release.set()
+                first = await task
+                self.assertEqual(first.warnings, ["build-1"])
+
+                # Next call must rebuild rather than serving the fenced in-flight result.
+                second = await service.get_sas_fabric_snapshot(selected_enclosure_id="enc-a")
+                self.assertEqual(second.warnings, ["build-2"])
+                self.assertEqual(len(worker_tids), 2)
+                self.assertNotEqual(worker_tids[1], main_tid)
