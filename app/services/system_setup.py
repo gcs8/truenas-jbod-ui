@@ -739,30 +739,52 @@ class SystemSetupService:
                     raise ValueError(SECRET_REUSE_MISMATCH_DETAIL)
 
             if preserving_ssh_secret:
-                saved_authorities = (
-                    ssh_credential_authorities(
-                        platform=existing_system.truenas.platform,
-                        hosts=[
-                            existing_system.ssh.host,
-                            *existing_system.ssh.extra_hosts,
-                            *(node.host for node in existing_system.ssh.ha_nodes),
-                        ],
-                        port=existing_system.ssh.port,
-                        username=existing_system.ssh.user,
-                        strict_host_key_checking=existing_system.ssh.strict_host_key_checking,
-                    )
+                saved_ssh_hosts = (
+                    [
+                        existing_system.ssh.host,
+                        *existing_system.ssh.extra_hosts,
+                        *(node.host for node in existing_system.ssh.ha_nodes),
+                    ]
                     if existing_system is not None
-                    else frozenset()
+                    else []
                 )
-                requested_authorities = ssh_credential_authorities(
-                    platform=payload.platform,
-                    hosts=[ssh_host, *ssh_extra_hosts, *ssh_ha_hosts],
-                    port=payload.ssh_port,
-                    username=ssh_user,
-                    strict_host_key_checking=payload.ssh_strict_host_key_checking,
+                requested_ssh_hosts = [ssh_host, *ssh_extra_hosts, *ssh_ha_hosts]
+                both_ssh_hosts_blank = (
+                    existing_system is not None
+                    and not any(normalize_text(host) for host in saved_ssh_hosts)
+                    and not any(normalize_text(host) for host in requested_ssh_hosts)
                 )
-                if not same_credential_authorities(requested_authorities, saved_authorities):
-                    raise ValueError(SECRET_REUSE_MISMATCH_DETAIL)
+                if both_ssh_hosts_blank:
+                    unchanged_blank_ssh_scope = (
+                        existing_system.truenas.platform.strip().lower() == payload.platform.strip().lower()
+                        and int(existing_system.ssh.port) == int(payload.ssh_port)
+                        and (existing_system.ssh.user or "").strip() == (ssh_user or "").strip()
+                        and bool(existing_system.ssh.strict_host_key_checking)
+                        == bool(payload.ssh_strict_host_key_checking)
+                    )
+                    if not unchanged_blank_ssh_scope:
+                        raise ValueError(SECRET_REUSE_MISMATCH_DETAIL)
+                else:
+                    saved_authorities = (
+                        ssh_credential_authorities(
+                            platform=existing_system.truenas.platform,
+                            hosts=saved_ssh_hosts,
+                            port=existing_system.ssh.port,
+                            username=existing_system.ssh.user,
+                            strict_host_key_checking=existing_system.ssh.strict_host_key_checking,
+                        )
+                        if existing_system is not None
+                        else frozenset()
+                    )
+                    requested_authorities = ssh_credential_authorities(
+                        platform=payload.platform,
+                        hosts=requested_ssh_hosts,
+                        port=payload.ssh_port,
+                        username=ssh_user,
+                        strict_host_key_checking=payload.ssh_strict_host_key_checking,
+                    )
+                    if not same_credential_authorities(requested_authorities, saved_authorities):
+                        raise ValueError(SECRET_REUSE_MISMATCH_DETAIL)
 
             if payload.bmc_password == PRESERVE_SECRET_SENTINEL:
                 saved_authority = (

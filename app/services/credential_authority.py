@@ -76,13 +76,15 @@ def ssh_credential_authorities(
 ) -> frozenset[CredentialAuthority]:
     authorities: set[CredentialAuthority] = set()
     for host in hosts:
+        if not _text(host):
+            continue
         normalized_host = normalize_ssh_host(host)
         endpoint = _endpoint_identity(
             normalized_host if normalized_host is not None else host,
             include_resource=False,
         )
         if endpoint is None:
-            continue
+            return frozenset()
         authorities.add(
             CredentialAuthority(
                 platform=_text(platform).lower(),

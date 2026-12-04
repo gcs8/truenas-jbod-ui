@@ -822,3 +822,137 @@ class BootstrapWriteCapabilityTests(unittest.IsolatedAsyncioTestCase):
                     replace_existing=True,
                 )
             )
+
+    def test_unrecognized_destination_fails_closed_on_ssh_credential_reuse(self):
+        authorities = ssh_credential_authorities(
+            platform="scale",
+            hosts=["nas.example.test", "fe80::1%eth0"],
+            port=22,
+            username="jbodmap",
+            strict_host_key_checking=True,
+        )
+        self.assertEqual(authorities, frozenset())
+
+        setup = SystemSetupService(self.config)
+        setup.save_system(
+            SystemSetupRequest(
+                system_id="scoped-check",
+                label="Scoped Check",
+                platform="scale",
+                truenas_host="https://nas.example.test",
+                api_key="test-key",
+                ssh_enabled=True,
+                ssh_host="nas.example.test",
+                ssh_user="jbodmap",
+                ssh_password="test-pass",
+            )
+        )
+        with self.assertRaisesRegex(ValueError, "cannot be reused"):
+            setup.save_system(
+                SystemSetupRequest(
+                    system_id="scoped-check",
+                    label="Scoped Check",
+                    platform="scale",
+                    truenas_host="https://nas.example.test",
+                    api_key=PRESERVE_SECRET_SENTINEL,
+                    ssh_enabled=True,
+                    ssh_host="nas.example.test",
+                    ha_enabled=True,
+                    ha_nodes=[{"system_id": "scoped-node", "label": "Scoped", "host": "fe80::1%eth0"}],
+                    ssh_user="jbodmap",
+                    ssh_password=PRESERVE_SECRET_SENTINEL,
+                    replace_existing=True,
+                )
+            )
+
+    def test_ssh_probe_preserves_mixed_case_bare_hostname_for_host_key_pins(self):
+        captured: list[str] = []
+
+        class _FakeClient:
+            def load_host_keys(self, _path):
+                return None
+
+            def set_missing_host_key_policy(self, _policy):
+                return None
+
+            def connect(self, **kwargs):
+                captured.append(kwargs["hostname"])
+
+            def close(self):
+                return None
+
+        with patch("app.services.ssh_probe.paramiko.SSHClient", return_value=_FakeClient()):
+            probe = SSHProbe(SSHConfig(enabled=True, host="Nas.Example.Test", port=22, user="jbodmap", password="pw"))
+            probe._client()
+        self.assertEqual(captured, ["Nas.Example.Test"])
+
+    def test_quantastor_ha_without_node_hosts_allows_label_only_save_and_rejects_changes(self):
+        setup = SystemSetupService(self.config)
+        saved, _ = setup.save_system(
+            SystemSetupRequest(
+                system_id="qs-empty-ha",
+                label="QS HA Initial",
+                platform="quantastor",
+                truenas_host="https://qs-vip.example.test:8153",
+                ssh_enabled=True,
+                ssh_host=None,
+                ssh_user="jbodmap",
+                ssh_password="test-pass",
+                ha_enabled=True,
+                ha_nodes=[],
+            )
+        )
+        self.assertEqual(saved.ssh.host, "")
+
+        renamed, replaced = setup.save_system(
+            SystemSetupRequest(
+                system_id="qs-empty-ha",
+                label="QS HA Renamed",
+                platform="quantastor",
+                truenas_host="https://qs-vip.example.test:8153",
+                ssh_enabled=True,
+                ssh_host=None,
+                ssh_user="jbodmap",
+                ssh_password=PRESERVE_SECRET_SENTINEL,
+                ha_enabled=True,
+                ha_nodes=[],
+                replace_existing=True,
+            )
+        )
+        self.assertTrue(replaced)
+        self.assertEqual(renamed.ssh.host, "")
+        self.assertEqual(renamed.ssh.password, "test-pass")
+
+        with self.assertRaisesRegex(ValueError, "cannot be reused"):
+            setup.save_system(
+                SystemSetupRequest(
+                    system_id="qs-empty-ha",
+                    label="QS HA Renamed",
+                    platform="quantastor",
+                    truenas_host="https://qs-vip.example.test:8153",
+                    ssh_enabled=True,
+                    ssh_host=None,
+                    ssh_user="otheruser",
+                    ssh_password=PRESERVE_SECRET_SENTINEL,
+                    ha_enabled=True,
+                    ha_nodes=[],
+                    replace_existing=True,
+                )
+            )
+
+        with self.assertRaisesRegex(ValueError, "cannot be reused"):
+            setup.save_system(
+                SystemSetupRequest(
+                    system_id="qs-empty-ha",
+                    label="QS HA With Node",
+                    platform="quantastor",
+                    truenas_host="https://qs-vip.example.test:8153",
+                    ssh_enabled=True,
+                    ssh_host=None,
+                    ssh_user="jbodmap",
+                    ssh_password=PRESERVE_SECRET_SENTINEL,
+                    ha_enabled=True,
+                    ha_nodes=[{"system_id": "qs-a", "label": "Node A", "host": "qs-node-a.example.test"}],
+                    replace_existing=True,
+                )
+            )

@@ -1203,8 +1203,13 @@ class SSHProbe:
             else:
                 client.set_missing_host_key_policy(paramiko.RejectPolicy())
 
+        connect_host = self.config.host
+        stripped_host = connect_host.strip()
+        if "://" in stripped_host or (stripped_host.startswith("[") and stripped_host.endswith("]")):
+            connect_host = normalize_ssh_host(stripped_host) or connect_host
+
         connect_kwargs = {
-            "hostname": normalize_ssh_host(self.config.host) or self.config.host,
+            "hostname": connect_host,
             "port": self.config.port,
             "username": self.config.user,
             "key_filename": self.config.key_path or None,
