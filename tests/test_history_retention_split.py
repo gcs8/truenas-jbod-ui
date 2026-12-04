@@ -18,6 +18,7 @@ import importlib
 import inspect
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -104,10 +105,14 @@ ROLLUP_CUTOFF = (BASE - timedelta(days=12)).isoformat()
 # sha256 of every SQL text the helpers build and send in _exercise(), joined
 # with NUL, as released before the move.
 RELEASED_SQL_SHA256 = "e04eb97dc4ffae3e5418f3103b68c31765c7749831bc503a4017bae342d9dcfb"
-# The same texts once rollup buckets are named from julianday() (#1320).
-CURRENT_SQL_SHA256 = "900efb193811ec34cd3bc706c65ffb8148b39afc38120252b4b33e40ce5f882a"
+# The same texts once rollup buckets are named from julianday() (#1320) with a
+# normalized UTC instant fallback for restore-admitted offsets (#1698).
+CURRENT_SQL_SHA256 = "850c65f2dbf7fc3791f586f66652d910285f05a1495b2a0bd26ba5ab7d831ec2"
 # (released, current) end of each rollup bucket expression.
 BUCKET_READING = ("+00:00', observed_at)", "+00:00', julianday(observed_at))")
+NORMALIZED_JULIANDAY = re.compile(
+    r"COALESCE\(julianday\(_history_utc_instant\(CAST\(([^)]+) AS BLOB\)\)\), julianday\(\1\)\)"
+)
 
 
 def _store_retention():
@@ -362,11 +367,14 @@ class RetentionSqlTextTests(_StoreCase):
         self.assertEqual(len(texts), 29)
         digest = hashlib.sha256("\0".join(texts).encode("utf-8")).hexdigest()
         self.assertEqual(digest, CURRENT_SQL_SHA256)
-        # The only change since the move: rollup buckets are named from
-        # julianday(), three uses in each of the three roll-up statements
-        # (#1320). Undoing it gives the released text back exactly.
-        self.assertEqual(sum(text.count(BUCKET_READING[1]) for text in texts), 9)
-        released = [text.replace(BUCKET_READING[1], BUCKET_READING[0]) for text in texts]
+        # The only changes since the move: rollup buckets are named from
+        # julianday() (#1320), and every julianday() reading falls back to
+        # _history_utc_instant() for restore-admitted offsets (#1698).
+        # Undoing both gives the released text back exactly.
+        self.assertEqual(sum(len(NORMALIZED_JULIANDAY.findall(text)) for text in texts), 61)
+        unwrapped = [NORMALIZED_JULIANDAY.sub(r"julianday(\1)", text) for text in texts]
+        self.assertEqual(sum(text.count(BUCKET_READING[1]) for text in unwrapped), 9)
+        released = [text.replace(BUCKET_READING[1], BUCKET_READING[0]) for text in unwrapped]
         released_digest = hashlib.sha256("\0".join(released).encode("utf-8")).hexdigest()
         self.assertEqual(released_digest, RELEASED_SQL_SHA256)
 

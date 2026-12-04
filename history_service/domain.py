@@ -77,7 +77,7 @@ def isoformat_utc(value: datetime | None = None) -> str:
 
 def history_utc_instant(value: object) -> datetime | None:
     """Exact UTC instant of an offset-aware history timestamp, if orderable."""
-    if not isinstance(value, str):
+    if not isinstance(value, str) or "\x00" in value:
         return None
     try:
         parsed = datetime.fromisoformat(value)
