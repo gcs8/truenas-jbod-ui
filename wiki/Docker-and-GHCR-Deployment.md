@@ -26,12 +26,12 @@ cd /docker-local/truenas-jbod-ui
 mkdir -p config/ssh data history/backups/long-term logs
 ```
 
-Download the v0.22.2 Compose file:
+Download the v0.24.0 Compose file:
 
 ```bash
 curl -fsSL \
   -o compose.yaml \
-  https://raw.githubusercontent.com/gcs8/truenas-jbod-ui/v0.22.2/docker-compose.yml
+  https://raw.githubusercontent.com/gcs8/truenas-jbod-ui/v0.24.0/docker-compose.yml
 ```
 
 Create a minimal `.env` for one TrueNAS system:
@@ -40,7 +40,7 @@ Create a minimal `.env` for one TrueNAS system:
 umask 077
 cat > .env <<'EOF'
 APP_PORT=8080
-JBOD_UI_IMAGE=ghcr.io/gcs8/truenas-jbod-ui:v0.22.2
+JBOD_UI_IMAGE=ghcr.io/gcs8/truenas-jbod-ui:v0.24.0
 
 TRUENAS_HOST=https://truenas.example.local
 TRUENAS_API_KEY=replace_me
@@ -59,8 +59,9 @@ docker compose pull
 docker compose up -d
 ```
 
-This first-install example pairs the v0.22.2 Compose file and image. Later
-image-only updates preserve the existing compatible Compose file.
+This first-install example pairs the v0.24.0 Compose file and image. Later
+image-only updates preserve the existing compatible Compose file. For immutable
+pins, follow the [source commit and image digest checks](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/AGENT_INSTALL.md#2-check-docker-resolve-the-release-and-prepare-the-files).
 
 Open:
 
@@ -157,9 +158,15 @@ This compatibility path applies only to the top-level single-system process
 variables. It does not externalize saved multi-system or BMC credentials from
 `config/config.yaml`. Keep that file and admin-generated backups protected.
 
-To roll back, stop the stack, omit `docker-compose.secrets.yml`, restore the
-matching direct values in `.env`, confirm `chmod 600 .env`, and recreate the
-same profiles. The base Compose file is unchanged by the overlay.
+To roll back, stop the project with its secrets overlay still selected:
+
+```bash
+COMPOSE_PROFILES='*' docker compose -f compose.yaml -f docker-compose.secrets.yml down
+```
+
+Then omit `docker-compose.secrets.yml`, restore the matching direct values in
+`.env`, confirm `chmod 600 .env`, and recreate your usual services. The base
+Compose file is unchanged by the overlay.
 
 ## What stays on your host
 
@@ -192,13 +199,10 @@ Editing the pin is required when it names an older version or digest. Keep the
 existing Compose files, configuration, authentication, origins, and bind
 addresses. Do not download a replacement Compose file for a normal image update.
 
-Use the same ordered `-f` files and selected profiles for both commands. If you
-use history, for example, run `docker compose --profile history pull` followed
-by `docker compose --profile history up -d`. Alternatively, retain
-`COMPOSE_PROFILES=history` in `.env` so the three commands above include history.
-Include admin only when you intend it to be running; do not use `--profile '*'`
-to restart dormant admin or one-shot backup jobs. Preserve any existing secrets
-or non-root overlay rather than replacing it with the base file.
+Keep the same ordered `-f` files for both commands, including any secrets or
+non-root overlay. Keep the profiles you want in `.env`, for example
+`COMPOSE_PROFILES=history`. Do not list `admin` or the one-shot `backup` worker
+unless you want the next plain `up` to start them.
 
 Check `docker compose ps` and each enabled service's `/healthz` after startup.
 Review release compatibility notes and keep a verified backup before updating.
@@ -225,11 +229,10 @@ part of a routine upgrade.
 Rolling back is the update procedure with the previous pin. Record the tag or
 digest you are on before every update: `docker compose images`.
 
-1. Stop the stack: `docker compose down` with the same ordered `-f` files and
-   profiles you start it with.
+1. Stop the stack: `COMPOSE_PROFILES='*' docker compose down` with the same project name and ordered `-f` files you start it with.
 2. Set `JBOD_UI_IMAGE` in `.env` back to the recorded tag or digest.
 3. `docker compose pull` and `docker compose up -d`, again with the same files
-   and profiles.
+   and your normal `.env` profile selection.
 4. Check `docker compose ps` and each enabled service's `/healthz`.
 
 Keep the Compose files, configuration, origins, and bind addresses you were
@@ -239,7 +242,7 @@ Durable data is not rolled back with the image. Configuration and mappings
 under `./config` and `./data`, and the history database under `./history`, stay
 as the newer version left them; a newer on-disk history schema is not reverted
 by starting an older image. If the older release cannot open the newer
-database, stop the stack and restore the history database from a scheduled
+database, stop the stack as in step 1 and restore the history database from a scheduled
 backup as described in
 [[Backup, Restore, and Debug Bundles|Backup-Restore-and-Debug-Bundles]] before
 starting it again. Ownership and modes applied to bind mounts by a hardening
@@ -261,8 +264,8 @@ the reviewed release/source revision that supplies these safeguards, then keep
 it in every Compose command, for example:
 
 ```bash
-docker compose -f compose.yaml -f docker-compose.nonroot.yml --profile history pull
-docker compose -f compose.yaml -f docker-compose.nonroot.yml --profile history up -d
+docker compose -f compose.yaml -f docker-compose.nonroot.yml pull
+docker compose -f compose.yaml -f docker-compose.nonroot.yml up -d
 ```
 
 Do not remove a currently active hardening or secrets overlay during an update.
@@ -280,7 +283,7 @@ That tracks the newest published stable image.
 If you want slower, more deliberate updates, select a release tag first:
 
 ```dotenv
-JBOD_UI_IMAGE=ghcr.io/gcs8/truenas-jbod-ui:v0.22.2
+JBOD_UI_IMAGE=ghcr.io/gcs8/truenas-jbod-ui:v0.24.0
 ```
 
 Useful tag shapes:
@@ -288,8 +291,8 @@ Useful tag shapes:
 | Tag | Use it when |
 | --- | --- |
 | `latest` | you want the newest stable published image |
-| `v0.22.2` | you want the image currently labeled with that GitHub release |
-| `0.22.2` | you want the same stable release without the `v` prefix |
+| `v0.24.0` | you want the image currently labeled with that GitHub release |
+| `0.24.0` | you want the same stable release without the `v` prefix |
 | `dev` | you want the newest prerelease, such as `v0.24.0-beta.1`, and accept churn |
 
 Every registry tag is a mutable pointer, including `latest`, version tags, and
@@ -343,11 +346,12 @@ not been opened since startup, or since a config change to that system, reads
 ## Optional history sidecar
 
 Turn on history when you want slot-history charts, timeline heat maps, and
-offline snapshots with historical samples:
+offline snapshots with historical samples. Add `history` to `COMPOSE_PROFILES`
+in `.env`, then run:
 
 ```bash
-docker compose --profile history pull
-docker compose --profile history up -d
+docker compose pull
+docker compose up -d
 ```
 
 The main UI stays on `:8080`. The history sidecar listens on
@@ -380,7 +384,7 @@ HISTORY_PUBLIC_ORIGIN=http://your-docker-host:8081
 ```
 
 ```bash
-docker compose --profile history up -d
+docker compose up -d
 ```
 
 Use `HISTORY_REFRESH_TOKEN_FILE` with the secrets overlay instead of an inline
@@ -403,7 +407,7 @@ Prefer fixing the host directory's owner and group deliberately. Before a
 migration, stop history and record the current ownership and modes:
 
 ```bash
-docker compose --profile history stop enclosure-history
+docker compose stop enclosure-history
 stat -c '%U:%G %a %n' history history/history.db 2>/dev/null || true
 ```
 
@@ -421,7 +425,7 @@ the recorded paths and `/healthz`, then set
 read-only failures remain visible instead of triggering another chmod:
 
 ```bash
-docker compose --profile history up -d enclosure-history
+docker compose up -d enclosure-history
 stat -c '%U:%G %a %n' history history/history.db
 curl -fsS http://127.0.0.1:8081/healthz
 ```
@@ -447,8 +451,8 @@ addresses shown in the browser. The example earlier on this page includes all
 required values.
 
 ```bash
-docker compose --profile admin pull
-docker compose --profile admin up -d enclosure-admin
+docker compose pull enclosure-admin
+docker compose up -d enclosure-admin
 ```
 
 Open:
@@ -472,18 +476,18 @@ changing the environment value, recreate the admin container so its process
 environment is updated:
 
 ```bash
-docker compose --profile admin up -d --force-recreate enclosure-admin
+docker compose up -d --force-recreate enclosure-admin
 ```
 
 Use [[Admin UI and System Setup|Admin-UI-and-System-Setup]] for the walkthrough.
 
 ## Start everything
 
-If you want the main UI plus both optional sidecars:
+For the main UI, history and admin, set `COMPOSE_PROFILES=history,admin` in `.env`:
 
 ```bash
-docker compose --profile history --profile admin pull
-docker compose --profile history --profile admin up -d
+docker compose pull
+docker compose up -d
 ```
 
 ## Ports

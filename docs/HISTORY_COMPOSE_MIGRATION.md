@@ -62,13 +62,14 @@ No other environment entry is changed.
 
 For example, the following Bash array describes a synthetic installation whose
 existing files are `compose.yaml` followed by a local `site.yml`. `site.yml` is
-an operator file, not a file to download from this repository. Replace the
-example with your complete existing invocation, then append the migration file:
+an operator file, not a file to download from this repository. This example uses
+`COMPOSE_PROFILES=history,backup` in `.env`. Keep your existing selection and
+file order, then append the migration file:
 
 ```bash
 compose=(docker compose --project-name enclosure-example --env-file .env
   -f compose.yaml -f site.yml
-  -f docker-compose.history-bind.yml --profile history --profile backup)
+  -f docker-compose.history-bind.yml)
 "${compose[@]}" config --quiet
 ```
 

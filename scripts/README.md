@@ -33,7 +33,7 @@ python scripts/prepare_nonroot_bind_mounts.py /srv/enclosure --uid 10001 --gid 1
 exclusively for the whole inventory and change, and refuses to start while it is
 held. Containers started from this release's Compose files hold it for their
 whole life, and one started during `--apply` waits; host jobs take it with
-`flock --shared <deployment>/writer-fence <command>`. Run `docker compose down`
+`flock --shared <deployment>/writer-fence <command>`. Run `COMPOSE_PROFILES='*' docker compose down`
 first. Stop every writer that does not hold the fence (an older Compose file
 without the `./writer-fence` mount, `docker compose run --entrypoint ...`, or an
 unwrapped host job) and keep it stopped until `--apply` finishes. The helper

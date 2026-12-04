@@ -515,7 +515,7 @@ def writer_fence(root: Path) -> Iterator[os.stat_result]:
         except BlockingIOError as exc:
             raise WriterFenceBusy(
                 f"a fenced writer holds {fence_path}; stop the Compose services "
-                "(docker compose down) and any host job holding the fence, then retry"
+                "(COMPOSE_PROFILES='*' docker compose down) and any host job holding the fence, then retry"
             ) from exc
         yield root_metadata
     finally:

@@ -193,7 +193,7 @@ def build_offline_recovery_state(
         "summary": "Admin's auto-stop time has passed.",
         "next_step": (
             "It stops on its own and does not come back by itself. If this page "
-            "stops responding, run `docker compose --profile admin up -d enclosure-admin` "
+            "stops responding, run `docker compose up -d enclosure-admin` "
             "on the Docker host and reload it. This page cannot keep it running."
         ),
     }

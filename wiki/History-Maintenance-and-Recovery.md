@@ -47,7 +47,7 @@ Disk-oriented metrics can already follow a physical disk between locations when 
 
 Segmented recovery can report unexpected files named like `.<hot-name>.segmented-*.sqlite3`, `.rotation-catalog-*.json`, or `.segment-*.sqlite3`. Migration recovery reports every unreferenced `.segment-*.sqlite3` temporary artifact. A matching filename does not prove the migration or rotation process owns the file.
 
-1. Stop or otherwise quiesce the history service and every history writer or maintenance job.
+1. Stop or otherwise quiesce the history service and every history writer or maintenance job. Run `COMPOSE_PROFILES='*' docker compose down` for the deployment and stop any writers outside Compose separately.
 2. Record the exact path and metadata for each reported file.
 3. Inspect the pending activation journal and active `catalog.json`.
 4. Prove that the reported file is not journal-referenced and not catalog-selected.
@@ -171,8 +171,7 @@ From a backup kept on the admin **Backups** page:
 
 From a copy of the folders:
 
-1. Stop the stack with `docker compose down`, using your usual files and
-   profiles.
+1. Stop the stack with `COMPOSE_PROFILES='*' docker compose down`, using your usual Compose files and project name.
 2. Put the copied `history` folder (and `config` and `data`, if you copied
    them) back in place.
 3. Set `JBOD_UI_IMAGE` back, then `pull` and `up -d` as above.
