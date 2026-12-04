@@ -935,6 +935,8 @@ approval, publication, and public readback remain separate gates.
 not show. `docs/PUBLIC_SCREENSHOT_REVIEW.md` is the exact-byte review record
 for the checked-in desktop screenshots.
 
+The separate [setup package format and build](docs/SETUP_PACKAGE.md) describes the offline builder served next to the demo.
+
 ## Live Data Cautions
 
 Live data is evidence, not universal truth.

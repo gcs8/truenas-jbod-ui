@@ -6,7 +6,7 @@ Inspect disks in their physical slots, view storage paths and history, and light
 
 The app runs on a separate Docker host. Nothing is installed on TrueNAS.
 
-[Open the public demo](https://gcs8.github.io/truenas-jbod-ui/)
+[Build a new installation](https://gcs8.github.io/truenas-jbod-ui/setup/) · [Open the public demo](https://gcs8.github.io/truenas-jbod-ui/)
 
 ## Screenshots
 

@@ -314,6 +314,7 @@ SHARDS: dict[str, tuple[str, ...]] = {
         "test_route_contracts",
         "test_ses_discovery_filter",
         "test_settings_reload",
+        "test_setup_builder",
         "test_slot_detail_store",
         "test_smart_grid_io",
         "test_smart_json_shapes",

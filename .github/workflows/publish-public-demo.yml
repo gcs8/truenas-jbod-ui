@@ -18,16 +18,36 @@ concurrency:
 jobs:
   verify:
     name: Verify static public demo
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     outputs:
       artifact_sha256: ${{ steps.identity.outputs.artifact_sha256 }}
+      builder_sha256: ${{ steps.builder.outputs.sha256 }}
       source_sha: ${{ github.sha }}
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
+
+      - &require-main-tip
+        name: Require dispatched SHA at current main tip
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
+          head=$(git rev-parse --verify HEAD)
+          main=$(git rev-parse --verify refs/remotes/origin/main)
+          if [[ "$head" != "$GITHUB_SHA" ]]; then
+            printf '%s\n' 'Checkout does not match the dispatched SHA.' >&2
+            exit 1
+          fi
+          if [[ "$head" != "$main" ]]; then
+            printf '%s\n' 'Pages publication requires the dispatched SHA to be the current main tip.' >&2
+            exit 1
+          fi
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
@@ -42,9 +62,19 @@ jobs:
       - name: Check publishable artifact
         run: python scripts/check_public_demo_artifact.py public-demo
 
+      - name: Stage the demo and build its offline setup companion
+        id: builder
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/pages"
+          cp -a public-demo/. "$RUNNER_TEMP/pages/"
+          python scripts/build_setup_builder.py --output "$RUNNER_TEMP/pages/setup/index.html"
+          digest="$(sha256sum "$RUNNER_TEMP/pages/setup/index.html" | cut -d' ' -f1)"
+          printf 'sha256=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+
       - name: Check README, Wiki, links, examples, and screenshots
         run: |
-          python scripts/check_public_docs.py --check-external --external-timeout-seconds 15 --external-max-attempts 2
+          python scripts/check_public_docs.py --check-external --external-timeout-seconds 15 --external-max-attempts 2 --pages-root "$RUNNER_TEMP/pages"
           python scripts/check_public_screenshots.py
 
       - name: Record source and artifact identities
@@ -96,6 +126,12 @@ jobs:
           python scripts/build_current_source_browser_fixture.py --output "$SLOT_FOCUS_ARTIFACT"
           npx playwright test qa/public-demo.spec.js --retries=0
 
+      - name: Smoke test the exact staged setup page
+        env:
+          SETUP_BUILDER_ARTIFACT: ${{ runner.temp }}/pages/setup/index.html
+          PLAYWRIGHT_BROWSER_CHANNEL: chrome
+        run: npx playwright test qa/setup-builder.spec.js --retries=0
+
       - name: Configure Pages
         if: github.event_name == 'workflow_dispatch'
         uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6
@@ -104,11 +140,11 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5
         with:
-          path: public-demo
+          path: ${{ runner.temp }}/pages
 
   deploy:
     name: Deploy to GitHub Pages
-    if: github.event_name == 'workflow_dispatch'
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
     needs: verify
     outputs:
       page_url: ${{ steps.deployment.outputs.page_url }}
@@ -120,13 +156,24 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
+      # Verification or an environment approval can take time. Check the tip again
+      # without checking out repository code in this write-capable job.
+      - name: Recheck main before deployment
+        run: |
+          set -euo pipefail
+          tip=$(git ls-remote --exit-code "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" refs/heads/main)
+          if [[ "$tip" != "$GITHUB_SHA"$'\trefs/heads/main' ]]; then
+            printf '%s\n' 'Main moved after verification. Dispatch again from the current main tip.' >&2
+            exit 1
+          fi
+
       - name: Deploy static demo
         id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5
 
   readback:
     name: Verify published Pages bytes and browser route
-    if: github.event_name == 'workflow_dispatch'
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
     needs:
       - verify
       - deploy
@@ -137,12 +184,25 @@ jobs:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
+
+      - *require-main-tip
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
+
+      - name: Read back the exact published setup builder
+        env:
+          PAGES_URL: ${{ needs.deploy.outputs.page_url }}
+          EXPECTED_DIGEST: ${{ needs.verify.outputs.builder_sha256 }}
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --retry 5 --retry-all-errors --max-time 30 \
+            "${PAGES_URL%/}/setup/" -o "$RUNNER_TEMP/builder.html"
+          printf '%s  %s\n' "$EXPECTED_DIGEST" "$RUNNER_TEMP/builder.html" | sha256sum -c -
 
       - name: Require exact anonymous Pages bytes
         env:
