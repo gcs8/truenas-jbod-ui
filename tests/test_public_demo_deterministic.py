@@ -54,6 +54,7 @@ EXPECTED_INPUT_PATHS = {
     Path("app/templates/base.html"),
     Path("app/templates/index.html"),
     Path("history_service/operation_bounds.py"),
+    Path("history_service/backup_capacity.py"),
     Path("history_service/scheduled_backup.py"),
     Path("app/static/images/aoc-slg4-2h8m2.jpg"),
     Path("app/static/images/hyper-m2-gen3-card.png"),

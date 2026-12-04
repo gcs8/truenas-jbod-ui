@@ -255,7 +255,7 @@ def _require_timestamp(value: Any, *, label: str) -> datetime:
     return timestamp
 
 
-def validate_segmented_manifest(manifest: dict[str, Any]) -> None:
+def validate_segmented_manifest(manifest: dict[str, Any], *, file_backed: bool = False) -> None:
     generation = manifest.get("generation")
     if not isinstance(generation, dict):
         raise ValueError("Backup bundle generation must be an object.")
@@ -342,7 +342,7 @@ def validate_segmented_manifest(manifest: dict[str, Any]) -> None:
         size_bytes = segment.get("size_bytes")
         if type(size_bytes) is not int or size_bytes < 0:
             raise ValueError("Backup bundle history catalog segment size is invalid.")
-        if size_bytes > MAX_HISTORY_SEGMENT_BYTES:
+        if not file_backed and size_bytes > MAX_HISTORY_SEGMENT_BYTES:
             raise ValueError("Backup bundle history catalog segment size exceeds its byte limit.")
         if file_member.get("size_bytes") != size_bytes:
             raise ValueError("Backup bundle history catalog segment file size does not match.")

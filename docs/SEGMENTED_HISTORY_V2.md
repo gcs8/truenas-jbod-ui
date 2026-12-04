@@ -1062,8 +1062,10 @@ requires `HISTORY_SEGMENT_CATALOG_PATH` on the target. Multi-gigabyte schema 2
 FULL backups use the encrypted `tar.zst` stream format (TJBENC02) by default,
 or encrypted portable 7z when `BACKUP_FULL_ARCHIVE_FORMAT=7z`, and the
 file-backed admin/scheduled paths. The byte-returning compatibility APIs remain capped at 256 MiB; the
-file-backed outer archive cap is 6 GiB, with independent member and expanded
-data caps. Legacy native scheduled AES-256-GCM envelopes remain readable within
+file-backed FULL paths have no fixed ceiling on the hot DB, sealed segments, or archive.
+To set a ceiling, use `BACKUP_MAX_BYTES` (positive bytes; blank by default). It limits
+the packed archive and the sum of its payload sizes separately. Disk space, compression
+ratio, metadata parser limits and manifest integrity checks still apply. Legacy native scheduled AES-256-GCM envelopes remain readable within
 the compatibility byte cap. Locked secret groups require encrypted portable
 7z.
 

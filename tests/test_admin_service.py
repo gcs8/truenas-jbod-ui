@@ -970,6 +970,32 @@ class BackupImportRequestLimitTests(unittest.TestCase):
         self.assertEqual(raised.exception.status_code, 413)
         self.assertEqual(receive_probe.call_count, 2)
 
+    def test_configured_backup_upload_ceiling_refuses_declared_and_streamed_excess(self) -> None:
+        for declared in (None, 6):
+            request, receive = make_streaming_request([b"abc", b"def"], content_length=declared)
+            with (self.subTest(declared=declared), patch.dict(os.environ, {"BACKUP_MAX_BYTES": "5"}),
+                  self.assertRaises(HTTPException) as raised):
+                asyncio.run(stream_limited_request_body_to_file(request))
+            self.assertEqual(raised.exception.status_code, 413)
+            self.assertIn("BACKUP_MAX_BYTES", raised.exception.detail)
+            self.assertEqual(receive.call_count, 0 if declared else 2)
+
+    def test_backup_upload_legacy_limit_uses_prefix_across_chunks(self) -> None:
+        for prefix, allowed in ((b"TJBENC02", True), (b"plainzip", False)):
+            with self.subTest(prefix=prefix), tempfile.TemporaryDirectory() as staging, patch(
+                "history_service.system_backup.MAX_BACKUP_ARCHIVE_BYTES", 8
+            ):
+                request, _ = make_streaming_request([prefix[:3], prefix[3:], b"more"])
+                upload = stream_limited_request_body_to_file(request, workspace_parent=Path(staging))
+                if allowed:
+                    path = asyncio.run(upload)
+                    self.assertEqual(path.read_bytes(), prefix + b"more")
+                else:
+                    with self.assertRaises(HTTPException) as raised:
+                        asyncio.run(upload)
+                    self.assertEqual(raised.exception.status_code, 413)
+                    self.assertEqual(list(Path(staging).iterdir()), [])
+
     def test_file_backed_body_streams_to_private_temporary_file(self) -> None:
         request, receive_probe = make_streaming_request([b"abc", b"def"])
 
