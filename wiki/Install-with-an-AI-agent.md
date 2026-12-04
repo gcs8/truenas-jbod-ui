@@ -253,8 +253,10 @@ upgrades and rollback. Do not infer live hardware compatibility from fixtures.
    Keep `:latest` only with the user's approval for this pull. Preserve Compose
    files, binds, auth, and settings. If the release requires new Compose files,
    fetch their shipped replacements only by that verified commit and review the
-   diff before applying it. Keep only approved components in `.env`, then run
-   step 4, verify the image with `docker compose images`, and record the target
+   diff before applying it. Keep the approved `COMPOSE_PROFILES` for a normal
+   update. If the user wants to disable a running service, stop it by name
+   before removing its profile from `.env`; editing the list does not stop it.
+   Run step 4, verify the image with `docker compose images`, and record the target
    release SHA and any new setup-file SHA in the report.
 3. If verification fails, stop and ask. Roll back only after confirming the
    predecessor can read the current data or the user approves restoring a

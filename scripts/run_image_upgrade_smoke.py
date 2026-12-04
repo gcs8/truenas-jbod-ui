@@ -58,8 +58,8 @@ commands.
   started the admin service takes the literal image-only update, and no admin
   container may exist before or after it. Then a fresh seeded v0.22.2
   deployment starts the admin service with the documented
-  ``docker compose --profile admin up -d enclosure-admin`` and updates with
-  the profiles it uses (``--profile history --profile admin``, ``pull`` then
+  ``docker compose up -d enclosure-admin`` and updates with
+  ``COMPOSE_PROFILES=history,admin`` in its .env (``pull`` then
   ``up -d``). The admin container must be recreated on the candidate image,
   healthy with no restarts, its API must report the same systems and
   config/mapping/history paths, its history view the seeded rows, and
@@ -200,7 +200,7 @@ class Deployment:
         # The ordered `-f` chain an operator uses; empty means Compose's default file.
         self.files = files
         self.image: str | None = None
-        self.runtime_environment: dict[str, str] = {}
+        self.runtime_environment: dict[str, str] = {"COMPOSE_PROFILES": "history"}
         self.environment: dict[str, str] | None = None
 
     def file_args(self) -> list[str]:
@@ -224,7 +224,6 @@ class Deployment:
         env = "\n".join(
             (
                 f"JBOD_UI_IMAGE={self.image}",
-                "COMPOSE_PROFILES=history",
                 f"APP_PORT={UI_PORT}",
                 f"HISTORY_PORT={HISTORY_PORT}",
                 *(f"{name}={value}" for name, value in sorted(self.runtime_environment.items())),
@@ -2117,11 +2116,10 @@ ADMIN_SMOKE_PORT = 18182
 ADMIN_ENVIRONMENT = {"ADMIN_PORT": str(ADMIN_SMOKE_PORT), "ADMIN_BIND_ADDRESS": "127.0.0.1"}
 # wiki/Upgrading.md "Admin UI" and wiki/Docker-and-GHCR-Deployment.md "Optional
 # Admin service": the documented start, plus the --wait pull_and_up also adds.
-ADMIN_START_PULL = ("--profile", "admin", "pull")
-ADMIN_START_UP = ("--profile", "admin", "up", "-d", "--wait", "--wait-timeout", "300", ADMIN_SERVICE)
-# wiki/Upgrading.md "Move to a new release" with the profiles this install
-# uses, spelled as wiki/Docker-and-GHCR-Deployment.md "Start everything" does.
-ADMIN_PROFILES = ("--profile", "history", "--profile", "admin")
+ADMIN_START_PULL = ("pull", "enclosure-admin")
+ADMIN_START_UP = ("up", "-d", "--wait", "--wait-timeout", "300", ADMIN_SERVICE)
+# Final cleanup also covers admin if its synthetic .env was only partly written.
+CLEANUP_PROFILES = ("--profile", "history", "--profile", "admin")
 ADMIN_EXPECTED_PATHS = {
     "config_file": "/app/config/config.yaml",
     "mapping_file": "/app/data/slot_mappings.json",
@@ -2150,7 +2148,7 @@ def check_admin_dormant(deployment: Deployment) -> None:
 def check_admin_runtime(deployment: Deployment, image: str, version: str) -> dict:
     """The admin container runs this image, healthy, never restarted, and reports this version."""
     image_id = run(["docker", "image", "inspect", "--format", "{{.Id}}", image], env=deployment.environment).strip()
-    container = deployment.compose(*ADMIN_PROFILES, "ps", "-q", ADMIN_SERVICE).strip()
+    container = deployment.compose("ps", "-q", ADMIN_SERVICE).strip()
     expect(bool(container) and "\n" not in container, "enclosure-admin must resolve to exactly one container")
     state = json.loads(run(["docker", "inspect", "--format", "{{json .}}", container], env=deployment.environment))
     health = (state["State"].get("Health") or {}).get("Status", "")
@@ -2263,6 +2261,7 @@ def admin_during_upgrade(args: argparse.Namespace) -> str:
     before_ui, before_history, seeded = seed_previous_release(deployment, args)
     before = state_identity(deployment, root)
     try:
+        deployment.set_runtime_environment("COMPOSE_PROFILES", "history,admin")
         deployment.compose(*ADMIN_START_PULL)
         deployment.compose(*ADMIN_START_UP, timeout=420)
         previous_admin = check_admin_runtime(deployment, args.previous_image, args.previous_version)
@@ -2276,8 +2275,7 @@ def admin_during_upgrade(args: argparse.Namespace) -> str:
 
         # Image-only update with the same profiles: change the pin, pull, up -d.
         deployment.set_image(args.candidate_image)
-        deployment.compose(*ADMIN_PROFILES, "pull")
-        deployment.compose(*ADMIN_PROFILES, "up", "-d", "--wait", "--wait-timeout", "300", timeout=420)
+        deployment.pull_and_up()
         upgraded = check_runtime(deployment, args.candidate_image, args.candidate_version, args.candidate_revision)
         admin = check_admin_runtime(deployment, args.candidate_image, args.candidate_version)
         expect(admin["container"] != previous_admin["container"],
@@ -2393,7 +2391,7 @@ def cleanup(root: Path) -> None:
     teardown_ok = True
     if (root / "docker-compose.yml").exists():
         teardown_ok, _ = _cleanup_command(
-            ["docker", "compose", *compose_args(root, record.project), *ADMIN_PROFILES,
+            ["docker", "compose", *compose_args(root, record.project), *CLEANUP_PROFILES,
              "down", "--volumes", "--remove-orphans"],
             cwd=root)
         if not teardown_ok:

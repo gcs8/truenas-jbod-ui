@@ -5,7 +5,7 @@ ConditionPathExists=/opt/truenas-jbod-ui/docker-compose.yml
 [Service]
 Type=oneshot
 WorkingDirectory=/opt/truenas-jbod-ui
-ExecStart=/usr/bin/env docker compose --profile backup run --rm enclosure-backup
+ExecStart=/usr/bin/env docker compose run --rm enclosure-backup
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true

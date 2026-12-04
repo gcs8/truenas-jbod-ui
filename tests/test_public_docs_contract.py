@@ -741,6 +741,14 @@ class OperatorRecipePortabilityTests(unittest.TestCase):
 
 
 class PublicDocsContractTests(unittest.TestCase):
+    def test_operator_guides_use_persistent_compose_profiles(self) -> None:
+        guides = [ROOT / name for name in ("README.md", ".env.example", "CONTRIBUTING.md")]
+        guides.extend((ROOT / "wiki").glob("*.md"))
+        guides.extend((ROOT / "docs").glob("*.md"))  # Archived release evidence remains verbatim.
+        for guide in guides:
+            with self.subTest(guide=guide.name):
+                self.assertNotRegex(guide.read_text(encoding="utf-8"), r"--profile\s+(?:history|admin|backup)\b")
+
     def test_platform_api_first_examples_keep_tls_verification_opt_in(self) -> None:
         for relative_path in (
             "wiki/TrueNAS-CORE-Setup.md",
@@ -869,11 +877,11 @@ class PublicDocsContractTests(unittest.TestCase):
             with self.subTest(marker=marker):
                 self.assertIn(marker, architecture)
         self.assertIn("NFS overlay", architecture)
-        self.assertIn("current-source", normalized_backup)
+        self.assertIn("v0.24.0", normalized_backup)
         self.assertIn("v0.22.2", backup)
         self.assertIn("v0.23.0", backup)
         self.assertIn("image-only update cannot add", normalized_backup)
-        self.assertIn("source checkout's `docker-compose.yml`", normalized_backup)
+        self.assertIn("matching `docker-compose.backup-nfs.yml`", normalized_backup)
         self.assertIn("beginner install's `compose.yaml`", normalized_backup)
 
     def test_readme_is_a_short_human_facing_entry_point(self) -> None:
@@ -915,9 +923,8 @@ class PublicDocsContractTests(unittest.TestCase):
         normalized = " ".join(readme.split())
 
         for required in (
-            "--profile backup-scheduler",
-            "The backup scheduler and Backups page are not in a released deployment yet",
-            "current-source checkout using its matching image and Compose file",
+            "add `backup-scheduler` to `COMPOSE_PROFILES` in `.env`",
+            "The v0.24.0 Compose file and image include the backup scheduler and the admin Backups page",
             "only after you enable those two classes in the backup policy",
             "[Backups page](wiki/Backup-Restore-and-Debug-Bundles.md#editing-from-the-admin-backups-page)",
             "[`docker-compose.backup-nfs.yml`](wiki/Backup-Restore-and-Debug-Bundles.md#nfs-targets)",

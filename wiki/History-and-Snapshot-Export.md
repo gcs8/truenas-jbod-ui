@@ -6,11 +6,11 @@ For a comparison with debug bundles, full backups, and the public demo, see [[De
 
 ## Start the history sidecar
 
-Run these commands from the deployment directory that contains `compose.yaml` and `.env`:
+In the deployment directory, add `history` to `COMPOSE_PROFILES` in `.env`. Then run:
 
 ```bash
-docker compose --profile history pull
-docker compose --profile history up -d
+docker compose pull
+docker compose up -d
 ```
 
 The main UI remains on port `8080`. The history collector and API listen on `127.0.0.1:8081` by default.

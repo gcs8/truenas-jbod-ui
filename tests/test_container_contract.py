@@ -377,6 +377,8 @@ class ContainerResourceContractTests(unittest.TestCase):
         self.assertNotIn("owned by `10001:10001`", troubleshooting)
 
     def test_published_install_guides_stay_on_v0222_until_v0230_is_published(self) -> None:
+        # Keep the historical test ID; advance both first-install pins together.
+        release = "v0.24.0"
         for relative_path in (
             "README.md",
             "wiki/Quick-Start.md",
@@ -385,10 +387,10 @@ class ContainerResourceContractTests(unittest.TestCase):
             guide = (REPO_ROOT / relative_path).read_text(encoding="utf-8")
             with self.subTest(guide=relative_path):
                 self.assertIn(
-                    "https://raw.githubusercontent.com/gcs8/truenas-jbod-ui/v0.22.2/docker-compose.yml",
+                    f"https://raw.githubusercontent.com/gcs8/truenas-jbod-ui/{release}/docker-compose.yml",
                     guide,
                 )
-                self.assertIn("ghcr.io/gcs8/truenas-jbod-ui:v0.22.2", guide)
+                self.assertIn(f"JBOD_UI_IMAGE=ghcr.io/gcs8/truenas-jbod-ui:{release}", guide)
                 self.assertNotIn("ghcr.io/gcs8/truenas-jbod-ui:v0.23.0", guide)
 
         deployment_guide = (REPO_ROOT / "wiki/Docker-and-GHCR-Deployment.md").read_text(
@@ -1364,6 +1366,78 @@ class ContainerResourceContractTests(unittest.TestCase):
         self.assertIn("segment directory uses exact mode `0750`", backup_guide)
         self.assertIn("segments and `catalog.json` use exact mode `0640`", backup_guide)
 
+    def _compose_for_service_render(self) -> list[str]:
+        binary = os.environ.get("COMPOSE_BINARY") or shutil.which("docker-compose")
+        if binary:
+            return [binary]
+        if shutil.which("docker"):
+            return ["docker", "compose"]
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            self.fail("CI must render the Compose service sets")
+        self.skipTest("Docker Compose unavailable")
+
+    def test_all_service_shutdown_commands_include_services_started_by_name(self) -> None:
+        # Extract the actual standalone shell commands and inline code spans, not
+        # explanatory prose. Never execute down: render its selected model instead.
+        guides = ("wiki/Quick-Start.md", "wiki/Troubleshooting.md", "wiki/Docker-and-GHCR-Deployment.md",
+                  "wiki/Backup-Restore-and-Debug-Bundles.md", "wiki/History-Maintenance-and-Recovery.md",
+                  "wiki/Upgrading.md", "docs/SEGMENTED_HISTORY_V2.md", "docs/AGENT_INSTALL.md", "scripts/README.md")
+        commands = set()
+        for guide in guides:
+            text = (REPO_ROOT / guide).read_text(encoding="utf-8")
+            snippets = re.findall(r"`([^`\n]+)`", text) + text.splitlines()
+            shutdowns = {s.strip() for s in snippets if re.fullmatch(
+                r"(?:COMPOSE_PROFILES=\S+ )?docker compose (?:[^`]* )?(?:down|stop)(?: [^`]+)?", s.strip())}
+            shutdowns.discard("docker compose stop enclosure-history")  # Deliberate single-service operation.
+            self.assertTrue(shutdowns, guide)
+            commands.update(shutdowns)
+        compose = self._compose_for_service_render()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            shutil.copyfile(REPO_ROOT / "docker-compose.yml", root / "compose.yaml")
+            shutil.copyfile(REPO_ROOT / "docker-compose.secrets.yml", root / "docker-compose.secrets.yml")
+            expected = yaml.safe_load((root / "compose.yaml").read_text())["services"]
+            for command in commands:
+                argv = shlex.split(command)
+                start = argv.index("docker")
+                assignments = dict(token.split("=", 1) for token in argv[:start])
+                for saved in ("", "history"):
+                    with self.subTest(command=command, saved=saved):
+                        (root / ".env").write_text(f"COMPOSE_PROFILES={saved}\n", encoding="utf-8")
+                        self.assertEqual(argv[-1], "down")  # No --volumes or service restriction.
+                        result = subprocess.run(compose + argv[start + 2:-1] + ["config", "--services"], cwd=root, text=True,
+                                                env={"PATH": os.environ["PATH"], "HOME": directory, **assignments},
+                                                capture_output=True, timeout=30, check=True)
+                        self.assertCountEqual(result.stdout.splitlines(), expected)
+
+    def test_env_example_selects_exactly_the_documented_compose_services(self) -> None:
+        from itertools import combinations
+
+        example = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
+        setting = "# COMPOSE_PROFILES=history"
+        self.assertIn(setting, example.splitlines()[:20])
+        profiles = ("history", "admin", "backup", "backup-scheduler")
+        for profile in profiles:
+            self.assertIn(f"#   {profile} ", example)
+        compose = self._compose_for_service_render()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            shutil.copyfile(REPO_ROOT / "docker-compose.yml", root / "compose.yaml")
+            # Verbatim copy, then explicit assignments (including empty), then shell overrides.
+            cases: list[tuple[str, dict[str, str], tuple[str, ...]]] = [(example, {}, ())]
+            for size in range(len(profiles) + 1):
+                for selected in combinations(profiles, size):
+                    cases.append((example.replace(setting, "COMPOSE_PROFILES=" + ",".join(selected)), {}, selected))
+            for saved in ("", "history"):
+                cases.append((example.replace(setting, f"COMPOSE_PROFILES={saved}"), {"COMPOSE_PROFILES": "admin"}, ("admin",)))
+            for contents, shell, selected in cases:
+                with self.subTest(profiles=selected, shell=shell, verbatim=contents == example):
+                    (root / ".env").write_text(contents, encoding="utf-8")
+                    result = subprocess.run(compose + ["config", "--services"], cwd=root, capture_output=True,
+                                            text=True, timeout=30, env={"PATH": os.environ["PATH"], "HOME": directory, **shell})
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertCountEqual(result.stdout.splitlines(), ["enclosure-ui", *(f"enclosure-{p}" for p in selected)])
+
     def test_real_compose_merge_preserves_backup_group_and_runtime_identity(self) -> None:
         # Config rendering is daemon-free. Never load operator .env/config or start services.
         binary = os.environ.get("COMPOSE_BINARY") or shutil.which("docker-compose")
@@ -1537,7 +1611,7 @@ class ContainerResourceContractTests(unittest.TestCase):
     def test_contributor_guide_keeps_source_build_commands(self) -> None:
         guide = (REPO_ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
         self.assertIn("docker-compose.dev.yml", guide)
-        self.assertIn("--profile history", guide)
+        self.assertIn("COMPOSE_PROFILES=history", guide)
         self.assertIn("--build", guide)
 
     def test_admin_launch_guides_explain_default_access_and_advanced_risk(self) -> None:
@@ -1757,7 +1831,7 @@ class ContainerResourceContractTests(unittest.TestCase):
             encoding="utf-8"
         )
 
-        self.assertIn("docker compose --profile backup run --rm enclosure-backup", service)
+        self.assertIn("docker compose run --rm enclosure-backup", service)
         self.assertNotIn("passphrase=", service.lower())
         self.assertNotIn("Environment=SCHEDULED_BACKUP_PASSPHRASE", service)
         self.assertIn("OnCalendar=daily", timer)

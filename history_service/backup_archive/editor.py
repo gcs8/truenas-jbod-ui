@@ -82,7 +82,7 @@ ENDPOINT_FIELDS = (
     "trust_on_first_use", "share", "domain", "export_path", "bucket", "region", "endpoint_url",
 )
 MAX_TARGETS = 32
-RESTART_COMMAND = "docker compose --profile backup-scheduler restart enclosure-backup-scheduler"
+RESTART_COMMAND = "docker compose restart enclosure-backup-scheduler"
 
 
 class PolicyEditError(ValueError):

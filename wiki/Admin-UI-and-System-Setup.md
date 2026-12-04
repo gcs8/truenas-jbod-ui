@@ -23,26 +23,19 @@ runtime service rather than a dev-only helper.
 Use the same folder you created in [[Quick Start|Quick-Start]], where
 `compose.yaml` and `.env` live.
 
-If the main UI is already running and you only want to add the Admin service:
+For occasional setup, start just the named service without changing `.env`:
 
 ```bash
-docker compose --profile admin pull
-docker compose --profile admin up -d enclosure-admin
+docker compose pull enclosure-admin
+docker compose up -d enclosure-admin
 ```
 
-If you want the main UI and Admin service started together:
+To include admin in every startup or update, set `COMPOSE_PROFILES=admin` in
+`.env`. To keep history as well, use `COMPOSE_PROFILES=history,admin`. Then run:
 
 ```bash
-docker compose --profile admin pull
-docker compose --profile admin up -d
-```
-
-If you also want the history sidecar at the same time from the published-image
-path:
-
-```bash
-docker compose --profile admin --profile history pull
-docker compose --profile admin --profile history up -d
+docker compose pull
+docker compose up -d
 ```
 
 Then open:
@@ -94,7 +87,7 @@ The published Compose files explicitly set the Compose default to `3600`. If you
 environment value, recreate the admin container so the process receives it:
 
 ```bash
-docker compose --profile admin up -d --force-recreate enclosure-admin
+docker compose up -d --force-recreate enclosure-admin
 ```
 
 If the Admin service is reachable, the main UI on `:8080` also shows a
