@@ -842,7 +842,7 @@ class ScopeHistoryUnionAllTests(unittest.TestCase):
             self.assertTrue(any("FROM metric_samples" in s and "ROW_NUMBER()" in s for s in fallback_selects))
             self.assertTrue(
                 any(
-                    "FROM metric_rollups" in s and "GROUP BY slot, metric_name" not in s and "ROW_NUMBER()" in s
+                    "metric_rollups" in s and "GROUP BY slot, metric_name" not in s and "ROW_NUMBER()" in s
                     for s in fallback_selects
                 )
             )
@@ -904,8 +904,12 @@ class ScopeHistoryUnionAllTests(unittest.TestCase):
                     any(line == "USE TEMP B-TREE FOR ORDER BY" for line in events_plan),
                     events_plan,
                 )
+                tie_sort_plans = {
+                    "USE TEMP B-TREE FOR LAST TERM OF ORDER BY",
+                    "USE TEMP B-TREE FOR RIGHT PART OF ORDER BY",
+                }
                 self.assertEqual(
-                    sum(line == "USE TEMP B-TREE FOR LAST TERM OF ORDER BY" for line in events_plan),
+                    sum(line in tie_sort_plans for line in events_plan),
                     3,
                     events_plan,
                 )
@@ -933,7 +937,7 @@ class ScopeHistoryUnionAllTests(unittest.TestCase):
                     metrics_plan,
                 )
                 self.assertEqual(
-                    sum(line == "USE TEMP B-TREE FOR LAST TERM OF ORDER BY" for line in metrics_plan),
+                    sum(line in tie_sort_plans for line in metrics_plan),
                     3,
                     metrics_plan,
                 )
@@ -992,23 +996,45 @@ class ScopeHistoryUnionAllTests(unittest.TestCase):
                 )
 
             self.assertEqual(connection_count, 1)
-            self.assertEqual(len([s for s in sparse_selects if "FROM slot_events" in s]), 1)
-            self.assertEqual(len([s for s in sparse_selects if "FROM metric_samples" in s]), 2)
-            sparse_rollup_selects = [
-                sql
-                for sql in sparse_selects
-                if "FROM metric_rollups" in sql and "GROUP BY slot, metric_name" not in sql
-            ]
+            sparse_data_selects = [s for s in sparse_selects if "GROUP BY slot, metric_name" not in s]
+            self.assertEqual(len([s for s in sparse_data_selects if "FROM slot_events" in s]), 1)
+            self.assertEqual(len([s for s in sparse_data_selects if "FROM metric_samples" in s]), 2)
+            sparse_rollup_selects = [sql for sql in sparse_data_selects if "metric_rollups" in sql]
             self.assertEqual(sparse_rollup_selects, [])
-            for sql in sparse_selects:
+            for sql in sparse_data_selects:
                 if "FROM slot_events" in sql or "FROM metric_samples" in sql:
                     self.assertIn("ROW_NUMBER()", sql)
                     self.assertIn("json_each(", sql)
 
-            # Populate rollups for slots 0 and 1 and simulate dense table counts:
+            # Populate rollups for slots 0 and 1 and lower the scope-local density
+            # threshold to exercise the dense UNION ALL path on this small fixture:
             # dense reads must use UNION ALL (without COUNT(*) OVER) and query rollups
             # only for metrics that actually have rollup rows.
             with sqlite3.connect(database_path) as connection:
+                connection.executemany(
+                    """
+                    INSERT INTO slot_events (
+                        observed_at, system_id, enclosure_key, enclosure_id, slot, slot_label,
+                        event_type, current_value, details_json
+                    ) VALUES (?, 'sys-a', 'enc-a', 'enc-a', ?, ?, 'state', 'healthy', '{}')
+                    """,
+                    [
+                        ((now - timedelta(minutes=2)).isoformat(), 0, "00"),
+                        ((now - timedelta(minutes=1)).isoformat(), 1, "01"),
+                    ],
+                )
+                connection.executemany(
+                    """
+                    INSERT INTO metric_samples (
+                        observed_at, system_id, enclosure_key, enclosure_id, slot, slot_label,
+                        metric_name, value_integer
+                    ) VALUES (?, 'sys-a', 'enc-a', 'enc-a', ?, ?, 'temperature_c', 32)
+                    """,
+                    [
+                        ((now - timedelta(minutes=2)).isoformat(), 0, "00"),
+                        ((now - timedelta(minutes=1)).isoformat(), 1, "01"),
+                    ],
+                )
                 connection.executemany(
                     """
                     INSERT INTO metric_rollups (
@@ -1022,12 +1048,15 @@ class ScopeHistoryUnionAllTests(unittest.TestCase):
                         ((now - timedelta(hours=2)).isoformat(), 1, "01", (now - timedelta(hours=1)).isoformat()),
                     ],
                 )
-                connection.execute("UPDATE history_table_counts SET row_count = 50000")
                 connection.commit()
 
             dense_selects: list[str] = []
             connection_count = 0
-            with patch.object(store, "_connect", side_effect=make_traced_connect(dense_selects)):
+            with (
+                patch.object(scope_history_queries, "min_rows_for_union_all", return_value=2),
+                patch("history_service.store.min_rows_for_union_all", return_value=2),
+                patch.object(store, "_connect", side_effect=make_traced_connect(dense_selects)),
+            ):
                 store.list_scope_history(
                     "sys-a",
                     "enc-a",
@@ -1038,13 +1067,10 @@ class ScopeHistoryUnionAllTests(unittest.TestCase):
                 )
 
             self.assertEqual(connection_count, 1)
-            event_selects = [sql for sql in dense_selects if "FROM slot_events" in sql]
-            metric_selects = [sql for sql in dense_selects if "FROM metric_samples" in sql]
-            rollup_selects = [
-                sql
-                for sql in dense_selects
-                if "FROM metric_rollups" in sql and "GROUP BY slot, metric_name" not in sql
-            ]
+            dense_data_selects = [sql for sql in dense_selects if "GROUP BY slot, metric_name" not in sql]
+            event_selects = [sql for sql in dense_data_selects if "FROM slot_events" in sql]
+            metric_selects = [sql for sql in dense_data_selects if "FROM metric_samples" in sql]
+            rollup_selects = [sql for sql in dense_data_selects if "metric_rollups" in sql]
             self.assertEqual(len(event_selects), 1)
             self.assertEqual(len(metric_selects), 2)
             # Only temperature_c has rollup rows (2 passes: 3600s and 86400s); bytes_read has 0.
@@ -1417,6 +1443,132 @@ class ScopeHistoryUnionAllTests(unittest.TestCase):
             self.assertEqual(len(metric_selects), 1)
             self.assertIn("ROW_NUMBER()", event_selects[0])
             self.assertIn("ROW_NUMBER()", metric_selects[0])
+
+    def test_scope_density_probe_ignores_unrelated_enclosure_and_large_rollup_drives_from_quotas(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            database_path = Path(temp_dir) / "history.db"
+            store = HistoryStore(str(database_path))
+            now = datetime.now(timezone.utc).replace(microsecond=0)
+            since = (now - timedelta(hours=24)).isoformat()
+            sparse_slots = list(range(347))
+            with sqlite3.connect(database_path) as connection:
+                # Populate an unrelated enclosure with 24,000 samples while keeping enc-sparse at 1 sample/slot.
+                unrelated_rows = [
+                    (
+                        (now - timedelta(seconds=offset)).isoformat(),
+                        "sys-a",
+                        "enc-dense-other",
+                        "enc-dense-other",
+                        offset % 12,
+                        f"{offset % 12:03d}",
+                        "temperature_c",
+                        35 + (offset % 5),
+                    )
+                    for offset in range(24000)
+                ]
+                sparse_rows = [
+                    (
+                        now.isoformat(),
+                        "sys-a",
+                        "enc-sparse",
+                        "enc-sparse",
+                        slot,
+                        f"{slot:03d}",
+                        "temperature_c",
+                        30 + (slot % 10),
+                    )
+                    for slot in sparse_slots
+                ]
+                connection.executemany(
+                    """
+                    INSERT INTO metric_samples (
+                        observed_at, system_id, enclosure_key, enclosure_id, slot, slot_label,
+                        metric_name, value_integer
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    unrelated_rows + sparse_rows,
+                )
+                # Populate 1,000 hourly rollups on enc-rollup to verify the ROW_NUMBER rollup join drives from quotas.
+                rollup_bucket = (now - timedelta(hours=2)).replace(minute=0, second=0).isoformat()
+                connection.executemany(
+                    """
+                    INSERT INTO metric_rollups (
+                        bucket_start, bucket_seconds, system_id, enclosure_key, enclosure_id,
+                        slot, slot_label, metric_name, sample_count, value_sum, value_min,
+                        value_max, last_value, last_observed_at, disk_identity_key
+                    ) VALUES (?, 3600, 'sys-a', 'enc-rollup', 'enc-rollup', ?, ?, 'temperature_c', 1, 31.0, 31.0, 31.0, 31.0, ?, '')
+                    """,
+                    [(rollup_bucket, slot, f"{slot:04d}", rollup_bucket) for slot in range(1000)],
+                )
+                connection.commit()
+
+            # 1. Unrelated dense enclosure must NOT switch enc-sparse onto UNION ALL.
+            sparse_selects: list[str] = []
+            original_connect = store._connect
+
+            def traced_connect():
+                connection = original_connect()
+                connection.set_trace_callback(
+                    lambda statement: sparse_selects.append(statement)
+                    if statement.lstrip().upper().startswith("SELECT")
+                    else None
+                )
+                return connection
+
+            with patch.object(store, "_connect", side_effect=traced_connect):
+                sparse_payload = store.list_scope_history(
+                    "sys-a",
+                    "enc-sparse",
+                    slots=sparse_slots,
+                    event_limit=1,
+                    metric_limits={"temperature_c": 2},
+                    since=since,
+                )
+            self.assertEqual(len(sparse_payload), 347)
+            self.assertEqual(sparse_payload[0]["metrics"]["temperature_c"][0]["value"], 30)
+            metric_selects = [
+                sql
+                for sql in sparse_selects
+                if "FROM metric_samples" in sql and "GROUP BY slot, metric_name" not in sql
+            ]
+            self.assertEqual(len(metric_selects), 1)
+            self.assertIn("ROW_NUMBER()", metric_selects[0])
+
+            # 2. Large rollup fallback must drive the join from quotas and seek idx_metric_rollups_scope.
+            rollup_sql, rollup_params = scope_history_queries.build_scope_metric_rollups_query(
+                "sys-a",
+                "enc-rollup",
+                quotas=[(slot, 2, None) for slot in range(1000)],
+                metric_name="temperature_c",
+                bucket_seconds=3600,
+                since=since,
+                projection_sql=ROLLUP_TO_SAMPLE_PROJECTION,
+                counter_metrics=ROLLUP_COUNTER_METRICS,
+            )
+            with closing(store._connect()) as connection:
+                plan = [
+                    str(row[3])
+                    for row in connection.execute(f"EXPLAIN QUERY PLAN {rollup_sql}", rollup_params).fetchall()
+                ]
+            self.assertTrue(
+                any("SEARCH metric_rollups USING INDEX idx_metric_rollups_scope" in line for line in plan),
+                plan,
+            )
+            self.assertFalse(
+                any("SCAN metric_rollups" in line for line in plan),
+                plan,
+            )
+            rollup_payload = store.list_scope_history(
+                "sys-a",
+                "enc-rollup",
+                slots=list(range(1000)),
+                event_limit=0,
+                metric_limits={"temperature_c": 2},
+                since=since,
+            )
+            self.assertEqual(len(rollup_payload), 1000)
+            self.assertEqual(rollup_payload[999]["metrics"]["temperature_c"][0]["value"], 31)
+            self.assertEqual(rollup_payload[999]["metrics"]["temperature_c"][0]["rollup_seconds"], 3600)
 
 
 if __name__ == "__main__":
