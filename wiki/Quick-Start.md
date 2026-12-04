@@ -175,6 +175,8 @@ history, mappings, and backups.
 
 ## Next steps
 
+Using an AI agent? [[Start here|Install-with-an-AI-agent]].
+
 - [[TrueNAS CORE Setup|TrueNAS-CORE-Setup]]
 - [[TrueNAS SCALE Setup|TrueNAS-SCALE-Setup]]
 - [[SSH Setup and Sudo|SSH-Setup-and-Sudo]]

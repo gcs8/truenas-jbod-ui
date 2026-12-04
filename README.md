@@ -82,8 +82,8 @@ the controls available in that service. Do not publish the ports directly to
 the Internet. Browser mutations must come from the same origin automatically.
 Built-in authentication and explicit public-origin settings are optional.
 
-For a slower walkthrough with health checks and troubleshooting, use the
-[Quick Start guide](wiki/Quick-Start.md).
+For a walkthrough with health checks, use the [Quick Start guide](wiki/Quick-Start.md).
+[Using an AI agent? Start here](docs/AGENT_INSTALL.md).
 
 ## Update
 

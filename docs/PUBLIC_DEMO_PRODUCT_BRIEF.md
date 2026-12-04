@@ -118,6 +118,8 @@ A pull request and a push to `main` verify bytes but do not publish Pages. A mai
 
 The workflow records `${GITHUB_SHA}` and the checked artifact SHA-256 before upload. After deployment, `scripts/check_public_demo_deployment.py` fetches the anonymous Pages URL with bounded retries and requires an exact byte match. A Chrome check then loads the deployed subpath, reloads it, confirms visible provenance, and rejects failed or cross-origin requests.
 
+`public-demo/llms.txt` is a hand-maintained documentation index at the Pages root, not a demo build input or generated asset. The docs checker validates its links, and the workflow records its separate SHA-256 and reads back its exact anonymous text bytes. Editing the index does not rebuild the demo or invalidate screenshot provenance.
+
 The Wiki has its own manual publication gate. Pages success does not publish Wiki changes, and Wiki success does not publish Pages.
 
 ## Revert and republish

@@ -45,7 +45,7 @@ meaning; the gate never uses `--no-exit-codes` or a severity cutoff.
 
 ## Reviewed findings
 
-`.github/workflow-lint-baseline.json` contains three reviewed findings, not
+`.github/workflow-lint-baseline.json` lists reviewed findings, not
 rule-wide ignores. Each entry requires a reason, native rule, path, one-based
 primary line and column, severity, confidence, and the SHA-256 of the complete
 workflow. Unknown fields, duplicate JSON keys or identities, malformed reports,
@@ -101,8 +101,8 @@ Messages, descriptions, URLs, source snippets and native stderr remain private;
 raw reports are not uploaded. These locations remain available in the failed
 job log after the ephemeral runner is discarded.
 Missing or malformed JSON is never treated as an empty finding set. A clean
-current gate means actionlint has no findings and zizmor has exactly the four
-reviewed findings. It does not mean zizmor itself returned zero findings.
+current gate means actionlint has no findings and zizmor has exactly the
+reviewed baseline findings. It does not mean zizmor itself returned zero findings.
 
 SBOMs, signing, provenance, Scorecard, security policy files, code ownership,
 Compose lint and scheduled issue writers are outside this workflow's scope.

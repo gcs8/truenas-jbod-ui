@@ -29,6 +29,7 @@ ROOT = Path(__file__).resolve().parents[1]
 EXPECTED_WIKI_PAGES = {
     "wiki/Admin-UI-and-System-Setup.md",
     "wiki/Advanced-Configuration.md",
+    "wiki/Install-with-an-AI-agent.md",
     "wiki/Architecture-and-Services.md",
     "wiki/Backup-Restore-and-Debug-Bundles.md",
     "wiki/Demo-and-Offline-Workflows.md",
@@ -943,16 +944,89 @@ class PublicDocsContractTests(unittest.TestCase):
 
         self.assertEqual(actual, EXPECTED_WIKI_PAGES)
         self.assertTrue((ROOT / "README.md").is_file())
-        self.assertEqual(len(actual), 25)
-        self.assertEqual(len(actual) + 1, 26)
+        self.assertEqual(len(actual), 26)
+        self.assertEqual(len(actual) + 1, 27)
         self.assertFalse((ROOT / "wiki/Publishing-the-Wiki.md").exists())
         self.assertTrue((ROOT / "docs/PUBLISHING_THE_WIKI.md").is_file())
+
+    def test_agent_install_discovery_and_wiki_copy(self) -> None:
+        guide = ROOT / "docs/AGENT_INSTALL.md"
+        wiki_page = ROOT / "wiki/Install-with-an-AI-agent.md"
+        self.assertEqual(guide.read_bytes(), wiki_page.read_bytes())
+        for source, link in (
+            ("README.md", "[Using an AI agent? Start here](docs/AGENT_INSTALL.md)."),
+            ("wiki/Quick-Start.md", "Using an AI agent? [[Start here|Install-with-an-AI-agent]]."),
+            ("wiki/_Sidebar.md", "[[Install with an AI agent|Install-with-an-AI-agent]]"),
+        ):
+            with self.subTest(source=source):
+                self.assertIn(link, (ROOT / source).read_text(encoding="utf-8"))
+
+    def test_agent_install_resolves_a_stable_release_before_pinning_its_image(self) -> None:
+        guide = (ROOT / "docs/AGENT_INSTALL.md").read_text(encoding="utf-8")
+        for required in (
+            "gh release view --repo gcs8/truenas-jbod-ui",
+            "gh run list --repo gcs8/truenas-jbod-ui --workflow publish-ghcr.yml",
+            'docker buildx imagetools inspect "ghcr.io/gcs8/truenas-jbod-ui:$release_tag"',
+            'JBOD_UI_IMAGE=ghcr.io/gcs8/truenas-jbod-ui@sha256:<verified-digest>',
+            "docker compose config --images",
+        ):
+            self.assertIn(required, guide)
+        self.assertEqual(guide.count("JBOD_UI_IMAGE=ghcr.io/gcs8/truenas-jbod-ui:latest"), 1)
+        self.assertIn("Always follow the newest release.** Set `JBOD_UI_IMAGE=", guide)
+        self.assertIn("only if the user explicitly chooses it", guide)
+        self.assertIn("even if the image is bad or tampered with", guide)
+        self.assertNotRegex(guide, r"ghcr\.io/gcs8/truenas-jbod-ui:v\d")
+        self.assertNotRegex(guide, r"ghcr\.io/gcs8/truenas-jbod-ui@sha256:[0-9a-f]{64}")
+        self.assertNotRegex(guide, r"raw\.githubusercontent\.com/gcs8/truenas-jbod-ui/(?:main|v\d)/")
+
+    def test_agent_install_fetches_every_setup_file_from_the_verified_commit(self) -> None:
+        guide = (ROOT / "docs/AGENT_INSTALL.md").read_text(encoding="utf-8")
+        repo = "https://raw.githubusercontent.com/gcs8/truenas-jbod-ui/"
+        downloads = re.findall(re.escape(repo) + r'([^"\s]+)', guide)
+        self.assertEqual(downloads, [
+            "$release_revision/docker-compose.yml",
+            "$release_revision/.env.example",
+            "$release_revision/config/config.example.yaml",
+        ])
+        check = "Require a completed, successful run whose `headSha` equals `$release_revision`."
+        self.assertLess(guide.index(check), guide.index(repo))
+        self.assertIn('commits/refs%2Ftags%2F$release_tag', guide)
+        self.assertIn('Its `headBranch` must be `$release_tag`.', guide)
+        self.assertIn("This source check applies even if the user chose `latest`.", guide)
+        self.assertIn("docker-compose.secrets.yml` from `$release_revision`, not a tag.", " ".join(guide.split()))
+        self.assertIn("record the full setup commit SHA", guide)
+        self.assertIn("fetch their shipped replacements only by that verified commit", guide)
+
+    def test_agent_install_accounts_for_shell_precedence_and_inactive_teardown_profiles(self) -> None:
+        guide = (ROOT / "docs/AGENT_INSTALL.md").read_text(encoding="utf-8")
+        normalized = " ".join(guide.split())
+        self.assertIn("An exported `COMPOSE_PROFILES` wins even if `.env` sets it to empty.", normalized)
+        self.assertIn("Unset the shell override before starting the stack.", normalized)
+        for section in ("## 5. Update or roll back", "## 6. Uninstall without losing data"):
+            scope = guide.split(section, 1)[1].split("\n## ", 1)[0]
+            self.assertIn("COMPOSE_PROFILES='*' docker compose down", scope)
+            self.assertIn("COMPOSE_PROFILES='*' docker compose ps --all", scope)
+        self.assertNotIn("COMPOSE_PROFILES='*' docker compose up", guide)
+
+    def test_llms_discovery_lists_the_install_references(self) -> None:
+        llms = (ROOT / "public-demo/llms.txt").read_text(encoding="utf-8")
+        self.assertEqual(llms.splitlines()[0], "# TrueNAS JBOD Enclosure UI")
+        self.assertRegex(llms, r"\n> \S[^\n]*\n")
+        self.assertIn("\n## Installation\n", llms)
+        repo = "https://github.com/gcs8/truenas-jbod-ui"
+        for link in (
+            f"{repo}/blob/main/docs/AGENT_INSTALL.md",
+            f"{repo}/blob/main/wiki/Quick-Start.md",
+            f"{repo}/blob/main/wiki/Advanced-Configuration.md",
+            f"{repo}/issues/501",
+        ):
+            self.assertIn(f"]({link}):", llms)
 
     def test_clean_checkout_docs_checker_passes(self) -> None:
         result = run_checker()
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("26 documents", result.stdout)
+        self.assertIn("27 documents", result.stdout)
         self.assertIn("local links", result.stdout)
         self.assertIn("YAML examples", result.stdout)
         self.assertIn("command paths", result.stdout)
