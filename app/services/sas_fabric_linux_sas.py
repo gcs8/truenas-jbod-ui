@@ -12,6 +12,7 @@ from app.models.domain import (
     SasFabricTrace,
 )
 from app.services.linux_sas_transport import SasTransportData, SasTransportRow, parse_sas_transport
+from app.services.sas_fabric_enclosures import logical_id
 
 EVIDENCE = ["Linux SAS transport sysfs"]
 # Aggregate scalar/link/reference work, including repeated bay ancestry. Check
@@ -411,19 +412,21 @@ class _Projection:
         one the transport places in another enclosure than the bay the
         inventory gives it, identifies neither, though one end is not read.
         Bay numbers are not compared: sysfs numbering need not be the
-        inventory's.
+        inventory's. Only normalized 16-hex enclosure logical IDs are compared
+        across inventory and sysfs.
         """
         def key(value: Any) -> str:
             return str(value or "").strip().lower().removeprefix("0x")
 
-        bays: dict[str, set[tuple[str, Any]]] = defaultdict(set)
+        bays: dict[str, set[tuple[str | None, str, Any]]] = defaultdict(set)
         for slot in getattr(snapshot, "slots", None) or []:
             if key(slot.sas_address):
-                bays[key(slot.sas_address)].add((key(slot.enclosure_id), slot.slot))
+                bays[key(slot.sas_address)].add((logical_id(slot.enclosure_id), key(slot.enclosure_id), slot.slot))
         for record in self.port_census:
             if record["remote_kind"] != "end_device" or not key(record["remote_sas_address"]):
                 continue
-            found, enclosure = bays.get(key(record["remote_sas_address"]), set()), key(record["enclosure_identifier"])
+            found = bays.get(key(record["remote_sas_address"]), set())
+            enclosure = logical_id(record["enclosure_identifier"])
             if len(found) > 1 or (enclosure and any(item[0] and item[0] != enclosure for item in found)):
                 record["remote_address_state"] = "ambiguous"
 
