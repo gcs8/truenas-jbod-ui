@@ -101,6 +101,32 @@ class NonRootMigrationTests(unittest.TestCase):
 
                 self.assertEqual(victim.read_text(encoding="utf-8"), "keep")
 
+    def test_inventory_rejects_directories_at_config_file_paths_and_files_at_config_dir_paths(self) -> None:
+        for name in ("config.yaml", "runtime-overrides.yaml", "profiles.yaml", "storage-ca.pem"):
+            with self.subTest(config_file=name), tempfile.TemporaryDirectory() as temp_dir:
+                root = Path(temp_dir)
+                (root / "config").mkdir(mode=0o700)
+                unexpected_dir = root / "config" / name
+                unexpected_dir.mkdir(mode=0o700)
+                child = unexpected_dir / "nested-secret"
+                child.write_text("keep", encoding="utf-8")
+                child.chmod(0o600)
+
+                with self.assertRaisesRegex(ValueError, "not a regular file"):
+                    MODULE.inventory(root)
+
+                self.assertEqual(stat.S_IMODE(child.stat().st_mode), 0o600)
+
+        for name in ("ssh", "tls"):
+            with self.subTest(config_dir=name), tempfile.TemporaryDirectory() as temp_dir:
+                root = Path(temp_dir)
+                (root / "config").mkdir(mode=0o700)
+                unexpected_file = root / "config" / name
+                unexpected_file.write_text("not-a-dir", encoding="utf-8")
+
+                with self.assertRaisesRegex(ValueError, "not a directory"):
+                    MODULE.inventory(root)
+
     def test_inventory_rejects_tree_beyond_explicit_depth_limit(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)

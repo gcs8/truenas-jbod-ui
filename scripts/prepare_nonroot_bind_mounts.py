@@ -10,6 +10,8 @@ from collections.abc import Iterator
 from pathlib import Path
 
 APP_RECURSIVE_ROOTS = ("data", "history", "logs")
+APP_CONFIG_FILE_PATHS = ("config.yaml", "runtime-overrides.yaml", "profiles.yaml", "storage-ca.pem")
+APP_CONFIG_DIR_PATHS = ("ssh", "tls")
 APP_CONFIG_PATHS = ("config.yaml", "runtime-overrides.yaml", "profiles.yaml", "storage-ca.pem", "ssh", "tls")
 # Keep in sync with the ./writer-fence:/run/writer-fence:ro Compose mounts and
 # app/writer_fence.py (CONTRIBUTING.md "Things that must move together").
@@ -338,7 +340,9 @@ def inventory(root: Path) -> OwnershipEntries:
                         continue
                     candidate_descriptor, candidate_metadata = candidate_bound
                     try:
-                        if stat.S_ISDIR(candidate_metadata.st_mode):
+                        if name in APP_CONFIG_DIR_PATHS:
+                            if not stat.S_ISDIR(candidate_metadata.st_mode):
+                                raise ValueError(f"config directory is not a directory: {candidate}")
                             _append_tree(
                                 entries,
                                 seen,
@@ -347,6 +351,8 @@ def inventory(root: Path) -> OwnershipEntries:
                                 candidate_metadata,
                             )
                         else:
+                            if not stat.S_ISREG(candidate_metadata.st_mode):
+                                raise ValueError(f"config artifact is not a regular file: {candidate}")
                             _append_entry(entries, seen, candidate, candidate_metadata)
                     finally:
                         _close_descriptor(candidate_descriptor)
