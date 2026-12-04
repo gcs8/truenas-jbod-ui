@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from starlette.datastructures import URLPath
 from starlette.requests import Request
 
+from app import __version__
 from app.config import (
     Settings,
     StorageViewBindingConfig,
@@ -198,7 +199,6 @@ class PublicDemoFabricController(FixtureModel):
     device: str = Field(pattern=r"^demo-[a-z0-9]+$", max_length=32)
     firmware: str = Field(pattern=r"^[0-9]{2}(?:\.[0-9]{2}){3}$")
     temperature_c: int = Field(ge=0, le=120)
-    enclosure_label: str = Field(min_length=1, max_length=64)
     paths: list[PublicDemoFabricPath] = Field(min_length=1, max_length=4)
 
     @property
@@ -472,7 +472,6 @@ def build_public_demo_sas_fabric(
         )
     ]
     controllers: list[dict[str, Any]] = []
-    enclosures: list[dict[str, Any]] = []
     paths: list[dict[str, Any]] = []
     traces: list[SasFabricTrace] = []
     links: list[SasFabricLink] = []
@@ -512,7 +511,8 @@ def build_public_demo_sas_fabric(
                 status="degraded" if degraded else "online",
                 related_slots=controller_slots,
                 metrics={
-                    "temperature": controller.temperature_c,
+                    # mprutil reports adapter temperature as text, as here.
+                    "temperature": f"{controller.temperature_c} C",
                     "firmware": controller.firmware,
                     "path_counts": path_counts,
                 },
@@ -526,31 +526,9 @@ def build_public_demo_sas_fabric(
                 "display_label": controller.label,
                 "device": controller.device,
                 "firmware": controller.firmware,
-                "temperature": controller.temperature_c,
+                "temperature": f"{controller.temperature_c} C",
                 "related_slots": controller_slots,
                 "path_counts": path_counts,
-            }
-        )
-        enclosure_id = f"ses-enclosure:{controller.id}"
-        nodes.append(
-            SasFabricNode(
-                id=enclosure_id,
-                kind="ses-enclosure",
-                label=controller.enclosure_label,
-                display_label=controller.enclosure_label,
-                status="degraded" if degraded else "online",
-                controller_id=controller_id,
-                related_slots=controller_slots,
-                metrics={"slot_count": len(controller_slots)},
-                evidence=["Owner-approved hardware mirror"],
-            )
-        )
-        enclosures.append(
-            {
-                "id": enclosure_id,
-                "label": controller.enclosure_label,
-                "controller_id": controller_id,
-                "related_slots": controller_slots,
             }
         )
         host_link = _demo_fabric_link("host", controller_id, "host-controller", controller_slots)
@@ -578,7 +556,7 @@ def build_public_demo_sas_fabric(
                     label=f"{controller.label} / {path.label}",
                     display_label=f"{controller.label} / {path.label}",
                     kind="path",
-                    node_ids=["host", controller_id, path_id, enclosure_id],
+                    node_ids=["host", controller_id, path_id],
                     link_ids=[host_link.id, path_link.id],
                     slots=path_slots,
                     metrics={"state": path.state, "count": len(path_slots)},
@@ -591,7 +569,7 @@ def build_public_demo_sas_fabric(
                 bay_link = _demo_fabric_link(path_id, bay.id, "path-bay", [slot_number],
                                             state=path.state, slot=slot_number)
                 links.append(bay_link)
-                bay.node_ids.extend([controller_id, path_id, enclosure_id])
+                bay.node_ids.extend([controller_id, path_id])
                 bay.link_ids.extend([host_link.id, path_link.id, bay_link.id])
                 # The fixture validates slot.controllers in this same controller order.
                 members = bay.metrics["path_states"]
@@ -599,20 +577,6 @@ def build_public_demo_sas_fabric(
                     "controller": controller.id, "state": path.state,
                     "device_name": _demo_member_device(slot, len(members)),
                 })
-                traces.append(
-                    SasFabricTrace(
-                        id=f"bay:{controller.id}:{slot_number}",
-                        label=f"Bay {slot_number:02d}",
-                        kind="bay",
-                        node_ids=[controller_id, enclosure_id],
-                        slots=[slot_number],
-                        metrics={
-                            "state": path.state,
-                            "occupied": slot.state != SlotState.empty,
-                        },
-                        evidence=["Owner-approved hardware mirror"],
-                    )
-                )
 
     traces.extend(bays.values())
     traces.sort(key=lambda trace: (trace.kind != "path", trace.id))
@@ -631,12 +595,18 @@ def build_public_demo_sas_fabric(
         traces=traces,
         controllers=controllers,
         expanders=[],
-        enclosures=enclosures,
+        enclosures=[],
         paths=paths,
         warnings=[
-            "This offline map mirrors known paths. Controller names, addresses and readings are synthetic.",
+            "This offline map mirrors known paths: which controller reaches each bay, and whether that "
+            "member is active or passive. Expanders, SES enclosures, cables and PHYs were not captured. Controller "
+            "names, addresses and readings are synthetic.",
         ],
-        raw={"fabric_domain": "sas_fabric", "fabric_kind": "core_mpr"},
+        # Only logical membership was captured. Which SES enclosure or expander
+        # each controller reaches, and the cables and PHYs between them, read
+        # as not read rather than as an empty or invented chain.
+        raw={"fabric_domain": "sas_fabric", "fabric_kind": "core_mpr",
+             "controller_read": {"counts": {"expanders": "not_read", "enclosures": "not_read"}}},
     )
 
 
@@ -833,7 +803,71 @@ async def build_public_demo_html(
         identifier_policy_label="Synthetic IDs",
         identifier_policy_note="Disk models and capacities describe hardware. Identifiers and measurements are synthetic.",
     )
-    return rendered.html
+    return _attach_demo_fabric_page(rendered.html, templates=templates, snapshot=bundle.primary_snapshot,
+                                    fabric=bundle.sas_fabric)
+
+
+# Inlined in this order after the enclosure page's own scripts.
+DEMO_FABRIC_ASSETS = (
+    "sas_fabric_topology.css",
+    "public_demo_fabric.js",
+    "sas_fabric_transport.js",
+    "sas_fabric_topology_layout.js",
+    "sas_fabric_topology_ui.js",
+    "sas_fabric_topology_evidence.js",
+    "sas_fabric_topology.js",
+    "sas_fabric_view.js",
+)
+_DEMO_FABRIC_OPEN_LINK = '<a class="button secondary small hidden" id="demo-open-fabric" href="#demo-storage-fabric">Open full page</a>'
+
+
+def _demo_replace_once(html: str, needle: str, replacement: str) -> str:
+    if html.count(needle) != 1:
+        raise RuntimeError(f"public demo page anchor is missing or repeated: {needle[:80]}")
+    return html.replace(needle, replacement, 1)
+
+
+def _attach_demo_fabric_page(
+    html: str,
+    *,
+    templates: Jinja2Templates,
+    snapshot: InventorySnapshot,
+    fabric: SasFabricSnapshot | None,
+) -> str:
+    """
+    Add the saved full Storage Fabric page to the public demo document only.
+
+    The shared index and Storage Fabric templates stay unchanged. The page body
+    is rendered from ``sas_fabric.html`` and its assets are inlined, so the
+    offline copy makes no request. ``public_demo_fabric.js`` builds the page
+    bootstrap from the enclosure page's saved data at load.
+    """
+    if fabric is None:
+        return html
+    request = build_static_demo_request()
+    template = templates.env.get_template("sas_fabric.html")
+    context = template.new_context({
+        "request": request, "snapshot": snapshot, "fabric": fabric, "app_version": __version__,
+        "bootstrap_json": "null",
+    })
+    body = "".join(template.blocks["body"](context))
+    stylesheet = f'<link rel="stylesheet" href="{request.url_for("static", path="sas_fabric_topology.css")}?v={__version__}">'
+    body = _demo_replace_once(body, stylesheet, "")
+    body = _demo_replace_once(body, "<script>\n  window.SAS_FABRIC_BOOTSTRAP = null;\n</script>", "")
+    assets = []
+    for name in DEMO_FABRIC_ASSETS:
+        source = (ROOT / "app" / "static" / name).read_text(encoding="utf-8")
+        tag = "style" if name.endswith(".css") else "script"
+        assets.append(f'<{tag} data-inline-source="{name}">\n{source}\n</{tag}>')
+    refresh = re.search(r'<button [^>]*id="sas-fabric-refresh-button"[^>]*>\s*Refresh connections\s*</button>', html)
+    if refresh is None or html.count('id="sas-fabric-refresh-button"') != 1:
+        raise RuntimeError("public demo page anchor is missing or repeated: sas-fabric-refresh-button")
+    html = html[:refresh.end()] + "\n" + _DEMO_FABRIC_OPEN_LINK + html[refresh.end():]
+    page = f'<div id="demo-storage-fabric" hidden>\n{body}\n</div>\n' + "\n".join(assets) + "\n"
+    end = html.rfind("</body>")
+    if end < 0:
+        raise RuntimeError("public demo page anchor is missing: </body>")
+    return html[:end] + page + html[end:]
 
 
 def build_static_demo_request() -> Request:

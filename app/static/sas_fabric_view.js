@@ -65,6 +65,7 @@
 
   const initialMode = new URLSearchParams(window.location.search).get("mode");
   const state = {
+    offline: bootstrap.offline === true,
     snapshot: bootstrap.snapshot || { systems: [], enclosures: [], slots: [] },
     fabric: bootstrap.fabric || null,
     selectedSystemId: bootstrap.systemId || bootstrap.snapshot?.selected_system_id || null,
@@ -1045,6 +1046,7 @@
   }
 
   function syncLocation() {
+    if (state.offline) return;
     replaceLocationIfChanged(appUrl("sas-fabric", selectedParams({ includeMode: true })));
     const backHref = appUrl("./", selectedParams());
     elements.backLinks.forEach((link) => {
@@ -1520,6 +1522,7 @@
     if (!Number.isInteger(Number(slotNumber))) {
       return null;
     }
+    if (state.offline) return bootstrap.smartSummaries?.[slotNumber] || null;
     const key = smartCacheKey(slotNumber);
     return key ? state.smartSummaries[key] || null : null;
   }
@@ -1666,6 +1669,7 @@
   }
 
   function ensureSelectedSmartSummary() {
+    if (state.offline) return;
     const slotNumber = selectedSmartSlotNumber();
     if (state.loading || !Number.isInteger(slotNumber) || !state.fabric || state.fabric.available === false) {
       return;
@@ -3314,7 +3318,8 @@
       }),
       renderDiskPathCard({
         kind: labels.enclosure,
-        title: displayLabel(expanderNode) || displayLabel(enclosureNode) || sesNodes.map(displayLabel).filter(Boolean).join(" + ") || (linuxSes ? "SES enclosure" : storageFabric ? "Storage view" : "Expander not reported"),
+        title: displayLabel(expanderNode) || displayLabel(enclosureNode) || sesNodes.map(displayLabel).filter(Boolean).join(" + ") || (linuxSes ? "SES enclosure" : storageFabric ? "Storage view"
+          : fabricCountState(fabric, "expanders") === "not_read" ? "Expander not read" : "Expander not reported"),
         subtitle: [
           linuxSes ? seed.pathState?.ses_device || pathNode?.raw?.ses_device || enclosureNode?.raw_id : null,
           !linuxSes && !storageFabric && displayLabel(enclosureNode) && displayLabel(enclosureNode) !== displayLabel(expanderNode) ? `MPR ${displayLabel(enclosureNode)}` : null,
@@ -3717,6 +3722,7 @@
   }
 
   function renderAliasRow(label, { objectId, objectKind, item }) {
+    if (state.offline) return kvRow(label, item?.display_label || item?.label || "Not set");
     if (!objectId) {
       return kvRow(label, "n/a");
     }
@@ -4004,7 +4010,7 @@
     }).join("");
     setSelectOptionsIfChanged(elements.systemSelect, systemOptions);
     elements.systemSelect.value = state.selectedSystemId || "";
-    elements.systemSelect.disabled = systems.length <= 1 || state.loading;
+    elements.systemSelect.disabled = state.offline || systems.length <= 1 || state.loading;
     syncSelectTitle(elements.systemSelect);
 
     const enclosureOptions = enclosures.length
@@ -4015,7 +4021,7 @@
       : '<option value="">No enclosures found</option>';
     setSelectOptionsIfChanged(elements.enclosureSelect, enclosureOptions);
     elements.enclosureSelect.value = state.selectedEnclosureId || "";
-    elements.enclosureSelect.disabled = enclosures.length <= 1 || state.loading;
+    elements.enclosureSelect.disabled = state.offline || enclosures.length <= 1 || state.loading;
     syncSelectTitle(elements.enclosureSelect);
     syncHeaderSelectRoom();
   }
@@ -4194,7 +4200,11 @@
     const copy = fabricViewCopy(fabric);
     let className = "status-chip";
     let text = copy.statusBase;
-    if (state.error) {
+    if (state.offline) {
+      text = "Saved map";
+      elements.statusText.textContent = "This offline copy shows a saved connection map. It cannot refresh.";
+      elements.statusText.dataset.tone = "info";
+    } else if (state.error) {
       className += " error";
       text = `${copy.statusBase} ERR`;
       elements.statusText.textContent = state.error;
@@ -4558,7 +4568,7 @@
     renderMap(pageScroll);
     ensureSelectedSmartSummary();
     syncLocation();
-    elements.refreshButton.disabled = state.loading;
+    elements.refreshButton.disabled = state.offline || state.loading;
     scrollMemory.forEach(restoreScroll);
     regionScrollMemory.forEach(restoreRegionScroll);
     if (typeof window.scrollTo === "function" && (window.scrollX !== pageScroll.x || window.scrollY !== pageScroll.y)) {
@@ -4601,7 +4611,7 @@
   // skips it rather than discarding the draft.
   function scheduleStaleRefetch(requestToken) {
     cancelStaleRefetch();
-    if (state.pageHidden) {
+    if (state.offline || state.pageHidden) {
       return;
     }
     state.staleRefetchTimer = window.setTimeout(() => {
@@ -4614,6 +4624,7 @@
   }
 
   async function refreshFabric(force = false, { revalidation = false } = {}) {
+    if (state.offline) return;
     cancelStaleRefetch();
     const requestToken = ++state.refreshRequestToken;
     state.fabricScopeReady = false;
