@@ -17,7 +17,7 @@ Changelog coverage: pass (35 PRs)
 
 | Gate | Required | Evidence | Result | N/A Reason |
 | --- | --- | --- | --- | --- |
-| Scope and branch | yes | The initial cut was at 9:05 PM ET. The recut includes the offline Fabric update and excludes the setup builder. Fragments were collected by tooling; earlier release sections are unchanged. Refs #1664, #1671, #1674. | Pass | |
+| Scope and branch | yes | The initial cut was at 9:05 PM ET. The recut includes the offline Fabric update and setup builder after both merged. Fragments were collected by tooling; earlier release sections are unchanged. Refs #1664, #1671, #1674. | Pass | |
 | Python unit and syntax gates | yes | Exact release-head source checks still pending. | Blocked | |
 | JavaScript syntax gates | yes | Exact release-head source checks still pending. | Blocked | |
 | Docker build and health gates | yes | Disposable image build and image version readback passed; release PR container smoke and upgrade smoke still pending. | Blocked | |

@@ -6,7 +6,7 @@ This stable patch removes the fixed size limits that could prevent large FULL ba
 
 - **Large FULL backups.** File-backed encrypted export and restore no longer impose a fixed 4 GiB per-member or 6 GiB expanded limit. Restore still checks available space and archive integrity, and `7z` deadlines scale with the size of the data. Refs #1674.
 - **Inventory and History.** Unavailable discovery is reported as unavailable, not as an empty enclosure. Missing SMART observations are not recorded as readings. Storage Fabric omits disputed bay and pool links and draws dense graphs with less markup. Refs #1629, #1637, #1650, #1656.
-- **Setup.** Verified bootstrap grants are required for SSH/sudo locate-on and TrueNAS disk inventory sync. Select optional services once in `.env` with `COMPOSE_PROFILES`. Refs #1658, #1670.
+- **Setup.** Verified bootstrap grants are required for SSH/sudo locate-on and TrueNAS disk inventory sync. Select optional services once in `.env` with `COMPOSE_PROFILES`. The offline setup builder creates a release-pinned package for new Linux Docker installations, with an `install.sh` that checks the package and waits for the selected services. The Pages workflow builds, tests, and publishes the builder separately from the saved demo. Refs #1658, #1670, #1671.
 - **Read-only inventory and the demo.** Proxmox VE can list cluster member disks without claiming physical bay placement or SAN paths. The offline demo switches between storage systems, shows per-slot M.2 geometry, and makes all five saved Storage Fabric modes available on the CORE top-loader. It leaves uncaptured expander and SES details unread. Identifiers, telemetry, and history are synthetic. Refs #1630, #1661, #1664.
 
 ## Before upgrading from v0.24.0

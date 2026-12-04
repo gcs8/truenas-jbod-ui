@@ -74,6 +74,8 @@ Format (see CONTRIBUTING.md, "Changelog And Release Notes"):
   shows which controller reaches each bay and whether that member is active or
   passive; expanders, SES enclosures, cables and PHYs were not captured and
   read as not read (#1664).
+- Added an offline setup builder that packages a release-pinned Compose file,
+  connection settings and a guided Linux installer for a new Docker installation (#1671).
 
 ### Changed
 
