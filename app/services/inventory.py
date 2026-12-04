@@ -1975,6 +1975,8 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         self._ssh_session_locks: dict[str, asyncio.Lock] = {}
         # Locate-light SSH admission, per host, apart from the inventory locks.
         self._led_ssh_semaphores: dict[str, asyncio.Semaphore] = {}
+        # In-flight Supermicro BMC drive-locate tasks, keyed by (controller_id, physical_index).
+        self._bmc_led_inflight: dict[tuple[int, int], asyncio.Task[None]] = {}
         # One probe per HA node or extra host, so each keeps its own connection.
         self._ssh_host_probes: dict[str, SSHProbe] = {}
         # Planned SSH sessions waiting for the per-host connection, and the task
@@ -5990,6 +5992,68 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         if capability.status != "available":
             raise BootstrapWritesUnavailable(capability.summary)
 
+    @staticmethod
+    def _led_pre_dispatch_error(message: str) -> TrueNASAPIError:
+        exc = TrueNASAPIError(message)
+        exc.not_dispatched = True
+        return exc
+
+    def _bmc_led_inflight_map(self) -> dict[tuple[int, int], asyncio.Task[None]]:
+        inflight = getattr(self, "_bmc_led_inflight", None)
+        if inflight is None:
+            inflight = {}
+            self._bmc_led_inflight = inflight
+        return inflight
+
+    async def _run_bmc_drive_identify(
+        self,
+        controller_id: int,
+        physical_index: int,
+        active: bool,
+    ) -> None:
+        bmc_service = self.bmc_service
+        assert bmc_service is not None
+        drive_key = (controller_id, physical_index)
+        inflight = self._bmc_led_inflight_map()
+        while True:
+            prior = inflight.get(drive_key)
+            if prior is None or prior.done():
+                break
+            try:
+                await asyncio.shield(prior)
+            except asyncio.CancelledError:
+                if not prior.cancelled():
+                    raise
+            except Exception:
+                pass
+        cancel_before_dispatch = threading.Event()
+
+        def run_identify() -> None:
+            if cancel_before_dispatch.is_set():
+                return
+            bmc_service.set_drive_identify(controller_id, physical_index, active)
+
+        async def worker() -> None:
+            if cancel_before_dispatch.is_set():
+                return
+            await asyncio.to_thread(run_identify)
+
+        worker_task = asyncio.create_task(worker())
+        inflight[drive_key] = worker_task
+
+        def cleanup(done_task: asyncio.Task[None]) -> None:
+            if not done_task.cancelled():
+                done_task.exception()
+            if inflight.get(drive_key) is done_task:
+                inflight.pop(drive_key, None)
+
+        worker_task.add_done_callback(cleanup)
+        try:
+            await asyncio.shield(worker_task)
+        except asyncio.CancelledError:
+            cancel_before_dispatch.set()
+            raise
+
     async def set_slot_led(
         self,
         slot: int,
@@ -6006,9 +6070,9 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             snapshot = await self.get_snapshot(selected_enclosure_id=selected_enclosure_id)
             slot_view = next((item for item in snapshot.slots if item.slot == slot), None)
         if not slot_view:
-            raise TrueNASAPIError(f"Slot {slot:02d} is not present in the current snapshot.")
+            raise self._led_pre_dispatch_error(f"Slot {slot:02d} is not present in the current snapshot.")
         if not slot_view.led_supported or not slot_view.led_backend:
-            raise TrueNASAPIError(
+            raise self._led_pre_dispatch_error(
                 slot_view.led_reason
                 or f"LED control is not available for slot {slot:02d} on this system."
             )
@@ -6042,7 +6106,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                         raise BootstrapWritesUnavailable(
                             f"The TrueNAS API attempt failed. SSH fallback unavailable: {exc}", not_dispatched=False,
                         ) from exc
-                    except LedSessionBusyError as exc:
+                    except TrueNASAPIError as exc:
                         exc.not_dispatched = False  # The API attempt preceded this fallback.
                         raise
                 else:
@@ -6066,21 +6130,20 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             confirmation = await self._set_unifi_slot_led_over_ssh(slot_view, action)
         elif slot_view.led_backend == "supermicro_bmc":
             if self.bmc_service is None:
-                raise TrueNASAPIError("BMC / IPMI access is not configured for this system.")
+                raise self._led_pre_dispatch_error("BMC / IPMI access is not configured for this system.")
             controller_id = slot_view.raw_status.get("bmc_controller_id")
             physical_index = slot_view.raw_status.get("bmc_physical_index")
             if not isinstance(controller_id, int) or not isinstance(physical_index, int):
-                raise TrueNASAPIError(
+                raise self._led_pre_dispatch_error(
                     slot_view.led_reason
                     or f"Slot {slot:02d} is missing the BMC controller metadata required for identify LED control."
                 )
             if requested_active is None:
-                raise TrueNASAPIError(
+                raise self._led_pre_dispatch_error(
                     "The Supermicro BMC can only turn the locate light on or off."
                 )
             started = time.perf_counter()
-            await asyncio.to_thread(
-                self.bmc_service.set_drive_identify,
+            await self._run_bmc_drive_identify(
                 controller_id,
                 physical_index,
                 requested_active,
@@ -6090,7 +6153,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                 action=action, exit_status=0, started=started,
             )
         else:
-            raise TrueNASAPIError(
+            raise self._led_pre_dispatch_error(
                 slot_view.led_reason
                 or f"LED backend {slot_view.led_backend!r} is not supported for slot {slot:02d}."
             )
@@ -16191,7 +16254,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         action: LedAction,
     ) -> dict[str, Any]:
         if not self.system.ssh.enabled:
-            raise TrueNASAPIError("SSH is off, so bay lights cannot be switched through the enclosure.")
+            raise self._led_pre_dispatch_error("SSH is off, so bay lights cannot be switched through the enclosure.")
         ses_targets = [dict(target) for target in (slot_view.ssh_ses_targets or [])]
         if not ses_targets and slot_view.ssh_ses_device and slot_view.ssh_ses_element_id is not None:
             ses_targets = [
@@ -16203,7 +16266,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             ]
 
         if not ses_targets:
-            raise TrueNASAPIError(
+            raise self._led_pre_dispatch_error(
                 slot_view.led_reason
                 or f"Bay {slot_view.slot_label} is missing the enclosure details needed to switch its light over SSH."
             )
@@ -16216,19 +16279,19 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             if target_device and target_device.startswith("/dev/sg") and (
                 type(coordinate) is not int or coordinate < 0
             ):
-                raise TrueNASAPIError(
+                raise self._led_pre_dispatch_error(
                     f"Bay {slot_view.slot_label} has no verified SES device slot number, "
                     "so its light cannot be switched safely."
                 )
 
         requested_active = self._locate_action_state(action)
         if requested_active is None:
-            raise TrueNASAPIError("The enclosure can only turn the locate light on or off.")
+            raise self._led_pre_dispatch_error("The enclosure can only turn the locate light on or off.")
 
         if self.system.truenas.platform == "core":
             core_target = _core_identify_target(ses_targets)
             if core_target is None:
-                raise TrueNASAPIError(
+                raise self._led_pre_dispatch_error(
                     f"Bay {slot_view.slot_label} is not tied to exactly one enclosure element, "
                     "so its light cannot be switched safely."
                 )
@@ -16258,7 +16321,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         target_device = normalize_text(action_target.get("ses_device"))
         target_element = action_target.get("ses_element_id")
         if not target_device or not isinstance(target_element, int):
-            raise TrueNASAPIError(
+            raise self._led_pre_dispatch_error(
                 f"Bay {slot_view.slot_label} is missing the enclosure element needed to switch its light."
             )
         locate_state = "on" if requested_active else "off"
@@ -16363,7 +16426,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             target_device = normalize_text(target.get("ses_device"))
             target_element = target.get("ses_element_id")
             if not target_device or not target_device.startswith("/dev/sg") or not isinstance(target_element, int):
-                raise TrueNASAPIError(
+                raise self._led_pre_dispatch_error(
                     f"Bay {slot_view.slot_label} has an unsupported SSH enclosure target."
                 )
             by_host.setdefault(normalize_text(target.get("ssh_host")), []).append(target)
@@ -16649,18 +16712,18 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         action: LedAction,
     ) -> dict[str, Any]:
         if not self.system.ssh.enabled:
-            raise TrueNASAPIError("SSH is off, so bay lights cannot be switched through the UniFi service.")
+            raise self._led_pre_dispatch_error("SSH is off, so bay lights cannot be switched through the UniFi service.")
 
         vendor_slot_number = slot_view.raw_status.get("vendor_slot_number")
         if not isinstance(vendor_slot_number, int):
-            raise TrueNASAPIError(
+            raise self._led_pre_dispatch_error(
                 slot_view.led_reason
                 or f"Slot {slot_view.slot_label} is missing the UniFi vendor bay number required for LED control."
             )
 
         requested_active = self._locate_action_state(action)
         if requested_active is None:
-            raise TrueNASAPIError("The UniFi service can only turn the locate light on or off.")
+            raise self._led_pre_dispatch_error("The UniFi service can only turn the locate light on or off.")
         toggle = "True" if requested_active else "False"
         command = shlex.join(
             [

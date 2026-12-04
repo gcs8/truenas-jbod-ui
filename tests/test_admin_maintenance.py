@@ -9,6 +9,7 @@ import stat
 import tempfile
 import threading
 import unittest
+import urllib.error
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -662,11 +663,31 @@ class DockerControlTimeoutTests(unittest.TestCase):
 
     def test_probe_running_version_normalizes_http_and_json_errors(self) -> None:
         service = self._service(30)
-        url = "http://enclosure-ui:8000/livez"
+        secret_query = "token=query-leak-marker"
+        url = f"http://enclosure-ui:8000/livez?{secret_query}"
+        secret_banner = "INTERNAL-BANNER-SECRET-LINE"
 
-        for label, side_effect in (
-            ("bad_status_line", http.client.BadStatusLine("malformed status")),
-            ("incomplete_read", http.client.IncompleteRead(b'{"version":', 4)),
+        for label, side_effect, expected_message in (
+            (
+                "bad_status_line",
+                http.client.BadStatusLine(secret_banner),
+                "Live version check failed (invalid HTTP response).",
+            ),
+            (
+                "incomplete_read",
+                http.client.IncompleteRead(b'{"version":', 4),
+                "Live version check failed (invalid HTTP response).",
+            ),
+            (
+                "http_error",
+                urllib.error.HTTPError(url, 502, "Bad Gateway", None, None),
+                "Live version check failed (HTTP 502).",
+            ),
+            (
+                "unreachable",
+                OSError(f"connection failed to {url}"),
+                "Live version check failed (unreachable).",
+            ),
         ):
             with self.subTest(case=label):
                 with (
@@ -677,7 +698,10 @@ class DockerControlTimeoutTests(unittest.TestCase):
                     self.assertRaises(DockerRuntimeError) as raised,
                 ):
                     service._probe_running_version(url)
-                self.assertIn("Version probe failed", str(raised.exception))
+                message = str(raised.exception)
+                self.assertEqual(message, expected_message)
+                self.assertNotIn(secret_query, message)
+                self.assertNotIn(secret_banner, message)
                 self.assertIs(raised.exception.__cause__, side_effect)
 
         for label, body, expected_cause in (
@@ -695,17 +719,53 @@ class DockerControlTimeoutTests(unittest.TestCase):
                     self.assertRaises(DockerRuntimeError) as raised,
                 ):
                     service._probe_running_version(url)
-                self.assertIn("Version probe failed", str(raised.exception))
+                message = str(raised.exception)
+                self.assertEqual(message, "Live version check failed (invalid JSON response).")
+                self.assertNotIn(secret_query, message)
                 self.assertIsInstance(raised.exception.__cause__, expected_cause)
+
+        for label, body, expected_message in (
+            ("non_dict_json", b'["not-an-object"]', "Live version check failed (invalid JSON response)."),
+            ("missing_version", b'{"status": "ok"}', "Live version check returned no version."),
+        ):
+            with self.subTest(case=label):
+                response = MagicMock()
+                response.__enter__.return_value = io.BytesIO(body)
+                with (
+                    patch(
+                        "admin_service.services.runtime_control.urllib.request.urlopen",
+                        return_value=response,
+                    ),
+                    self.assertRaises(DockerRuntimeError) as raised,
+                ):
+                    service._probe_running_version(url)
+                message = str(raised.exception)
+                self.assertEqual(message, expected_message)
+                self.assertNotIn(secret_query, message)
 
         with self.subTest(case="malformed_url"):
             with self.assertRaises(DockerRuntimeError) as raised:
-                service._probe_running_version("not-a-valid-url")
-            self.assertIn("Version probe failed", str(raised.exception))
+                service._probe_running_version(f"not-a-valid-url?{secret_query}")
+            message = str(raised.exception)
+            self.assertEqual(message, "Live version check failed (invalid endpoint URL).")
+            self.assertNotIn(secret_query, message)
             self.assertIsInstance(raised.exception.__cause__, ValueError)
+
+        with self.subTest(case="setup_value_error_not_misclassified"):
+            with (
+                patch(
+                    "admin_service.services.runtime_control.request_id_headers",
+                    side_effect=ValueError("setup failure"),
+                ),
+                self.assertRaisesRegex(ValueError, "setup failure"),
+            ):
+                service._probe_running_version(url)
 
     def test_status_payload_degrades_cleanly_on_non_json_or_malformed_livez(self) -> None:
         service = self._service(30)
+        secret_query = "token=status-query-leak"
+        secret_banner = "BAD-STATUS-LINE-SECRET-TEXT"
+        service.managed_containers["ui"]["livez_url"] = f"http://enclosure-ui:8000/livez?{secret_query}"
         running_ui = [
             {
                 "Names": [f"/{service.settings.container_ui_name}"],
@@ -718,9 +778,17 @@ class DockerControlTimeoutTests(unittest.TestCase):
             response.__enter__.return_value = io.BytesIO(b"service starting")
             return response
 
-        for label, urlopen_kwargs in (
-            ("non_json", {"side_effect": make_non_json_response}),
-            ("http_exception", {"side_effect": http.client.BadStatusLine("bad line")}),
+        for label, urlopen_kwargs, expected_error in (
+            (
+                "non_json",
+                {"side_effect": make_non_json_response},
+                "Live version check failed (invalid JSON response).",
+            ),
+            (
+                "http_exception",
+                {"side_effect": http.client.BadStatusLine(secret_banner)},
+                "Live version check failed (invalid HTTP response).",
+            ),
         ):
             with self.subTest(case=label):
                 with (
@@ -738,7 +806,9 @@ class DockerControlTimeoutTests(unittest.TestCase):
                 self.assertEqual(payload["version_state"], "partial")
                 ui_entry = next(item for item in payload["containers"] if item["key"] == "ui")
                 self.assertIsNone(ui_entry["running_version"])
-                self.assertIn("Version probe failed", ui_entry["version_probe_error"])
+                self.assertEqual(ui_entry["version_probe_error"], expected_error)
+                self.assertNotIn(secret_query, ui_entry["version_probe_error"])
+                self.assertNotIn(secret_banner, ui_entry["version_probe_error"])
                 self.assertEqual(keys, ["ui"])
 
 

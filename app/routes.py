@@ -411,7 +411,7 @@ class _LedLeaseGenerationGate:
         key: tuple[str, str | None, int],
         generation: UUID,
     ) -> bool:
-        """Allow cache-bypass only for identified or off-only retry generations."""
+        """Allow cache-bypass only for active or off-only retry generations."""
 
         target = self._targets.get(key)
         if target is None:
@@ -419,13 +419,15 @@ class _LedLeaseGenerationGate:
         self._expire_issued(target, now=time.monotonic())
         generation_text = str(generation)
         return target["clear_retry"] == generation_text or (
-            target["current"] == generation_text and target["identified"]
+            target["current"] == generation_text
+            and (target["identified"] or target["in_flight"])
         )
 
     def _expire_issued(self, target: dict[str, Any], *, now: float) -> None:
         if (
             target["current"] is not None
             and not target["identified"]
+            and not target["in_flight"]
             and target["current_expires"] is not None
             and now >= target["current_expires"]
         ):
@@ -442,6 +444,7 @@ class _LedLeaseGenerationGate:
         if target["current"] == generation:
             target["current"] = None
             target["identified"] = False
+            target["in_flight"] = False
             target["current_expires"] = None
 
     def _make_room(self, caller: str, *, new_target: bool) -> None:
@@ -477,6 +480,7 @@ class _LedLeaseGenerationGate:
             "lock": asyncio.Lock(),
             "current": None,
             "identified": False,
+            "in_flight": False,
             "current_expires": None,
             "clear_retry": None,
             "retired": deque(),
@@ -542,10 +546,32 @@ class _LedLeaseGenerationGate:
                     target["caller"] = caller
                 target["current"] = generation_text
                 target["identified"] = False
+                target["in_flight"] = False
                 target["current_expires"] = now + self.ISSUED_TTL_SECONDS
                 return self._boot_epoch
         finally:
             self._release_target(target)
+
+    @staticmethod
+    def _clear_result_unconfirmed(result: Any) -> bool:
+        if not isinstance(result, dict):
+            return True
+        if (
+            result.get("confirmed") is False
+            or bool(result.get("partial"))
+            or result.get("identify_active") is True
+        ):
+            return True
+        readback_supported = result.get("readback_supported")
+        if readback_supported is True and result.get("identify_active") is not False:
+            return True
+        if (
+            readback_supported is not False
+            and "identify_active" in result
+            and result.get("identify_active") is not False
+        ):
+            return True
+        return False
 
     async def run(
         self,
@@ -585,13 +611,21 @@ class _LedLeaseGenerationGate:
                             else "Another locate-light lease generation is active for this bay."
                         )
                         raise self._refusal(detail)
+                    previous_expires = target["current_expires"]
+                    target["in_flight"] = True
+                    target["current_expires"] = None
                     try:
                         result = await operation()
                     except BaseException as exc:
-                        if getattr(exc, "not_dispatched", False) is not True:
+                        target["in_flight"] = False
+                        if getattr(exc, "not_dispatched", False) is True:
+                            target["current_expires"] = previous_expires
+                            self._expire_issued(target, now=time.monotonic())
+                        else:
                             target["identified"] = True
                             target["current_expires"] = None
                         raise
+                    target["in_flight"] = False
                     target["identified"] = True
                     target["current_expires"] = None
                     return result
@@ -604,15 +638,11 @@ class _LedLeaseGenerationGate:
                     previous_retry = target["clear_retry"]
                     if previous_retry is not None and previous_retry != generation_text:
                         self._retire(target, previous_retry)
-                    clear_unconfirmed = isinstance(result, dict) and (
-                        ("identify_active" in result and result.get("identify_active") is not False)
-                        or result.get("confirmed") is False
-                        or bool(result.get("partial"))
-                    )
-                    if clear_unconfirmed:
+                    if self._clear_result_unconfirmed(result):
                         if target["current"] == generation_text:
                             target["current"] = None
                             target["identified"] = False
+                            target["in_flight"] = False
                             target["current_expires"] = None
                         target["clear_retry"] = generation_text
                     else:

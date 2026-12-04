@@ -6,6 +6,7 @@ import socket
 import threading
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -305,25 +306,39 @@ class DockerRuntimeService:
                 payload["version_probe_error"] = str(exc)
 
     def _probe_running_version(self, livez_url: str) -> str:
+        headers = request_id_headers(
+            {
+                "Accept": "application/json",
+                "User-Agent": "truenas-jbod-admin/runtime-version-probe",
+            }
+        )
+        timeout = self.settings.container_version_probe_timeout_seconds
         try:
-            request = urllib.request.Request(
-                livez_url,
-                headers=request_id_headers(
-                    {
-                        "Accept": "application/json",
-                        "User-Agent": "truenas-jbod-admin/runtime-version-probe",
-                    }
-                ),
-            )
-            with urllib.request.urlopen(request, timeout=self.settings.container_version_probe_timeout_seconds) as response:
-                payload = json.load(response)
-        except (OSError, http.client.HTTPException, ValueError) as exc:
-            raise DockerRuntimeError(f"Version probe failed for {livez_url}: {exc}.") from exc
+            request = urllib.request.Request(livez_url, headers=headers)
+        except ValueError as exc:
+            raise DockerRuntimeError("Live version check failed (invalid endpoint URL).") from exc
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                raw_body = response.read()
+        except urllib.error.HTTPError as exc:
+            status = exc.code if isinstance(exc.code, int) else None
+            detail = f"HTTP {status}" if status is not None else "invalid HTTP response"
+            raise DockerRuntimeError(f"Live version check failed ({detail}).") from exc
+        except http.client.HTTPException as exc:
+            raise DockerRuntimeError("Live version check failed (invalid HTTP response).") from exc
+        except ValueError as exc:
+            raise DockerRuntimeError("Live version check failed (invalid endpoint URL).") from exc
+        except OSError as exc:
+            raise DockerRuntimeError("Live version check failed (unreachable).") from exc
+        try:
+            payload = json.loads(raw_body)
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise DockerRuntimeError("Live version check failed (invalid JSON response).") from exc
         if not isinstance(payload, dict):
-            raise DockerRuntimeError(f"Version probe returned an invalid JSON payload for {livez_url}.")
+            raise DockerRuntimeError("Live version check failed (invalid JSON response).")
         version = str(payload.get("version") or "").strip()
         if not version:
-            raise DockerRuntimeError(f"Version probe returned no version for {livez_url}.")
+            raise DockerRuntimeError("Live version check returned no version.")
         return version
 
     @staticmethod
