@@ -15,13 +15,23 @@ import urllib.parse
 import urllib.request
 from collections.abc import Mapping
 from contextlib import AbstractContextManager, nullcontext
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from history_service.config import HistorySettings
 from history_service.http_pool import KeepAliveHttpJsonClient
 from history_service.metric_observations import DISK_IDENTITY_FIELDS, build_metric_samples
+from history_service.scope_enumeration import (
+    EnumerationRead as _EnumerationRead,
+    ScopeSnapshot,
+    SystemEnumerationResult as _SystemEnumerationResult,
+    build_storage_view_scopes,
+    callable_accepts_kwarg,
+    can_reuse_root_snapshot,
+    fresh_read_key,
+    scope_skip_reason,
+)
 from history_service.diagnostics import (
     RETENTION_FAILURE_SENTENCES,
     RETENTION_RAN_WITHOUT_BACKUP,
@@ -116,27 +126,6 @@ SMART_FAILURE_STATUSES = {
     "FAULT",
     "OFFLINE",
 }
-
-
-@dataclass(slots=True, frozen=True)
-class ScopeSnapshot:
-    system_id: str
-    system_label: str | None
-    enclosure_id: str | None
-    enclosure_label: str | None
-    snapshot: dict[str, Any]
-
-
-@dataclass(slots=True)
-class _SystemEnumerationResult:
-    system_id: str
-    scopes: list[ScopeSnapshot] = field(default_factory=list)
-    unreadable_scopes: list[dict[str, Any]] = field(default_factory=list)
-    stage_timings: list[tuple[str, float, dict[str, Any]]] = field(default_factory=list)
-    complete: bool = True
-    clear_system_topology: bool = False
-    clear_enclosure_topologies: list[str] = field(default_factory=list)
-    clear_storage_view_topology: bool = False
 
 
 class HistoryCollectionAlreadyRunning(RuntimeError):
@@ -2141,38 +2130,7 @@ class HistoryCollector:
     def _should_record_scope_snapshot(cls, snapshot: dict[str, Any]) -> bool:
         return cls._scope_skip_reason(snapshot) is None
 
-    @staticmethod
-    def _scope_skip_reason(snapshot: dict[str, Any]) -> str | None:
-        """The SCOPE_SKIP_REASONS code that keeps this snapshot out of history, or None to record it."""
-        sources = snapshot.get("sources")
-        if not isinstance(sources, dict):
-            sources = {}
-        api_source = sources.get("api")
-        if isinstance(api_source, dict) and api_source.get("enabled") and not api_source.get("ok"):
-            return "api_untrusted"
-        platform = normalize_text(snapshot.get("selected_system_platform"))
-        if platform in {"linux", "esxi"}:
-            # These host inventories come from SSH, not the disabled API.
-            # SSH remains optional enrichment on API-backed platforms. The
-            # explicit required_ok permits optional-command recovery (#927);
-            # the durable identity comparison below also checks the map (#989).
-            ssh_source = sources.get("ssh")
-            if (
-                isinstance(ssh_source, dict)
-                and ssh_source.get("enabled")
-                and not ssh_source.get("ok")
-                and ssh_source.get("required_ok") is not True
-            ):
-                return "ssh_required_failed"
-        if platform == "ipmi":
-            bmc_source = sources.get("bmc")
-            if isinstance(bmc_source, dict) and bmc_source.get("enabled") and not bmc_source.get("ok"):
-                return "bmc_untrusted"
-        if platform == "quantastor":
-            platform_context = snapshot.get("platform_context")
-            if isinstance(platform_context, dict) and platform_context.get("topology_complete") is False:
-                return "topology_incomplete"
-        return None
+    _scope_skip_reason = staticmethod(scope_skip_reason)
 
     def _scope_history_skip_reason(self, scope: ScopeSnapshot) -> str | None:
         reason = self._scope_skip_reason(scope.snapshot)
@@ -2364,13 +2322,7 @@ class HistoryCollector:
         return build_metric_samples(slot_record, summary, observed_at, field_names, states=states,
                                     reason_code=reason_code, logger=logger)
 
-    @staticmethod
-    def _can_reuse_root_snapshot(root_snapshot: dict[str, Any] | None, system_id: str) -> bool:
-        if not isinstance(root_snapshot, dict):
-            return False
-        if normalize_text(root_snapshot.get("selected_system_id")) != system_id:
-            return False
-        return "enclosures" in root_snapshot or "slots" in root_snapshot
+    _can_reuse_root_snapshot = staticmethod(can_reuse_root_snapshot)
 
     async def _enumerate_scopes(
         self,
@@ -2383,8 +2335,11 @@ class HistoryCollector:
         self._unreadable_scopes = []
         root_started = time.perf_counter()
         root_snapshot = None
+        root_forced_succeeded = False
         try:
-            root_snapshot = await self._fetch_inventory(force=force_inventory)
+            root_read = await self._fetch_inventory_read(force=force_inventory)
+            root_snapshot = root_read.payload
+            root_forced_succeeded = root_read.forced_succeeded
         except HistorySourceError as exc:
             if cached_root_only or exc.unavailable_system is None:
                 raise
@@ -2438,7 +2393,12 @@ class HistoryCollector:
         max_concurrency = max(1, int(getattr(self, "_max_concurrent_systems", DEFAULT_MAX_CONCURRENT_SYSTEMS)))
         if len(system_ids) <= 1 or max_concurrency <= 1:
             results = [
-                await self._enumerate_single_system(sid, root_snapshot=root_snapshot, force_inventory=force_inventory)
+                await self._enumerate_single_system(
+                    sid,
+                    root_snapshot=root_snapshot,
+                    force_inventory=force_inventory,
+                    root_forced_succeeded=root_forced_succeeded,
+                )
                 for sid in system_ids
             ]
         else:
@@ -2448,7 +2408,10 @@ class HistoryCollector:
                 async with semaphore:
                     self._raise_if_stopping()
                     return await self._enumerate_single_system(
-                        sid, root_snapshot=root_snapshot, force_inventory=force_inventory,
+                        sid,
+                        root_snapshot=root_snapshot,
+                        force_inventory=force_inventory,
+                        root_forced_succeeded=root_forced_succeeded,
                     )
 
             tasks = [asyncio.create_task(_run_system(sid)) for sid in system_ids]
@@ -2486,16 +2449,25 @@ class HistoryCollector:
         *,
         root_snapshot: dict[str, Any] | None,
         force_inventory: bool,
+        root_forced_succeeded: bool = False,
     ) -> _SystemEnumerationResult:
         system_started = time.perf_counter()
         result = _SystemEnumerationResult(system_id=system_id)
         seen: set[tuple[str, str | None]] = set()
-        if self._can_reuse_root_snapshot(root_snapshot, system_id):
+        if self._can_reuse_root_snapshot(
+            root_snapshot,
+            system_id,
+            force_inventory=force_inventory,
+            root_forced_succeeded=root_forced_succeeded,
+        ):
             assert root_snapshot is not None
             system_snapshot = root_snapshot
+            system_forced_succeeded = root_forced_succeeded
         else:
             try:
-                system_snapshot = await self._fetch_inventory(system_id=system_id, force=force_inventory)
+                system_read = await self._fetch_inventory_read(system_id=system_id, force=force_inventory)
+                system_snapshot = system_read.payload
+                system_forced_succeeded = system_read.forced_succeeded
             except HistoryCollectionStopping:
                 raise
             except Exception as exc:  # noqa: BLE001 - keep broad saved-fleet sweeps moving.
@@ -2509,6 +2481,7 @@ class HistoryCollector:
                 return result
 
         system_label = normalize_text(system_snapshot.get("selected_system_label"))
+        primary_skip_reason = self._scope_skip_reason(system_snapshot)
         enclosures = system_snapshot.get("enclosures") or []
         if not enclosures:
             seen.add((system_id, None))
@@ -2525,11 +2498,30 @@ class HistoryCollector:
                 seen.add((system_id, enclosure_id))
                 if enclosure_id == selected_enclosure_id:
                     snapshot = system_snapshot
+                elif primary_skip_reason is not None:
+                    # Do not trust or read cached sibling shelves when the system's primary refresh is degraded.
+                    result.complete = False
+                    result.clear_enclosure_topologies.append(enclosure_id)
+                    result.unreadable_scopes.append(self._skip_entry(
+                        primary_skip_reason,
+                        system_id=system_id,
+                        system_label=system_label,
+                        enclosure_id=enclosure_id,
+                        enclosure_label=normalize_text(enclosure.get("label")),
+                    ))
+                    continue
                 else:
                     enclosure_started = time.perf_counter()
                     try:
-                        # System sources were already refreshed by the initial system fetch.
-                        snapshot = await self._fetch_inventory(system_id=system_id, enclosure_id=enclosure_id, force=False)
+                        # Rebuild sibling shelves from the pass's freshly collected source bundle
+                        # (force=true&reuse_sources=true) when the primary refresh actually ran.
+                        sibling_read = await self._fetch_inventory_read(
+                            system_id=system_id,
+                            enclosure_id=enclosure_id,
+                            force=system_forced_succeeded,
+                            reuse_sources=system_forced_succeeded,
+                        )
+                        snapshot = sibling_read.payload
                     except HistoryCollectionStopping:
                         raise
                     except Exception as exc:  # noqa: BLE001 - preserve the rest of the full-fleet pass.
@@ -2541,7 +2533,8 @@ class HistoryCollector:
                         ))
                         logger.warning("Skipping history scope enumeration for %s enclosure %s: %s", system_id, enclosure_id, exc)
                         result.stage_timings.append(("inventory.enclosure_failed", time.perf_counter() - enclosure_started, {
-                            "system_id": system_id, "enclosure_id": enclosure_id, "inventory_forced": False, "error": str(exc),
+                            "system_id": system_id, "enclosure_id": enclosure_id,
+                            "inventory_forced": system_forced_succeeded, "error": str(exc),
                         }))
                         continue
                 result.scopes.append(ScopeSnapshot(
@@ -2552,9 +2545,19 @@ class HistoryCollector:
                     snapshot=snapshot,
                 ))
 
-        await self._collect_storage_view_scopes_into_result(
-            result, seen, system_id=system_id, system_snapshot=system_snapshot, system_started=system_started,
-        )
+        if primary_skip_reason is not None:
+            result.complete = False
+            result.clear_storage_view_topology = True
+        else:
+            await self._collect_storage_view_scopes_into_result(
+                result,
+                seen,
+                system_id=system_id,
+                system_snapshot=system_snapshot,
+                system_started=system_started,
+                force_inventory=system_forced_succeeded,
+                reuse_sources=system_forced_succeeded,
+            )
         result.stage_timings.append(("inventory.system", time.perf_counter() - system_started, {
             "system_id": system_id, "system_label": system_label,
             "inventory_forced": force_inventory, "enclosure_count": len(enclosures), "scope_count": len(result.scopes),
@@ -2569,12 +2572,24 @@ class HistoryCollector:
         system_id: str,
         system_snapshot: dict[str, Any],
         system_started: float,
+        force_inventory: bool = False,
+        reuse_sources: bool = False,
     ) -> None:
         try:
-            # Reuse the system's just-refreshed source bundle rather than re-forcing the appliance.
-            storage_view_scopes = await self._enumerate_storage_view_scopes(
-                system_id, system_snapshot, force_inventory=False,
-            )
+            # Rebuild storage views from the system's just-refreshed source bundle without re-forcing the appliance.
+            if getattr(self._enumerate_storage_view_scopes, "__func__", None) is HistoryCollector._enumerate_storage_view_scopes:
+                storage_view_scopes = await self._enumerate_storage_view_scopes(
+                    system_id,
+                    system_snapshot,
+                    force_inventory=force_inventory,
+                    reuse_sources=reuse_sources,
+                )
+            else:
+                storage_view_scopes = await self._enumerate_storage_view_scopes(
+                    system_id,
+                    system_snapshot,
+                    force_inventory=force_inventory,
+                )
         except HistoryCollectionStopping:
             raise
         except Exception as exc:  # noqa: BLE001 - storage views should not kill the whole sweep.
@@ -2586,7 +2601,7 @@ class HistoryCollector:
             ))
             logger.warning("Skipping history storage-view enumeration for %s: %s", system_id, exc)
             result.stage_timings.append(("storage_views.failed", time.perf_counter() - system_started, {
-                "system_id": system_id, "inventory_forced": False, "error": str(exc),
+                "system_id": system_id, "inventory_forced": force_inventory, "error": str(exc),
             }))
             return
 
@@ -2596,19 +2611,73 @@ class HistoryCollector:
                 seen.add(scope_key)
                 result.scopes.append(scope)
 
+    async def _fetch_inventory_read(
+        self,
+        system_id: str | None = None,
+        enclosure_id: str | None = None,
+        *,
+        force: bool = True,
+        reuse_sources: bool = False,
+    ) -> _EnumerationRead:
+        if getattr(self._fetch_inventory, "__func__", None) is HistoryCollector._fetch_inventory:
+            params: dict[str, Any] = {}
+            if system_id:
+                params["system_id"] = system_id
+            if enclosure_id:
+                params["enclosure_id"] = enclosure_id
+            return await self._fetch_enumeration_result(
+                "/api/inventory", params, force=force, reuse_sources=reuse_sources,
+            )
+        kwargs: dict[str, Any] = {"force": force}
+        if system_id is not None:
+            kwargs["system_id"] = system_id
+        if enclosure_id is not None:
+            kwargs["enclosure_id"] = enclosure_id
+        if reuse_sources and callable_accepts_kwarg(self._fetch_inventory, "reuse_sources"):
+            kwargs["reuse_sources"] = True
+        payload = await self._fetch_inventory(**kwargs)
+        return _EnumerationRead(payload=payload, forced_succeeded=bool(force))
+
+    async def _fetch_storage_views_read(
+        self,
+        system_id: str,
+        enclosure_id: str | None = None,
+        *,
+        force: bool = False,
+        reuse_sources: bool = False,
+    ) -> dict[str, Any]:
+        if getattr(self._fetch_storage_views, "__func__", None) is HistoryCollector._fetch_storage_views:
+            params: dict[str, Any] = {"system_id": system_id}
+            if enclosure_id:
+                params["enclosure_id"] = enclosure_id
+            return (
+                await self._fetch_enumeration_result(
+                    "/api/storage-views", params, force=force, reuse_sources=reuse_sources,
+                )
+            ).payload
+        kwargs: dict[str, Any] = {"system_id": system_id, "force": force}
+        if enclosure_id is not None:
+            kwargs["enclosure_id"] = enclosure_id
+        if reuse_sources and callable_accepts_kwarg(self._fetch_storage_views, "reuse_sources"):
+            kwargs["reuse_sources"] = True
+        return await self._fetch_storage_views(**kwargs)
+
     async def _fetch_inventory(
         self,
         system_id: str | None = None,
         enclosure_id: str | None = None,
         *,
         force: bool = True,
+        reuse_sources: bool = False,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {}
         if system_id:
             params["system_id"] = system_id
         if enclosure_id:
             params["enclosure_id"] = enclosure_id
-        return await self._fetch_enumeration("/api/inventory", params, force=force)
+        return await self._fetch_enumeration(
+            "/api/inventory", params, force=force, reuse_sources=reuse_sources,
+        )
 
     async def _fetch_storage_views(
         self,
@@ -2616,22 +2685,48 @@ class HistoryCollector:
         enclosure_id: str | None = None,
         *,
         force: bool = False,
+        reuse_sources: bool = False,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {"system_id": system_id}
         if enclosure_id:
             params["enclosure_id"] = enclosure_id
-        return await self._fetch_enumeration("/api/storage-views", params, force=force)
+        return await self._fetch_enumeration(
+            "/api/storage-views", params, force=force, reuse_sources=reuse_sources,
+        )
 
-    async def _fetch_enumeration(self, path: str, params: dict[str, Any], *, force: bool) -> dict[str, Any]:
+    async def _fetch_enumeration(
+        self,
+        path: str,
+        params: dict[str, Any],
+        *,
+        force: bool,
+        reuse_sources: bool = False,
+    ) -> dict[str, Any]:
+        return (
+            await self._fetch_enumeration_result(path, params, force=force, reuse_sources=reuse_sources)
+        ).payload
+
+    async def _fetch_enumeration_result(
+        self,
+        path: str,
+        params: dict[str, Any],
+        *,
+        force: bool,
+        reuse_sources: bool = False,
+    ) -> _EnumerationRead:
         if force:
             held_for = self._abandoned_fresh_read_age(self._fresh_read_key(path, params))
             if held_for is None:
-                return await self._fetch_json(
+                fresh_params = {**params, "force": "true"}
+                if reuse_sources:
+                    fresh_params["reuse_sources"] = "true"
+                payload = await self._fetch_json(
                     path,
-                    params={**params, "force": "true"},
+                    params=fresh_params,
                     timeout_seconds=self._fresh_request_timeout_seconds(),
                     fresh_read=True,
                 )
+                return _EnumerationRead(payload=payload, forced_succeeded=True)
             # The main UI may still be enumerating for the read that timed out;
             # a second forced read would only queue behind it (#1168).
             logger.info(
@@ -2640,7 +2735,8 @@ class HistoryCollector:
                 params.get("enclosure_id") or params.get("system_id") or "the default system",
                 held_for,
             )
-        return await self._fetch_json(path, params=params)
+        payload = await self._fetch_json(path, params=params)
+        return _EnumerationRead(payload=payload, forced_succeeded=False)
 
     async def _enumerate_storage_view_scopes(
         self,
@@ -2648,78 +2744,19 @@ class HistoryCollector:
         system_snapshot: dict[str, Any],
         *,
         force_inventory: bool = False,
+        reuse_sources: bool = False,
     ) -> list[ScopeSnapshot]:
-        payload = await self._fetch_storage_views(system_id=system_id, force=force_inventory)
-        system_label = normalize_text(payload.get("system_label")) or normalize_text(system_snapshot.get("selected_system_label"))
-        platform = normalize_text(system_snapshot.get("selected_system_platform"))
-        sources = system_snapshot.get("sources") if isinstance(system_snapshot.get("sources"), dict) else {}
-        scopes: list[ScopeSnapshot] = []
-        for view_payload in payload.get("views") or []:
-            if not isinstance(view_payload, dict):
-                continue
-            if normalize_text(view_payload.get("source")) != "inventory_binding":
-                continue
-            view_id = normalize_text(view_payload.get("id"))
-            view_label = normalize_text(view_payload.get("label"))
-            if not view_id or not view_label:
-                continue
-            slot_payloads = []
-            for slot_payload in view_payload.get("slots") or []:
-                if not isinstance(slot_payload, dict):
-                    continue
-                try:
-                    slot_index = int(slot_payload.get("slot_index"))
-                except (TypeError, ValueError):
-                    continue
-                occupancy = slot_occupancy(slot_payload)
-                occupied = occupancy == "present"
-                slot_payloads.append(
-                    {
-                        "slot": slot_index,
-                        "slot_label": normalize_text(slot_payload.get("slot_label")) or f"{slot_index:02d}",
-                        "enclosure_id": f"{STORAGE_VIEW_SCOPE_PREFIX}{view_id}",
-                        "enclosure_label": view_label,
-                        "present": occupied,
-                        **({"presence_known": False} if occupancy == "unknown" else {}),
-                        "state": normalize_text(slot_payload.get("state")) or ("matched" if occupied else "empty"),
-                        "identify_active": False,
-                        "device_name": normalize_text(slot_payload.get("device_name")),
-                        "serial": normalize_text(slot_payload.get("serial")),
-                        "model": normalize_text(slot_payload.get("model")),
-                        "gptid": normalize_text(slot_payload.get("gptid")),
-                        "persistent_id_label": normalize_text(slot_payload.get("persistent_id_label")),
-                        "logical_unit_id": normalize_text(slot_payload.get("logical_unit_id")),
-                        "sas_address": normalize_text(slot_payload.get("sas_address")),
-                        "pool_name": normalize_text(slot_payload.get("pool_name")),
-                        "vdev_name": None,
-                        "health": normalize_text(slot_payload.get("health")),
-                        "topology_label": normalize_text(slot_payload.get("description"))
-                        or normalize_text(slot_payload.get("placement_key")),
-                    }
-                )
-            if not slot_payloads:
-                continue
-            scopes.append(
-                ScopeSnapshot(
-                    system_id=system_id,
-                    system_label=system_label,
-                    enclosure_id=f"{STORAGE_VIEW_SCOPE_PREFIX}{view_id}",
-                    enclosure_label=view_label,
-                    snapshot={
-                        "selected_system_id": system_id,
-                        "selected_system_label": system_label,
-                        "selected_system_platform": platform,
-                        "selected_enclosure_id": f"{STORAGE_VIEW_SCOPE_PREFIX}{view_id}",
-                        "selected_enclosure_label": view_label,
-                        "storage_view_id": view_id,
-                        "storage_view_backing_enclosure_id": normalize_text(view_payload.get("backing_enclosure_id")),
-                        "sources": sources,
-                        "platform_context": system_snapshot.get("platform_context"),
-                        "slots": slot_payloads,
-                    },
-                )
-            )
-        return scopes
+        payload = await self._fetch_storage_views_read(
+            system_id=system_id,
+            force=force_inventory,
+            reuse_sources=reuse_sources,
+        )
+        return build_storage_view_scopes(
+            system_id,
+            system_snapshot,
+            payload,
+            slot_occupancy_fn=slot_occupancy,
+        )
 
     async def _fetch_smart_summaries(
         self,
@@ -2821,16 +2858,7 @@ class HistoryCollector:
         # generic timeout only ever raises this deadline, never lowers it.
         return max(self.settings.fresh_request_timeout_seconds, self.settings.request_timeout_seconds)
 
-    @staticmethod
-    def _fresh_read_key(path: str, params: dict[str, Any]) -> tuple[Any, ...]:
-        scope = tuple(
-            sorted(
-                (str(key), str(value))
-                for key, value in params.items()
-                if key not in {"fresh", "force"} and value not in {None, ""}
-            )
-        )
-        return (path, scope)
+    _fresh_read_key = staticmethod(fresh_read_key)
 
     def _abandoned_fresh_read_age(self, key: tuple[Any, ...]) -> float | None:
         """Seconds since a fresh read of this scope timed out, while it is held."""

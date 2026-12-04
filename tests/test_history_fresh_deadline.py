@@ -9,25 +9,41 @@ the payload otherwise. No real sleeping and no network.
 from __future__ import annotations
 
 import asyncio
+import http.client
 import http.server
 import io
 import json
 import os
 import socket
+import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import urllib.parse
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from pydantic import ValidationError
 
+from app.config import (
+    SSHConfig,
+    Settings,
+    StorageViewBindingConfig,
+    StorageViewConfig,
+    SystemConfig,
+    TrueNASConfig,
+)
 from app.request_context import request_context
+from app.services.truenas_ws import TrueNASAPIError, TrueNASRawData
 from history_service.collector import HistoryCollector, ScopeSnapshot
 from history_service.config import ENV_OVERRIDES, HistorySettings
 from history_service.diagnostics import HistorySourceError
-from history_service.http_pool import KeepAliveHttpJsonClient
+from history_service.http_pool import KeepAliveHttpJsonClient, _proxy_applies
+from history_service.store import HistoryStore
+from tests.inventory_fixtures import build_inventory_service
 
 LARGE_CORE_FRESH_SMART_SECONDS = 78.5  # observed worst case on a 51-bay CORE system
 
@@ -273,6 +289,7 @@ class _LoopbackKeepAliveServer(http.server.ThreadingHTTPServer):
     def __init__(self, handler_cls: type[http.server.BaseHTTPRequestHandler]) -> None:
         self.accepted_connections = 0
         self.requests: list[tuple[str, str, dict[str, list[str]], dict[str, str]]] = []
+        self.request_bodies: list[bytes] = []
         self.drop_next_reused_once = False
         self.delay_paths: dict[str, float] = {}
         self.enclosure_ids = ("enc-1", "enc-2", "enc-3", "enc-4")
@@ -287,6 +304,9 @@ class _LoopbackKeepAliveServer(http.server.ThreadingHTTPServer):
             self.accepted_connections += 1
         return sock, addr
 
+    def handle_error(self, request, client_address) -> None:  # type: ignore[override]
+        return
+
 
 class _LoopbackKeepAliveHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -299,8 +319,7 @@ class _LoopbackKeepAliveHandler(http.server.BaseHTTPRequestHandler):
         parsed = urllib.parse.urlsplit(self.path)
         query = urllib.parse.parse_qs(parsed.query)
         content_length = int(self.headers.get("Content-Length") or "0")
-        if content_length > 0:
-            self.rfile.read(content_length)
+        raw_req_body = self.rfile.read(content_length) if content_length > 0 else b""
         with server._state_lock:
             if server.drop_next_reused_once and getattr(self, "_handled_on_conn", 0) > 0:
                 server.drop_next_reused_once = False
@@ -309,9 +328,83 @@ class _LoopbackKeepAliveHandler(http.server.BaseHTTPRequestHandler):
                 return
             self._handled_on_conn = getattr(self, "_handled_on_conn", 0) + 1
             server.requests.append((method, parsed.path, query, {k.lower(): v for k, v in self.headers.items()}))
+            server.request_bodies.append(raw_req_body)
             delay = server.delay_paths.get(parsed.path, 0.0)
         if delay > 0:
             time.sleep(delay)
+
+        if parsed.path == "/redirect-303":
+            self.send_response(303)
+            self.send_header("Location", "/redirect-target")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if parsed.path == "/redirect-307":
+            self.send_response(307)
+            self.send_header("Location", "/redirect-target")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if parsed.path == "/redirect-target":
+            payload = {"ok": True, "method": method, "echo": raw_req_body.decode("utf-8", errors="replace")}
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if parsed.path == "/oversized-fixed":
+            body = b'{"ok":true,"pad":"' + (b"x" * 4096) + b'"}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+        if parsed.path == "/oversized-chunked":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            chunk = b"x" * 512
+            try:
+                for _ in range(10):
+                    self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                    self.wfile.flush()
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+        if parsed.path == "/oversized-error-500":
+            body = b"E" * 4096
+            self.send_response(500)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+        if parsed.path == "/body-timeout-close":
+            self.close_connection = True
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Connection", "close")
+            self.send_header("Content-Length", "1000")
+            self.end_headers()
+            try:
+                self.wfile.write(b'{"ok":')
+                self.wfile.flush()
+                time.sleep(0.35)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            return
 
         if parsed.path == "/api/inventory":
             system_id = (query.get("system_id") or [server.system_ids[0]])[0]
@@ -452,17 +545,22 @@ class ForcedRefreshAndParallelEnumerationTests(unittest.IsolatedAsyncioTestCase)
         self.assertEqual(scopes[3].snapshot["slots"][0]["serial"], "SYNTH-enc-4-0")
         self.assertEqual(scopes[4].snapshot["slots"][0]["serial"], "SYNTH-BOOT-0")
 
-        # Exactly 1 force=true call (root) instead of E + 2 = 6; root_snapshot reused without re-fetching core-a.
-        forced_calls = [(path, params) for path, params in calls if params.get("force") == "true"]
-        self.assertEqual(forced_calls, [("/api/inventory", {"force": "true"})])
+        # Exactly 1 full source-refresh force=true call (root); sibling shelves and storage views
+        # pass force=true&reuse_sources=true for pass-coherent rebuilds without re-forcing sources.
+        full_forced_calls = [
+            (path, params)
+            for path, params in calls
+            if params.get("force") == "true" and params.get("reuse_sources") != "true"
+        ]
+        self.assertEqual(full_forced_calls, [("/api/inventory", {"force": "true"})])
         self.assertEqual(
             calls,
             [
                 ("/api/inventory", {"force": "true"}),
-                ("/api/inventory", {"system_id": "core-a", "enclosure_id": "enc-2"}),
-                ("/api/inventory", {"system_id": "core-a", "enclosure_id": "enc-3"}),
-                ("/api/inventory", {"system_id": "core-a", "enclosure_id": "enc-4"}),
-                ("/api/storage-views", {"system_id": "core-a"}),
+                ("/api/inventory", {"system_id": "core-a", "enclosure_id": "enc-2", "force": "true", "reuse_sources": "true"}),
+                ("/api/inventory", {"system_id": "core-a", "enclosure_id": "enc-3", "force": "true", "reuse_sources": "true"}),
+                ("/api/inventory", {"system_id": "core-a", "enclosure_id": "enc-4", "force": "true", "reuse_sources": "true"}),
+                ("/api/storage-views", {"system_id": "core-a", "force": "true", "reuse_sources": "true"}),
             ],
         )
 
@@ -479,9 +577,18 @@ class ForcedRefreshAndParallelEnumerationTests(unittest.IsolatedAsyncioTestCase)
             enclosure_id: str | None = None,
             *,
             force: bool = True,
+            reuse_sources: bool = False,
         ) -> dict[str, Any]:
             nonlocal active, peak
-            calls.append(("/api/inventory", {"system_id": system_id, "enclosure_id": enclosure_id, "force": force}))
+            calls.append((
+                "/api/inventory",
+                {
+                    "system_id": system_id,
+                    "enclosure_id": enclosure_id,
+                    "force": force,
+                    "reuse_sources": reuse_sources,
+                },
+            ))
             if system_id is None:
                 return {
                     "systems": [{"id": sid, "label": f"System {sid}"} for sid in system_ids],
@@ -517,8 +624,12 @@ class ForcedRefreshAndParallelEnumerationTests(unittest.IsolatedAsyncioTestCase)
             enclosure_id: str | None = None,
             *,
             force: bool = False,
+            reuse_sources: bool = False,
         ) -> dict[str, Any]:
-            calls.append(("/api/storage-views", {"system_id": system_id, "force": force}))
+            calls.append((
+                "/api/storage-views",
+                {"system_id": system_id, "force": force, "reuse_sources": reuse_sources},
+            ))
             return {"system_label": f"System {system_id}", "views": []}
 
         collector._fetch_inventory = fake_fetch_inventory  # type: ignore[method-assign]
@@ -543,11 +654,369 @@ class ForcedRefreshAndParallelEnumerationTests(unittest.IsolatedAsyncioTestCase)
         )
         self.assertFalse(collector._scope_enumeration_complete)
         self.assertEqual([entry["system_id"] for entry in collector._unreadable_scopes], ["sys-3"])
-        # Exactly 1 force=True per system (root for sys-1, plus sys-2, sys-3, sys-4); never on siblings/views.
-        forced = [params for _path, params in calls if params.get("force") is True]
-        self.assertEqual(len(forced), 4)
-        self.assertTrue(all(params.get("enclosure_id") is None for params in forced))
-        self.assertFalse(any(params.get("force") for path, params in calls if path == "/api/storage-views"))
+        # Exactly 1 full source-refresh force=True (without reuse_sources) per system (root for sys-1,
+        # plus sys-2, sys-3, sys-4); siblings and storage views reuse sources.
+        full_forced = [params for _path, params in calls if params.get("force") is True and not params.get("reuse_sources")]
+        self.assertEqual(len(full_forced), 4)
+        self.assertTrue(all(params.get("enclosure_id") is None for params in full_forced))
+        storage_view_calls = [params for path, params in calls if path == "/api/storage-views"]
+        self.assertTrue(all(params.get("force") is True and params.get("reuse_sources") is True for params in storage_view_calls))
+
+    async def test_root_timeout_hold_does_not_reuse_cached_root_as_fresh_forced_pass(self) -> None:
+        collector = _collector()
+        clock = [1000.0]
+        calls: list[tuple[str, dict[str, Any]]] = []
+        timed_out_once = [False]
+
+        def fake_fetch(path, params, method, body, headers, timeout):  # noqa: ANN001
+            calls.append((path, dict(params)))
+            # Pass 1: root forced read times out.
+            if not timed_out_once[0]:
+                timed_out_once[0] = True
+                raise HistorySourceError.timeout("GET /api/inventory?force=true timed out", timeout_seconds=120)
+            if path == "/api/inventory":
+                system_id = params.get("system_id") or "core-a"
+                enclosure_id = params.get("enclosure_id") or "enc-1"
+                fresh_tag = "FRESH" if params.get("force") == "true" else "CACHED"
+                return {
+                    "systems": [{"id": "core-a", "label": "Archive CORE"}],
+                    "selected_system_id": system_id,
+                    "selected_system_label": "Archive CORE",
+                    "selected_system_platform": "core",
+                    "selected_enclosure_id": enclosure_id,
+                    "selected_enclosure_label": f"Shelf {enclosure_id}",
+                    "enclosures": [{"id": "enc-1", "label": "Shelf 1"}, {"id": "enc-2", "label": "Shelf 2"}],
+                    "sources": {"api": {"enabled": True, "ok": True}},
+                    "slots": [{"slot": 0, "present": True, "serial": f"SYNTH-{fresh_tag}-{enclosure_id}"}],
+                }
+            if path == "/api/storage-views":
+                return {"system_label": "Archive CORE", "views": []}
+            raise AssertionError(f"Unexpected path: {path}")
+
+        with (
+            patch.object(collector, "_fetch_json_sync", side_effect=fake_fetch),
+            patch("history_service.collector.time.monotonic", side_effect=lambda: clock[0]),
+        ):
+            with self.assertRaises(HistorySourceError):
+                await collector._enumerate_scopes(force_inventory=True)
+
+            # 30s later: root forced read is still in timeout hold, so root falls back to cached.
+            clock[0] += 30
+            calls.clear()
+            scopes = await collector._enumerate_scopes(force_inventory=True)
+
+        # Root read fell back to cached, so core-a MUST NOT reuse root_snapshot as a forced pass:
+        # it issues an explicit system_id=core-a&force=true read and gets the fresh serial.
+        self.assertEqual(calls[0], ("/api/inventory", {}))
+        self.assertEqual(calls[1], ("/api/inventory", {"system_id": "core-a", "force": "true"}))
+        self.assertEqual(
+            calls[2],
+            ("/api/inventory", {"system_id": "core-a", "enclosure_id": "enc-2", "force": "true", "reuse_sources": "true"}),
+        )
+        self.assertEqual(
+            calls[3],
+            ("/api/storage-views", {"system_id": "core-a", "force": "true", "reuse_sources": "true"}),
+        )
+        self.assertEqual(scopes[0].snapshot["slots"][0]["serial"], "SYNTH-FRESH-enc-1")
+        self.assertEqual(scopes[1].snapshot["slots"][0]["serial"], "SYNTH-FRESH-enc-2")
+
+    async def test_system_timeout_hold_keeps_siblings_and_storage_views_unforced(self) -> None:
+        collector = _collector()
+        clock = [2000.0]
+        calls: list[tuple[str, dict[str, Any]]] = []
+
+        def fake_fetch(path, params, method, body, headers, timeout):  # noqa: ANN001
+            calls.append((path, dict(params)))
+            if path == "/api/inventory":
+                if params.get("force") == "true" and not params.get("enclosure_id"):
+                    raise HistorySourceError.timeout("forced inventory timed out", timeout_seconds=120)
+                system_id = params.get("system_id") or "core-a"
+                enclosure_id = params.get("enclosure_id") or "enc-1"
+                return {
+                    "systems": [{"id": "core-a", "label": "Archive CORE"}],
+                    "selected_system_id": system_id,
+                    "selected_system_label": "Archive CORE",
+                    "selected_system_platform": "core",
+                    "selected_enclosure_id": enclosure_id,
+                    "selected_enclosure_label": f"Shelf {enclosure_id}",
+                    "enclosures": [{"id": "enc-1"}, {"id": "enc-2"}],
+                    "sources": {"api": {"enabled": True, "ok": True}},
+                    "slots": [{"slot": 0, "present": True, "serial": f"SYNTH-CACHED-{enclosure_id}"}],
+                }
+            return {"system_label": "Archive CORE", "views": []}
+
+        with (
+            patch.object(collector, "_fetch_json_sync", side_effect=fake_fetch),
+            patch("history_service.collector.time.monotonic", side_effect=lambda: clock[0]),
+        ):
+            # Trigger timeout holds for both root and system core-a.
+            with self.assertRaises(HistorySourceError):
+                await collector._fetch_inventory(force=True)
+            with self.assertRaises(HistorySourceError):
+                await collector._fetch_inventory(system_id="core-a", force=True)
+
+            clock[0] += 30
+            calls.clear()
+            scopes = await collector._enumerate_scopes(force_inventory=True)
+
+        self.assertEqual([(s.system_id, s.enclosure_id) for s in scopes], [("core-a", "enc-1"), ("core-a", "enc-2")])
+        self.assertEqual(
+            calls,
+            [
+                ("/api/inventory", {}),
+                ("/api/inventory", {"system_id": "core-a"}),
+                ("/api/inventory", {"system_id": "core-a", "enclosure_id": "enc-2"}),
+                ("/api/storage-views", {"system_id": "core-a"}),
+            ],
+        )
+
+    async def test_two_shelf_core_forced_pass_rebuilds_sibling_and_storage_view_from_current_source_and_guards_failed_primary(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            settings = Settings()
+            settings.app.snapshot_cache_ttl_seconds = 60
+            settings.app.source_bundle_cache_ttl_seconds = 60
+            system = SystemConfig(
+                id="core-a",
+                label="Archive CORE",
+                truenas=TrueNASConfig(platform="core"),
+                ssh=SSHConfig(enabled=False),
+                storage_views=[
+                    StorageViewConfig(
+                        id="boot-doms",
+                        label="Boot SATADOMs",
+                        kind="boot_devices",
+                        template_id="satadom-pair-2",
+                        binding=StorageViewBindingConfig(
+                            mode="pool",
+                            pool_names=["boot-pool"],
+                        ),
+                    )
+                ],
+            )
+            current_serial_b = ["SYNTH-B-PASS1"]
+            current_serial_boot = ["SYNTH-BOOT-PASS1"]
+            fail_api = [False]
+
+            async def fetch_all(*_args: Any, **_kwargs: Any) -> TrueNASRawData:
+                if fail_api[0]:
+                    raise TrueNASAPIError("Synthetic TrueNAS API outage")
+                return TrueNASRawData(
+                    enclosures=[
+                        {
+                            "id": "shelf-a",
+                            "name": "Shelf A",
+                            "elements": [{"slot": 1, "descriptor": "Slot 1", "dev": "da0", "status": "OK"}],
+                        },
+                        {
+                            "id": "shelf-b",
+                            "name": "Shelf B",
+                            "elements": [{"slot": 1, "descriptor": "Slot 1", "dev": "da1", "status": "OK"}],
+                        },
+                    ],
+                    disks=[
+                        {
+                            "name": "da0",
+                            "serial": "SYNTH-A-PASS1",
+                            "size": 1000,
+                            "enclosure": {"id": "shelf-a", "slot": 0},
+                        },
+                        {
+                            "name": "da1",
+                            "serial": current_serial_b[0],
+                            "size": 1000,
+                            "enclosure": {"id": "shelf-b", "slot": 0},
+                        },
+                        {
+                            "name": "ada0",
+                            "serial": current_serial_boot[0],
+                            "size": 64000,
+                            "pool": "boot-pool",
+                        },
+                    ],
+                    pools=[],
+                    disk_temperatures={},
+                    smart_test_results=[],
+                )
+
+            api_client = AsyncMock()
+            api_client.fetch_all.side_effect = fetch_all
+            service = build_inventory_service(
+                settings,
+                system,
+                api_client,
+                AsyncMock(),
+                temp_dir,
+            )
+            store = HistoryStore(str(Path(temp_dir) / "history.db"))
+            collector = HistoryCollector(
+                HistorySettings(
+                    sqlite_path=str(Path(temp_dir) / "history.db"),
+                    backup_dir=str(Path(temp_dir) / "backups"),
+                    startup_grace_seconds=0,
+                ),
+                store,
+            )
+
+            async def route_fetch_enumeration(
+                path: str,
+                params: dict[str, Any],
+                *,
+                force: bool,
+                reuse_sources: bool = False,
+            ) -> dict[str, Any]:
+                enclosure_id = params.get("enclosure_id")
+                if path == "/api/inventory":
+                    kwargs: dict[str, Any] = {
+                        "force_refresh": force,
+                        "selected_enclosure_id": enclosure_id,
+                        "allow_stale_cache": not force,
+                        "require_discovery": True,
+                    }
+                    if force and reuse_sources:
+                        kwargs["force_source_refresh"] = False
+                    snapshot = await service.get_snapshot(**kwargs)
+                    payload = snapshot.model_dump(mode="json")
+                    payload["systems"] = [{"id": "core-a", "label": "Archive CORE"}]
+                    return payload
+                if path == "/api/storage-views":
+                    kwargs = {
+                        "force_refresh": force,
+                        "selected_enclosure_id": enclosure_id,
+                        "require_discovery": True,
+                    }
+                    if force and reuse_sources:
+                        kwargs["force_source_refresh"] = False
+                    runtime = await service.get_storage_view_runtime(**kwargs)
+                    return runtime.model_dump(mode="json")
+                raise AssertionError(f"Unexpected path: {path}")
+
+            async def fake_fetch_enum_result(
+                path: str,
+                params: dict[str, Any],
+                *,
+                force: bool,
+                reuse_sources: bool = False,
+            ):
+                from history_service.collector import _EnumerationRead
+
+                payload = await route_fetch_enumeration(
+                    path, params, force=force, reuse_sources=reuse_sources,
+                )
+                return _EnumerationRead(payload=payload, forced_succeeded=bool(force))
+
+            collector._fetch_enumeration_result = fake_fetch_enum_result  # type: ignore[method-assign]
+
+            # Pass 1: warm both shelves and storage view with Pass 1 serials.
+            pass1_scopes = await collector._enumerate_scopes(force_inventory=True)
+            self.assertEqual(api_client.fetch_all.await_count, 1)
+            by_id_1 = {scope.enclosure_id: scope for scope in pass1_scopes}
+            self.assertEqual(by_id_1["shelf-b"].snapshot["slots"][0]["serial"], "SYNTH-B-PASS1")
+            self.assertEqual(
+                by_id_1["storage-view:boot-doms"].snapshot["slots"][0]["serial"],
+                "SYNTH-BOOT-PASS1",
+            )
+
+            # Expire per-shelf cache (simulating normal 60s poll interval > 30s TTL) and swap disks.
+            expired = datetime.now(timezone.utc) - timedelta(seconds=5)
+            service._cache_until["shelf-a"] = expired
+            service._cache_until["shelf-b"] = expired
+            current_serial_b[0] = "SYNTH-B-PASS2"
+            current_serial_boot[0] = "SYNTH-BOOT-PASS2"
+
+            # Pass 2: forced enumeration refreshes TrueNAS API ONCE and MUST see Pass 2 serials on shelf B & storage view.
+            pass2_scopes = await collector._enumerate_scopes(force_inventory=True)
+            self.assertEqual(api_client.fetch_all.await_count, 2)
+            by_id_2 = {scope.enclosure_id: scope for scope in pass2_scopes}
+            self.assertEqual(by_id_2["shelf-b"].snapshot["slots"][0]["serial"], "SYNTH-B-PASS2")
+            self.assertEqual(
+                by_id_2["storage-view:boot-doms"].snapshot["slots"][0]["serial"],
+                "SYNTH-BOOT-PASS2",
+            )
+
+            # Also verify unexpired per-shelf cache is rebuilt when disks swap again on Pass 3.
+            current_serial_b[0] = "SYNTH-B-PASS3"
+            current_serial_boot[0] = "SYNTH-BOOT-PASS3"
+            pass3_scopes = await collector._enumerate_scopes(force_inventory=True)
+            self.assertEqual(api_client.fetch_all.await_count, 3)
+            by_id_3 = {scope.enclosure_id: scope for scope in pass3_scopes}
+            self.assertEqual(by_id_3["shelf-b"].snapshot["slots"][0]["serial"], "SYNTH-B-PASS3")
+            self.assertEqual(
+                by_id_3["storage-view:boot-doms"].snapshot["slots"][0]["serial"],
+                "SYNTH-BOOT-PASS3",
+            )
+
+            # Pass 4: primary TrueNAS API refresh fails -> shelf A is api_untrusted, and cached shelf B
+            # MUST NOT remain eligible for history either in collector or in InventoryService reuse_sources reads!
+            fail_api[0] = True
+            pass4_scopes = await collector._enumerate_scopes(force_inventory=True)
+            self.assertEqual(api_client.fetch_all.await_count, 4)
+            self.assertEqual([scope.enclosure_id for scope in pass4_scopes], ["shelf-a"])
+            self.assertEqual(collector._scope_skip_reason(pass4_scopes[0].snapshot), "api_untrusted")
+            self.assertFalse(collector._scope_enumeration_complete)
+            self.assertTrue(
+                any(
+                    entry["enclosure_id"] == "shelf-b" and entry["reason"] == "api_untrusted"
+                    for entry in collector._unreadable_scopes
+                )
+            )
+            # Even a direct InventoryService reuse-sources read of shelf B reflects the failed Pass 4 source bundle.
+            direct_shelf_b = await service.get_snapshot(
+                force_refresh=True,
+                selected_enclosure_id="shelf-b",
+                allow_stale_cache=False,
+                force_source_refresh=False,
+            )
+            self.assertFalse(direct_shelf_b.sources["api"].ok)
+            self.assertEqual(api_client.fetch_all.await_count, 4)
+
+    async def test_inventory_and_storage_views_routes_forward_reuse_sources_to_service(self) -> None:
+        from app import main as app_main
+        from app import routes as app_routes
+        from app.models.domain import InventorySnapshot, StorageViewRuntimePayload
+
+        snapshot = InventorySnapshot(slots=[], refresh_interval_seconds=30)
+        runtime = StorageViewRuntimePayload(system_id="core-a", views=[])
+        service = Mock()
+        service.get_snapshot = AsyncMock(return_value=snapshot)
+        service.get_storage_view_runtime = AsyncMock(return_value=runtime)
+        registry = Mock()
+        registry.get_service.return_value = service
+        app = app_main.create_app()
+        inv_route = next(r for r in app.routes if getattr(r, "path", None) == "/api/inventory")
+        sv_route = next(r for r in app.routes if getattr(r, "path", None) == "/api/storage-views")
+        request = Mock()
+        with (
+            patch.object(app_routes, "get_inventory_registry", return_value=registry),
+            patch.object(app_routes, "runtime_warnings_for", return_value=[]),
+            patch.object(app_routes, "live_write_policy", return_value=None),
+        ):
+            await inv_route.endpoint(
+                request=request,
+                force=True,
+                reuse_sources=True,
+                system_id="core-a",
+                enclosure_id="shelf-b",
+            )
+            await sv_route.endpoint(
+                force=True,
+                reuse_sources=True,
+                system_id="core-a",
+            )
+        service.get_snapshot.assert_awaited_once_with(
+            force_refresh=True,
+            selected_enclosure_id="shelf-b",
+            allow_stale_cache=False,
+            require_discovery=True,
+            force_source_refresh=False,
+        )
+        service.get_storage_view_runtime.assert_awaited_once_with(
+            force_refresh=True,
+            selected_enclosure_id=None,
+            require_discovery=True,
+            force_source_refresh=False,
+        )
 
 
 class KeepAliveHttpPoolTests(unittest.IsolatedAsyncioTestCase):
@@ -586,8 +1055,18 @@ class KeepAliveHttpPoolTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(len(self.server.requests), 5)
         self.assertEqual(self.server.accepted_connections, 1)
-        forced = [req for req in self.server.requests if req[2].get("force") == ["true"]]
-        self.assertEqual(len(forced), 1)
+        full_forced = [
+            req
+            for req in self.server.requests
+            if req[2].get("force") == ["true"] and req[2].get("reuse_sources") != ["true"]
+        ]
+        reused_forced = [
+            req
+            for req in self.server.requests
+            if req[2].get("force") == ["true"] and req[2].get("reuse_sources") == ["true"]
+        ]
+        self.assertEqual(len(full_forced), 1)
+        self.assertEqual(len(reused_forced), 4)
         self.assertTrue(all(req[3].get("x-request-id") == "a" * 32 for req in self.server.requests))
 
     def test_keep_alive_pool_retries_stale_reused_connection_and_applies_per_request_timeout(self) -> None:
@@ -667,11 +1146,225 @@ class KeepAliveHttpPoolTests(unittest.IsolatedAsyncioTestCase):
             for scope_id in ("enc-1", "enc-2", "enc-3", "enc-4", f"storage-view:boot-{system_id}")
         ]
         self.assertEqual([(scope.system_id, scope.enclosure_id) for scope in scopes], expected_scopes)
-        # 3 systems x (1 forced + 3 sibling + 1 storage-view) = 15 requests, only 3 force=true (down from 16).
+        # 3 systems x (1 full forced + 3 reuse_sources sibling + 1 reuse_sources storage-view) = 15 requests,
+        # only 3 full source-refresh force=true calls (down from 16).
         self.assertEqual(len(self.server.requests), 15)
-        forced = [req for req in self.server.requests if req[2].get("force") == ["true"]]
-        self.assertEqual(len(forced), 3)
+        full_forced = [
+            req
+            for req in self.server.requests
+            if req[2].get("force") == ["true"] and req[2].get("reuse_sources") != ["true"]
+        ]
+        self.assertEqual(len(full_forced), 3)
         self.assertLessEqual(self.server.accepted_connections, 3)
+
+    def test_keep_alive_pool_enforces_inbound_byte_limit_on_pooled_and_urllib_paths(self) -> None:
+        pool = KeepAliveHttpJsonClient(max_connections_per_origin=2, max_response_bytes=1024)
+        try:
+            for endpoint in ("/oversized-fixed", "/oversized-chunked", "/oversized-error-500"):
+                with self.subTest(endpoint=endpoint):
+                    with self.assertRaises(HistorySourceError) as caught:
+                        pool.fetch_json(
+                            url=f"{self.base_url}{endpoint}",
+                            path=endpoint,
+                            params={},
+                            method="GET",
+                            body=None,
+                            headers={},
+                            timeout_seconds=5,
+                        )
+                    self.assertEqual(caught.exception.kind, "source_bad_payload")
+                    self.assertIn("1024", str(caught.exception))
+                    # Oversized connection must be closed and discarded, never pooled.
+                    self.assertEqual(pool._pools, {})
+
+            # urllib fallback success response enforces max_response_bytes.
+            oversized_body = b'{"ok":true,"pad":"' + (b"y" * 2048) + b'"}'
+            with patch(
+                "history_service.http_pool.urllib.request.urlopen",
+                return_value=io.BytesIO(oversized_body),
+            ):
+                with self.assertRaises(HistorySourceError) as caught_urllib:
+                    pool.fetch_json(
+                        url=f"{self.base_url}/healthz",
+                        path="/healthz",
+                        params={},
+                        method="GET",
+                        body=None,
+                        headers={},
+                        timeout_seconds=5,
+                    )
+                self.assertEqual(caught_urllib.exception.kind, "source_bad_payload")
+
+            # urllib fallback HTTPError body enforces max_response_bytes.
+            http_err = urllib.error.HTTPError(
+                url=f"{self.base_url}/error",
+                code=500,
+                msg="Internal Server Error",
+                hdrs={},
+                fp=io.BytesIO(b"Z" * 2048),
+            )
+            with patch("history_service.http_pool.urllib.request.urlopen", side_effect=http_err):
+                with self.assertRaises(HistorySourceError) as caught_err:
+                    pool.fetch_json(
+                        url=f"{self.base_url}/error",
+                        path="/error",
+                        params={},
+                        method="GET",
+                        body=None,
+                        headers={},
+                        timeout_seconds=5,
+                    )
+                self.assertEqual(caught_err.exception.kind, "source_bad_payload")
+        finally:
+            pool.close_all()
+
+    def test_keep_alive_pool_redirects_follow_location_without_replaying_original_post(self) -> None:
+        pool = KeepAliveHttpJsonClient(max_connections_per_origin=2)
+        try:
+            # 303 switches POST -> GET without replaying POST /redirect-303.
+            res_303 = pool.fetch_json(
+                url=f"{self.base_url}/redirect-303",
+                path="/redirect-303",
+                params={},
+                method="POST",
+                body=b'{"slots":[0]}',
+                headers={"Content-Type": "application/json"},
+                timeout_seconds=5,
+            )
+            self.assertEqual(res_303, {"ok": True, "method": "GET", "echo": ""})
+            self.assertEqual(
+                [(m, p) for m, p, _q, _h in self.server.requests],
+                [("POST", "/redirect-303"), ("GET", "/redirect-target")],
+            )
+
+            self.server.requests.clear()
+            self.server.request_bodies.clear()
+            # 307 preserves POST + body without replaying POST /redirect-307.
+            res_307 = pool.fetch_json(
+                url=f"{self.base_url}/redirect-307",
+                path="/redirect-307",
+                params={},
+                method="POST",
+                body=b'{"slots":[1]}',
+                headers={"Content-Type": "application/json"},
+                timeout_seconds=5,
+            )
+            self.assertEqual(res_307, {"ok": True, "method": "POST", "echo": '{"slots":[1]}'})
+            self.assertEqual(
+                [(m, p) for m, p, _q, _h in self.server.requests],
+                [("POST", "/redirect-307"), ("POST", "/redirect-target")],
+            )
+        finally:
+            pool.close_all()
+
+    def test_keep_alive_pool_does_not_retry_non_idempotent_post_on_stale_socket(self) -> None:
+        pool = KeepAliveHttpJsonClient(max_connections_per_origin=2)
+        try:
+            # Prime a keep-alive connection.
+            first = pool.fetch_json(
+                url=f"{self.base_url}/healthz",
+                path="/healthz",
+                params={},
+                method="GET",
+                body=None,
+                headers={},
+                timeout_seconds=5,
+            )
+            self.assertTrue(first["ok"])
+            self.assertEqual(self.server.accepted_connections, 1)
+
+            # Drop the reused socket during a POST: must NOT silently replay the POST.
+            self.server.drop_next_reused_once = True
+            with self.assertRaises(HistorySourceError) as caught:
+                pool.fetch_json(
+                    url=f"{self.base_url}/api/slots/smart-batch",
+                    path="/api/slots/smart-batch",
+                    params={},
+                    method="POST",
+                    body=b'{"slots":[0]}',
+                    headers={"Content-Type": "application/json"},
+                    timeout_seconds=5,
+                )
+            self.assertEqual(caught.exception.kind, "source_unreachable")
+            # No second TCP connection was opened to replay the POST.
+            self.assertEqual(self.server.accepted_connections, 1)
+        finally:
+            pool.close_all()
+
+    def test_keep_alive_pool_closes_response_socket_on_body_timeout(self) -> None:
+        pool = KeepAliveHttpJsonClient(max_connections_per_origin=2)
+        observed_responses: list[http.client.HTTPResponse] = []
+        observed_sockets: list[socket.socket] = []
+        original_getresponse = http.client.HTTPConnection.getresponse
+
+        def tracking_getresponse(conn_self: http.client.HTTPConnection) -> http.client.HTTPResponse:
+            sock = conn_self.sock
+            if sock is not None:
+                observed_sockets.append(sock)
+            resp = original_getresponse(conn_self)
+            observed_responses.append(resp)
+            return resp
+
+        try:
+            with patch.object(http.client.HTTPConnection, "getresponse", tracking_getresponse):
+                with self.assertRaises(HistorySourceError) as caught:
+                    pool.fetch_json(
+                        url=f"{self.base_url}/body-timeout-close",
+                        path="/body-timeout-close",
+                        params={},
+                        method="GET",
+                        body=None,
+                        headers={},
+                        timeout_seconds=0.05,
+                    )
+            self.assertEqual(caught.exception.kind, "source_timeout")
+            self.assertEqual(len(observed_responses), 1)
+            self.assertTrue(observed_responses[0].isclosed())
+            self.assertIsNone(observed_responses[0].fp)
+            self.assertEqual(len(observed_sockets), 1)
+            self.assertEqual(observed_sockets[0].fileno(), -1)
+        finally:
+            pool.close_all()
+
+    def test_proxy_bypass_uses_full_authority_for_ports_and_ipv6_literals(self) -> None:
+        with patch(
+            "history_service.http_pool.urllib.request.getproxies",
+            return_value={"http": "http://proxy.example.test:3128"},
+        ):
+            # Port-qualified no_proxy matches host:port authority identically to urllib.
+            with patch.dict(os.environ, {"no_proxy": "example.test:8080"}, clear=False):
+                self.assertFalse(_proxy_applies("http", "example.test:8080"))
+                self.assertTrue(_proxy_applies("http", "example.test:9090"))
+
+            # IPv6 bracketed authority with port matches urllib.request.proxy_bypass.
+            seen_authorities: list[str] = []
+
+            def spy_proxy_bypass(host: str) -> bool:
+                seen_authorities.append(host)
+                return host in {"[::1]:8000", "example.test:8080"}
+
+            with patch("history_service.http_pool.urllib.request.proxy_bypass", side_effect=spy_proxy_bypass):
+                pool = KeepAliveHttpJsonClient()
+                try:
+                    with patch.object(
+                        KeepAliveHttpJsonClient,
+                        "_fetch_via_urlopen",
+                        return_value={"ok": True},
+                    ) as mock_urlopen:
+                        # Proxy applies for non-bypassed IPv6 port -> routed to urllib with full authority checked.
+                        pool.fetch_json(
+                            url="http://[::1]:9000/healthz",
+                            path="/healthz",
+                            params={},
+                            method="GET",
+                            body=None,
+                            headers={},
+                            timeout_seconds=1,
+                        )
+                        self.assertEqual(seen_authorities, ["[::1]:9000"])
+                        mock_urlopen.assert_called_once()
+                finally:
+                    pool.close_all()
 
 
 if __name__ == "__main__":

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import contextlib
 import http.client
+import io
 import json
 import socket
 import ssl
@@ -9,13 +11,18 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import urllib.response
 from collections import deque
 from typing import Any
 
 from history_service.diagnostics import HistorySourceError
+from history_service.operation_bounds import MAX_RESPONSE_BYTES
 
 DEFAULT_MAX_CONNECTIONS_PER_ORIGIN = 8
 DEFAULT_IDLE_TIMEOUT_SECONDS = 15.0
+DEFAULT_MAX_RESPONSE_BYTES = MAX_RESPONSE_BYTES
+DEFAULT_MAX_REDIRECTS = 10
+_READ_CHUNK_BYTES = 65536
 _STALE_REUSED_CONNECTION_ERRORS = (
     http.client.RemoteDisconnected,
     http.client.BadStatusLine,
@@ -23,8 +30,15 @@ _STALE_REUSED_CONNECTION_ERRORS = (
     BrokenPipeError,
     ConnectionAbortedError,
 )
+_IDEMPOTENT_RETRY_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
+_CROSS_ORIGIN_STRIP_HEADERS = frozenset({"authorization", "cookie"})
+_BODY_STRIP_HEADERS = frozenset({"content-length", "content-type"})
 _STDLIB_URLOPEN = urllib.request.urlopen
+
+
+class _ResponseTooLargeError(ValueError):
+    """Raised when an HTTP response exceeds the configured inbound byte cap."""
 
 
 def _close_quietly(connection: http.client.HTTPConnection) -> None:
@@ -44,14 +58,66 @@ def _enable_tcp_nodelay(connection: http.client.HTTPConnection) -> None:
         pass
 
 
-def _proxy_applies(scheme: str, host: str) -> bool:
+def _authority_for_proxy(parsed: urllib.parse.SplitResult) -> str:
+    """Return the exact host[:port] authority form urllib passes to proxy_bypass."""
+    return parsed.netloc.rpartition("@")[2]
+
+
+def _proxy_applies(scheme: str, authority: str) -> bool:
     proxies = urllib.request.getproxies()
     if not proxies.get(scheme):
         return False
     try:
-        return not urllib.request.proxy_bypass(host)
+        return not urllib.request.proxy_bypass(authority)
     except Exception:  # noqa: BLE001 - fall back conservatively when proxy bypass lookup fails.
         return True
+
+
+def _check_content_length(headers: Any, *, max_bytes: int, method: str, url: str) -> None:
+    if headers is None:
+        return
+    raw_length = headers.get("Content-Length")
+    if raw_length is None:
+        return
+    try:
+        declared = int(str(raw_length).strip())
+    except ValueError:
+        return
+    if declared > max_bytes:
+        raise _ResponseTooLargeError(
+            f"{method} {url} declared Content-Length {declared} exceeding limit of {max_bytes} bytes"
+        )
+
+
+def _read_bounded_body(reader: Any, *, max_bytes: int, method: str, url: str) -> bytes:
+    limit = max(1, int(max_bytes))
+    if not isinstance(reader, (io.IOBase, urllib.response.addbase)):
+        chunk = reader.read(limit + 1)
+        if not chunk:
+            return b""
+        if isinstance(chunk, str):
+            chunk = chunk.encode("utf-8", errors="replace")
+        if len(chunk) > limit:
+            raise _ResponseTooLargeError(
+                f"{method} {url} response exceeded limit of {limit} bytes"
+            )
+        return chunk
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        remaining = (limit + 1) - total
+        chunk = reader.read(min(_READ_CHUNK_BYTES, remaining))
+        if not chunk:
+            break
+        if isinstance(chunk, str):
+            chunk = chunk.encode("utf-8", errors="replace")
+        total += len(chunk)
+        if total > limit:
+            raise _ResponseTooLargeError(
+                f"{method} {url} response exceeded limit of {limit} bytes"
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def _decode_and_validate_json_payload(raw_body: bytes, *, method: str, url: str) -> dict[str, Any]:
@@ -88,6 +154,46 @@ def _build_rejected_error(
     return failure
 
 
+def _prepare_redirect(
+    *,
+    current_url: str,
+    current_key: tuple[str, str, int],
+    current_method: str,
+    current_body: bytes | None,
+    current_headers: dict[str, str],
+    status_code: int,
+    location: str,
+) -> tuple[str, str, bytes | None, dict[str, str]]:
+    redirect_url = urllib.parse.urljoin(current_url, location)
+    redirect_parsed = urllib.parse.urlsplit(redirect_url)
+    redirect_scheme = redirect_parsed.scheme.lower()
+    if redirect_scheme not in {"http", "https"} or not redirect_parsed.hostname:
+        raise HistorySourceError.unreachable(
+            f"{current_method} {current_url} redirected to unsupported URL {redirect_url}"
+        )
+    redirect_port = redirect_parsed.port or (443 if redirect_scheme == "https" else 80)
+    redirect_key = (redirect_scheme, redirect_parsed.hostname, redirect_port)
+
+    next_method = current_method
+    next_body = current_body
+    strip_headers: set[str] = set()
+    if status_code in {301, 302, 303} and current_method.upper() not in {"GET", "HEAD"}:
+        next_method = "GET"
+        next_body = None
+        strip_headers.update(_BODY_STRIP_HEADERS)
+    if redirect_key != current_key:
+        strip_headers.update(_CROSS_ORIGIN_STRIP_HEADERS)
+    if strip_headers:
+        next_headers = {
+            name: value
+            for name, value in current_headers.items()
+            if name.lower() not in strip_headers
+        }
+    else:
+        next_headers = dict(current_headers)
+    return redirect_url, next_method, next_body, next_headers
+
+
 class KeepAliveHttpJsonClient:
     """Thread-safe stdlib HTTP/1.1 keep-alive connection pool for JSON requests."""
 
@@ -96,9 +202,13 @@ class KeepAliveHttpJsonClient:
         *,
         max_connections_per_origin: int = DEFAULT_MAX_CONNECTIONS_PER_ORIGIN,
         idle_timeout_seconds: float = DEFAULT_IDLE_TIMEOUT_SECONDS,
+        max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
+        max_redirects: int = DEFAULT_MAX_REDIRECTS,
     ) -> None:
         self._max_connections_per_origin = max(1, int(max_connections_per_origin))
         self._idle_timeout_seconds = max(0.0, float(idle_timeout_seconds))
+        self._max_response_bytes = max(1, int(max_response_bytes))
+        self._max_redirects = max(0, int(max_redirects))
         self._lock = threading.Lock()
         self._pools: dict[tuple[str, str, int], deque[tuple[http.client.HTTPConnection, float]]] = {}
         self._ssl_context: ssl.SSLContext | None = None
@@ -194,102 +304,147 @@ class KeepAliveHttpJsonClient:
         headers: dict[str, str],
         timeout_seconds: int | float,
     ) -> dict[str, Any]:
-        parsed = urllib.parse.urlsplit(url)
-        scheme = parsed.scheme.lower()
-        host = parsed.hostname
-        if (
-            self._urlopen_patched()
-            or scheme not in {"http", "https"}
-            or not host
-            or parsed.username is not None
-            or parsed.password is not None
-            or _proxy_applies(scheme, host)
-        ):
-            return self._fetch_via_urlopen(
-                url=url,
-                path=path,
-                params=params,
-                method=method,
-                body=body,
-                headers=headers,
-                timeout_seconds=timeout_seconds,
-            )
+        current_url = url
+        current_method = method
+        current_body = body
+        current_headers = dict(headers)
 
-        port = parsed.port or (443 if scheme == "https" else 80)
-        key = (scheme, host, port)
-        request_target = parsed.path or "/"
-        if parsed.query:
-            request_target = f"{request_target}?{parsed.query}"
-        send_headers = dict(headers)
-        lower_keys = {header_name.lower() for header_name in send_headers}
-        if "connection" not in lower_keys:
-            send_headers["Connection"] = "keep-alive"
-        if "accept" not in lower_keys:
-            send_headers["Accept"] = "application/json"
-        if body is not None and "content-length" not in lower_keys:
-            send_headers["Content-Length"] = str(len(body))
-
-        for attempt in range(2):
-            conn, reused = self._acquire(key, timeout_seconds)
-            reusable = False
-            try:
-                if not reused and conn.sock is None:
-                    conn.connect()
-                    _enable_tcp_nodelay(conn)
-                conn.request(method, request_target, body=body, headers=send_headers)
-                response = conn.getresponse()
-                raw_body = response.read()
-                status_code = response.status
-                response_headers = response.headers
-                reusable = (
-                    not response.will_close
-                    and response.version >= 11
-                    and conn.sock is not None
-                )
-            except _STALE_REUSED_CONNECTION_ERRORS as exc:
-                _close_quietly(conn)
-                if reused and attempt == 0:
-                    continue
-                raise HistorySourceError.unreachable(f"{method} {url} failed: {exc}") from exc
-            except TimeoutError as exc:
-                _close_quietly(conn)
-                raise HistorySourceError.timeout(
-                    f"{method} {url} timed out after {timeout_seconds}s",
-                    timeout_seconds=timeout_seconds,
-                ) from exc
-            except (OSError, http.client.HTTPException) as exc:
-                _close_quietly(conn)
-                raise HistorySourceError.unreachable(f"{method} {url} failed: {exc}") from exc
-
-            if reusable:
-                self._release(key, conn)
-            else:
-                _close_quietly(conn)
-
-            if status_code in _REDIRECT_STATUS_CODES and response_headers.get("Location"):
+        for redirect_hop in range(self._max_redirects + 1):
+            parsed = urllib.parse.urlsplit(current_url)
+            scheme = parsed.scheme.lower()
+            host = parsed.hostname
+            authority = _authority_for_proxy(parsed)
+            if (
+                self._urlopen_patched()
+                or scheme not in {"http", "https"}
+                or not host
+                or parsed.username is not None
+                or parsed.password is not None
+                or _proxy_applies(scheme, authority)
+            ):
                 return self._fetch_via_urlopen(
-                    url=url,
+                    url=current_url,
                     path=path,
                     params=params,
-                    method=method,
-                    body=body,
-                    headers=headers,
+                    method=current_method,
+                    body=current_body,
+                    headers=current_headers,
                     timeout_seconds=timeout_seconds,
+                    max_response_bytes=self._max_response_bytes,
                 )
+
+            port = parsed.port or (443 if scheme == "https" else 80)
+            key = (scheme, host, port)
+            request_target = parsed.path or "/"
+            if parsed.query:
+                request_target = f"{request_target}?{parsed.query}"
+            send_headers = dict(current_headers)
+            lower_keys = {header_name.lower() for header_name in send_headers}
+            if "connection" not in lower_keys:
+                send_headers["Connection"] = "keep-alive"
+            if "accept" not in lower_keys:
+                send_headers["Accept"] = "application/json"
+            if current_body is not None and "content-length" not in lower_keys:
+                send_headers["Content-Length"] = str(len(current_body))
+
+            can_retry_stale = current_method.upper() in _IDEMPOTENT_RETRY_METHODS
+            max_attempts = 2 if can_retry_stale else 1
+            raw_body = b""
+            status_code = 0
+            response_headers: Any = None
+            for attempt in range(max_attempts):
+                conn, reused = self._acquire(key, timeout_seconds)
+                reusable = False
+                try:
+                    if not reused and conn.sock is None:
+                        conn.connect()
+                        _enable_tcp_nodelay(conn)
+                    conn.request(current_method, request_target, body=current_body, headers=send_headers)
+                    with contextlib.closing(conn.getresponse()) as response:
+                        status_code = response.status
+                        response_headers = response.headers
+                        _check_content_length(
+                            response_headers,
+                            max_bytes=self._max_response_bytes,
+                            method=current_method,
+                            url=current_url,
+                        )
+                        raw_body = _read_bounded_body(
+                            response,
+                            max_bytes=self._max_response_bytes,
+                            method=current_method,
+                            url=current_url,
+                        )
+                        reusable = (
+                            not response.will_close
+                            and response.version >= 11
+                            and conn.sock is not None
+                        )
+                except _ResponseTooLargeError as exc:
+                    _close_quietly(conn)
+                    raise HistorySourceError.bad_payload(str(exc)) from exc
+                except _STALE_REUSED_CONNECTION_ERRORS as exc:
+                    _close_quietly(conn)
+                    if reused and can_retry_stale and attempt == 0:
+                        continue
+                    raise HistorySourceError.unreachable(
+                        f"{current_method} {current_url} failed: {exc}"
+                    ) from exc
+                except TimeoutError as exc:
+                    _close_quietly(conn)
+                    raise HistorySourceError.timeout(
+                        f"{current_method} {current_url} timed out after {timeout_seconds}s",
+                        timeout_seconds=timeout_seconds,
+                    ) from exc
+                except (OSError, http.client.HTTPException) as exc:
+                    _close_quietly(conn)
+                    raise HistorySourceError.unreachable(
+                        f"{current_method} {current_url} failed: {exc}"
+                    ) from exc
+
+                if reusable:
+                    self._release(key, conn)
+                else:
+                    _close_quietly(conn)
+                break
+            else:
+                raise HistorySourceError.unreachable(
+                    f"{current_method} {current_url} failed: exhausted connection retry"
+                )
+
+            location = response_headers.get("Location") if response_headers is not None else None
+            if status_code in _REDIRECT_STATUS_CODES and location:
+                if redirect_hop >= self._max_redirects:
+                    raise HistorySourceError.unreachable(
+                        f"{current_method} {current_url} exceeded maximum redirects ({self._max_redirects})"
+                    )
+                current_url, current_method, current_body, current_headers = _prepare_redirect(
+                    current_url=current_url,
+                    current_key=key,
+                    current_method=current_method,
+                    current_body=current_body,
+                    current_headers=current_headers,
+                    status_code=status_code,
+                    location=location,
+                )
+                continue
+
             if status_code < 200 or status_code >= 300:
                 detail = raw_body.decode("utf-8", errors="replace")
                 raise _build_rejected_error(
-                    method=method,
-                    url=url,
+                    method=current_method,
+                    url=current_url,
                     path=path,
                     params=params,
                     status_code=status_code,
                     detail=detail,
-                    retry_after=response_headers.get("Retry-After"),
+                    retry_after=response_headers.get("Retry-After") if response_headers is not None else None,
                 )
-            return _decode_and_validate_json_payload(raw_body, method=method, url=url)
+            return _decode_and_validate_json_payload(raw_body, method=current_method, url=current_url)
 
-        raise HistorySourceError.unreachable(f"{method} {url} failed: exhausted connection retry")
+        raise HistorySourceError.unreachable(
+            f"{current_method} {current_url} exceeded maximum redirects ({self._max_redirects})"
+        )
 
     @staticmethod
     def _fetch_via_urlopen(
@@ -301,6 +456,7 @@ class KeepAliveHttpJsonClient:
         body: bytes | None,
         headers: dict[str, str],
         timeout_seconds: int | float,
+        max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
     ) -> dict[str, Any]:
         request = urllib.request.Request(
             url,
@@ -310,9 +466,42 @@ class KeepAliveHttpJsonClient:
         )
         try:
             with urllib.request.urlopen(request, timeout=timeout_seconds) as response:
-                payload = json.load(response)
+                _check_content_length(
+                    getattr(response, "headers", None),
+                    max_bytes=max_response_bytes,
+                    method=method,
+                    url=url,
+                )
+                raw_body = _read_bounded_body(
+                    response,
+                    max_bytes=max_response_bytes,
+                    method=method,
+                    url=url,
+                )
+        except _ResponseTooLargeError as exc:
+            raise HistorySourceError.bad_payload(str(exc)) from exc
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")
+            try:
+                _check_content_length(
+                    exc.headers,
+                    max_bytes=max_response_bytes,
+                    method=method,
+                    url=url,
+                )
+                raw_error = _read_bounded_body(
+                    exc,
+                    max_bytes=max_response_bytes,
+                    method=method,
+                    url=url,
+                )
+            except _ResponseTooLargeError as size_exc:
+                raise HistorySourceError.bad_payload(str(size_exc)) from size_exc
+            finally:
+                try:
+                    exc.close()
+                except Exception:  # noqa: BLE001 - best-effort error stream cleanup.
+                    pass
+            detail = raw_error.decode("utf-8", errors="replace")
             raise _build_rejected_error(
                 method=method,
                 url=url,
@@ -329,15 +518,5 @@ class KeepAliveHttpJsonClient:
                 f"{method} {url} timed out after {timeout_seconds}s",
                 timeout_seconds=timeout_seconds,
             ) from exc
-        except json.JSONDecodeError as exc:
-            raise HistorySourceError.bad_payload(
-                f"{method} {url} returned invalid JSON: {exc}"
-            ) from exc
 
-        if isinstance(payload, dict) and payload.get("ok") is False:
-            raise HistorySourceError.error_reply(
-                str(payload.get("detail") or f"{method} {url} returned an application error.")
-            )
-        if not isinstance(payload, dict):
-            raise HistorySourceError.bad_payload(f"{method} {url} returned a non-object JSON payload.")
-        return payload
+        return _decode_and_validate_json_payload(raw_body, method=method, url=url)
