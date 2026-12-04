@@ -3157,6 +3157,9 @@
   function writePolicyControls() {
     const controls = [
       ...ledButtons,
+      ...(typeof diskInventorySyncButtons !== "undefined" && Array.isArray(diskInventorySyncButtons)
+        ? diskInventorySyncButtons
+        : []),
       clearMappingButton,
       importMappingsButton,
       enclosureAliasEditButton,
@@ -3306,6 +3309,9 @@
     state.writePolicy = nextPolicy;
     renderWritePolicyNotice();
     syncWritePolicyControls();
+    if (typeof renderDiskInventorySyncControls === "function") {
+      renderDiskInventorySyncControls();
+    }
     renderReadUiAuth();
   }
 
@@ -11753,6 +11759,9 @@
       setStatus("Select a system before syncing its TrueNAS disk inventory.", "error");
       return;
     }
+    if (typeof writeBlockedByPolicy === "function" && writeBlockedByPolicy()) {
+      return;
+    }
     if (state.diskInventorySync[mode]) return;
     const sequence = state.diskInventorySync.sequence = (state.diskInventorySync.sequence || 0) + 1;
     const owner = { mode, systemId, sequence, result: null };
@@ -11797,9 +11806,12 @@
     };
     showProgress();
     const progressTimerId = window.setInterval(showProgress, 1000);
+    let pollTimerId = null;
+    let activeAuthToken = state.writeAuthRequestToken || 0;
     try {
       let result;
       try {
+        activeAuthToken = state.writeAuthRequestToken || 0;
         result = await fetchJson(`/api/systems/${encodeURIComponent(systemId)}/disk-inventory-sync`, {
           method: "POST",
           readUiAuth: true,
@@ -11830,13 +11842,36 @@
         if (systemId !== (state.selectedSystemId || state.snapshot?.selected_system_id)) break;
         publish(result);
         if (!["WAITING", "RUNNING", "UNKNOWN"].includes(result?.state) || !Number.isInteger(result?.job_id)) break;
-        await new Promise((resolve) => window.setTimeout(resolve, 5000));
+        await new Promise((resolve) => {
+          pollTimerId = window.setTimeout(resolve, 5000);
+        });
+        pollTimerId = null;
         if (systemId !== (state.selectedSystemId || state.snapshot?.selected_system_id)) break;
+        const pollAuthToken = state.writeAuthRequestToken || 0;
         try {
           result = await fetchJson(`/api/systems/${encodeURIComponent(systemId)}/disk-inventory-sync?job_id=${result.job_id}`, {
             method: "GET", readUiAuth: true,
           });
-        } catch (_error) {
+        } catch (error) {
+          const status = Number(error?.status);
+          const tokenCurrent = pollAuthToken === (state.writeAuthRequestToken || 0);
+          let rejected = false;
+          if (status === 401 || status === 403) {
+            rejected = true;
+            if (tokenCurrent && typeof handleWriteRejection === "function") {
+              handleWriteRejection(error);
+            }
+          } else if (tokenCurrent && typeof handleWriteRejection === "function") {
+            rejected = Boolean(handleWriteRejection(error));
+          }
+          if (rejected) {
+            result = {
+              state: "UNKNOWN",
+              job_id: result?.job_id,
+              message: `Could not check the disk sync job: ${error?.message || error}`,
+            };
+            break;
+          }
           result = { state: "UNKNOWN", job_id: result?.job_id,
             message: "The disk sync job's state is unknown. Checking again; TrueNAS will queue a new sync if requested." };
         }
@@ -11853,9 +11888,16 @@
       }
     } catch (error) {
       window.clearInterval(progressTimerId);
+      if (activeAuthToken === (state.writeAuthRequestToken || 0) && typeof handleWriteRejection === "function") {
+        handleWriteRejection(error);
+      }
       publish({ state: "FAILED", message: `TrueNAS disk inventory sync failed: ${error.message || error}` });
     } finally {
       window.clearInterval(progressTimerId);
+      if (pollTimerId !== null && typeof window.clearTimeout === "function") {
+        window.clearTimeout(pollTimerId);
+        pollTimerId = null;
+      }
       releaseAdmission();
       if (observations.get(observationKey) === owner) observations.delete(observationKey);
       // Limit finished history, not outstanding requests or watched jobs. A

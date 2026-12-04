@@ -58,6 +58,20 @@ const MAX_LEASE_MS = 120_000;
 const MIN_LEASE_MS = 500;
 // A watchdog whose heartbeat is older than this is not watching.
 const HEARTBEAT_STALE_MS = 5000;
+const DEFAULT_CLEAR_REQUEST_MS = 60_000;
+const DEFAULT_CLEAR_ATTEMPTS = 3;
+
+function clearOperationBudgetMs({ attempts = DEFAULT_CLEAR_ATTEMPTS, verifyMs = 45_000, pollMs = 3000, requestMs = DEFAULT_CLEAR_REQUEST_MS } = {}) {
+  const tries = Math.max(1, Number(attempts) || DEFAULT_CLEAR_ATTEMPTS);
+  const req = Math.max(100, Number(requestMs) || DEFAULT_CLEAR_REQUEST_MS);
+  const verify = Math.max(0, Number(verifyMs) || 0);
+  const poll = Math.max(50, Number(pollMs) || 3000);
+  let backoff = 0;
+  for (let attempt = 1; attempt < tries; attempt += 1) backoff += Math.min(poll, 2000) * attempt;
+  // Worst case: every attempt uses requestMs + retry backoff, then verifyMs
+  // plus one final readIdentify that started just before the verify deadline.
+  return Math.max(2000, tries * req + backoff + verify + req);
+}
 
 // Milliseconds on CLOCK_MONOTONIC (process.hrtime): the same clock in every
 // process on this host, never stepped by NTP or an operator, and comparable
@@ -108,8 +122,8 @@ function leaseCapMs(entry) {
 // Has this lease run out? Judged on the monotonic clock; the wall clock can
 // only end it early (a forward step clears sooner, which is safe). Without a
 // monotonic stamp from this boot there is nothing trustworthy: expired.
-function leaseExpired(entry, { mono = monoNow(), wall = Date.now() } = {}) {
-  if (!entry || !Number.isFinite(entry.armedMono) || (entry.bootId ?? null) !== bootId()) return true;
+function leaseExpired(entry, { mono = monoNow(), wall = Date.now(), currentBootId = bootId() } = {}) {
+  if (!entry || !Number.isFinite(entry.armedMono) || (entry.bootId ?? null) !== currentBootId) return true;
   const cap = leaseCapMs(entry);
   const age = mono - entry.armedMono;
   if (age < 0 || age >= cap) return true;
@@ -288,15 +302,19 @@ class LedLedger {
     });
   }
 
-  // Merge fields into matching entries (the watchdog's own bookkeeping).
+  // Merge fields into matching entries (watchdog/supervisor bookkeeping).
+  // When `fields` is a function, it receives the live entry under the lock and
+  // returns an object of fields to merge, or null/undefined to leave untouched.
   update(match, fields) {
     return this.withLock(() => {
       const armed = this.read();
       let changed = 0;
       const next = armed.map((item) => {
         if (!matches(item, match)) return item;
+        const patch = typeof fields === "function" ? fields(item) : fields;
+        if (!patch || typeof patch !== "object") return item;
         changed += 1;
-        return { ...item, ...fields };
+        return { ...item, ...patch };
       });
       if (changed) this.write(next);
       return changed;
@@ -351,7 +369,7 @@ function scopeQuery(entry) {
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // Read the bay's identify state once: { off: bool } or { error }.
-async function readIdentify(entry, { fetchImpl = fetch, requestMs = 60_000 } = {}) {
+async function readIdentify(entry, { fetchImpl = fetch, requestMs = DEFAULT_CLEAR_REQUEST_MS } = {}) {
   try {
     const response = await fetchImpl(`${entry.origin}/api/inventory${scopeQuery(entry)}`, {
       headers: { Accept: "application/json" }, signal: AbortSignal.timeout(requestMs),
@@ -368,7 +386,7 @@ async function readIdentify(entry, { fetchImpl = fetch, requestMs = 60_000 } = {
 }
 
 // Turn one armed light off out of band and verify it reads back off.
-async function clearAndVerify(entry, { fetchImpl = fetch, attempts = 3, verifyMs = 45_000, pollMs = 3000, requestMs = 60_000 } = {}) {
+async function clearAndVerify(entry, { fetchImpl = fetch, attempts = DEFAULT_CLEAR_ATTEMPTS, verifyMs = 45_000, pollMs = 3000, requestMs = DEFAULT_CLEAR_REQUEST_MS } = {}) {
   const result = { target: { path: entry.path, system_id: entry.system_id, enclosure_id: entry.enclosure_id }, slot: entry.slot, cleared: false, verified: false, detail: null };
   for (let attempt = 1; attempt <= attempts && !result.cleared; attempt += 1) {
     try {
@@ -437,8 +455,61 @@ async function sweepLedger(ledger, options = {}) {
   return { at: new Date().toISOString(), armed: armed.length, results, ok: remaining === 0 && results.every((r) => r.verified), remaining };
 }
 
+const EMPTY_CLEARING_CLAIM = Object.freeze({
+  clearingOwner: null,
+  clearingAt: null,
+  clearingMono: null,
+  clearingStartedMono: null,
+  clearingBootId: null,
+  clearingRequestId: null,
+});
+
+// Which actor ("watchdog" or "supervisor") holds an active, bounded clearing
+// ownership claim for this lease request, or null if none / stale / other boot.
+function activeClearingOwner(entry, { mono = monoNow(), wall = Date.now(), maxAgeMs, maxSpanMs = null, currentBootId = bootId() } = {}) {
+  if (!entry || !(maxAgeMs > 0)) return null;
+  if (typeof entry.clearingOwner === "string" && entry.clearingOwner) {
+    if ((entry.clearingRequestId || null) !== (entry.requestId || null)) return null;
+    if (Number.isFinite(entry.clearingMono)) {
+      if ((entry.clearingBootId ?? entry.bootId ?? null) !== currentBootId) return null;
+      const monoAge = mono - entry.clearingMono;
+      if (!(monoAge >= 0 && monoAge < maxAgeMs)) return null;
+      if (Number.isFinite(entry.clearingStartedMono)) {
+        const span = mono - entry.clearingStartedMono;
+        if (span < 0) return null;
+        if (maxSpanMs > 0 && span >= maxSpanMs) return null;
+      }
+      return entry.clearingOwner;
+    }
+    if (!entry.clearingAt) return null;
+    const wallAt = Date.parse(entry.clearingAt);
+    if (!Number.isFinite(wallAt)) return null;
+    const wallAge = wall - wallAt;
+    return wallAge >= 0 && wallAge < maxAgeMs ? entry.clearingOwner : null;
+  }
+  // Legacy / fallback watchdogClearing* fields without unified clearingOwner.
+  if (entry.watchdogClearingRequestId && entry.requestId && entry.watchdogClearingRequestId !== entry.requestId) return null;
+  if (Number.isFinite(entry.watchdogClearingMono)) {
+    if ((entry.watchdogClearingBootId ?? entry.bootId ?? null) !== currentBootId) return null;
+    const monoAge = mono - entry.watchdogClearingMono;
+    if (!(monoAge >= 0 && monoAge < maxAgeMs)) return null;
+    if (Number.isFinite(entry.watchdogClearingStartedMono)) {
+      const span = mono - entry.watchdogClearingStartedMono;
+      if (span < 0) return null;
+      if (maxSpanMs > 0 && span >= maxSpanMs) return null;
+    }
+    return "watchdog";
+  }
+  if (!entry.watchdogClearingAt) return null;
+  const wallAt = Date.parse(entry.watchdogClearingAt);
+  if (!Number.isFinite(wallAt)) return null;
+  const wallAge = wall - wallAt;
+  return wallAge >= 0 && wallAge < maxAgeMs ? "watchdog" : null;
+}
+
 module.exports = {
   LedLedger, armedEntry, clearAndVerify, readIdentify, sweepLedger, pidAlive, targetOf, writeDurable, fsyncDir,
-  monoNow, bootId, leaseExpired, leaseCapMs, heartbeatFresh, keyOf, acknowledged,
-  DEFAULT_LEASE_MS, MAX_LEASE_MS, MIN_LEASE_MS, HEARTBEAT_STALE_MS,
+  monoNow, bootId, leaseExpired, leaseCapMs, heartbeatFresh, keyOf, acknowledged, clearOperationBudgetMs,
+  activeClearingOwner, EMPTY_CLEARING_CLAIM,
+  DEFAULT_LEASE_MS, MAX_LEASE_MS, MIN_LEASE_MS, HEARTBEAT_STALE_MS, DEFAULT_CLEAR_REQUEST_MS, DEFAULT_CLEAR_ATTEMPTS,
 };

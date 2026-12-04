@@ -36,10 +36,21 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
-const { LedLedger, clearAndVerify, readIdentify, pidAlive, targetOf, writeDurable, monoNow, bootId, leaseExpired, keyOf, acknowledged } = require("./ledger");
+const {
+  LedLedger, clearAndVerify, readIdentify, pidAlive, targetOf, writeDurable, monoNow, bootId, leaseExpired, keyOf, acknowledged,
+  clearOperationBudgetMs, activeClearingOwner, EMPTY_CLEARING_CLAIM, DEFAULT_CLEAR_REQUEST_MS, DEFAULT_CLEAR_ATTEMPTS,
+} = require("./ledger");
+
+const EMPTY_WATCHDOG_CLEARING = Object.freeze({
+  watchdogClearingAt: null,
+  watchdogClearingMono: null,
+  watchdogClearingStartedMono: null,
+  watchdogClearingBootId: null,
+  watchdogClearingRequestId: null,
+});
 
 function parseArgs(argv) {
-  const args = { pollMs: 1000, settleMs: 15_000, recheckMs: 5000, verifyMs: 45_000, maxLifeMs: 30 * 60_000 };
+  const args = { pollMs: 1000, settleMs: 15_000, recheckMs: 5000, verifyMs: 45_000, requestMs: DEFAULT_CLEAR_REQUEST_MS, maxLifeMs: 30 * 60_000 };
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i];
     const next = () => argv[++i];
@@ -50,6 +61,7 @@ function parseArgs(argv) {
     else if (flag === "--settle-ms") args.settleMs = Number(next());
     else if (flag === "--recheck-ms") args.recheckMs = Number(next());
     else if (flag === "--verify-ms") args.verifyMs = Number(next());
+    else if (flag === "--request-ms") args.requestMs = Number(next());
     else if (flag === "--max-life-ms") args.maxLifeMs = Number(next());
     else throw new Error(`unknown argument ${flag}`);
   }
@@ -81,7 +93,170 @@ async function run(args) {
       // the exit status still carries the result
     }
   };
-  const verifyOptions = { verifyMs: args.verifyMs, pollMs: Math.min(3000, Math.max(100, Math.floor(args.verifyMs / 10))) };
+  const verifyOptions = {
+    attempts: DEFAULT_CLEAR_ATTEMPTS,
+    verifyMs: args.verifyMs,
+    pollMs: Math.min(3000, Math.max(100, Math.floor(args.verifyMs / 10))),
+    requestMs: args.requestMs,
+  };
+  const clearBudgetMs = clearOperationBudgetMs(verifyOptions);
+  const clearingTimeoutMs = Math.max(2000, args.requestMs + args.verifyMs + 3000);
+  const clearingMaxSpanMs = Math.max(clearingTimeoutMs, clearBudgetMs + 3000);
+  const otherActorActive = (liveEntry, { mono, wall, currentBootId }) => {
+    const holder = activeClearingOwner(liveEntry, {
+      mono,
+      wall,
+      maxAgeMs: clearingTimeoutMs,
+      maxSpanMs: clearingMaxSpanMs,
+      currentBootId,
+    });
+    return Boolean(holder && holder !== "watchdog" && (holder !== "supervisor" || pidAlive(liveEntry.ownerPid)));
+  };
+  const claimClearing = (entry, claimBootId, { readStartedMono = null } = {}) => {
+    let claimedStartedMono = null;
+    const updated = ledger.update({ ...targetOf(entry), requestId: entry.requestId }, (liveEntry) => {
+      const nowMono = monoNow();
+      const nowWall = Date.now();
+      const nowIso = new Date(nowWall).toISOString();
+      if (otherActorActive(liveEntry, { mono: nowMono, wall: nowWall, currentBootId: claimBootId })) {
+        return null;
+      }
+      if (
+        Number.isFinite(readStartedMono) &&
+        Number.isFinite(liveEntry.supervisorClearedMono) &&
+        (liveEntry.supervisorClearedBootId ?? liveEntry.bootId ?? null) === claimBootId &&
+        (liveEntry.supervisorClearedRequestId || null) === (liveEntry.requestId || null) &&
+        liveEntry.supervisorClearedMono >= readStartedMono
+      ) {
+        return null;
+      }
+      claimedStartedMono = nowMono;
+      return {
+        clearingOwner: "watchdog",
+        clearingAt: nowIso,
+        clearingMono: nowMono,
+        clearingStartedMono: nowMono,
+        clearingBootId: claimBootId,
+        clearingRequestId: liveEntry.requestId,
+        watchdogClearingAt: nowIso,
+        watchdogClearingMono: nowMono,
+        watchdogClearingStartedMono: nowMono,
+        watchdogClearingBootId: claimBootId,
+        watchdogClearingRequestId: liveEntry.requestId,
+        watchdogClearedAt: null,
+        watchdogClearedMono: null,
+        watchdogClearedBootId: null,
+        watchdogClearedRequestId: null,
+        watchdogRecheckedAt: null,
+        watchdogRecheckedMono: null,
+        watchdogRecheckedBootId: null,
+        watchdogRecheckedRequestId: null,
+      };
+    });
+    return updated > 0 ? claimedStartedMono : null;
+  };
+  const refreshClearing = (entry, startedMono, claimBootId) => {
+    try {
+      ledger.update({ ...targetOf(entry), requestId: entry.requestId }, (liveEntry) => {
+        const nowMono = monoNow();
+        if (nowMono - startedMono >= clearBudgetMs) return null;
+        if (
+          liveEntry.clearingOwner !== "watchdog" ||
+          liveEntry.clearingStartedMono !== startedMono ||
+          (liveEntry.clearingBootId ?? null) !== claimBootId
+        ) {
+          return null;
+        }
+        const nowIso = new Date().toISOString();
+        return {
+          clearingAt: nowIso,
+          clearingMono: nowMono,
+          watchdogClearingAt: nowIso,
+          watchdogClearingMono: nowMono,
+        };
+      });
+    } catch {
+      // the clear continues; supervisor bounds stale stamps
+    }
+  };
+  const markClearFinished = (entry, startedMono, claimBootId, verified) => {
+    try {
+      ledger.update({ ...targetOf(entry), requestId: entry.requestId }, (liveEntry) => {
+        const ownsClaim =
+          liveEntry.clearingOwner === "watchdog" &&
+          liveEntry.clearingStartedMono === startedMono &&
+          (liveEntry.clearingBootId ?? null) === claimBootId;
+        if (!ownsClaim) return null;
+        const nowIso = verified ? new Date().toISOString() : null;
+        const nowMono = verified ? monoNow() : null;
+        const currentBootId = verified ? bootId() : null;
+        return {
+          ...EMPTY_CLEARING_CLAIM,
+          ...EMPTY_WATCHDOG_CLEARING,
+          watchdogClearedAt: nowIso,
+          watchdogClearedMono: nowMono,
+          watchdogClearedBootId: currentBootId,
+          watchdogClearedRequestId: verified ? liveEntry.requestId : null,
+          watchdogRecheckedAt: nowIso,
+          watchdogRecheckedMono: nowMono,
+          watchdogRecheckedBootId: currentBootId,
+          watchdogRecheckedRequestId: verified ? liveEntry.requestId : null,
+        };
+      });
+    } catch {
+      // the ledger is re-read on the next poll
+    }
+  };
+  const markRechecked = (entry) => {
+    try {
+      const currentBootId = bootId();
+      ledger.update({ ...targetOf(entry), requestId: entry.requestId }, (liveEntry) => {
+        const nowMono = monoNow();
+        const nowWall = Date.now();
+        if (otherActorActive(liveEntry, { mono: nowMono, wall: nowWall, currentBootId })) {
+          return null;
+        }
+        return {
+          watchdogRecheckedAt: new Date(nowWall).toISOString(),
+          watchdogRecheckedMono: nowMono,
+          watchdogRecheckedBootId: currentBootId,
+          watchdogRecheckedRequestId: liveEntry.requestId,
+        };
+      });
+    } catch {
+      // the ledger is re-read on the next poll
+    }
+  };
+  const runTrackedClear = async (entry, options = {}) => {
+    // Atomically verify under the ledger lock that this lease request is still
+    // armed and unclaimed by the supervisor, claim bounded clearing ownership,
+    // refresh while active up to the clear budget, and release in finally.
+    const claimBootId = bootId();
+    let startedMono = null;
+    try {
+      startedMono = claimClearing(entry, claimBootId, options);
+    } catch (error) {
+      receipt.problems.push(`claim: ${String(error && error.message ? error.message : error).slice(0, 120)}`);
+      return null;
+    }
+    if (!Number.isFinite(startedMono)) return null;
+    let active = true;
+    const refreshMs = Math.max(50, Math.min(args.pollMs, 1000));
+    const refreshTimer = setInterval(() => {
+      if (!active) return;
+      if (monoNow() - startedMono >= clearBudgetMs) return;
+      refreshClearing(entry, startedMono, claimBootId);
+    }, refreshMs);
+    let outcome = null;
+    try {
+      outcome = await clearAndVerify(entry, verifyOptions);
+    } finally {
+      active = false;
+      clearInterval(refreshTimer);
+      markClearFinished(entry, startedMono, claimBootId, Boolean(outcome && outcome.verified));
+    }
+    return outcome;
+  };
   // The heartbeat runs on its own timer, so a long out-of-band CLEAR never
   // makes the watchdog look dead to the crawler.
   beat();
@@ -115,26 +290,20 @@ async function run(args) {
         if (!expired && !ownerGone) continue;
         const reason = ownerGone ? "owner-gone" : "lease-expired";
         if (!last?.verified) {
-          // Tell the crawler's supervisor this lease is being cleared (a slow
-          // CLEAR + verify is not an overrun).
-          try {
-            ledger.update({ ...targetOf(entry), requestId: entry.requestId }, { watchdogClearingAt: new Date().toISOString() });
-          } catch {
-            // the clear goes ahead regardless
-          }
-          const outcome = await clearAndVerify(entry, verifyOptions);
+          const outcome = await runTrackedClear(entry);
+          if (!outcome) continue;
           handled.set(key, { ...generation, at: monoNow(), verified: outcome.verified });
           receipt.cleared.push({ slot: entry.slot, system_id: entry.system_id, enclosure_id: entry.enclosure_id, reason, verified: outcome.verified, detail: outcome.detail, at: new Date().toISOString() });
-          if (outcome.verified) ledger.update({ ...targetOf(entry), requestId: entry.requestId }, { watchdogClearedAt: new Date().toISOString() });
           save();
           continue;
         }
         // Already cleared once: re-check periodically; a late IDENTIFY is cleared again.
         if (monoNow() - last.at < (ownerGone ? Math.min(args.recheckMs, args.settleMs) : args.recheckMs)) continue;
         const readAt = monoNow();
-        const read = await readIdentify(entry);
+        const read = await readIdentify(entry, { requestMs: args.requestMs });
         if (read.off !== true) {
-          const outcome = await clearAndVerify(entry, verifyOptions);
+          const outcome = await runTrackedClear(entry, { readStartedMono: readAt });
+          if (!outcome) continue;
           handled.set(key, { ...generation, at: monoNow(), verified: outcome.verified, settledFrom: outcome.verified ? monoNow() : null });
           receipt.cleared.push({ slot: entry.slot, system_id: entry.system_id, enclosure_id: entry.enclosure_id, reason: `${reason}-again`, verified: outcome.verified, detail: outcome.detail, at: new Date().toISOString() });
           save();
@@ -145,6 +314,8 @@ async function run(args) {
         if (ownerGone && acknowledged(entry) && readAt - (last.settledFrom || last.at) >= args.settleMs) {
           ledger.disarm(entry);
           handled.delete(key);
+        } else {
+          markRechecked(entry);
         }
       }
       if (!ownerAlive) {
