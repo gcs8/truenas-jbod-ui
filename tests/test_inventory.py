@@ -6593,6 +6593,85 @@ class InventoryBmcCorrelationTests(unittest.TestCase):
             self.assertEqual(slot_views[2].led_backend, "supermicro_bmc")
             self.assertEqual(slot_views[2].raw_status["bmc_slot_number"], 2)
 
+    def test_correlate_esxi_host_bmc_enclosure_mismatch_does_not_refetch_rejected_storcli_disk(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            settings = Settings()
+            system = SystemConfig(
+                id="ft-node-mismatch",
+                default_profile_id=SUPERMICRO_FATTWIN_FRONT_6_PROFILE_ID,
+                truenas=TrueNASConfig(platform="esxi"),
+                ssh=SSHConfig(enabled=True, host="esxi-synth-1.example.test", user="root"),
+                bmc=BMCConfig(enabled=True, host="192.0.2.20", username="ADMIN", password="synthetic-test-password"),
+            )
+            service = build_inventory_service(
+                settings,
+                system,
+                AsyncMock(),
+                AsyncMock(),
+                temp_dir,
+                bmc_service=MagicMock(),
+            )
+            ssh_data = ParsedSSHData(
+                esxi_storcli_physical_drives=[
+                    {
+                        "controller_id": "c0",
+                        "enclosure_id": "8",
+                        "slot": 2,
+                        "slot_key": "8:2",
+                        "serial": "SYNTH-STORCLI-E8",
+                        "model": "SYNTH-DISK-A",
+                        "size": "4 TB",
+                        "interface": "SAS",
+                        "state": "Onln",
+                    },
+                    {
+                        "controller_id": "c0",
+                        "enclosure_id": "252",
+                        "slot": 3,
+                        "slot_key": "252:3",
+                        "serial": "SYNTH-STORCLI-ONLY-3",
+                        "model": "SYNTH-DISK-B",
+                        "size": "4 TB",
+                        "interface": "SAS",
+                        "state": "Onln",
+                    },
+                ],
+                esxi_storcli_virtual_drives=[],
+            )
+            bmc_inventory = BMCInventory(
+                system_model="SuperServer SYS-F629P3-RC1B",
+                drives=[
+                    BMCDriveRecord(
+                        controller_id=0,
+                        physical_index=0,
+                        slot_number=2,
+                        enclosure_id="252",
+                        model="SYNTH-DISK-BMC",
+                        serial="SYNTH-BMC-2",
+                        size_bytes=4_000_000_000_000,
+                        health="ONLINE",
+                    )
+                ],
+            )
+
+            slot_views, _enclosures, _selected_meta, _layout_rows, _layout_slot_count, _layout_columns = service._correlate_esxi_host(
+                ssh_data,
+                [],
+                None,
+                bmc_inventory,
+            )
+
+            self.assertIsNone(slot_views[2].serial)
+            self.assertFalse(slot_views[2].present)
+            self.assertEqual(slot_views[2].state, SlotState.unknown)
+            self.assertFalse(slot_views[2].led_supported)
+            self.assertEqual(
+                slot_views[2].raw_status["bmc_observation"]["admission"],
+                "identity-conflict-or-ambiguous",
+            )
+            self.assertTrue(slot_views[3].present)
+            self.assertEqual(slot_views[3].serial, "SYNTH-STORCLI-ONLY-3")
+
     def test_correlate_esxi_host_does_not_emit_aoc_warning_for_fattwin_bmc_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             settings = Settings()
@@ -11596,6 +11675,47 @@ Enclosure Status diagnostic page:
                 "disk/by-id/scsi-SSAMSUNG_MZILT3T8HALS_007_S49PNA0N308960",
                 "sdk",
                 "disk/by-path/pci-0000:01:00.0-sas-exp0x500605b0000272ff-phy24-lun-0",
+            ],
+        )
+
+    def test_build_quantastor_smart_devices_ranks_linux_sd_letters_before_by_path(self) -> None:
+        settings = Settings()
+        system = SystemConfig(
+            id="quantastor-synth",
+            label="Quantastor Synthetic",
+            default_profile_id="supermicro-ssg-2028r-shared-front-24",
+            truenas=TrueNASConfig(
+                platform="quantastor",
+                api_user="jbodmap",
+                api_password="synthetic-test-password",
+            ),
+            ssh=SSHConfig(enabled=True, host="192.0.2.10", user="jbodmap", commands=[]),
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            service = InventoryService(
+                settings=settings,
+                system=system,
+                truenas_client=AsyncMock(),
+                ssh_probe=AsyncMock(),
+                bmc_service=None,
+                mapping_store=MappingStore(Path(temp_dir) / "mappings.json"),
+                profile_registry=ProfileRegistry(settings),
+            )
+            smart_devices = service._build_quantastor_smart_devices(
+                disk={
+                    "devicePath": "/dev/disk/by-path/pci-0000:01:00.0-sas-phy0-lun-0",
+                },
+                merged_raw={},
+                cli_hint={"device": "/dev/sdaa"},
+                hw_hint=None,
+                pool_hint=None,
+            )
+
+        self.assertEqual(
+            smart_devices[:2],
+            [
+                "sdaa",
+                "disk/by-path/pci-0000:01:00.0-sas-phy0-lun-0",
             ],
         )
 

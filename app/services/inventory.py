@@ -9341,6 +9341,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                 raw_slot_status["present"] = None
                 self._record_ambiguous_bmc_bay(raw_slot_status, warnings, bmc_slot_number, ambiguous_rows)
             disk = None
+            bmc_enclosure_mismatch = False
             if bmc_disk is not None and isinstance(bmc_disk.slot, int):
                 bmc_enclosure_id = normalize_text(bmc_disk.raw.get("bmc_enclosure_id"))
                 # BMC controller numbers are not StorCLI controller numbers.
@@ -9349,11 +9350,12 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                     normalize_text(disk.raw.get("storcli_enclosure_id")) != bmc_enclosure_id
                 ):
                     disk = None
+                    bmc_enclosure_mismatch = True
 
-            if disk is None and isinstance(bmc_slot_number, int):
+            if disk is None and not bmc_enclosure_mismatch and isinstance(bmc_slot_number, int):
                 disk = disks_by_bmc_slot.get(bmc_slot_number)
 
-            if disk is None:
+            if disk is None and not bmc_enclosure_mismatch:
                 disk = disks_by_slot.get((selected_option.id, slot)) or disks_by_slot.get((None, slot))
             if manual_only:
                 # A layout with an unvalidated bay order (#1068) takes no disk
@@ -9441,6 +9443,8 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                     else:
                         self._apply_bmc_serial_match_to_raw_slot_status(raw_slot_status, bmc_disk, disk)
                 else:
+                    if disk is None:
+                        raw_slot_status["present"] = None
                     raw_slot_status["bmc_observation"] = {
                         "source": "supermicro_bmc", "serial": bmc_disk.serial,
                         "enclosure_id": bmc_disk.raw.get("bmc_enclosure_id"),
@@ -10402,7 +10406,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                 return
             seen.add(key)
 
-            if re.match(r"^(?:sd|da|ada|nvd)\d+$", key):
+            if re.match(r"^(?:(?:sd|da|ada|nvd)\d+|sd[a-z]+)$", key):
                 direct_candidates.append(normalized)
             elif key.startswith("disk/by-id/scsi-"):
                 stable_candidates.append(normalized)

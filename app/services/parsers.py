@@ -137,7 +137,7 @@ from app.services.profile_registry import (
 
 
 DEVICE_REGEX = re.compile(
-    r"(?P<device>(?:/dev/)?(?:(?:da|ada|sd|nvd)\d+|nvme\d+(?:n\d+)?|multipath/disk[0-9A-Za-z-]+)(?:p\d+)?)",
+    r"(?P<device>(?:/dev/)?(?:(?:da|ada|sd|nvd)\d+|(?<![A-Za-z0-9_-])sd[a-z]+\d*(?![A-Za-z0-9_-])|nvme\d+(?:n\d+)?|multipath/disk[0-9A-Za-z-]+)(?:p\d+)?)",
     re.IGNORECASE,
 )
 # Same token set as DEVICE_REGEX, but the device may not start inside a longer
@@ -147,7 +147,7 @@ DEVICE_REGEX = re.compile(
 # the unanchored DEVICE_REGEX.
 DEVICE_NAME_REGEX = re.compile(
     r"(?<![A-Za-z0-9])"
-    r"(?P<device>(?:/dev/)?(?:(?:da|ada|sd|nvd)\d+|nvme\d+(?:n\d+)?|multipath/disk[0-9A-Za-z-]+)(?:p\d+)?)",
+    r"(?P<device>(?:/dev/)?(?:(?:da|ada|sd|nvd)\d+|(?<![A-Za-z0-9_-])sd[a-z]+\d*(?![A-Za-z0-9_-])|nvme\d+(?:n\d+)?|multipath/disk[0-9A-Za-z-]+)(?:p\d+)?)",
     re.IGNORECASE,
 )
 GPTID_REGEX = re.compile(r"(?P<gptid>(?:/dev/)?gptid/[A-Za-z0-9\-_.]+)", re.IGNORECASE)
@@ -428,6 +428,8 @@ def normalize_device_name(value: str | None) -> str | None:
     if not match:
         return value.strip().removeprefix("/dev/")
     normalized = match.group("device").removeprefix("/dev/")
+    if len(normalized) > 2 and normalized[:2].lower() == "sd" and normalized[2].isalpha():
+        return normalized
     return re.sub(r"(p\d+)$", "", normalized, flags=re.IGNORECASE)
 
 
@@ -3388,7 +3390,7 @@ def parse_zpool_status(output: str) -> dict[str, ZpoolMember]:
     }
 
     for raw_line in output.splitlines():
-        line = raw_line.rstrip()
+        line = raw_line.rstrip().expandtabs(8)
         stripped = line.strip()
 
         if stripped.startswith("pool:"):

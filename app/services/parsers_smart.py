@@ -1383,6 +1383,47 @@ def parse_smartctl_text_enrichment(output: str) -> dict[str, Any]:
     sas_ports = _extract_smartctl_sas_ports_text(output)
     sata_phy_events = _extract_smartctl_sata_phy_text(output)
 
+    first_phy: dict[str, str | None] | None = None
+    active_phy: dict[str, str | None] | None = None
+    current_phy: dict[str, str | None] | None = None
+
+    def _is_active_sas_phy(phy: dict[str, str | None]) -> bool:
+        attached_addr = phy.get("attached_sas_address")
+        if attached_addr not in {None, "0x0"}:
+            return True
+        attached_type = phy.get("attached_device_type")
+        if attached_type and attached_type.lower() != "no device attached":
+            return True
+        rate = phy.get("negotiated_link_rate")
+        if rate:
+            lowered_rate = rate.lower()
+            if any(unit in lowered_rate for unit in ("gbps", "gb/s", "mbps", "mb/s")):
+                return True
+        return False
+
+    def _flush_phy() -> None:
+        nonlocal first_phy, active_phy, current_phy
+        if not current_phy:
+            current_phy = None
+            return
+        if any(
+            current_phy.get(key) is not None
+            for key in ("sas_address", "attached_sas_address", "negotiated_link_rate")
+        ):
+            if first_phy is None:
+                first_phy = current_phy
+            if active_phy is None and _is_active_sas_phy(current_phy):
+                active_phy = current_phy
+        current_phy = None
+
+    def _record_phy_field(field: str, value: str | None) -> None:
+        nonlocal current_phy
+        if current_phy is not None and field in current_phy:
+            _flush_phy()
+        if current_phy is None:
+            current_phy = {}
+        current_phy[field] = value
+
     for raw_line in output.splitlines():
         line = raw_line.strip()
         cache_toggle = next(
@@ -1420,12 +1461,18 @@ def parse_smartctl_text_enrichment(output: str) -> dict[str, Any]:
             transport_protocol = normalize_text(line.split(":", 1)[1])
         elif line.startswith("Logical Unit id:"):
             logical_unit_id = format_hex_identifier(line.split(":", 1)[1])
+        elif line == "Protocol Specific port log page for SAS SSP" or line.startswith(
+            ("relative target port id =", "phy identifier =")
+        ):
+            _flush_phy()
+        elif line.startswith("attached device type:"):
+            _record_phy_field("attached_device_type", normalize_text(line.split(":", 1)[1]))
         elif line.startswith("SAS address ="):
-            sas_address = format_hex_identifier(line.split("=", 1)[1])
+            _record_phy_field("sas_address", format_hex_identifier(line.split("=", 1)[1]))
         elif line.startswith("attached SAS address ="):
-            attached_sas_address = format_hex_identifier(line.split("=", 1)[1])
+            _record_phy_field("attached_sas_address", format_hex_identifier(line.split("=", 1)[1]))
         elif line.startswith("negotiated logical link rate:"):
-            negotiated_link_rate = normalize_text(line.split(":", 1)[1])
+            _record_phy_field("negotiated_link_rate", normalize_text(line.split(":", 1)[1]))
         elif line.startswith("TRIM Command:"):
             value = normalize_text(line.split(":", 1)[1])
             if value:
@@ -1434,6 +1481,14 @@ def parse_smartctl_text_enrichment(output: str) -> dict[str, Any]:
                     trim_supported = True
                 elif lowered.startswith("unavailable") or lowered.startswith("not supported"):
                     trim_supported = False
+
+    _flush_phy()
+    selected_phy = active_phy or first_phy
+    if selected_phy is not None:
+        sas_address = selected_phy.get("sas_address")
+        attached_sas_address = selected_phy.get("attached_sas_address")
+        if selected_phy.get("negotiated_link_rate") is not None:
+            negotiated_link_rate = selected_phy.get("negotiated_link_rate")
 
     return {
         "available": any(
