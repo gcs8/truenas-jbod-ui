@@ -31,6 +31,7 @@ from app.config import (
 )
 from app.models.domain import SystemSetupRequest, trim_optional_text
 from app.secret_files import write_text_atomically
+from app.services.bootstrap_grants import normalize_ssh_host
 from app.services.config_change_journal import record_config_change
 from app.services.credential_authority import (
     api_credential_authority,
@@ -415,6 +416,61 @@ def _kept_loaded_text(requested: str | None, saved: str | None) -> str | None:
     return requested
 
 
+def _resolve_saved_ssh_host(
+    payload: SystemSetupRequest,
+    existing_system: SystemConfig | None,
+    *,
+    preserving_ssh_secret: bool,
+) -> str | None:
+    saved_ssh_host = existing_system.ssh.host if existing_system is not None else None
+    normalized_saved_ssh_host = normalize_ssh_host(saved_ssh_host)
+    normalized_api_host = normalize_ssh_host(payload.truenas_host)
+    normalized_payload_ssh_host = normalize_ssh_host(payload.ssh_host)
+    if (
+        preserving_ssh_secret
+        and existing_system is not None
+        and saved_ssh_host
+        and _kept_loaded_text(payload.ssh_host, saved_ssh_host) == saved_ssh_host
+    ):
+        return saved_ssh_host
+
+    raw_host = payload.ssh_host or payload.truenas_host
+    defaulted_from_api_host = (
+        not payload.ssh_host
+        or (bool(payload.truenas_host) and payload.ssh_host == payload.truenas_host)
+        or (
+            bool(normalized_api_host)
+            and normalized_payload_ssh_host == normalized_api_host
+        )
+    )
+    if (
+        payload.platform == "quantastor"
+        and (payload.ha_enabled or payload.ha_nodes)
+        and defaulted_from_api_host
+    ):
+        if (
+            preserving_ssh_secret
+            and existing_system is not None
+            and normalized_saved_ssh_host
+            and normalized_saved_ssh_host == normalized_api_host
+        ):
+            return normalized_saved_ssh_host
+        if (
+            any(normalize_text(node.host) for node in payload.ha_nodes)
+            or (raw_host is not None and "://" in raw_host)
+            or (payload.truenas_host is not None and "://" in payload.truenas_host)
+            or (existing_system is not None and not saved_ssh_host)
+        ):
+            return ""
+
+    resolved = raw_host
+    if defaulted_from_api_host and resolved:
+        normalized = normalize_ssh_host(resolved)
+        if normalized and normalized != resolved.lower():
+            resolved = normalized
+    return _kept_loaded_text(resolved, saved_ssh_host) if existing_system is not None else resolved
+
+
 def _apply_form_fields(model: _ModelT, updates: dict[str, Any]) -> _ModelT:
     """A validated copy of ``model`` with only ``updates`` changed.
 
@@ -638,9 +694,14 @@ class SystemSetupService:
                 if payload.tls_server_name is not None
                 else saved_tls_server_name
             )
-            ssh_host = kept_text(
-                payload.ssh_host or payload.truenas_host,
-                existing_system.ssh.host if existing_system is not None else None,
+            preserving_ssh_secret = any(
+                incoming == PRESERVE_SECRET_SENTINEL
+                for incoming in (payload.ssh_password, payload.ssh_sudo_password)
+            )
+            ssh_host = _resolve_saved_ssh_host(
+                payload,
+                existing_system,
+                preserving_ssh_secret=preserving_ssh_secret,
             )
             ssh_extra_hosts = (
                 list(existing_system.ssh.extra_hosts)
@@ -677,35 +738,53 @@ class SystemSetupService:
                 if not same_credential_authority(requested_authority, saved_authority):
                     raise ValueError(SECRET_REUSE_MISMATCH_DETAIL)
 
-            preserving_ssh_secret = any(
-                incoming == PRESERVE_SECRET_SENTINEL
-                for incoming in (payload.ssh_password, payload.ssh_sudo_password)
-            )
             if preserving_ssh_secret:
-                saved_authorities = (
-                    ssh_credential_authorities(
-                        platform=existing_system.truenas.platform,
-                        hosts=[
-                            existing_system.ssh.host,
-                            *existing_system.ssh.extra_hosts,
-                            *(node.host for node in existing_system.ssh.ha_nodes),
-                        ],
-                        port=existing_system.ssh.port,
-                        username=existing_system.ssh.user,
-                        strict_host_key_checking=existing_system.ssh.strict_host_key_checking,
-                    )
+                saved_ssh_hosts = (
+                    [
+                        existing_system.ssh.host,
+                        *existing_system.ssh.extra_hosts,
+                        *(node.host for node in existing_system.ssh.ha_nodes),
+                    ]
                     if existing_system is not None
-                    else frozenset()
+                    else []
                 )
-                requested_authorities = ssh_credential_authorities(
-                    platform=payload.platform,
-                    hosts=[ssh_host, *ssh_extra_hosts, *ssh_ha_hosts],
-                    port=payload.ssh_port,
-                    username=ssh_user,
-                    strict_host_key_checking=payload.ssh_strict_host_key_checking,
+                requested_ssh_hosts = [ssh_host, *ssh_extra_hosts, *ssh_ha_hosts]
+                both_ssh_hosts_blank = (
+                    existing_system is not None
+                    and not any(normalize_text(host) for host in saved_ssh_hosts)
+                    and not any(normalize_text(host) for host in requested_ssh_hosts)
                 )
-                if not same_credential_authorities(requested_authorities, saved_authorities):
-                    raise ValueError(SECRET_REUSE_MISMATCH_DETAIL)
+                if both_ssh_hosts_blank:
+                    unchanged_blank_ssh_scope = (
+                        existing_system.truenas.platform.strip().lower() == payload.platform.strip().lower()
+                        and int(existing_system.ssh.port) == int(payload.ssh_port)
+                        and (existing_system.ssh.user or "").strip() == (ssh_user or "").strip()
+                        and bool(existing_system.ssh.strict_host_key_checking)
+                        == bool(payload.ssh_strict_host_key_checking)
+                    )
+                    if not unchanged_blank_ssh_scope:
+                        raise ValueError(SECRET_REUSE_MISMATCH_DETAIL)
+                else:
+                    saved_authorities = (
+                        ssh_credential_authorities(
+                            platform=existing_system.truenas.platform,
+                            hosts=saved_ssh_hosts,
+                            port=existing_system.ssh.port,
+                            username=existing_system.ssh.user,
+                            strict_host_key_checking=existing_system.ssh.strict_host_key_checking,
+                        )
+                        if existing_system is not None
+                        else frozenset()
+                    )
+                    requested_authorities = ssh_credential_authorities(
+                        platform=payload.platform,
+                        hosts=requested_ssh_hosts,
+                        port=payload.ssh_port,
+                        username=ssh_user,
+                        strict_host_key_checking=payload.ssh_strict_host_key_checking,
+                    )
+                    if not same_credential_authorities(requested_authorities, saved_authorities):
+                        raise ValueError(SECRET_REUSE_MISMATCH_DETAIL)
 
             if payload.bmc_password == PRESERVE_SECRET_SENTINEL:
                 saved_authority = (

@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import ipaddress
 from dataclasses import dataclass
 from typing import Iterable, Literal
 from urllib.parse import urlsplit
+
+from app.services.bootstrap_grants import normalize_ssh_host
 
 
 @dataclass(frozen=True)
@@ -49,7 +52,7 @@ def bmc_credential_authority(
 ) -> CredentialAuthority | None:
     normalized_host = _text(host)
     if normalized_host and "://" not in normalized_host:
-        normalized_host = f"https://{normalized_host}"
+        normalized_host = f"https://{_bracket_bare_ipv6(normalized_host)}"
     endpoint = _endpoint_identity(normalized_host, include_resource=True)
     if endpoint is None:
         return None
@@ -73,9 +76,14 @@ def ssh_credential_authorities(
 ) -> frozenset[CredentialAuthority]:
     authorities: set[CredentialAuthority] = set()
     for host in hosts:
-        endpoint = _endpoint_identity(host, include_resource=False)
-        if endpoint is None:
+        if not _text(host):
             continue
+        normalized_host = normalize_ssh_host(host)
+        if normalized_host is None:
+            return frozenset()
+        endpoint = _endpoint_identity(normalized_host, include_resource=False)
+        if endpoint is None:
+            return frozenset()
         authorities.add(
             CredentialAuthority(
                 platform=_text(platform).lower(),
@@ -124,6 +132,16 @@ def _text(value: str | None) -> str:
     return str(value or "").strip()
 
 
+def _bracket_bare_ipv6(value: str) -> str:
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        return value
+    if address.version == 6 and getattr(address, "scope_id", None) is None:
+        return f"[{value}]"
+    return value
+
+
 def _endpoint_identity(
     value: str | None,
     *,
@@ -132,7 +150,7 @@ def _endpoint_identity(
     normalized = _text(value)
     if not normalized:
         return None
-    candidate = normalized if "://" in normalized else f"//{normalized}"
+    candidate = normalized if "://" in normalized else f"//{_bracket_bare_ipv6(normalized)}"
     try:
         parsed = urlsplit(candidate)
         port = parsed.port

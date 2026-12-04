@@ -6,11 +6,14 @@ its actual SSH endpoint and account instead of a draft ID or checkbox.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import os
+import re
 import stat
 from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from app.config import SystemConfig
 from app.models.domain import PlatformCapability
@@ -25,8 +28,70 @@ class BootstrapWritesUnavailable(ValueError):
         self.not_dispatched = not_dispatched
 
 
+_ALLOWED_URL_SCHEMES = frozenset({"http", "https", "ssh"})
+_PLAIN_DNS_NAME_RE = re.compile(
+    r"(?=.{1,253}\.?\Z)(?:[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?\.)*"
+    r"[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?\.?"
+)
+
+
+def _valid_host_identity(candidate: str, *, bracketed: bool = False) -> str | None:
+    if not candidate or len(candidate) > 255:
+        return None
+    try:
+        address = ipaddress.ip_address(candidate)
+    except ValueError:
+        address = None
+    if address is not None:
+        if getattr(address, "scope_id", None) is not None or (bracketed and address.version != 6):
+            return None
+        return candidate.lower()
+    if not bracketed and _PLAIN_DNS_NAME_RE.fullmatch(candidate):
+        return candidate.lower()
+    return None
+
+
+def normalize_ssh_host(value: str | None) -> str | None:
+    """Normalize a bare hostname, IP address, or clean URL host to its lowercase host identity."""
+    if not isinstance(value, str):
+        return None
+    host = value.strip()
+    if not host or not host.isascii() or not host.isprintable() or any(ch.isspace() for ch in host):
+        return None
+    bracketed = host.startswith("[") and host.endswith("]")
+    direct = _valid_host_identity(host[1:-1] if bracketed else host, bracketed=bracketed)
+    if direct is not None:
+        return direct
+    if "://" not in host or "?" in host or "#" in host:
+        return None
+    try:
+        parsed = urlsplit(host)
+        port = parsed.port
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    if scheme not in _ALLOWED_URL_SCHEMES:
+        return None
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return None
+    if parsed.query or parsed.fragment or parsed.netloc.endswith(":"):
+        return None
+    if scheme == "ssh":
+        if parsed.path or port is not None:
+            return None
+    else:
+        if parsed.path not in ("", "/"):
+            return None
+        if port is not None and not (1 <= port <= 65535):
+            return None
+    if not parsed.hostname:
+        return None
+    return _valid_host_identity(parsed.hostname, bracketed=parsed.netloc.startswith("["))
+
+
 def _receipt(config: str, host: str, port: int, user: str) -> Path:
-    identity = json.dumps([host.strip().lower(), port, user], separators=(",", ":")).encode()
+    normalized = normalize_ssh_host(host) or host.strip().lower()
+    identity = json.dumps([normalized, port, user], separators=(",", ":")).encode()
     return Path(config).parent / "bootstrap-grants" / hashlib.sha256(identity).hexdigest()
 
 
@@ -64,7 +129,9 @@ def recording_bootstrap(config: str, host: str, port: int, user: str, platform: 
         yield record
 
 
-def _read(config: str, system: SystemConfig, host: str) -> bool | None:
+def _read(config: str, system: SystemConfig, host: str | None) -> bool | None:
+    if host is None or normalize_ssh_host(host) is None:
+        return None
     path = _receipt(config, host, system.ssh.port, system.ssh.user)
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
@@ -79,11 +146,31 @@ def _read(config: str, system: SystemConfig, host: str) -> bool | None:
             f"{system.truenas.platform}:read\n".encode(): False}.get(raw)
 
 
+def _required_hosts(system: SystemConfig) -> set[str | None]:
+    ssh = system.ssh
+    skip_api_host = system.truenas.platform == "quantastor" and bool(ssh.ha_enabled or ssh.ha_nodes)
+    api_host = normalize_ssh_host(system.truenas.host) if skip_api_host else None
+
+    hosts: set[str | None] = set()
+    primary = ssh.host.strip() if isinstance(ssh.host, str) else ""
+    if primary:
+        normalized_primary = normalize_ssh_host(primary)
+        if not (skip_api_host and api_host and normalized_primary == api_host):
+            hosts.add(normalized_primary)
+
+    for raw in (*ssh.extra_hosts, *(node.host for node in ssh.ha_nodes)):
+        text = raw.strip() if isinstance(raw, str) else ""
+        if not text:
+            continue
+        hosts.add(normalize_ssh_host(text))
+    return hosts
+
+
 def write_capability(config: str, system: SystemConfig) -> PlatformCapability:
     ssh = system.ssh
     if not ssh.enabled:
         return PlatformCapability(label="SSH sudo writes", status="unsupported", summary="SSH is disabled for this system.")
-    hosts = {host for host in (ssh.host, *ssh.extra_hosts, *(n.host for n in ssh.ha_nodes)) if host}
+    hosts = _required_hosts(system)
     grants = {_read(config, system, host) for host in hosts} if ssh.user else set()
     if grants == {True}:
         return PlatformCapability(label="SSH sudo writes", status="available", summary="Bootstrap installed write permissions.")
