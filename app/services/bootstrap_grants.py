@@ -6,11 +6,13 @@ its actual SSH endpoint and account instead of a draft ID or checkbox.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import os
 import stat
 from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from app.config import SystemConfig
 from app.models.domain import PlatformCapability
@@ -25,8 +27,37 @@ class BootstrapWritesUnavailable(ValueError):
         self.not_dispatched = not_dispatched
 
 
+def normalize_ssh_host(value: str | None) -> str | None:
+    """Normalize a bare hostname, IP address, or URL-shaped host to its lowercase host identity."""
+    if not isinstance(value, str):
+        return None
+    host = value.strip()
+    if not host:
+        return None
+    bracketed = host.startswith("[") and host.endswith("]")
+    candidate = host[1:-1] if bracketed else host
+    try:
+        address = ipaddress.ip_address(candidate)
+    except ValueError:
+        address = None
+    if address is not None:
+        if getattr(address, "scope_id", None) is not None or (bracketed and address.version != 6):
+            return None
+        return candidate.lower()
+    target = host if "://" in host else f"//{host}"
+    try:
+        parsed = urlsplit(target)
+        identity = parsed.hostname
+    except ValueError:
+        return None
+    if not identity and parsed.path and "/" not in parsed.path:
+        identity = parsed.path
+    return identity.lower() if identity else None
+
+
 def _receipt(config: str, host: str, port: int, user: str) -> Path:
-    identity = json.dumps([host.strip().lower(), port, user], separators=(",", ":")).encode()
+    normalized = normalize_ssh_host(host) or host.strip().lower()
+    identity = json.dumps([normalized, port, user], separators=(",", ":")).encode()
     return Path(config).parent / "bootstrap-grants" / hashlib.sha256(identity).hexdigest()
 
 
@@ -79,11 +110,31 @@ def _read(config: str, system: SystemConfig, host: str) -> bool | None:
             f"{system.truenas.platform}:read\n".encode(): False}.get(raw)
 
 
+def _required_hosts(system: SystemConfig) -> set[str]:
+    ssh = system.ssh
+    skip_api_host = system.truenas.platform == "quantastor" and bool(ssh.ha_enabled or ssh.ha_nodes)
+    api_host = normalize_ssh_host(system.truenas.host) if skip_api_host else None
+
+    hosts: set[str] = set()
+    primary = ssh.host.strip() if isinstance(ssh.host, str) else ""
+    if primary:
+        normalized_primary = normalize_ssh_host(primary)
+        if not (skip_api_host and api_host and normalized_primary == api_host):
+            hosts.add(normalized_primary or primary.lower())
+
+    for raw in (*ssh.extra_hosts, *(node.host for node in ssh.ha_nodes)):
+        text = raw.strip() if isinstance(raw, str) else ""
+        if not text:
+            continue
+        hosts.add(normalize_ssh_host(text) or text.lower())
+    return hosts
+
+
 def write_capability(config: str, system: SystemConfig) -> PlatformCapability:
     ssh = system.ssh
     if not ssh.enabled:
         return PlatformCapability(label="SSH sudo writes", status="unsupported", summary="SSH is disabled for this system.")
-    hosts = {host for host in (ssh.host, *ssh.extra_hosts, *(n.host for n in ssh.ha_nodes)) if host}
+    hosts = _required_hosts(system)
     grants = {_read(config, system, host) for host in hosts} if ssh.user else set()
     if grants == {True}:
         return PlatformCapability(label="SSH sudo writes", status="available", summary="Bootstrap installed write permissions.")
