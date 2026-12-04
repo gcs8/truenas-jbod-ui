@@ -26,7 +26,8 @@ and the
 [release wrap](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_WRAP_0.24.1.md).
 See [[Upgrading]] before changing an existing deployment. For upgrades from
 v0.23.x, read the
-[v0.24.0 release notes](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.0.md).
+[v0.24.0 release notes](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.0.md)
+and [release wrap](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_WRAP_0.24.0.md).
 The beginner installation remains pinned to `v0.24.0`; follow
 [[Quick Start|Quick-Start]] so its Compose file and image tag stay matched.
 

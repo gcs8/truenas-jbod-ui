@@ -47,11 +47,13 @@ function resolveSlotFocusArtifact() {
   return resolveArtifactPath(process.env.SLOT_FOCUS_ARTIFACT);
 }
 
-// The checked-in artifact is rebuilt only at release time, so these run against
-// the current-source build that ordinary CI makes, never the publication bytes.
+// A current-source fixture must have the saved Fabric surface. The checked-in
+// artifact also exercises that surface once a release has captured it.
 const currentSourceDemo = Boolean(process.env.PUBLIC_DEMO_ARTIFACT)
   && path.resolve(repoRoot, process.env.PUBLIC_DEMO_ARTIFACT) !== path.resolve(repoRoot, "public-demo/index.html");
-for (const [width, height] of currentSourceDemo ? [[1280, 720], [1920, 1080]] : []) {
+const savedFabric = currentSourceDemo
+  || fs.readFileSync(resolvePublicDemoArtifact(), "utf8").includes('id="demo-storage-fabric"');
+for (const [width, height] of savedFabric ? [[1280, 720], [1920, 1080]] : []) {
   test(`saved Storage Fabric pages at ${width} use no network`, async ({ page }) => {
     await page.setViewportSize({ width, height });
     const requests = [], errors = [];
@@ -109,7 +111,7 @@ for (const [width, height] of currentSourceDemo ? [[1280, 720], [1920, 1080]] : 
   });
 }
 
-if (currentSourceDemo) {
+if (savedFabric) {
   // History can return to the map's fragment after another shelf was chosen.
   // The saved map belongs to the CORE top-loader alone, so it must not open then.
   test("browser Back never opens the saved map over another shelf", async ({ page }) => {
@@ -197,8 +199,10 @@ test("public demo static artifact is explorable without a live backend", async (
     }
   });
 
+  const demoHtml = fs.readFileSync(demoPath, "utf8");
+  const multi = /^\s*preloadedDemoSystems:\s*\{/m.test(demoHtml);
+
   await page.goto(pathToFileURL(demoPath).href, { waitUntil: "load" });
-  const multi = path.resolve(demoPath) !== path.resolve(path.join(repoRoot, "public-demo", "index.html"));
 
   const selector = page.locator("#enclosure-select");
   if (multi) {
@@ -235,7 +239,7 @@ test("public demo static artifact is explorable without a live backend", async (
   // The demo has no API (`sources.api.enabled` is false). An artifact built
   // with the platform-aware chip (#1066) says so; one built before keeps "OK".
   // Read which renderer the artifact carries, not where it is stored.
-  const platformAwareChip = fs.readFileSync(demoPath, "utf8").includes("function apiStatusChipState(");
+  const platformAwareChip = demoHtml.includes("function apiStatusChipState(");
   await expect(page.locator("#api-status-chip")).toHaveText(
     platformAwareChip ? "TrueNAS API: not used at capture" : "TrueNAS API: OK at capture"
   );
@@ -244,10 +248,9 @@ test("public demo static artifact is explorable without a live backend", async (
   await expect(page.locator("#last-updated").locator("xpath=.." )).toContainText("Snapshot time");
   await expect(page.locator("#status-text")).toContainText("Offline copy. Live actions are off.");
 
-  // Ordinary PRs exercise a disposable current-source build. The manual
-  // publication workflow deliberately re-tests the reviewed checked-in bytes,
-  // which may predate this source until the next release candidate rebuild.
-  if (path.resolve(demoPath) !== path.resolve(path.join(repoRoot, "public-demo", "index.html"))) {
+  // The catalog build includes its capability cards and per-carrier geometry
+  // whether it is a temporary fixture or the checked-in release artifact.
+  if (multi) {
     const capabilitiesPanel = page.locator("#capabilities-panel");
     await expect(capabilitiesPanel).toBeVisible();
     await expect(capabilitiesPanel.locator("h2")).toHaveText("What this system supports");
@@ -368,7 +371,7 @@ test("public demo static artifact is explorable without a live backend", async (
   await selector.selectOption("view:nvme-carrier-x4");
   await expect(page.locator("#enclosure-panel-title")).toContainText("Demo 4x NVMe Carrier");
   await page.locator('#slot-grid .slot-tile[data-slot="0"]').click();
-  if (path.resolve(demoPath) !== path.resolve(path.join(repoRoot, "public-demo", "index.html"))) {
+  if (multi) {
     const widths = [];
     for (const [slot, size] of ["2280", "22110", "22110", "2280"].entries()) {
       const tile = page.locator(`#slot-grid .slot-tile[data-slot="${slot}"]`);

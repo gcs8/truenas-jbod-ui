@@ -211,9 +211,12 @@
     "findings": {
       "compact_lab_host_id": {
         "sha256:53a13e21199cb549462704b9d319d0eef5ff654df15691a558e71f213f73b0aa": 3
+      },
+      "internal_hostname": {
+        "sha256:356cb04776f5373c82f98032b4a7b50933282f4d3d66414effbd766d6e3f9a94": 6
       }
     },
-    "reason": "Generated synthetic demo; three image-data substrings match the compact-host detector, and the dedicated artifact checker also applies."
+    "reason": "Generated synthetic demo. Three image-data substrings match the compact-host detector, and six inlined JavaScript host-tier display labels match the YAML host detector. The dedicated artifact checker also applies."
   },
   "qa/fixtures/admin-cleanroom-config.yaml": {
     "findings": {
