@@ -77,9 +77,17 @@ IP_ADDRESS_PATTERN = re.compile(
 IPV4_RANGE_PATTERN = re.compile(
     rf"(?<![\w.:%-])(?P<start>{IPV4_ADDRESS_BODY})-(?P<end>{IPV4_ADDRESS_BODY})(?P<suffix>\.*)(?![\w.%-])"
 )
+ZERO_HEX_SENTINEL_PATTERN = re.compile(r"(?:0[xX])?0+")
+ZERO_DELIMITED_SENTINEL_PATTERN = re.compile(r"0+(?P<separator>[:-])0+(?:(?P=separator)0+)*")
+ADDRESS_PREFIX_LABEL_PATTERN = re.compile(r"[A-Za-z_][A-Za-z_-]*")
+ADDRESS_NON_HEX_PATTERN = re.compile(r"[^a-fA-F]")
+ADDRESS_IPV4_REMAINDER_PATTERN = re.compile(rf"{IPV4_ADDRESS_BODY}\.*")
+ADDRESS_TRAILING_COLON_FOLLOW_PATTERN = re.compile(r"\s+[A-Za-z0-9]")
 # Trailing DNS labels appended to a hostname token, so a redacted host swallows
 # its own domain suffix instead of leaving it behind.
 FQDN_CONTINUATION_PATTERN = r"(?:\.[A-Za-z0-9-]+)*"
+_ModelDumpCache = dict[int, tuple[Any, dict[str, Any]]]
+_CompiledTokenRule = tuple[str, str, bool, bool, bool, Callable[[re.Match[str]], str]]
 SERIAL_PATH_KEYS = {"serial", "serial_hint"}
 PARTIAL_ID_PATH_KEYS = {
     "gptid",
@@ -401,9 +409,19 @@ class SnapshotRedactor:
         extra_payloads: list[Any] | None = None,
         extra_snapshots: list[InventorySnapshot] | None = None,
         configured_hostnames: list[str] | None = None,
+        _precomputed_snapshot_dumps: _ModelDumpCache | None = None,
     ) -> None:
         self.serial_values: list[str] = []
         self.partial_identifier_values: list[str] = []
+        self._precomputed_snapshot_dumps: _ModelDumpCache = _precomputed_snapshot_dumps or {}
+        self._token_replacements: list[tuple[str, str]] = []
+        self._token_pattern_cache: dict[tuple[str, bool, bool], re.Pattern[str]] = {}
+        self._compiled_token_prefilter: re.Pattern[str] | None = None
+        self._compiled_token_rules: list[_CompiledTokenRule] = []
+        self._compiled_has_configured = False
+        self._compiled_token_ready = False
+        self._compiled_token_count = -1
+        self._non_system_dotted_tokens: set[str] = set()
         alias_snapshots = [snapshot, *(extra_snapshots or [])]
         self.configured_hostname_values = list(dict.fromkeys(configured_hostnames or []))
         self.configured_hostname_keys = {hostname.casefold() for hostname in self.configured_hostname_values}
@@ -414,8 +432,9 @@ class SnapshotRedactor:
                 *self._configured_hostname_short_forms(self.configured_hostname_values),
             )
         }
+        snapshot_payloads = [self._dump_snapshot(candidate) for candidate in alias_snapshots]
         payloads = [
-            *(candidate.model_dump(mode="json") for candidate in alias_snapshots),
+            *snapshot_payloads,
             history_cache,
             smart_summary_cache,
             *(extra_payloads or []),
@@ -431,19 +450,37 @@ class SnapshotRedactor:
             self.raw_identifier_reservations,
         )
         self._add_configured_hostname_aliases(snapshot)
-        self._collect_known_values(snapshot.model_dump(mode="json"))
-        for extra_snapshot in extra_snapshots or []:
-            self._collect_known_values(extra_snapshot.model_dump(mode="json"))
-        self._collect_known_values(history_cache)
-        self._collect_known_values(smart_summary_cache)
-        for payload in extra_payloads or []:
+        for payload in payloads:
             self._collect_known_values(payload)
         distinct_serials = {re.sub(r"\s+", "", value.strip()).upper() for value in self.serial_values}
         self.serial_suffix_counts = Counter(self._serial_suffix(value) for value in distinct_serials if self._serial_suffix(value))
         self.token_replacements = self._build_token_replacements()
 
+    def _dump_snapshot(self, snapshot: InventorySnapshot) -> dict[str, Any]:
+        entry = self._precomputed_snapshot_dumps.get(id(snapshot))
+        if entry is not None and entry[0] is snapshot:
+            return entry[1]
+        return snapshot.model_dump(mode="json")
+
+    @property
+    def token_replacements(self) -> list[tuple[str, str]]:
+        return self._token_replacements
+
+    @token_replacements.setter
+    def token_replacements(self, value: list[tuple[str, str]]) -> None:
+        self._token_replacements = list(value)
+        self._invalidate_compiled_token_matcher()
+
+    def _invalidate_compiled_token_matcher(self) -> None:
+        self._compiled_token_prefilter = None
+        self._compiled_token_rules = []
+        self._compiled_has_configured = False
+        self._compiled_token_ready = False
+        self._compiled_token_count = -1
+        self._non_system_dotted_tokens = set()
+
     def redact_snapshot(self, snapshot: InventorySnapshot) -> InventorySnapshot:
-        redacted = self.redact_object(snapshot.model_dump(mode="json"))
+        redacted = self.redact_object(self._dump_snapshot(snapshot))
         return InventorySnapshot.model_validate(redacted)
 
     def redact_history_cache(self, history_cache: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -740,6 +777,133 @@ class SnapshotRedactor:
             replacements[value] = self._mask_partial_identifier(value)
         return sorted(replacements.items(), key=lambda item: len(item[0]), reverse=True)
 
+    @staticmethod
+    def _build_trie_pattern(tokens: Iterable[str]) -> str:
+        """Build a prefix-compressed regex alternation iteratively for prefiltering."""
+        root: list[Any] = [{}, False]  # [children, is_terminal]
+        for token in tokens:
+            if not token:
+                continue
+            node = root
+            for ch in token:
+                node = node[0].setdefault(ch, [{}, False])
+            node[1] = True
+
+        results: dict[int, str] = {}
+        stack: list[tuple[list[Any], bool]] = [(root, False)]
+        while stack:
+            node, visited = stack.pop()
+            children: dict[str, list[Any]] = node[0]
+            if not visited:
+                stack.append((node, True))
+                stack.extend((child, False) for child in children.values())
+                continue
+
+            branches: list[str] = []
+            single_chars: list[str] = []
+            for ch, child in children.items():
+                child_pat = results[id(child)]
+                escaped = re.escape(ch)
+                if not child_pat:
+                    single_chars.append(escaped)
+                else:
+                    branches.append(escaped + child_pat)
+            if single_chars:
+                branches.append(single_chars[0] if len(single_chars) == 1 else f"[{''.join(single_chars)}]")
+
+            children_pat = "" if not branches else (branches[0] if len(branches) == 1 else f"(?:{'|'.join(branches)})")
+            if node[1] and children_pat:
+                is_atom = len(branches) == 1 and (
+                    (len(single_chars) == 1 and branches[0] == single_chars[0])
+                    or (len(single_chars) > 1 and branches[0].startswith("[") and branches[0].endswith("]"))
+                )
+                pattern = f"{children_pat}?" if is_atom else f"(?:{children_pat})?"
+            else:
+                pattern = children_pat
+            results[id(node)] = pattern
+        return results[id(root)]
+
+    def _get_token_pattern(
+        self,
+        original: str,
+        is_configured: bool,
+        is_dotted_system: bool,
+    ) -> re.Pattern[str]:
+        cache_key = (original, is_configured, is_dotted_system)
+        pattern = self._token_pattern_cache.get(cache_key)
+        if pattern is None:
+            if is_configured:
+                # Swallow any domain suffix so a short configured host also
+                # covers its FQDN. `-`/`_` continuations stay excluded because
+                # `nas01-mgmt` is a different host.
+                pattern = re.compile(
+                    rf"(?<![A-Za-z0-9_.-]){re.escape(original)}{FQDN_CONTINUATION_PATTERN}(?![A-Za-z0-9_-])",
+                    re.IGNORECASE,
+                )
+            else:
+                continuation = FQDN_CONTINUATION_PATTERN if is_dotted_system else ""
+                pattern = re.compile(
+                    rf"(?<![A-Za-z0-9]){re.escape(original)}{continuation}(?![A-Za-z0-9])"
+                )
+            self._token_pattern_cache[cache_key] = pattern
+        return pattern
+
+    def _get_compiled_token_plan(
+        self,
+    ) -> tuple[re.Pattern[str] | None, list[_CompiledTokenRule], bool]:
+        if self._compiled_token_ready and self._compiled_token_count == len(self._token_replacements):
+            return (
+                self._compiled_token_prefilter,
+                self._compiled_token_rules,
+                self._compiled_has_configured,
+            )
+
+        configured_tokens: list[str] = []
+        cs_tokens: list[str] = []
+        rules: list[_CompiledTokenRule] = []
+        non_system_dotted: set[str] = set()
+
+        for original, replacement in self._token_replacements:
+            is_configured = original.casefold() in self.configured_hostname_keys
+            if is_configured:
+                configured_tokens.append(original)
+                rules.append(
+                    (original, original.lower(), original.isascii(), True, False, lambda _m, r=replacement: r)
+                )
+            elif original:
+                is_dotted_system = "." in original and original in self.system_aliases
+                if "." in original and not is_dotted_system:
+                    non_system_dotted.add(original)
+                cs_tokens.append(original)
+                rules.append(
+                    (original, "", True, False, is_dotted_system, lambda _m, r=replacement: r)
+                )
+
+        # Build a strict-superset prefilter regex so strings containing no
+        # redactable token skip the ordered per-token pass in one scan.
+        branches: list[str] = []
+        if configured_tokens:
+            ascii_hosts = [h.lower() for h in configured_tokens if h and h.isascii()]
+            host_parts = [re.escape(h) for h in configured_tokens if not h or not h.isascii()]
+            if ascii_hosts:
+                host_parts.append(self._build_trie_pattern(ascii_hosts))
+            host_body = host_parts[0] if len(host_parts) == 1 else f"(?:{'|'.join(host_parts)})"
+            branches.append(rf"(?<![A-Za-z0-9_.-])(?i:{host_body})(?![A-Za-z0-9_-])")
+        if cs_tokens:
+            branches.append(rf"(?<![A-Za-z0-9])(?:{self._build_trie_pattern(cs_tokens)})(?![A-Za-z0-9])")
+
+        self._compiled_token_prefilter = re.compile("|".join(branches)) if branches else None
+        self._compiled_token_rules = rules
+        self._compiled_has_configured = bool(configured_tokens)
+        self._compiled_token_ready = True
+        self._compiled_token_count = len(self._token_replacements)
+        self._non_system_dotted_tokens = non_system_dotted
+        return (
+            self._compiled_token_prefilter,
+            self._compiled_token_rules,
+            self._compiled_has_configured,
+        )
+
     def _redact_string(self, value: str, path: tuple[Any, ...]) -> str:
         normalized = value.strip()
         if not normalized:
@@ -751,39 +915,33 @@ class SnapshotRedactor:
         if bucket == "enclosure":
             return self._alias_for_identifier(normalized, self.enclosure_aliases, "enc", value)
         if bucket == "serial":
-            if self._is_zero_identifier_sentinel(normalized):
-                return value
-            return self._mask_serial(normalized)
+            return value if self._is_zero_identifier_sentinel(normalized) else self._mask_serial(normalized)
         if bucket == "partial_id":
-            if self._is_zero_identifier_sentinel(normalized):
-                return value
-            return self._mask_partial_identifier(normalized)
+            return value if self._is_zero_identifier_sentinel(normalized) else self._mask_partial_identifier(normalized)
 
         redacted = value
-        for original, replacement in self.token_replacements:
-            if original.casefold() in self.configured_hostname_keys:
-                # Swallow any domain suffix so a short configured host also
-                # covers its FQDN. `-`/`_` continuations stay excluded because
-                # `nas01-mgmt` is a different host.
-                pattern = re.compile(
-                    rf"(?<![A-Za-z0-9_.-]){re.escape(original)}{FQDN_CONTINUATION_PATTERN}(?![A-Za-z0-9_-])",
-                    re.IGNORECASE,
-                )
-                redacted = pattern.sub(lambda _match: replacement, redacted)
-            elif original and original in redacted:
-                # A dotted system label is a hostname too, so it takes the same
-                # domain-suffix rule; anything else keeps the plain boundary.
-                continuation = (
-                    FQDN_CONTINUATION_PATTERN
-                    if "." in original and original in self.system_aliases
-                    else ""
-                )
-                pattern = re.compile(
-                    rf"(?<![A-Za-z0-9]){re.escape(original)}{continuation}(?![A-Za-z0-9])"
-                )
-                redacted = pattern.sub(lambda _match: replacement, redacted)
-        redacted = IPV4_RANGE_PATTERN.sub(self._redact_ipv4_range_match, redacted)
-        return IP_ADDRESS_PATTERN.sub(self._redact_address_match, redacted)
+        prefilter, token_rules, has_configured = self._get_compiled_token_plan()
+        if prefilter is not None and prefilter.search(redacted) is not None:
+            redacted_lower = redacted.lower() if (has_configured and redacted.isascii()) else ""
+            for original, token_lower, is_ascii, is_configured, is_dotted_system, replacer in token_rules:
+                if is_configured:
+                    if not (is_ascii and redacted.isascii()) or token_lower in redacted_lower:
+                        updated = self._get_token_pattern(original, True, False).sub(replacer, redacted)
+                        if updated != redacted:
+                            redacted = updated
+                            if redacted.isascii():
+                                redacted_lower = redacted.lower()
+                elif original in redacted:
+                    updated = self._get_token_pattern(original, False, is_dotted_system).sub(replacer, redacted)
+                    if updated != redacted:
+                        redacted = updated
+                        if has_configured and redacted.isascii():
+                            redacted_lower = redacted.lower()
+        if "." in redacted and "-" in redacted:
+            redacted = IPV4_RANGE_PATTERN.sub(self._redact_ipv4_range_match, redacted)
+        if "." in redacted or ":" in redacted:
+            redacted = IP_ADDRESS_PATTERN.sub(self._redact_address_match, redacted)
+        return redacted
 
     def _redact_ipv4_range_match(self, match: re.Match[str]) -> str:
         start_text = match.group("start")
@@ -804,10 +962,10 @@ class SnapshotRedactor:
         prefix = ""
         label, separator, remainder = value.partition(":")
         if (
-            separator and re.fullmatch(r"[A-Za-z_][A-Za-z_-]*", label)
+            separator and ADDRESS_PREFIX_LABEL_PATTERN.fullmatch(label)
             and (
-                re.search(r"[^a-fA-F]", label)
-                or re.fullmatch(rf"{IPV4_ADDRESS_BODY}\.*", remainder)
+                ADDRESS_NON_HEX_PATTERN.search(label)
+                or ADDRESS_IPV4_REMAINDER_PATTERN.fullmatch(remainder)
             )
         ):
             prefix = label + separator
@@ -818,12 +976,16 @@ class SnapshotRedactor:
         if (
             address_text.endswith(":") and not address_text.endswith("::")
             and (
-                re.match(r"\s+[A-Za-z0-9]", match.string[match.end():])
+                ADDRESS_TRAILING_COLON_FOLLOW_PATTERN.match(match.string, match.end())
                 or match.string.startswith("/", match.end())
             )
         ):
             address_text = address_text[:-1]
             suffix = ":" + suffix
+        # Reject timestamps/MACs without raising inside ip_address(): every valid
+        # IPv6 address either uses `::` or has at least 6 colons.
+        if ":" in address_text and "::" not in address_text and address_text.count(":") < 6:
+            return match.group(0)
         try:
             address = ip_address(address_text)
         except ValueError:
@@ -859,6 +1021,8 @@ class SnapshotRedactor:
         self.raw_identifier_reservations.add(normalized.casefold())
         minted = self._next_identifier_alias(aliases, prefix)
         aliases[normalized] = minted
+        if aliases is self.system_aliases and normalized in self._non_system_dotted_tokens:
+            self._invalidate_compiled_token_matcher()
         return minted
 
     def _next_identifier_alias(self, aliases: dict[str, str], prefix: str) -> str:
@@ -874,17 +1038,14 @@ class SnapshotRedactor:
     @staticmethod
     def _is_zero_identifier_sentinel(value: str) -> bool:
         normalized = value.strip()
-        if re.fullmatch(r"(?:0[xX])?0+", normalized):
+        if not normalized or normalized[0] not in ("0", ":"):
+            return False
+        if ZERO_HEX_SENTINEL_PATTERN.fullmatch(normalized):
             return True
         try:
             return int(ip_address(normalized)) == 0
         except ValueError:
-            return bool(
-                re.fullmatch(
-                    r"0+(?P<separator>[:-])0+(?:(?P=separator)0+)*",
-                    normalized,
-                )
-            )
+            return bool(ZERO_DELIMITED_SENTINEL_PATTERN.fullmatch(normalized))
 
     @staticmethod
     def _serial_suffix(value: str) -> str:
@@ -1000,7 +1161,7 @@ class SnapshotExportService:
                 configured_hostnames=configured_hostnames,
                 requested_packaging=packaging,
             )
-        html_bytes = rendered.html.encode("utf-8")
+        html_bytes = await asyncio.to_thread(rendered.html.encode, "utf-8")
         html_size_bytes = len(html_bytes)
         normalized_packaging = self._normalize_packaging(packaging)
 
@@ -1115,7 +1276,7 @@ class SnapshotExportService:
                 configured_hostnames=configured_hostnames,
                 requested_packaging=packaging,
             )
-        html_bytes = rendered.html.encode("utf-8")
+        html_bytes = await asyncio.to_thread(rendered.html.encode, "utf-8")
         html_size_bytes = len(html_bytes)
         with perf_stage("snapshot_export.estimate.measure_zip"):
             zip_bytes = await self._build_zip_archive_cached(rendered, html_bytes)
@@ -1165,6 +1326,21 @@ class SnapshotExportService:
             "allow_oversize": allow_oversize,
         }
 
+    @staticmethod
+    def _dump_model_cached(
+        model: Any,
+        dump_cache: _ModelDumpCache | None,
+    ) -> dict[str, Any]:
+        if dump_cache is None:
+            return model.model_dump(mode="json")
+        key = id(model)
+        entry = dump_cache.get(key)
+        if entry is not None and entry[0] is model:
+            return entry[1]
+        dumped = model.model_dump(mode="json")
+        dump_cache[key] = (model, dumped)
+        return dumped
+
     async def build_enclosure_snapshot_html(
         self,
         *,
@@ -1189,75 +1365,57 @@ class SnapshotExportService:
         identifier_policy_note: str | None = None,
         partial_preview: bool = False,
         _coordinated: bool = False,
+        _dump_cache: _ModelDumpCache | None = None,
+        _precomputed_render_key: str | None = None,
     ) -> RenderedSnapshotExport:
         if not _coordinated:
+            dump_cache: _ModelDumpCache = {}
+            render_key_holder: list[str] = []
+            shared_kwargs: dict[str, Any] = {
+                "snapshot": snapshot, "smart_summary_cache": smart_summary_cache,
+                "live_enclosure_snapshots": live_enclosure_snapshots,
+                "live_enclosure_smart_summary_cache": live_enclosure_smart_summary_cache,
+                "storage_view_runtime": storage_view_runtime,
+                "storage_view_smart_summary_cache": storage_view_smart_summary_cache,
+                "sas_fabric": sas_fabric, "selected_slot": selected_slot,
+                "selected_storage_view_id": selected_storage_view_id,
+                "history_window_hours": history_window_hours, "history_panel_open": history_panel_open,
+                "io_chart_mode": io_chart_mode, "redact_sensitive": redact_sensitive,
+                "configured_hostnames": configured_hostnames, "generated_at": generated_at,
+                "identifier_policy_label": identifier_policy_label,
+                "identifier_policy_note": identifier_policy_note, "_dump_cache": dump_cache,
+            }
+
+            def build_work_key() -> tuple[bool, str]:
+                key = self._build_render_work_key(**shared_kwargs)
+                render_key_holder.append(key)
+                return (partial_preview, key)
+
             return await self._work_coordinator.run_deferred(
-                key_factory=lambda: (partial_preview, self._build_render_work_key(
-                    snapshot=snapshot,
-                    smart_summary_cache=smart_summary_cache,
-                    live_enclosure_snapshots=live_enclosure_snapshots,
-                    live_enclosure_smart_summary_cache=live_enclosure_smart_summary_cache,
-                    storage_view_runtime=storage_view_runtime,
-                    storage_view_smart_summary_cache=storage_view_smart_summary_cache,
-                    sas_fabric=sas_fabric,
-                    selected_slot=selected_slot,
-                    selected_storage_view_id=selected_storage_view_id,
-                    history_window_hours=history_window_hours,
-                    history_panel_open=history_panel_open,
-                    io_chart_mode=io_chart_mode,
-                    redact_sensitive=redact_sensitive,
-                    configured_hostnames=configured_hostnames,
-                    generated_at=generated_at,
-                    identifier_policy_label=identifier_policy_label,
-                    identifier_policy_note=identifier_policy_note,
-                )),
+                key_factory=build_work_key,
                 reservation_bytes=DEFAULT_EXPORT_RENDER_RESERVATION_BYTES,
                 retained_bytes=lambda: self._render_work_retained_bytes(
-                    snapshot=snapshot,
-                    smart_summary_cache=smart_summary_cache,
+                    snapshot=snapshot, smart_summary_cache=smart_summary_cache,
                     live_enclosure_snapshots=live_enclosure_snapshots,
                     live_enclosure_smart_summary_cache=live_enclosure_smart_summary_cache,
                     storage_view_runtime=storage_view_runtime,
                     storage_view_smart_summary_cache=storage_view_smart_summary_cache,
-                    configured_hostnames=configured_hostnames,
+                    configured_hostnames=configured_hostnames, _dump_cache=dump_cache,
                 ),
                 work=lambda: self.build_enclosure_snapshot_html(
-                    request=request,
-                    snapshot=snapshot,
-                    smart_summary_cache=smart_summary_cache,
-                    live_enclosure_snapshots=live_enclosure_snapshots,
-                    live_enclosure_smart_summary_cache=live_enclosure_smart_summary_cache,
-                    storage_view_runtime=storage_view_runtime,
-                    storage_view_smart_summary_cache=storage_view_smart_summary_cache,
-                    sas_fabric=sas_fabric,
-                    selected_slot=selected_slot,
-                    selected_storage_view_id=selected_storage_view_id,
-                    history_window_hours=history_window_hours,
-                    history_panel_open=history_panel_open,
-                    io_chart_mode=io_chart_mode,
-                    redact_sensitive=redact_sensitive,
-                    configured_hostnames=configured_hostnames,
-                    requested_packaging=requested_packaging,
-                    generated_at=generated_at,
-                    identifier_policy_label=identifier_policy_label,
-                    identifier_policy_note=identifier_policy_note,
-                    partial_preview=partial_preview,
-                    _coordinated=True,
+                    request=request, requested_packaging=requested_packaging,
+                    partial_preview=partial_preview, _coordinated=True,
+                    _precomputed_render_key=render_key_holder[0] if render_key_holder else None,
+                    **shared_kwargs,
                 ),
             )
+        dump_cache = _dump_cache if _dump_cache is not None else {}
         normalized_storage_view_id, normalized_slot = self._normalize_initial_selection(
-            snapshot,
-            storage_view_runtime,
-            selected_storage_view_id,
-            selected_slot,
+            snapshot, storage_view_runtime, selected_storage_view_id, selected_slot,
         )
         selected_storage_view_index = (
             next(
-                (
-                    index
-                    for index, view in enumerate(storage_view_runtime.views)
-                    if view.id == normalized_storage_view_id
-                ),
+                (i for i, view in enumerate(storage_view_runtime.views) if view.id == normalized_storage_view_id),
                 None,
             )
             if normalized_storage_view_id is not None and storage_view_runtime is not None
@@ -1265,34 +1423,29 @@ class SnapshotExportService:
         )
         normalized_window_hours = self._normalize_history_window_hours(history_window_hours)
         normalized_chart_mode = "average" if io_chart_mode == "average" else "total"
-        live_enclosure_snapshots_for_render = self._normalize_live_enclosure_snapshots(
-            snapshot,
-            live_enclosure_snapshots,
-        )
+        live_enclosure_snapshots_for_render = self._normalize_live_enclosure_snapshots(snapshot, live_enclosure_snapshots)
         live_enclosure_smart_summary_cache_for_render = self._normalize_live_enclosure_smart_summary_cache(
-            snapshot=snapshot,
-            smart_summary_cache=smart_summary_cache,
+            snapshot=snapshot, smart_summary_cache=smart_summary_cache,
             live_enclosure_snapshots=live_enclosure_snapshots_for_render,
             live_enclosure_smart_summary_cache=live_enclosure_smart_summary_cache,
         )
-        render_cache_key = self._build_render_cache_key(
-            snapshot=snapshot,
-            smart_summary_cache=smart_summary_cache,
-            live_enclosure_snapshots=live_enclosure_snapshots_for_render,
-            live_enclosure_smart_summary_cache=live_enclosure_smart_summary_cache_for_render,
-            storage_view_runtime=storage_view_runtime,
-            storage_view_smart_summary_cache=storage_view_smart_summary_cache,
-            sas_fabric=sas_fabric,
-            selected_slot=normalized_slot,
-            selected_storage_view_id=normalized_storage_view_id,
-            history_window_hours=normalized_window_hours,
-            history_panel_open=history_panel_open,
-            io_chart_mode=normalized_chart_mode,
-            redact_sensitive=redact_sensitive,
-            configured_hostnames=configured_hostnames,
-            generated_at=generated_at,
-            identifier_policy_label=identifier_policy_label,
-            identifier_policy_note=identifier_policy_note,
+        render_cache_key = (
+            _precomputed_render_key
+            if _precomputed_render_key is not None
+            else self._build_render_cache_key(
+                snapshot=snapshot, smart_summary_cache=smart_summary_cache,
+                live_enclosure_snapshots=live_enclosure_snapshots_for_render,
+                live_enclosure_smart_summary_cache=live_enclosure_smart_summary_cache_for_render,
+                storage_view_runtime=storage_view_runtime,
+                storage_view_smart_summary_cache=storage_view_smart_summary_cache,
+                sas_fabric=sas_fabric, selected_slot=normalized_slot,
+                selected_storage_view_id=normalized_storage_view_id,
+                history_window_hours=normalized_window_hours, history_panel_open=history_panel_open,
+                io_chart_mode=normalized_chart_mode, redact_sensitive=redact_sensitive,
+                configured_hostnames=configured_hostnames, generated_at=generated_at,
+                identifier_policy_label=identifier_policy_label,
+                identifier_policy_note=identifier_policy_note, _dump_cache=dump_cache,
+            )
         )
         if partial_preview:
             render_cache_key += "|preview"
@@ -1316,27 +1469,86 @@ class SnapshotExportService:
             live_slot_count = sum(len(candidate.slots) for candidate in live_enclosure_snapshots_for_render.values())
             with perf_stage(
                 "snapshot_export.collect_live_enclosure_histories",
-                enclosure_count=len(live_enclosure_snapshots_for_render),
-                slot_count=live_slot_count,
+                enclosure_count=len(live_enclosure_snapshots_for_render), slot_count=live_slot_count,
             ):
                 raw_history_cache = await self._collect_live_enclosure_histories(
                     live_enclosure_snapshots_for_render,
-                    history_window_hours=normalized_window_hours,
+                    history_window_hours=normalized_window_hours, _dump_cache=dump_cache,
                 )
         else:
             with perf_stage("snapshot_export.collect_slot_histories", slot_count=len(snapshot.slots)):
                 raw_history_cache = await self._collect_slot_histories(
-                    snapshot,
-                    history_window_hours=normalized_window_hours,
+                    snapshot, history_window_hours=normalized_window_hours, _dump_cache=dump_cache,
                 )
         if storage_view_runtime is not None and storage_view_runtime.views:
             with perf_stage("snapshot_export.collect_storage_view_histories", view_count=len(storage_view_runtime.views)):
                 raw_storage_view_history_cache = await self._collect_storage_view_histories(
-                    snapshot,
-                    storage_view_runtime,
-                    history_window_hours=normalized_window_hours,
+                    snapshot, storage_view_runtime,
+                    history_window_hours=normalized_window_hours, _dump_cache=dump_cache,
                 )
             raw_history_cache = {**raw_history_cache, **raw_storage_view_history_cache}
+
+        prepared = await asyncio.to_thread(
+            self._prepare_export_render_state_sync,
+            request=request, snapshot=snapshot, smart_summary_cache=smart_summary_cache,
+            live_enclosure_snapshots_for_render=live_enclosure_snapshots_for_render,
+            live_enclosure_smart_summary_cache_for_render=live_enclosure_smart_summary_cache_for_render,
+            storage_view_runtime=storage_view_runtime,
+            storage_view_smart_summary_cache=storage_view_smart_summary_cache,
+            sas_fabric=sas_fabric, raw_history_cache=raw_history_cache,
+            normalized_storage_view_id=normalized_storage_view_id,
+            selected_storage_view_index=selected_storage_view_index,
+            normalized_slot=normalized_slot, normalized_window_hours=normalized_window_hours,
+            normalized_chart_mode=normalized_chart_mode, redact_sensitive=redact_sensitive,
+            configured_hostnames=configured_hostnames, generated_at=generated_at,
+            identifier_policy_label=identifier_policy_label,
+            identifier_policy_note=identifier_policy_note, dump_cache=dump_cache,
+        )
+
+        rendered_candidate: RenderedSnapshotExport | None = None
+        cache_size_bytes: int | None = None
+        strategies = self._build_downsampling_strategies()
+        for strategy_index, strategy in enumerate(strategies):
+            rendered_candidate, cache_size_bytes = await asyncio.to_thread(
+                self._render_export_strategy_pass_sync,
+                request=request, render_cache_key=render_cache_key, prepared=prepared,
+                strategy=strategy, is_last_strategy=(strategy_index == len(strategies) - 1),
+                history_window_hours=normalized_window_hours, history_panel_open=history_panel_open,
+                generated_at=generated_at,
+            )
+            if rendered_candidate.size_bytes <= self.size_limit_bytes:
+                break
+
+        if rendered_candidate is None:
+            raise RuntimeError("Unable to render enclosure snapshot export.")
+        self._store_cached_value(self._render_cache, render_cache_key, rendered_candidate, size_bytes=cache_size_bytes)
+        add_perf_metadata(snapshot_export_render_cache_entries=len(self._render_cache))
+        return rendered_candidate
+
+    def _prepare_export_render_state_sync(
+        self,
+        *,
+        request: Request,
+        snapshot: InventorySnapshot,
+        smart_summary_cache: dict[str, dict[str, Any]] | None,
+        live_enclosure_snapshots_for_render: dict[str, InventorySnapshot],
+        live_enclosure_smart_summary_cache_for_render: dict[str, dict[str, dict[str, Any]]],
+        storage_view_runtime: StorageViewRuntimePayload | None,
+        storage_view_smart_summary_cache: dict[str, dict[str, dict[str, Any]]] | None,
+        sas_fabric: SasFabricSnapshot | None,
+        raw_history_cache: dict[str, dict[str, Any]],
+        normalized_storage_view_id: str | None,
+        selected_storage_view_index: int | None,
+        normalized_slot: int | None,
+        normalized_window_hours: int,
+        normalized_chart_mode: str,
+        redact_sensitive: bool,
+        configured_hostnames: list[str] | None,
+        generated_at: datetime,
+        identifier_policy_label: str | None,
+        identifier_policy_note: str | None,
+        dump_cache: _ModelDumpCache,
+    ) -> dict[str, Any]:
         base_smart_summary_cache = {
             str(slot_number): summary
             for slot_number, summary in (smart_summary_cache or {}).items()
@@ -1352,21 +1564,31 @@ class SnapshotExportService:
         redactor = None
         storage_view_aliases: dict[str, str] = {}
         if redact_sensitive:
+            self._dump_model_cached(snapshot, dump_cache)
+            extra_snapshots_unique: list[InventorySnapshot] = []
+            seen_snapshot_ids = {id(snapshot)}
+            for live_snapshot in live_enclosure_snapshots_for_render.values():
+                self._dump_model_cached(live_snapshot, dump_cache)
+                if id(live_snapshot) not in seen_snapshot_ids:
+                    seen_snapshot_ids.add(id(live_snapshot))
+                    extra_snapshots_unique.append(live_snapshot)
+            storage_view_dump = (
+                self._dump_model_cached(storage_view_runtime, dump_cache)
+                if storage_view_runtime is not None
+                else {}
+            )
             redactor = SnapshotRedactor(
                 snapshot,
                 raw_history_cache,
                 base_smart_summary_cache,
-                extra_snapshots=list(live_enclosure_snapshots_for_render.values()),
+                extra_snapshots=extra_snapshots_unique,
                 configured_hostnames=configured_hostnames,
                 extra_payloads=[
-                    {
-                        enclosure_id: live_snapshot.model_dump(mode="json")
-                        for enclosure_id, live_snapshot in live_enclosure_snapshots_for_render.items()
-                    },
                     base_live_enclosure_smart_summary_cache,
-                    storage_view_runtime.model_dump(mode="json") if storage_view_runtime is not None else {},
+                    storage_view_dump,
                     base_storage_view_smart_summary_cache,
                 ],
+                _precomputed_snapshot_dumps=dump_cache,
             )
             # Keep a structural virtual namespace shared by browser-derived
             # targets and embedded history. Physical targets retain enc aliases.
@@ -1401,7 +1623,11 @@ class SnapshotExportService:
             live_enclosure_snapshots_for_export = {}
             redacted_live_enclosure_smart_summary_cache: dict[str, dict[str, dict[str, Any]]] = {}
             for enclosure_id, live_snapshot in live_enclosure_snapshots_for_render.items():
-                redacted_live_snapshot = redactor.redact_snapshot(live_snapshot)
+                redacted_live_snapshot = (
+                    snapshot_for_export
+                    if live_snapshot is snapshot
+                    else redactor.redact_snapshot(live_snapshot)
+                )
                 redacted_enclosure_id = redacted_live_snapshot.selected_enclosure_id or redactor.redact_object(enclosure_id)
                 if not redacted_enclosure_id:
                     continue
@@ -1412,7 +1638,7 @@ class SnapshotExportService:
             live_enclosure_smart_summary_cache_for_export = redacted_live_enclosure_smart_summary_cache
             if storage_view_runtime_for_export is not None:
                 storage_view_runtime_for_export = StorageViewRuntimePayload.model_validate(
-                    redactor.redact_object(storage_view_runtime_for_export.model_dump(mode="json"))
+                    redactor.redact_object(self._dump_model_cached(storage_view_runtime_for_export, dump_cache))
                 )
                 for original, exported in zip(storage_view_runtime.views, storage_view_runtime_for_export.views, strict=True):
                     exported.id = storage_view_aliases[original.id]
@@ -1516,6 +1742,25 @@ class SnapshotExportService:
             "size_limit_label": format_bytes(self.size_limit_bytes),
         }
         with perf_stage("snapshot_export.serialize_invariant_payloads"):
+            snapshot_for_export_dump = self._dump_model_cached(snapshot_for_export, dump_cache)
+            storage_view_context_dump = (
+                self._dump_model_cached(storage_view_runtime_for_context, dump_cache)
+                if storage_view_runtime_for_export is not None
+                else storage_view_runtime_for_context.model_dump(mode="json")
+            )
+            live_snapshot_dumps = {
+                enclosure_id: (
+                    snapshot_for_export_dump
+                    if live_snapshot is snapshot_for_export
+                    else self._dump_model_cached(live_snapshot, dump_cache)
+                )
+                for enclosure_id, live_snapshot in live_enclosure_snapshots_for_export.items()
+            }
+            sas_fabric_dump = (
+                self._dump_model_cached(sas_fabric, dump_cache)
+                if sas_fabric is not None
+                else None
+            )
             context_base = {
                 "request": request,
                 "sas_fabric_view_url": "#sas-fabric-panel",
@@ -1523,22 +1768,15 @@ class SnapshotExportService:
                 "storage_view_runtime": storage_view_runtime_for_context,
                 "settings": self.settings,
                 "app_version": __version__,
-                "initial_snapshot_json": json.dumps(snapshot_for_export.model_dump(mode="json")),
+                "initial_snapshot_json": json.dumps(snapshot_for_export_dump),
                 "demo_systems_json": self._demo_systems_json,
-                "initial_storage_view_runtime_json": json.dumps(storage_view_runtime_for_context.model_dump(mode="json")),
+                "initial_storage_view_runtime_json": json.dumps(storage_view_context_dump),
                 "snapshot_mode": True,
                 "preloaded_smart_summary_json": json.dumps(smart_summary_cache_for_export),
-                "preloaded_snapshots_json": json.dumps(
-                    {
-                        enclosure_id: live_snapshot.model_dump(mode="json")
-                        for enclosure_id, live_snapshot in live_enclosure_snapshots_for_export.items()
-                    }
-                ),
+                "preloaded_snapshots_json": json.dumps(live_snapshot_dumps),
                 "preloaded_snapshot_smart_summary_json": json.dumps(live_enclosure_smart_summary_cache_for_export),
                 "preloaded_storage_view_smart_summary_json": json.dumps(storage_view_smart_summary_cache_for_export),
-                "preloaded_sas_fabric_json": json.dumps(
-                    sas_fabric.model_dump(mode="json") if sas_fabric is not None else None
-                ),
+                "preloaded_sas_fabric_json": json.dumps(sas_fabric_dump),
                 "initial_selected_slot_json": json.dumps(initial_selected_slot),
                 "initial_selected_storage_view_id_json": json.dumps(initial_selected_storage_view_id),
                 "initial_history_timeframe_hours_json": json.dumps(normalized_window_hours),
@@ -1549,97 +1787,111 @@ class SnapshotExportService:
             storage_view_runtime_for_export,
         )
         filename = self._build_filename(snapshot_for_export, generated_at)
+        raw_coverage_statuses = self._collect_history_coverage_statuses(raw_history_cache)
+        base_history_cache, sample_timestamps_by_key = self._prepare_base_history_cache_for_export(
+            raw_history_cache,
+            history_window_hours=normalized_window_hours,
+            reference_time=generated_at,
+        )
+        if redactor is not None:
+            base_history_cache = redactor.redact_history_cache(base_history_cache)
+            base_history_cache, sample_timestamps_by_key = self._rekey_history_cache_with_timestamps(
+                base_history_cache,
+                sample_timestamps_by_key,
+            )
+        return {
+            "template": template,
+            "context_base": context_base,
+            "export_meta_base": export_meta_base,
+            "snapshot_for_export": snapshot_for_export,
+            "snapshot_for_export_dump": snapshot_for_export_dump,
+            "smart_summary_cache_for_export": smart_summary_cache_for_export,
+            "total_smart_summary_count": total_smart_summary_count,
+            "initial_selected_slot": initial_selected_slot,
+            "image_assets": image_assets,
+            "filename": filename,
+            "base_history_cache": base_history_cache,
+            "sample_timestamps_by_key": sample_timestamps_by_key,
+            "raw_coverage_statuses": raw_coverage_statuses,
+        }
 
-        rendered_candidate: RenderedSnapshotExport | None = None
-        for strategy in self._build_downsampling_strategies():
-            with perf_stage(
-                "snapshot_export.prepare_history_cache",
+    def _render_export_strategy_pass_sync(
+        self,
+        *,
+        request: Request,
+        render_cache_key: str,
+        prepared: dict[str, Any],
+        strategy: dict[str, int | None],
+        is_last_strategy: bool,
+        history_window_hours: int,
+        history_panel_open: bool,
+        generated_at: datetime,
+    ) -> tuple[RenderedSnapshotExport, int | None]:
+        with perf_stage(
+            "snapshot_export.prepare_history_cache",
+            target_points_per_series=strategy["target_points_per_series"],
+            max_events_per_slot=strategy["max_events_per_slot"],
+        ):
+            history_cache_for_export, downsampling_meta = self._downsample_prepared_history_cache(
+                prepared["base_history_cache"],
+                sample_timestamps_by_key=prepared["sample_timestamps_by_key"],
+                raw_coverage_statuses=prepared["raw_coverage_statuses"],
+                history_window_hours=history_window_hours,
                 target_points_per_series=strategy["target_points_per_series"],
                 max_events_per_slot=strategy["max_events_per_slot"],
-            ):
-                history_cache_for_export, downsampling_meta = self._prepare_history_cache_for_export(
-                    raw_history_cache,
-                    history_window_hours=normalized_window_hours,
-                    reference_time=generated_at,
-                    target_points_per_series=strategy["target_points_per_series"],
-                    max_events_per_slot=strategy["max_events_per_slot"],
-                )
-            if redactor is not None:
-                history_cache_for_export = redactor.redact_history_cache(history_cache_for_export)
-                history_cache_for_export = self._rekey_history_cache(history_cache_for_export)
-
-            tracked_slots = sum(1 for payload in history_cache_for_export.values() if payload.get("available"))
-            metric_sample_count = sum(
-                len(samples)
-                for payload in history_cache_for_export.values()
-                for samples in (payload.get("metrics") or {}).values()
             )
-            event_count = sum(len(payload.get("events") or []) for payload in history_cache_for_export.values())
-            history_available = tracked_slots > 0
 
-            export_meta = {
-                **export_meta_base,
-                "history_available": history_available,
-                "tracked_slots": tracked_slots,
-                "metric_sample_count": metric_sample_count,
-                "event_count": event_count,
-                "downsampling_label": downsampling_meta["label"],
-                "downsampling_note": downsampling_meta["note"],
-                "history_coverage": downsampling_meta["coverage"],
-                "history_coverage_note": downsampling_meta["coverage_note"],
-            }
-            history_summary = {
-                "counts": {
-                    "tracked_slots": tracked_slots,
-                    "metric_sample_count": metric_sample_count,
-                    "smart_summary_count": total_smart_summary_count,
-                    "event_count": event_count,
-                },
-                "collector": {
-                    "last_completed_at": generated_at.isoformat(),
-                },
-            }
-
-            context = {
-                **context_base,
-                "history_configured": history_available,
-                "snapshot_export_meta": export_meta,
-                "snapshot_export_meta_json": json.dumps(export_meta),
-                "preloaded_history_json": json.dumps(history_cache_for_export),
-                "preloaded_history_summary_json": json.dumps(history_summary),
-                "initial_history_panel_open_json": json.dumps(
-                    bool(history_panel_open and initial_selected_slot is not None and history_available)
-                ),
-            }
-
-            with perf_stage("snapshot_export.render_template"):
-                html = await asyncio.to_thread(
-                    self._render_template_with_assets,
-                    request,
-                    template,
-                    context,
-                    image_assets,
-                )
-            rendered_candidate = RenderedSnapshotExport(
-                cache_key=render_cache_key,
-                filename=filename,
-                html=html,
-                size_bytes=len(html.encode("utf-8")),
-                snapshot=snapshot_for_export,
-                history_cache=history_cache_for_export,
-                smart_summary_cache=smart_summary_cache_for_export,
-                history_available=history_available,
-                export_meta=export_meta,
-                history_summary=history_summary,
-            )
-            if rendered_candidate.size_bytes <= self.size_limit_bytes:
-                break
-
-        if rendered_candidate is None:
-            raise RuntimeError("Unable to render enclosure snapshot export.")
-        self._store_cached_value(self._render_cache, render_cache_key, rendered_candidate)
-        add_perf_metadata(snapshot_export_render_cache_entries=len(self._render_cache))
-        return rendered_candidate
+        tracked_slots = sum(1 for payload in history_cache_for_export.values() if payload.get("available"))
+        metric_sample_count = sum(
+            len(samples) for payload in history_cache_for_export.values() for samples in (payload.get("metrics") or {}).values()
+        )
+        event_count = sum(len(payload.get("events") or []) for payload in history_cache_for_export.values())
+        history_available = tracked_slots > 0
+        export_meta = {
+            **prepared["export_meta_base"],
+            "history_available": history_available, "tracked_slots": tracked_slots,
+            "metric_sample_count": metric_sample_count, "event_count": event_count,
+            "downsampling_label": downsampling_meta["label"], "downsampling_note": downsampling_meta["note"],
+            "history_coverage": downsampling_meta["coverage"], "history_coverage_note": downsampling_meta["coverage_note"],
+        }
+        history_summary = {
+            "counts": {
+                "tracked_slots": tracked_slots, "metric_sample_count": metric_sample_count,
+                "smart_summary_count": prepared["total_smart_summary_count"], "event_count": event_count,
+            },
+            "collector": {"last_completed_at": generated_at.isoformat()},
+        }
+        context = {
+            **prepared["context_base"],
+            "history_configured": history_available, "snapshot_export_meta": export_meta,
+            "snapshot_export_meta_json": json.dumps(export_meta),
+            "preloaded_history_json": json.dumps(history_cache_for_export),
+            "preloaded_history_summary_json": json.dumps(history_summary),
+            "initial_history_panel_open_json": json.dumps(
+                bool(history_panel_open and prepared["initial_selected_slot"] is not None and history_available)
+            ),
+        }
+        with perf_stage("snapshot_export.render_template"):
+            html = self._render_template_with_assets(request, prepared["template"], context, prepared["image_assets"])
+        rendered_candidate = RenderedSnapshotExport(
+            cache_key=render_cache_key, filename=prepared["filename"], html=html,
+            size_bytes=len(html.encode("utf-8")), snapshot=prepared["snapshot_for_export"],
+            history_cache=history_cache_for_export, smart_summary_cache=prepared["smart_summary_cache_for_export"],
+            history_available=history_available, export_meta=export_meta, history_summary=history_summary,
+        )
+        cache_size_bytes: int | None = None
+        if rendered_candidate.size_bytes <= self.size_limit_bytes or is_last_strategy:
+            cache_size_bytes = sum((
+                rendered_candidate.size_bytes,
+                len(rendered_candidate.cache_key.encode("utf-8")),
+                len(rendered_candidate.filename.encode("utf-8")),
+                self._compact_json_size_bytes(prepared["snapshot_for_export_dump"]),
+                self._compact_json_size_bytes(rendered_candidate.history_cache),
+                self._compact_json_size_bytes(rendered_candidate.smart_summary_cache),
+                self._compact_json_size_bytes(rendered_candidate.export_meta),
+                self._compact_json_size_bytes(rendered_candidate.history_summary),
+            ))
+        return rendered_candidate, cache_size_bytes
 
     def _render_template_with_assets(
         self,
@@ -1690,68 +1942,8 @@ class SnapshotExportService:
             {"target_points_per_series": 24, "max_events_per_slot": 10},
         ]
 
-    def _prepare_history_cache_for_export(
-        self,
-        raw_history_cache: dict[str, dict[str, Any]],
-        *,
-        history_window_hours: int | None,
-        reference_time: datetime,
-        target_points_per_series: int | None,
-        max_events_per_slot: int | None,
-    ) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
-        prepared_cache: dict[str, dict[str, Any]] = {}
-        rollup_seconds_used = 0
-        metric_rollup_applied = False
-        event_trim_applied = False
-
-        for cache_key, payload in raw_history_cache.items():
-            metrics: dict[str, list[dict[str, Any]]] = {}
-            for metric_name, raw_samples in (payload.get("metrics") or {}).items():
-                filtered_samples = self._filter_history_samples_for_window(
-                    raw_samples,
-                    history_window_hours=history_window_hours,
-                    reference_time=reference_time,
-                )
-                rolled_samples, rollup_seconds, changed = self._downsample_metric_samples(
-                    metric_name,
-                    filtered_samples,
-                    target_points_per_series=target_points_per_series,
-                )
-                metrics[metric_name] = rolled_samples
-                metric_rollup_applied = metric_rollup_applied or changed
-                rollup_seconds_used = max(rollup_seconds_used, rollup_seconds or 0)
-
-            filtered_events = self._filter_history_events_for_window(
-                payload.get("events") or [],
-                history_window_hours=history_window_hours,
-                reference_time=reference_time,
-            )
-            exported_events = filtered_events
-            if max_events_per_slot is not None and len(filtered_events) > max_events_per_slot:
-                exported_events = filtered_events[-max_events_per_slot:]
-                event_trim_applied = True
-
-            exported_payload = dict(payload)
-            exported_payload["metrics"] = metrics
-            exported_payload["events"] = exported_events
-            exported_payload["sample_counts"] = {
-                metric_name: len(samples)
-                for metric_name, samples in metrics.items()
-            }
-            exported_payload["latest_values"] = {
-                metric_name: self._history_sample_value(samples[-1])
-                if samples and metric_name not in (payload.get("metric_observations") or {}) else None
-                for metric_name, samples in metrics.items()
-            }
-            prepared_cache[cache_key] = exported_payload
-
-        downsampling = self._build_downsampling_meta(
-            history_window_hours=history_window_hours,
-            rollup_seconds=rollup_seconds_used or None,
-            metric_rollup_applied=metric_rollup_applied,
-            event_trim_applied=event_trim_applied,
-            max_events_per_slot=max_events_per_slot,
-        )
+    @staticmethod
+    def _collect_history_coverage_statuses(raw_history_cache: dict[str, dict[str, Any]]) -> list[str]:
         statuses: list[str] = []
         for payload in raw_history_cache.values():
             coverage = payload.get("coverage")
@@ -1761,10 +1953,29 @@ class SnapshotExportService:
             metrics = coverage.get("metrics")
             statuses.extend(metrics.values() if isinstance(metrics, dict) and metrics else ["unknown"])
             statuses.append(coverage.get("events", "unknown"))
-        if "truncated" in statuses or event_trim_applied:
+        return statuses
+
+    def _finalize_downsampling_meta(
+        self,
+        *,
+        raw_coverage_statuses: list[str],
+        history_window_hours: int | None,
+        rollup_seconds: int | None,
+        metric_rollup_applied: bool,
+        event_trim_applied: bool,
+        max_events_per_slot: int | None,
+    ) -> dict[str, Any]:
+        downsampling = self._build_downsampling_meta(
+            history_window_hours=history_window_hours,
+            rollup_seconds=rollup_seconds,
+            metric_rollup_applied=metric_rollup_applied,
+            event_trim_applied=event_trim_applied,
+            max_events_per_slot=max_events_per_slot,
+        )
+        if "truncated" in raw_coverage_statuses or event_trim_applied:
             coverage_status = "truncated"
             coverage_note = "History is incomplete: bounded reads or export limits omitted older samples or events."
-        elif not statuses or any(status != "complete" for status in statuses):
+        elif not raw_coverage_statuses or any(status != "complete" for status in raw_coverage_statuses):
             coverage_status = "unknown"
             coverage_note = "History coverage is unverified; the source did not confirm all samples and events in the selected window."
         elif metric_rollup_applied:
@@ -1778,7 +1989,118 @@ class SnapshotExportService:
         if coverage_status != "complete" and downsampling["label"] == "None":
             downsampling["note"] = coverage_note
         downsampling.update(coverage=coverage_status, coverage_note=coverage_note)
-        return prepared_cache, downsampling
+        return downsampling
+
+    @classmethod
+    def _build_exported_history_entry(
+        cls,
+        payload: dict[str, Any],
+        metrics: dict[str, list[dict[str, Any]]],
+        events: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        observations = payload.get("metric_observations") or {}
+        exported = dict(payload)
+        exported["metrics"] = metrics
+        exported["events"] = events
+        exported["sample_counts"] = {name: len(samples) for name, samples in metrics.items()}
+        exported["latest_values"] = {
+            name: cls._history_sample_value(samples[-1]) if samples and name not in observations else None
+            for name, samples in metrics.items()
+        }
+        return exported
+
+    def _prepare_base_history_cache_for_export(
+        self,
+        raw_history_cache: dict[str, dict[str, Any]],
+        *,
+        history_window_hours: int | None,
+        reference_time: datetime,
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, list[datetime]]]]:
+        base_cache: dict[str, dict[str, Any]] = {}
+        timestamps_by_key: dict[str, dict[str, list[datetime]]] = {}
+        for cache_key, payload in raw_history_cache.items():
+            metrics: dict[str, list[dict[str, Any]]] = {}
+            metric_timestamps: dict[str, list[datetime]] = {}
+            for metric_name, raw_samples in (payload.get("metrics") or {}).items():
+                filtered = self._filter_history_samples_for_window(
+                    raw_samples, history_window_hours=history_window_hours, reference_time=reference_time,
+                )
+                valid_samples: list[dict[str, Any]] = []
+                valid_ts: list[datetime] = []
+                for sample in filtered:
+                    ts = self._history_timestamp(sample)
+                    if ts is not None and self._history_sample_value(sample) is not None:
+                        valid_samples.append(sample)
+                        valid_ts.append(ts)
+                metrics[metric_name] = valid_samples
+                metric_timestamps[metric_name] = valid_ts
+            filtered_events = self._filter_history_events_for_window(
+                payload.get("events") or [], history_window_hours=history_window_hours, reference_time=reference_time,
+            )
+            base_cache[cache_key] = self._build_exported_history_entry(payload, metrics, filtered_events)
+            timestamps_by_key[cache_key] = metric_timestamps
+        return base_cache, timestamps_by_key
+
+    def _downsample_prepared_history_cache(
+        self,
+        base_history_cache: dict[str, dict[str, Any]],
+        *,
+        sample_timestamps_by_key: dict[str, dict[str, list[datetime]]],
+        raw_coverage_statuses: list[str],
+        history_window_hours: int | None,
+        target_points_per_series: int | None,
+        max_events_per_slot: int | None,
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+        if target_points_per_series is None and max_events_per_slot is None:
+            return base_history_cache, self._finalize_downsampling_meta(
+                raw_coverage_statuses=raw_coverage_statuses, history_window_hours=history_window_hours,
+                rollup_seconds=None, metric_rollup_applied=False, event_trim_applied=False, max_events_per_slot=None,
+            )
+        prepared_cache: dict[str, dict[str, Any]] = {}
+        rollup_seconds_used = 0
+        metric_rollup_applied = False
+        event_trim_applied = False
+        for cache_key, payload in base_history_cache.items():
+            key_timestamps = sample_timestamps_by_key.get(cache_key, {})
+            metrics: dict[str, list[dict[str, Any]]] = {}
+            for metric_name, samples in (payload.get("metrics") or {}).items():
+                rolled, rollup_seconds, changed = self._downsample_metric_samples(
+                    metric_name, samples,
+                    target_points_per_series=target_points_per_series,
+                    _parsed_timestamps=key_timestamps.get(metric_name),
+                )
+                metrics[metric_name] = rolled
+                metric_rollup_applied = metric_rollup_applied or changed
+                rollup_seconds_used = max(rollup_seconds_used, rollup_seconds or 0)
+            events = payload.get("events") or []
+            if max_events_per_slot is not None and len(events) > max_events_per_slot:
+                events = events[-max_events_per_slot:]
+                event_trim_applied = True
+            prepared_cache[cache_key] = self._build_exported_history_entry(payload, metrics, events)
+        return prepared_cache, self._finalize_downsampling_meta(
+            raw_coverage_statuses=raw_coverage_statuses, history_window_hours=history_window_hours,
+            rollup_seconds=rollup_seconds_used or None, metric_rollup_applied=metric_rollup_applied,
+            event_trim_applied=event_trim_applied, max_events_per_slot=max_events_per_slot,
+        )
+
+    def _prepare_history_cache_for_export(
+        self,
+        raw_history_cache: dict[str, dict[str, Any]],
+        *,
+        history_window_hours: int | None,
+        reference_time: datetime,
+        target_points_per_series: int | None,
+        max_events_per_slot: int | None,
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+        raw_coverage_statuses = self._collect_history_coverage_statuses(raw_history_cache)
+        base_cache, sample_timestamps_by_key = self._prepare_base_history_cache_for_export(
+            raw_history_cache, history_window_hours=history_window_hours, reference_time=reference_time,
+        )
+        return self._downsample_prepared_history_cache(
+            base_cache, sample_timestamps_by_key=sample_timestamps_by_key,
+            raw_coverage_statuses=raw_coverage_statuses, history_window_hours=history_window_hours,
+            target_points_per_series=target_points_per_series, max_events_per_slot=max_events_per_slot,
+        )
 
     def _build_downsampling_meta(
         self,
@@ -1870,25 +2192,28 @@ class SnapshotExportService:
         samples: list[dict[str, Any]],
         *,
         target_points_per_series: int | None,
+        _parsed_timestamps: list[datetime] | None = None,
     ) -> tuple[list[dict[str, Any]], int | None, bool]:
-        ordered = [
-            sample for sample in samples
-            if self._history_timestamp(sample) is not None and self._history_sample_value(sample) is not None
-        ]
+        if _parsed_timestamps is not None and len(_parsed_timestamps) == len(samples):
+            ordered = samples
+            timestamps = _parsed_timestamps
+        else:
+            ordered = []
+            timestamps = []
+            for sample in samples:
+                timestamp = self._history_timestamp(sample)
+                if timestamp is not None and self._history_sample_value(sample) is not None:
+                    ordered.append(sample)
+                    timestamps.append(timestamp)
         if target_points_per_series is None or len(ordered) <= target_points_per_series:
             return ordered, None, False
 
-        first_timestamp = self._history_timestamp(ordered[0])
-        last_timestamp = self._history_timestamp(ordered[-1])
-        if first_timestamp is None or last_timestamp is None:
-            return ordered, None, False
+        first_timestamp = timestamps[0]
+        last_timestamp = timestamps[-1]
         span_seconds = max(1, int((last_timestamp - first_timestamp).total_seconds()))
         bucket_seconds = self._select_rollup_interval_seconds(span_seconds, target_points_per_series)
         buckets: dict[int, list[dict[str, Any]]] = {}
-        for sample in ordered:
-            timestamp = self._history_timestamp(sample)
-            if timestamp is None:
-                continue
+        for sample, timestamp in zip(ordered, timestamps, strict=True):
             bucket_key = int(timestamp.timestamp()) // bucket_seconds
             buckets.setdefault(bucket_key, []).append(sample)
 
@@ -1961,6 +2286,7 @@ class SnapshotExportService:
         snapshot: InventorySnapshot,
         *,
         history_window_hours: int | None,
+        _dump_cache: _ModelDumpCache | None = None,
     ) -> dict[str, dict[str, Any]]:
         if not self.history_backend.configured:
             return {}
@@ -1971,6 +2297,7 @@ class SnapshotExportService:
         history_cache_key = self._build_history_snapshot_cache_key(
             snapshot,
             history_window_hours=history_window_hours,
+            _dump_cache=_dump_cache,
         )
         cached_history = self._get_cached_value(self._history_cache, history_cache_key)
         if cached_history is not None:
@@ -2029,7 +2356,8 @@ class SnapshotExportService:
             )
             for slot_number in slot_numbers
         }
-        self._store_cached_value(self._history_cache, history_cache_key, payload)
+        payload_size = await asyncio.to_thread(self._cache_value_size_bytes, payload) if self._cache_enabled() else None
+        self._store_cached_value(self._history_cache, history_cache_key, payload, size_bytes=payload_size)
         add_perf_metadata(snapshot_export_history_cache_entries=len(self._history_cache))
         return payload
 
@@ -2038,6 +2366,7 @@ class SnapshotExportService:
         snapshots_by_enclosure: dict[str, InventorySnapshot],
         *,
         history_window_hours: int | None,
+        _dump_cache: _ModelDumpCache | None = None,
     ) -> dict[str, dict[str, Any]]:
         if hasattr(self.history_backend, "get_scopes_history") and snapshots_by_enclosure:
             window_hours = history_window_hours if isinstance(history_window_hours, int) else 8760
@@ -2079,6 +2408,7 @@ class SnapshotExportService:
                 await self._collect_slot_histories(
                     snapshot,
                     history_window_hours=history_window_hours,
+                    _dump_cache=_dump_cache,
                 )
             )
         return payload
@@ -2089,6 +2419,7 @@ class SnapshotExportService:
         storage_view_runtime: StorageViewRuntimePayload,
         *,
         history_window_hours: int | None,
+        _dump_cache: _ModelDumpCache | None = None,
     ) -> dict[str, dict[str, Any]]:
         if not self.history_backend.configured:
             return {}
@@ -2097,7 +2428,7 @@ class SnapshotExportService:
         cache_key_basis = {
             "system_id": system_id,
             "window": history_window_hours if history_window_hours is not None else "all",
-            "storage_view_runtime": storage_view_runtime.model_dump(mode="json"),
+            "storage_view_runtime": self._dump_model_cached(storage_view_runtime, _dump_cache),
         }
         history_cache_key = "storage-views|" + hashlib.sha1(
             json.dumps(cache_key_basis, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -2180,7 +2511,8 @@ class SnapshotExportService:
                     for display_slot in all_display_targets.get((history_enclosure_id, slot_number), []):
                         cache_slot = display_slot if str(history_enclosure_id).startswith("storage-view:") else slot_number
                         payload[self._build_history_cache_key(system_id, history_enclosure_id, cache_slot)] = history_payload
-            self._store_cached_value(self._history_cache, history_cache_key, payload)
+            payload_size = await asyncio.to_thread(self._cache_value_size_bytes, payload) if self._cache_enabled() else None
+            self._store_cached_value(self._history_cache, history_cache_key, payload, size_bytes=payload_size)
             return payload
         for runtime_view in storage_view_runtime.views:
             display_slot_by_target: dict[tuple[str | None, int], list[int]] = {}
@@ -2215,7 +2547,8 @@ class SnapshotExportService:
                         cache_slot = display_slot if history_enclosure_id == f"storage-view:{runtime_view.id}" else history_slot
                         payload[self._build_history_cache_key(system_id, history_enclosure_id, cache_slot)] = history_payload
 
-        self._store_cached_value(self._history_cache, history_cache_key, payload)
+        payload_size = await asyncio.to_thread(self._cache_value_size_bytes, payload) if self._cache_enabled() else None
+        self._store_cached_value(self._history_cache, history_cache_key, payload, size_bytes=payload_size)
         add_perf_metadata(snapshot_export_history_cache_entries=len(self._history_cache))
         return payload
 
@@ -2467,14 +2800,15 @@ class SnapshotExportService:
         storage_view_runtime: StorageViewRuntimePayload | None,
         storage_view_smart_summary_cache: dict[str, dict[str, dict[str, Any]]] | None,
         configured_hostnames: list[str] | None,
+        _dump_cache: _ModelDumpCache | None = None,
     ) -> int:
-        retained_bytes = cls._compact_json_size_bytes(snapshot.model_dump(mode="json"))
+        retained_bytes = cls._compact_json_size_bytes(cls._dump_model_cached(snapshot, _dump_cache))
         retained_bytes += cls._compact_json_size_bytes(smart_summary_cache or {})
         for candidate in (live_enclosure_snapshots or {}).values():
-            retained_bytes += cls._compact_json_size_bytes(candidate.model_dump(mode="json"))
+            retained_bytes += cls._compact_json_size_bytes(cls._dump_model_cached(candidate, _dump_cache))
         retained_bytes += cls._compact_json_size_bytes(live_enclosure_smart_summary_cache or {})
         if storage_view_runtime is not None:
-            retained_bytes += cls._compact_json_size_bytes(storage_view_runtime.model_dump(mode="json"))
+            retained_bytes += cls._compact_json_size_bytes(cls._dump_model_cached(storage_view_runtime, _dump_cache))
         retained_bytes += cls._compact_json_size_bytes(storage_view_smart_summary_cache or {})
         retained_bytes += cls._compact_json_size_bytes(configured_hostnames or [])
         return retained_bytes
@@ -2511,6 +2845,7 @@ class SnapshotExportService:
         generated_at: datetime | None,
         identifier_policy_label: str | None,
         identifier_policy_note: str | None,
+        _dump_cache: _ModelDumpCache | None = None,
     ) -> str:
         self._validate_configured_hostnames(configured_hostnames)
         normalized_storage_view_id, normalized_slot = self._normalize_initial_selection(
@@ -2547,6 +2882,7 @@ class SnapshotExportService:
             generated_at=generated_at,
             identifier_policy_label=identifier_policy_label,
             identifier_policy_note=identifier_policy_note,
+            _dump_cache=_dump_cache,
         )
 
     @classmethod
@@ -2663,13 +2999,16 @@ class SnapshotExportService:
         cache: OrderedDict[str, SnapshotExportCacheEntry],
         cache_key: str,
         value: Any,
+        *,
+        size_bytes: int | None = None,
     ) -> bool:
         if not self._cache_enabled():
             self._clear_all_caches()
             self._observe_cache_states()
             return False
         self._evict_all_stale_cache_entries()
-        size_bytes = self._cache_value_size_bytes(value)
+        if size_bytes is None:
+            size_bytes = self._cache_value_size_bytes(value)
         if size_bytes > self.settings.app.export_cache_max_bytes:
             self._observe_cache_rejection(cache, "oversized")
             self._observe_cache_states()
@@ -2731,12 +3070,24 @@ class SnapshotExportService:
             cache.pop(key, None)
             self._observe_cache_eviction(cache, "ttl")
 
-    @staticmethod
-    def _build_snapshot_signature(snapshot: InventorySnapshot) -> str:
-        payload = snapshot.model_dump(
-            mode="json",
-            exclude={"generated_at", "last_updated"},
-        )
+    @classmethod
+    def _build_snapshot_signature(
+        cls,
+        snapshot: InventorySnapshot,
+        _dump_cache: _ModelDumpCache | None = None,
+    ) -> str:
+        if _dump_cache is not None:
+            full_payload = cls._dump_model_cached(snapshot, _dump_cache)
+            payload = {
+                key: value
+                for key, value in full_payload.items()
+                if key not in ("generated_at", "last_updated")
+            }
+        else:
+            payload = snapshot.model_dump(
+                mode="json",
+                exclude={"generated_at", "last_updated"},
+            )
         rendered = json.dumps(payload, sort_keys=True, separators=(",", ":"))
         return hashlib.sha1(rendered.encode("utf-8")).hexdigest()
 
@@ -2787,9 +3138,10 @@ class SnapshotExportService:
     def _live_enclosure_snapshots_fingerprint(
         cls,
         live_enclosure_snapshots: dict[str, InventorySnapshot] | None,
+        _dump_cache: _ModelDumpCache | None = None,
     ) -> str:
         normalized_snapshots = {
-            str(enclosure_id): cls._build_snapshot_signature(snapshot)
+            str(enclosure_id): cls._build_snapshot_signature(snapshot, _dump_cache)
             for enclosure_id, snapshot in (live_enclosure_snapshots or {}).items()
         }
         rendered = json.dumps(normalized_snapshots, sort_keys=True, separators=(",", ":"))
@@ -2804,9 +3156,13 @@ class SnapshotExportService:
         rendered = json.dumps(normalized_cache, sort_keys=True, separators=(",", ":"))
         return hashlib.sha1(rendered.encode("utf-8")).hexdigest()
 
-    @staticmethod
-    def _storage_view_runtime_fingerprint(storage_view_runtime: StorageViewRuntimePayload | None) -> str:
-        payload = storage_view_runtime.model_dump(mode="json") if storage_view_runtime is not None else {}
+    @classmethod
+    def _storage_view_runtime_fingerprint(
+        cls,
+        storage_view_runtime: StorageViewRuntimePayload | None,
+        _dump_cache: _ModelDumpCache | None = None,
+    ) -> str:
+        payload = cls._dump_model_cached(storage_view_runtime, _dump_cache) if storage_view_runtime is not None else {}
         rendered = json.dumps(payload, sort_keys=True, separators=(",", ":"))
         return hashlib.sha1(rendered.encode("utf-8")).hexdigest()
 
@@ -2832,9 +3188,10 @@ class SnapshotExportService:
         cls,
         snapshot: InventorySnapshot,
         configured_hostnames: list[str] | None,
+        _dump_cache: _ModelDumpCache | None = None,
     ) -> str:
         payload = (
-            f"{cls._build_snapshot_signature(snapshot)}|"
+            f"{cls._build_snapshot_signature(snapshot, _dump_cache)}|"
             f"{cls._configured_hostname_fingerprint(configured_hostnames)}"
         )
         return hashlib.sha1(payload.encode("utf-8")).hexdigest()
@@ -2859,19 +3216,20 @@ class SnapshotExportService:
         generated_at: datetime | None,
         identifier_policy_label: str | None,
         identifier_policy_note: str | None,
+        _dump_cache: _ModelDumpCache | None = None,
     ) -> str:
         return "|".join(
             [
                 "render",
                 f"images={'all' if self._embed_all_images else 'selected'}",
                 hashlib.sha256(self._demo_systems_json.encode()).hexdigest() if self._demo_systems_json else "",
-                self._build_render_source_signature(snapshot, configured_hostnames),
+                self._build_render_source_signature(snapshot, configured_hostnames, _dump_cache),
                 f"smart={self._smart_summary_cache_fingerprint(smart_summary_cache)}",
-                f"live={self._live_enclosure_snapshots_fingerprint(live_enclosure_snapshots)}",
+                f"live={self._live_enclosure_snapshots_fingerprint(live_enclosure_snapshots, _dump_cache)}",
                 f"livesmart={self._storage_view_smart_summary_cache_fingerprint(live_enclosure_smart_summary_cache)}",
-                f"views={self._storage_view_runtime_fingerprint(storage_view_runtime)}",
+                f"views={self._storage_view_runtime_fingerprint(storage_view_runtime, _dump_cache)}",
                 f"viewsmart={self._storage_view_smart_summary_cache_fingerprint(storage_view_smart_summary_cache)}",
-                f"fabric={self._sas_fabric_fingerprint(sas_fabric)}",
+                f"fabric={self._sas_fabric_fingerprint(sas_fabric, _dump_cache)}",
                 f"slot={selected_slot if selected_slot is not None else 'none'}",
                 f"selected-view={selected_storage_view_id or 'none'}",
                 f"window={history_window_hours if history_window_hours is not None else 'all'}",
@@ -2884,12 +3242,16 @@ class SnapshotExportService:
             ]
         )
 
-    @staticmethod
-    def _sas_fabric_fingerprint(sas_fabric: SasFabricSnapshot | None) -> str:
+    @classmethod
+    def _sas_fabric_fingerprint(
+        cls,
+        sas_fabric: SasFabricSnapshot | None,
+        _dump_cache: _ModelDumpCache | None = None,
+    ) -> str:
         if sas_fabric is None:
             return "none"
         return hashlib.sha256(
-            json.dumps(sas_fabric.model_dump(mode="json"), sort_keys=True).encode("utf-8")
+            json.dumps(cls._dump_model_cached(sas_fabric, _dump_cache), sort_keys=True).encode("utf-8")
         ).hexdigest()
 
     def _build_history_snapshot_cache_key(
@@ -2897,9 +3259,10 @@ class SnapshotExportService:
         snapshot: InventorySnapshot,
         *,
         history_window_hours: int | None,
+        _dump_cache: _ModelDumpCache | None = None,
     ) -> str:
         window = history_window_hours if history_window_hours is not None else "all"
-        return f"history|window={window}|{self._build_snapshot_signature(snapshot)}"
+        return f"history|window={window}|{self._build_snapshot_signature(snapshot, _dump_cache)}"
 
     def _inline_static_assets(
         self,
@@ -2968,19 +3331,28 @@ class SnapshotExportService:
 
     @classmethod
     def _rekey_history_cache(cls, history_cache: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        rekeyed, _ = cls._rekey_history_cache_with_timestamps(history_cache, None)
+        return rekeyed
+
+    @classmethod
+    def _rekey_history_cache_with_timestamps(
+        cls,
+        history_cache: dict[str, dict[str, Any]],
+        sample_timestamps_by_key: dict[str, dict[str, list[datetime]]] | None,
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, list[datetime]]]]:
         rekeyed: dict[str, dict[str, Any]] = {}
+        rekeyed_timestamps: dict[str, dict[str, list[datetime]]] = {}
         for original_key, payload in history_cache.items():
             slot_number = payload.get("slot")
-            if not isinstance(slot_number, int):
-                rekeyed[original_key] = payload
-                continue
-            cache_key = cls._build_history_cache_key(
-                payload.get("system_id"),
-                payload.get("enclosure_id"),
-                slot_number,
+            cache_key = (
+                cls._build_history_cache_key(payload.get("system_id"), payload.get("enclosure_id"), slot_number)
+                if isinstance(slot_number, int)
+                else original_key
             )
             rekeyed[cache_key] = payload
-        return rekeyed
+            if sample_timestamps_by_key is not None and original_key in sample_timestamps_by_key:
+                rekeyed_timestamps[cache_key] = sample_timestamps_by_key[original_key]
+        return rekeyed, rekeyed_timestamps
 
     def _determine_auto_packaging(self, html_size_bytes: int, zip_size_bytes: int) -> str:
         if html_size_bytes <= self.size_limit_bytes:
