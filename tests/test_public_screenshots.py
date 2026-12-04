@@ -267,6 +267,9 @@ class PublicScreenshotContractTests(unittest.TestCase):
 
         for private_ip in (
             b".".join((b"10", b"1", b"2", b"3")),
+            b"reachable at " + b".".join((b"10", b"1", b"2", b"3")) + b".",
+            b".".join((b"10", b"1", b"2", b"3")) + b"...",
+            b"host." + b".".join((b"10", b"1", b"2", b"3")),
             b".".join((b"172", b"16", b"0", b"1")),
             b".".join((b"192", b"168", b"1", b"1")),
         ):

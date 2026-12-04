@@ -430,6 +430,9 @@ class CurrentSourceDemoArtifactTests(unittest.TestCase):
 
         for private_ip in (
             ".".join(("10", "1", "2", "3")),
+            "reachable at " + ".".join(("10", "1", "2", "3")) + ".",
+            ".".join(("10", "1", "2", "3")) + "...",
+            "host." + ".".join(("10", "1", "2", "3")),
             ".".join(("172", "16", "0", "1")),
             ".".join(("192", "168", "1", "1")),
         ):
