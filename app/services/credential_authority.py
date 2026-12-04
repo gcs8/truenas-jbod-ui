@@ -79,10 +79,9 @@ def ssh_credential_authorities(
         if not _text(host):
             continue
         normalized_host = normalize_ssh_host(host)
-        endpoint = _endpoint_identity(
-            normalized_host if normalized_host is not None else host,
-            include_resource=False,
-        )
+        if normalized_host is None:
+            return frozenset()
+        endpoint = _endpoint_identity(normalized_host, include_resource=False)
         if endpoint is None:
             return frozenset()
         authorities.add(

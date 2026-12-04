@@ -18,7 +18,11 @@ from app.models.domain import (
     MappingRequest, SlotView, SystemLocatorRequest, SystemSetupBootstrapRequest, SystemSetupRequest,
 )
 from app.services.bootstrap_grants import _receipt, normalize_ssh_host, recording_bootstrap, write_capability
-from app.services.credential_authority import same_credential_authorities, ssh_credential_authorities
+from app.services.credential_authority import (
+    credential_authorities_are_approved,
+    same_credential_authorities,
+    ssh_credential_authorities,
+)
 from app.services.ssh_probe import SSHProbe
 from app.services.system_setup import PRESERVE_SECRET_SENTINEL, SystemSetupService
 from app.services.truenas_ws import TrueNASAPIError
@@ -824,14 +828,25 @@ class BootstrapWriteCapabilityTests(unittest.IsolatedAsyncioTestCase):
             )
 
     def test_unrecognized_destination_fails_closed_on_ssh_credential_reuse(self):
-        authorities = ssh_credential_authorities(
+        approved = ssh_credential_authorities(
             platform="scale",
-            hosts=["nas.example.test", "fe80::1%eth0"],
+            hosts=["nas.example.test"],
             port=22,
             username="jbodmap",
             strict_host_key_checking=True,
         )
-        self.assertEqual(authorities, frozenset())
+        for bad_host in ("fe80::1%eth0", "nas.example.test:", "https://nas.example.test/evil"):
+            with self.subTest(bad_host=bad_host):
+                authorities = ssh_credential_authorities(
+                    platform="scale",
+                    hosts=["nas.example.test", bad_host],
+                    port=22,
+                    username="jbodmap",
+                    strict_host_key_checking=True,
+                )
+                self.assertEqual(authorities, frozenset())
+                self.assertFalse(credential_authorities_are_approved(authorities, approved))
+                self.assertFalse(same_credential_authorities(authorities, approved))
 
         setup = SystemSetupService(self.config)
         setup.save_system(
@@ -847,23 +862,28 @@ class BootstrapWriteCapabilityTests(unittest.IsolatedAsyncioTestCase):
                 ssh_password="test-pass",
             )
         )
-        with self.assertRaisesRegex(ValueError, "cannot be reused"):
-            setup.save_system(
-                SystemSetupRequest(
-                    system_id="scoped-check",
-                    label="Scoped Check",
-                    platform="scale",
-                    truenas_host="https://nas.example.test",
-                    api_key=PRESERVE_SECRET_SENTINEL,
-                    ssh_enabled=True,
-                    ssh_host="nas.example.test",
-                    ha_enabled=True,
-                    ha_nodes=[{"system_id": "scoped-node", "label": "Scoped", "host": "fe80::1%eth0"}],
-                    ssh_user="jbodmap",
-                    ssh_password=PRESERVE_SECRET_SENTINEL,
-                    replace_existing=True,
+        for bad_host in ("fe80::1%eth0", "nas.example.test:"):
+            with self.subTest(save_bad_host=bad_host), self.assertRaisesRegex(ValueError, "cannot be reused"):
+                setup.save_system(
+                    SystemSetupRequest(
+                        system_id="scoped-check",
+                        label="Scoped Check",
+                        platform="scale",
+                        truenas_host="https://nas.example.test",
+                        api_key=PRESERVE_SECRET_SENTINEL,
+                        ssh_enabled=True,
+                        ssh_host=bad_host if bad_host.endswith(":") else "nas.example.test",
+                        ha_enabled=not bad_host.endswith(":"),
+                        ha_nodes=(
+                            []
+                            if bad_host.endswith(":")
+                            else [{"system_id": "scoped-node", "label": "Scoped", "host": bad_host}]
+                        ),
+                        ssh_user="jbodmap",
+                        ssh_password=PRESERVE_SECRET_SENTINEL,
+                        replace_existing=True,
+                    )
                 )
-            )
 
     def test_ssh_probe_preserves_mixed_case_bare_hostname_for_host_key_pins(self):
         captured: list[str] = []
