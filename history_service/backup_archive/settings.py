@@ -109,6 +109,13 @@ class ArchiveTargetSettings:
     secret_access_key_file: str = ""
 
     def __post_init__(self) -> None:
+        for field_name in _BOOL_FIELDS:
+            if getattr(self, field_name) is None:
+                object.__setattr__(self, field_name, False)
+        if isinstance(self.port, str):
+            stripped = self.port.strip()
+            if stripped.isascii() and stripped.isdigit():
+                object.__setattr__(self, "port", int(stripped))
         validate_settings(self)
 
     def __repr__(self) -> str:  # never render host credentials or paths in bulk logs
@@ -255,7 +262,7 @@ def validate_settings(settings: ArchiveTargetSettings) -> None:
             isinstance(settings.port, int)
             and not isinstance(settings.port, bool)
             and 1 <= settings.port <= 65535,
-            "Archive target port is out of range.",
+            "Archive target port must be a whole number from 1 to 65535.",
         )
     provider = settings.provider
     if provider == "filesystem":

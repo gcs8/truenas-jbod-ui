@@ -228,7 +228,9 @@ class SettingsTests(_TempCase):
             "smb_encrypt": {"provider": "smb", "root": "b", "hostname": "smb.example.test", "share": "backups"},
         }
         for field_name, base in base_by_field.items():
-            for bad in ("false", "true", 0, 1, None, ["false"]):
+            normalized = ArchiveTargetSettings.from_mapping({"target_id": "t", **base, field_name: None})
+            self.assertFalse(getattr(normalized, field_name))
+            for bad in ("false", "true", 0, 1, ["false"]):
                 with self.subTest(field=field_name, value=bad), self.assertRaises(ArchiveConfigError):
                     ArchiveTargetSettings(target_id="t", **{**base, field_name: bad})
 
@@ -280,13 +282,14 @@ class SettingsTests(_TempCase):
                 ArchiveTargetSettings(**kwargs)
 
     def test_port_requires_integer_in_valid_range(self) -> None:
-        for good in (None, 1, 22, 65535):
-            with self.subTest(port=good):
-                settings = ArchiveTargetSettings(
-                    target_id="t", provider="ftp", root="b", hostname="ftp.example.test", port=good
+        for raw, expected in ((None, None), (1, 1), (22, 22), ("22", 22), (" 2222 ", 2222), (65535, 65535)):
+            with self.subTest(port=raw):
+                settings = ArchiveTargetSettings.from_mapping(
+                    {"target_id": "t", "provider": "ftp", "root": "b", "hostname": "ftp.example.test", "port": raw}
                 )
-                self.assertEqual(settings.port, good)
-        for bad in ("22", "abc", True, False, 22.5, 0, -1, 65536, [22]):
+                self.assertEqual(settings.port, expected)
+                self.assertEqual(settings.effective_port, expected or 21)
+        for bad in ("", " ", "0", "-1", "22.5", "65536", "abc", True, False, 22.5, 0, -1, 65536, [22]):
             with self.subTest(port=bad), self.assertRaises(ArchiveConfigError):
                 ArchiveTargetSettings(
                     target_id="t", provider="ftp", root="b", hostname="ftp.example.test", port=bad
