@@ -25,6 +25,7 @@ from paramiko.transport import Transport
 
 from app.config import SSHConfig
 from app.log_limiter import RepeatedLogLimiter
+from app.services.bootstrap_grants import normalize_ssh_host
 from app.services.core_expander_counters import SMP_MAX_OUTPUT_BYTES_PER_COMMAND, mask_smp_identity, smp_output_key
 from app.services.smartctl_status import (
     SMARTCTL_FAILING_MASK,
@@ -1203,7 +1204,7 @@ class SSHProbe:
                 client.set_missing_host_key_policy(paramiko.RejectPolicy())
 
         connect_kwargs = {
-            "hostname": self.config.host,
+            "hostname": normalize_ssh_host(self.config.host) or self.config.host,
             "port": self.config.port,
             "username": self.config.user,
             "key_filename": self.config.key_path or None,

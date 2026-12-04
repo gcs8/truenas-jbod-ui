@@ -423,6 +423,9 @@ def _resolve_saved_ssh_host(
     preserving_ssh_secret: bool,
 ) -> str | None:
     saved_ssh_host = existing_system.ssh.host if existing_system is not None else None
+    normalized_saved_ssh_host = normalize_ssh_host(saved_ssh_host)
+    normalized_api_host = normalize_ssh_host(payload.truenas_host)
+    normalized_payload_ssh_host = normalize_ssh_host(payload.ssh_host)
     if (
         preserving_ssh_secret
         and existing_system is not None
@@ -435,14 +438,28 @@ def _resolve_saved_ssh_host(
     defaulted_from_api_host = (
         not payload.ssh_host
         or (bool(payload.truenas_host) and payload.ssh_host == payload.truenas_host)
+        or (
+            bool(normalized_api_host)
+            and normalized_payload_ssh_host == normalized_api_host
+        )
     )
     if (
         payload.platform == "quantastor"
         and (payload.ha_enabled or payload.ha_nodes)
         and defaulted_from_api_host
     ):
-        if any(normalize_text(node.host) for node in payload.ha_nodes) or (
-            raw_host is not None and "://" in raw_host
+        if (
+            preserving_ssh_secret
+            and existing_system is not None
+            and normalized_saved_ssh_host
+            and normalized_saved_ssh_host == normalized_api_host
+        ):
+            return normalized_saved_ssh_host
+        if (
+            any(normalize_text(node.host) for node in payload.ha_nodes)
+            or (raw_host is not None and "://" in raw_host)
+            or (payload.truenas_host is not None and "://" in payload.truenas_host)
+            or (existing_system is not None and not saved_ssh_host)
         ):
             return ""
 
