@@ -180,7 +180,7 @@ refresh_admission = ManualRefreshAdmission(
 bulk_history_read_admission = BulkHistoryReadAdmission(
     max_concurrency=MAX_CONCURRENT_BULK_HISTORY_READS,
 )
-bulk_history_read_operations: set[asyncio.Task[tuple[list[dict[str, object]], int]]] = set()
+bulk_history_read_operations: set[asyncio.Task[Response]] = set()
 HISTORY_COLLECTOR_ERROR_DETAIL = "History collector error; see service logs."
 # Fixed-vocabulary diagnostics from history_service.diagnostics. They are safe to
 # publish (no URLs, paths or appliance text), so the dashboard shows them next to
@@ -357,14 +357,16 @@ async def _execute_history_plan(plan: HistoryReadPlan) -> tuple[list[dict[str, o
 
 async def _execute_admitted_history_plan(
     plan: HistoryReadPlan,
-) -> tuple[list[dict[str, object]], int]:
+    render: Callable[[list[dict[str, object]], int], Response],
+) -> Response:
     admission = bulk_history_read_admission
     if not admission.try_acquire():
         raise HistoryReadBusy(HISTORY_READ_BUSY_DETAIL)
 
-    async def execute_and_release() -> tuple[list[dict[str, object]], int]:
+    async def execute_and_release() -> Response:
         try:
-            return await _execute_history_plan(plan)
+            scope_payloads, returned_rows = await _execute_history_plan(plan)
+            return await asyncio.to_thread(render, scope_payloads, returned_rows)
         finally:
             admission.release()
 
@@ -375,9 +377,7 @@ async def _execute_admitted_history_plan(
     return operation.result()
 
 
-def _finish_bulk_history_operation(
-    operation: asyncio.Task[tuple[list[dict[str, object]], int]],
-) -> None:
+def _finish_bulk_history_operation(operation: asyncio.Task[Response]) -> None:
     bulk_history_read_operations.discard(operation)
     if not operation.cancelled():
         operation.exception()
@@ -938,6 +938,28 @@ async def scope_slot_history(
     event_limit: int = Query(default=12),
     metric_limit: int = 60,
 ) -> Response:
+    def render(scope_payloads: list[dict[str, object]], returned_rows: int) -> Response:
+        histories = cast(dict[int, dict[str, object]], scope_payloads[0]["histories"])
+        budget = plan.with_result(returned_row_count=returned_rows, response_bytes=0).budget_metadata()
+        return bounded_history_json_response(
+            {
+                "histories": {
+                    str(slot): {
+                        "slot": slot,
+                        "system_id": system_id,
+                        "enclosure_id": enclosure_id,
+                        "events": payload.get("events", []),
+                        "metrics": payload.get("metrics", {}),
+                        "sample_counts": payload.get("sample_counts", {}),
+                        "latest_values": payload.get("latest_values", {}),
+                        **({"metric_observations": payload["metric_observations"]} if payload.get("metric_observations") else {}),
+                    }
+                    for slot, payload in histories.items()
+                },
+                "budget": budget,
+            },
+        )
+
     try:
         plan = build_history_read_plan(
             scopes=[{"system_id": system_id, "enclosure_id": enclosure_id, "slots": slots or []}],
@@ -946,7 +968,7 @@ async def scope_slot_history(
             event_limit=event_limit,
             metric_limit=metric_limit,
         )
-        scope_payloads, returned_rows = await _execute_admitted_history_plan(plan)
+        return await _execute_admitted_history_plan(plan, render)
     except HistoryReadBusy:
         return _history_read_busy_response()
     except (HistoryRequestShapeError, HistoryBudgetExceeded) as exc:
@@ -958,27 +980,6 @@ async def scope_slot_history(
                 else "History request shape is invalid."
             ),
         ) from exc
-    histories = cast(dict[int, dict[str, object]], scope_payloads[0]["histories"])
-    budget = plan.with_result(returned_row_count=returned_rows, response_bytes=0).budget_metadata()
-    return await asyncio.to_thread(
-        bounded_history_json_response,
-        {
-            "histories": {
-                str(slot): {
-                    "slot": slot,
-                    "system_id": system_id,
-                    "enclosure_id": enclosure_id,
-                    "events": payload.get("events", []),
-                    "metrics": payload.get("metrics", {}),
-                    "sample_counts": payload.get("sample_counts", {}),
-                    "latest_values": payload.get("latest_values", {}),
-                    **({"metric_observations": payload["metric_observations"]} if payload.get("metric_observations") else {}),
-                }
-                for slot, payload in histories.items()
-            },
-            "budget": budget,
-        },
-    )
 
 
 @app.post("/api/history/scopes/bundle")
@@ -1012,13 +1013,16 @@ async def scopes_history_bundle(request: Request) -> Response:
         return _history_error_response(
             exc if isinstance(exc, HistoryRequestShapeError) else HistoryRequestShapeError("invalid document")
         )
+
+    def render(scope_payloads: list[dict[str, object]], returned_rows: int) -> Response:
+        budget = plan.with_result(returned_row_count=returned_rows, response_bytes=0).budget_metadata()
+        return bounded_history_json_response({"scopes": scope_payloads, "budget": budget})
+
     # Execution failures are storage/server failures, never document admission.
     try:
-        scope_payloads, returned_rows = await _execute_admitted_history_plan(plan)
+        return await _execute_admitted_history_plan(plan, render)
     except HistoryReadBusy:
         return _history_read_busy_response()
-    budget = plan.with_result(returned_row_count=returned_rows, response_bytes=0).budget_metadata()
-    return await asyncio.to_thread(bounded_history_json_response, {"scopes": scope_payloads, "budget": budget})
 
 
 def collector_state_label(status: dict[str, object]) -> str:
