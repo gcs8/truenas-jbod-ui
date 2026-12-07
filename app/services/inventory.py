@@ -3927,18 +3927,13 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         """
         if cache_only and snapshot is None:
             snapshot = await self.cached_export_snapshot(selected_enclosure_id)
-        if snapshot is not None:
-            active_snapshot = snapshot
-        else:
-            active_kwargs: dict[str, Any] = {
-                "force_refresh": force_refresh,
-                "selected_enclosure_id": selected_enclosure_id,
-                "allow_stale_cache": not force_refresh,
-                "require_discovery": require_discovery,
-            }
-            if force_source_refresh is not None:
-                active_kwargs["force_source_refresh"] = force_source_refresh
-            active_snapshot = await self.get_snapshot(**active_kwargs)
+        active_snapshot = snapshot or await self.get_snapshot(
+            force_refresh=force_refresh,
+            selected_enclosure_id=selected_enclosure_id,
+            allow_stale_cache=not force_refresh,
+            require_discovery=require_discovery,
+            force_source_refresh=force_source_refresh,
+        )
         if self.system.truenas.platform == "proxmox":
             return proxmox_inventory.view_runtime(self.system, active_snapshot, include_view_order)
         active_inputs = self._opening_order_inputs_for(active_snapshot)
@@ -4002,22 +3997,14 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             target_system_id = self._storage_view_target_system_id(storage_view, active_snapshot)
             if target_system_id not in target_snapshots:
                 try:
-                    if cache_only:
-                        target_snapshots[target_system_id] = await self.cached_export_snapshot(target_system_id)
-                    elif force_refresh:
-                        # Reuse the cached source bundle while unexpired within its TTL, or refresh sources if expired.
-                        target_snapshots[target_system_id] = await self.get_snapshot(
-                            force_refresh=True,
-                            selected_enclosure_id=target_system_id,
-                            allow_stale_cache=False,
-                            force_source_refresh=False,
+                    # A forced target read reuses the cached source bundle unless its TTL has expired.
+                    target_snapshots[target_system_id] = (
+                        await self.cached_export_snapshot(target_system_id) if cache_only
+                        else await self.get_snapshot(
+                            force_refresh=force_refresh, selected_enclosure_id=target_system_id,
+                            allow_stale_cache=not force_refresh, force_source_refresh=False if force_refresh else None,
                         )
-                    else:
-                        target_snapshots[target_system_id] = await self.get_snapshot(
-                            force_refresh=False,
-                            selected_enclosure_id=target_system_id,
-                            allow_stale_cache=True,
-                        )
+                    )
                 except UnknownEnclosureError:
                     shown_in_main_ui = storage_view.enabled and storage_view.render.show_in_main_ui is not False
                     if not tolerate_hidden_view_targets or shown_in_main_ui:
