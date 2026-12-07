@@ -6553,8 +6553,16 @@
     }
     const selectedView = getSelectedStorageViewRuntime();
     if (selectedView) {
-      const storageViewSlot = (selectedView.slots || [])
-        .find((slot) => Number(slot.slot_index) === slotNumber);
+      const cache = gridTileMatchesFilter._slotIndex || (gridTileMatchesFilter._slotIndex = new WeakMap());
+      let byIndex = cache.get(selectedView);
+      if (!byIndex) {
+        byIndex = new Map();
+        for (const slot of selectedView.slots || []) {
+          byIndex.set(Number(slot.slot_index), slot);
+        }
+        cache.set(selectedView, byIndex);
+      }
+      const storageViewSlot = byIndex.get(slotNumber) || null;
       if (!storageViewSlot) {
         return !state.search;
       }
@@ -6837,16 +6845,36 @@
       positionSlotTooltip(event.clientX, event.clientY);
       void requestDelegatedSlotSmartSummary(target);
     });
+    let tooltipMoveFrameId = null;
+    let pendingTooltipX = 0;
+    let pendingTooltipY = 0;
     grid.addEventListener("mousemove", (event) => {
       const tile = delegatedGridTile(event);
       if (tile && state.hoveredSlot === Number(tile.dataset.slot)) {
-        positionSlotTooltip(event.clientX, event.clientY);
+        pendingTooltipX = event.clientX;
+        pendingTooltipY = event.clientY;
+        if (typeof window.requestAnimationFrame === "function") {
+          if (tooltipMoveFrameId === null) {
+            tooltipMoveFrameId = window.requestAnimationFrame(() => {
+              tooltipMoveFrameId = null;
+              if (state.hoveredSlot !== null) {
+                positionSlotTooltip(pendingTooltipX, pendingTooltipY);
+              }
+            });
+          }
+        } else {
+          positionSlotTooltip(pendingTooltipX, pendingTooltipY);
+        }
       }
     });
     grid.addEventListener("mouseout", (event) => {
       const tile = delegatedGridTile(event);
       if (!tile || tile.contains(event.relatedTarget)) {
         return;
+      }
+      if (tooltipMoveFrameId !== null && typeof window.cancelAnimationFrame === "function") {
+        window.cancelAnimationFrame(tooltipMoveFrameId);
+        tooltipMoveFrameId = null;
       }
       endDelegatedTileHover(tile);
     });
@@ -7677,15 +7705,39 @@
     }
   }
 
-  function sortHistorySamplesAscending(samples) {
-    return [...(samples || [])]
-      .filter((sample) => Number.isFinite(nullableMetricNumber(sample?.value)))
-      .sort((left, right) => new Date(left.observed_at).getTime() - new Date(right.observed_at).getTime());
-  }
-
   function sampleTimestampMs(sample) {
+    if (sample && typeof sample === "object") {
+      const cache = sampleTimestampMs._cache || (sampleTimestampMs._cache = new WeakMap());
+      if (cache.has(sample)) {
+        return cache.get(sample);
+      }
+      const raw = sample.observed_at;
+      const timestamp = typeof raw === "string" ? Date.parse(raw) : new Date(raw).getTime();
+      const result = Number.isFinite(timestamp) ? timestamp : null;
+      cache.set(sample, result);
+      return result;
+    }
     const timestamp = new Date(sample?.observed_at).getTime();
     return Number.isFinite(timestamp) ? timestamp : null;
+  }
+
+  function sortHistorySamplesAscending(samples) {
+    const source = samples || [];
+    const pairs = [];
+    for (let index = 0; index < source.length; index += 1) {
+      const sample = source[index];
+      if (!Number.isFinite(nullableMetricNumber(sample?.value))) {
+        continue;
+      }
+      const ts = sampleTimestampMs(sample);
+      pairs.push([sample, ts === null ? Number.NaN : ts]);
+    }
+    pairs.sort((left, right) => left[1] - right[1]);
+    const ordered = new Array(pairs.length);
+    for (let index = 0; index < pairs.length; index += 1) {
+      ordered[index] = pairs[index][0];
+    }
+    return ordered;
   }
 
   function currentHistoryWindowHours() {
@@ -8781,20 +8833,47 @@
   }
 
   function buildHistoryChartScale(sampleGroups) {
-    const samples = sampleGroups
-      .flat()
-      .filter((sample) => Number.isFinite(nullableMetricNumber(sample?.value)) && Number.isFinite(sampleTimestampMs(sample)));
-    if (!samples.length) {
+    let minTimestamp = Infinity;
+    let maxTimestamp = -Infinity;
+    let minValue = Infinity;
+    let maxValue = -Infinity;
+    let count = 0;
+
+    const visitSample = (sample) => {
+      const value = nullableMetricNumber(sample?.value);
+      if (!Number.isFinite(value)) {
+        return;
+      }
+      const timestamp = sampleTimestampMs(sample);
+      if (timestamp === null) {
+        return;
+      }
+      if (timestamp < minTimestamp) minTimestamp = timestamp;
+      if (timestamp > maxTimestamp) maxTimestamp = timestamp;
+      if (value < minValue) minValue = value;
+      if (value > maxValue) maxValue = value;
+      count += 1;
+    };
+
+    for (let g = 0; g < sampleGroups.length; g += 1) {
+      const group = sampleGroups[g];
+      if (Array.isArray(group)) {
+        for (let i = 0; i < group.length; i += 1) {
+          visitSample(group[i]);
+        }
+      } else if (group) {
+        visitSample(group);
+      }
+    }
+    if (!count) {
       return null;
     }
 
-    const timestamps = samples.map((sample) => sampleTimestampMs(sample));
-    const values = samples.map((sample) => Number(sample.value));
     return {
-      minTimestamp: Math.min(...timestamps),
-      maxTimestamp: Math.max(...timestamps),
-      minValue: Math.min(...values),
-      maxValue: Math.max(...values),
+      minTimestamp,
+      maxTimestamp,
+      minValue,
+      maxValue,
     };
   }
 

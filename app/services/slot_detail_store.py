@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import stat
 import threading
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
@@ -97,6 +99,10 @@ class SlotDetailCacheEntry(BaseModel):
                 "unavailable_reason": self.unavailable_reason, "message": note}
 
 
+_StatKey = tuple[int, int, int, int, int]
+_FileIdentityKey = tuple[int, int, int, int]
+
+
 class SlotDetailStore:
     """Persist stable slot and SMART detail fields in a small local JSON file."""
 
@@ -104,13 +110,72 @@ class SlotDetailStore:
         self.file_path = Path(file_path)
         self.file_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        self._cache_lock = threading.Lock()
+        self._cached_stat: _StatKey | None = None
+        self._cached_entries: dict[str, SlotDetailCacheEntry] = {}
+        self._cached_dumped: dict[str, dict[str, Any]] = {}
+        self._cached_content_json: dict[str, str] = {}
+        self._internal_read_thread: int | None = None
+        self._write_context: tuple[dict[int, dict[str, Any]], dict[int, str]] | None = None
+
+    @staticmethod
+    def _stat_key_from_result(stat_result: os.stat_result) -> _StatKey | None:
+        if not stat.S_ISREG(stat_result.st_mode):
+            return None
+        return (
+            stat_result.st_dev,
+            stat_result.st_ino,
+            stat_result.st_size,
+            stat_result.st_mtime_ns,
+            stat_result.st_ctime_ns,
+        )
+
+    @staticmethod
+    def _clone_entry(entry: SlotDetailCacheEntry) -> SlotDetailCacheEntry:
+        return entry.model_copy(deep=True)
+
+    @classmethod
+    def _clone_entries(cls, entries: Mapping[str, SlotDetailCacheEntry]) -> dict[str, SlotDetailCacheEntry]:
+        return {key: cls._clone_entry(entry) for key, entry in entries.items()}
+
+    def _load_all_internal(self) -> dict[str, SlotDetailCacheEntry]:
+        previous = self._internal_read_thread
+        self._internal_read_thread = threading.get_ident()
+        try:
+            return self.load_all()
+        finally:
+            self._internal_read_thread = previous
+
+    def _current_stat_key(self) -> tuple[bool, _StatKey | None]:
+        try:
+            stat_result = os.stat(self.file_path)
+        except FileNotFoundError:
+            return False, None
+        except OSError:
+            return True, None
+        return True, self._stat_key_from_result(stat_result)
+
+    def _invalidate_cache(self) -> None:
+        with self._cache_lock:
+            self._cached_stat = None
+            self._cached_entries = {}
+            self._cached_dumped = {}
+            self._cached_content_json = {}
 
     def _slot_key(self, system_id: str | None, enclosure_id: str | None, slot: int) -> str:
         return f"{system_id or 'default_system'}:{enclosure_id or 'default'}:{slot}"
 
     def load_all(self) -> dict[str, SlotDetailCacheEntry]:
-        if not self.file_path.exists():
+        internal_read = self._internal_read_thread == threading.get_ident()
+        exists, pre_stat = self._current_stat_key()
+        if not exists:
+            self._invalidate_cache()
             return {}
+        if pre_stat is not None:
+            with self._cache_lock:
+                cached = self._cached_entries if self._cached_stat == pre_stat else None
+            if cached is not None:
+                return dict(cached) if internal_read else self._clone_entries(cached)
 
         try:
             # Binary, so the budget counts encoded bytes; decoded as UTF-8.
@@ -119,14 +184,18 @@ class SlotDetailStore:
         except JsonStateFileRefused as exc:
             # Read like an unreadable file, but say so: the cache is not served.
             logger.warning("Slot detail cache %s not loaded: %s", self.file_path, exc)
+            self._invalidate_cache()
             return {}
         except (OSError, UnicodeError, json.JSONDecodeError):
+            self._invalidate_cache()
             return {}
 
         if not isinstance(payload, dict):
+            self._invalidate_cache()
             return {}
         raw_entries = payload.get("slot_details", {})
         if not isinstance(raw_entries, dict):
+            self._invalidate_cache()
             return {}
 
         loaded: dict[str, SlotDetailCacheEntry] = {}
@@ -139,6 +208,16 @@ class SlotDetailStore:
             if isinstance(raw_slot_fields, dict) and MAPPING_OWNED_SLOT_FIELDS & raw_slot_fields.keys():
                 entry._dropped_mapping_fields = True
             loaded[key] = entry
+
+        if pre_stat is not None:
+            _post_exists, post_stat = self._current_stat_key()
+            if post_stat == pre_stat:
+                with self._cache_lock:
+                    self._cached_stat = pre_stat
+                    self._cached_entries = loaded
+                    self._cached_dumped = {}
+                    self._cached_content_json = {}
+                return dict(loaded) if internal_read else self._clone_entries(loaded)
         return loaded
 
     @staticmethod
@@ -169,8 +248,48 @@ class SlotDetailStore:
                     return
 
         with self._lock:
-            current = self.load_all()
+            current = self._load_all_internal()
+            with self._cache_lock:
+                cached_entries = self._cached_entries if self._cached_stat is not None else {}
+                cached_dumped = self._cached_dumped if self._cached_stat is not None else {}
+                cached_content_json = self._cached_content_json if self._cached_stat is not None else {}
             legacy_fields = self._holds_mapping_owned_fields(current)
+
+            local_dumped: dict[int, dict[str, Any]] = {}
+            local_content_json: dict[int, str] = {}
+
+            def entry_dumped(key: str, entry: SlotDetailCacheEntry) -> dict[str, Any]:
+                if entry is cached_entries.get(key):
+                    dumped = cached_dumped.get(key)
+                    if dumped is None:
+                        dumped = self._dump_entry(entry)
+                        with self._cache_lock:
+                            if self._cached_entries.get(key) is entry:
+                                self._cached_dumped[key] = dumped
+                    return dumped
+                entry_id = id(entry)
+                dumped = local_dumped.get(entry_id)
+                if dumped is None:
+                    dumped = self._dump_entry(entry)
+                    local_dumped[entry_id] = dumped
+                return dumped
+
+            def entry_content_json(key: str, entry: SlotDetailCacheEntry) -> str:
+                if entry is cached_entries.get(key):
+                    content = cached_content_json.get(key)
+                    if content is None:
+                        content = self._content_json_from_dumped(entry_dumped(key, entry))
+                        with self._cache_lock:
+                            if self._cached_entries.get(key) is entry:
+                                self._cached_content_json[key] = content
+                    return content
+                entry_id = id(entry)
+                content = local_content_json.get(entry_id)
+                if content is None:
+                    content = self._content_json_from_dumped(entry_dumped(key, entry))
+                    local_content_json[entry_id] = content
+                return content
+
             merged = current.copy()
             for entry in entries:
                 key = self._slot_key(entry.system_id, entry.enclosure_id, entry.slot)
@@ -182,10 +301,11 @@ class SlotDetailStore:
                     # A new row stamp alone is not a change here either: a
                     # snapshot that writes because some other slot changed
                     # restamps every row, and must not fence this one (#448).
-                    expected_json = None if expected is None else self._content_json(expected)
-                    actual_json = None if actual is None else self._content_json(actual)
-                    if expected_json != actual_json:
-                        continue
+                    if expected is not actual:
+                        expected_json = None if expected is None else entry_content_json(key, expected)
+                        actual_json = None if actual is None else entry_content_json(key, actual)
+                        if expected_json != actual_json:
+                            continue
                 merged[key] = entry
             # Compare final full JSON payloads, including identity, but not the
             # entry's own ``updated_at``. Every snapshot build stamps a new one,
@@ -199,21 +319,35 @@ class SlotDetailStore:
             if not legacy_fields and all(
                 key in current and (
                     entry is current[key]
-                    or self._content_json(entry) == self._content_json(current[key])
+                    or entry_content_json(key, entry) == entry_content_json(key, current[key])
                 )
                 for key, entry in merged.items()
             ):
                 return
-            if commit_guard is None:
-                self._write(merged)
-            else:
-                self._write(merged, commit_guard=commit_guard)
+            self._write_context = (local_dumped, local_content_json)
+            try:
+                if commit_guard is None:
+                    self._write(merged)
+                else:
+                    self._write(merged, commit_guard=commit_guard)
+            finally:
+                self._write_context = None
+
+    @staticmethod
+    def _dump_entry(entry: SlotDetailCacheEntry) -> dict[str, Any]:
+        return entry.model_dump(mode="json")
+
+    @staticmethod
+    def _content_json_from_dumped(dumped: Mapping[str, Any]) -> str:
+        if "updated_at" in dumped:
+            payload: Mapping[str, Any] = {key: value for key, value in dumped.items() if key != "updated_at"}
+        else:
+            payload = dumped
+        return json.dumps(payload, sort_keys=True, separators=(",", ":"))
 
     @staticmethod
     def _content_json(entry: SlotDetailCacheEntry) -> str:
-        payload = entry.model_dump(mode="json")
-        payload.pop("updated_at", None)
-        return json.dumps(payload, sort_keys=True)
+        return SlotDetailStore._content_json_from_dumped(SlotDetailStore._dump_entry(entry))
 
     def prune_unknown_systems(self, valid_system_ids: set[str]) -> int:
         """Drop rows of unknown systems; also scrub mapping-owned fields (#909).
@@ -223,7 +357,7 @@ class SlotDetailStore:
         """
         with self._lock:
             try:
-                current = self.load_all()
+                current = self._load_all_internal()
             except (AttributeError, TypeError, ValidationError):
                 return 0
             legacy_fields = self._holds_mapping_owned_fields(current)
@@ -241,17 +375,75 @@ class SlotDetailStore:
         self, entries: dict[str, SlotDetailCacheEntry], *,
         commit_guard: Callable[[], AbstractContextManager[bool]] | None = None,
     ) -> None:
+        local_dumped, local_content_json = self._write_context or ({}, {})
+        with self._cache_lock:
+            cached_entries = self._cached_entries if self._cached_stat is not None else {}
+            cached_dumped = self._cached_dumped if self._cached_stat is not None else {}
+            cached_content_json = self._cached_content_json if self._cached_stat is not None else {}
+
+        next_dumped: dict[str, dict[str, Any]] = {}
+        next_content_json: dict[str, str] = {}
+        for key, value in entries.items():
+            if value is cached_entries.get(key):
+                dumped = cached_dumped.get(key)
+                if dumped is None:
+                    dumped = self._dump_entry(value)
+                content = cached_content_json.get(key)
+            else:
+                entry_id = id(value)
+                dumped = local_dumped.get(entry_id)
+                if dumped is None:
+                    dumped = self._dump_entry(value)
+                content = local_content_json.get(entry_id)
+            next_dumped[key] = dumped
+            if content is not None:
+                next_content_json[key] = content
+
         payload = {
             "version": 1,
             "updated_at": utcnow().isoformat(),
-            "slot_details": {key: value.model_dump(mode="json") for key, value in entries.items()},
+            "slot_details": next_dumped,
         }
+        written_identity: list[_FileIdentityKey | None] = [None]
+
+        def write_payload(handle: Any) -> None:
+            json.dump(payload, handle, sort_keys=True, separators=(",", ":"))
+            handle.flush()
+            stat_key = self._stat_key_from_result(os.fstat(handle.fileno()))
+            written_identity[0] = None if stat_key is None else stat_key[:4]
+
         # The store lock still owns the reload/merge/write. A caller's generation
         # guard serializes just publication with invalidation, not JSON I/O.
         # Separate store instances share no lock, so each write stages into its
         # own temporary file rather than one fixed ``.tmp`` sibling (#1063).
-        write_atomically(
+        committed = write_atomically(
             self.file_path,
-            lambda handle: json.dump(payload, handle, indent=2, sort_keys=True),
+            write_payload,
             commit_guard=commit_guard,
         )
+        if not committed:
+            return
+
+        _exists, post_stat = self._current_stat_key()
+        # rename(2) advances st_ctime_ns on POSIX, so match the published inode
+        # identity (dev, ino, size, mtime_ns) and cache the full post-rename stat.
+        if (
+            written_identity[0] is not None
+            and post_stat is not None
+            and post_stat[:4] == written_identity[0]
+        ):
+            clean_entries: dict[str, SlotDetailCacheEntry] = {}
+            for key, value in entries.items():
+                if value is cached_entries.get(key) and not value._dropped_mapping_fields:
+                    clean_entries[key] = value
+                else:
+                    clean = self._clone_entry(value)
+                    clean._dropped_mapping_fields = False
+                    clean_entries[key] = clean
+            with self._cache_lock:
+                self._cached_stat = post_stat
+                self._cached_entries = clean_entries
+                self._cached_dumped = next_dumped
+                self._cached_content_json = next_content_json
+        else:
+            self._invalidate_cache()
