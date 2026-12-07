@@ -4630,7 +4630,12 @@
     state.fabricScopeReady = false;
     state.loading = true;
     state.error = null;
-    render();
+    if (state.fabric) {
+      renderStatus();
+      elements.refreshButton.disabled = true;
+    } else {
+      render();
+    }
     try {
       const [snapshot, fabric] = await Promise.all([
         fetchJson(scopedUrl("/api/inventory", { force })),
