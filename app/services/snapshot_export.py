@@ -802,7 +802,7 @@ class SnapshotRedactor:
             branches: list[str] = []
             single_chars: list[str] = []
             for ch, child in children.items():
-                child_pat = results[id(child)]
+                child_pat = results.pop(id(child))  # Only the parent needs this suffix.
                 escaped = re.escape(ch)
                 if not child_pat:
                     single_chars.append(escaped)
@@ -879,20 +879,26 @@ class SnapshotRedactor:
                     (original, "", True, False, is_dotted_system, lambda _m, r=replacement: r)
                 )
 
-        # Build a strict-superset prefilter regex so strings containing no
-        # redactable token skip the ordered per-token pass in one scan.
+        # The prefilter is optional; bound its construction, never the redaction rules.
+        within_budget = (
+            len(self._token_replacements) <= 2048
+            and all(len(token) <= 256 for token, _ in self._token_replacements)
+            and sum(len(token) for token, _ in self._token_replacements) <= 32_768
+        )
         branches: list[str] = []
-        if configured_tokens:
-            ascii_hosts = [h.lower() for h in configured_tokens if h and h.isascii()]
-            host_parts = [re.escape(h) for h in configured_tokens if not h or not h.isascii()]
-            if ascii_hosts:
-                host_parts.append(self._build_trie_pattern(ascii_hosts))
-            host_body = host_parts[0] if len(host_parts) == 1 else f"(?:{'|'.join(host_parts)})"
-            branches.append(rf"(?<![A-Za-z0-9_.-])(?i:{host_body})(?![A-Za-z0-9_-])")
-        if cs_tokens:
-            branches.append(rf"(?<![A-Za-z0-9])(?:{self._build_trie_pattern(cs_tokens)})(?![A-Za-z0-9])")
-
-        self._compiled_token_prefilter = re.compile("|".join(branches)) if branches else None
+        try:
+            if within_budget and configured_tokens:
+                ascii_hosts = [h.lower() for h in configured_tokens if h and h.isascii()]
+                host_parts = [re.escape(h) for h in configured_tokens if not h or not h.isascii()]
+                if ascii_hosts:
+                    host_parts.append(self._build_trie_pattern(ascii_hosts))
+                host_body = host_parts[0] if len(host_parts) == 1 else f"(?:{'|'.join(host_parts)})"
+                branches.append(rf"(?<![A-Za-z0-9_.-])(?i:{host_body})(?![A-Za-z0-9_-])")
+            if within_budget and cs_tokens:
+                branches.append(rf"(?<![A-Za-z0-9])(?:{self._build_trie_pattern(cs_tokens)})(?![A-Za-z0-9])")
+            self._compiled_token_prefilter = re.compile("|".join(branches)) if branches else None
+        except (RecursionError, re.error):
+            self._compiled_token_prefilter = None
         self._compiled_token_rules = rules
         self._compiled_has_configured = bool(configured_tokens)
         self._compiled_token_ready = True
@@ -921,7 +927,7 @@ class SnapshotRedactor:
 
         redacted = value
         prefilter, token_rules, has_configured = self._get_compiled_token_plan()
-        if prefilter is not None and prefilter.search(redacted) is not None:
+        if prefilter is None or prefilter.search(redacted) is not None:
             redacted_lower = redacted.lower() if (has_configured and redacted.isascii()) else ""
             for original, token_lower, is_ascii, is_configured, is_dotted_system, replacer in token_rules:
                 if is_configured:

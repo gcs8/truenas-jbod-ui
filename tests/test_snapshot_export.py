@@ -3825,6 +3825,12 @@ class SnapshotExportPerformanceAndParityTests(unittest.IsolatedAsyncioTestCase):
             text = "".join(p + (rng.choice(seps) if i + 1 < len(parts) else "") for i, p in enumerate(parts))
             self.assertEqual(redactor.redact_object(text), self._reference_redact_string(redactor, text), msg=text)
 
+    def test_long_serial_is_redacted_without_building_a_prefilter(self) -> None:
+        serial = "SANITIZED-" + "x" * 512 + "1234"
+        redactor = SnapshotRedactor(build_snapshot(), {"0": {"serial": serial}}, {})
+        with patch.object(redactor, "_build_trie_pattern", side_effect=AssertionError("oversized token entered trie")):
+            self.assertEqual(redactor.redact_object(f"replaced {serial}"), "replaced ...1234")
+
     def test_precompiled_redactor_invalidates_cache_on_dynamic_token_registration(self) -> None:
         redactor = SnapshotRedactor(build_snapshot(), {}, {})
         self.assertEqual(redactor.redact_object("baseline prose"), "baseline prose")
