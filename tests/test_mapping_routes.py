@@ -1719,6 +1719,41 @@ class UnwritableDataDirectoryRouteTests(unittest.TestCase):
             "Could not save: the data folder is not writable by the app. See Troubleshooting.",
         )
 
+    def test_snapshot_http_cache_invalidates_on_in_place_warnings_mutation(self) -> None:
+        from pydantic import BaseModel
+        from starlette.requests import Request
+        from app.snapshot_http_cache import cached_inventory_response, cached_model_response
+
+        class FakeSnap(BaseModel):
+            warnings: list[str]
+            name: str = "s1"
+
+        def make_request(if_none_match: str | None = None) -> Request:
+            headers = [(b"if-none-match", if_none_match.encode())] if if_none_match else []
+            return Request({"type": "http", "method": "GET", "path": "/api/inventory", "headers": headers})
+
+        snap = FakeSnap(warnings=["initial"])
+        first = cached_inventory_response(make_request(), snap, retention=None, runtime_warnings=[], write_policy={}, app_version="1.0")
+        etag1 = first.headers["etag"]
+        self.assertEqual(json.loads(first.body)["warnings"], ["initial"])
+        self.assertEqual(
+            cached_inventory_response(make_request(etag1), snap, retention=None, runtime_warnings=[], write_policy={}, app_version="1.0").status_code,
+            304,
+        )
+
+        snap.warnings.append("opening-order fallback")
+        mutated = cached_inventory_response(make_request(etag1), snap, retention=None, runtime_warnings=[], write_policy={}, app_version="1.0")
+        self.assertEqual(mutated.status_code, 200)
+        self.assertNotEqual(mutated.headers["etag"], etag1)
+        self.assertEqual(json.loads(mutated.body)["warnings"], ["initial", "opening-order fallback"])
+
+        model_first = cached_model_response(make_request(), snap)
+        snap.warnings.append("second warning")
+        model_mutated = cached_model_response(make_request(model_first.headers["etag"]), snap)
+        self.assertEqual(model_mutated.status_code, 200)
+        self.assertNotEqual(model_mutated.headers["etag"], model_first.headers["etag"])
+        self.assertEqual(json.loads(model_mutated.body)["warnings"], ["initial", "opening-order fallback", "second warning"])
+
 
 if __name__ == "__main__":
     unittest.main()
