@@ -77,6 +77,25 @@ class HistoryBackendPolicyError(HistoryBackendResponseError):
     """The backend rejected a request under its public authorization or budget policy."""
 
 
+def _urllib3_error_reason(exc: BaseException) -> BaseException:
+    """Unwrap nested urllib3 pool/retry exceptions to the underlying socket error."""
+    seen: set[int] = set()
+    current: BaseException = exc
+    while id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, socket.gaierror):
+            return current
+        next_exc = getattr(current, "reason", None)
+        if not isinstance(next_exc, BaseException):
+            next_exc = getattr(current, "_reason", None)
+        if not isinstance(next_exc, BaseException):
+            next_exc = current.__cause__ or current.__context__
+        if not isinstance(next_exc, BaseException):
+            break
+        current = next_exc
+    return current
+
+
 class HistoryBackendClient:
     def __init__(self, config: HistoryConfig) -> None:
         self.config = config
@@ -597,10 +616,12 @@ class HistoryBackendClient:
                     "History backend request timed out.", reason="timed out"
                 ) from exc
             except urllib3.exceptions.HTTPError as exc:
+                reason = _urllib3_error_reason(exc)
+                url_error = urllib.error.URLError(reason)
                 raise HistoryBackendUnavailableError(
-                    f"History backend request failed: {exc}",
-                    reason=str(exc)[:160],
-                ) from exc
+                    f"History backend request failed: {reason}",
+                    reason=str(reason)[:160],
+                ) from url_error
             status = pooled.status
             if status >= 400:
                 if status == 503:

@@ -4633,6 +4633,11 @@
     if (state.fabric) {
       renderStatus();
       elements.refreshButton.disabled = true;
+      elements.systemSelect.disabled = true;
+      elements.enclosureSelect.disabled = true;
+      elements.mapPanel.inert = true;
+      elements.inspectorBody.inert = true;
+      elements.focusStrip.inert = true;
     } else {
       render();
     }
