@@ -3409,14 +3409,35 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                         "source_cache_state": source_bundle_result.cache_state,
                     },
                 )
-        fabric, aliases_read_ok = await asyncio.to_thread(
-            self._build_sas_fabric_snapshot_sync,
-            snapshot=snapshot,
-            source_bundle=source_bundle,
-            selected_enclosure_id=selected_enclosure_id,
-            expander_counter_capability=counter_capability,
-            expander_counter_reads=counter_reads,
-        )
+        inflight = getattr(self, "_sas_fabric_inflight", None)
+        if inflight is None:
+            inflight = self._sas_fabric_inflight = {}
+        build_semaphore = getattr(self, "_sas_fabric_build_semaphore", None)
+        if build_semaphore is None:
+            build_semaphore = self._sas_fabric_build_semaphore = asyncio.Semaphore(2)
+        inflight_key = (cache_key, id(snapshot), id(source_bundle)) if cache_key is not None else None
+        task = inflight.get(inflight_key) if inflight_key is not None else None
+        if task is None or task.done():
+            async def _run_bounded_build() -> tuple[SasFabricSnapshot, bool]:
+                try:
+                    async with build_semaphore:
+                        return await asyncio.to_thread(
+                            self._build_sas_fabric_snapshot_sync,
+                            snapshot=snapshot,
+                            source_bundle=source_bundle,
+                            selected_enclosure_id=selected_enclosure_id,
+                            expander_counter_capability=counter_capability,
+                            expander_counter_reads=counter_reads,
+                        )
+                finally:
+                    if inflight_key is not None and inflight.get(inflight_key) is build_task:
+                        inflight.pop(inflight_key, None)
+
+            build_task = asyncio.create_task(_run_bounded_build())
+            if inflight_key is not None:
+                inflight[inflight_key] = build_task
+            task = build_task
+        fabric, aliases_read_ok = await asyncio.shield(task)
         if cache_key is not None and aliases_read_ok:
             after_key = self._sas_fabric_cache_key(
                 snapshot=snapshot,
