@@ -5,6 +5,7 @@ import json
 import logging
 import math
 import os
+import re
 import sqlite3
 import time
 from collections.abc import Mapping
@@ -16,11 +17,12 @@ from typing import Callable, NamedTuple, cast
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from app import __version__
+from app.http_compression import SmartGZipMiddleware
 from app.logging_config import configure_service_logging
 from app.metrics import install_metrics
 from app.script_json import register_script_json_filters
@@ -245,17 +247,23 @@ def _normalized_optional_since(since: str | None) -> str | None:
         raise HTTPException(status_code=422, detail="History request shape is invalid.") from exc
 
 
+_JSON_SPECIAL_CHARS_RE = re.compile(r'[\x00-\x1f"\\]')
+
+
+def _encode_compact_json(value: object) -> bytes:
+    return json.dumps(
+        value,
+        ensure_ascii=False,
+        allow_nan=False,
+        indent=None,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+
 def _json_string_size(value: str) -> int:
-    size = 2
-    for character in value:
-        codepoint = ord(character)
-        if character in {'"', "\\"} or character in "\b\f\n\r\t":
-            size += 2
-        elif codepoint <= 0x1F:
-            size += 6
-        else:
-            size += len(character.encode("utf-8"))
-    return size
+    if _JSON_SPECIAL_CHARS_RE.search(value) is None:
+        return len(value.encode("utf-8")) + 2
+    return len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
 
 
 def _json_key_text(value: object) -> str:
@@ -277,41 +285,47 @@ def _json_key_text(value: object) -> str:
 
 
 def _json_value_size(value: object) -> int:
-    if value is None:
-        return 4
-    if value is True:
-        return 4
-    if value is False:
-        return 5
-    if isinstance(value, str):
-        return _json_string_size(value)
-    if isinstance(value, int):
-        return len(str(value))
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            raise ValueError("Out of range float values are not JSON compliant")
-        return len(repr(value))
-    if isinstance(value, (list, tuple)):
-        return 2 + max(0, len(value) - 1) + sum(_json_value_size(item) for item in value)
-    if isinstance(value, dict):
-        size = 2 + max(0, len(value) - 1)
-        for key, item in value.items():
-            size += _json_string_size(_json_key_text(key)) + 1 + _json_value_size(item)
-        return size
-    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+    return len(_encode_compact_json(value))
+
+
+def _encode_bounded_history_payload(payload: dict[str, object]) -> tuple[bytes, int]:
+    """Serialize ``payload`` once in C while populating exact ``budget.response_bytes``."""
+    budget = payload.get("budget")
+    if not isinstance(budget, dict):
+        encoded = _encode_compact_json(payload)
+        return encoded, len(encoded)
+
+    # Encode every non-budget top-level field once in C, then encode the tiny
+    # budget dict with its exact fixed-point byte length so the multi-MiB
+    # histories/scopes body is never serialized twice.
+    parts: list[bytes] = []
+    budget_key_encoded = _encode_compact_json("budget") + b":"
+    budget_slot_index: int | None = None
+    for key, item in payload.items():
+        if key == "budget":
+            budget_slot_index = len(parts)
+            parts.append(b"")
+        else:
+            parts.append(_encode_compact_json(_json_key_text(key)) + b":" + _encode_compact_json(item))
+
+    budget["response_bytes"] = 0
+    budget_zero_encoded = budget_key_encoded + _encode_compact_json(budget)
+    other_bytes = sum(len(part) for part in parts) + 2 + max(0, len(parts) - 1)
+    size_without_digits = other_bytes + len(budget_zero_encoded) - 1
+    digit_count = len(str(size_without_digits + 1))
+    response_bytes = size_without_digits + digit_count
+    if len(str(response_bytes)) != digit_count:
+        response_bytes = size_without_digits + len(str(response_bytes))
+    budget["response_bytes"] = response_bytes
+    final_budget_encoded = budget_key_encoded + _encode_compact_json(budget)
+    assert budget_slot_index is not None
+    parts[budget_slot_index] = final_budget_encoded
+    encoded = b"{" + b",".join(parts) + b"}"
+    return encoded, response_bytes
 
 
 def _set_exact_response_size(payload: dict[str, object]) -> int:
-    budget = payload.get("budget")
-    if not isinstance(budget, dict):
-        return _json_value_size(payload)
-    budget["response_bytes"] = 0
-    size_without_response_byte_digits = _json_value_size(payload) - 1
-    digit_count = len(str(size_without_response_byte_digits + 1))
-    response_bytes = size_without_response_byte_digits + digit_count
-    if len(str(response_bytes)) != digit_count:
-        response_bytes = size_without_response_byte_digits + len(str(response_bytes))
-    budget["response_bytes"] = response_bytes
+    _, response_bytes = _encode_bounded_history_payload(payload)
     return response_bytes
 
 
@@ -319,8 +333,8 @@ def bounded_history_json_response(
     payload: dict[str, object],
     *,
     max_bytes: int = MAX_RESPONSE_BYTES,
-) -> JSONResponse:
-    response_bytes = _set_exact_response_size(payload)
+) -> Response:
+    encoded, response_bytes = _encode_bounded_history_payload(payload)
     if response_bytes > max_bytes:
         return JSONResponse(
             {
@@ -329,10 +343,11 @@ def bounded_history_json_response(
             },
             status_code=413,
         )
-    response = JSONResponse(payload)
-    if len(response.body) != response_bytes:
+    if len(encoded) != response_bytes:
         raise RuntimeError("History response byte accounting mismatch.")
-    return response
+    if not isinstance(JSONResponse, type) or JSONResponse.__module__ != "fastapi.responses":
+        return JSONResponse(payload)
+    return Response(content=encoded, media_type="application/json")
 
 
 async def _execute_history_plan(plan: HistoryReadPlan) -> tuple[list[dict[str, object]], int]:
@@ -536,6 +551,7 @@ async def history_storage_unavailable(request: Request, exc: Exception) -> JSONR
     logger.warning("History storage read failed: %s", type(exc).__name__)
     return JSONResponse({"detail": HISTORY_UNAVAILABLE_DETAIL}, status_code=503)
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
+app.add_middleware(SmartGZipMiddleware, minimum_size=512, compresslevel=5)
 install_metrics(app, service_name="enclosure-history", version=__version__)
 
 
@@ -965,7 +981,8 @@ async def scope_slot_history(
         ) from exc
     histories = cast(dict[int, dict[str, object]], scope_payloads[0]["histories"])
     budget = plan.with_result(returned_row_count=returned_rows, response_bytes=0).budget_metadata()
-    return bounded_history_json_response(
+    return await asyncio.to_thread(
+        bounded_history_json_response,
         {
             "histories": {
                 str(slot): {
@@ -981,7 +998,7 @@ async def scope_slot_history(
                 for slot, payload in histories.items()
             },
             "budget": budget,
-        }
+        },
     )
 
 
@@ -1022,7 +1039,7 @@ async def scopes_history_bundle(request: Request) -> JSONResponse:
     except HistoryReadBusy:
         return _history_read_busy_response()
     budget = plan.with_result(returned_row_count=returned_rows, response_bytes=0).budget_metadata()
-    return bounded_history_json_response({"scopes": scope_payloads, "budget": budget})
+    return await asyncio.to_thread(bounded_history_json_response, {"scopes": scope_payloads, "budget": budget})
 
 
 def collector_state_label(status: dict[str, object]) -> str:
