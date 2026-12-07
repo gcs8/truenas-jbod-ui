@@ -2181,7 +2181,6 @@ function mount(container, pageScroll = null) {
         if (box.scrollTop !== top) box.scrollTop = top;
       }
       reserveFirstRow(box, live.model?.tiers[0]);
-      if (typeof box.addEventListener === "function") box.addEventListener("scroll", invalidateTipObstacleCache, { passive: true });
       invalidateTipObstacleCache();
       // The box's inner width differs from the width the drawing was laid
       // out for (a scroll bar came or went): lay it out once more.
@@ -2459,25 +2458,22 @@ function applyHighlight() {
     const root = live.container?.querySelector?.(".fabric-topology");
     if (!root || !live.model) return;
     const path = context.activePath(live.model, { hover: live.hover, pin: live.pin, query: live.query });
-    const cached = highlightEntries(root);
-    for (const [set, items] of cached.groups) {
+    const { groups, tip, clear, pin } = highlightEntries(root);
+    for (const [set, items] of groups) {
       const activeSet = path ? path[set] : null;
       for (const [element, id] of items) {
         element.classList.toggle("is-on-path", Boolean(activeSet && activeSet.has(id)));
         element.classList.toggle("is-dim", Boolean(activeSet && !activeSet.has(id)));
       }
     }
-    showTip(root, cached.tip);
-    const clear = cached.clear || root.querySelector?.("[data-topology-clear]");
+    showTip(root, tip);
     if (clear) clear.hidden = !(live.pin || live.query);
     // The line under the legend names what is traced in full, so text a box
     // had to shorten is readable on hover and on keyboard focus alike.
-    const pin = cached.pin || root.querySelector?.("[data-topology-pin]");
     if (pin) pin.textContent = context.traceSentence(live.model, { hover: live.hover, pin: live.pin });
   }
 
-function showTip(root, cachedTip = null) {
-    const tip = cachedTip || root.querySelector?.("[data-topology-tip]");
+function showTip(root, tip) {
     if (!tip) return;
     const card = live.hover && live.hover.kind !== "group" ? cardFor(live.model, live.hover) : null;
     if (!card || !card.rows.length) {

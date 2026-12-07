@@ -738,6 +738,7 @@
     buildNvmeRuntimeTileMarkup, buildSatadomRuntimeTileMarkup, isSatadomBootTemplate,
     buildEmbeddedBootMediaRuntimeTileMarkup, nvmeCarrierBoardLayout, nvmeCarrierSlotMetrics,
     storageViewRuntimeShortLabel, storageViewRuntimeSecondaryLabel, storageViewRuntimeTertiaryLabel,
+    chooseStateChipSpot,
   } = window.createStorageViewTiles({ slotOccupancy, escapeHtml, stateLabel });
 
   function storageViewRuntimeMatchesFilter(slot) {
@@ -6553,16 +6554,7 @@
     }
     const selectedView = getSelectedStorageViewRuntime();
     if (selectedView) {
-      const cache = gridTileMatchesFilter._slotIndex || (gridTileMatchesFilter._slotIndex = new WeakMap());
-      let byIndex = cache.get(selectedView);
-      if (!byIndex) {
-        byIndex = new Map();
-        for (const slot of selectedView.slots || []) {
-          byIndex.set(Number(slot.slot_index), slot);
-        }
-        cache.set(selectedView, byIndex);
-      }
-      const storageViewSlot = byIndex.get(slotNumber) || null;
+      const storageViewSlot = storageViewRuntimeSlotByIndex(selectedView, slotNumber);
       if (!storageViewSlot) {
         return !state.search;
       }
@@ -7037,121 +7029,6 @@
       }
     }
     return true;
-  }
-
-  // #913: prefer one full-size chip spot for the face. #1150/#1151: if
-  // none clears every bay, place each bay separately before shrinking through
-  // 20 and 16 px to a 12 px marker. Number, value, LED, latch and labels win.
-  // No clear marker position returns null, never a least-overlap placement;
-  // that bay keeps its accessible state name without a painted chip.
-  function chooseStateChipSpot(bays, size = 24, inset = 6, scanOnly = false) {
-    const overlaps = (a, b) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
-    // #1145: a chip grazing a part by under a pixel still clears it.
-    const covers = (a, b) => Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1
-      && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1;
-    let right = inset;
-    let top = inset;
-    bays.forEach((bay) => {
-      const corner = { left: bay.width - inset - size, top: inset, right: bay.width - inset, bottom: inset + size };
-      const blocking = bay.parts.filter((part) => overlaps(corner, part));
-      if (blocking.length) {
-        right = Math.max(right, Math.ceil(bay.width - Math.min(...blocking.map((part) => part.left))) + 4);
-        top = Math.max(top, Math.ceil(Math.max(...blocking.map((part) => part.bottom))) + 4);
-      }
-    });
-    const spots = {
-      corner: (bay) => [bay.width - inset - size, inset],
-      beside: (bay) => [bay.width - right - size, inset],
-      under: (bay) => [bay.width - inset - size, top],
-      middle: (bay) => [(bay.width - size) / 2, (bay.height - size) / 2],
-      foot: (bay) => [(bay.width - size) / 2, bay.height - 10 - size],
-      start: () => [inset, inset],
-    };
-    for (const [spot, place] of scanOnly ? [] : Object.entries(spots)) {
-      let clear = true;
-      for (const bay of bays) {
-        const [left, chipTop] = place(bay);
-        const chip = { left, top: chipTop, right: left + size, bottom: chipTop + size };
-        if (left < 0 || chipTop < 0 || chip.right > bay.width || chip.bottom > bay.height
-          || bay.parts.some((part) => covers(chip, part))) {
-          clear = false;
-          break;
-        }
-      }
-      if (clear) {
-        return { spot, hits: 0, right, top, size };
-      }
-    }
-    // Free places touch a part's edge or the bay's 2px margin; quantize
-    // obstacle coordinates to 0.5px so repeated bays collapse to one shape.
-    const quantize = (value) => Math.round(value * 2);
-    const shapeMap = new Map();
-    for (const bay of bays) {
-      let key = `${quantize(bay.width)},${quantize(bay.height)}`;
-      for (const part of bay.parts) {
-        key += `|${quantize(part.left)},${quantize(part.top)},${quantize(part.right)},${quantize(part.bottom)}`;
-      }
-      const existing = shapeMap.get(key);
-      if (!existing) {
-        shapeMap.set(key, {
-          width: bay.width,
-          maxWidth: bay.width,
-          height: bay.height,
-          parts: bay.parts.map((part) => ({ ...part })),
-        });
-      } else {
-        if (bay.width < existing.width) existing.width = bay.width;
-        if (bay.width > existing.maxWidth) existing.maxWidth = bay.width;
-        if (bay.height < existing.height) existing.height = bay.height;
-        for (let index = 0; index < bay.parts.length; index += 1) {
-          const part = bay.parts[index];
-          const merged = existing.parts[index];
-          if (part.left < merged.left) merged.left = part.left;
-          if (part.top < merged.top) merged.top = part.top;
-          if (part.right > merged.right) merged.right = part.right;
-          if (part.bottom > merged.bottom) merged.bottom = part.bottom;
-        }
-      }
-    }
-    const shapes = [...shapeMap.values()];
-    const checkList = (list, chipTop, chipRight, chipSize) => list.every((bay) => {
-      const left = bay.width - chipRight - chipSize;
-      const chip = { left, top: chipTop, right: left + chipSize, bottom: chipTop + chipSize };
-      return left >= 2 && chip.bottom <= bay.height - 2 && !bay.parts.some((part) => overlaps(chip, part));
-    });
-    const scanFree = (list, verify) => {
-      for (const chipSize of (bays.length > 1 ? [size] : [size, 20, 16, 12]).filter((value) => value <= size)) {
-        const tops = new Set([2]);
-        const rights = new Set([2]);
-        list.forEach((bay) => {
-          tops.add(Math.floor(bay.height) - 2 - chipSize);
-          rights.add(Math.floor(bay.width) - 2 - chipSize);
-        });
-        list.forEach((bay) => bay.parts.forEach((part) => {
-          tops.add(Math.ceil(part.bottom)).add(Math.floor(part.top) - chipSize);
-          rights.add(Math.ceil(bay.width - part.left)).add(Math.floor(bay.width - part.right) - chipSize);
-          if (bay.maxWidth !== undefined && bay.maxWidth !== bay.width) {
-            rights.add(Math.ceil(bay.maxWidth - part.left));
-          }
-        }));
-        const order = (values) => [...values].filter((value) => value >= 2).sort((a, b) => a - b);
-        for (const chipTop of order(tops)) {
-          for (const chipRight of order(rights)) {
-            if (checkList(list, chipTop, chipRight, chipSize)
-              && (!verify || checkList(verify, chipTop, chipRight, chipSize))) {
-              return { spot: "free", hits: 0, right: chipRight, top: chipTop, size: chipSize };
-            }
-          }
-        }
-      }
-      return null;
-    };
-    const fastChoice = scanFree(shapes, shapes.length < bays.length ? bays : null);
-    if (fastChoice || shapes.length === bays.length) {
-      return fastChoice;
-    }
-    const exactShapes = [...new Map(bays.map((bay) => [JSON.stringify(bay), bay])).values()];
-    return scanFree(exactShapes, null);
   }
 
   let stateChipFrameId = null;

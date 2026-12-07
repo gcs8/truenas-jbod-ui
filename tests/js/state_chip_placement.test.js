@@ -36,9 +36,7 @@ function functionSource(name) {
   assert.fail(`function ${name} must have a complete body`);
 }
 
-const sandbox = vm.createContext({});
-vm.runInContext(`${functionSource("chooseStateChipSpot")}\nthis.choose = chooseStateChipSpot;`, sandbox);
-const choose = (bays, ...options) => JSON.parse(JSON.stringify(sandbox.choose(bays, ...options)));
+const { chooseStateChipSpot: choose } = require("../../app/static/app_storage_view_tiles.js")({});
 
 // Part boxes are [left, top, width, height] inside the bay's padding box, as
 // measured in Chromium on the shipped layouts (heat map off unless noted).
@@ -378,11 +376,12 @@ test("fitHeatmapBadges and placeStateChips preserve exact output while batching 
       grid,
       chassisShell,
       getComputedStyle,
+      chooseStateChipSpot: choose,
       stateChipFrameId: null,
       STATE_CHIP_OBSTACLES: ".slot-heatmap-value, .slot-latch",
     });
     vm.runInContext(
-      `${functionSource("chooseStateChipSpot")}\n${functionSource("fitHeatmapBadges")}\n${functionSource("placeStateChips")}\nthis.run = placeStateChips;`,
+      `${functionSource("fitHeatmapBadges")}\n${functionSource("placeStateChips")}\nthis.run = placeStateChips;`,
       vmSandbox,
     );
     vmSandbox.run();
