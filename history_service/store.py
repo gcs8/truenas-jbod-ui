@@ -56,7 +56,6 @@ from history_service import store_retention, store_retention_pass
 from history_service.restore_timestamps import require_orderable_restored_timestamps
 from history_service import store_schema
 from history_service.startup import HistorySchemaVersionError, HistoryStartupError
-from history_service.write_pool import WriteConnectionPool, configure_wal_connection
 
 logger = logging.getLogger(__name__)
 # The schema helpers in store_schema and the retention helpers in
@@ -869,7 +868,6 @@ class HistoryStore:
         self._retention_carry: dict[str, tuple[bytes | str, int]] = {}
         self._journal_mode_lock = threading.Lock()
         self._journal_mode_identity: tuple[int, int] | None = None
-        self._write_pool = WriteConnectionPool(self.file_path)
         self._segment_reader_lock = threading.Lock()
         self._segment_reader_identity: tuple[int, int, int, int] | None = None
         self._segment_reader_cache: SegmentedHistoryReader | None = None
@@ -1898,14 +1896,12 @@ class HistoryStore:
         connection = sqlite3.connect(
             self.file_path,
             timeout=SQLITE_CONNECT_TIMEOUT_SECONDS,
-            check_same_thread=False,
         )
         try:
             connection.row_factory = sqlite3.Row
             connection.execute(f"PRAGMA temp_store={SQLITE_TEMP_STORE}")
             connection.execute(f"PRAGMA cache_size=-{SQLITE_CACHE_SIZE_KIB}")
             self._ensure_journal_mode_locked(connection)
-            configure_wal_connection(connection)
         except BaseException:
             connection.close()
             raise
@@ -1996,8 +1992,6 @@ class HistoryStore:
                 quarantined_at,
                 migration_lock_held=migration_lock_held,
             )
-        finally:
-            self._write_pool.close()
 
     def _initialize_schema_and_permissions(self, *, migration_lock_held: bool = False) -> None:
         self._create_database_file_for_shared_access()
@@ -2460,7 +2454,6 @@ class HistoryStore:
             )
 
     def _quarantine_database(self) -> tuple[Path, datetime]:
-        self._write_pool.close()
         quarantined_at = datetime.now(timezone.utc)
         evidence = self._quarantine_evidence_timestamps()
         if evidence and quarantined_at <= evidence[-1]:
@@ -2664,7 +2657,6 @@ class HistoryStore:
         counted on the private copy before it is published (#1292).
         """
         self._require_unsegmented_operation("v1 backup")
-        self._write_pool.close()
         backup_root = Path(backup_dir)
         self._ensure_backup_directory(backup_root)
         self._normalize_shared_path_permissions(backup_root, is_dir=True)
@@ -3453,7 +3445,6 @@ class HistoryStore:
         incremental_vacuum only does work on databases created in incremental mode;
         older databases keep reusing freed pages in place, exactly as before.
         """
-        self._write_pool.close()
         return store_retention_pass._reclaim_free_pages(_STORE_MODULE, self, migration_lock_held=migration_lock_held)
 
     @staticmethod
@@ -4857,13 +4848,25 @@ class HistoryStore:
         )
         with lock_context:
             with self._lock:
-                return self._write_pool.execute_write(
-                    self,
-                    operation,
-                    retry_attempts=SQLITE_WRITE_LOCK_RETRY_ATTEMPTS,
-                    retry_delay_seconds=SQLITE_WRITE_LOCK_RETRY_DELAY_SECONDS,
-                    sleep=time.sleep,
-                )
+                self._require_no_pending_lifecycle_markers()
+                readonly_repair_attempted = False
+                lock_retry_count = 0
+                while True:
+                    try:
+                        with closing(self._connect(migration_lock_held=True)) as connection:
+                            result = operation(connection)
+                            connection.commit()
+                            return result
+                    except sqlite3.OperationalError as exc:
+                        if not readonly_repair_attempted and self._is_readonly_database_error(exc):
+                            readonly_repair_attempted = True
+                            if self._attempt_readonly_database_repair(exc):
+                                continue
+                        if self._is_database_locked_error(exc) and lock_retry_count < SQLITE_WRITE_LOCK_RETRY_ATTEMPTS:
+                            lock_retry_count += 1
+                            time.sleep(SQLITE_WRITE_LOCK_RETRY_DELAY_SECONDS * lock_retry_count)
+                            continue
+                        raise
 
     def _attempt_readonly_database_repair(self, exc: sqlite3.OperationalError) -> bool:
         if not self.permission_repair_enabled:
@@ -4950,8 +4953,6 @@ class HistoryStore:
         temp_descriptor: int | None = None,
         expected_content: tuple[int, str] | None = None,
     ) -> None:
-        if target_path == self.file_path:
-            self._write_pool.close()
         with ExitStack() as descriptor_stack:
             if temp_descriptor is None:
                 temp_descriptor, temp_metadata = self._open_stable_regular_file(

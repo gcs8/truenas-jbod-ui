@@ -228,7 +228,7 @@ def _ata_attributes_unreadable(payload: dict[str, Any]) -> bool:
         return True
     # ATA attribute numbers are 1 to 255; any other id is not an identity.
     for entry in table:
-        if type(entry) is not dict and not isinstance(entry, dict):
+        if not isinstance(entry, dict):
             return True
         entry_id = entry.get("id")
         if type(entry_id) is not int or not 1 <= entry_id <= 255:
@@ -264,18 +264,17 @@ def _ata_raw_count(raw: Any) -> int | None:
 
 
 def _iter_ata_attribute_entries(payload: dict[str, Any]) -> Iterator[dict[str, Any]]:
-    table = (
-        payload.get("ata_smart_attributes", {}).get("table")
-        if isinstance(payload.get("ata_smart_attributes"), dict)
-        else None
-    )
+    block = payload.get("ata_smart_attributes")
+    if not isinstance(block, dict):
+        return
+    table = block.get("table")
     if not isinstance(table, list):
         return
     # Only rows with an exact integer id are attributes: a list or object id
     # cannot be looked up, and a float or boolean id is not an attribute number.
-    yield from (
-        entry for entry in table if isinstance(entry, dict) and type(entry.get("id")) is int
-    )
+    for entry in table:
+        if isinstance(entry, dict) and type(entry.get("id")) is int:
+            yield entry
 
 
 def _extract_ata_attribute_raw_value(
@@ -298,17 +297,9 @@ def _extract_ata_attribute_raw_value(
 
 
 def _extract_ata_attribute_entry(payload: dict[str, Any], *attribute_ids: int) -> dict[str, Any] | None:
-    block = payload.get("ata_smart_attributes")
-    if type(block) is not dict and not isinstance(block, dict):
-        return None
-    table = block.get("table")
-    if type(table) is not list and not isinstance(table, list):
-        return None
-    for entry in table:
-        if type(entry) is dict or isinstance(entry, dict):
-            entry_id = entry.get("id")
-            if type(entry_id) is int and entry_id in attribute_ids:
-                return entry
+    for entry in _iter_ata_attribute_entries(payload):
+        if entry.get("id") in attribute_ids:
+            return entry
     return None
 
 
