@@ -24680,3 +24680,21 @@ class SasFabricSnapshotCacheTests(unittest.IsolatedAsyncioTestCase):
                 snapshot.enclosures[0].label = "Shelf A Option Renamed"
                 option_renamed = await service.get_sas_fabric_snapshot(selected_enclosure_id="enc-a")
                 self.assertEqual((build_calls, option_renamed.selected_enclosure_label), (3, "Shelf A Renamed"))
+
+    async def test_concurrent_forced_fabric_rebuilds_coalesce_single_build(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            service, _alias_path, _snapshot, _bundle = self._make_service(temp_dir)
+            build_calls = 0
+
+            def slow_build(**kwargs):
+                nonlocal build_calls
+                build_calls += 1
+                time.sleep(0.05)
+                return SasFabricSnapshot(available=True, selected_enclosure_id=kwargs.get("selected_enclosure_id"))
+
+            with patch("app.services.inventory.build_sas_fabric_snapshot", side_effect=slow_build):
+                results = await asyncio.gather(
+                    *(service.get_sas_fabric_snapshot(force_refresh=True, selected_enclosure_id="enc-a") for _ in range(10))
+                )
+            self.assertEqual(len(results), 10)
+            self.assertEqual(build_calls, 1)
