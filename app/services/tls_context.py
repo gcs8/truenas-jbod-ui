@@ -163,23 +163,19 @@ def build_tls_client_context(config: TrueNASConfig) -> ssl.SSLContext | None:
 
     checks_hostname = tls_checks_hostname(config)
     ca_bundle = config.tls_ca_bundle_path if checks_hostname else None
-    use_cache = getattr(ssl.create_default_context, "__module__", None) == "ssl"
-    cache_key: tuple[bool, str | None, tuple[int, int, int, int] | None] | None = None
-    if use_cache:
-        ca_stat: tuple[int, int, int, int] | None = None
-        if ca_bundle:
-            try:
-                st = os.stat(ca_bundle)
-            except OSError:
-                use_cache = False
-            else:
-                ca_stat = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
-        if use_cache:
-            cache_key = (checks_hostname, ca_bundle, ca_stat)
-            with _TLS_CONTEXT_CACHE_LOCK:
-                cached = _TLS_CONTEXT_CACHE.get(cache_key)
-                if cached is not None:
-                    return cached
+    cache_key: tuple[bool, str | None, tuple[int, int, int, int] | None] | None = (checks_hostname, None, None)
+    if ca_bundle:
+        try:
+            st = os.stat(ca_bundle)
+        except OSError:
+            cache_key = None
+        else:
+            cache_key = (checks_hostname, ca_bundle, (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size))
+    if cache_key is not None:
+        with _TLS_CONTEXT_CACHE_LOCK:
+            cached = _TLS_CONTEXT_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
 
     context = ssl.create_default_context()
     context.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -197,7 +193,7 @@ def build_tls_client_context(config: TrueNASConfig) -> ssl.SSLContext | None:
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE
 
-    if use_cache and cache_key is not None:
+    if cache_key is not None:
         with _TLS_CONTEXT_CACHE_LOCK:
             if len(_TLS_CONTEXT_CACHE) >= _TLS_CONTEXT_CACHE_MAX:
                 _TLS_CONTEXT_CACHE.clear()

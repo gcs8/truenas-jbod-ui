@@ -10,8 +10,6 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
-import urllib3
-
 from app.compose_profiles import HISTORY_OFF_DETAIL, history_profile_off
 from app.config import HistoryConfig
 from app.models.domain import utcnow
@@ -27,7 +25,6 @@ from history_service.operation_bounds import (
 
 
 logger = logging.getLogger(__name__)
-_HISTORY_HTTP_POOL = urllib3.PoolManager(num_pools=8, maxsize=16, retries=False)
 HISTORY_BACKEND_FAILURE_DETAIL = "History is temporarily unavailable."
 HISTORY_BACKEND_DEGRADED_DETAIL = "History is running with errors. Check the history service log."
 
@@ -75,25 +72,6 @@ class HistoryBackendBusyError(HistoryBackendResponseError):
 
 class HistoryBackendPolicyError(HistoryBackendResponseError):
     """The backend rejected a request under its public authorization or budget policy."""
-
-
-def _urllib3_error_reason(exc: BaseException) -> BaseException:
-    """Unwrap nested urllib3 pool/retry exceptions to the underlying socket error."""
-    seen: set[int] = set()
-    current: BaseException = exc
-    while id(current) not in seen:
-        seen.add(id(current))
-        if isinstance(current, socket.gaierror):
-            return current
-        next_exc = getattr(current, "reason", None)
-        if not isinstance(next_exc, BaseException):
-            next_exc = getattr(current, "_reason", None)
-        if not isinstance(next_exc, BaseException):
-            next_exc = current.__cause__ or current.__context__
-        if not isinstance(next_exc, BaseException):
-            break
-        current = next_exc
-    return current
 
 
 class HistoryBackendClient:
@@ -596,46 +574,11 @@ class HistoryBackendClient:
         if query:
             url = f"{url}?{query}"
 
-        req_headers = request_id_headers(headers)
-        if (
-            getattr(urllib.request.urlopen, "__module__", None) == "urllib.request"
-            and url.startswith(("http://", "https://"))
-        ):
-            try:
-                pooled = _HISTORY_HTTP_POOL.request(
-                    method,
-                    url,
-                    body=body,
-                    headers=req_headers,
-                    timeout=self.config.timeout_seconds,
-                    retries=False,
-                    decode_content=True,
-                )
-            except (urllib3.exceptions.TimeoutError, TimeoutError, socket.timeout) as exc:
-                raise HistoryBackendUnavailableError(
-                    "History backend request timed out.", reason="timed out"
-                ) from exc
-            except urllib3.exceptions.HTTPError as exc:
-                reason = _urllib3_error_reason(exc)
-                url_error = urllib.error.URLError(reason)
-                raise HistoryBackendUnavailableError(
-                    f"History backend request failed: {reason}",
-                    reason=str(reason)[:160],
-                ) from url_error
-            status = pooled.status
-            if status >= 400:
-                if status == 503:
-                    raise HistoryBackendBusyError()
-                if status in {401, 403, 413, 422, 429}:
-                    raise HistoryBackendPolicyError(status)
-                raise HistoryBackendResponseError(status)
-            return pooled.data, dict(pooled.headers.items())
-
         request = urllib.request.Request(
             url,
             data=body,
             method=method,
-            headers=req_headers,
+            headers=request_id_headers(headers),
         )
         try:
             with urllib.request.urlopen(request, timeout=self.config.timeout_seconds) as response:
