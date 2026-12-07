@@ -587,15 +587,13 @@ class SystemBackupServiceTests(unittest.TestCase):
 
     def test_segmented_snapshot_rejects_catalog_change_during_copy(self) -> None:
         service, catalog_path, segment_path = self._build_segmented_debug_service()
-        real_copyfile = shutil.copyfile
+        real_copy = SystemBackupService._copy_and_hash_segment
 
         def copy_then_change_catalog(
-            source_path: str | Path,
-            destination_path: str | Path,
-            *args: Any,
-            **kwargs: Any,
-        ) -> str:
-            copied = str(real_copyfile(source_path, destination_path, *args, **kwargs))
+            source_path: Path,
+            destination_path: Path,
+        ) -> tuple[int, str]:
+            copied = real_copy(source_path, destination_path)
             if Path(source_path) == segment_path:
                 catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
                 catalog["generation_id"] = "generation-changed"
@@ -603,7 +601,7 @@ class SystemBackupServiceTests(unittest.TestCase):
             return copied
 
         with (
-            patch.object(system_backup_module.shutil, "copyfile", side_effect=copy_then_change_catalog),
+            patch.object(SystemBackupService, "_copy_and_hash_segment", side_effect=copy_then_change_catalog),
             self.assertRaisesRegex(ValueError, "catalog changed"),
         ):
             service._build_segmented_history_snapshot_to_directory(
@@ -894,22 +892,20 @@ class SystemBackupServiceTests(unittest.TestCase):
         )
         segment_path = segments_directory / "segment-0001.sqlite3"
         expected_segment_bytes = segment_path.read_bytes()
-        real_copyfile = shutil.copyfile
+        real_copy = SystemBackupService._copy_and_hash_segment
         copied_without_write_lock = False
 
         def copy_after_lock_release(
-            source_path: str | Path,
-            destination_path: str | Path,
-            *args: Any,
-            **kwargs: Any,
-        ) -> str:
+            source_path: Path,
+            destination_path: Path,
+        ) -> tuple[int, str]:
             nonlocal copied_without_write_lock
             if Path(source_path) == segment_path:
                 with history_write_lock(source, blocking=False):
                     copied_without_write_lock = True
-            return str(real_copyfile(source_path, destination_path, *args, **kwargs))
+            return real_copy(source_path, destination_path)
 
-        with patch.object(system_backup_module.shutil, "copyfile", side_effect=copy_after_lock_release):
+        with patch.object(SystemBackupService, "_copy_and_hash_segment", side_effect=copy_after_lock_release):
             snapshot = service._build_segmented_history_snapshot_to_directory(
                 segmented_root / "snapshot"
             )
@@ -2929,7 +2925,7 @@ class SystemBackupServiceTests(unittest.TestCase):
         payload_bytes = self.backup_service._non_history_source_bytes(app_settings, selected)
         self.assertGreater(payload_bytes, self.config_path.stat().st_size)
         usage = shutil.disk_usage(self.temp_dir)
-        for packaging, copies in (("zip", 2), ("tar.gz", 3), ("tar.zst", 3), ("7z", 3)):
+        for packaging, copies in (("zip", 2), ("tar.gz", 2), ("tar.zst", 2), ("7z", 3)):
             with self.subTest(packaging=packaging):
                 roomy = type(usage)(usage.total, usage.used, copies * payload_bytes)
                 with patch("history_service.system_backup.shutil.disk_usage", return_value=roomy):
@@ -8234,6 +8230,234 @@ sys.stdout.flush()
             self.assertIn("API-KEY-1", scrubbed_config)
             self.assertNotIn("SERIAL-0", scrubbed_mapping)
             self.assertIn("serial-", scrubbed_mapping)
+
+    def test_streaming_tar_zstd_and_gzip_export_are_deterministic_without_tar_tmp(self) -> None:
+        from history_service import backup_tar
+        from history_service.backup_archive import stream_envelope
+
+        if system_backup_module.zstd is None:
+            self.skipTest("zstandard is not installed")
+        members = [
+            BundleMember("z-member", MAPPING_FILE_KEY, "data/slot_mappings.json", None, True, b'{"z": 1}\n'),
+            BundleMember("a-member", CONFIG_FILE_KEY, "config/config.yaml", None, True, b"systems: []\n"),
+        ]
+        manifest = {
+            "schema_version": BUNDLE_SCHEMA_VERSION, "format": BUNDLE_FORMAT, "packaging": "tar.zst",
+            "groups": [], "files": self.backup_service._collect_file_specs(members),
+        }
+        manifest_bytes = json.dumps(manifest, indent=2, sort_keys=True).encode("utf-8")
+        reference_tar = io.BytesIO()
+        with tarfile.open(fileobj=reference_tar, mode="w") as archive:
+            self.backup_service._write_tar_bundle(archive, members, manifest_bytes)
+        expected_tar = reference_tar.getvalue()
+
+        for packaging in ("tar.zst", "tar.gz"):
+            out_a, out_b = self.temp_dir / f"det-a.{packaging}", self.temp_dir / f"det-b.{packaging}"
+            saw_tar_tmp = False
+            real_stream = backup_tar.stream_planned_tar
+
+            def spy_stream(*args: Any, **kwargs: Any) -> int:
+                nonlocal saw_tar_tmp
+                saw_tar_tmp = saw_tar_tmp or any(p.name.endswith(".tar.tmp") for p in self.temp_dir.iterdir())
+                return real_stream(*args, **kwargs)
+
+            with patch.object(backup_tar, "stream_planned_tar", side_effect=spy_stream):
+                size_a = self.backup_service._build_archive_to_path(members, manifest, packaging, out_a)
+                size_b = self.backup_service._build_archive_to_path(list(reversed(members)), manifest, packaging, out_b)
+            self.assertFalse(saw_tar_tmp)
+            self.assertEqual((size_a, size_b), (len(expected_tar), len(expected_tar)))
+            self.assertEqual(out_a.read_bytes(), out_b.read_bytes())
+            raw_tar = (
+                gzip.decompress(out_a.read_bytes())
+                if packaging == "tar.gz"
+                else system_backup_module.zstd.ZstdDecompressor().decompress(out_a.read_bytes())
+            )
+            self.assertEqual(raw_tar, expected_tar)
+            with tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r:") as archive:
+                tar_members = archive.getmembers()
+                self.assertEqual([m.name for m in tar_members], ["manifest.json", "config/config.yaml", "data/slot_mappings.json"])
+                for tar_member in tar_members:
+                    self.assertEqual((tar_member.mtime, tar_member.uid, tar_member.gid, tar_member.uname, tar_member.gname, tar_member.mode), (0, 0, 0, "", "", 0o644))
+
+        with tempfile.TemporaryDirectory(dir=self.temp_dir) as stage:
+            seen_tar_tmp = False
+            real_stream = backup_tar.stream_planned_tar
+
+            def check_no_tar_tmp(*args: Any, **kwargs: Any) -> int:
+                nonlocal seen_tar_tmp
+                seen_tar_tmp = seen_tar_tmp or any(p.name.endswith(".tar.tmp") for p in Path(stage).rglob("*"))
+                return real_stream(*args, **kwargs)
+
+            with patch.object(tempfile, "tempdir", stage), patch.object(backup_tar, "stream_planned_tar", side_effect=check_no_tar_tmp):
+                artifact = self._export_stream_full("synthetic-det-passphrase")
+            try:
+                self.assertFalse(seen_tar_tmp)
+                plain_zst = self.temp_dir / "det-stream-plain.tar.zst"
+                stream_envelope.decrypt_file(artifact.path, plain_zst, "synthetic-det-passphrase", max_output_bytes=64 * 1024 * 1024)
+                frame_size = system_backup_module.zstd.frame_content_size(plain_zst.read_bytes()[:18])
+                self.assertEqual(len(system_backup_module.zstd.ZstdDecompressor().decompress(plain_zst.read_bytes())), frame_size)
+                self.assertTrue(self.backup_service.import_bundle_from_file(artifact.path, passphrase="synthetic-det-passphrase", expected_encrypted=True)["ok"])
+            finally:
+                artifact.cleanup()
+
+    def test_streaming_tar_export_cleans_partial_compressed_file_on_failure(self) -> None:
+        from history_service import backup_tar
+
+        if system_backup_module.zstd is None:
+            self.skipTest("zstandard is not installed")
+        member = BundleMember(MAPPING_FILE_KEY, MAPPING_FILE_KEY, "data/slot_mappings.json", None, True, b'{"ok": true}\n')
+        manifest = {
+            "schema_version": BUNDLE_SCHEMA_VERSION, "format": BUNDLE_FORMAT, "packaging": "tar.zst",
+            "groups": [], "files": self.backup_service._collect_file_specs([member]),
+        }
+
+        def fail_mid_stream(plan: Any, destination: Any, *, chunk_size: int) -> int:
+            destination.write(plan.entries[0].header)
+            raise OSError("synthetic stream write failure")
+
+        for label, kwargs in (
+            ("plain", {"packaging": "tar.zst"}),
+            ("encrypted", {"packaging": "tar.zst", "passphrase": "synthetic-pw", "stream_encrypted": True}),
+        ):
+            with self.subTest(label=label):
+                out_dir = self.temp_dir / f"fail-{label}"
+                out_dir.mkdir(mode=0o700)
+                target = out_dir / "bundle.tar.zst"
+                with (
+                    patch.object(backup_tar, "stream_planned_tar", side_effect=fail_mid_stream),
+                    self.assertRaisesRegex(OSError, "synthetic stream write failure"),
+                ):
+                    self.backup_service._build_archive_to_path([member], manifest, output_path=target, **kwargs)
+                self.assertFalse(target.exists())
+                self.assertEqual(list(out_dir.iterdir()), [])
+
+    def test_segmented_export_verifies_and_hashes_sealed_segments_off_lock_in_single_pass(self) -> None:
+        service, _catalog_path, segment_path = self._build_segmented_debug_service()
+        real_verify_cov = system_backup_module.SegmentedHistoryReader.verify_segment_coverage
+        coverage_checked_off_lock = False
+
+        def spy_verify_cov(target: Path, **kwargs: Any) -> dict[str, int]:
+            nonlocal coverage_checked_off_lock
+            with history_write_lock(service.store.file_path, blocking=False):
+                coverage_checked_off_lock = True
+            return real_verify_cov(target, **kwargs)
+
+        with (
+            patch.object(system_backup_module.SegmentedHistoryReader, "from_catalog", side_effect=AssertionError("export must not hash sealed segments via from_catalog on lock")),
+            patch.object(system_backup_module.SegmentedHistoryReader, "verify_segment_coverage", side_effect=spy_verify_cov),
+            patch.object(SystemBackupService, "_extracted_member_sha256", side_effect=AssertionError("export must not re-hash copied sealed segment")),
+        ):
+            artifact = service.export_bundle_to_file(
+                encrypt=True, passphrase="synthetic-seg-passphrase", packaging="tar.zst", included_paths=[HISTORY_DB_KEY],
+            )
+        try:
+            self.assertTrue(coverage_checked_off_lock)
+            entries = {entry["key"]: entry for entry in artifact.manifest["files"]}
+            self.assertEqual(entries["history-segment:segment-0001"]["sha256"], hashlib.sha256(segment_path.read_bytes()).hexdigest())
+        finally:
+            artifact.cleanup()
+
+        corrupted = bytearray(segment_path.read_bytes())
+        corrupted[-1] ^= 0xFF
+        segment_path.write_bytes(bytes(corrupted))
+        with self.assertRaisesRegex(ValueError, "integrity check failed"):
+            service._build_segmented_history_snapshot_to_directory(self.temp_dir / "corrupted-seg-snap")
+
+    def test_file_backed_tar_zst_restore_streams_without_bundle_tar_and_preserves_security_guards(self) -> None:
+        from history_service.backup_archive import stream_envelope
+
+        if system_backup_module.zstd is None:
+            self.skipTest("zstandard is not installed")
+        passphrase = "synthetic-stream-restore-pw"
+        artifact = self._export_stream_full(passphrase)
+        try:
+            with (
+                tempfile.TemporaryDirectory(dir=self.temp_dir) as stage,
+                patch.object(tempfile, "tempdir", stage),
+                patch.object(self.backup_service, "_decompress_tar_archive_to_file", side_effect=AssertionError("manifest-first tar.zst must stream without bundle.tar")),
+            ):
+                self.assertTrue(self.backup_service.inspect_bundle_file(artifact.path, passphrase=passphrase, expected_encrypted=True)["ok"])
+                self.assertEqual(list(Path(stage).iterdir()), [])
+                self.assertTrue(self.backup_service.import_bundle_from_file(artifact.path, passphrase=passphrase, expected_encrypted=True)["ok"])
+                self.assertEqual(list(Path(stage).iterdir()), [])
+        finally:
+            artifact.cleanup()
+
+        def seal_raw_tar(raw_tar: bytes, *, extra_zstd_frame: bool = False) -> Path:
+            comp = system_backup_module.zstd.ZstdCompressor(level=3, write_content_size=True).compress(raw_tar)
+            if extra_zstd_frame:
+                comp += system_backup_module.zstd.ZstdCompressor(level=3).compress(b"\0" * 1024)
+            zst_file = self.temp_dir / f"craft-{len(comp)}.tar.zst"
+            enc_file = self.temp_dir / f"craft-{len(comp)}.tar.zst.enc"
+            zst_file.write_bytes(comp)
+            enc_file.unlink(missing_ok=True)
+            stream_envelope.encrypt_file(zst_file, enc_file, passphrase)
+            return enc_file
+
+        manifest_bytes = json.dumps({"schema_version": BUNDLE_SCHEMA_VERSION, "format": BUNDLE_FORMAT, "packaging": "tar.zst", "groups": [], "files": []}).encode("utf-8")
+        # 1. Symlink, 2. Path traversal, 3. Undeclared member, 4. Concatenated zstd frame, 5. Non-zero trailing bytes
+        bad_cases: list[tuple[str, bytes, bool, str]] = []
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as archive:
+            self.backup_service._add_tar_member(archive, "manifest.json", manifest_bytes)
+            link = tarfile.TarInfo("data/evil-link")
+            link.type, link.linkname = tarfile.SYMTYPE, "/etc/passwd"
+            archive.addfile(link)
+        bad_cases.append(("symlink", buf.getvalue(), False, "unsupported member type"))
+
+        for label, bad_name, expected_err in (("traversal", "../escape.txt", "invalid"), ("undeclared", "data/undeclared.json", "not declared")):
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w") as archive:
+                self.backup_service._add_tar_member(archive, "manifest.json", manifest_bytes)
+                self.backup_service._add_tar_member(archive, bad_name, b"{}")
+            bad_cases.append((label, buf.getvalue(), False, expected_err))
+
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as archive:
+            self.backup_service._add_tar_member(archive, "manifest.json", manifest_bytes)
+        bad_cases.append(("concat-zstd", buf.getvalue(), True, "concatenated zstd"))
+        tampered_tar = bytearray(buf.getvalue())
+        tampered_tar[-1] = 1
+        bad_cases.append(("trailing", bytes(tampered_tar), False, "non-zero trailing"))
+
+        for label, raw_tar, extra_frame, pattern in bad_cases:
+            with self.subTest(case=label), self.assertRaisesRegex(ValueError, pattern):
+                self.backup_service.inspect_bundle_file(seal_raw_tar(raw_tar, extra_zstd_frame=extra_frame), passphrase=passphrase)
+
+        # 6. Non-manifest-first TJBENC02 archive still works via fallback and unlinks bundle.tar
+        payload_bytes = b'{"fallback": true}\n'
+        fb_manifest = {
+            "schema_version": BUNDLE_SCHEMA_VERSION, "format": BUNDLE_FORMAT, "packaging": "tar.zst", "groups": [],
+            "files": [{"key": MAPPING_FILE_KEY, "group_key": MAPPING_FILE_KEY, "archive_path": "data/slot_mappings.json", "size_bytes": len(payload_bytes), "sha256": hashlib.sha256(payload_bytes).hexdigest()}],
+        }
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as archive:
+            self.backup_service._add_tar_member(archive, "data/slot_mappings.json", payload_bytes)
+            self.backup_service._add_tar_member(archive, "manifest.json", json.dumps(fb_manifest).encode("utf-8"))
+        restored_manifest, extracted, _, meta = self.backup_service._read_archive_file(seal_raw_tar(buf.getvalue()), passphrase=passphrase)
+        try:
+            self.assertEqual(restored_manifest["files"][0]["key"], MAPPING_FILE_KEY)
+            self.assertEqual(Path(str(extracted[MAPPING_FILE_KEY])).read_bytes(), payload_bytes)
+            self.assertFalse((Path(meta["_cleanup_root"]) / "bundle.tar").exists())
+        finally:
+            self.backup_service._cleanup_extracted_archive(meta.get("_cleanup_root"))
+
+    def test_plain_tar_restore_unlinks_bundle_tar_before_returning(self) -> None:
+        for packaging in ("tar.gz", "tar.zst"):
+            if packaging == "tar.zst" and system_backup_module.zstd is None:
+                continue
+            with self.subTest(packaging=packaging):
+                with patch.dict(os.environ, {"APP_CONFIG_PATH": str(self.config_path)}, clear=False):
+                    get_settings.cache_clear()
+                    artifact = self.backup_service.export_bundle_to_file(packaging=packaging, included_paths=[MAPPING_FILE_KEY])
+                try:
+                    _, _, _, meta = self.backup_service._read_archive_file(artifact.path)
+                    try:
+                        self.assertFalse((Path(meta["_cleanup_root"]) / "bundle.tar").exists())
+                    finally:
+                        self.backup_service._cleanup_extracted_archive(meta.get("_cleanup_root"))
+                finally:
+                    artifact.cleanup()
 
 class SchemaDebugExportTests(unittest.TestCase):
     def setUp(self) -> None:
