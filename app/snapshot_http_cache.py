@@ -25,10 +25,18 @@ _GZIP_MIN_BYTES = 512
 _GZIP_LEVEL = 5
 
 _LOCK = threading.Lock()
-# Maps obj_id -> (weakref, raw_bytes, etag, gzip_bytes_or_none)
+# Maps obj_id -> [weakref, raw_bytes, etag, gzip_bytes_or_none, warnings_tuple]
 _MODEL_JSON_CACHE: OrderedDict[int, list[Any]] = OrderedDict()
 # Maps (obj_id, overlay_key) -> [weakref, raw_bytes, etag, gzip_bytes_or_none]
 _INVENTORY_RESPONSE_CACHE: OrderedDict[tuple[int, str], list[Any]] = OrderedDict()
+
+
+def _model_warnings_snapshot(model: BaseModel) -> tuple[str, ...]:
+    """Capture mutable top-level ``warnings`` so in-place appends invalidate caches."""
+    warnings = getattr(model, "warnings", None)
+    if isinstance(warnings, list):
+        return tuple(warnings)
+    return ()
 
 
 def _request_accepts_gzip(request: Request) -> bool:
@@ -77,11 +85,16 @@ def _etag_matches(if_none_match: str | None, etag: str) -> bool:
     return False
 
 
-def _cached_model_entry(model: BaseModel) -> list[Any]:
+def _cached_model_entry(
+    model: BaseModel,
+    warnings_snapshot: tuple[str, ...] | None = None,
+) -> list[Any]:
     obj_id = id(model)
+    if warnings_snapshot is None:
+        warnings_snapshot = _model_warnings_snapshot(model)
     with _LOCK:
         entry = _MODEL_JSON_CACHE.get(obj_id)
-        if entry is not None and entry[0]() is model:
+        if entry is not None and entry[0]() is model and entry[4] == warnings_snapshot:
             _MODEL_JSON_CACHE.move_to_end(obj_id)
             return entry
 
@@ -92,9 +105,9 @@ def _cached_model_entry(model: BaseModel) -> list[Any]:
     try:
         ref: weakref.ref[Any] = weakref.ref(model)
     except TypeError:
-        return [None, raw_bytes, etag, None]
+        return [None, raw_bytes, etag, None, warnings_snapshot]
 
-    slot: list[Any] = [ref, raw_bytes, etag, None]
+    slot: list[Any] = [ref, raw_bytes, etag, None, warnings_snapshot]
     with _LOCK:
         _MODEL_JSON_CACHE[obj_id] = slot
         _MODEL_JSON_CACHE.move_to_end(obj_id)
@@ -129,9 +142,11 @@ def cached_inventory_response(
             retention.unplaced_disk_count,
         )
     )
+    warnings_snapshot = _model_warnings_snapshot(snapshot)
     overlay_key = json.dumps(
         [
             retention_tuple,
+            warnings_snapshot,
             runtime_warnings,
             write_policy,
             app_version,
@@ -147,7 +162,7 @@ def cached_inventory_response(
             _INVENTORY_RESPONSE_CACHE.move_to_end(cache_key)
             return _build_cached_response(request, entry[1], entry[2], entry)
 
-    base_bytes = _cached_model_entry(snapshot)[1]
+    base_bytes = _cached_model_entry(snapshot, warnings_snapshot)[1]
     if retention is None and not runtime_warnings and base_bytes.endswith(b"}"):
         # Fast path: splice the two dynamic top-level keys directly onto the
         # Rust-serialized JSON object without parsing or re-dumping the slots.
