@@ -480,7 +480,7 @@ jobs:
 
       # dev-check-source-gate: bounded-ruff
       - name: Run bounded Ruff rules
-        run: ruff check app admin_service history_service scripts tests --select E4,E7,E9,F
+        run: ruff check app admin_service history_service scripts tests --select E4,E7,E9,F,PGH003,PGH004
 
   javascript-source:
     name: JavaScript syntax and npm lock
