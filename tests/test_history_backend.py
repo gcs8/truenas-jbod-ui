@@ -697,3 +697,23 @@ class HistoryBackendClientTests(unittest.IsolatedAsyncioTestCase):
                 client._request_bytes_sync("/healthz")
         self.assertIn("HTTP 503", str(raised.exception))
         self.assertNotIsInstance(raised.exception, HistoryBackendUnavailableError)
+
+    def test_pooled_dns_noname_preserves_history_off_status(self) -> None:
+        import asyncio
+        import socket
+        import urllib3.exceptions
+        from app.services import history_backend
+        from app.services.history_backend import HISTORY_OFF_DETAIL
+
+        gai = socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+        nre = urllib3.exceptions.NameResolutionError("enclosure-history", None, gai)
+        mre = urllib3.exceptions.MaxRetryError(None, "/healthz", reason=nre)
+        client = HistoryBackendClient(HistoryConfig(service_url="http://enclosure-history:8081"))
+
+        with (
+            patch.dict("os.environ", {"COMPOSE_PROFILES": ""}, clear=False),
+            patch.object(history_backend._HISTORY_HTTP_POOL, "request", side_effect=mre),
+        ):
+            status = asyncio.run(client.get_status())
+        self.assertFalse(status["available"])
+        self.assertEqual(status["detail"], HISTORY_OFF_DETAIL)
