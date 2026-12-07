@@ -5,7 +5,6 @@ import json
 import logging
 import math
 import os
-import re
 import sqlite3
 import time
 from collections.abc import Mapping
@@ -247,9 +246,6 @@ def _normalized_optional_since(since: str | None) -> str | None:
         raise HTTPException(status_code=422, detail="History request shape is invalid.") from exc
 
 
-_JSON_SPECIAL_CHARS_RE = re.compile(r'[\x00-\x1f"\\]')
-
-
 def _encode_compact_json(value: object) -> bytes:
     return json.dumps(
         value,
@@ -258,12 +254,6 @@ def _encode_compact_json(value: object) -> bytes:
         indent=None,
         separators=(",", ":"),
     ).encode("utf-8")
-
-
-def _json_string_size(value: str) -> int:
-    if _JSON_SPECIAL_CHARS_RE.search(value) is None:
-        return len(value.encode("utf-8")) + 2
-    return len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
 
 
 def _json_key_text(value: object) -> str:
@@ -284,12 +274,8 @@ def _json_key_text(value: object) -> str:
     raise TypeError("History response JSON object keys must be strings or scalar values.")
 
 
-def _json_value_size(value: object) -> int:
-    return len(_encode_compact_json(value))
-
-
 def _encode_bounded_history_payload(payload: dict[str, object]) -> tuple[bytes, int]:
-    """Serialize ``payload`` once in C while populating exact ``budget.response_bytes``."""
+    """Encode each data field once and include the exact final size in the budget."""
     budget = payload.get("budget")
     if not isinstance(budget, dict):
         encoded = _encode_compact_json(payload)
@@ -324,29 +310,22 @@ def _encode_bounded_history_payload(payload: dict[str, object]) -> tuple[bytes, 
     return encoded, response_bytes
 
 
-def _set_exact_response_size(payload: dict[str, object]) -> int:
-    _, response_bytes = _encode_bounded_history_payload(payload)
-    return response_bytes
-
-
 def bounded_history_json_response(
     payload: dict[str, object],
     *,
     max_bytes: int = MAX_RESPONSE_BYTES,
 ) -> Response:
     encoded, response_bytes = _encode_bounded_history_payload(payload)
-    if response_bytes > max_bytes:
+    if len(encoded) > max_bytes:
         return JSONResponse(
             {
                 "detail": "History response exceeds serialized byte limit.",
-                "limit": MAX_RESPONSE_BYTES,
+                "limit": max_bytes,
             },
             status_code=413,
         )
     if len(encoded) != response_bytes:
         raise RuntimeError("History response byte accounting mismatch.")
-    if not isinstance(JSONResponse, type) or JSONResponse.__module__ != "fastapi.responses":
-        return JSONResponse(payload)
     return Response(content=encoded, media_type="application/json")
 
 
@@ -958,7 +937,7 @@ async def scope_slot_history(
     since: str | None = Query(default=None),
     event_limit: int = Query(default=12),
     metric_limit: int = 60,
-) -> JSONResponse:
+) -> Response:
     try:
         plan = build_history_read_plan(
             scopes=[{"system_id": system_id, "enclosure_id": enclosure_id, "slots": slots or []}],
@@ -1003,7 +982,7 @@ async def scope_slot_history(
 
 
 @app.post("/api/history/scopes/bundle")
-async def scopes_history_bundle(request: Request) -> JSONResponse:
+async def scopes_history_bundle(request: Request) -> Response:
     try:
         body = await read_limited_request_body(
             request,

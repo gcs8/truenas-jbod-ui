@@ -851,12 +851,6 @@ def _attach_demo_fabric_page(
         "bootstrap_json": "null",
     })
     body = "".join(template.blocks["body"](context))
-    stylesheet = f'<link rel="stylesheet" href="{request.url_for("static", path="sas_fabric_topology.css")}?v={__version__}">'
-    if stylesheet in body:
-        body = _demo_replace_once(body, stylesheet, "")
-    else:
-        head = "".join(template.blocks["head"](context))
-        _demo_replace_once(head, stylesheet, "")
     body = _demo_replace_once(body, "<script>\n  window.SAS_FABRIC_BOOTSTRAP = null;\n</script>", "")
     assets = []
     for name in DEMO_FABRIC_ASSETS:

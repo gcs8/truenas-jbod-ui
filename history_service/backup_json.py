@@ -22,6 +22,8 @@ JSON_STREAM_CHUNK_CHARS = 64 * 1024
 MAX_JSON_KEY_CHARS = 64 * 1024
 JSON_DUPLICATE_CACHE_KIB = 512
 _MAX_IN_MEMORY_DUPLICATE_KEYS = 4096
+# A Python character can occupy four bytes, even in a mostly ASCII key.
+_MAX_IN_MEMORY_KEY_CHARS = (1024 * 1024) // 4
 _WS_RE = re.compile(r"[ \t\r\n]+")
 _STRING_SAFE_RE = re.compile(r'[^"\\\x00-\x1f]+')
 _SCALAR_SCAN_RE = re.compile(r'[^ \t\r\n,\]}]+')
@@ -46,6 +48,7 @@ class _DiskBackedDuplicateKeyTracker:
         "_mem_scopes",
         "_spilled_scopes",
         "_mem_key_count",
+        "_mem_key_chars",
     )
 
     def __init__(self) -> None:
@@ -56,6 +59,7 @@ class _DiskBackedDuplicateKeyTracker:
         self._mem_scopes: dict[int, set[str]] = {}
         self._spilled_scopes: set[int] = set()
         self._mem_key_count = 0
+        self._mem_key_chars = 0
 
     def __enter__(self) -> "_DiskBackedDuplicateKeyTracker":
         try:
@@ -112,6 +116,7 @@ class _DiskBackedDuplicateKeyTracker:
         bucket = self._mem_scopes.pop(scope, None)
         if bucket is not None:
             self._mem_key_count -= len(bucket)
+            self._mem_key_chars -= sum(map(len, bucket))
         self._spilled_scopes.discard(scope)
 
     def _spill_scope(self, scope: int, bucket: set[str]) -> None:
@@ -125,8 +130,7 @@ class _DiskBackedDuplicateKeyTracker:
             raise ValueError("JSON payload contains a duplicate object key.") from None
         except sqlite3.Error:
             raise ValueError("JSON duplicate-key validation failed.") from None
-        self._mem_key_count -= len(bucket)
-        self._mem_scopes.pop(scope, None)
+        self.release_scope(scope)
         self._spilled_scopes.add(scope)
 
     def add(self, scope: int, key: str) -> None:
@@ -139,9 +143,13 @@ class _DiskBackedDuplicateKeyTracker:
                 self._mem_scopes[scope] = bucket
             if key in bucket:
                 raise ValueError("JSON payload contains a duplicate object key.") from None
-            if self._mem_key_count < _MAX_IN_MEMORY_DUPLICATE_KEYS:
+            if (
+                self._mem_key_count < _MAX_IN_MEMORY_DUPLICATE_KEYS
+                and self._mem_key_chars + len(key) <= _MAX_IN_MEMORY_KEY_CHARS
+            ):
                 bucket.add(key)
                 self._mem_key_count += 1
+                self._mem_key_chars += len(key)
                 return
             self._spill_scope(scope, bucket)
         try:
@@ -158,6 +166,7 @@ class _DiskBackedDuplicateKeyTracker:
         self._mem_scopes.clear()
         self._spilled_scopes.clear()
         self._mem_key_count = 0
+        self._mem_key_chars = 0
         cleanup_failed = False
         if self.cursor is not None:
             try:

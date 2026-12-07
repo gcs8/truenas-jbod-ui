@@ -68,7 +68,7 @@ from app.perf import (
     perf_stage,
 )
 from app.settings_reload import config_reload_problems
-from app.snapshot_http_cache import cached_inventory_response, cached_model_response
+from app.snapshot_http_cache import cached_inventory_response, model_etag_response
 from app.route_support import (
     get_settings,
     INVALID_MAPPING_BUNDLE_DETAIL,
@@ -921,7 +921,7 @@ def build_router() -> APIRouter:
         # The browser re-syncs its write controls and its cached page from
         # every refresh, so a rejected write or a container upgrade never
         # leaves the page stuck on stale policy or stale JavaScript.
-        return cached_inventory_response(
+        return await cached_inventory_response(
             request,
             snapshot,
             retention=retention,
@@ -955,7 +955,7 @@ def build_router() -> APIRouter:
                 force_refresh=force,
                 selected_enclosure_id=enclosure_id,
             )
-        return cached_model_response(request, fabric)
+        return await model_etag_response(request, fabric)
 
     @router.post(
         "/api/sas-fabric/aliases",
@@ -1003,7 +1003,7 @@ def build_router() -> APIRouter:
                 selected_enclosure_id=enclosure_id,
                 require_discovery=True,
             )
-        return cached_model_response(request, runtime)
+        return await model_etag_response(request, runtime)
 
     def require_canonical_led_target(service: Any, slot: int, enclosure_id: str | None) -> SlotView:
         # LED admission is cache-only. Never discover a shelf on demand or let
