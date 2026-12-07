@@ -25,6 +25,7 @@ from app.services.profile_registry import (
 from app.services.slot_detail_store import SlotDetailStore
 from app.services.sas_fabric_alias_store import SasFabricAliasStore
 from app.services.truenas_ws import TrueNASRawData
+from tests.inventory_fixtures import build_inventory_service
 
 
 def _option(option_id: str, label: str, **extra) -> EnclosureOption:
@@ -181,8 +182,8 @@ class EnclosureAliasOptionLabelTests(unittest.TestCase):
     def test_save_and_clear_use_base_enclosure_id_and_system_scope(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             store = SasFabricAliasStore(Path(temp_dir) / "sas_fabric_aliases.json")
-            service = object.__new__(InventoryService)
-            service.system = SystemConfig(id="system-a", truenas=TrueNASConfig(platform="scale"))
+            system = SystemConfig(id="system-a", truenas=TrueNASConfig(platform="scale"))
+            service = build_inventory_service(Settings(), system, AsyncMock(), AsyncMock(), temp_dir)
             service.sas_fabric_alias_store = store
             service.invalidate_physical_enclosure_snapshot_cache = Mock()
 

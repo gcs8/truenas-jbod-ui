@@ -1504,3 +1504,278 @@ test("in a board, port marks never overlap their bay, another bay or a label, an
   }
   assert.ok(boards >= 4, `${boards} board drawings checked`);
 });
+
+// ---- #1707: hover short-circuiting, obstacle caching, bounded search, rAF ----
+
+function tipHarness({ width = 3840, height = 2160, obstacleCount = 40, customObstacles = null, nodeARect = null } = {}) {
+  const handlers = new Map();
+  const frames = new Map();
+  let nextFrameId = 1;
+  let canceledFrames = 0;
+  let scrollHandler = null;
+  let svgFrame = { left: 0, top: 0, right: width, bottom: height, width, height };
+  const stats = { qsa: 0, obstacleRects: 0, tipPlacements: 0 };
+
+  const makeEl = (attrs, rect, extra = {}) => {
+    const classes = new Set();
+    return {
+      isConnected: true,
+      dataset: { ...extra.dataset },
+      classList: {
+        toggle(name, force) { if (force) classes.add(name); else classes.delete(name); },
+        contains: (name) => classes.has(name),
+      },
+      getAttribute: (name) => attrs[name] ?? null,
+      matches: (sel) => Boolean(extra.isLine && /polyline|path|line/.test(sel)),
+      getBoundingClientRect() {
+        if (extra.isObstacle) stats.obstacleRects += 1;
+        return { ...rect };
+      },
+      closest(selector) {
+        if (selector === ".fabric-topology") return root;
+        if (/data-topo-/.test(selector)) return this;
+        return null;
+      },
+    };
+  };
+
+  const { fabric, ids } = H.twoHbaCascade();
+  const nodeA = makeEl({ "data-topo-node": ids.mpr0.hba.id }, nodeARect || { left: 200, top: 200, right: 320, bottom: 260 }, { dataset: { topoNode: ids.mpr0.hba.id } });
+  const nodeB = makeEl({ "data-topo-node": ids.mpr1.hba.id }, { left: 600, top: 200, right: 720, bottom: 260 }, { dataset: { topoNode: ids.mpr1.hba.id } });
+  const linkId = fabric.links.find((item) => item.source === ids.mpr0.hba.id)?.id || fabric.links[0].id;
+  const extras = customObstacles
+    ? customObstacles.map((rect, index) => makeEl({ "data-topo-bay": `bay:${index}` }, rect, { dataset: { topoBay: `bay:${index}` }, isObstacle: true }))
+    : Array.from({ length: obstacleCount }, (_, index) => {
+      const col = index % 10;
+      const row = Math.floor(index / 10);
+      return makeEl(
+        { "data-topo-bay": `bay:${index}` },
+        { left: 100 + col * 180, top: 400 + row * 120, right: 200 + col * 180, bottom: 460 + row * 120 },
+        { dataset: { topoBay: `bay:${index}` }, isObstacle: true },
+      );
+    });
+  const line = makeEl(
+    { "data-topo-link": linkId, points: "260,260 260,380 1800,380 1800,900" },
+    { left: 260, top: 260, right: 1800, bottom: 900 },
+    { dataset: { topoLink: linkId }, isLine: true },
+  );
+  const tip = {
+    hidden: true,
+    innerHTML: "",
+    offsetWidth: 220,
+    offsetHeight: 110,
+    style: {
+      _left: "",
+      _top: "",
+      get left() { return this._left; },
+      set left(value) { this._left = value; stats.tipPlacements += 1; },
+      get top() { return this._top; },
+      set top(value) { this._top = value; },
+    },
+  };
+  const pin = { textContent: "" };
+  const clear = { hidden: true };
+  const svg = {
+    viewBox: { baseVal: { width } },
+    setAttribute() {},
+    getBoundingClientRect: () => ({ ...svgFrame }),
+    querySelectorAll(selector) {
+      stats.qsa += 1;
+      if (selector.includes("polyline.topo-link")) return customObstacles ? [] : [line];
+      if (selector.includes(".topo-tier")) return customObstacles ? [nodeA, ...extras] : [nodeA, nodeB, ...extras];
+      return [];
+    },
+  };
+  const scrollBoxEl = {
+    scrollLeft: 0,
+    scrollTop: 0,
+    clientWidth: width,
+    clientHeight: height,
+    querySelector: (selector) => (selector === ".fabric-topology-svg" ? svg : null),
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: width, bottom: height, width, height }),
+    addEventListener(type, handler) { if (type === "scroll") scrollHandler = handler; },
+  };
+  const root = {
+    contains: () => true,
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: width, bottom: height, width, height }),
+    querySelector(selector) {
+      if (selector === ".fabric-topology-svg") return svg;
+      if (selector === "[data-topology-tip]") return tip;
+      if (selector === "[data-topology-pin]") return pin;
+      if (selector === "[data-topology-clear]") return clear;
+      return null;
+    },
+    querySelectorAll(selector) {
+      stats.qsa += 1;
+      if (selector === "[data-topo-node]") return [nodeA, nodeB];
+      if (selector === "[data-topo-bay]") return extras;
+      return [];
+    },
+  };
+  const container = {
+    dataset: {},
+    querySelector: (selector) => (selector === ".fabric-topology" ? root : selector === ".fabric-topology-scroll" ? scrollBoxEl : null),
+    addEventListener: (name, handler) => handlers.set(name, handler),
+  };
+  const sandboxWindow = {
+    innerWidth: width,
+    innerHeight: height,
+    addEventListener() {},
+    removeEventListener() {},
+    setTimeout() { return 1; },
+    clearTimeout() {},
+    requestAnimationFrame(cb) {
+      const id = nextFrameId++;
+      frames.set(id, cb);
+      return id;
+    },
+    cancelAnimationFrame(id) {
+      if (frames.delete(id)) canceledFrames += 1;
+    },
+  };
+  const T = H.loadTopology({
+    document: { addEventListener() {}, removeEventListener() {} },
+    window: sandboxWindow,
+  });
+  T.attach(container, null, null, { requestRender() {} });
+  T.render(fabric, { width });
+  T.mount(container);
+  return {
+    T, fabric, handlers, nodeA, nodeB, line, tip, stats, frames,
+    get canceledFrames() { return canceledFrames; },
+    setSvgOffset(left, top) { svgFrame = { ...svgFrame, left, top, right: left + width, bottom: top + height }; },
+    triggerScroll() { scrollHandler?.(); },
+    flushFrames() {
+      const pending = [...frames.entries()];
+      frames.clear();
+      for (const [, cb] of pending) cb();
+    },
+  };
+}
+
+test("same-ref hover short-circuits repeated mouseover/mouseout inside one element (#1707)", () => {
+  const h = tipHarness();
+  const childOfA = { closest: (selector) => h.nodeA.closest(selector) };
+  h.handlers.get("mouseover")({ type: "mouseover", target: h.nodeA, clientX: 250, clientY: 220 });
+  const afterFirst = { qsa: h.stats.qsa, rects: h.stats.obstacleRects, placements: h.stats.tipPlacements };
+  assert.equal(afterFirst.placements, 1);
+
+  // Moving between child nodes inside nodeA must not re-run highlight or tooltip layout.
+  h.handlers.get("mouseout")({ type: "mouseout", target: h.nodeA, relatedTarget: childOfA });
+  h.handlers.get("mouseover")({ type: "mouseover", target: childOfA, clientX: 255, clientY: 222 });
+  assert.equal(h.stats.qsa, afterFirst.qsa, "no extra DOM sweeps on same-ref hover");
+  assert.equal(h.stats.obstacleRects, afterFirst.rects, "no extra obstacle reads on same-ref hover");
+  assert.equal(h.stats.tipPlacements, afterFirst.placements, "no extra tip placements on same-ref hover");
+
+  // Switching to another element updates highlight while still reusing cached obstacle geometry.
+  h.handlers.get("mouseover")({ type: "mouseover", target: h.nodeB, clientX: 650, clientY: 220 });
+  assert.equal(h.stats.tipPlacements, 2, "new element places its tooltip");
+  assert.equal(h.stats.obstacleRects, afterFirst.rects, "obstacle rects reused from cache across elements");
+  assert.equal(h.nodeB.classList.contains("is-on-path"), true);
+  h.T.release();
+});
+
+test("tooltip obstacle cache invalidates cleanly on scroll, re-render, and release (#1707)", () => {
+  const h = tipHarness({ obstacleCount: 25 });
+  h.handlers.get("mouseover")({ type: "mouseover", target: h.nodeA, clientX: 250, clientY: 220 });
+  const initialRects = h.stats.obstacleRects;
+  assert.equal(initialRects, 25, "initial hover measures all obstacle geometry once");
+
+  // Re-hovering another element hits cache with zero extra obstacle rect reads.
+  h.handlers.get("mouseover")({ type: "mouseover", target: h.nodeB, clientX: 650, clientY: 220 });
+  assert.equal(h.stats.obstacleRects, initialRects, "cache hit avoids re-measuring obstacles");
+
+  // Scroll invalidates cache.
+  h.triggerScroll();
+  h.setSvgOffset(-40, -20);
+  h.handlers.get("mouseover")({ type: "mouseover", target: h.nodeA, clientX: 250, clientY: 220 });
+  assert.equal(h.stats.obstacleRects, initialRects * 2, "scroll invalidates obstacle cache");
+
+  // Re-render invalidates cache and clears hover state.
+  h.T.render(h.fabric, { width: 3840 });
+  h.handlers.get("mouseover")({ type: "mouseover", target: h.nodeA, clientX: 250, clientY: 220 });
+  assert.equal(h.stats.obstacleRects, initialRects * 3, "post-render hover rebuilds obstacle cache");
+
+  // Release invalidates cache so a subsequent session re-measures cleanly.
+  h.T.release();
+  h.T.render(h.fabric, { width: 3840 });
+  h.handlers.get("mouseover")({ type: "mouseover", target: h.nodeA, clientX: 250, clientY: 220 });
+  assert.equal(h.stats.obstacleRects, initialRects * 4, "post-release hover rebuilds obstacle cache");
+  h.T.release();
+});
+
+test("mousemove tooltip updates are rAF-throttled and canceled on mouseleave and release (#1707)", () => {
+  const h = tipHarness();
+  h.handlers.get("mouseover")({ type: "mouseover", target: h.nodeA, clientX: 250, clientY: 220 });
+  const tipPos = () => ({ left: parseInt(h.tip.style.left, 10), top: parseInt(h.tip.style.top, 10) });
+  const firstPos = tipPos();
+  assert.ok(Number.isFinite(firstPos.left) && Number.isFinite(firstPos.top), "tooltip placed");
+  const beforeMoves = h.stats.tipPlacements;
+
+  // Ten rapid mousemove events near the tooltip coalesce into one rAF callback.
+  for (let index = 0; index < 10; index += 1) {
+    h.handlers.get("mousemove")({ clientX: firstPos.left + 5 + index, clientY: firstPos.top + 5 });
+  }
+  assert.equal(h.frames.size, 1, "coalesced into one animation frame");
+  assert.equal(h.stats.tipPlacements, beforeMoves, "deferred until frame flush");
+  h.flushFrames();
+  assert.equal(h.stats.tipPlacements, beforeMoves + 1, "one placement on flush");
+
+  // Pending rAF is canceled on mouseleave.
+  const nextPos = tipPos();
+  h.handlers.get("mousemove")({ clientX: nextPos.left + 4, clientY: nextPos.top + 4 });
+  assert.equal(h.frames.size, 1);
+  h.handlers.get("mouseleave")({});
+  assert.equal(h.frames.size, 0, "mouseleave cancels pending rAF");
+  assert.equal(h.canceledFrames, 1);
+
+  // Pending rAF is also canceled on release().
+  h.handlers.get("mousemove")({ clientX: nextPos.left + 4, clientY: nextPos.top + 4 });
+  assert.equal(h.frames.size, 1);
+  h.T.release();
+  assert.equal(h.frames.size, 0, "release cancels pending rAF");
+  assert.equal(h.canceledFrames, 2);
+});
+
+test("crossing from a node onto a controller cable repositions the tooltip to the new pointer (#1707)", () => {
+  const h = tipHarness({ obstacleCount: 0 });
+  h.handlers.get("mouseover")({ type: "mouseover", target: h.nodeA, clientX: 250, clientY: 220 });
+  const nodeLeft = parseInt(h.tip.style.left, 10);
+  assert.ok(nodeLeft < 600, `initial node tooltip near nodeA (${nodeLeft})`);
+
+  // Browser fires mouseout (adopting destination cable with old pointer) then mouseover at new pointer.
+  h.handlers.get("mouseout")({ type: "mouseout", target: h.nodeA, relatedTarget: h.line });
+  h.handlers.get("mouseover")({ type: "mouseover", target: h.line, clientX: 1800, clientY: 900 });
+  const cableLeft = parseInt(h.tip.style.left, 10);
+  const cableTop = parseInt(h.tip.style.top, 10);
+  assert.ok(Math.abs(cableLeft - 1800) < 300 && Math.abs(cableTop - 900) < 200,
+    `cable tooltip must reposition near (1800, 900), got (${cableLeft}, ${cableTop})`);
+  h.T.release();
+});
+
+test("3840px canvas tooltip fallback refines past 64px coarse grid to avoid obstacle overlap (#1707)", () => {
+  // Padded (+6px) obstacles cover [-6, 1172] and [1392, 3846], leaving a single exact
+  // 220px opening at x=1172 (outside 24 rings from nodeA, between 64px steps 1156 and 1220).
+  const rawObstacles = [
+    { left: 0, top: 0, right: 1166, bottom: 2160 },
+    { left: 1398, top: 0, right: 3840, bottom: 2160 },
+  ];
+  const h = tipHarness({
+    width: 3840,
+    height: 2160,
+    nodeARect: { left: 40, top: 200, right: 160, bottom: 260 },
+    customObstacles: rawObstacles,
+  });
+  h.handlers.get("mouseover")({ type: "mouseover", target: h.nodeA, clientX: 100, clientY: 230 });
+  const tipLeft = parseInt(h.tip.style.left, 10);
+  const tipTop = parseInt(h.tip.style.top, 10);
+  const tipBox = { left: tipLeft, top: tipTop, right: tipLeft + h.tip.offsetWidth, bottom: tipTop + h.tip.offsetHeight };
+  assert.equal(tipLeft, 1172, `expected exact 16px opening at x=1172, got ${tipLeft}`);
+  for (const raw of rawObstacles) {
+    const padded = { left: raw.left - 6, top: raw.top - 6, right: raw.right + 6, bottom: raw.bottom + 6 };
+    const overlapW = Math.min(tipBox.right, padded.right) - Math.max(tipBox.left, padded.left);
+    const overlapH = Math.min(tipBox.bottom, padded.bottom) - Math.max(tipBox.top, padded.top);
+    assert.equal(overlapW > 0 && overlapH > 0, false, `tooltip ${JSON.stringify(tipBox)} overlapped padded obstacle ${JSON.stringify(padded)}`);
+  }
+  h.T.release();
+});
