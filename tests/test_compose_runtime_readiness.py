@@ -231,12 +231,15 @@ def lifecycle_probe(directory, schedule):
             return
         real_inventory_gate(ports)
 
+    from history_service.http_pool import KeepAliveHttpJsonClient
+
     try:
         with (
             patch.object(matrix, "_wait_mapping_inventory", side_effect=inventory_gate),
             patch.object(matrix, "_run", side_effect=run),
             patch.object(matrix, "_request", side_effect=request),
             patch.object(matrix.urllib.request, "urlopen", side_effect=urlopen),
+            patch.object(KeepAliveHttpJsonClient, "_open_fallback", side_effect=urlopen),
             patch.object(matrix, "_verify_rendered_contract", return_value={"services": {
                 "enclosure-ui": {"user": f"{os.getuid()}:{os.getgid()}"}}}),
             patch.object(matrix, "UI_WRITER_UID", os.getuid()),
