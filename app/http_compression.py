@@ -35,6 +35,8 @@ _INCOMPRESSIBLE_TYPES = frozenset(
 )
 _STATIC_GZIP_CACHE_MAX_ENTRIES = 64
 _STATIC_GZIP_CACHE_MAX_BYTES = 16 * 1024 * 1024
+_OFFLOAD_BUDGET_BYTES = 64 * 1024 * 1024
+_offload_bytes_in_use = 0
 
 
 def accepts_gzip(headers: Headers) -> bool:
@@ -55,10 +57,28 @@ def accepts_gzip(headers: Headers) -> bool:
     return wildcard
 
 
-async def compress_body(body: bytes, compresslevel: int) -> bytes:
-    if len(body) >= 256 * 1024:
-        return await asyncio.to_thread(gzip.compress, body, compresslevel=compresslevel)
-    return gzip.compress(body, compresslevel=compresslevel)
+async def compress_body(body: bytes, compresslevel: int) -> bytes | None:
+    global _offload_bytes_in_use
+    size = len(body)
+    if size < 256 * 1024:
+        return gzip.compress(body, compresslevel=compresslevel)
+    if _offload_bytes_in_use + size > _OFFLOAD_BUDGET_BYTES:
+        return None
+
+    async def compress_and_release() -> bytes:
+        global _offload_bytes_in_use
+        try:
+            return await asyncio.to_thread(gzip.compress, body, compresslevel=compresslevel)
+        finally:
+            _offload_bytes_in_use -= size
+
+    _offload_bytes_in_use += size
+    worker = asyncio.create_task(compress_and_release())
+    # Cancelling the request cannot stop gzip's thread. Keep its bytes charged
+    # and observe its result even if the request is no longer waiting.
+    worker.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+    await asyncio.wait((worker,))
+    return worker.result()
 
 
 def _is_compressible_media_type(content_type: str | None) -> bool:
@@ -91,14 +111,14 @@ class SmartGZipMiddleware:
         self,
         cache_key: tuple[str, str, str, int],
         body: bytes,
-    ) -> bytes:
+    ) -> bytes | None:
         with self._static_cache_lock:
             cached = self._static_cache.get(cache_key)
             if cached is not None:
                 self._static_cache.move_to_end(cache_key)
                 return cached
         compressed = await compress_body(body, self.compresslevel)
-        if len(compressed) <= _STATIC_GZIP_CACHE_MAX_BYTES // 4:
+        if compressed is not None and len(compressed) <= _STATIC_GZIP_CACHE_MAX_BYTES // 4:
             with self._static_cache_lock:
                 existing = self._static_cache.get(cache_key)
                 if existing is not None:
@@ -183,7 +203,7 @@ class SmartGZipMiddleware:
                         compressed = await self._get_or_compress_static(static_cache_key, body)
                     else:
                         compressed = await compress_body(body, self.compresslevel)
-                    if len(compressed) < len(body):
+                    if compressed is not None and len(compressed) < len(body):
                         body = compressed
                         headers["Content-Encoding"] = "gzip"
                         headers["Content-Length"] = str(len(body))

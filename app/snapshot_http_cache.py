@@ -53,10 +53,12 @@ async def _build_cached_response(
     if len(raw_bytes) >= _GZIP_MIN_BYTES and accepts_gzip(request.headers):
         gz = cache_slot[3] if cache_slot is not None else None
         if gz is None:
-            compressed = await compress_body(raw_bytes, _GZIP_LEVEL)
-            gz = compressed if len(compressed) < len(raw_bytes) else b""
-            if cache_slot is not None:
-                cache_slot[3] = gz
+            gz = await compress_body(raw_bytes, _GZIP_LEVEL)
+            if gz is not None:
+                if len(gz) >= len(raw_bytes):
+                    gz = b""
+                if cache_slot is not None:
+                    cache_slot[3] = gz
         if gz:
             headers["Content-Encoding"] = "gzip"
             return Response(content=gz, media_type="application/json", headers=headers)
