@@ -2495,29 +2495,21 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             self._observe_inventory_cache_metrics()
             self._observe_inventory_snapshot_request(cache_state)
             return CacheResult(discovered_snapshot, cache_state)
+
+        def can_reuse_sources(now: datetime) -> bool:
+            current = self._source_bundle
+            if refresh_sources or current is None or now >= self._source_bundle_until:
+                return False
+            # Sources can advance since admission, including while waiting for the lock.
+            return self._snapshot_meets_source_requirement(cache_key, current.publication) and (
+                current.publication == required_source_publication
+                or self._snapshot_meets_source_requirement(cache_key, required_source_publication)
+            )
+
         cached = self._cache.get(cache_key)
         cache_until = self._cache_until.get(cache_key, datetime.min.replace(tzinfo=timezone.utc))
         now = utcnow()
-        current_source = self._source_bundle
-        source_bundle_fresh = current_source is not None and now < self._source_bundle_until
-        cached_matches_current_source = (
-            not source_bundle_fresh
-            or self._snapshot_meets_source_requirement(cache_key, current_source.publication)
-        )
-        if not force_refresh and cached and now < cache_until:
-            self._touch_snapshot_key(cache_key)
-            add_perf_metadata(snapshot_cache="hit", snapshot_cache_key=cache_key)
-            self._observe_inventory_snapshot_request("hit")
-            return CacheResult(cached, "hit")
-        if (
-            force_refresh
-            and not refresh_sources
-            and cached
-            and now < cache_until
-            and source_bundle_fresh
-            and cached_matches_current_source
-            and self._snapshot_meets_source_requirement(cache_key, required_source_publication)
-        ):
+        if cached and now < cache_until and (not force_refresh or can_reuse_sources(now)):
             self._touch_snapshot_key(cache_key)
             add_perf_metadata(snapshot_cache="hit", snapshot_cache_key=cache_key)
             self._observe_inventory_snapshot_request("hit")
@@ -2535,12 +2527,6 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                 cached = self._cache.get(cache_key)
                 cache_until = self._cache_until.get(cache_key, datetime.min.replace(tzinfo=timezone.utc))
                 now = utcnow()
-                current_source = self._source_bundle
-                source_bundle_fresh = current_source is not None and now < self._source_bundle_until
-                cached_matches_current_source = (
-                    not source_bundle_fresh
-                    or self._snapshot_meets_source_requirement(cache_key, current_source.publication)
-                )
                 if (
                     cached is not None
                     and self._snapshot_published_sequence.get(cache_key, -1) != observed_snapshot_publication
@@ -2560,19 +2546,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                     and self._snapshot_invalidated_since(cache_key, invalidation_fence)
                 ):
                     raise SnapshotStateBusyError(reason="invalidated")
-                if (
-                    cached
-                    and now < cache_until
-                    and (
-                        not force_refresh
-                        or (
-                            not refresh_sources
-                            and source_bundle_fresh
-                            and cached_matches_current_source
-                            and self._snapshot_meets_source_requirement(cache_key, required_source_publication)
-                        )
-                    )
-                ):
+                if cached and now < cache_until and (not force_refresh or can_reuse_sources(now)):
                     self._touch_snapshot_key(cache_key)
                     add_perf_metadata(snapshot_cache="hit-after-wait", snapshot_cache_key=cache_key)
                     self._observe_inventory_snapshot_request("hit-after-wait")

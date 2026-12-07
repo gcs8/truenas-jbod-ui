@@ -12,6 +12,7 @@ import threading
 import time
 import urllib.error
 import urllib.parse
+import urllib.request
 from collections.abc import Mapping
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import replace
@@ -19,14 +20,13 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from history_service.config import HistorySettings
-from history_service.http_pool import KeepAliveHttpJsonClient
+from history_service.operation_bounds import MAX_RESPONSE_BYTES
 from history_service.metric_observations import DISK_IDENTITY_FIELDS, build_metric_samples
 from history_service.scope_enumeration import (
     EnumerationRead as _EnumerationRead,
     ScopeSnapshot,
     SystemEnumerationResult as _SystemEnumerationResult,
     build_storage_view_scopes,
-    callable_accepts_kwarg,
     can_reuse_root_snapshot,
     fresh_read_key,
     scope_skip_reason,
@@ -125,6 +125,26 @@ SMART_FAILURE_STATUSES = {
     "FAULT",
     "OFFLINE",
 }
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _read_source_body(response, method: str, url: str) -> bytes:
+    try:
+        length = int(response.headers.get("Content-Length", ""))
+    except ValueError:
+        length = -1
+    if length > MAX_RESPONSE_BYTES:
+        raise HistorySourceError.bad_payload(f"{method} {url} exceeded {MAX_RESPONSE_BYTES} bytes.")
+    data = response.read(MAX_RESPONSE_BYTES + 1)
+    if len(data) > MAX_RESPONSE_BYTES:
+        raise HistorySourceError.bad_payload(f"{method} {url} exceeded {MAX_RESPONSE_BYTES} bytes.")
+    if len(data) < length:
+        raise HistorySourceError.bad_payload(f"{method} {url} returned a truncated response.")
+    return data
 
 
 class HistoryCollectionAlreadyRunning(RuntimeError):
@@ -377,10 +397,8 @@ class HistoryCollector:
         # and the run loop retries the build at _index_build_space_retry_at.
         self._index_build_waiting_for_space = False
         self._index_build_space_retry_at = 0.0
+        self._opener = urllib.request.build_opener(_NoRedirectHandler())
         self._max_concurrent_systems: int = DEFAULT_MAX_CONCURRENT_SYSTEMS
-        self._http_pool = KeepAliveHttpJsonClient(
-            max_connections_per_origin=max(4, self._max_concurrent_systems * 2),
-        )
         set_history_collector_running(HISTORY_METRICS_SERVICE_NAME, False)
 
     async def start(self) -> None:
@@ -401,7 +419,6 @@ class HistoryCollector:
             except asyncio.CancelledError:
                 pass
         await asyncio.to_thread(self._wait_for_collection_quiescence)
-        self._http_pool.close_all()
         if task:
             if self._task is task:
                 self._task = None
@@ -2336,7 +2353,7 @@ class HistoryCollector:
         root_snapshot = None
         root_forced_succeeded = False
         try:
-            root_read = await self._fetch_inventory_read(force=force_inventory)
+            root_read = await self._fetch_inventory(force=force_inventory)
             root_snapshot = root_read.payload
             root_forced_succeeded = root_read.forced_succeeded
         except HistorySourceError as exc:
@@ -2389,7 +2406,7 @@ class HistoryCollector:
             sid for system in systems
             if isinstance(system, dict) and (sid := normalize_text(system.get("id")))
         ))
-        max_concurrency = max(1, int(getattr(self, "_max_concurrent_systems", DEFAULT_MAX_CONCURRENT_SYSTEMS)))
+        max_concurrency = self._max_concurrent_systems
         if len(system_ids) <= 1 or max_concurrency <= 1:
             results = [
                 await self._enumerate_single_system(
@@ -2464,7 +2481,7 @@ class HistoryCollector:
             system_forced_succeeded = root_forced_succeeded
         else:
             try:
-                system_read = await self._fetch_inventory_read(system_id=system_id, force=force_inventory)
+                system_read = await self._fetch_inventory(system_id=system_id, force=force_inventory)
                 system_snapshot = system_read.payload
                 system_forced_succeeded = system_read.forced_succeeded
             except HistoryCollectionStopping:
@@ -2514,7 +2531,7 @@ class HistoryCollector:
                     try:
                         # Rebuild sibling shelves with force=true&reuse_sources=true so they reuse the
                         # cached source bundle while unexpired within its TTL (or refresh if expired).
-                        sibling_read = await self._fetch_inventory_read(
+                        sibling_read = await self._fetch_inventory(
                             system_id=system_id,
                             enclosure_id=enclosure_id,
                             force=system_forced_succeeded,
@@ -2581,19 +2598,12 @@ class HistoryCollector:
     ) -> None:
         try:
             # Rebuild storage views reusing the cached source bundle while unexpired within its TTL.
-            if getattr(self._enumerate_storage_view_scopes, "__func__", None) is HistoryCollector._enumerate_storage_view_scopes:
-                storage_view_scopes = await self._enumerate_storage_view_scopes(
-                    system_id,
-                    system_snapshot,
-                    force_inventory=force_inventory,
-                    reuse_sources=reuse_sources,
-                )
-            else:
-                storage_view_scopes = await self._enumerate_storage_view_scopes(
-                    system_id,
-                    system_snapshot,
-                    force_inventory=force_inventory,
-                )
+            storage_view_scopes = await self._enumerate_storage_view_scopes(
+                system_id,
+                system_snapshot,
+                force_inventory=force_inventory,
+                reuse_sources=reuse_sources,
+            )
         except HistoryCollectionStopping:
             raise
         except Exception as exc:  # noqa: BLE001 - storage views should not kill the whole sweep.
@@ -2615,56 +2625,6 @@ class HistoryCollector:
                 seen.add(scope_key)
                 result.scopes.append(scope)
 
-    async def _fetch_inventory_read(
-        self,
-        system_id: str | None = None,
-        enclosure_id: str | None = None,
-        *,
-        force: bool = True,
-        reuse_sources: bool = False,
-    ) -> _EnumerationRead:
-        if getattr(self._fetch_inventory, "__func__", None) is HistoryCollector._fetch_inventory:
-            params: dict[str, Any] = {}
-            if system_id:
-                params["system_id"] = system_id
-            if enclosure_id:
-                params["enclosure_id"] = enclosure_id
-            return await self._fetch_enumeration_result(
-                "/api/inventory", params, force=force, reuse_sources=reuse_sources,
-            )
-        kwargs: dict[str, Any] = {"force": force}
-        if system_id is not None:
-            kwargs["system_id"] = system_id
-        if enclosure_id is not None:
-            kwargs["enclosure_id"] = enclosure_id
-        if reuse_sources and callable_accepts_kwarg(self._fetch_inventory, "reuse_sources"):
-            kwargs["reuse_sources"] = True
-        payload = await self._fetch_inventory(**kwargs)
-        return _EnumerationRead(payload=payload, forced_succeeded=bool(force))
-
-    async def _fetch_storage_views_read(
-        self,
-        system_id: str,
-        enclosure_id: str | None = None,
-        *,
-        force: bool = False,
-        reuse_sources: bool = False,
-    ) -> _EnumerationRead:
-        if getattr(self._fetch_storage_views, "__func__", None) is HistoryCollector._fetch_storage_views:
-            params: dict[str, Any] = {"system_id": system_id}
-            if enclosure_id:
-                params["enclosure_id"] = enclosure_id
-            return await self._fetch_enumeration_result(
-                "/api/storage-views", params, force=force, reuse_sources=reuse_sources,
-            )
-        kwargs: dict[str, Any] = {"system_id": system_id, "force": force}
-        if enclosure_id is not None:
-            kwargs["enclosure_id"] = enclosure_id
-        if reuse_sources and callable_accepts_kwarg(self._fetch_storage_views, "reuse_sources"):
-            kwargs["reuse_sources"] = True
-        payload = await self._fetch_storage_views(**kwargs)
-        return _EnumerationRead(payload=payload, forced_succeeded=bool(force))
-
     async def _fetch_inventory(
         self,
         system_id: str | None = None,
@@ -2672,13 +2632,13 @@ class HistoryCollector:
         *,
         force: bool = True,
         reuse_sources: bool = False,
-    ) -> dict[str, Any]:
+    ) -> _EnumerationRead:
         params: dict[str, Any] = {}
         if system_id:
             params["system_id"] = system_id
         if enclosure_id:
             params["enclosure_id"] = enclosure_id
-        return await self._fetch_enumeration(
+        return await self._fetch_enumeration_result(
             "/api/inventory", params, force=force, reuse_sources=reuse_sources,
         )
 
@@ -2689,25 +2649,13 @@ class HistoryCollector:
         *,
         force: bool = False,
         reuse_sources: bool = False,
-    ) -> dict[str, Any]:
+    ) -> _EnumerationRead:
         params: dict[str, Any] = {"system_id": system_id}
         if enclosure_id:
             params["enclosure_id"] = enclosure_id
-        return await self._fetch_enumeration(
+        return await self._fetch_enumeration_result(
             "/api/storage-views", params, force=force, reuse_sources=reuse_sources,
         )
-
-    async def _fetch_enumeration(
-        self,
-        path: str,
-        params: dict[str, Any],
-        *,
-        force: bool,
-        reuse_sources: bool = False,
-    ) -> dict[str, Any]:
-        return (
-            await self._fetch_enumeration_result(path, params, force=force, reuse_sources=reuse_sources)
-        ).payload
 
     async def _fetch_enumeration_result(
         self,
@@ -2749,7 +2697,7 @@ class HistoryCollector:
         force_inventory: bool = False,
         reuse_sources: bool = False,
     ) -> list[ScopeSnapshot]:
-        storage_views_read = await self._fetch_storage_views_read(
+        storage_views_read = await self._fetch_storage_views(
             system_id=system_id,
             force=force_inventory,
             reuse_sources=reuse_sources,
@@ -2916,7 +2864,7 @@ class HistoryCollector:
         while True:
             try:
                 payload = await asyncio.to_thread(
-                    self._invoke_fetch_json_sync, path, params or {}, method, body, headers or {}, timeout_seconds,
+                    self._fetch_json_sync, path, params or {}, method, body, headers or {}, timeout_seconds,
                 )
                 break
             except HistorySourceError as exc:
@@ -2934,18 +2882,6 @@ class HistoryCollector:
             self._note_fresh_read_outcome(fresh_key, timed_out=False)
         return payload
 
-    def _invoke_fetch_json_sync(
-        self,
-        path: str,
-        params: dict[str, Any],
-        method: str,
-        body: bytes | None,
-        headers: dict[str, str],
-        timeout_seconds: int | None = None,
-    ) -> dict[str, Any]:
-        self._raise_if_stopping()
-        return self._fetch_json_sync(path, params, method, body, headers, timeout_seconds)
-
     def _fetch_json_sync(
         self,
         path: str,
@@ -2962,20 +2898,46 @@ class HistoryCollector:
         if query:
             url = f"{url}?{query}"
 
-        request_timeout_seconds = timeout_seconds or self.settings.request_timeout_seconds
-        http_pool = getattr(self, "_http_pool", None)
-        if http_pool is None:
-            http_pool = KeepAliveHttpJsonClient()
-            self._http_pool = http_pool
-        return http_pool.fetch_json(
-            url=url,
-            path=path,
-            params=params,
+        request = urllib.request.Request(
+            url,
+            data=body,
             method=method,
-            body=body,
             headers=request_id_headers(headers),
-            timeout_seconds=request_timeout_seconds,
         )
+        request_timeout_seconds = timeout_seconds or self.settings.request_timeout_seconds
+        try:
+            with self._opener.open(request, timeout=request_timeout_seconds) as response:
+                payload = json.loads(_read_source_body(response, method, url))
+        except urllib.error.HTTPError as exc:
+            with exc:
+                detail = _read_source_body(exc, method, url).decode("utf-8", errors="replace")
+            failure = HistorySourceError.rejected(
+                f"{method} {url} failed with HTTP {exc.code}: {detail}",
+                status_code=exc.code,
+                retry_after=exc.headers.get("Retry-After") if method == "GET" and path == "/api/inventory" else None,
+            )
+            if method == "GET" and path == "/api/inventory" and not (params.get("system_id") or params.get("enclosure_id")):
+                failure.read_unavailable_registry(detail)
+            raise failure from exc
+        except urllib.error.URLError as exc:
+            raise HistorySourceError.unreachable(f"{method} {url} failed: {exc.reason}") from exc
+        except TimeoutError as exc:
+            raise HistorySourceError.timeout(
+                f"{method} {url} timed out after {request_timeout_seconds}s",
+                timeout_seconds=request_timeout_seconds,
+            ) from exc
+        except json.JSONDecodeError as exc:
+            raise HistorySourceError.bad_payload(
+                f"{method} {url} returned invalid JSON: {exc}"
+            ) from exc
+
+        if isinstance(payload, dict) and payload.get("ok") is False:
+            raise HistorySourceError.error_reply(
+                str(payload.get("detail") or f"{method} {url} returned an application error.")
+            )
+        if not isinstance(payload, dict):
+            raise HistorySourceError.bad_payload(f"{method} {url} returned a non-object JSON payload.")
+        return payload
 
     @staticmethod
     def _interval_due(last_run_at: str | None, interval_seconds: int, now: datetime) -> bool:

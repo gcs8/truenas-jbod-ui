@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import inspect
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -51,14 +50,6 @@ def can_reuse_root_snapshot(
     if normalize_text(root_snapshot.get("selected_system_id")) != system_id:
         return False
     return "enclosures" in root_snapshot or "slots" in root_snapshot
-
-
-def callable_accepts_kwarg(fn: Any, name: str) -> bool:
-    try:
-        params = inspect.signature(fn).parameters
-    except (TypeError, ValueError):
-        return False
-    return name in params
 
 
 def fresh_read_key(path: str, params: dict[str, Any]) -> tuple[Any, ...]:
