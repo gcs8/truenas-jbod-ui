@@ -89,6 +89,11 @@ MAX_SSH_OUTPUT_BYTES = 4 * 1024 * 1024
 # server with a lower MaxSessions refuses the extra channel opens; the run then
 # settles on the channel count that opened (see _ChannelGate).
 MAX_PARALLEL_CHANNELS_PER_CONNECTION = 8
+# Default channel concurrency for a single read-only planned SSH session
+# (inventory probes, SES/SMP discovery, and single-bay SMART enrichment).
+# Conservative relative to OpenSSH's default MaxSessions=10; _ChannelGate
+# still lowers the limit automatically when a server refuses extra channels.
+DEFAULT_PLANNED_PARALLEL_CHANNELS = 4
 # How long the app keeps a finished connection open for the next SSH call to the
 # same host. A refresh makes several SSH calls, and the browser refreshes every
 # 30 s by default; outliving that interval lets them all share one login, which
@@ -775,10 +780,16 @@ class SSHProbe:
         planner: CommandPlanner,
         *,
         initial_commands: Iterable[str] | None = None,
+        max_parallel_channels: int | None = None,
     ) -> list[SSHCommandResult]:
         if not self.config.enabled:
             return []
-        return await self._run_owned(self._run_planned_commands_sync, planner, initial_commands)
+        return await self._run_owned(
+            self._run_planned_commands_sync,
+            planner,
+            initial_commands,
+            max_parallel_channels=max_parallel_channels,
+        )
 
     async def run_planned_command_groups(
         self,
@@ -937,10 +948,14 @@ class SSHProbe:
         planner: CommandPlanner,
         initial_commands: Iterable[str] | None = None,
         *,
+        max_parallel_channels: int | None = None,
         _cancel: _WorkerCancellation | None = None,
     ) -> list[SSHCommandResult]:
+        channels = DEFAULT_PLANNED_PARALLEL_CHANNELS if max_parallel_channels is None else max_parallel_channels
         return self._run_planned_command_groups_sync(
-            [(planner, self._command_list(initial_commands))], 1, _cancel=_cancel,
+            [(planner, self._command_list(initial_commands))],
+            channels,
+            _cancel=_cancel,
         )[0]
 
     def _run_planned_command_groups_sync(
@@ -983,9 +998,14 @@ class SSHProbe:
             return outcomes
 
         batch_counts: list[int] = [0] * len(groups)
-        width = max(1, min(int(max_parallel_channels), len(pending)))
+        channel_limit = max(1, int(max_parallel_channels))
+        single_group = len(pending) == 1
+        width = channel_limit if single_group else max(1, min(channel_limit, len(pending)))
         gate = _ChannelGate(width)
         refusals = [0]
+        logged_width = [1 if single_group else width]
+        root_error: list[Exception | None] = [None]
+        root_error_lock = threading.Lock()
 
         def run_one(command: str) -> SSHCommandResult:
             while True:
@@ -1011,9 +1031,13 @@ class SSHProbe:
                         exc,
                     )
                     return self._failure_result(command, error_message, failure)
-                except BaseException:
+                except BaseException as exc:
                     # An exception escaping command cleanup is not proof of a
                     # closed channel. Keep its capacity charged and stop reuse.
+                    if isinstance(exc, Exception):
+                        with root_error_lock:
+                            if root_error[0] is None:
+                                root_error[0] = exc
                     gate.stop()
                     raise
                 gate.release()
@@ -1029,6 +1053,47 @@ class SSHProbe:
                 while pending_commands:
                     _cancel.check()
                     batch_counts[index] += 1
+                    if single_group and channel_limit > 1 and len(pending_commands) > 1:
+                        batch_width = min(channel_limit, len(pending_commands))
+                        logged_width[0] = max(logged_width[0], batch_width)
+                        batch_results: list[SSHCommandResult | None] = [None] * len(pending_commands)
+                        cancelled_error: asyncio.CancelledError | None = None
+                        with ThreadPoolExecutor(max_workers=batch_width, thread_name_prefix="ssh-channel") as executor:
+                            futures = [executor.submit(run_one, command) for command in pending_commands]
+                            for position, future in enumerate(futures):
+                                try:
+                                    batch_results[position] = future.result()
+                                except asyncio.CancelledError as exc:
+                                    if cancelled_error is None:
+                                        cancelled_error = exc
+                                except Exception as exc:  # noqa: BLE001 - preserve partial batch results.
+                                    if session_error is None:
+                                        session_error = exc
+                        if cancelled_error is not None:
+                            raise cancelled_error
+                        if session_error is not None:
+                            effective_error = root_error[0] or session_error
+                            error_message = str(effective_error) or effective_error.__class__.__name__
+                            failure = classify_ssh_exception(effective_error)
+                            _log_local_failure(
+                                "SSH planned command session interrupted for %s@%s: {detail}",
+                                (self.config.user, self.config.host),
+                                failure,
+                                effective_error,
+                            )
+                            for position, command in enumerate(pending_commands):
+                                completed = batch_results[position]
+                                if completed is not None:
+                                    results.append(completed)
+                                else:
+                                    results.append(self._failure_result(command, error_message, failure))
+                            session_error = None
+                            pending_commands = []
+                            break
+                        results.extend(result for result in batch_results if result is not None)
+                        _cancel.check()
+                        pending_commands = self._new_commands(planner(list(results)), seen_commands)
+                        continue
                     for position, command in enumerate(pending_commands):
                         try:
                             results.append(run_one(command))
@@ -1062,7 +1127,7 @@ class SSHProbe:
         try:
             _cancel.register(client)
             _cancel.check()
-            if width == 1:
+            if single_group or width == 1:
                 for item in pending:
                     _cancel.check()
                     drive(*item)
@@ -1075,7 +1140,7 @@ class SSHProbe:
         finally:
             self._return_client(client, _cancel, reusable=reusable)
             if refusals[0]:
-                self._log_channel_limit(width, gate.limit, refusals[0])
+                self._log_channel_limit(logged_width[0], gate.limit, refusals[0])
 
         results_count = sum(len(outcomes[index]) for index, _commands, _seen in pending)
         logger.info(
