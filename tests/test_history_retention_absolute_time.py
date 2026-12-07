@@ -2365,5 +2365,57 @@ class RetentionQueryPlanUtf16BigEndianTests(RetentionQueryPlanTests):
     ENCODING = "UTF-16be"
 
 
+class WriteConnectionPoolConcurrencyTests(unittest.TestCase):
+    def test_cross_thread_close_waits_for_active_write_commit(self) -> None:
+        import threading
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = HistoryStore(Path(temp_dir) / "history.db")
+            entered = threading.Event()
+            closer_waiting = threading.Event()
+            proceed = threading.Event()
+            close_done = threading.Event()
+            errors: list[BaseException] = []
+
+            real_wait = store._write_pool._cond.wait
+
+            def tracked_wait(*args: object, **kwargs: object) -> bool:
+                closer_waiting.set()
+                return real_wait(*args, **kwargs)
+
+            store._write_pool._cond.wait = tracked_wait  # type: ignore[method-assign]
+
+            def slow_write() -> None:
+                try:
+                    def op(conn: sqlite3.Connection) -> str:
+                        entered.set()
+                        proceed.wait(timeout=5)
+                        conn.execute("SELECT 1").fetchone()
+                        return "committed"
+
+                    self.assertEqual(store._execute_write(op), "committed")
+                except BaseException as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            def concurrent_close() -> None:
+                entered.wait(timeout=5)
+                store._write_pool.close()
+                close_done.set()
+
+            writer = threading.Thread(target=slow_write)
+            closer = threading.Thread(target=concurrent_close)
+            writer.start()
+            closer.start()
+            self.assertTrue(entered.wait(timeout=5))
+            self.assertTrue(closer_waiting.wait(timeout=5))
+            self.assertFalse(close_done.is_set())
+            proceed.set()
+            writer.join(timeout=5)
+            closer.join(timeout=5)
+            self.assertEqual(errors, [])
+            self.assertTrue(close_done.is_set())
+            self.assertIsNone(store._write_pool._conn)
+
+
 if __name__ == "__main__":
     unittest.main()
