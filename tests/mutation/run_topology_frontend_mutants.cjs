@@ -277,7 +277,8 @@ async function main() {
       if (!result.entries.some((entry) => !entry.file)) return `${file} runs no test of its own`;
     });
     problems.push(...failures.filter(Boolean));
-    for (const file of outsideScope(logs)) problems.push(`the tests read ${file}, which the CI path filter of this job does not cover (.github/workflows/ci.yml)`);
+    const completedLogs = logs.filter((_, i) => !failures[i]);
+    for (const file of outsideScope(completedLogs)) problems.push(`the tests read ${file}, which the CI path filter of this job does not cover (.github/workflows/ci.yml)`);
   } finally {
     fs.rmSync(traceDir, { recursive: true, force: true });
   }
