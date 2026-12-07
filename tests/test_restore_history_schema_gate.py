@@ -373,6 +373,9 @@ class BundleRestoreSchemaGateTests(unittest.TestCase):
             (MIN_SUPPORTED_SCHEMA_VERSION, CURRENT_SCHEMA_VERSION, CURRENT_SCHEMA_VERSION)
         )
         matching_digest = hashlib.sha256(bundle.read_bytes()).hexdigest()
+        # The history service stays up after a write while the admin imports.
+        history = self._fresh_store(service)
+        history._execute_write(lambda conn: conn.execute("UPDATE restore_marker SET value = 'collected'"))
         result = service.import_bundle_from_file(
             bundle, preflighted_archive_sha256=matching_digest
         )

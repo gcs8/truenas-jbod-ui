@@ -781,7 +781,7 @@
   "tests/test_tls_trust.py": {
     "findings": {
       "internal_hostname": {
-        "sha256:ccac22412e166043a753e965c5a1266766799e1739cda8dbcb9e76a0210856fd": 25
+        "sha256:ac144a266844fa7886b77d77fd97b3f6c9fe31554d3b45e0d98c8c966b9012a9": 26
       },
       "rfc1918_ipv4": {
         "sha256:1813f298dc7fefe34f88cd24b72c2468fe9a50456db28ceae1e60761363122ca": 6

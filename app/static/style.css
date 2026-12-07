@@ -4094,6 +4094,7 @@ button.fabric-trace-crumb:hover {
 }
 
 .slot-tile {
+  contain: style;
   padding: 10px 8px 30px;
   border-radius: 8px 8px 12px 12px;
   border: 1px solid rgba(255, 255, 255, 0.08);
