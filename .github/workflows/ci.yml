@@ -237,6 +237,7 @@ jobs:
           python -m pip check
 
       - name: Install pinned promtool
+        if: matrix.shard == '1'
         env:
           PROMTOOL_VERSION: "3.5.0"
           PROMTOOL_SHA256: e811827af26d822afb09a4f28314f61b618b12cff5369835a67f674d8b46f39a
@@ -263,12 +264,14 @@ jobs:
 
       # dev-check-source-gate: prometheus-rules
       - name: Validate starter Prometheus alert rules
+        if: matrix.shard == '1'
         run: |
           promtool check rules prometheus/rules/truenas-jbod-ui-alerts-v1.yml
           python -m unittest tests.test_prometheus_alert_rules -v
 
       # dev-check-source-gate: python-compileall
       - name: Compile Python source
+        if: matrix.shard == '1'
         run: python -m compileall app admin_service history_service scripts tests
 
       # Shard 2 runs tests.test_unittest_shards and shard 4 runs
