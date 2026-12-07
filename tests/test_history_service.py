@@ -2939,7 +2939,7 @@ class HistoryStoreTests(unittest.TestCase):
                     # The metadata query also returns non-reading markers, not rollup samples.
                     pairs = sum(row["metric_name"] is not None for row in rows)
                     materialized["coverage_pairs"] = materialized.get("coverage_pairs", 0) + pairs
-                elif "FROM metric_rollups" in self._query:
+                elif "metric_rollups" in self._query:
                     materialized["rollup"] = materialized.get("rollup", 0) + len(rows)
                 return rows
 

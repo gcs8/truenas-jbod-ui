@@ -2376,6 +2376,11 @@ class SasFabricAliasStoreTests(unittest.TestCase):
 
             with patch("app.services.sas_fabric_alias_store.Path.open", side_effect=OSError("synthetic read failure")):
                 self.assertEqual(store.load_all(), {})
+                self.assertEqual(store.load_all_with_status(), ({}, False))
+                self.assertEqual(store.list_aliases_with_status("sys-a"), ([], False))
+            missing_store = SasFabricAliasStore(Path(temp_dir) / "missing_aliases.json")
+            self.assertEqual(missing_store.load_all_with_status(), ({}, True))
+            self.assertEqual(missing_store.list_aliases_with_status("sys-a"), ([], True))
 
     def test_enclosure_alias_overrides_system_alias_for_same_object(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -2479,8 +2484,8 @@ class FabricAliasMutationRegressionTests(unittest.TestCase):
 
     @staticmethod
     def make_service(store, slots):
-        service = object.__new__(InventoryService)
-        service.system = SystemConfig(id="synthetic", truenas=TrueNASConfig(platform="linux"))
+        system = SystemConfig(id="synthetic", truenas=TrueNASConfig(platform="linux"))
+        service = build_inventory_service(Settings(), system, AsyncMock(), AsyncMock(), str(store.file_path.parent))
         service.sas_fabric_alias_store = store
         service._cache = {"synthetic-shelf": InventorySnapshot(
             slots=slots, refresh_interval_seconds=30, selected_enclosure_id="synthetic-shelf")}
@@ -3672,11 +3677,8 @@ class SasFabricSnapshotTests(unittest.TestCase):
     def test_saved_canonical_alias_disambiguates_a_legacy_token_collision(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             store = SasFabricAliasStore(Path(temp_dir) / "sas_fabric_aliases.json")
-            service = object.__new__(InventoryService)
-            service.system = SystemConfig(
-                id="synthetic-linux",
-                truenas=TrueNASConfig(platform="linux"),
-            )
+            system = SystemConfig(id="synthetic-linux", truenas=TrueNASConfig(platform="linux"))
+            service = build_inventory_service(Settings(), system, AsyncMock(), AsyncMock(), temp_dir)
             service.sas_fabric_alias_store = store
             service.save_sas_fabric_alias(
                 object_id="pool:pool-a",
