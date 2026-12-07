@@ -1956,10 +1956,12 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         self._snapshot_source_publications: dict[str, SourcePublication] = {}
         self._snapshot_publication_generation = 0
         self._sas_fabric_cache: OrderedDict[
-            tuple[Any, ...],
-            tuple[InventorySnapshot, InventorySourceBundle, SasFabricSnapshot],
+            tuple[str, str | None],
+            tuple[tuple[Any, ...], InventorySnapshot, InventorySourceBundle, SasFabricSnapshot],
         ] = OrderedDict()
         self._sas_fabric_cache_generation = 0
+        self._sas_fabric_inflight: dict[tuple[Any, ...], asyncio.Task[tuple[SasFabricSnapshot, bool]]] = {}
+        self._sas_fabric_build_semaphore = asyncio.Semaphore(2)
         self._snapshot_discovery_lock = asyncio.Lock()
         self._system_retention_lock = asyncio.Lock()
         self._view_order_recompute_lock = asyncio.Lock()
@@ -3269,10 +3271,8 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         self._led_targets_retired_at_sequence = max(self._led_targets_retired_at_sequence, request_sequence)
 
     def _invalidate_sas_fabric_cache(self) -> None:
-        self._sas_fabric_cache_generation = getattr(self, "_sas_fabric_cache_generation", 0) + 1
-        cache = getattr(self, "_sas_fabric_cache", None)
-        if cache is not None:
-            cache.clear()
+        self._sas_fabric_cache_generation += 1
+        self._sas_fabric_cache.clear()
 
     def _sas_fabric_alias_store_token(self) -> tuple[Any, ...] | None:
         store = self.sas_fabric_alias_store
@@ -3332,7 +3332,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             getattr(self, "_source_bundle_generation", 0),
             getattr(self, "_source_bundle_published_sequence", 0),
             getattr(source_bundle, "publication", None),
-            getattr(self, "_sas_fabric_cache_generation", 0),
+            self._sas_fabric_cache_generation,
             expander_counter_capability,
             counter_token,
             alias_token,
@@ -3388,9 +3388,8 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         source_bundle = source_bundle_result.value
         counter_capability = self._smp_counter_capability
         counter_reads = self.expander_counter_reads()
-        cache = getattr(self, "_sas_fabric_cache", None)
-        if cache is None:
-            cache = self._sas_fabric_cache = OrderedDict()
+        cache = self._sas_fabric_cache
+        view_key = (self.system.id, snapshot.selected_enclosure_id or selected_enclosure_id)
         cache_key = self._sas_fabric_cache_key(
             snapshot=snapshot,
             source_bundle=source_bundle,
@@ -3399,28 +3398,23 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
             expander_counter_reads=counter_reads,
         )
         if not force_refresh and cache_key is not None:
-            cached = cache.get(cache_key)
-            if cached is not None and cached[0] is snapshot and cached[1] is source_bundle:
-                cache.move_to_end(cache_key)
-                return cached[2].model_copy(
+            cached = cache.get(view_key)
+            if cached is not None and cached[0] == cache_key and cached[1] is snapshot and cached[2] is source_bundle:
+                cache.move_to_end(view_key)
+                return cached[3].model_copy(
                     deep=True,
                     update={
                         "snapshot_cache_state": snapshot_result.cache_state,
                         "source_cache_state": source_bundle_result.cache_state,
                     },
                 )
-        inflight = getattr(self, "_sas_fabric_inflight", None)
-        if inflight is None:
-            inflight = self._sas_fabric_inflight = {}
-        build_semaphore = getattr(self, "_sas_fabric_build_semaphore", None)
-        if build_semaphore is None:
-            build_semaphore = self._sas_fabric_build_semaphore = asyncio.Semaphore(2)
+        inflight = self._sas_fabric_inflight
         inflight_key = (cache_key, id(snapshot), id(source_bundle)) if cache_key is not None else None
         task = inflight.get(inflight_key) if inflight_key is not None else None
         if task is None or task.done():
             async def _run_bounded_build() -> tuple[SasFabricSnapshot, bool]:
                 try:
-                    async with build_semaphore:
+                    async with self._sas_fabric_build_semaphore:
                         return await asyncio.to_thread(
                             self._build_sas_fabric_snapshot_sync,
                             snapshot=snapshot,
@@ -3447,8 +3441,8 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                 expander_counter_reads=self.expander_counter_reads(),
             )
             if after_key == cache_key:
-                cache[cache_key] = (snapshot, source_bundle, fabric.model_copy(deep=True))
-                cache.move_to_end(cache_key)
+                cache[view_key] = (cache_key, snapshot, source_bundle, fabric.model_copy(deep=True))
+                cache.move_to_end(view_key)
                 while len(cache) > SNAPSHOT_STATE_MAX_ENTRIES:
                     cache.popitem(last=False)
         return fabric.model_copy(

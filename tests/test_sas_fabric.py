@@ -2484,8 +2484,8 @@ class FabricAliasMutationRegressionTests(unittest.TestCase):
 
     @staticmethod
     def make_service(store, slots):
-        service = object.__new__(InventoryService)
-        service.system = SystemConfig(id="synthetic", truenas=TrueNASConfig(platform="linux"))
+        system = SystemConfig(id="synthetic", truenas=TrueNASConfig(platform="linux"))
+        service = build_inventory_service(Settings(), system, AsyncMock(), AsyncMock(), str(store.file_path.parent))
         service.sas_fabric_alias_store = store
         service._cache = {"synthetic-shelf": InventorySnapshot(
             slots=slots, refresh_interval_seconds=30, selected_enclosure_id="synthetic-shelf")}
@@ -3677,11 +3677,8 @@ class SasFabricSnapshotTests(unittest.TestCase):
     def test_saved_canonical_alias_disambiguates_a_legacy_token_collision(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             store = SasFabricAliasStore(Path(temp_dir) / "sas_fabric_aliases.json")
-            service = object.__new__(InventoryService)
-            service.system = SystemConfig(
-                id="synthetic-linux",
-                truenas=TrueNASConfig(platform="linux"),
-            )
+            system = SystemConfig(id="synthetic-linux", truenas=TrueNASConfig(platform="linux"))
+            service = build_inventory_service(Settings(), system, AsyncMock(), AsyncMock(), temp_dir)
             service.sas_fabric_alias_store = store
             service.save_sas_fabric_alias(
                 object_id="pool:pool-a",
