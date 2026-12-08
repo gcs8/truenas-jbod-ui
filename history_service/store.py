@@ -3293,10 +3293,16 @@ class HistoryStore:
             return
 
         def apply(connection: sqlite3.Connection) -> None:
+            all_events: list[SlotEvent] = []
+            state_rows: list[tuple[Any, ...]] = []
             for update in updates:
                 if update.events:
-                    self._insert_event_rows(connection, list(update.events))
-                self._upsert_slot_state_row(connection, update.record, update.observed_at)
+                    all_events.extend(update.events)
+                state_rows.append(_slot_state_record_values(update.record, update.observed_at))
+            if all_events:
+                self._insert_event_rows(connection, all_events)
+            if state_rows:
+                connection.executemany(SLOT_STATE_UPSERT_SQL, state_rows)
 
         self._execute_write(apply)
 

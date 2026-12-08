@@ -12,7 +12,7 @@ import time
 import weakref
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field as dataclass_field
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import local as thread_local
@@ -314,6 +314,29 @@ class _ClassifiedStore:
     entries: dict[str, ManualMapping]
     rows: tuple[_ClassifiedRow, ...]
     mappings: dict[Identity, ManualMapping]
+    sorted_rows: tuple[_ClassifiedRow, ...] = dataclass_field(init=False, repr=False, compare=False)
+    rows_by_identity: dict[Identity, tuple[_ClassifiedRow, ...]] = dataclass_field(init=False, repr=False, compare=False)
+    remapped_legacy_rows: tuple[_ClassifiedRow, ...] = dataclass_field(init=False, repr=False, compare=False)
+    _memo: dict[str, Any] = dataclass_field(default_factory=dict, init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        ordered = tuple(sorted(self.rows, key=lambda item: item.key))
+        by_identity: dict[Identity, list[_ClassifiedRow]] = {}
+        remapped_legacy: list[_ClassifiedRow] = []
+        for row in ordered:
+            by_identity.setdefault(row.identity, []).append(row)
+            if (
+                row.identity[0] is None
+                and row.stored.enclosure_id != row.canonical.enclosure_id
+            ):
+                remapped_legacy.append(row)
+        object.__setattr__(self, "sorted_rows", ordered)
+        object.__setattr__(
+            self,
+            "rows_by_identity",
+            {identity: tuple(items) for identity, items in by_identity.items()},
+        )
+        object.__setattr__(self, "remapped_legacy_rows", tuple(remapped_legacy))
 
 
 @dataclass(frozen=True)
@@ -940,27 +963,18 @@ class MappingStore:
             ):
                 raise MappingScopeConflict()
 
-        selected_rows = [
-            row
-            for row in state.rows
-            if row.identity[0] in {None, system_id}
-            and (slot is None or row.identity[2] == slot)
-            and (enclosure_id is None or row.identity[1] == enclosure_id)
-        ]
-        for legacy_row in selected_rows:
-            if legacy_row.identity[0] is not None:
-                continue
-            if legacy_row.stored.enclosure_id == legacy_row.canonical.enclosure_id:
-                continue
-            for scoped_row in selected_rows:
-                if scoped_row.identity[0] != system_id:
+        if state.remapped_legacy_rows:
+            for legacy_row in state.remapped_legacy_rows:
+                if slot is not None and legacy_row.identity[2] != slot:
                     continue
-                if scoped_row.identity[1:] != legacy_row.identity[1:]:
+                if enclosure_id is not None and legacy_row.identity[1] != enclosure_id:
                     continue
-                if self._semantic_mapping(scoped_row.canonical) != self._semantic_mapping(
-                    legacy_row.canonical
-                ):
-                    raise MappingScopeConflict()
+                scoped_identity = (system_id, legacy_row.identity[1], legacy_row.identity[2])
+                for scoped_row in state.rows_by_identity.get(scoped_identity, ()):
+                    if self._semantic_mapping(scoped_row.canonical) != self._semantic_mapping(
+                        legacy_row.canonical
+                    ):
+                        raise MappingScopeConflict()
         return state
 
     def _state_from_entries(
@@ -1230,14 +1244,27 @@ class MappingStore:
             "model": row.stored.model_dump(mode="json"),
         }
 
+    @staticmethod
+    def _row_payload_cached(state: _ClassifiedStore, row: _ClassifiedRow) -> dict[str, Any]:
+        cache: dict[str, dict[str, Any]] = state._memo.setdefault("row_payloads", {})
+        payload = cache.get(row.key)
+        if payload is None:
+            payload = {
+                "key": row.key,
+                "identity": list(row.identity),
+                "model": row.stored.model_dump(mode="json"),
+            }
+            cache[row.key] = payload
+        return payload
+
     def _rows_matching(
         self,
         state: _ClassifiedStore,
         predicate: Any,
     ) -> list[dict[str, Any]]:
         return [
-            self._row_payload(row)
-            for row in sorted(state.rows, key=lambda item: item.key)
+            self._row_payload_cached(state, row)
+            for row in state.sorted_rows
             if predicate(row.identity)
         ]
 
@@ -1279,13 +1306,20 @@ class MappingStore:
         enclosure_id: str | None,
     ) -> str:
         enclosure_id = resolve_physical_mapping_scope(enclosure_id)
+        scope_cache: dict[tuple[str | None, str | None], str] = state._memo.setdefault(
+            "scope_revisions", {}
+        )
+        cache_key = (system_id, enclosure_id)
+        cached = scope_cache.get(cache_key)
+        if cached is not None:
+            return cached
         rows = self._rows_matching(
             state,
             lambda identity: self._import_identity_selected(
                 identity, system_id, enclosure_id
             ),
         )
-        return self._digest(
+        digest = self._digest(
             {
                 "version": state.version,
                 "system_id": system_id,
@@ -1293,6 +1327,8 @@ class MappingStore:
                 "rows": rows,
             }
         )
+        scope_cache[cache_key] = digest
+        return digest
 
     def _resolvable_revision_from_state(
         self,
@@ -1302,12 +1338,14 @@ class MappingStore:
         slot: int,
     ) -> str:
         enclosure_id = resolve_physical_mapping_scope(enclosure_id)
-        rows = self._rows_matching(
-            state,
-            lambda identity: self._resolvable_identity_selected(
-                identity, system_id, enclosure_id, slot
-            ),
-        )
+        matched_rows: list[_ClassifiedRow] = []
+        for identity in self._query_identities(system_id, enclosure_id, slot, True):
+            identity_rows = state.rows_by_identity.get(identity)
+            if identity_rows:
+                matched_rows.extend(identity_rows)
+        if len(matched_rows) > 1:
+            matched_rows.sort(key=lambda item: item.key)
+        rows = [self._row_payload_cached(state, row) for row in matched_rows]
         return self._digest(
             {
                 "version": state.version,

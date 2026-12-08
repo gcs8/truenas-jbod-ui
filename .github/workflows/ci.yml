@@ -1113,7 +1113,7 @@ jobs:
     name: Fixture browser specs (leg ${{ matrix.leg }})
     if: needs.route.outputs.run == 'true'
     runs-on: ubuntu-latest
-    # The longest leg carries the primary UI coverage crawl
+    # Leg 1 carries the primary UI coverage crawl
     # (qa/ui-coverage-primary-crawl.spec.js, about 9 minutes, with its own
     # 16-minute test timeout); keep headroom over that.
     timeout-minutes: 25
@@ -1126,11 +1126,8 @@ jobs:
       max-parallel: 4
       matrix:
         include:
-          # Leg 1 also runs the once-only checks: the checked-in demo
-          # integrity, the public docs and screenshots, and the current-source
-          # demo smoke with the artifact-aware JavaScript unit suite.
           - leg: "1"
-            smoke: true
+            smoke: false
             specs: >-
               qa/ui-coverage-primary-crawl.spec.js
               qa/saved-view-selection.spec.js
@@ -1149,8 +1146,11 @@ jobs:
               qa/heatmap-temperature-bands.spec.js
               qa/ui-a11y-narrow-layout.spec.js
               qa/header-and-disk-path-layout.spec.js
+          # Leg 4 also runs the once-only checks: the checked-in demo
+          # integrity, the public docs and screenshots, and the current-source
+          # demo smoke with the artifact-aware JavaScript unit suite.
           - leg: "4"
-            smoke: false
+            smoke: true
             specs: >-
               qa/admin-draft-target-ownership.spec.js
               qa/release-contract.spec.js
