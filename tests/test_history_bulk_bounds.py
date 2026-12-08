@@ -817,12 +817,19 @@ class ScopeHistoryUnionAllTests(unittest.TestCase):
 
                 return traced_connect
 
+            class FrozenDateTime(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return now if tz is None else now.astimezone(tz)
+
             with (
+                patch("history_service.operation_bounds.datetime", FrozenDateTime),
                 patch.object(scope_history_queries, "should_use_union_all", return_value=True),
                 patch.object(store, "_connect", side_effect=make_traced_connect(union_selects)),
             ):
                 union_payload = store.list_scope_history("sys-a", "enc-a", **arguments)
             with (
+                patch("history_service.operation_bounds.datetime", FrozenDateTime),
                 patch.object(scope_history_queries, "SCOPE_HISTORY_UNION_MAX_SLOTS", 0),
                 patch.object(store, "_connect", side_effect=make_traced_connect(fallback_selects)),
             ):
