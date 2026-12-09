@@ -12,11 +12,19 @@ from fastapi.routing import APIRoute
 
 from admin_service.services.account_bootstrap import ServiceAccountBootstrapService
 from app import main, routes
+from app.config import HANodeConfig, SSHConfig, SystemConfig, TrueNASConfig
 from app.models.domain import (
     DiskInventorySyncMode, DiskInventorySyncRequest, DiskInventorySyncResult, InventorySnapshot, LedAction, LedRequest,
-    MappingRequest, SlotView, SystemLocatorRequest, SystemSetupBootstrapRequest,
+    MappingRequest, SlotView, SystemLocatorRequest, SystemSetupBootstrapRequest, SystemSetupRequest,
 )
-from app.services.bootstrap_grants import _receipt, recording_bootstrap
+from app.services.bootstrap_grants import _receipt, normalize_ssh_host, recording_bootstrap, write_capability
+from app.services.credential_authority import (
+    credential_authorities_are_approved,
+    same_credential_authorities,
+    ssh_credential_authorities,
+)
+from app.services.ssh_probe import SSHProbe
+from app.services.system_setup import PRESERVE_SECRET_SENTINEL, SystemSetupService
 from app.services.truenas_ws import TrueNASAPIError
 from tests.test_account_bootstrap import FakeProbe
 from tests.test_background_refresh_busy_routes import FakeAppliance, SHELF, build_service
@@ -220,3 +228,763 @@ class BootstrapWriteCapabilityTests(unittest.IsolatedAsyncioTestCase):
                         if backend != "disk-sync":
                             self.assertEqual((refused.exception.headers or {}).get("X-LED-Dispatch"), "not-started")
                         operation.assert_not_awaited()
+
+    async def test_quantastor_ha_excludes_api_vip_ssh_host_and_enforces_ha_node_grants(self):
+        ha_nodes = [
+            HANodeConfig(system_id="qs-a", label="Node A", host="qs-node-a.example.test"),
+            HANodeConfig(system_id="qs-b", label="Node B", host="qs-node-b.example.test"),
+        ]
+        self.assertTrue(self.bootstrap(True, platform="quantastor", host="qs-node-a.example.test")["ok"])
+
+        partial_system = SystemConfig(
+            id="qs-ha",
+            label="QuantaStor HA",
+            truenas=TrueNASConfig(host="https://qs-vip.example.test:8153", platform="quantastor"),
+            ssh=SSHConfig(
+                enabled=True,
+                host="https://qs-vip.example.test:8153",
+                ha_enabled=True,
+                ha_nodes=ha_nodes,
+                port=22,
+                user="jbodmap",
+            ),
+        )
+        self.assertEqual(write_capability(self.config, partial_system).status, "partial")
+
+        # Missing grant on one actual HA node must still refuse LED writes (fail-closed).
+        ha_service = self.target("quantastor_sg_ses")
+        ha_service.system = partial_system
+        with self.assertRaises(HTTPException) as refused:
+            await self.led(ha_service, "IDENTIFY")
+        self.assertEqual(refused.exception.status_code, 409)
+        self.assertEqual((refused.exception.headers or {}).get("X-LED-Dispatch"), "not-started")
+        ha_service._set_slot_led_over_ssh.assert_not_awaited()
+
+        # Read-only grant on the second node reports unavailable.
+        self.assertTrue(self.bootstrap(False, platform="quantastor", host="qs-node-b.example.test")["ok"])
+        self.assertEqual(write_capability(self.config, partial_system).status, "unavailable")
+
+        # Bootstrapping both HA nodes with write grants satisfies write_capability even when
+        # ssh.host still holds the auto-copied REST VIP URL, bare VIP hostname, or blank string.
+        self.assertTrue(self.bootstrap(True, platform="quantastor", host="qs-node-b.example.test")["ok"])
+        for ssh_host, ha_enabled in (
+            ("https://qs-vip.example.test:8153", True),
+            ("qs-vip.example.test", True),
+            ("", True),
+            ("https://qs-vip.example.test:8153", False),
+        ):
+            with self.subTest(ssh_host=ssh_host, ha_enabled=ha_enabled):
+                system = partial_system.model_copy(
+                    update={"ssh": partial_system.ssh.model_copy(update={"host": ssh_host, "ha_enabled": ha_enabled})}
+                )
+                self.assertEqual(write_capability(self.config, system).status, "available")
+
+        for vip in ("qs-vip.example.test:8153", "https://qs-vip.example.test:8153/qstorapi"):
+            ha_service.system = partial_system.model_copy(update={
+                "truenas": partial_system.truenas.model_copy(update={"host": vip}),
+                "ssh": partial_system.ssh.model_copy(update={"host": vip}),
+            })
+            with self.subTest(runtime_vip=vip):
+                self.assertTrue(ha_service._ssh_destination_authority_approved(ha_nodes[0].host))
+                self.assertFalse(ha_service._ssh_destination_authority_approved(vip))
+            with self.subTest(grant_vip=vip):
+                self.assertEqual(write_capability(self.config, ha_service.system).status, "available")
+
+        # Explicit extra_hosts and explicit non-VIP fallback ssh.host remain required.
+        with_extra = partial_system.model_copy(
+            update={"ssh": partial_system.ssh.model_copy(update={"extra_hosts": ["qs-extra.example.test"]})}
+        )
+        self.assertEqual(write_capability(self.config, with_extra).status, "partial")
+        self.assertTrue(self.bootstrap(True, platform="quantastor", host="qs-extra.example.test")["ok"])
+        self.assertEqual(write_capability(self.config, with_extra).status, "available")
+
+        with_fallback = partial_system.model_copy(
+            update={"ssh": partial_system.ssh.model_copy(update={"host": "qs-fallback.example.test"})}
+        )
+        self.assertEqual(write_capability(self.config, with_fallback).status, "partial")
+
+        # Fail closed when HA is enabled with no node hosts left after skipping the VIP.
+        empty_ha = partial_system.model_copy(
+            update={"ssh": partial_system.ssh.model_copy(update={"ha_nodes": []})}
+        )
+        self.assertEqual(write_capability(self.config, empty_ha).status, "partial")
+
+    def test_single_node_url_ssh_host_and_whitespace_entries_normalize(self):
+        for platform, url_host, expected_host in (
+            ("core", "https://nas.example.test", "nas.example.test"),
+            ("scale", "https://NAS.Example.Test:8443", "nas.example.test"),
+            ("quantastor", "https://qs-single.example.test:8153", "qs-single.example.test"),
+            ("scale", "https://[2001:db8::1]:8443", "2001:db8::1"),
+        ):
+            with self.subTest(platform=platform, url_host=url_host):
+                self.assertTrue(self.bootstrap(True, platform=platform, host=expected_host)["ok"])
+                system = SystemConfig(
+                    id=f"single-{platform}",
+                    label=f"Single {platform}",
+                    truenas=TrueNASConfig(host=url_host, platform=platform),
+                    ssh=SSHConfig(
+                        enabled=True,
+                        host=f"  {url_host}  ",
+                        extra_hosts=["", "   "],
+                        port=22,
+                        user="jbodmap",
+                    ),
+                )
+                self.assertEqual(write_capability(self.config, system).status, "available")
+
+        # Unparseable non-empty host still fails closed.
+        malformed = SystemConfig(
+            id="malformed-extra",
+            label="Malformed Extra",
+            truenas=TrueNASConfig(host="https://nas.example.test", platform="scale"),
+            ssh=SSHConfig(
+                enabled=True,
+                host="https://nas.example.test",
+                extra_hosts=["[::1"],
+                port=22,
+                user="jbodmap",
+            ),
+        )
+        self.assertEqual(write_capability(self.config, malformed).status, "partial")
+
+    def test_save_system_normalizes_defaulted_ssh_host_and_avoids_quantastor_ha_vip(self):
+        setup = SystemSetupService(self.config)
+
+        for platform in ("core", "scale"):
+            with self.subTest(platform=platform):
+                saved, _ = setup.save_system(
+                    SystemSetupRequest(
+                        system_id=f"single-{platform}",
+                        label=f"Single {platform}",
+                        platform=platform,
+                        truenas_host="https://nas.example.test:8443",
+                        api_key="synthetic-key",
+                        ssh_enabled=True,
+                        ssh_host=None,
+                        ssh_user="jbodmap",
+                    )
+                )
+                self.assertEqual(saved.ssh.host, "nas.example.test")
+                self.assertTrue(self.bootstrap(True, platform=platform, host="nas.example.test")["ok"])
+                self.assertEqual(write_capability(self.config, saved).status, "available")
+
+        qs_ha, _ = setup.save_system(
+            SystemSetupRequest(
+                system_id="qs-ha",
+                label="QuantaStor HA",
+                platform="quantastor",
+                truenas_host="https://qs-vip.example.test:8153",
+                api_user="admin",
+                api_password="synthetic-password",
+                ssh_enabled=True,
+                ssh_host=None,
+                ssh_user="jbodmap",
+                ssh_password="synthetic-ssh-password",
+                ha_enabled=True,
+                ha_nodes=[
+                    {"system_id": "qs-a", "label": "Node A", "host": "qs-node-a.example.test"},
+                    {"system_id": "qs-b", "label": "Node B", "host": "qs-node-b.example.test"},
+                ],
+            )
+        )
+        self.assertEqual(qs_ha.ssh.host, "")
+        self.assertTrue(self.bootstrap(True, platform="quantastor", host="qs-node-a.example.test")["ok"])
+        self.assertEqual(write_capability(self.config, qs_ha).status, "partial")
+        self.assertTrue(self.bootstrap(True, platform="quantastor", host="qs-node-b.example.test")["ok"])
+        self.assertEqual(write_capability(self.config, qs_ha).status, "available")
+
+        # Re-saving the QuantaStor HA system with a preserved SSH password keeps ssh.host blank.
+        qs_ha_renamed, replaced = setup.save_system(
+            SystemSetupRequest(
+                system_id="qs-ha",
+                label="QuantaStor HA Renamed",
+                platform="quantastor",
+                truenas_host="https://qs-vip.example.test:8153",
+                api_user="admin",
+                api_password=PRESERVE_SECRET_SENTINEL,
+                ssh_enabled=True,
+                ssh_host=None,
+                ssh_user="jbodmap",
+                ssh_password=PRESERVE_SECRET_SENTINEL,
+                ha_enabled=True,
+                ha_nodes=[
+                    {"system_id": "qs-a", "label": "Node A", "host": "qs-node-a.example.test"},
+                    {"system_id": "qs-b", "label": "Node B", "host": "qs-node-b.example.test"},
+                ],
+                replace_existing=True,
+            )
+        )
+        self.assertTrue(replaced)
+        self.assertEqual(qs_ha_renamed.ssh.host, "")
+        self.assertEqual(qs_ha_renamed.ssh.password, "synthetic-ssh-password")
+
+        # Explicit non-VIP fallback ssh_host on QuantaStor HA is preserved.
+        qs_ha_explicit, _ = setup.save_system(
+            SystemSetupRequest(
+                system_id="qs-ha-explicit",
+                label="QuantaStor HA Explicit",
+                platform="quantastor",
+                truenas_host="https://qs-vip.example.test:8153",
+                api_user="admin",
+                api_password="synthetic-password",
+                ssh_enabled=True,
+                ssh_host="qs-node-a.example.test",
+                ssh_user="jbodmap",
+                ha_enabled=True,
+                ha_nodes=[
+                    {"system_id": "qs-a", "label": "Node A", "host": "qs-node-a.example.test"},
+                    {"system_id": "qs-b", "label": "Node B", "host": "qs-node-b.example.test"},
+                ],
+            )
+        )
+        self.assertEqual(qs_ha_explicit.ssh.host, "qs-node-a.example.test")
+
+        # Re-saving a legacy config that already stored a URL in ssh.host with a preserved
+        # SSH secret keeps the existing authority intact so label-only edits still succeed.
+        legacy_config = Path(self.root) / "legacy-url-ssh.yaml"
+        legacy_config.write_text(
+            json.dumps(
+                {
+                    "systems": [
+                        {
+                            "id": "legacy-scale",
+                            "label": "Legacy SCALE",
+                            "truenas": {"host": "https://nas.example.test", "platform": "scale"},
+                            "ssh": {
+                                "enabled": True,
+                                "host": "https://nas.example.test",
+                                "port": 22,
+                                "user": "jbodmap",
+                                "password": "synthetic-legacy-password",
+                            },
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        legacy_saved, legacy_replaced = SystemSetupService(str(legacy_config)).save_system(
+            SystemSetupRequest(
+                system_id="legacy-scale",
+                label="Legacy SCALE Renamed",
+                platform="scale",
+                truenas_host="https://nas.example.test",
+                ssh_enabled=True,
+                ssh_host="https://nas.example.test",
+                ssh_user="jbodmap",
+                ssh_password=PRESERVE_SECRET_SENTINEL,
+                replace_existing=True,
+            )
+        )
+        self.assertTrue(legacy_replaced)
+        self.assertEqual(legacy_saved.ssh.password, "synthetic-legacy-password")
+        self.assertEqual(legacy_saved.ssh.host, "https://nas.example.test")
+
+    def test_malformed_ssh_hosts_fail_closed_and_ssh_probe_resolves_normalized_host(self):
+        self.assertTrue(self.bootstrap(True, platform="scale", host="nas.example.test")["ok"])
+        malformed_hosts = (
+            "nas.example.test:bad-port",
+            "nas.example.test:2222",
+            "nas.example.test:",
+            "https://nas.example.test:bad-port",
+            "https://nas.example.test:0",
+            "https://nas.example.test:99999",
+            "https://nas.example.test:",
+            "https://nas.example.test/api",
+            "nas.example.test/path",
+            "https://nas.example.test?foo=1",
+            "https://nas.example.test#frag",
+            "user@nas.example.test",
+            "https://user:pass@nas.example.test",
+            "ftp://nas.example.test",
+            "ssh://nas.example.test:2222",
+            "nas example.test",
+            "[192.0.2.10]",
+            "fe80::1%eth0",
+            "[::1",
+        )
+        for bad_host in malformed_hosts:
+            with self.subTest(extra_host=bad_host):
+                self.assertIsNone(normalize_ssh_host(bad_host))
+                system = SystemConfig(
+                    id="malformed-extra",
+                    label="Malformed Extra",
+                    truenas=TrueNASConfig(host="https://nas.example.test", platform="scale"),
+                    ssh=SSHConfig(
+                        enabled=True,
+                        host="nas.example.test",
+                        extra_hosts=[bad_host],
+                        port=22,
+                        user="jbodmap",
+                    ),
+                )
+                self.assertEqual(write_capability(self.config, system).status, "partial")
+
+        for bad_primary in ("nas.example.test:bad-port", "https://nas.example.test/api", "user@nas.example.test"):
+            with self.subTest(primary_host=bad_primary):
+                system = SystemConfig(
+                    id="malformed-primary",
+                    label="Malformed Primary",
+                    truenas=TrueNASConfig(host="https://nas.example.test", platform="scale"),
+                    ssh=SSHConfig(
+                        enabled=True,
+                        host=bad_primary,
+                        port=22,
+                        user="jbodmap",
+                    ),
+                )
+                self.assertEqual(write_capability(self.config, system).status, "partial")
+
+        # SSHProbe resolves the same validated hostname as bootstrap_grants for clean URL/IPv6 hosts,
+        # and does not silently rewrite malformed host strings to an unrelated granted host.
+        for configured_host, expected_connect_host in (
+            ("https://NAS.Example.Test:8443", "nas.example.test"),
+            ("https://[2001:db8::1]:8443", "2001:db8::1"),
+            ("  [2001:db8::1]  ", "2001:db8::1"),
+            ("nas.example.test:bad-port", "nas.example.test:bad-port"),
+        ):
+            with self.subTest(configured_host=configured_host):
+                probe = SSHProbe(
+                    SSHConfig(
+                        enabled=True,
+                        host=configured_host,
+                        port=22,
+                        user="jbodmap",
+                        strict_host_key_checking=True,
+                        known_hosts_path=str(Path(self.root) / "known_hosts"),
+                    )
+                )
+                fake_client = Mock()
+                with patch("app.services.ssh_probe.paramiko.SSHClient", return_value=fake_client):
+                    probe._client()
+                self.assertEqual(fake_client.connect.call_args.kwargs["hostname"], expected_connect_host)
+
+    def test_label_only_admin_save_preserves_ssh_secrets_for_legacy_url_and_quantastor_ha_vip(self):
+        # 1. Legacy URL-shaped ssh.host submitted by Admin UI as bare hostname or None.
+        legacy_config = Path(self.root) / "legacy-admin-save.yaml"
+        legacy_config.write_text(
+            json.dumps(
+                {
+                    "systems": [
+                        {
+                            "id": "legacy-scale",
+                            "label": "Legacy SCALE",
+                            "truenas": {"host": "https://nas.example.test:8443", "platform": "scale"},
+                            "ssh": {
+                                "enabled": True,
+                                "host": "https://nas.example.test:8443",
+                                "port": 22,
+                                "user": "jbodmap",
+                                "password": "test-pass",
+                            },
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        setup_legacy = SystemSetupService(str(legacy_config))
+        for submitted_host, expected_saved_host in (
+            ("nas.example.test", "nas.example.test"),
+            ("https://nas.example.test:8443", "https://nas.example.test:8443"),
+            (None, "https://nas.example.test:8443"),
+        ):
+            with self.subTest(legacy_submitted_host=submitted_host):
+                # Reset legacy URL on disk before each subcase.
+                legacy_config.write_text(
+                    json.dumps(
+                        {
+                            "systems": [
+                                {
+                                    "id": "legacy-scale",
+                                    "label": "Legacy SCALE",
+                                    "truenas": {"host": "https://nas.example.test:8443", "platform": "scale"},
+                                    "ssh": {
+                                        "enabled": True,
+                                        "host": "https://nas.example.test:8443",
+                                        "port": 22,
+                                        "user": "jbodmap",
+                                        "password": "test-pass",
+                                    },
+                                }
+                            ]
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                saved, replaced = setup_legacy.save_system(
+                    SystemSetupRequest(
+                        system_id="legacy-scale",
+                        label="Legacy SCALE Renamed",
+                        platform="scale",
+                        truenas_host="https://nas.example.test:8443",
+                        ssh_enabled=True,
+                        ssh_host=submitted_host,
+                        ssh_user="jbodmap",
+                        ssh_password=PRESERVE_SECRET_SENTINEL,
+                        replace_existing=True,
+                    )
+                )
+                self.assertTrue(replaced)
+                self.assertEqual(saved.ssh.password, "test-pass")
+                self.assertEqual(saved.ssh.host, expected_saved_host)
+                self.assertEqual(normalize_ssh_host(saved.ssh.host), "nas.example.test")
+
+        # Changing host or submitting a malformed target still refuses preserved SSH secrets.
+        for bad_target in ("other.example.test", "https://nas.example.test/evil", "nas.example.test:bad-port"):
+            with self.subTest(rejected_target=bad_target), self.assertRaisesRegex(ValueError, "cannot be reused"):
+                setup_legacy.save_system(
+                    SystemSetupRequest(
+                        system_id="legacy-scale",
+                        label="Legacy SCALE Bad Target",
+                        platform="scale",
+                        truenas_host="https://nas.example.test:8443",
+                        ssh_enabled=True,
+                        ssh_host=bad_target,
+                        ssh_user="jbodmap",
+                        ssh_password=PRESERVE_SECRET_SENTINEL,
+                        replace_existing=True,
+                    )
+                )
+
+        # 2. Saved blank QuantaStor HA ssh.host when Admin UI fills the bare VIP on reload.
+        setup = SystemSetupService(self.config)
+        qs_ha, _ = setup.save_system(
+            SystemSetupRequest(
+                system_id="qs-ha-vip-admin",
+                label="QuantaStor HA",
+                platform="quantastor",
+                truenas_host="https://qs-vip.example.test:8153",
+                api_user="admin",
+                api_password="test-api-pass",
+                ssh_enabled=True,
+                ssh_host=None,
+                ssh_user="jbodmap",
+                ssh_password="test-pass",
+                ha_enabled=True,
+                ha_nodes=[
+                    {"system_id": "qs-a", "label": "Node A", "host": "qs-node-a.example.test"},
+                    {"system_id": "qs-b", "label": "Node B", "host": "qs-node-b.example.test"},
+                ],
+            )
+        )
+        self.assertEqual(qs_ha.ssh.host, "")
+        for submitted_vip in ("qs-vip.example.test", "https://qs-vip.example.test:8153", None):
+            with self.subTest(qs_submitted_vip=submitted_vip):
+                renamed, replaced = setup.save_system(
+                    SystemSetupRequest(
+                        system_id="qs-ha-vip-admin",
+                        label="QuantaStor HA Renamed",
+                        platform="quantastor",
+                        truenas_host="https://qs-vip.example.test:8153",
+                        api_user="admin",
+                        api_password=PRESERVE_SECRET_SENTINEL,
+                        ssh_enabled=True,
+                        ssh_host=submitted_vip,
+                        ssh_user="jbodmap",
+                        ssh_password=PRESERVE_SECRET_SENTINEL,
+                        ha_enabled=True,
+                        ha_nodes=[
+                            {"system_id": "qs-a", "label": "Node A", "host": "qs-node-a.example.test"},
+                            {"system_id": "qs-b", "label": "Node B", "host": "qs-node-b.example.test"},
+                        ],
+                        replace_existing=True,
+                    )
+                )
+                self.assertTrue(replaced)
+                self.assertEqual(renamed.ssh.host, "")
+                self.assertEqual(renamed.ssh.password, "test-pass")
+
+        # Explicit non-VIP host change on QuantaStor HA still refuses preserved SSH password.
+        with self.assertRaisesRegex(ValueError, "cannot be reused"):
+            setup.save_system(
+                SystemSetupRequest(
+                    system_id="qs-ha-vip-admin",
+                    label="QuantaStor HA Unapproved Fallback",
+                    platform="quantastor",
+                    truenas_host="https://qs-vip.example.test:8153",
+                    api_user="admin",
+                    api_password=PRESERVE_SECRET_SENTINEL,
+                    ssh_enabled=True,
+                    ssh_host="qs-other.example.test",
+                    ssh_user="jbodmap",
+                    ssh_password=PRESERVE_SECRET_SENTINEL,
+                    ha_enabled=True,
+                    ha_nodes=[
+                        {"system_id": "qs-a", "label": "Node A", "host": "qs-node-a.example.test"},
+                        {"system_id": "qs-b", "label": "Node B", "host": "qs-node-b.example.test"},
+                    ],
+                    replace_existing=True,
+                )
+            )
+
+        # 3. Legacy QuantaStor HA config that stored the URL VIP in ssh.host preserves secrets
+        # when Admin UI submits the bare VIP on a label-only edit.
+        legacy_qs_config = Path(self.root) / "legacy-qs-ha.yaml"
+        legacy_qs_config.write_text(
+            json.dumps(
+                {
+                    "systems": [
+                        {
+                            "id": "legacy-qs",
+                            "label": "Legacy QS HA",
+                            "truenas": {"host": "https://qs-vip.example.test:8153", "platform": "quantastor"},
+                            "ssh": {
+                                "enabled": True,
+                                "host": "https://qs-vip.example.test:8153",
+                                "ha_enabled": True,
+                                "ha_nodes": [
+                                    {"system_id": "qs-a", "label": "Node A", "host": "qs-node-a.example.test"},
+                                    {"system_id": "qs-b", "label": "Node B", "host": "qs-node-b.example.test"},
+                                ],
+                                "port": 22,
+                                "user": "jbodmap",
+                                "password": "test-pass",
+                            },
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        saved_qs, replaced_qs = SystemSetupService(str(legacy_qs_config)).save_system(
+            SystemSetupRequest(
+                system_id="legacy-qs",
+                label="Legacy QS HA Renamed",
+                platform="quantastor",
+                truenas_host="https://qs-vip.example.test:8153",
+                ssh_enabled=True,
+                ssh_host="qs-vip.example.test",
+                ssh_user="jbodmap",
+                ssh_password=PRESERVE_SECRET_SENTINEL,
+                ha_enabled=True,
+                ha_nodes=[
+                    {"system_id": "qs-a", "label": "Node A", "host": "qs-node-a.example.test"},
+                    {"system_id": "qs-b", "label": "Node B", "host": "qs-node-b.example.test"},
+                ],
+                replace_existing=True,
+            )
+        )
+        self.assertTrue(replaced_qs)
+        self.assertEqual(saved_qs.ssh.password, "test-pass")
+
+    def test_ipv6_url_defaulted_ssh_host_preserves_secret_on_subsequent_save(self):
+        bare_auth = ssh_credential_authorities(
+            platform="scale", hosts=["2001:db8::1"], port=22, username="jbodmap", strict_host_key_checking=True,
+        )
+        bracketed_auth = ssh_credential_authorities(
+            platform="scale", hosts=["[2001:db8::1]"], port=22, username="jbodmap", strict_host_key_checking=True,
+        )
+        url_auth = ssh_credential_authorities(
+            platform="scale",
+            hosts=["https://[2001:db8::1]:8443"],
+            port=22,
+            username="jbodmap",
+            strict_host_key_checking=True,
+        )
+        self.assertTrue(bare_auth)
+        self.assertTrue(same_credential_authorities(bare_auth, bracketed_auth))
+        self.assertTrue(same_credential_authorities(bare_auth, url_auth))
+
+        setup = SystemSetupService(self.config)
+        saved, _ = setup.save_system(
+            SystemSetupRequest(
+                system_id="ipv6-scale",
+                label="IPv6 SCALE",
+                platform="scale",
+                truenas_host="https://[2001:db8::1]:8443",
+                api_key="test-key",
+                ssh_enabled=True,
+                ssh_host=None,
+                ssh_user="jbodmap",
+                ssh_password="test-pass",
+            )
+        )
+        self.assertEqual(saved.ssh.host, "2001:db8::1")
+
+        for submitted_host in ("2001:db8::1", None, "[2001:db8::1]"):
+            with self.subTest(submitted_host=submitted_host):
+                renamed, replaced = setup.save_system(
+                    SystemSetupRequest(
+                        system_id="ipv6-scale",
+                        label="IPv6 SCALE Renamed",
+                        platform="scale",
+                        truenas_host="https://[2001:db8::1]:8443",
+                        api_key=PRESERVE_SECRET_SENTINEL,
+                        ssh_enabled=True,
+                        ssh_host=submitted_host,
+                        ssh_user="jbodmap",
+                        ssh_password=PRESERVE_SECRET_SENTINEL,
+                        replace_existing=True,
+                    )
+                )
+                self.assertTrue(replaced)
+                self.assertEqual(renamed.ssh.host, "2001:db8::1")
+                self.assertEqual(renamed.ssh.password, "test-pass")
+
+        with self.assertRaisesRegex(ValueError, "cannot be reused"):
+            setup.save_system(
+                SystemSetupRequest(
+                    system_id="ipv6-scale",
+                    label="IPv6 SCALE Different Host",
+                    platform="scale",
+                    truenas_host="https://[2001:db8::1]:8443",
+                    api_key=PRESERVE_SECRET_SENTINEL,
+                    ssh_enabled=True,
+                    ssh_host="2001:db8::2",
+                    ssh_user="jbodmap",
+                    ssh_password=PRESERVE_SECRET_SENTINEL,
+                    replace_existing=True,
+                )
+            )
+
+    def test_unrecognized_destination_fails_closed_on_ssh_credential_reuse(self):
+        approved = ssh_credential_authorities(
+            platform="scale",
+            hosts=["nas.example.test"],
+            port=22,
+            username="jbodmap",
+            strict_host_key_checking=True,
+        )
+        for bad_host in ("fe80::1%eth0", "nas.example.test:", "https://nas.example.test/evil"):
+            with self.subTest(bad_host=bad_host):
+                authorities = ssh_credential_authorities(
+                    platform="scale",
+                    hosts=["nas.example.test", bad_host],
+                    reject_invalid_hosts=True,
+                    port=22,
+                    username="jbodmap",
+                    strict_host_key_checking=True,
+                )
+                self.assertEqual(authorities, frozenset())
+                self.assertFalse(credential_authorities_are_approved(authorities, approved))
+                self.assertFalse(same_credential_authorities(authorities, approved))
+
+        setup = SystemSetupService(self.config)
+        setup.save_system(
+            SystemSetupRequest(
+                system_id="scoped-check",
+                label="Scoped Check",
+                platform="scale",
+                truenas_host="https://nas.example.test",
+                api_key="test-key",
+                ssh_enabled=True,
+                ssh_host="nas.example.test",
+                ssh_user="jbodmap",
+                ssh_password="test-pass",
+            )
+        )
+        for bad_host in ("fe80::1%eth0", "nas.example.test:"):
+            with self.subTest(save_bad_host=bad_host), self.assertRaisesRegex(ValueError, "cannot be reused"):
+                setup.save_system(
+                    SystemSetupRequest(
+                        system_id="scoped-check",
+                        label="Scoped Check",
+                        platform="scale",
+                        truenas_host="https://nas.example.test",
+                        api_key=PRESERVE_SECRET_SENTINEL,
+                        ssh_enabled=True,
+                        ssh_host=bad_host if bad_host.endswith(":") else "nas.example.test",
+                        ha_enabled=not bad_host.endswith(":"),
+                        ha_nodes=(
+                            []
+                            if bad_host.endswith(":")
+                            else [{"system_id": "scoped-node", "label": "Scoped", "host": bad_host}]
+                        ),
+                        ssh_user="jbodmap",
+                        ssh_password=PRESERVE_SECRET_SENTINEL,
+                        replace_existing=True,
+                    )
+                )
+
+    def test_ssh_probe_preserves_mixed_case_bare_hostname_for_host_key_pins(self):
+        captured: list[str] = []
+
+        class _FakeClient:
+            def load_host_keys(self, _path):
+                return None
+
+            def set_missing_host_key_policy(self, _policy):
+                return None
+
+            def connect(self, **kwargs):
+                captured.append(kwargs["hostname"])
+
+            def close(self):
+                return None
+
+        with patch("app.services.ssh_probe.paramiko.SSHClient", return_value=_FakeClient()):
+            probe = SSHProbe(SSHConfig(enabled=True, host="Nas.Example.Test", port=22, user="jbodmap", password="pw"))
+            probe._client()
+        self.assertEqual(captured, ["Nas.Example.Test"])
+
+    def test_quantastor_ha_without_node_hosts_allows_label_only_save_and_rejects_changes(self):
+        setup = SystemSetupService(self.config)
+        saved, _ = setup.save_system(
+            SystemSetupRequest(
+                system_id="qs-empty-ha",
+                label="QS HA Initial",
+                platform="quantastor",
+                truenas_host="https://qs-vip.example.test:8153",
+                ssh_enabled=True,
+                ssh_host=None,
+                ssh_user="jbodmap",
+                ssh_password="test-pass",
+                ha_enabled=True,
+                ha_nodes=[],
+            )
+        )
+        self.assertEqual(saved.ssh.host, "")
+
+        renamed, replaced = setup.save_system(
+            SystemSetupRequest(
+                system_id="qs-empty-ha",
+                label="QS HA Renamed",
+                platform="quantastor",
+                truenas_host="https://qs-vip.example.test:8153",
+                ssh_enabled=True,
+                ssh_host=None,
+                ssh_user="jbodmap",
+                ssh_password=PRESERVE_SECRET_SENTINEL,
+                ha_enabled=True,
+                ha_nodes=[],
+                replace_existing=True,
+            )
+        )
+        self.assertTrue(replaced)
+        self.assertEqual(renamed.ssh.host, "")
+        self.assertEqual(renamed.ssh.password, "test-pass")
+
+        with self.assertRaisesRegex(ValueError, "cannot be reused"):
+            setup.save_system(
+                SystemSetupRequest(
+                    system_id="qs-empty-ha",
+                    label="QS HA Renamed",
+                    platform="quantastor",
+                    truenas_host="https://qs-vip.example.test:8153",
+                    ssh_enabled=True,
+                    ssh_host=None,
+                    ssh_user="otheruser",
+                    ssh_password=PRESERVE_SECRET_SENTINEL,
+                    ha_enabled=True,
+                    ha_nodes=[],
+                    replace_existing=True,
+                )
+            )
+
+        with self.assertRaisesRegex(ValueError, "cannot be reused"):
+            setup.save_system(
+                SystemSetupRequest(
+                    system_id="qs-empty-ha",
+                    label="QS HA With Node",
+                    platform="quantastor",
+                    truenas_host="https://qs-vip.example.test:8153",
+                    ssh_enabled=True,
+                    ssh_host=None,
+                    ssh_user="jbodmap",
+                    ssh_password=PRESERVE_SECRET_SENTINEL,
+                    ha_enabled=True,
+                    ha_nodes=[{"system_id": "qs-a", "label": "Node A", "host": "qs-node-a.example.test"}],
+                    replace_existing=True,
+                )
+            )

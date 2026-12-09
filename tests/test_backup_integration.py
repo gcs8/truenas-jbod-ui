@@ -3569,6 +3569,155 @@ class AdminProxyTests(unittest.TestCase):
         self.assertEqual(good.status, 200)
         self.assertEqual(good.payload, {"filename": "full.archive", "sha256": digest})
 
+    def test_download_to_preflight_running_limit_local_oserror_and_http_exceptions(self) -> None:
+        import errno
+        import http.client
+        import io
+        from unittest.mock import Mock
+
+        from admin_service.services import backup_scheduler_client as client_module
+
+        archive = b"catalog-stream-" * 64
+        digest = hashlib.sha256(archive).hexdigest()
+
+        class FakeSocket:
+            def __init__(self, raw: bytes) -> None:
+                self.raw = raw
+
+            def makefile(self, *_args, **_kwargs):
+                return io.BytesIO(self.raw)
+
+        class FakeConnection:
+            def __init__(self, raw: bytes) -> None:
+                self.raw = raw
+                self.closed = False
+
+            def request(self, *_args, **_kwargs) -> None:
+                return None
+
+            def getresponse(self):
+                response = http.client.HTTPResponse(FakeSocket(self.raw))
+                response.begin()
+                return response
+
+            def close(self) -> None:
+                self.closed = True
+
+        def raw_response(body: bytes, *, length: str | None, sha256: str = digest) -> bytes:
+            lines = [
+                "HTTP/1.0 200 OK",
+                'Content-Disposition: attachment; filename="full.archive"',
+                f"X-Backup-Sha256: {sha256}",
+            ]
+            if length is not None:
+                lines.append(f"Content-Length: {length}")
+            return ("\r\n".join(lines) + "\r\n\r\n").encode("ascii") + body
+
+        client = client_module.BackupSchedulerClient("/nonexistent/scheduler.sock")
+
+        # Preflight receives parsed Content-Length before any byte is written.
+        seen_lengths: list[int | None] = []
+        sink = io.BytesIO()
+        conn = FakeConnection(raw_response(archive, length=str(len(archive))))
+        with patch.object(client, "_connection", return_value=conn):
+            def abort_preflight(content_length: int | None) -> None:
+                seen_lengths.append(content_length)
+                raise ValueError("preflight refused")
+
+            with self.assertRaisesRegex(ValueError, "preflight refused"):
+                client.download_to("abc123", sink, preflight=abort_preflight)
+        self.assertEqual(seen_lengths, [len(archive)])
+        self.assertEqual(sink.getvalue(), b"")
+        self.assertTrue(conn.closed)
+
+        # Missing Content-Length still enforces max_bytes while streaming.
+        sink = io.BytesIO()
+        conn = FakeConnection(raw_response(archive, length=None))
+        with patch.object(client, "_connection", return_value=conn):
+            too_big = client.download_to("abc123", sink, max_bytes=len(archive) - 1)
+        self.assertEqual(too_big.status, 413)
+        self.assertLessEqual(len(sink.getvalue()), len(archive) - 1)
+        self.assertTrue(conn.closed)
+
+        # Invalid and oversized decimal Content-Length values are rejected upfront without writing bytes.
+        for bad_raw in ("-5", "9" * 5000):
+            with self.subTest(bad_length=bad_raw[:16]):
+                sink = io.BytesIO()
+                conn = FakeConnection(raw_response(archive, length=bad_raw))
+                with patch.object(client, "_connection", return_value=conn):
+                    bad_length = client.download_to("abc123", sink)
+                self.assertEqual(bad_length.status, 502)
+                self.assertIn("invalid Content-Length", bad_length.payload["detail"])
+                self.assertEqual(sink.getvalue(), b"")
+                self.assertTrue(conn.closed)
+
+        # before_write runs before each chunk write and aborts cleanly when it raises.
+        seen_chunks: list[tuple[int, int]] = []
+        sink = io.BytesIO()
+        conn = FakeConnection(raw_response(archive, length=None))
+        with patch.object(client_module, "CHUNK_SIZE", 64), patch.object(client, "_connection", return_value=conn):
+            def stop_on_second(total: int, chunk_size: int) -> None:
+                seen_chunks.append((total, chunk_size))
+                if len(seen_chunks) == 2:
+                    raise RuntimeError("mid-stream space guard")
+
+            with self.assertRaisesRegex(RuntimeError, "mid-stream space guard"):
+                client.download_to("abc123", sink, before_write=stop_on_second)
+        self.assertEqual(seen_chunks, [(64, 64), (128, 64)])
+        self.assertEqual(len(sink.getvalue()), 64)
+        self.assertTrue(conn.closed)
+
+        # Local ENOSPC during destination.write() must NOT be wrapped as SchedulerUnavailableError.
+        class FullSink:
+            def write(self, _chunk: bytes) -> int:
+                raise OSError(errno.ENOSPC, "No space left on device")
+
+        conn = FakeConnection(raw_response(archive, length=str(len(archive))))
+        with patch.object(client, "_connection", return_value=conn):
+            with self.assertRaises(OSError) as raised:
+                client.download_to("abc123", FullSink())
+        self.assertEqual(raised.exception.errno, errno.ENOSPC)
+        self.assertNotIsInstance(raised.exception, client_module.SchedulerUnavailableError)
+        self.assertTrue(conn.closed)
+
+        # http.client.HTTPException on scheduler HTTP reads maps to SchedulerUnavailableError
+        # in both download_to() and stream().
+        for method_name in ("download_to", "stream"):
+            with self.subTest(method=method_name, phase="getresponse"):
+                mock_conn = Mock()
+                mock_conn.getresponse.side_effect = http.client.RemoteDisconnected("closed")
+                with patch.object(client, "_connection", return_value=mock_conn):
+                    with self.assertRaises(client_module.SchedulerUnavailableError):
+                        if method_name == "download_to":
+                            client.download_to("abc123", io.BytesIO())
+                        else:
+                            client.stream("abc123")
+                mock_conn.close.assert_called_once_with()
+
+            with self.subTest(method=method_name, phase="error-body"):
+                mock_conn = Mock()
+                mock_resp = Mock(status=502)
+                mock_resp.read.side_effect = http.client.IncompleteRead(b"{")
+                mock_conn.getresponse.return_value = mock_resp
+                with patch.object(client, "_connection", return_value=mock_conn):
+                    with self.assertRaises(client_module.SchedulerUnavailableError):
+                        if method_name == "download_to":
+                            client.download_to("abc123", io.BytesIO())
+                        else:
+                            client.stream("abc123")
+                mock_conn.close.assert_called_once_with()
+
+        # Streaming body HTTPException in download_to() maps to SchedulerUnavailableError.
+        mock_conn = Mock()
+        mock_resp = Mock(status=200)
+        mock_resp.getheader.side_effect = lambda name: str(len(archive)) if name == "Content-Length" else None
+        mock_resp.read.side_effect = http.client.IncompleteRead(b"part", 10)
+        mock_conn.getresponse.return_value = mock_resp
+        with patch.object(client, "_connection", return_value=mock_conn):
+            with self.assertRaises(client_module.SchedulerUnavailableError):
+                client.download_to("abc123", io.BytesIO())
+        mock_conn.close.assert_called_once_with()
+
     def test_stream_reports_a_premature_eof(self) -> None:
         import http.client
         import io
@@ -3919,6 +4068,68 @@ class PolicyEditorTests(unittest.TestCase):
             [target["private_key_file"] for target in stored["targets"]],
             ["/run/backup-secrets/archive_sftp_key"] * 2,
         )
+
+    def test_toggling_smb_encrypt_requires_reselecting_secret_file(self) -> None:
+        document = yaml.safe_load(self.config.read_text())
+        document["backups"]["targets"] = [{
+            "target_id": "smb-nas", "provider": "smb", "hostname": "smb.example.test",
+            "username": "backup", "share": "backups", "root": "jbod", "smb_encrypt": True,
+            "password_file": "/run/backup-secrets/archive_smb_password",
+        }]
+        self.config.write_text(yaml.safe_dump(document, sort_keys=False))
+        view = self.view()
+        before = self.config.read_bytes()
+        toggled_off = dict(view["targets"][0]["values"], smb_encrypt=False)
+        with self.assertRaisesRegex(self.editor.PolicyEditError, "choose its password_file again"):
+            self.save(self._target_payload(view, toggled_off, original="smb-nas"))
+        with self.assertRaisesRegex(self.editor.PolicyEditError, "new secret file"):
+            self.save(self._target_payload(
+                view, toggled_off, {"password_file": "/run/backup-secrets/archive_smb_password"}, original="smb-nas",
+            ))
+        self.assertEqual(self.config.read_bytes(), before)
+
+        self.save(self._target_payload(
+            view, toggled_off, {"password_file": "/run/backup-secrets/archive_smb_password_plain"}, original="smb-nas",
+        ))
+        view = self.view()
+        before = self.config.read_bytes()
+        toggled_on = dict(view["targets"][0]["values"], smb_encrypt=True)
+        with self.assertRaisesRegex(self.editor.PolicyEditError, "choose its password_file again"):
+            self.save(self._target_payload(view, toggled_on, original="smb-nas"))
+        self.assertEqual(self.config.read_bytes(), before)
+
+    def test_inherited_secret_cannot_be_shared_across_two_targets_in_one_save(self) -> None:
+        view = self.view()
+        before = self.config.read_bytes()
+        base_values = dict(view["targets"][0]["values"])
+        second_values = dict(base_values, target_id="office-nas-copy")
+        cases = (
+            (
+                {"values": base_values, "original_target_id": "office-nas", "secrets": {}},
+                {"values": second_values, "original_target_id": "office-nas", "secrets": {}},
+            ),
+            (
+                {"values": base_values, "original_target_id": "office-nas", "secrets": {}},
+                {
+                    "values": second_values,
+                    "original_target_id": "office-nas",
+                    "secrets": {"private_key_file": "/run/backup-secrets/archive_sftp_key"},
+                },
+            ),
+            (
+                {
+                    "values": base_values,
+                    "original_target_id": "office-nas",
+                    "secrets": {"private_key_file": "/run/backup-secrets/archive_sftp_key"},
+                },
+                {"values": second_values, "original_target_id": "office-nas", "secrets": {}},
+            ),
+        )
+        for index, pair in enumerate(cases):
+            with self.subTest(case=index):
+                with self.assertRaisesRegex(self.editor.PolicyEditError, "already used by another backup secret"):
+                    self.save({"revision": view["revision"], "targets": list(pair)})
+                self.assertEqual(self.config.read_bytes(), before)
 
     def _rewrite_target(self, **changes: Any) -> None:
         document = yaml.safe_load(self.config.read_text())

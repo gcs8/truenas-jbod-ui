@@ -266,12 +266,18 @@ def _skip_rate_characters(line: str, index: int) -> int:
     return index
 
 
+_MPR_PHY_UNKNOWN_RATES = ("???", "Unk")
+
+
 def _mpr_phy_rate_end(line: str, index: int) -> int | None:
-    """End of a `[\\d.]+` or `???` field at `index` that whitespace follows."""
+    """End of a `[\\d.]+`, `???`, or `Unk` field at `index` that whitespace follows."""
 
     end = _skip_rate_characters(line, index)
-    if end == index and line.startswith("???", index):
-        end = index + 3
+    if end == index:
+        for token in _MPR_PHY_UNKNOWN_RATES:
+            if line.startswith(token, index):
+                end = index + len(token)
+                break
     return end if index < end < len(line) and line[end].isspace() else None
 
 
@@ -297,7 +303,7 @@ def _match_mpr_expander_phy_line(line: str) -> dict[str, str | None] | None:
     """Read one `mprutil show expanders` PHY row with work linear in the line.
 
     Same result as the pattern
-    `^\\s*(\\d+)\\s+(?:(\\d+)\\s+([0-9a-fA-F]{4})\\s+([\\d.]+)|)\\s*([\\d.]+|\\?\\?\\?)\\s+([\\d.]+|\\?\\?\\?)\\s+(.+?)\\s*$`
+    `^\\s*(\\d+)\\s+(?:(\\d+)\\s+([0-9a-fA-F]{4})\\s+([\\d.]+|\\?\\?\\?|Unk)\\s+)?([\\d.]+|\\?\\?\\?|Unk)\\s+([\\d.]+|\\?\\?\\?|Unk)\\s+(.+?)\\s*$`
     with the device stripped (#1216). That pattern retried overlapping
     whitespace and digit runs from every position. Each field here is scanned
     once: the full row (PHY, remote PHY, handle, speed, min, max, device) is
@@ -323,34 +329,28 @@ def _match_mpr_expander_phy_line(line: str) -> dict[str, str | None] | None:
     handle_start = _skip_whitespace(line, remote_end)
     handle_end = handle_start + 4
     speed_start = _skip_whitespace(line, handle_end)
-    speed_end = _skip_rate_characters(line, speed_start)
+    speed_end = _mpr_phy_rate_end(line, speed_start)
     if (
         remote_end > fields_start
         and "." not in line[fields_start:remote_end]
         and handle_start > remote_end
         and handle_end < len(line)
+        and line[handle_end].isspace()
         and not line[handle_start:handle_end].strip(_HEX_DIGITS)
         and len(line[handle_start:handle_end]) == 4
-        and speed_start > handle_end
-        and speed_end > speed_start
     ):
-        rates_start = _skip_whitespace(line, speed_end)
-        full = _mpr_phy_min_max_and_device(line, rates_start)
-        speed = line[speed_start:speed_end]
-        if full is None and speed_end - speed_start >= 2 and rates_start > speed_end:
-            # The pattern's backtracking: the last speed character becomes min.
-            rest = _mpr_phy_max_and_device(line, rates_start)
-            if rest is not None:
-                full = (speed[-1], *rest)
-                speed = speed[:-1]
-        if full is not None:
-            row.update(
-                remote_phy=line[fields_start:remote_end],
-                dev_handle=line[handle_start:handle_end],
-                speed=speed,
-            )
-            row["min"], row["max"], row["device"] = full
-            return row
+        if speed_end is None:
+            return None
+        full = _mpr_phy_min_max_and_device(line, _skip_whitespace(line, speed_end))
+        if full is None:
+            return None
+        row.update(
+            remote_phy=line[fields_start:remote_end],
+            dev_handle=line[handle_start:handle_end],
+            speed=line[speed_start:speed_end],
+        )
+        row["min"], row["max"], row["device"] = full
+        return row
 
     short = _mpr_phy_min_max_and_device(line, fields_start)
     if short is None:
