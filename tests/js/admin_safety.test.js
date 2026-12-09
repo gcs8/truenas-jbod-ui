@@ -458,18 +458,31 @@ test("timing drafts and existing input survive failed save and refresh", async (
   fail = false; await api.saveRuntimeBehaviorSettings(); assert.deepEqual(sent[0], sent[1]); assert.equal(state.runtimeBehavior.fields[0].value, 99);
 });
 test("duplicate restore calls share one file read and pending operation", async () => {
-  let reads = 0, reject;
+  let arrayBufferCalls = 0, reject;
+  const requests = [];
+  const file = {name: "synthetic.zip", arrayBuffer() {arrayBufferCalls++; throw new Error("arrayBuffer() must not be called");}};
   const bindings = controls();
-  Object.assign(bindings, {readSelectedImportFile: () => ({name: "synthetic.zip", arrayBuffer() {reads++; return new Promise((_resolve, fail) => {reject = fail;});}}), readOptionalSecretValue: () => null, setBanner() {}});
-  const names = ["importBackup", "syncBackupControls", "describeBackupRestoreFailure"];
+  Object.assign(bindings, {
+    readSelectedImportFile: () => file,
+    readOptionalSecretValue: () => null,
+    setBanner() {},
+    readJsonResponse: async () => null,
+    BACKUP_TRANSFER_TIMEOUT_MS: 1800000,
+    fetch: (url, options) => {requests.push({url, options}); return new Promise((_resolve, fail) => {reject = fail;});},
+  });
+  const names = ["importBackup", "syncBackupControls", "describeBackupRestoreFailure", "fetchWithTimeout", "requestTimeoutError"];
   if (source.includes("function runImportBackup(")) names.push("runImportBackup", "runBackupOperation");
   const api = load(names, bindings);
   const first = api.importBackup(), second = api.importBackup();
   await Promise.resolve();
-  assert.equal(reads, 1); assert.equal(first, second);
+  assert.equal(first, second);
+  assert.equal(arrayBufferCalls, 0);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, "/api/admin/backup/inspect");
+  assert.equal(requests[0].options.body, file);
   api.syncBackupControls(); assert.equal(bindings.elements.backupImportButton.disabled, true);
-  reject(new Error("synthetic read failure")); await first;
-  assert.equal(bindings.elements.backupImportButton.disabled, false);
+  reject(new Error("synthetic inspect failure")); await first;
+  api.syncBackupControls(); assert.equal(bindings.elements.backupImportButton.disabled, false);
 });
 test("busy backup and debug exports coalesce and stay disabled through control sync", async () => {
   for (const operation of ["exportBackup", "exportDebugBundle"]) {

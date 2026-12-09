@@ -15,7 +15,7 @@ import os
 import socket
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -171,29 +171,84 @@ class BackupSchedulerClient:
             raise SchedulerNoAnswerError("The backup scheduler returned an unreadable answer.") from exc
         return SchedulerResponse(status=response.status, payload=payload)
 
-    def download_to(self, artifact_id: str, destination: BinaryIO) -> SchedulerResponse:
+    def download_to(
+        self,
+        artifact_id: str,
+        destination: BinaryIO,
+        *,
+        preflight: Callable[[int | None], None] | None = None,
+        before_write: Callable[[int, int], None] | None = None,
+        max_bytes: int | None = None,
+    ) -> SchedulerResponse:
         """Copy an archive into ``destination``; on HTTP errors return the JSON detail instead."""
 
         connection = self._connection(DOWNLOAD_TIMEOUT_SECONDS)
         try:
-            connection.request("GET", f"/internal/backups/{artifact_id}/download")
-            response = connection.getresponse()
+            try:
+                connection.request("GET", f"/internal/backups/{artifact_id}/download")
+                response = connection.getresponse()
+            except (OSError, http.client.HTTPException) as exc:
+                raise SchedulerUnavailableError("The backup scheduler service did not answer.") from exc
             if response.status != 200:
-                raw = response.read(MAX_JSON_BYTES)
+                try:
+                    raw = response.read(MAX_JSON_BYTES)
+                except (OSError, http.client.HTTPException) as exc:
+                    raise SchedulerUnavailableError("The backup scheduler service did not answer.") from exc
                 try:
                     payload = json.loads(raw or b"{}")
                 except ValueError:
                     payload = {"detail": "The backup could not be read."}
                 return SchedulerResponse(status=response.status, payload=payload)
+            raw_length = response.getheader("Content-Length")
+            expected_length: int | None = None
+            if raw_length is not None:
+                stripped_length = raw_length.strip()
+                if stripped_length.isascii() and stripped_length.isdecimal():
+                    try:
+                        expected_length = int(stripped_length)
+                    except ValueError:
+                        expected_length = None
+                if expected_length is None:
+                    return SchedulerResponse(
+                        status=502,
+                        payload={"detail": "The backup scheduler returned an invalid Content-Length."},
+                    )
+            if preflight is not None:
+                preflight(expected_length)
+            if max_bytes is not None and expected_length is not None and expected_length > max_bytes:
+                return SchedulerResponse(
+                    status=413,
+                    payload={"detail": f"Backup exceeds the configured BACKUP_MAX_BYTES of {max_bytes}."},
+                )
             digest = hashlib.sha256()
             received = 0
-            while chunk := response.read(CHUNK_SIZE):
+            while True:
+                try:
+                    chunk = response.read(CHUNK_SIZE)
+                except (OSError, http.client.HTTPException) as exc:
+                    raise SchedulerUnavailableError("The backup scheduler service did not answer.") from exc
+                if not chunk:
+                    break
+                next_received = received + len(chunk)
+                if max_bytes is not None and next_received > max_bytes:
+                    return SchedulerResponse(
+                        status=413,
+                        payload={"detail": f"Backup exceeds the configured BACKUP_MAX_BYTES of {max_bytes}."},
+                    )
+                if expected_length is not None and next_received > expected_length:
+                    return SchedulerResponse(
+                        status=502,
+                        payload={"detail": "The downloaded backup did not match its recorded checksum."},
+                    )
+                if before_write is not None:
+                    before_write(next_received, len(chunk))
+                # Keep local destination writes outside the scheduler transport
+                # handler so local ENOSPC/I/O failures stay local errors.
                 destination.write(chunk)
                 digest.update(chunk)
-                received += len(chunk)
-            expected_length = response.getheader("Content-Length")
+                received = next_received
             expected_sha256 = response.getheader("X-Backup-Sha256")
-            if (expected_length is not None and expected_length.strip() != str(received)) or (
+            if (expected_length is not None and expected_length != received) or (
                 expected_sha256 and expected_sha256.strip().lower() != digest.hexdigest()
             ):
                 return SchedulerResponse(
@@ -207,8 +262,6 @@ class BackupSchedulerClient:
                     "sha256": response.getheader("X-Backup-Sha256"),
                 },
             )
-        except OSError as exc:
-            raise SchedulerUnavailableError("The backup scheduler service did not answer.") from exc
         finally:
             connection.close()
 
@@ -219,16 +272,22 @@ class BackupSchedulerClient:
         try:
             connection.request("GET", f"/internal/backups/{artifact_id}/download")
             response = connection.getresponse()
-        except OSError as exc:
+        except (OSError, http.client.HTTPException) as exc:
             connection.close()
             raise SchedulerUnavailableError("The backup scheduler service did not answer.") from exc
         if response.status != 200:
             try:
-                payload = json.loads(response.read(MAX_JSON_BYTES) or b"{}")
-            except ValueError:
-                payload = {"detail": "The backup could not be read."}
-            connection.close()
-            return SchedulerResponse(status=response.status, payload=payload), None
+                try:
+                    raw = response.read(MAX_JSON_BYTES)
+                except (OSError, http.client.HTTPException) as exc:
+                    raise SchedulerUnavailableError("The backup scheduler service did not answer.") from exc
+                try:
+                    payload = json.loads(raw or b"{}")
+                except ValueError:
+                    payload = {"detail": "The backup could not be read."}
+                return SchedulerResponse(status=response.status, payload=payload), None
+            finally:
+                connection.close()
 
         def chunks() -> Iterator[bytes]:
             try:
