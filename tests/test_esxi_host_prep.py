@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+from pydantic import ValidationError
 from admin_service.services.esxi_host_prep import ESXiHostPrepService
 from app.models.domain import ESXiHostPrepInstallRequest
 from app.services.ssh_probe import SSHCommandResult
@@ -1324,6 +1325,183 @@ class StorCLIVerificationEvidenceTests(unittest.TestCase):
                     upload_token=staged['token']))
             self.assertFalse(result['ok'])
             self.assertIn('install command failed', result['detail'])
+
+
+class ESXiHostPrepConfinementTests(unittest.TestCase):
+    VALID_TOKEN = "a" * 32
+
+    def test_upload_token_enforces_hex_format_in_install_request_and_lookup(self) -> None:
+        valid = ESXiHostPrepInstallRequest(
+            host="192.0.2.10",
+            user="root",
+            password="synthetic",
+            upload_token=self.VALID_TOKEN,
+        )
+        self.assertEqual(valid.upload_token, self.VALID_TOKEN)
+
+        invalid_tokens = (
+            "",
+            " ",
+            "short",
+            "a" * 31,
+            "a" * 33,
+            "A" * 32,
+            "g" * 32,
+            f" {self.VALID_TOKEN}",
+            f"{self.VALID_TOKEN} ",
+            f"{self.VALID_TOKEN}\n",
+            "../outside",
+            "/tmp/outside",
+            "a" * 16 + "/" + "a" * 15,
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            staging_root = Path(temp_dir) / "staging"
+            service = ESXiHostPrepService(str(staging_root), probe_factory=FakeProbe)
+            outside_dir = Path(temp_dir) / "outside"
+            outside_dir.mkdir()
+            (outside_dir / "vendor.vib").write_bytes(b"outside")
+            (outside_dir / "meta.json").write_text(
+                json.dumps(
+                    {
+                        "token": "outside",
+                        "filename": "vendor.vib",
+                        "extension": ".vib",
+                        "install_mode": "vib",
+                        "size_bytes": 7,
+                        "created_at": datetime(2030, 1, 2, tzinfo=timezone.utc).isoformat(),
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            for invalid_token in invalid_tokens:
+                with self.subTest(invalid_token=invalid_token):
+                    with self.assertRaises(ValidationError):
+                        ESXiHostPrepInstallRequest(
+                            host="192.0.2.10",
+                            user="root",
+                            password="synthetic",
+                            upload_token=invalid_token,
+                        )
+                    with self.assertRaises(ValueError):
+                        service.get_staged_package(invalid_token)
+
+    def test_load_package_enforces_staging_root_confinement(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as temp_dir,
+            tempfile.TemporaryDirectory() as external_dir,
+        ):
+            service = ESXiHostPrepService(temp_dir, probe_factory=FakeProbe)
+            staged = service.stage_package("direct.vib", b"payload")
+            external_service = ESXiHostPrepService(external_dir, probe_factory=FakeProbe)
+            external_pkg = external_service.stage_package("vendor.vib", b"outside")
+            external_pkg_dir = Path(str(external_pkg["staged_path"])).parent
+
+            # A valid package directory outside staging_root is rejected.
+            self.assertIsNone(service._load_package(external_pkg_dir))
+
+            # A nested directory inside staging_root is rejected.
+            nested_parent = Path(temp_dir) / "nested"
+            nested_dir = nested_parent / self.VALID_TOKEN
+            nested_dir.mkdir(parents=True)
+            (nested_dir / "vendor.vib").write_bytes(b"nested")
+            (nested_dir / "meta.json").write_text(
+                json.dumps(
+                    {
+                        "token": self.VALID_TOKEN,
+                        "filename": "vendor.vib",
+                        "extension": ".vib",
+                        "install_mode": "vib",
+                        "size_bytes": 6,
+                        "created_at": datetime(2030, 1, 2, tzinfo=timezone.utc).isoformat(),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertIsNone(service._load_package(nested_dir))
+
+            # A dot-dot path back into staging_root is rejected.
+            dotdot_path = Path(temp_dir) / "nested" / ".." / str(staged["token"])
+            self.assertIsNone(service._load_package(dotdot_path))
+
+    def test_load_package_rejects_unsanitized_or_escaping_metadata_filename(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            service = ESXiHostPrepService(temp_dir, probe_factory=FakeProbe)
+            staged = service.stage_package("vendor.vib", b"payload")
+            outside_file = Path(temp_dir) / "outside.vib"
+            outside_file.write_bytes(b"outside")
+
+            package_dir = Path(str(staged["staged_path"])).parent
+            meta_path = package_dir / "meta.json"
+            base_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+
+            for bad_filename in (
+                "../outside.vib",
+                str(outside_file),
+                "sub/vendor.vib",
+                "bad name.vib",
+                ".hidden.vib",
+                "meta.json",
+            ):
+                with self.subTest(bad_filename=bad_filename):
+                    mutated = {**base_meta, "filename": bad_filename}
+                    meta_path.write_text(json.dumps(mutated), encoding="utf-8")
+                    self.assertIsNone(service._load_package(package_dir))
+                    with self.assertRaises(ValueError):
+                        service.get_staged_package(str(staged["token"]))
+
+            # Mismatched token inside meta.json is also rejected.
+            mismatched = {**base_meta, "token": "f" * 32}
+            meta_path.write_text(json.dumps(mismatched), encoding="utf-8")
+            self.assertIsNone(service._load_package(package_dir))
+
+    def test_load_package_rejects_symlinked_staging_entries(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as temp_dir,
+            tempfile.TemporaryDirectory() as external_dir,
+        ):
+            external_service = ESXiHostPrepService(external_dir, probe_factory=FakeProbe)
+            external_pkg = external_service.stage_package("vendor.vib", b"outside")
+            external_pkg_dir = Path(str(external_pkg["staged_path"])).parent
+
+            # Symlinked staging_root is rejected.
+            root_link = Path(temp_dir) / "linked-root"
+            root_link.symlink_to(external_dir, target_is_directory=True)
+            linked_root_service = ESXiHostPrepService(str(root_link), probe_factory=FakeProbe)
+            self.assertIsNone(linked_root_service._load_package(root_link / external_pkg_dir.name))
+            self.assertEqual(linked_root_service.list_staged_packages(), [])
+
+            # Symlinked package_dir inside a real staging_root is rejected.
+            real_root = Path(temp_dir) / "real-root"
+            service = ESXiHostPrepService(str(real_root), probe_factory=FakeProbe)
+            pkg_link = real_root / external_pkg_dir.name
+            pkg_link.symlink_to(external_pkg_dir, target_is_directory=True)
+            self.assertIsNone(service._load_package(pkg_link))
+            with self.assertRaises(ValueError):
+                service.get_staged_package(external_pkg_dir.name)
+            pkg_link.unlink()
+
+            # Symlinked meta.json is rejected.
+            staged_meta = service.stage_package("meta-test.vib", b"payload")
+            meta_pkg_dir = Path(str(staged_meta["staged_path"])).parent
+            meta_path = meta_pkg_dir / "meta.json"
+            ext_meta = Path(external_dir) / "external-meta.json"
+            ext_meta.write_bytes(meta_path.read_bytes())
+            meta_path.unlink()
+            meta_path.symlink_to(ext_meta)
+            self.assertIsNone(service._load_package(meta_pkg_dir))
+            meta_path.unlink()
+            meta_path.write_bytes(ext_meta.read_bytes())
+
+            # Symlinked package file is rejected.
+            pkg_file = Path(str(staged_meta["staged_path"]))
+            ext_pkg = Path(external_dir) / "external-pkg.vib"
+            ext_pkg.write_bytes(pkg_file.read_bytes())
+            pkg_file.unlink()
+            pkg_file.symlink_to(ext_pkg)
+            self.assertIsNone(service._load_package(meta_pkg_dir))
+            with self.assertRaises(ValueError):
+                service.get_staged_package(str(staged_meta["token"]))
 
 
 if __name__ == "__main__":

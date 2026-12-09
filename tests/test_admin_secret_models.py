@@ -32,7 +32,7 @@ class AdminSecretFlowModelTests(unittest.TestCase):
             host="192.0.2.25",
             user="root",
             password="sentinel",
-            upload_token="package-token",
+            upload_token="a" * 32,
         )
 
         self.assertEqual(getattr(discovery, "system_id", None), "saved-quantastor")
