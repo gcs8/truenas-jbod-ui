@@ -623,3 +623,63 @@ test("Sol 4: the index groups repeated findings with counts, examples and filter
   assert.match(html, /id="filter-known"/);
   assert.ok((html.match(/axe-label-content-name-mismatch/g) || []).length < 20, "per-instance lists are not repeated 300 times");
 });
+
+test("#1702 read-heavy windows enforce system_id and enclosure_id scope binding", () => {
+  const g = manifestGuard();
+  const bind = { system_id: "sys-a", enclosure_id: "enc-1" };
+  g.openReads("main.export.download", [{ method: "POST", path: "/api/export/enclosure-snapshot", max: 4 }], { bind, classes: ["read-heavy"] });
+  const sendExport = (query) => g.admit({
+    method: "POST",
+    url: `${ORIGIN}/api/export/enclosure-snapshot${query ? `?${query}` : ""}`,
+    body: JSON.stringify({ packaging: "html" }),
+  });
+  assert.match(sendExport("system_id=sys-b&enclosure_id=enc-1").reason, /read-heavy request outside the bound system_id/);
+  assert.match(sendExport("system_id=sys-a&enclosure_id=enc-2").reason, /read-heavy request outside the bound enclosure_id/);
+  assert.match(sendExport("enclosure_id=enc-1").reason, /bound system_id \(missing\)/);
+  assert.match(sendExport("system_id=sys-a").reason, /bound enclosure_id \(missing\)/);
+  assert.match(sendExport("system_id=sys-a&system_id=sys-b&enclosure_id=enc-1").reason, /bound system_id/);
+  assert.equal(sendExport("system_id=sys-a&enclosure_id=enc-1").allowed, true);
+  g.closeWrites();
+
+  // A target with enclosure_id: null refuses any enclosure_id on read-heavy too.
+  g.openReads("main.export.download", [{ method: "POST", path: "/api/export/enclosure-snapshot", max: 2 }], { bind: { system_id: "sys-a", enclosure_id: null }, classes: ["read-heavy"] });
+  assert.match(sendExport("system_id=sys-a&enclosure_id=enc-1").reason, /bound enclosure_id \(target has none\)/);
+  assert.equal(sendExport("system_id=sys-a").allowed, true);
+  g.closeWrites();
+});
+
+test("#1702 main.mapping.notes requires explicit boolean clear_identify_after_save: false via body_json", () => {
+  const { loadInventory } = req("qa/ui-crawl/inventory");
+  const { substitute } = req("qa/ui-crawl/common");
+  const notesState = loadInventory().states.find((state) => state.id === "main.mapping.notes");
+  assert.ok(notesState, "main.mapping.notes must exist in qa/ui-states.json");
+  const postRule = notesState.writes.find((rule) => rule.method === "POST" && rule.path === "/api/slots/{slot}/mapping");
+  assert.ok(postRule, "main.mapping.notes must declare the mapping POST rule");
+  assert.equal(postRule.body_excludes, undefined, "negative substring exclusion must not be used");
+  assert.deepEqual(postRule.body_json, { clear_identify_after_save: false });
+
+  const g = manifestGuard();
+  const bind = { system_id: "sys-a", enclosure_id: "enc-1" };
+  const rules = substitute(notesState.writes, { slot: "5" });
+  g.openWrites("main.mapping.notes", rules, [], { bind, classes: ["app-write", "appliance-load"] });
+  const sendSave = (body) => g.admit({
+    method: "POST",
+    url: `${ORIGIN}/api/slots/5/mapping?system_id=sys-a&enclosure_id=enc-1`,
+    body,
+  });
+  // Omitted, true, coerced, array, and malformed bodies must all be refused.
+  for (const badBody of [
+    JSON.stringify({ notes: "probe" }),
+    JSON.stringify({ notes: "probe", clear_identify_after_save: true }),
+    JSON.stringify({ notes: "probe", clear_identify_after_save: "false" }),
+    JSON.stringify({ notes: "probe", clear_identify_after_save: 0 }),
+    JSON.stringify({ notes: "probe", clear_identify_after_save: null }),
+    JSON.stringify(["clear_identify_after_save"]),
+    "not-json",
+    "",
+  ]) {
+    assert.equal(sendSave(badBody).allowed, false, `must reject body ${badBody}`);
+  }
+  assert.equal(sendSave(JSON.stringify({ notes: "probe", clear_identify_after_save: false })).allowed, true);
+  g.closeWrites();
+});
