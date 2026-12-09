@@ -71,7 +71,7 @@ from app.metrics import (
     observe_smart_summary_request,
 )
 from app.perf import add_perf_metadata, perf_stage
-from app.services.bootstrap_grants import BootstrapWritesUnavailable, write_capability
+from app.services.bootstrap_grants import BootstrapWritesUnavailable, configured_url_hostname, write_capability
 from app.services.credential_authority import (
     credential_authorities_are_approved,
     ssh_credential_authorities,
@@ -13402,15 +13402,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         reported = _parse_reported_host(host)
         if reported is not None:
             return reported
-        target = host if "://" in host else f"//{host}"
-        try:
-            parsed = urlsplit(target)
-            identity = parsed.hostname
-        except ValueError:
-            return None
-        if not identity and parsed.path and "/" not in parsed.path:
-            identity = parsed.path
-        return identity.lower() if identity else None
+        return configured_url_hostname(host)
 
     @staticmethod
     def _merge_quantastor_ses_candidate(target: dict[str, Any], ses_candidate: Any) -> None:

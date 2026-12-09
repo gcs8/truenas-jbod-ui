@@ -9,7 +9,7 @@ from typing import Callable
 from cryptography.hazmat.primitives import serialization
 
 from app.config import Settings, SSHConfig, _derive_runtime_layout_paths, normalize_text
-from app.models.domain import SystemSetupBootstrapRequest
+from app.models.domain import SystemSetupBootstrapRequest, validate_posix_service_user
 from app.services.bootstrap_grants import recording_bootstrap
 from app.services.core_expander_counters import SMP_PHY_ERROR_LOG_SUDO_GRANT
 from app.services.ssh_key_manager import SSHKeyManager
@@ -264,6 +264,7 @@ class ServiceAccountBootstrapService:
         self.probe_factory = probe_factory
 
     def bootstrap_service_account(self, payload: SystemSetupBootstrapRequest) -> dict[str, object]:
+        validate_posix_service_user(payload.service_user)
         if payload.platform == "esxi":
             raise ValueError(ESXI_BOOTSTRAP_UNSUPPORTED_DETAIL)
         if payload.platform == "ipmi":
@@ -424,7 +425,7 @@ class ServiceAccountBootstrapService:
         return normalized not in {"root", "toor"}
 
     def _build_remote_script(self, payload: SystemSetupBootstrapRequest, public_key: str) -> str:
-        service_user = payload.service_user
+        service_user = validate_posix_service_user(payload.service_user)
         service_shell = payload.service_shell
         install_sudo = "1" if payload.install_sudo_rules else "0"
         core_midclt_payload = (
@@ -462,6 +463,7 @@ class ServiceAccountBootstrapService:
                 else None,
                 service_home,
                 home_error=home_error,
+                service_user=service_user,
             )
         else:
             account_lines = [
@@ -563,6 +565,7 @@ class ServiceAccountBootstrapService:
         service_home: str | None = None,
         *,
         home_error: str | None = None,
+        service_user: str | None = None,
     ) -> list[str]:
         """Resolve the CORE middleware account before anything on the host changes.
 
@@ -574,6 +577,9 @@ class ServiceAccountBootstrapService:
         CORE13 reads uid for home permissions before its automatic allocation,
         so resolve the next UID read-only and send it explicitly on creation.
         """
+        validated_user = (
+            validate_posix_service_user(service_user) if service_user is not None else None
+        )
         nothing_changed = "Nothing was changed on the host."
         if home_error:
             missing_lines = [
@@ -628,13 +634,28 @@ class ServiceAccountBootstrapService:
                 ),
                 "  exit 1",
             ]
+        svc_query_line = (
+            f'svc_query={shlex.quote(json.dumps([["username", "=", validated_user]], separators=(",", ":")))}'
+            if validated_user is not None
+            else 'svc_query=$(printf \'[["username","=","%s"]]\' "$svc_user")'
+        )
         return [
+            "case \"$svc_user\" in",
+            "  ''|[!abcdefghijklmnopqrstuvwxyz_]*|*[!abcdefghijklmnopqrstuvwxyz0123456789_-]*)",
+            f"    echo \"Service account username is invalid. {nothing_changed}\" >&2",
+            "    exit 1",
+            "    ;;",
+            "esac",
+            "if [ \"${#svc_user}\" -gt 32 ]; then",
+            f"  echo \"Service account username is invalid. {nothing_changed}\" >&2",
+            "  exit 1",
+            "fi",
             "if ! command -v midclt >/dev/null 2>&1; then",
             f"  echo \"TrueNAS CORE midclt was not found on the remote host. {nothing_changed}\" >&2",
             "  exit 1",
             "fi",
             "account_created=0",
-            "svc_query=$(printf '[[\"username\",\"=\",\"%s\"]]' \"$svc_user\")",
+            svc_query_line,
             *cls._core_account_query_lines(),
             "if [ -z \"$svc_id\" ]; then",
             *missing_lines,
@@ -659,6 +680,8 @@ class ServiceAccountBootstrapService:
         # Support only direct, unquoted includedir directives in the conventional
         # Linux root policy, not arbitrary include graphs. The default visudo
         # report must confirm the root and final file, not just fragment syntax.
+        validated_user = validate_posix_service_user(service_user)
+        sudoers_filename = cls._sudoers_filename(validated_user)
         return "\n".join([
             "  sudoers_dir=",
             "  export LC_ALL=C",
@@ -685,7 +708,8 @@ class ServiceAccountBootstrapService:
             "  done",
             "  [ -n \"$sudoers_dir\" ] || policy_error 'no supported active includedir was found.'",
             "  mkdir -p \"$sudoers_dir\" || policy_error 'includedir is not writable.'",
-            f'  sudoers_path="$sudoers_dir/{cls._sudoers_filename(service_user)}"',
+            f"  sudoers_filename={shlex.quote(sudoers_filename)}",
+            '  sudoers_path="$sudoers_dir/$sudoers_filename"',
             '  temp_sudoers_path="$sudoers_path.tmp"',
             '  policy_check=$(mktemp "$sudoers_dir/.jbod-policy.XXXXXX")',
             "  trap 'rm -f \"$policy_check\" \"$temp_sudoers_path\"' 0",
@@ -714,7 +738,8 @@ class ServiceAccountBootstrapService:
 
     @staticmethod
     def _sudoers_filename(service_user: str) -> str:
-        return f"truenas-jbod-ui-{service_user}"
+        validated_user = validate_posix_service_user(service_user)
+        return f"truenas-jbod-ui-{validated_user}"
 
     @classmethod
     def build_sudoers_preview(
@@ -726,6 +751,7 @@ class ServiceAccountBootstrapService:
         allow_write_commands: bool = False,
         requested_commands: list[str] | tuple[str, ...] | None = None,
     ) -> dict[str, object]:
+        service_user = validate_posix_service_user(service_user)
         filename = cls._sudoers_filename(service_user)
         path_candidates = [f"{directory}/{filename}" for directory in SUDOERS_DIR_CANDIDATES]
         if platform == "ipmi":
@@ -838,6 +864,7 @@ class ServiceAccountBootstrapService:
         *,
         allow_write_commands: bool = False,
     ) -> str:
+        service_user = validate_posix_service_user(service_user)
         if platform == "esxi":
             raise ValueError(ESXI_BOOTSTRAP_UNSUPPORTED_DETAIL)
         commands = cls._resolve_sudo_commands(
@@ -892,6 +919,7 @@ class ServiceAccountBootstrapService:
         authorized_keys from ``sshpubkey``. No password is sent; the account
         logs in by key only. Grants are added afterwards by `user.update`.
         """
+        service_user = validate_posix_service_user(service_user)
         return json.dumps(
             {
                 "username": service_user,
