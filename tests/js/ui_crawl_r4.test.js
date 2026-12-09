@@ -183,6 +183,25 @@ test("#1583 a dead owner's unresolved lease ends the watchdog with a hold", asyn
   assert.equal(appliance.lit.has("5"), false);
 });
 
+test("watchdog clears and verifies the bay when the armed ledger can no longer be written", async (t) => {
+  const appliance = await fakeAppliance();
+  const dir = tmpDir("claim-write");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const { LedLedger, armedEntry } = req("qa/ui-crawl/ledger");
+  const ledger = new LedLedger(path.join(dir, "ledger"));
+  const owner = 2147483647; // Dead owner: run a single recovery tick, retaining the pending lease.
+  const entry = armedEntry(`${appliance.origin}/api/slots/5/led?system_id=sys-a&enclosure_id=enc-1`, "led");
+  ledger.write([{ ...entry, ownerPid: owner, generation: "gen-5", requestId: "req-5", pending: true }]);
+  appliance.lit.add("5");
+  t.mock.method(LedLedger.prototype, "write", () => { throw new Error("disk full"); });
+  const { run } = req("qa/ui-crawl/led-watchdog");
+  assert.equal(await run({ ledger: ledger.file, owner, out: dir, pollMs: 50, maxLifeMs: 0, verifyMs: 500, requestMs: 500 }), 3);
+  assert.equal(appliance.seen.filter(({ line }) => CLEAR_LINE.test(line)).length, 1);
+  assert.equal(appliance.lit.has("5"), false);
+  const receipt = JSON.parse(fs.readFileSync(path.join(dir, "led-watchdog.json")));
+  assert.equal(receipt.cleared[0].verified, true);
+});
+
 // ------------------------------------------------ #1117 monotonic lease ----
 
 test("#1117 lease expiry follows the monotonic clock; wall-clock fields can only shorten it", () => {
@@ -307,7 +326,9 @@ test("#1117 with the watchdog heartbeating but not clearing, the supervisor clea
   try {
     // Bay 6 is being cleared by the watchdog (slowly): not an overrun.
     const six = ledger.arm(armedEntry(`${appliance.origin}/api/slots/6/led?system_id=sys-a&enclosure_id=enc-1`, "main.led"));
-    ledger.update({ origin: six.origin, path: six.path, system_id: six.system_id, enclosure_id: six.enclosure_id }, { watchdogClearingAt: new Date().toISOString() });
+    ledger.update({ origin: six.origin, path: six.path, system_id: six.system_id, enclosure_id: six.enclosure_id }, {
+      clearingOwner: "watchdog", clearingMono: monoNow(), clearingStartedMono: monoNow(), clearingBootId: bootId(), clearingRequestId: six.requestId,
+    });
     appliance.lit.add("6");
     ledger.arm(armedEntry(`${appliance.origin}/api/slots/5/led?system_id=sys-a&enclosure_id=enc-1`, "main.led"));
     appliance.lit.add("5");
@@ -505,30 +526,6 @@ test("#1702 watchdogClearingActive, watchdogRecheckFresh, and leaseOverrunEligib
   const boot = "boot-a";
   const nowMono = 100_000;
   const nowWall = Date.parse("2026-12-04T12:00:00.000Z");
-  const fresh = {
-    requestId: "req-1",
-    bootId: boot,
-    watchdogClearingAt: new Date(nowWall - 500).toISOString(),
-    watchdogClearingMono: nowMono - 500,
-    watchdogClearingStartedMono: nowMono - 1500,
-    watchdogClearingBootId: boot,
-    watchdogClearingRequestId: "req-1",
-  };
-  assert.equal(watchdogClearingActive(fresh, { mono: nowMono, wall: nowWall, maxAgeMs: 2000, maxSpanMs: 5000, currentBootId: boot }), true);
-  assert.equal(watchdogClearingActive({ ...fresh, watchdogClearingMono: nowMono - 2000 }, { mono: nowMono, wall: nowWall, maxAgeMs: 2000, maxSpanMs: 5000, currentBootId: boot }), false, "aged monotonic stamp is stale");
-  assert.equal(watchdogClearingActive({ ...fresh, watchdogClearingStartedMono: nowMono - 5000 }, { mono: nowMono, wall: nowWall, maxAgeMs: 2000, maxSpanMs: 5000, currentBootId: boot }), false, "total clearing span cap bounds refreshed stamps");
-  assert.equal(watchdogClearingActive({ ...fresh, watchdogClearingStartedMono: nowMono + 10 }, { mono: nowMono, wall: nowWall, maxAgeMs: 2000, maxSpanMs: 5000, currentBootId: boot }), false, "future started monotonic stamp is rejected");
-  assert.equal(watchdogClearingActive({ ...fresh, watchdogClearingMono: nowMono + 10 }, { mono: nowMono, wall: nowWall, maxAgeMs: 2000, maxSpanMs: 5000, currentBootId: boot }), false, "future monotonic stamp is rejected");
-  assert.equal(watchdogClearingActive({ ...fresh, watchdogClearingBootId: "boot-b" }, { mono: nowMono, wall: nowWall, maxAgeMs: 2000, maxSpanMs: 5000, currentBootId: boot }), false, "another boot is stale");
-  assert.equal(watchdogClearingActive({ ...fresh, watchdogClearingRequestId: "req-old" }, { mono: nowMono, wall: nowWall, maxAgeMs: 2000, maxSpanMs: 5000, currentBootId: boot }), false, "mismatched requestId is ignored");
-
-  // Wall-clock fallback (when only watchdogClearingAt is present): bounded and rejects future stamps.
-  const wallOnly = { requestId: "req-1", watchdogClearingAt: new Date(nowWall - 500).toISOString() };
-  assert.equal(watchdogClearingActive(wallOnly, { mono: nowMono, wall: nowWall, maxAgeMs: 2000, currentBootId: boot }), true);
-  assert.equal(watchdogClearingActive({ ...wallOnly, watchdogClearingAt: new Date(nowWall - 2500).toISOString() }, { mono: nowMono, wall: nowWall, maxAgeMs: 2000, currentBootId: boot }), false);
-  assert.equal(watchdogClearingActive({ ...wallOnly, watchdogClearingAt: new Date(nowWall + 5000).toISOString() }, { mono: nowMono, wall: nowWall, maxAgeMs: 2000, currentBootId: boot }), false);
-  assert.equal(watchdogClearingActive({ ...wallOnly, watchdogClearingAt: "not-a-date" }, { mono: nowMono, wall: nowWall, maxAgeMs: 2000, currentBootId: boot }), false);
-
   assert.equal(watchdogClearedFor({ requestId: "req-1", watchdogClearedAt: new Date(nowWall).toISOString(), watchdogClearedRequestId: "req-1" }), true);
   assert.equal(watchdogClearedFor({ requestId: "req-2", watchdogClearedAt: new Date(nowWall).toISOString(), watchdogClearedRequestId: "req-1" }), false);
 
@@ -658,7 +655,7 @@ test("#1702 supervisor retries overrun clear after failure and re-checks late ID
   }
 });
 
-test("#1702 supervisor recovers overrunning leases with stale or mismatched watchdogClearingAt, and watchdog clears stamp on failed clear", async (t) => {
+test("#1702 supervisor recovers overrunning leases with stale or mismatched clearing claims, and watchdog clears stamp on failed clear", async (t) => {
   const appliance = await fakeAppliance();
   const { LedLedger, armedEntry, monoNow, bootId, writeDurable } = req("qa/ui-crawl/ledger");
   const { startLedSupervisor } = req("qa/ui-crawl/led-supervisor");
@@ -670,22 +667,24 @@ test("#1702 supervisor recovers overrunning leases with stale or mismatched watc
   const beating = setInterval(beat, 100);
   const supervisor = await startLedSupervisor({ ledger, intervalMs: 50, graceMs: 100, verifyMs: 500, clearingTimeoutMs: 400 });
   try {
-    // Bay 5 has a stale watchdogClearingAt + stale watchdogClearingMono.
+    // Bay 5 has a stale watchdog claim.
     const five = ledger.arm(armedEntry(`${appliance.origin}/api/slots/5/led?system_id=sys-a&enclosure_id=enc-1`, "main.led"));
     ledger.update({ origin: five.origin, path: five.path, system_id: five.system_id, enclosure_id: five.enclosure_id, requestId: five.requestId }, {
-      watchdogClearingAt: new Date(Date.now() - 10_000).toISOString(),
-      watchdogClearingMono: monoNow() - 10_000,
-      watchdogClearingBootId: bootId(),
-      watchdogClearingRequestId: five.requestId,
+      clearingOwner: "watchdog",
+      clearingAt: new Date(Date.now() - 10_000).toISOString(),
+      clearingMono: monoNow() - 10_000,
+      clearingBootId: bootId(),
+      clearingRequestId: five.requestId,
     });
     appliance.lit.add("5");
     // Bay 6 has a fresh stamp, but for an older requestId.
     const six = ledger.arm(armedEntry(`${appliance.origin}/api/slots/6/led?system_id=sys-a&enclosure_id=enc-1`, "main.led"));
     ledger.update({ origin: six.origin, path: six.path, system_id: six.system_id, enclosure_id: six.enclosure_id, requestId: six.requestId }, {
-      watchdogClearingAt: new Date().toISOString(),
-      watchdogClearingMono: monoNow(),
-      watchdogClearingBootId: bootId(),
-      watchdogClearingRequestId: "older-request-id",
+      clearingOwner: "watchdog",
+      clearingAt: new Date().toISOString(),
+      clearingMono: monoNow(),
+      clearingBootId: bootId(),
+      clearingRequestId: "older-request-id",
     });
     appliance.lit.add("6");
 
@@ -696,7 +695,7 @@ test("#1702 supervisor recovers overrunning leases with stale or mismatched watc
     appliance.server.close();
   }
 
-  // Watchdog clears watchdogClearingAt/Mono after a failed clear instead of leaving a stale stamp.
+  // The watchdog releases its claim even after a failed clear.
   let failAllClears = true;
   const wdServer = http.createServer((request, response) => {
     let body = "";
@@ -734,8 +733,8 @@ test("#1702 supervisor recovers overrunning leases with stale or mismatched watc
   await waitFor(() => fs.existsSync(path.join(wdDir, "led-watchdog.json")), () => "watchdog never wrote failed receipt", 4000);
   const afterFail = wdLedger.entries()[0];
   assert.equal(afterFail.watchdogClearedAt, null, "failed clear must not stamp watchdogClearedAt");
-  assert.equal(afterFail.watchdogClearingAt, null, "failed clear must not leave watchdogClearingAt stamped");
-  assert.equal(afterFail.watchdogClearingMono, null, "failed clear must not leave watchdogClearingMono stamped");
+  assert.equal(afterFail.clearingOwner, null, "failed clear must not leave the watchdog claim active");
+  assert.equal(afterFail.clearingMono, null, "failed clear must not leave clearingMono stamped");
   // Now let CLEAR succeed and confirm watchdog stamps watchdogClearedAt + watchdogClearedRequestId.
   failAllClears = false;
   await waitFor(() => {
@@ -1210,11 +1209,6 @@ test("#1702 supervisor respects watchdog clearing claim written while waiting on
           clearingStartedMono: claimMono,
           clearingBootId: currentBoot,
           clearingRequestId: lease.requestId,
-          watchdogClearingAt: claimIso,
-          watchdogClearingMono: claimMono,
-          watchdogClearingStartedMono: claimMono,
-          watchdogClearingBootId: currentBoot,
-          watchdogClearingRequestId: lease.requestId,
         });
       }
     }

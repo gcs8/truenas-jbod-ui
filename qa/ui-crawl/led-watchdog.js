@@ -41,14 +41,6 @@ const {
   clearOperationBudgetMs, activeClearingOwner, EMPTY_CLEARING_CLAIM, DEFAULT_CLEAR_REQUEST_MS, DEFAULT_CLEAR_ATTEMPTS,
 } = require("./ledger");
 
-const EMPTY_WATCHDOG_CLEARING = Object.freeze({
-  watchdogClearingAt: null,
-  watchdogClearingMono: null,
-  watchdogClearingStartedMono: null,
-  watchdogClearingBootId: null,
-  watchdogClearingRequestId: null,
-});
-
 function parseArgs(argv) {
   const args = { pollMs: 1000, settleMs: 15_000, recheckMs: 5000, verifyMs: 45_000, requestMs: DEFAULT_CLEAR_REQUEST_MS, maxLifeMs: 30 * 60_000 };
   for (let i = 0; i < argv.length; i += 1) {
@@ -138,11 +130,6 @@ async function run(args) {
         clearingStartedMono: nowMono,
         clearingBootId: claimBootId,
         clearingRequestId: liveEntry.requestId,
-        watchdogClearingAt: nowIso,
-        watchdogClearingMono: nowMono,
-        watchdogClearingStartedMono: nowMono,
-        watchdogClearingBootId: claimBootId,
-        watchdogClearingRequestId: liveEntry.requestId,
         watchdogClearedAt: null,
         watchdogClearedMono: null,
         watchdogClearedBootId: null,
@@ -171,8 +158,6 @@ async function run(args) {
         return {
           clearingAt: nowIso,
           clearingMono: nowMono,
-          watchdogClearingAt: nowIso,
-          watchdogClearingMono: nowMono,
         };
       });
     } catch {
@@ -192,7 +177,6 @@ async function run(args) {
         const currentBootId = verified ? bootId() : null;
         return {
           ...EMPTY_CLEARING_CLAIM,
-          ...EMPTY_WATCHDOG_CLEARING,
           watchdogClearedAt: nowIso,
           watchdogClearedMono: nowMono,
           watchdogClearedBootId: currentBootId,
@@ -237,7 +221,8 @@ async function run(args) {
       startedMono = claimClearing(entry, claimBootId, options);
     } catch (error) {
       receipt.problems.push(`claim: ${String(error && error.message ? error.message : error).slice(0, 120)}`);
-      return null;
+      // The claim coordinates clearers; a ledger failure must not leave the bay lit.
+      return clearAndVerify(entry, verifyOptions);
     }
     if (!Number.isFinite(startedMono)) return null;
     let active = true;

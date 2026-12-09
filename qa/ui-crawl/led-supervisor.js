@@ -231,22 +231,18 @@ async function supervise() {
         clearingStartedMono: nowMono,
         clearingBootId: claimBootId,
         clearingRequestId: liveEntry.requestId,
-        watchdogClearingAt: null,
-        watchdogClearingMono: null,
-        watchdogClearingStartedMono: null,
-        watchdogClearingBootId: null,
-        watchdogClearingRequestId: null,
       };
     });
     return updated > 0 ? claimedStartedMono : null;
   };
-  const clear = async (entry, reason, options = {}) => {
+  const runTrackedClear = async (entry, reason, options) => {
     const claimBootId = bootId();
     let startedMono = null;
     try {
       startedMono = claimSupervisorClearing(entry, claimBootId, options);
     } catch {
-      return null;
+      // A refused claim defers to the watchdog; an unwritable ledger cannot.
+      return clearAndVerify(entry, verifyOptions);
     }
     if (!Number.isFinite(startedMono)) return null;
     let active = true;
@@ -299,6 +295,11 @@ async function supervise() {
         // the ledger is re-read every tick
       }
     }
+    return outcome;
+  };
+  const clear = async (entry, reason, options) => {
+    const outcome = await runTrackedClear(entry, reason, options);
+    if (!outcome) return null;
     cleared.set(keyOf(entry), { requestId: entry.requestId, pending: entry.pending, at: monoNow(), verified: outcome.verified });
     return { slot: entry.slot, system_id: entry.system_id, enclosure_id: entry.enclosure_id, reason, verified: outcome.verified, detail: outcome.detail };
   };
@@ -332,7 +333,10 @@ async function supervise() {
       }
       if (!lost.reported) {
         lost.reported = true;
-        parentPort.postMessage({ type: "watchdog-lost", detail: "the identify watchdog stopped heartbeating; this crawler turned its identify lights off and fails", results });
+        const cleanup = results.length
+          ? `${results.filter((result) => result.verified).length} of ${results.length} attempted clears verified off`
+          : "no CLEAR attempted";
+        parentPort.postMessage({ type: "watchdog-lost", detail: `the identify watchdog stopped heartbeating; crawl failed; ${cleanup}`, results });
       } else if (results.length) {
         parentPort.postMessage({ type: "watchdog-lost-again", results });
       }

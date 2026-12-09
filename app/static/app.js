@@ -11936,11 +11936,10 @@
     showProgress();
     const progressTimerId = window.setInterval(showProgress, 1000);
     let pollTimerId = null;
-    let activeAuthToken = state.writeAuthRequestToken || 0;
+    const activeAuthToken = state.writeAuthRequestToken || 0;
     try {
       let result;
       try {
-        activeAuthToken = state.writeAuthRequestToken || 0;
         result = await fetchJson(`/api/systems/${encodeURIComponent(systemId)}/disk-inventory-sync`, {
           method: "POST",
           readUiAuth: true,
@@ -11983,17 +11982,10 @@
           });
         } catch (error) {
           const status = Number(error?.status);
-          const tokenCurrent = pollAuthToken === (state.writeAuthRequestToken || 0);
-          let rejected = false;
           if (status === 401 || status === 403) {
-            rejected = true;
-            if (tokenCurrent && typeof handleWriteRejection === "function") {
+            if (pollAuthToken === (state.writeAuthRequestToken || 0) && typeof handleWriteRejection === "function") {
               handleWriteRejection(error);
             }
-          } else if (tokenCurrent && typeof handleWriteRejection === "function") {
-            rejected = Boolean(handleWriteRejection(error));
-          }
-          if (rejected) {
             result = {
               state: "UNKNOWN",
               job_id: result?.job_id,
