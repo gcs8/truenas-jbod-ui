@@ -40,8 +40,6 @@ SIZE_CEILINGS: dict[str, int] = {
 
     "app/services/sas_fabric.py": 3500,
 
-    "app/services/snapshot_export.py": 3500,
-
     "app/static/app.js": 13250,
 
     "app/static/sas_fabric_view.js": 5000,

@@ -25,9 +25,9 @@ DEFAULT_DEMO_DIR = Path("public-demo")
 DEFAULT_MAX_RAW_BYTES = 8 * 1024 * 1024
 DEFAULT_MAX_GZIP_BYTES = 1_835_008
 PRIVATE_IPV4_PATTERN = re.compile(
-    r"(?<![0-9])(?:10|192\.168|172\.(?:1[6-9]|2[0-9]|3[01]))"
+    r"(?<![0-9])(?<![0-9]\.)(?:10\.(?:25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])|192\.168|172\.(?:1[6-9]|2[0-9]|3[01]))"
     r"\.(?:25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])"
-    r"\.(?:25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])(?![0-9])"
+    r"\.(?:25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])(?![0-9])(?!\.[0-9])"
 )
 SENSITIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("private IPv4 address", PRIVATE_IPV4_PATTERN),
@@ -286,8 +286,8 @@ def main() -> int:
             errors.append("found external or local resource reference")
         errors.extend(bootstrap_serial_errors(html))
         for label, pattern in SENSITIVE_PATTERNS:
-            if match := pattern.search(html):
-                errors.append(f"found {label}: {match.group(0)[:80]}")
+            if pattern.search(html):
+                errors.append(f"found {label}")
 
     if errors:
         for error in errors:

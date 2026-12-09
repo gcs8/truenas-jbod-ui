@@ -49,7 +49,7 @@
 
 const { RouteTable, BASE_READ_CLASSES, templateRegExp, loadManifest, parseQueryBool, forcesRefresh, FORCE_PARAMS } = require("./routes");
 
-const BOUND_CLASSES = new Set(["app-write", "led", "appliance-load"]);
+const BOUND_CLASSES = new Set(["app-write", "led", "appliance-load", "read-heavy"]);
 const BIND_KEYS = ["system_id", "enclosure_id"];
 // Target keys a read rule may bind: the window keys plus the storage view.
 const READ_BIND_KEYS = [...BIND_KEYS, "storage_view_id"];
@@ -130,8 +130,8 @@ function bodyJson(text) {
 
 // Every key of `want` must equal the parsed body's value (deep, exact).
 function jsonIncludes(body, want) {
-  if (!body || typeof body !== "object") return false;
-  return Object.entries(want).every(([key, value]) => JSON.stringify(body[key]) === JSON.stringify(value));
+  if (!body || typeof body !== "object" || Array.isArray(body)) return false;
+  return Object.entries(want).every(([key, value]) => Object.hasOwn(body, key) && JSON.stringify(body[key]) === JSON.stringify(value));
 }
 
 function queryKeys(url) {
@@ -243,7 +243,7 @@ class RequestGuard {
 
   // Admit the declared rules of one state. Every rule must name one exact
   // manifest route of `service` whose class is in `classes` (when given);
-  // `bind` = { system_id, enclosure_id } scopes app-write/led/appliance-load.
+  // `bind` = { system_id, enclosure_id } scopes app-write/led/appliance-load/read-heavy.
   openWrites(stateId, writes, readRequests = [], { bind = {}, service = "ui", classes = null } = {}) {
     if (this.window) throw new Error(`write window already open for ${this.window.stateId}`);
     const rules = [...this.compileWindow(stateId, writes, { service, classes }), ...this.compileWindow(stateId, readRequests, { service, classes })];

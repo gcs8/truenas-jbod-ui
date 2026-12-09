@@ -448,21 +448,79 @@ class LocalDirectoryTarget(_TargetBase):
     def _ensure_root(self) -> Path:
         if self._root_real is not None:
             return self._root_real
-        missing = []
-        current = self._root.absolute()
-        while not current.exists():
-            missing.append(current)
-            current = current.parent
-        for directory in reversed(missing):
+        root_abs = self._root.absolute()
+        if self._local_archive_root is not None:
             try:
-                os.mkdir(directory)
-            except FileExistsError:
-                if not directory.is_dir():
-                    raise
+                overlaps_local = filesystem_roots_overlap(self._local_archive_root, root_abs)
+            except ArchiveConfigError as exc:
+                raise ArchiveTransportError(str(exc)) from exc
+            if overlaps_local:
+                raise ArchiveTransportError(
+                    "Filesystem archive target must not overlap the local archive root."
+                )
 
-        if not self._root.is_dir():
-            raise ArchiveTransportError("Archive root is not a directory.")
-        real = Path(os.path.realpath(self._root))
+        if self._confine_to is not None:
+            base = Path(os.path.realpath(self._confine_to))
+            try:
+                base_meta = os.lstat(base)
+            except OSError as exc:
+                raise ArchiveTransportError("Archive root resolves outside its mount.") from exc
+            if not stat.S_ISDIR(base_meta.st_mode):
+                raise ArchiveTransportError("Archive root resolves outside its mount.")
+            confine_abs = self._confine_to.absolute()
+            relative: Path | None = None
+            for anchor in (confine_abs, base):
+                try:
+                    relative = root_abs.relative_to(anchor)
+                    break
+                except ValueError:
+                    continue
+            if relative is None or ".." in relative.parts:
+                raise ArchiveTransportError("Archive root resolves outside its mount.")
+            current = base
+            for part in relative.parts:
+                current = current / part
+                try:
+                    metadata = os.lstat(current)
+                except FileNotFoundError:
+                    try:
+                        os.mkdir(current, 0o750)
+                    except FileExistsError as exc:
+                        try:
+                            metadata = os.lstat(current)
+                        except OSError as lstat_exc:
+                            raise ArchiveTransportError("Archive root is not a directory.") from lstat_exc
+                        if stat.S_ISLNK(metadata.st_mode):
+                            raise ArchiveTransportError("Archive root resolves outside its mount.") from exc
+                        if not stat.S_ISDIR(metadata.st_mode):
+                            raise ArchiveTransportError("Archive root is not a directory.") from exc
+                    else:
+                        metadata = os.lstat(current)
+                except OSError as exc:
+                    raise ArchiveTransportError("Archive root could not be inspected.") from exc
+                if stat.S_ISLNK(metadata.st_mode):
+                    raise ArchiveTransportError("Archive root resolves outside its mount.")
+                if not stat.S_ISDIR(metadata.st_mode):
+                    raise ArchiveTransportError("Archive root is not a directory.")
+            real = Path(os.path.realpath(current))
+            if real != base and base not in real.parents:
+                raise ArchiveTransportError("Archive root resolves outside its mount.")
+        else:
+            missing = []
+            current = root_abs
+            while not current.exists() and current != current.parent:
+                missing.append(current)
+                current = current.parent
+            for directory in reversed(missing):
+                try:
+                    os.mkdir(directory, 0o750)
+                except FileExistsError as exc:
+                    if not directory.is_dir():
+                        raise ArchiveTransportError("Archive root is not a directory.") from exc
+            if not self._root.is_dir():
+                raise ArchiveTransportError("Archive root is not a directory.")
+            real = Path(os.path.realpath(self._root))
+
         if self._local_archive_root is not None:
             try:
                 overlaps_local = filesystem_roots_overlap(self._local_archive_root, real)
@@ -472,10 +530,6 @@ class LocalDirectoryTarget(_TargetBase):
                 raise ArchiveTransportError(
                     "Filesystem archive target must not overlap the local archive root."
                 )
-        if self._confine_to is not None:
-            base = Path(os.path.realpath(self._confine_to))
-            if real != base and base not in real.parents:
-                raise ArchiveTransportError("Archive root resolves outside its mount.")
         self._root_real = real
         return real
 
@@ -1165,7 +1219,7 @@ def _is_mounted(path: str) -> bool:
 
 
 def _nfs_mount_options(settings: ArchiveTargetSettings) -> str:
-    options = [option.strip() for option in settings.mount_options.split(",") if option.strip()]
+    options = [option.strip() for option in (settings.mount_options or "").split(",") if option.strip()]
     if settings.port:
         options.append(f"port={settings.port}")
     return ",".join(options)
@@ -1266,7 +1320,7 @@ def _open_nfs(settings: ArchiveTargetSettings) -> Iterator[LocalDirectoryTarget]
 
 
 def _nfs_encrypted(settings: ArchiveTargetSettings) -> bool:
-    return "sec=krb5p" in settings.mount_options.split(",")
+    return "sec=krb5p" in (settings.mount_options or "").split(",")
 
 
 # --------------------------------------------------------------------------
@@ -1488,7 +1542,7 @@ def _open_s3(settings: ArchiveTargetSettings) -> Iterator[S3Target]:
             settings.bucket,
             "/".join(normalized_root_parts(settings.root)),
             transfer_config=transfer_config,
-            encrypted=not settings.endpoint_url.startswith("http://"),
+            encrypted=not (settings.endpoint_url or "").startswith("http://"),
             connection_errors=connection_errors,
         )
     finally:
@@ -1553,5 +1607,5 @@ def transport_encrypted(settings: ArchiveTargetSettings) -> bool:
     if provider == "nfs":
         return _nfs_encrypted(settings)
     if provider == "s3":
-        return not settings.endpoint_url.startswith("http://")
+        return not (settings.endpoint_url or "").startswith("http://")
     return False
