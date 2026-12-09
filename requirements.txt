@@ -1,4 +1,4 @@
-fastapi==0.165.0
+fastapi==0.165.1
 # Pin until FastAPI's ASGI telemetry supports opentelemetry-api 1.46 (Refs #1693).
 opentelemetry-api==1.45.2
 uvicorn==0.55.0
@@ -8,7 +8,7 @@ paramiko==5.1.0
 websockets==17.4
 pydantic==2.14.4
 cryptography==50.0.2
-zstandard==0.25.0
+zstandard==0.26.0
 prometheus-client==0.26.0
 smbprotocol==1.17.0
 boto3==1.44.19
