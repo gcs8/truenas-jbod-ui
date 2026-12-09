@@ -334,8 +334,8 @@ class CIWorkflowContractTests(unittest.TestCase):
 
         self.assertRegex(requirements, r"(?m)^ruff(?:==|>=).+$")
         self.assertIn("ruff-check:", workflow_text)
-        self.assertIn("ruff check app admin_service history_service scripts tests --select E4,E7,E9,F", workflow_text)
-        self.assertIn("select = [\"E4\", \"E7\", \"E9\", \"F\"]", pyproject)
+        self.assertIn("ruff check app admin_service history_service scripts tests --select E4,E7,E9,F,PGH003,PGH004", workflow_text)
+        self.assertIn("select = [\"E4\", \"E7\", \"E9\", \"F\", \"PGH003\", \"PGH004\"]", pyproject)
 
     def test_ci_smoke_fixture_disables_live_dependencies(self) -> None:
         config = yaml.safe_load(self.read(SMOKE_CONFIG))
@@ -442,6 +442,7 @@ class CIWorkflowContractTests(unittest.TestCase):
         self.assertIn("npm ci --ignore-scripts", commands)
         self.assertIn("npx playwright test qa/admin-operations.spec.js", commands)
         self.assertIn("http://127.0.0.1:8082/healthz", commands)
+        self.assertIn('cat "$runtime_root/admin.log"', commands)
         self.assertIn("git status --short", commands)
         self.assertEqual(spec.count("test.skip("), 1)
         self.assertIn('test.skip(process.env.PLAYWRIGHT_ADMIN_SYNTHETIC_MUTATIONS !== "1"', spec)
@@ -538,6 +539,64 @@ class CIWorkflowContractTests(unittest.TestCase):
 
         self.assertEqual(violations, [])
 
+    def test_all_workflow_runtime_python_installs_use_hashed_requirements_lock(self) -> None:
+        unlocked_installs: list[str] = []
+        unlocked_caches: list[str] = []
+        unhashed_lock_installs: list[str] = []
+        mixed_lock_and_dev: list[str] = []
+        locked_jobs: set[tuple[str, str]] = set()
+
+        for workflow_path in sorted(WORKFLOW_DIR.glob("*.y*ml")):
+            workflow = yaml.safe_load(self.read(workflow_path))
+            for job_name, job in workflow.get("jobs", {}).items():
+                for step in job.get("steps", []):
+                    step_label = f"{workflow_path.name}:{job_name}:{step.get('name')}"
+                    if str(step.get("uses", "")).startswith("actions/setup-python@"):
+                        cache_paths = str(step.get("with", {}).get("cache-dependency-path", ""))
+                        if "requirements.txt" in cache_paths:
+                            unlocked_caches.append(step_label)
+                    for line in str(step.get("run", "")).splitlines():
+                        if re.search(r"\bpip\s+install\b", line):
+                            if re.search(r"\brequirements\.txt\b", line):
+                                unlocked_installs.append(f"{step_label}: {line.strip()}")
+                            if re.search(r"\brequirements\.lock\b", line):
+                                locked_jobs.add((workflow_path.name, job_name))
+                                if "--require-hashes" not in line:
+                                    unhashed_lock_installs.append(f"{step_label}: {line.strip()}")
+                                if "requirements-dev.txt" in line:
+                                    mixed_lock_and_dev.append(f"{step_label}: {line.strip()}")
+
+        self.assertEqual(unlocked_installs, [])
+        self.assertEqual(unlocked_caches, [])
+        self.assertEqual(unhashed_lock_installs, [])
+        self.assertEqual(mixed_lock_and_dev, [])
+
+        expected_locked_jobs = {
+            ("ci.yml", "python-unittest"),
+            ("ci.yml", "python-source"),
+            ("ci.yml", "admin-browser-cleanroom"),
+            ("ci.yml", "fixture-browser"),
+            ("ci.yml", "topology-mutants"),
+            ("public-docs-links.yml", "external-links"),
+            ("publish-public-demo.yml", "verify"),
+            ("release-fixtures.yml", "release-fixtures"),
+        }
+        self.assertTrue(
+            expected_locked_jobs.issubset(locked_jobs),
+            f"Missing locked runtime installs for: {sorted(expected_locked_jobs - locked_jobs)}",
+        )
+
+        ci = yaml.safe_load(self.read(CI_WORKFLOW))
+        compare_step = next(
+            step
+            for step in ci["jobs"]["python-source"]["steps"]
+            if "run_test_shard.py compare" in str(step.get("run", ""))
+        )
+        compare_run = str(compare_step["run"])
+        self.assertIn("requirements.lock", compare_run)
+        self.assertIn('"$base_python" -m pip install --require-hashes -r "$base_dir/requirements.lock"', compare_run)
+        self.assertIn('"$base_python" -m pip install -r "$base_dir/requirements-dev.txt"', compare_run)
+
     def test_release_tag_expression_is_passed_via_step_environment(self) -> None:
         workflow = yaml.safe_load(self.read(PUBLISH_GHCR_WORKFLOW))
         prep_step = next(
@@ -567,7 +626,7 @@ class CIWorkflowContractTests(unittest.TestCase):
                 install_index = next(
                     index
                     for index, step in enumerate(steps)
-                    if "python -m pip install -r requirements.txt" in str(step.get("run", ""))
+                    if "python -m pip install --require-hashes -r requirements.lock" in str(step.get("run", ""))
                 )
                 generator_index = next(
                     index
@@ -1825,7 +1884,7 @@ class TopologyMutationScopeTests(unittest.TestCase):
         harness = {path.relative_to(ROOT).as_posix() for path in (ROOT / "tests" / "mutation").iterdir() if path.is_file()}
         expected = self._python_closure() | self._javascript_closure() | harness | {
             "app/templates/sas_fabric.html", "app/static/sas_fabric_transport.js", "package.json", "package-lock.json",
-            "requirements.txt", "requirements-dev.txt", ".github/workflows/ci.yml",
+            "requirements.txt", "requirements.lock", "requirements-dev.txt", ".github/workflows/ci.yml",
         }
         for required in ("tests/js/helpers/fabric_topology_geometry.js", "app/static/sas_fabric_topology_evidence.js", "tests/mutation/topology_frontend_mutants.json"):
             self.assertIn(required, expected)
