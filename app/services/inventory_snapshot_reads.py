@@ -98,6 +98,7 @@ class InventorySnapshotReadMixin:
         selected_enclosure_id: str | None = None,
         allow_stale_cache: bool = False,
         *,
+        force_source_refresh: bool | None = None,
         require_discovery: bool = False,
     ) -> InventorySnapshot:
         try:
@@ -105,6 +106,7 @@ class InventorySnapshotReadMixin:
                 force_refresh=force_refresh,
                 selected_enclosure_id=selected_enclosure_id,
                 allow_stale_cache=allow_stale_cache,
+                force_source_refresh=force_source_refresh,
             )
         except InventoryDiscoveryUnavailable as exc:
             if require_discovery or exc.is_other_layout(selected_enclosure_id):

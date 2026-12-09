@@ -135,18 +135,19 @@ function trackedFiles() {
 }
 
 // The tracked files a traced run read that the CI path filter misses.
-function outsideScope(log) {
+function outsideScope(logs) {
   const pattern = scopePattern();
   const tracked = trackedFiles();
-  const read = new Set(fs.existsSync(log) ? fs.readFileSync(log, "utf8").split("\n").filter(Boolean) : []);
-  // -yy gives the resolved path of the returned descriptor, even when a
-  // grandchild changed cwd, cleared its environment or used openat(dirfd).
-  // Keep the language hooks too: cached modules and path-existence checks
-  // can be dependencies without opening the source file.
-  if (process.argv.includes("--trace-opens")) {
-    for (const line of fs.readFileSync(`${log}.opens`, "utf8").split("\n")) {
-      const opened = / = \d+<([^<>]+)>$/.exec(line);
-      if (opened) read.add(opened[1]);
+  const read = new Set();
+  for (const log of logs) {
+    for (const file of fs.readFileSync(log, "utf8").split("\n")) if (file) read.add(file);
+    // -yy gives the resolved path even when a grandchild changed cwd,
+    // cleared its environment or used openat(dirfd).
+    if (process.argv.includes("--trace-opens")) {
+      for (const line of fs.readFileSync(`${log}.opens`, "utf8").split("\n")) {
+        const opened = / = \d+<([^<>]+)>$/.exec(line);
+        if (opened) read.add(opened[1]);
+      }
     }
   }
   return [...read].map((file) => path.relative(ROOT, file).split(path.sep).join("/")).filter((file) => tracked.has(file) && !pattern.test(file)).sort();
@@ -222,24 +223,38 @@ async function pool(items, jobs, work) {
   let next = 0;
   await Promise.all(Array.from({ length: Math.min(jobs, items.length) }, async () => {
     while (next < items.length) {
-      const item = items[next++];
-      const result = await work(item);
-      done.push(result);
-      console.log(`${result.name.padEnd(28)} ${result.verdict.padEnd(9)} ${result.detail}`);
-      if (result.tail) console.log(result.tail.split("\n").map((line) => `    ${line}`).join("\n"));
+      const index = next++;
+      done[index] = await work(items[index], index);
     }
   }));
   return done;
 }
 
+function shardNames(names, index, shards) {
+  if (shards === 1) return names;
+  // Approximate seconds from green run 47889305673: stock completion starts
+  // the first four IDs, and each verdict starts the next ID in the old queue.
+  const seconds = require("./topology_frontend_seconds.json");
+  const weight = (name) => Object.hasOwn(seconds, name) ? seconds[name] : 19; // Median for unmeasured mutants.
+  const bins = Array.from({ length: Math.min(shards, names.length) }, () => ({ load: 0, names: [] }));
+  // names is already sorted by ID, so stable sort breaks equal weights by ID.
+  for (const name of [...names].sort((a, b) => weight(b) - weight(a))) {
+    const bin = bins.reduce((lightest, next) => next.load < lightest.load ? next : lightest);
+    bin.names.push(name);
+    bin.load += weight(name);
+  }
+  return bins[index - 1]?.names ?? [];
+}
+
 async function main() {
   const [index, shards] = option("--shard", "1/1").split("/").map(Number);
-  if (!(shards >= 1 && index >= 1 && index <= shards)) throw new Error("--shard must be I/N with 1 <= I <= N");
+  if (!Number.isSafeInteger(shards) || !Number.isSafeInteger(index) || index < 1 || index > shards) throw new Error("--shard must be I/N with 1 <= I <= N");
   const jobs = Number(option("--jobs", String(Math.max(1, os.availableParallelism ? os.availableParallelism() : os.cpus().length))));
+  if (!Number.isSafeInteger(jobs) || jobs < 1) throw new Error("--jobs must be a positive integer");
   const only = option("--only", "");
   const names = Object.keys(MUTANTS).sort();
   for (const name of only ? only.split(",") : []) if (!MUTANTS[name]) throw new Error(`unknown mutant ${name}`);
-  const chosen = (only ? only.split(",") : names).filter((name) => names.indexOf(name) % shards === index - 1 || only);
+  const chosen = only ? only.split(",") : shardNames(names, index, shards);
   if (!chosen.length) throw new Error("no mutant selected");
   const problems = [];
   for (const name of Object.keys(EQUIVALENT)) {
@@ -249,28 +264,36 @@ async function main() {
   const plan = stages();
   console.log(`node ${process.version}; shard ${index}/${shards}; ${chosen.length} of ${names.length} mutants; ${jobs} at a time`);
 
-  // The unmutated suite first, one file at a time: each listed file must run
+  // The unmutated suite first, one file per process: each listed file must run
   // a test of its own (a file with none is reported as one passing result
   // named after the file), and every test must pass.
   const files = [...new Set([...plan.flat(), ...chosen.flatMap((name) => MUTANTS[name].tests || [])])];
-  const trace = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "topology-reads-")), "reads.log");
-  for (const file of files) {
-    const result = await run([file], "", trace);
-    const own = result.entries.filter((entry) => !entry.file);
-    if (result.problem || result.fail !== 0 || result.pass !== result.tests) problems.push(`the unmutated ${file} does not pass: ${result.problem || `${result.fail} failing`}`);
-    else if (!own.length) problems.push(`${file} runs no test of its own`);
+  const traceDir = fs.mkdtempSync(path.join(os.tmpdir(), "topology-reads-"));
+  const logs = files.map((_, i) => path.join(traceDir, `reads-${i}.log`));
+  try {
+    const failures = await pool(files, jobs, async (file, i) => {
+      const result = await run([file], "", logs[i]);
+      if (result.problem || result.fail !== 0 || result.pass !== result.tests) return `the unmutated ${file} does not pass: ${result.problem || `${result.fail} failing`}`;
+      if (!result.entries.some((entry) => !entry.file)) return `${file} runs no test of its own`;
+    });
+    problems.push(...failures.filter(Boolean));
+    const completedLogs = logs.filter((_, i) => !failures[i]);
+    for (const file of outsideScope(completedLogs)) problems.push(`the tests read ${file}, which the CI path filter of this job does not cover (.github/workflows/ci.yml)`);
+  } finally {
+    fs.rmSync(traceDir, { recursive: true, force: true });
   }
-  // Every tracked file the tests read must be one whose change runs this job.
-  const uncovered = outsideScope(trace);
-  fs.rmSync(path.dirname(trace), { recursive: true, force: true });
-  for (const file of uncovered) problems.push(`the tests read ${file}, which the CI path filter of this job does not cover (.github/workflows/ci.yml)`);
   console.log(`stock: ${files.length} test files, each passing with tests of its own; every file they read is in the CI path filter${problems.length ? " (except as below)" : ""}`);
   if (problems.length) {
     for (const problem of problems) console.log(`FAIL ${problem}`);
     process.exit(1);
   }
 
-  const done = await pool(chosen, jobs, (name) => judge(name, plan));
+  const done = await pool(chosen, jobs, async (name) => {
+    const result = await judge(name, plan);
+    console.log(`${name.padEnd(28)} ${result.verdict.padEnd(9)} ${result.detail}`);
+    if (result.tail) console.log(result.tail.split("\n").map((line) => `    ${line}`).join("\n"));
+    return result;
+  });
   const by = (verdict) => done.filter((item) => item.verdict === verdict).map((item) => item.name).sort();
   const survivors = by("survived");
   for (const name of by("error")) problems.push(`${name} could not be judged on an assertion`);

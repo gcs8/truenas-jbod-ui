@@ -133,11 +133,20 @@
   function renderFullRefreshCooldown() {
     if (!fullButton) return;
     const remaining = Math.max(0, Math.ceil((fullCooldownUntil - Date.now()) / 1000));
-    fullButton.textContent = fullRefreshLabel(remaining);
-    fullButton.disabled = refreshRunning || refreshUnknown || remaining > 0;
     if (remaining <= 0 && fullCooldownTimer !== null) {
       clearInterval(fullCooldownTimer);
       fullCooldownTimer = null;
+    }
+    if (typeof document !== "undefined" && document.hidden && remaining > 0) {
+      return;
+    }
+    const nextLabel = fullRefreshLabel(remaining);
+    if (fullButton.textContent !== nextLabel) {
+      fullButton.textContent = nextLabel;
+    }
+    const nextDisabled = refreshRunning || refreshUnknown || remaining > 0;
+    if (fullButton.disabled !== nextDisabled) {
+      fullButton.disabled = nextDisabled;
     }
   }
 

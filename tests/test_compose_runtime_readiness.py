@@ -147,7 +147,7 @@ def lifecycle_probe(directory, schedule):
         status, body = request(url, authenticated=True, actor="history")
         if status >= 400:
             raise urllib.error.HTTPError(url, status, "synthetic response", {}, io.BytesIO(body))
-        return io.BytesIO(body)
+        return urllib.response.addinfourl(io.BytesIO(body), {}, url)
 
     def collect():
         try:
@@ -236,7 +236,7 @@ def lifecycle_probe(directory, schedule):
             patch.object(matrix, "_wait_mapping_inventory", side_effect=inventory_gate),
             patch.object(matrix, "_run", side_effect=run),
             patch.object(matrix, "_request", side_effect=request),
-            patch.object(matrix.urllib.request, "urlopen", side_effect=urlopen),
+            patch.object(matrix.urllib.request.OpenerDirector, "open", side_effect=urlopen),
             patch.object(matrix, "_verify_rendered_contract", return_value={"services": {
                 "enclosure-ui": {"user": f"{os.getuid()}:{os.getgid()}"}}}),
             patch.object(matrix, "UI_WRITER_UID", os.getuid()),
