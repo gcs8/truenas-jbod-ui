@@ -223,6 +223,7 @@ WINDOWS_EXCLUSIONS = (
             "tests.test_history_hardware_scale",
             "tests.test_backup_7z_split",
             "tests.test_backup_archive_journal",
+            "tests.test_backup_deletion_claims",
             "tests.test_backup_integration",
             "tests.test_backup_fetch_workspace_reclaim",
             "tests.test_backup_json_entry_bounds",

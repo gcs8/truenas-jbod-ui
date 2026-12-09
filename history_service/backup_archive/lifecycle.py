@@ -367,6 +367,15 @@ class LifecycleManager:
 
     # -- applying ------------------------------------------------------------
 
+    @staticmethod
+    def _object_still_present(target: GroomableTarget, name: str) -> bool:
+        """Return True only when the target confirms ``name`` is still present."""
+        try:
+            objects = target.list(name)
+        except BaseException:
+            return False
+        return any(getattr(obj, "name", None) == name for obj in objects)
+
     def apply(
         self,
         plan: GroomingPlan,
@@ -480,6 +489,10 @@ class LifecycleManager:
             except Exception as exc:  # noqa: BLE001 - reported, not swallowed
                 self.catalog.release_deletion(record.artifact_id)
                 return stop(describe_error(exc))
+            except BaseException:
+                if self._object_still_present(target, record.name):
+                    self.catalog.release_deletion(record.artifact_id)
+                raise
             try:
                 reason = f"{item.kind}: {item.reason}"
                 if gone:
