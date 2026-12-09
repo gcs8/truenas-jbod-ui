@@ -769,6 +769,7 @@ class SystemSetupService:
                         ssh_credential_authorities(
                             platform=existing_system.truenas.platform,
                             hosts=saved_ssh_hosts,
+                            reject_invalid_hosts=True,
                             port=existing_system.ssh.port,
                             username=existing_system.ssh.user,
                             strict_host_key_checking=existing_system.ssh.strict_host_key_checking,
@@ -779,6 +780,7 @@ class SystemSetupService:
                     requested_authorities = ssh_credential_authorities(
                         platform=payload.platform,
                         hosts=requested_ssh_hosts,
+                        reject_invalid_hosts=True,
                         port=payload.ssh_port,
                         username=ssh_user,
                         strict_host_key_checking=payload.ssh_strict_host_key_checking,

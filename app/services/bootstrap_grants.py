@@ -146,17 +146,32 @@ def _read(config: str, system: SystemConfig, host: str | None) -> bool | None:
             f"{system.truenas.platform}:read\n".encode(): False}.get(raw)
 
 
+def configured_url_hostname(host: str) -> str | None:
+    """Extract the hostname from a configured URL or host:port for identity comparison only."""
+    target = host if "://" in host else f"//{host}"
+    try:
+        parsed = urlsplit(target)
+        identity = parsed.hostname
+    except ValueError:
+        return None
+    if not identity and parsed.path and "/" not in parsed.path:
+        identity = parsed.path
+    return identity.lower() if identity else None
+
+
+def _vip_identity(host: str) -> str | None:
+    return normalize_ssh_host(host) or _valid_host_identity(configured_url_hostname(host.strip()) or "")
+
+
 def _required_hosts(system: SystemConfig) -> set[str | None]:
     ssh = system.ssh
     skip_api_host = system.truenas.platform == "quantastor" and bool(ssh.ha_enabled or ssh.ha_nodes)
-    api_host = normalize_ssh_host(system.truenas.host) if skip_api_host else None
+    api_host = _vip_identity(system.truenas.host) if skip_api_host else None
 
     hosts: set[str | None] = set()
     primary = ssh.host.strip() if isinstance(ssh.host, str) else ""
-    if primary:
-        normalized_primary = normalize_ssh_host(primary)
-        if not (skip_api_host and api_host and normalized_primary == api_host):
-            hosts.add(normalized_primary)
+    if primary and not (api_host and _vip_identity(primary) == api_host):
+        hosts.add(normalize_ssh_host(primary))
 
     for raw in (*ssh.extra_hosts, *(node.host for node in ssh.ha_nodes)):
         text = raw.strip() if isinstance(raw, str) else ""

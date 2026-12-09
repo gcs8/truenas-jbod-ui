@@ -279,6 +279,17 @@ class BootstrapWriteCapabilityTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(write_capability(self.config, system).status, "available")
 
+        for vip in ("qs-vip.example.test:8153", "https://qs-vip.example.test:8153/qstorapi"):
+            ha_service.system = partial_system.model_copy(update={
+                "truenas": partial_system.truenas.model_copy(update={"host": vip}),
+                "ssh": partial_system.ssh.model_copy(update={"host": vip}),
+            })
+            with self.subTest(runtime_vip=vip):
+                self.assertTrue(ha_service._ssh_destination_authority_approved(ha_nodes[0].host))
+                self.assertFalse(ha_service._ssh_destination_authority_approved(vip))
+            with self.subTest(grant_vip=vip):
+                self.assertEqual(write_capability(self.config, ha_service.system).status, "available")
+
         # Explicit extra_hosts and explicit non-VIP fallback ssh.host remain required.
         with_extra = partial_system.model_copy(
             update={"ssh": partial_system.ssh.model_copy(update={"extra_hosts": ["qs-extra.example.test"]})}
@@ -840,6 +851,7 @@ class BootstrapWriteCapabilityTests(unittest.IsolatedAsyncioTestCase):
                 authorities = ssh_credential_authorities(
                     platform="scale",
                     hosts=["nas.example.test", bad_host],
+                    reject_invalid_hosts=True,
                     port=22,
                     username="jbodmap",
                     strict_host_key_checking=True,

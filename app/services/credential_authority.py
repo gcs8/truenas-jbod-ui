@@ -73,17 +73,18 @@ def ssh_credential_authorities(
     port: int,
     username: str | None,
     strict_host_key_checking: bool,
+    reject_invalid_hosts: bool = False,
 ) -> frozenset[CredentialAuthority]:
     authorities: set[CredentialAuthority] = set()
     for host in hosts:
         if not _text(host):
             continue
         normalized_host = normalize_ssh_host(host)
-        if normalized_host is None:
-            return frozenset()
         endpoint = _endpoint_identity(normalized_host, include_resource=False)
         if endpoint is None:
-            return frozenset()
+            if reject_invalid_hosts:
+                return frozenset()
+            continue
         authorities.add(
             CredentialAuthority(
                 platform=_text(platform).lower(),
