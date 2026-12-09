@@ -665,7 +665,9 @@ class ForcedRefreshAndParallelEnumerationTests(unittest.IsolatedAsyncioTestCase)
         app = app_main.create_app()
         inv_route = next(r for r in app.routes if getattr(r, "path", None) == "/api/inventory")
         sv_route = next(r for r in app.routes if getattr(r, "path", None) == "/api/storage-views")
-        request = Mock()
+        from starlette.requests import Request
+
+        request = Request({"type": "http", "method": "GET", "path": "/", "headers": [], "app": app})
         with (
             patch.object(app_routes, "get_inventory_registry", return_value=registry),
             patch.object(app_routes, "runtime_warnings_for", return_value=[]),
@@ -679,6 +681,7 @@ class ForcedRefreshAndParallelEnumerationTests(unittest.IsolatedAsyncioTestCase)
                 enclosure_id="shelf-b",
             )
             await sv_route.endpoint(
+                request=request,
                 force=True,
                 reuse_sources=True,
                 system_id="core-a",
