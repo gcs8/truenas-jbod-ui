@@ -208,6 +208,158 @@ class RollupTimeCoherenceTests(unittest.TestCase):
         bucket = _bucket_of(just_before, 3600)
         self.assertEqual(hourly, [(bucket, 1)] if bucket >= CUTOFF else [])
 
+    def test_restore_admitted_compact_offsets_roll_up_without_null_bucket_start(self) -> None:
+        # Restore admits ISO-8601 offsets without a colon (+0000, -0500, +0530)
+        # and wide offsets (+15:00) that SQLite's bare julianday() returns NULL for.
+        from history_service.system_backup import SystemBackupService
+
+        candidate = Path(self._temporary.name) / "compact-offsets.sqlite3"
+        candidate_store = HistoryStore(str(candidate))
+        samples = [
+            _sample("2026-11-03T10:15:00+0000", 10, metric_name="compact_utc"),
+            _sample("2026-11-03T05:45:00-0500", 25, metric_name="compact_utc"),
+            _sample("2026-11-03T10:30:00.123456+0000", 18, metric_name="compact_utc"),
+            _sample("2026-11-03T16:10:00+0530", 30, metric_name="compact_half_hour"),
+            _sample("2026-11-04T01:20:00+15:00", 40, metric_name="wide_offset"),
+        ]
+        candidate_store.insert_metric_samples(samples)
+        with closing(sqlite3.connect(":memory:")) as connection:
+            for item in samples:
+                self.assertIsNone(
+                    connection.execute("SELECT julianday(?)", (item.observed_at,)).fetchone()[0],
+                    item.observed_at,
+                )
+
+        SystemBackupService._validate_history_member(candidate)
+        self.store.restore_backup(candidate)
+        result = self._retain(batch_size=2)
+
+        self.assertEqual(result["metric_samples_removed"], len(samples))
+        self.assertFalse(result["has_more"])
+        self.assertEqual(
+            self._rollups("compact_utc"),
+            [
+                (3600, "2026-11-03T10:00:00+00:00", 3, 25.0, "2026-11-03T05:45:00-0500"),
+                (86400, "2026-11-03T00:00:00+00:00", 3, 25.0, "2026-11-03T05:45:00-0500"),
+            ],
+        )
+        self.assertEqual(
+            self._rollups("compact_half_hour"),
+            [
+                (3600, "2026-11-03T10:00:00+00:00", 1, 30.0, "2026-11-03T16:10:00+0530"),
+                (86400, "2026-11-03T00:00:00+00:00", 1, 30.0, "2026-11-03T16:10:00+0530"),
+            ],
+        )
+        self.assertEqual(
+            self._rollups("wide_offset"),
+            [
+                (3600, "2026-11-03T10:00:00+00:00", 1, 40.0, "2026-11-04T01:20:00+15:00"),
+                (86400, "2026-11-03T00:00:00+00:00", 1, 40.0, "2026-11-04T01:20:00+15:00"),
+            ],
+        )
+
+    def test_compact_offset_and_canonical_samples_merge_in_true_time_order(self) -> None:
+        # Both fall in 2026-11-03T10:00:00+00:00; 05:45-0500 (10:45 UTC) is later
+        # than 10:15+00:00, and must win regardless of arrival order or batch size.
+        earlier = "2026-11-03T10:15:00+00:00"
+        later = "2026-11-03T05:45:00-0500"
+        for mode in ("together_big", "together_one", "later_then_earlier", "earlier_then_later"):
+            with self.subTest(mode=mode):
+                metric = f"merge_{mode}"
+                if mode.startswith("together"):
+                    self.store.insert_metric_samples(
+                        [
+                            _sample(earlier, 15, metric_name=metric),
+                            _sample(later, 45, metric_name=metric),
+                        ]
+                    )
+                    self._retain(batch_size=1 if mode.endswith("one") else 100)
+                else:
+                    first, second = ((later, 45), (earlier, 15)) if mode == "later_then_earlier" else ((earlier, 15), (later, 45))
+                    self.store.insert_metric_samples([_sample(first[0], first[1], metric_name=metric)])
+                    self._retain(batch_size=100)
+                    self.store.insert_metric_samples([_sample(second[0], second[1], metric_name=metric)])
+                    self._retain(batch_size=100)
+                self.assertEqual(
+                    self._rollups(metric),
+                    [
+                        (3600, "2026-11-03T10:00:00+00:00", 2, 45.0, later),
+                        (86400, "2026-11-03T00:00:00+00:00", 2, 45.0, later),
+                    ],
+                )
+
+    def test_compact_offset_rolls_up_in_utf16_database(self) -> None:
+        utf16_path = Path(self._temporary.name) / "utf16-compact.sqlite3"
+        with closing(sqlite3.connect(utf16_path)) as connection:
+            connection.execute("PRAGMA encoding = 'UTF-16le'")
+            connection.execute("CREATE TABLE encoding_marker (value)")
+            connection.commit()
+        utf16_store = HistoryStore(str(utf16_path))
+        utf16_store.insert_metric_samples([_sample("2026-11-03T10:15:00+0000", 12, metric_name="utf16_compact")])
+
+        result = utf16_store.maintain_retention(
+            now=NOW,
+            raw_metric_retention_days=1,
+            event_retention_days=0,
+            hourly_rollup_retention_days=365,
+            daily_rollup_retention_days=365,
+            batch_size=100,
+            max_batches=20,
+        )
+
+        self.assertEqual(result["metric_samples_removed"], 1)
+        self.assertFalse(result["has_more"])
+        with closing(sqlite3.connect(utf16_path)) as connection:
+            rollups = connection.execute(
+                "SELECT bucket_seconds, bucket_start, sample_count, last_value, last_observed_at "
+                "FROM metric_rollups WHERE metric_name = 'utf16_compact' ORDER BY bucket_seconds"
+            ).fetchall()
+        self.assertEqual(
+            rollups,
+            [
+                (3600, "2026-11-03T10:00:00+00:00", 1, 12.0, "2026-11-03T10:15:00+0000"),
+                (86400, "2026-11-03T00:00:00+00:00", 1, 12.0, "2026-11-03T10:15:00+0000"),
+            ],
+        )
+
+    def test_submicrosecond_canonical_and_compact_offsets_share_one_bucket(self) -> None:
+        submicro = "9994" + "9" * 12
+        canonical = f"2026-11-03T23:59:59.{submicro}+00:00"
+        compact = f"2026-11-03T23:59:59.{submicro}+0000"
+        self.store.insert_metric_samples(
+            [
+                _sample(canonical, 10, metric_name="submicro_boundary"),
+                _sample(compact, 20, metric_name="submicro_boundary"),
+            ]
+        )
+        result = self._retain(batch_size=10)
+        self.assertEqual(result["metric_samples_removed"], 2)
+        hourly = [row for row in self._rollups("submicro_boundary") if row[0] == 3600]
+        daily = [row for row in self._rollups("submicro_boundary") if row[0] == 86400]
+        self.assertEqual(len(hourly), 1)
+        self.assertEqual(hourly[0][2], 2)
+        self.assertEqual(len(daily), 1)
+        self.assertEqual(daily[0][2], 2)
+
+    def test_embedded_nul_timestamp_is_rejected_at_admission(self) -> None:
+        from history_service.domain import history_utc_instant
+        from history_service.system_backup import SystemBackupService
+
+        for index, nul_ts in enumerate(
+            (
+                "2026-11-03\x0005:45:00-0500",
+                "2026-11-03T05:45:00+00:00\x00tail",
+                "2026-11-03T05:45:00.123456+00:00\x00tail",
+            )
+        ):
+            with self.subTest(nul_ts=repr(nul_ts)):
+                self.assertIsNone(history_utc_instant(nul_ts))
+                candidate = Path(self._temporary.name) / f"nul-timestamp-{index}.sqlite3"
+                candidate_store = HistoryStore(str(candidate))
+                candidate_store.insert_metric_samples([_sample(nul_ts, 11, metric_name="nul_ts")])
+                with self.assertRaises(ValueError):
+                    SystemBackupService._validate_history_member(candidate)
+
 
 if __name__ == "__main__":
     unittest.main()

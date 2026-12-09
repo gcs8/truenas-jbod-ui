@@ -12,7 +12,8 @@ time, and sibling helpers are called through `cls`, so a replacement made on
 the store module or class still reaches this code. This module does not
 import the store module. Multi-line SQL keeps the indentation it had in the
 class, so every statement is byte-for-byte the released text, except that
-rollup buckets are named from julianday() (#1320). The bounded-page
+rollup buckets are named from julianday() (#1320) with a normalized UTC
+instant fallback for restore-admitted offsets (#1698). The bounded-page
 statements of _remove_retention_page are new (#1268); retention batches use
 them, and the earlier per-table helpers keep their released text.
 """
@@ -24,6 +25,12 @@ import sqlite3
 from collections.abc import Callable
 from types import ModuleType
 from typing import Any
+
+# Normalize every stored timestamp through _history_utc_instant() on the raw
+# stored bytes before julianday() so canonical (+00:00), compact (+0000, -0500,
+# +0530), wide (+15:00), and sub-microsecond spellings share one consistent
+# precision and UTC instant across SQLite versions (#1698).
+_JULIANDAY_READING = "COALESCE(julianday(_history_utc_instant(CAST({column} AS BLOB))), julianday({column}))"
 
 
 def _register_retention_functions(store_module: ModuleType, connection: sqlite3.Connection) -> None:
@@ -67,7 +74,8 @@ def _newer_last_sample(store_module: ModuleType, new: str, old: str) -> str:
     into that bucket replaces it.
     """
 
-    day_new, day_old = f"julianday({new})", f"julianday({old})"
+    day_new = _JULIANDAY_READING.format(column=new)
+    day_old = _JULIANDAY_READING.format(column=old)
     return (
         f"CASE WHEN {day_new} > {day_old} THEN 1 WHEN {day_new} < {day_old} THEN 0 "
         f"WHEN ({day_new} IS NULL) <> ({day_old} IS NULL) THEN {day_old} IS NULL "
@@ -247,14 +255,17 @@ def _roll_up_selected_rows(
             + cls._expired_timestamp_predicate("bucket_start", "rowid", floored=False)
         )
         returning_parameters = cls._retention_bounds(rollup_cutoff)
-    # The bucket is named from julianday(), the same reading that ranks the
-    # samples below. strftime() on the text can name the hour before the
-    # one julianday() reads for a time in the last half millisecond of an
-    # hour, depending on the SQLite build and the UTC offset spelling (#1320).
+    # The bucket is named from the normalized julianday() reading, the same
+    # reading that ranks the samples below. strftime() on the text can name
+    # the hour before the one julianday() reads for a time in the last half
+    # millisecond of an hour, depending on the SQLite build and the UTC offset
+    # spelling (#1320), and bare julianday() returns NULL for restore-admitted
+    # offsets like +0000 (#1698).
+    observed_day = _JULIANDAY_READING.format(column="observed_at")
     if bucket_seconds == 3600:
-        bucket_expression = "strftime('%Y-%m-%dT%H:00:00+00:00', julianday(observed_at))"
+        bucket_expression = f"strftime('%Y-%m-%dT%H:00:00+00:00', {observed_day})"
     elif bucket_seconds == 86400:
-        bucket_expression = "strftime('%Y-%m-%dT00:00:00+00:00', julianday(observed_at))"
+        bucket_expression = f"strftime('%Y-%m-%dT00:00:00+00:00', {observed_day})"
     else:
         raise ValueError("Unsupported history rollup interval.")
     # The last value's order (see _newer_last_sample): SQLite's reading,
@@ -294,7 +305,7 @@ def _roll_up_selected_rows(
                     metric_samples.*,
                     ROW_NUMBER() OVER (
                         PARTITION BY {partition}
-                        ORDER BY julianday(observed_at) DESC, observed_at DESC, id DESC
+                        ORDER BY {observed_day} DESC, observed_at DESC, id DESC
                     ) AS rollup_rank
                 FROM metric_samples
                 WHERE id IN ({selected_rows})

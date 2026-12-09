@@ -86,7 +86,8 @@ def require_orderable_restored_timestamps(
         # sorts before it, so only TEXT can be ordered.
         count = connection.execute(
             f'SELECT count(*) FROM "{table_name}" WHERE typeof({column}) IS NOT \'text\' '
-            f"OR NOT COALESCE(({column} GLOB ? OR {column} GLOB ?) "
+            f"OR NOT COALESCE(instr({column}, char(0)) = 0 "
+            f"AND ({column} GLOB ? OR {column} GLOB ?) "
             f"AND strftime('%Y-%m-%dT%H:%M:%S', {column}) = substr({column}, 1, 19), 0) "
             f"AND NOT _history_retention_can_order(CAST({column} AS BLOB))",
             _SERVICE_TIMESTAMP_GLOBS,
