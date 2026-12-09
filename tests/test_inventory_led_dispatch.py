@@ -1,0 +1,96 @@
+from __future__ import annotations
+
+import unittest
+from unittest.mock import AsyncMock, Mock
+
+from app.models.domain import LedAction, SlotView
+from app.services import inventory as inventory_module
+from app.services.ssh_probe import SSHCommandResult
+from app.services.truenas_ws import TrueNASAPIError
+from tests.inventory_fixtures import InventoryLedFixtures, sg_aes_header
+
+
+class InventoryLedDispatchTests(InventoryLedFixtures, unittest.IsolatedAsyncioTestCase):
+    async def test_ses_preflight_not_dispatched_tracks_whether_any_locate_ran(self) -> None:
+        # CORE failed shelf read stops at preflight with not_dispatched=True.
+        core_slot = SlotView(
+            slot=7, slot_label="07", row_index=0, column_index=0, enclosure_id="shelf-a",
+            led_supported=True, led_backend="ssh",
+            ssh_ses_targets=[{"ses_device": "/dev/ses0", "ses_element_id": 7, "enclosure_id": "synthetic-shelf-a"}],
+        )
+        core_session = self.scripted_session({})
+        core_session.run_command_owned.side_effect = lambda command, **_kwargs: SSHCommandResult(
+            command=command, ok=False, stderr="synthetic map failure", exit_code=1,
+        )
+        core_service = self.ssh_led_service("core", core_slot, core_session)
+        with self.assertRaises(TrueNASAPIError) as core_refused:
+            await core_service.set_slot_led(7, LedAction.identify, "shelf-a", invalidate_snapshot=False)
+        self.assertTrue(core_refused.exception.not_dispatched)
+
+        # Multi-host sg_ses: when every host stops at preflight, not_dispatched stays True;
+        # once any host attempts --set=ident, not_dispatched must become False.
+        dual_cases = (
+            ("both_preflight_read_fail", TrueNASAPIError, True, False, False),
+            ("preflight_read_fail_then_moved", inventory_module.LedTargetMovedError, True, False, True),
+            ("locate_fail_then_preflight_read_fail", TrueNASAPIError, False, True, False),
+            ("locate_fail_then_moved", inventory_module.LedTargetMovedError, False, True, True),
+        )
+        for label, expected_exc, expected_not_dispatched, host_a_passes_preflight, host_b_moved in dual_cases:
+            with self.subTest(case=label):
+                slot = self.sg_slot(enclosure_id="synthetic-shelf-a")
+                slot.ssh_ses_targets = [
+                    {**slot.ssh_ses_targets[0], "ssh_host": "node-a.example.test"},
+                    {**slot.ssh_ses_targets[0], "ssh_host": "node-b.example.test", "ses_device": "/dev/sg9"},
+                ]
+                slot.led_backend = "quantastor_sg_ses"
+                service = self.led_service("quantastor", slot)
+                service.schedule_led_snapshot_refresh = Mock()
+
+                async def run_seq(
+                    target_host: str | None,
+                    commands: list[str],
+                    *,
+                    then=None,
+                    _a_ok: bool = host_a_passes_preflight,
+                    _b_moved: bool = host_b_moved,
+                ) -> list[tuple[SSHCommandResult, float]]:
+                    out: list[tuple[SSHCommandResult, float]] = []
+                    pending = list(commands)
+                    while pending:
+                        for cmd in pending:
+                            if " -p aes " in cmd:
+                                if target_host == "node-a.example.test":
+                                    res = (
+                                        SSHCommandResult(command=cmd, ok=True, stdout=sg_aes_header("synthetic-shelf-a"), exit_code=0)
+                                        if _a_ok
+                                        else SSHCommandResult(command=cmd, ok=False, stderr="aes fail", exit_code=1)
+                                    )
+                                elif _b_moved:
+                                    res = SSHCommandResult(command=cmd, ok=True, stdout=sg_aes_header("synthetic-shelf-b"), exit_code=0)
+                                else:
+                                    res = SSHCommandResult(command=cmd, ok=False, stderr="aes fail", exit_code=1)
+                            else:
+                                res = SSHCommandResult(command=cmd, ok=False, stderr="locate failed", exit_code=1)
+                            out.append((res, 0.0))
+                        if then is None:
+                            break
+                        pending, then = then([r for r, _d in out]), None
+                    return out
+
+                service._run_led_ssh_sequence = AsyncMock(side_effect=run_seq)
+                with self.assertRaises(expected_exc) as refused:
+                    await service.set_slot_led(0, LedAction.identify, "shelf-a", invalidate_snapshot=False)
+                self.assertEqual(refused.exception.not_dispatched, expected_not_dispatched)
+
+        # API fallback to SES preflight refusal must stay not_dispatched=False because API ran first.
+        api_slot = self.sg_slot(enclosure_id="synthetic-shelf-a")
+        api_slot.led_backend = "api"
+        api_slot.ssh_ses_device, api_slot.ssh_ses_element_id = "/dev/sg27", 0
+        api_session = self.scripted_session({
+            "-p aes /dev/sg27": self.SG_AES_SHELF_A.replace("synthetic-shelf-a", "synthetic-shelf-b"),
+        })
+        api_service = self.ssh_led_service("scale", api_slot, api_session)
+        api_service.truenas_client.set_slot_status = AsyncMock(side_effect=TrueNASAPIError("API failed"))
+        with self.assertRaises(inventory_module.LedTargetMovedError) as api_refused:
+            await api_service.set_slot_led(0, LedAction.identify, "shelf-a", invalidate_snapshot=False)
+        self.assertFalse(api_refused.exception.not_dispatched)

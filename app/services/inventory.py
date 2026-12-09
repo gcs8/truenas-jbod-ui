@@ -88,6 +88,7 @@ from app.services.disk_sync_status import (
     _parse_disk_inventory_sync_job_id,
 )
 from app.services.inventory_accounting import DiskRetentionAccounting, build_disk_retention_accounting
+from app.services.inventory_led_dispatch import InventoryLedDispatchMixin
 from app.services import inventory_projection as _inventory_projection
 from app.services import inventory_sources as _inventory_sources
 from app.services.inventory_sources import (
@@ -1867,7 +1868,9 @@ def slot_detail_collection_binding(system: SystemConfig) -> str:
     return f"sha256:{digest[:32]}"
 
 
-class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixin, DiskSyncStatusMixin):
+class InventoryService(
+    InventorySnapshotReadMixin, InventorySourceCollectionMixin, DiskSyncStatusMixin, InventoryLedDispatchMixin,
+):
     # Class defaults keep partially built services (tests, adapters) readable.
     _smp_counter_capability: str | None = None
     _smp_counter_checked_at = 0.0
@@ -6168,68 +6171,6 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         capability = write_capability(self.settings.config_file, self.system)
         if capability.status != "available":
             raise BootstrapWritesUnavailable(capability.summary)
-
-    @staticmethod
-    def _led_pre_dispatch_error(message: str) -> TrueNASAPIError:
-        exc = TrueNASAPIError(message)
-        exc.not_dispatched = True
-        return exc
-
-    def _bmc_led_inflight_map(self) -> dict[tuple[int, int], asyncio.Task[None]]:
-        inflight = getattr(self, "_bmc_led_inflight", None)
-        if inflight is None:
-            inflight = {}
-            self._bmc_led_inflight = inflight
-        return inflight
-
-    async def _run_bmc_drive_identify(
-        self,
-        controller_id: int,
-        physical_index: int,
-        active: bool,
-    ) -> None:
-        bmc_service = self.bmc_service
-        assert bmc_service is not None
-        drive_key = (controller_id, physical_index)
-        inflight = self._bmc_led_inflight_map()
-        while True:
-            prior = inflight.get(drive_key)
-            if prior is None or prior.done():
-                break
-            try:
-                await asyncio.shield(prior)
-            except asyncio.CancelledError:
-                if not prior.cancelled():
-                    raise
-            except Exception:
-                pass
-        cancel_before_dispatch = threading.Event()
-
-        def run_identify() -> None:
-            if cancel_before_dispatch.is_set():
-                return
-            bmc_service.set_drive_identify(controller_id, physical_index, active)
-
-        async def worker() -> None:
-            if cancel_before_dispatch.is_set():
-                return
-            await asyncio.to_thread(run_identify)
-
-        worker_task = asyncio.create_task(worker())
-        inflight[drive_key] = worker_task
-
-        def cleanup(done_task: asyncio.Task[None]) -> None:
-            if not done_task.cancelled():
-                done_task.exception()
-            if inflight.get(drive_key) is done_task:
-                inflight.pop(drive_key, None)
-
-        worker_task.add_done_callback(cleanup)
-        try:
-            await asyncio.shield(worker_task)
-        except asyncio.CancelledError:
-            cancel_before_dispatch.set()
-            raise
 
     async def set_slot_led(
         self,
@@ -16945,35 +16886,6 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                 }
             ],
         )
-
-    @staticmethod
-    def _led_command_failure_detail(result: SSHCommandResult) -> str:
-        return (
-            _bounded_middleware_text(result.stderr)
-            or _bounded_middleware_text(result.stdout)
-            or f"exit {result.exit_code}"
-        )
-
-    @classmethod
-    def _led_command_failure(
-        cls,
-        message: str,
-        result: SSHCommandResult,
-        *,
-        not_dispatched: bool = False,
-    ) -> TrueNASAPIError:
-        """A fixed message; the command's output is only the action reason."""
-
-        exc = TrueNASAPIError(message, reason=cls._led_command_failure_detail(result))
-        exc.not_dispatched = not_dispatched
-        return exc
-
-    @staticmethod
-    def _led_failure_text(exc: TrueNASAPIError) -> str:
-        """One path's failure for the action response: the message and its reason."""
-
-        reason = bounded_remote_reason(exc.reason)
-        return f"{str(exc).rstrip('.')}: {reason}" if reason else str(exc)
 
     async def _run_ssh_command(
         self, command: str, host: str | None = None, *, timeout_seconds: float | None = None
