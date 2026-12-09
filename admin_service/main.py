@@ -26,6 +26,7 @@ from admin_service.route_support import (
 from admin_service.routes import build_router
 from app import __version__
 from app.config import current_service_role
+from app.http_compression import SmartGZipMiddleware
 from app.metrics import install_metrics, metrics_path
 from app.router_inclusion import include_router_preserving_route_objects
 from app.services.inventory_registry import SystemNotConfiguredError
@@ -121,6 +122,7 @@ def create_app() -> FastAPI:
         )
 
     app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
+    app.add_middleware(SmartGZipMiddleware, minimum_size=512, compresslevel=5)
     install_metrics(app, service_name="enclosure-admin", version=__version__)
 
     include_router_preserving_route_objects(

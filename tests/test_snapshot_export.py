@@ -3726,5 +3726,265 @@ class HistoryResponseContractTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result[0]["detail"], "History unavailable.")
 
 
+class SnapshotExportPerformanceAndParityTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        for cache in (EXPORT_HISTORY_CACHE, EXPORT_RENDER_CACHE, EXPORT_ZIP_CACHE):
+            cache.clear()
+        self.addCleanup(self._clear_caches)
+
+    @staticmethod
+    def _clear_caches() -> None:
+        for cache in (EXPORT_HISTORY_CACHE, EXPORT_RENDER_CACHE, EXPORT_ZIP_CACHE):
+            cache.clear()
+
+    @staticmethod
+    def _reference_redact_string(redactor: SnapshotRedactor, value: str) -> str:
+        """Sequential per-token regex baseline for exact byte-for-byte parity checks."""
+        redacted = value
+        for original, replacement in redactor.token_replacements:
+            if original.casefold() in redactor.configured_hostname_keys:
+                pattern = re.compile(
+                    rf"(?<![A-Za-z0-9_.-]){re.escape(original)}{snapshot_export.FQDN_CONTINUATION_PATTERN}(?![A-Za-z0-9_-])",
+                    re.IGNORECASE,
+                )
+                redacted = pattern.sub(lambda _match: replacement, redacted)
+            elif original and original in redacted:
+                continuation = (
+                    snapshot_export.FQDN_CONTINUATION_PATTERN
+                    if "." in original and original in redactor.system_aliases
+                    else ""
+                )
+                pattern = re.compile(rf"(?<![A-Za-z0-9]){re.escape(original)}{continuation}(?![A-Za-z0-9])")
+                redacted = pattern.sub(lambda _match: replacement, redacted)
+        redacted = snapshot_export.IPV4_RANGE_PATTERN.sub(redactor._redact_ipv4_range_match, redacted)
+        return snapshot_export.IP_ADDRESS_PATTERN.sub(redactor._redact_address_match, redacted)
+
+    def test_precompiled_redactor_matches_reference_loop_for_overlapping_special_chars_and_case(self) -> None:
+        snapshot = build_snapshot()
+        snapshot.systems = [
+            SystemOption(id="box.dept", label="box.dept", platform="linux"),
+            SystemOption(id="tn.lab", label="tn.lab", platform="linux"),
+        ]
+        snapshot.selected_system_id = "box.dept"
+        snapshot.selected_system_label = "box.dept"
+        snapshot.enclosures = [
+            EnclosureOption(id="nas01.mgmt", label="Front Shelf", raw_label="shelf+[01](a.b)$^?"),
+            EnclosureOption(id="nas01.shelf", label="box.dept.enc", raw_label="rack\\1*test"),
+        ]
+        snapshot.slots[0].serial = "SANITIZED-ALPHA-123456"
+        snapshot.slots[0].raw_status = {"serial_hint": "SANITIZED-ALPHA"}
+        redactor = SnapshotRedactor(
+            snapshot,
+            {"0": {"serial": "SER 654321"}},
+            {},
+            configured_hostnames=["nas01.mgmt.example.com", "nas01.lab.invalid", "nas01"],
+        )
+
+        samples = [
+            "nas01.mgmt.example.com",  # Case A: FQDN host vs shorter non-host prefix
+            "nas01.Front Shelf",  # Case B: host prefix + space-bearing token
+            "tn.lab.SER 654321",  # Case C: dotted system alias + serial with space
+            "polled NAS01.LAB.INVALID and nas01.extra.invalid at 192.0.2.10",
+            "polled nas01.lab.\u0131nvalid non-ascii casefold edge",
+            "nas01-mgmt and xnas01 stay literal while nas01:22 redacts",
+            "enclosure nas01.shelf on box.dept.enc and box.dept.other and box.dept",
+            "special chars shelf+[01](a.b)$^? and rack\\1*test in message",
+            "overlapping SANITIZED-ALPHA-123456 beside SANITIZED-ALPHA",
+            "timestamp 2026-09-02T12:34:56+00:00 mac aa:bb:cc:dd:ee:ff range 192.0.2.1-192.0.2.9",
+            "clean prose without sensitive tokens",
+        ]
+        for text in samples:
+            with self.subTest(text=text):
+                self.assertEqual(redactor.redact_object(text), self._reference_redact_string(redactor, text))
+        self.assertEqual(redactor.redact_object("nas01.mgmt.example.com"), redactor.system_aliases["nas01"])
+        self.assertEqual(redactor.redact_object("nas01.Front Shelf"), redactor.system_aliases["nas01"])
+        self.assertEqual(redactor.redact_object("tn.lab.SER 654321"), f"{redactor.system_aliases['tn.lab']}....4321")
+
+        # After warm-up, redacting additional strings must not recompile regexes.
+        with patch.object(snapshot_export.re, "compile", wraps=re.compile) as compile_spy:
+            for index in range(25):
+                self.assertEqual(
+                    redactor.redact_object(f"event {index} on NAS01.lab.invalid"),
+                    f"event {index} on {redactor.system_aliases['nas01']}",
+                )
+        compile_spy.assert_not_called()
+
+        # Deterministic 5,000-case differential fuzz against the exact sequential reference.
+        import random
+
+        rng = random.Random(1719)
+        atoms = [
+            "nas01", "NAS01", "nas01.mgmt", "nas01.mgmt.example.com", "NAS01.LAB.INVALID",
+            "Front Shelf", "tn.lab", "tn.lab.extra", "box.dept", "box.dept.enc",
+            "SER 654321", "SANITIZED-ALPHA", "SANITIZED-ALPHA-123456",
+            "shelf+[01](a.b)$^?", "rack\\1*test", "nas01-mgmt", "xnas01", "192.0.2.10", "clean", "foo",
+        ]
+        seps = ["", ".", "-", "_", " ", ":", "/", ".extra."]
+        for _ in range(5000):
+            parts = [rng.choice(atoms) for _ in range(rng.randint(1, 4))]
+            text = "".join(p + (rng.choice(seps) if i + 1 < len(parts) else "") for i, p in enumerate(parts))
+            self.assertEqual(redactor.redact_object(text), self._reference_redact_string(redactor, text), msg=text)
+
+    def test_long_serial_is_redacted_without_building_a_prefilter(self) -> None:
+        serial = "SANITIZED-" + "x" * 512 + "1234"
+        redactor = SnapshotRedactor(build_snapshot(), {"0": {"serial": serial}}, {})
+        with patch.object(redactor, "_build_trie_pattern", side_effect=AssertionError("oversized token entered trie")):
+            self.assertEqual(redactor.redact_object(f"replaced {serial}"), "replaced ...1234")
+
+    def test_precompiled_redactor_invalidates_cache_on_dynamic_token_registration(self) -> None:
+        redactor = SnapshotRedactor(build_snapshot(), {}, {})
+        self.assertEqual(redactor.redact_object("baseline prose"), "baseline prose")
+        before_tokens = list(redactor.token_replacements)
+
+        with patch.object(snapshot_export.re, "compile", wraps=re.compile) as compile_spy:
+            minted = redactor.redact_object({"enclosure_id": "2"})["enclosure_id"]
+            again = redactor.redact_object({"enclosure_id": "2"})["enclosure_id"]
+            prose = redactor.redact_object("bay 2 ok")
+        compile_spy.assert_not_called()
+        self.assertRegex(minted, r"^enc-\d{2}$")
+        self.assertEqual(again, minted)
+        self.assertEqual(redactor.token_replacements, before_tokens)
+        self.assertEqual(prose, "bay 2 ok")
+
+        redactor.enclosure_aliases["late-shelf-99"] = "enc-99"
+        redactor.token_replacements = redactor._build_token_replacements()
+        self.assertEqual(redactor.redact_object("moved disk into late-shelf-99"), "moved disk into enc-99")
+
+    def test_dump_model_cached_rejects_stale_id_collision(self) -> None:
+        snap_a, snap_b = build_snapshot(), build_snapshot()
+        snap_b.selected_system_label = "Different Host"
+        cache: dict[int, tuple[Any, dict[str, Any]]] = {id(snap_b): (snap_a, {"stale": True})}
+        dumped = SnapshotExportService._dump_model_cached(snap_b, cache)
+        self.assertEqual(dumped["selected_system_label"], "Different Host")
+        redactor = SnapshotRedactor(snap_a, {}, {}, _precomputed_snapshot_dumps={id(snap_b): (snap_a, {"stale": True})})
+        self.assertEqual(redactor._dump_snapshot(snap_b)["selected_system_label"], "Different Host")
+
+    async def test_oversize_redacted_export_redacts_history_once_and_deduplicates_model_dumps(self) -> None:
+        snapshot = build_snapshot()
+        exporter = SnapshotExportService(
+            Settings(),
+            DenseHistoryBackend(),  # type: ignore[arg-type]
+            templates,
+            size_limit_bytes=1,
+        )
+        original_dump = InventorySnapshot.model_dump
+        dump_count = 0
+
+        def counting_dump(model: InventorySnapshot, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            nonlocal dump_count
+            dump_count += 1
+            return original_dump(model, *args, **kwargs)
+
+        with (
+            patch.object(
+                SnapshotRedactor, "redact_history_cache", autospec=True, side_effect=SnapshotRedactor.redact_history_cache
+            ) as redact_history,
+            patch.object(InventorySnapshot, "model_dump", counting_dump),
+        ):
+            rendered = await exporter.build_enclosure_snapshot_html(
+                request=build_request(),
+                snapshot=snapshot,
+                smart_summary_cache=build_smart_summary_cache(),
+                selected_slot=0,
+                history_window_hours=24,
+                io_chart_mode="total",
+                redact_sensitive=True,
+                configured_hostnames=["storage-host.example.test"],
+            )
+
+        self.assertEqual(redact_history.call_count, 1)
+        # 1 raw dump + 1 redacted dump across cache key, retained bytes, redactor, context, and cache sizing.
+        self.assertLessEqual(dump_count, 2)
+        self.assertNotEqual(rendered.export_meta["downsampling_label"], "None")
+        self.assertNotIn("Archive CORE", rendered.html)
+        self.assertNotIn("ABC123456", rendered.html)
+
+    async def test_redacted_export_offloads_redaction_and_serialization_without_blocking_event_loop(self) -> None:
+        snapshot = build_snapshot()
+        exporter = SnapshotExportService(
+            Settings(),
+            DenseHistoryBackend(),  # type: ignore[arg-type]
+            templates,
+        )
+        loop = asyncio.get_running_loop()
+        loop_released = threading.Event()
+        original_redact_object = SnapshotRedactor.redact_object
+        first_call = True
+
+        def blocking_redact_object(redactor: SnapshotRedactor, value: Any, path: tuple[Any, ...] = ()) -> Any:
+            nonlocal first_call
+            if first_call:
+                first_call = False
+                loop.call_soon_threadsafe(loop_released.set)
+                if not loop_released.wait(timeout=wait_bounds.HANG_TIMEOUT_SECONDS):
+                    raise AssertionError("SnapshotRedactor execution blocked the event loop")
+            return original_redact_object(redactor, value, path)
+
+        ticks = 0
+        stop = False
+
+        async def concurrent_ticker() -> None:
+            nonlocal ticks
+            while not stop:
+                ticks += 1
+                await asyncio.sleep(0)
+
+        ticker_task = asyncio.create_task(concurrent_ticker())
+        try:
+            with patch.object(SnapshotRedactor, "redact_object", blocking_redact_object):
+                rendered = await exporter.build_enclosure_snapshot_html(
+                    request=build_request(),
+                    snapshot=snapshot,
+                    smart_summary_cache=build_smart_summary_cache(),
+                    selected_slot=0,
+                    history_window_hours=24,
+                    io_chart_mode="total",
+                    redact_sensitive=True,
+                )
+        finally:
+            stop = True
+            await ticker_task
+
+        self.assertTrue(loop_released.is_set())
+        self.assertGreater(ticks, 1)
+        self.assertEqual(rendered.export_meta["redaction"], "partial")
+        self.assertNotIn("Archive CORE", rendered.html)
+
+    async def test_redacted_export_offload_preserves_coordinator_cancellation_semantics(self) -> None:
+        coordinator = snapshot_export.SnapshotExportWorkCoordinator(
+            max_concurrency=1, max_pending_keys=1, max_retained_bytes=32 * 1024 * 1024,
+        )
+        exporter = SnapshotExportService(
+            Settings(), FakeHistoryBackend(), templates, work_coordinator=coordinator,  # type: ignore[arg-type]
+        )
+        entered = threading.Event()
+        release = threading.Event()
+        original_redact = SnapshotRedactor.redact_snapshot
+
+        def blocked_redact(redactor: SnapshotRedactor, snap: InventorySnapshot) -> InventorySnapshot:
+            entered.set()
+            release.wait(timeout=wait_bounds.HANG_TIMEOUT_SECONDS)
+            return original_redact(redactor, snap)
+
+        with patch.object(SnapshotRedactor, "redact_snapshot", blocked_redact):
+            task = asyncio.create_task(
+                exporter.build_enclosure_snapshot_html(
+                    request=build_request(), snapshot=build_snapshot(),
+                    smart_summary_cache=build_smart_summary_cache(), selected_slot=0,
+                    history_window_hours=24, io_chart_mode="total", redact_sensitive=True,
+                )
+            )
+            self.assertTrue(await asyncio.to_thread(entered.wait, wait_bounds.HANG_TIMEOUT_SECONDS))
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertEqual(coordinator.pending_key_count, 1)
+            self.assertEqual(coordinator.active_count, 1)
+            release.set()
+            await wait_bounds.wait_until(lambda: coordinator.pending_key_count == 0)
+        self.assertEqual(coordinator.active_count, 0)
+        self.assertEqual(coordinator.retained_bytes, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

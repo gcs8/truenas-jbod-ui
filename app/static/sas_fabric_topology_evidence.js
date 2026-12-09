@@ -53,7 +53,20 @@ function phyRoles(model, id, phy) {
       unread.push("its row names no attached device type");
       add("unread");
     }
-    const listing = list(model.censusRows).filter((port) => (chipOfNode(model, port.owner_id)?.id || port.owner_id) === chip && list(port.phys).includes(phy));
+    if (!model._censusByChipPhy) {
+      const byChipPhy = new Map();
+      for (const port of list(model.censusRows)) {
+        const ownerChip = chipOfNode(model, port.owner_id)?.id || port.owner_id;
+        for (const p of list(port.phys)) {
+          const pk = `${ownerChip}|${p}`;
+          let arr = byChipPhy.get(pk);
+          if (!arr) { arr = []; byChipPhy.set(pk, arr); }
+          arr.push(port);
+        }
+      }
+      model._censusByChipPhy = byChipPhy;
+    }
+    const listing = model._censusByChipPhy.get(key) || [];
     const records = listing.filter((port) => port.state === "read");
     if (listing.some((port) => port.state === "ambiguous")) unread.unshift(`the transport census names it by ${listing.find((port) => port.state === "ambiguous").ambiguous.join(", ")}, a PHY name on more than one row, so that record identifies no PHY`);
     if (listing.some((port) => !["read", "ambiguous"].includes(port.state))) unread.unshift("its transport census record was not read");
@@ -81,7 +94,23 @@ function phyRoles(model, id, phy) {
       else if (remote) targets.set(`kind:${port.remote_id}`, `${nodeName(model, port.remote_id)}, which is not an expander`);
       else if (port.remote_id && !address) targets.set(`id:${port.remote_id}`, `a device not in this payload (${port.remote_id})`);
       if (address) {
-        const found = [...new Set(model.nodes.filter((entry) => entry.kind === "expander" && [entry.address, sasAddressOf(entry.rawId)].includes(address)).map((entry) => chipOfNode(model, entry.id)?.id || entry.id))];
+        if (!model._expandersByAddress) {
+          const byAddr = new Map();
+          const addAddr = (addr, chipId) => {
+            if (!addr) return;
+            let set = byAddr.get(addr);
+            if (!set) { set = new Set(); byAddr.set(addr, set); }
+            set.add(chipId);
+          };
+          for (const entry of model.nodes) {
+            if (entry.kind !== "expander") continue;
+            const cid = chipOfNode(model, entry.id)?.id || entry.id;
+            addAddr(entry.address, cid);
+            addAddr(sasAddressOf(entry.rawId), cid);
+          }
+          model._expandersByAddress = byAddr;
+        }
+        const found = [...(model._expandersByAddress.get(address) || [])];
         const keyed = found.length === 1 ? found[0] : found.length > 1 ? `ambiguous:${address}` : `address:${address}`;
         targets.set(keyed, found.length === 1 ? nodeName(model, found[0]) : found.length > 1 ? `SAS address ${address}, which more than one expander here carries` : `a device not in this payload (${address})`);
       }
@@ -109,14 +138,47 @@ function targetWords(targets) {
 // device per record.
 function handleDevices(model, id, handle) {
     if (!handle) return { expanders: [], bays: [], seps: [], hbas: [] };
-    const expanders = new Set([...model.nodes.filter((entry) => entry.kind === "expander" && entry.controllerId === id && model.sas.expanders.get(entry.id)?.handle === handle).map((entry) => entry.id),
-      ...[...model.sas.expanders.values()].filter((record) => record.units.has(id) && record.handles.has(handle)).map((record) => record.id)]);
+    if (!model._handleDeviceIndex) {
+      const expByKey = new Map();
+      const bayByKey = new Map();
+      const hbaByKey = new Set();
+      const addMapSet = (map, key, val) => {
+        let s = map.get(key);
+        if (!s) { s = new Set(); map.set(key, s); }
+        s.add(val);
+      };
+      for (const entry of model.nodes) {
+        if (entry.kind === "expander") {
+          const rec = model.sas.expanders.get(entry.id);
+          if (rec?.handle) addMapSet(expByKey, `${entry.controllerId}|${rec.handle}`, entry.id);
+        }
+      }
+      for (const record of model.sas.expanders.values()) {
+        for (const unit of record.units) {
+          for (const h of record.handles) addMapSet(expByKey, `${unit}|${h}`, record.id);
+        }
+      }
+      for (const bay of model.bays) {
+        for (const port of bay.ports) {
+          if (port.handle) addMapSet(bayByKey, `${port.controllerId}|${port.handle}`, bay);
+        }
+      }
+      for (const [cid, ctrl] of model.sas.controllers.entries()) {
+        for (const row of list(ctrl?.phys)) {
+          if (row.ownHandle) hbaByKey.add(`${cid}|${row.ownHandle}`);
+        }
+      }
+      model._handleDeviceIndex = { expByKey, bayByKey, hbaByKey };
+    }
+    const key = `${id}|${handle}`;
+    const idx = model._handleDeviceIndex;
+    const expanders = idx.expByKey.get(key);
+    const bays = idx.bayByKey.get(key);
     return {
-      expanders: [...expanders].map((key) => model.nodeById.get(key) || { id: key }),
-      bays: [...new Set(model.bays.filter((bay) => bay.ports.some((port) => port.controllerId === id && port.handle === handle)))],
+      expanders: expanders ? [...expanders].map((k) => model.nodeById.get(k) || { id: k }) : [],
+      bays: bays ? [...bays] : [],
       seps: list(model.sas.seps?.get(id)?.get(handle)),
-      // The HBA itself, where any of its rows gives the handle as its own.
-      hbas: list(model.sas.controllers.get(id)?.phys).some((row) => row.ownHandle === handle) ? [id] : [],
+      hbas: idx.hbaByKey.has(key) ? [id] : [],
     };
   }
 
@@ -665,9 +727,13 @@ function ownerIndex(model) {
   }
 
 function phyOwner(model, id, phy) {
+    const chip = context.chipOfNode(model, id)?.id || id;
+    const cacheKey = `${chip}|${phy}`;
+    if (!model._phyOwnerCache) model._phyOwnerCache = new Map();
+    if (model._phyOwnerCache.has(cacheKey)) return model._phyOwnerCache.get(cacheKey);
     // A list of a link this view does not draw disputes a bay's or a
     // cable's claim; with no other claimant it names no owner to show.
-    const held = ownerIndex(model).get(`${context.chipOfNode(model, id)?.id || id}|${phy}`) || [];
+    const held = ownerIndex(model).get(cacheKey) || [];
     const claimants = held.some((item) => item.kind !== "list") ? held : [];
     const reading = context.phyReading(model, id, phy);
     const bays = claimants.filter((item) => item.kind === "bay").map((item) => item.bay);
@@ -689,7 +755,6 @@ function phyOwner(model, id, phy) {
     const handleBay = claimants.find((item) => item.kind === "bay" && item.handle);
     // The disks named on the PHY: its census records' and each claiming
     // bay's own paths on it, one per identity.
-    const chip = context.chipOfNode(model, id)?.id || id;
     const bayPlaces = claimants.filter((item) => item.kind === "bay").flatMap((item) => item.bay.ports
       .filter((port) => port.sasAddress && (context.chipOfNode(model, port.expanderId)?.id || port.expanderId) === chip && (port.phy ? port.phy.phy === phy : context.list(port.phys).includes(phy)))
       .map((port) => ({ address: port.sasAddress, bayId: item.bay.bayId, bayLabel: item.bay.label })));
@@ -747,7 +812,9 @@ function phyOwner(model, id, phy) {
     // A PHY no claimant owns and no read evidence classifies: why its role
     // is not read, where something says so.
     const note = known || disputed ? "" : evidence.has("unknown") ? `role ${context.NOT_READ}: ${says("unknown")}` : (!evidence.size || evidence.has("unread")) && ledger.unread.length ? `role ${context.NOT_READ}: ${ledger.unread[0]}` : "";
-    return { bays, cables, claimants, known, kind: known ? sole.kind : "", link: known && sole.kind === "cable" ? sole.link : null, disputed, reading, text, note, summary, roles: evidence, targetClash: cableClash === "target" };
+    const result = { bays, cables, claimants, known, kind: known ? sole.kind : "", link: known && sole.kind === "cable" ? sole.link : null, disputed, reading, text, note, summary, roles: evidence, targetClash: cableClash === "target" };
+    model._phyOwnerCache.set(cacheKey, result);
+    return result;
   }
 
 // Every disk port address no one place identifies, over the whole payload
