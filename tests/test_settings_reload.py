@@ -835,6 +835,8 @@ class MainAppWiringTests(ConfigReloadTestCase):
             asyncio.run(application.state.config_reloader.check_now())
         route = next(route for route in application.routes if getattr(route, "path", "") == "/api/inventory")
 
+        from starlette.datastructures import Headers
+
         class _Service:
             system = type("S", (), {"id": "alpha", "truenas": type("T", (), {"platform": "scale"})()})()
 
@@ -847,7 +849,7 @@ class MainAppWiringTests(ConfigReloadTestCase):
         request = type(
             "Req",
             (),
-            {"app": application, "url": type("U", (), {"scheme": "http", "netloc": "ui.example.test"})(), "headers": {}},
+            {"app": application, "url": type("U", (), {"scheme": "http", "netloc": "ui.example.test"})(), "headers": Headers()},
         )()
         with patch("app.routes.get_inventory_registry", return_value=registry):
             response = asyncio.run(route.endpoint(request=request, force=False, system_id=None, enclosure_id=None))

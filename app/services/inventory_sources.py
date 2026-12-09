@@ -473,26 +473,49 @@ class InventorySourceCollectionMixin:
                 ],
             ]
         )
+        def _index_enclosures(enclosures: list[Any]) -> dict[tuple[Any, Any], Any]:
+            indexed: dict[tuple[Any, Any], Any] = {}
+            for enclosure in enclosures:
+                for device in (enclosure.ses_device, *enclosure.ses_devices):
+                    indexed.setdefault((enclosure.enclosure_id, device), enclosure)
+            return indexed
+
+        auth_enclosure_index = _index_enclosures(authoritative_enclosures)
         for overlay in overlays:
             if overlay is authoritative:
                 continue
+            overlay_enclosure_index = _index_enclosures(overlay.ses_enclosures)
+            overlay_by_slot_number: dict[Any, list[tuple[dict[str, Any], Any]]] = {}
+            for payload in overlay.ses_slot_candidates.values():
+                if not isinstance(payload, dict):
+                    continue
+                slot_num = payload.get("ses_slot_number")
+                if slot_num is None:
+                    continue
+                other_enclosure = overlay_enclosure_index.get(
+                    (payload.get("enclosure_id"), payload.get("ses_device"))
+                )
+                if other_enclosure is None:
+                    continue
+                overlay_by_slot_number.setdefault(slot_num, []).append((payload, other_enclosure))
+            if not overlay_by_slot_number:
+                continue
             supplemental_candidates: dict[int, dict[str, Any]] = {}
             for slot, primary in authoritative.ses_slot_candidates.items():
+                slot_num = primary.get("ses_slot_number")
+                if slot_num is None:
+                    continue
+                matching_overlays = overlay_by_slot_number.get(slot_num)
+                if not matching_overlays:
+                    continue
                 # A merged same-host enclosure can retain a slot on another SES path.
-                primary_enclosure = next((enclosure for enclosure in authoritative_enclosures
-                    if enclosure.enclosure_id == primary.get("enclosure_id")
-                    and primary.get("ses_device") in [enclosure.ses_device, *enclosure.ses_devices]), None)
+                primary_enclosure = auth_enclosure_index.get(
+                    (primary.get("enclosure_id"), primary.get("ses_device"))
+                )
                 if primary_enclosure is None:
                     continue
-                for payload in overlay.ses_slot_candidates.values():
-                    if not isinstance(payload, dict) or primary.get("ses_slot_number") is None:
-                        continue
-                    other_enclosure = next((enclosure for enclosure in overlay.ses_enclosures
-                        if enclosure.enclosure_id == payload.get("enclosure_id")
-                        and payload.get("ses_device") in [enclosure.ses_device, *enclosure.ses_devices]), None)
-                    if (other_enclosure is None
-                        or not _facade._ses_enclosures_share_identity(primary_enclosure, other_enclosure)
-                        or primary.get("ses_slot_number") != payload.get("ses_slot_number")):
+                for payload, other_enclosure in matching_overlays:
+                    if not _facade._ses_enclosures_share_identity(primary_enclosure, other_enclosure):
                         continue
                     supplemental_candidates[slot] = {
                         "ses_targets": payload.get("ses_targets", []),

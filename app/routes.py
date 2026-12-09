@@ -68,6 +68,7 @@ from app.perf import (
     perf_stage,
 )
 from app.settings_reload import config_reload_problems
+from app.snapshot_http_cache import cached_inventory_response, model_etag_response
 from app.route_support import (
     get_settings,
     INVALID_MAPPING_BUNDLE_DETAIL,
@@ -99,6 +100,7 @@ from app.route_support import (
     resolve_read_layout_slots,
     resolve_read_ui_write_policy,
     runtime_warnings_for,
+    storage_probe_is_fresh,
     known_hosts_warnings_for,
     ssh_key_warnings_for,
     readback_after_write,
@@ -928,10 +930,11 @@ def build_router() -> APIRouter:
     async def get_inventory(
         request: Request,
         force: bool = False,
+        reuse_sources: bool = False,
         system_id: str | None = None,
         enclosure_id: str | None = None,
         retention_scope: Literal["enclosure", "system"] = "enclosure",
-    ) -> JSONResponse:
+    ) -> Response:
         service = route_service(
             system_id,
             enclosure_id=enclosure_id,
@@ -951,31 +954,32 @@ def build_router() -> APIRouter:
         else:
             # A forced read is the user's Refresh: it joins a running
             # background refresh rather than answering busy (#1139).
+            snapshot_kwargs: dict[str, Any] = {
+                "force_refresh": force,
+                "selected_enclosure_id": enclosure_id,
+                "allow_stale_cache": not force,
+                "require_discovery": True,
+            }
+            if force and reuse_sources:
+                snapshot_kwargs["force_source_refresh"] = False
             with user_refresh(force):
-                snapshot = await service.get_snapshot(
-                    force_refresh=force,
-                    selected_enclosure_id=enclosure_id,
-                    allow_stale_cache=not force,
-                    require_discovery=True,
-                )
+                snapshot = await service.get_snapshot(**snapshot_kwargs)
             retention = None
-        payload = snapshot.model_dump(mode="json")
-        if retention is not None:
-            payload["summary"].update(
-                source_disk_count=retention.source_disk_count,
-                rendered_unique_disk_count=retention.rendered_unique_disk_count,
-                duplicate_disk_view_count=retention.duplicate_disk_view_count,
-                unplaced_disk_count=retention.unplaced_disk_count,
-            )
-        runtime_warnings = await asyncio.to_thread(runtime_warnings_for, request)
-        if runtime_warnings:
-            payload["warnings"] = [*runtime_warnings, *payload.get("warnings", [])]
+        if storage_probe_is_fresh(request):
+            runtime_warnings = runtime_warnings_for(request)
+        else:
+            runtime_warnings = await asyncio.to_thread(runtime_warnings_for, request)
         # The browser re-syncs its write controls and its cached page from
         # every refresh, so a rejected write or a container upgrade never
         # leaves the page stuck on stale policy or stale JavaScript.
-        payload["write_policy"] = live_write_policy(request)
-        payload["app_version"] = __version__
-        return JSONResponse(payload)
+        return await cached_inventory_response(
+            request,
+            snapshot,
+            retention=retention,
+            runtime_warnings=runtime_warnings,
+            write_policy=live_write_policy(request),
+            app_version=__version__,
+        )
 
     @router.get(
         "/api/read-ui/auth/verify",
@@ -986,10 +990,11 @@ def build_router() -> APIRouter:
 
     @router.get("/api/sas-fabric", response_model=SasFabricSnapshot)
     async def get_sas_fabric(
+        request: Request,
         force: bool = False,
         system_id: str | None = None,
         enclosure_id: str | None = None,
-    ) -> SasFabricSnapshot:
+    ) -> Response:
         service = route_service(
             system_id,
             enclosure_id=enclosure_id,
@@ -997,10 +1002,11 @@ def build_router() -> APIRouter:
             sas_fabric=True,
         )
         with user_refresh(force):
-            return await service.get_sas_fabric_snapshot(
+            fabric = await service.get_sas_fabric_snapshot(
                 force_refresh=force,
                 selected_enclosure_id=enclosure_id,
             )
+        return await model_etag_response(request, fabric)
 
     @router.post(
         "/api/sas-fabric/aliases",
@@ -1032,21 +1038,27 @@ def build_router() -> APIRouter:
 
     @router.get("/api/storage-views", response_model=StorageViewRuntimePayload)
     async def get_storage_views(
+        request: Request,
         force: bool = False,
+        reuse_sources: bool = False,
         system_id: str | None = None,
         enclosure_id: str | None = None,
-    ) -> StorageViewRuntimePayload:
+    ) -> Response:
         service = route_service(
             system_id,
             enclosure_id=enclosure_id,
             force_refresh=force,
         )
+        runtime_kwargs: dict[str, Any] = {
+            "force_refresh": force,
+            "selected_enclosure_id": enclosure_id,
+            "require_discovery": True,
+        }
+        if force and reuse_sources:
+            runtime_kwargs["force_source_refresh"] = False
         with user_refresh(force):
-            return await service.get_storage_view_runtime(
-                force_refresh=force,
-                selected_enclosure_id=enclosure_id,
-                require_discovery=True,
-            )
+            runtime = await service.get_storage_view_runtime(**runtime_kwargs)
+        return await model_etag_response(request, runtime)
 
     def require_canonical_led_target(service: Any, slot: int, enclosure_id: str | None) -> SlotView:
         # LED admission is cache-only. Never discover a shelf on demand or let

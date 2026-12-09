@@ -5,6 +5,10 @@ Use this page when a new release is out. The main UI header shows
 
 ## Before you start
 
+For [v0.24.1](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.1.md),
+review the FULL backup limits, SSH bootstrap requirements, and Compose profiles
+before upgrading a v0.24.0 installation.
+
 For [v0.24.0](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.0.md),
 review the writer-fence mount, `APP_SERVICE_ROLE` and the backup-format change
 before upgrading a v0.23.x installation. The release notes list which custom

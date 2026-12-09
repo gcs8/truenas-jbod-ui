@@ -2862,5 +2862,81 @@ class UnwritableDataDirectoryRouteTests(unittest.TestCase):
         )
 
 
+class HttpCompressionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cancelled_gzip_keeps_budget_until_worker_exits(self) -> None:
+        from starlette.responses import Response
+        from app import http_compression
+
+        body = b"x" * (256 * 1024)
+        source = Response(body, headers={"Vary": "Origin"})
+        headers = list(source.raw_headers)
+        app = http_compression.SmartGZipMiddleware(source)
+        scope = {"type": "http", "path": "/example", "headers": [(b"accept-encoding", b"gzip")]}
+        entered = asyncio.get_running_loop().create_future()
+        release = asyncio.Event()
+
+        async def failing_worker(*args, **kwargs):
+            if not entered.done():
+                entered.set_result(asyncio.current_task())
+                await release.wait()
+            raise RuntimeError("gzip failed")
+
+        with (
+            patch.object(http_compression, "_OFFLOAD_BUDGET_BYTES", len(body)),
+            patch.object(asyncio, "to_thread", failing_worker),
+        ):
+            caller = asyncio.create_task(http_compression.compress_body(body, 5))
+            worker = await asyncio.wait_for(entered, 5)
+            try:
+                caller.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await caller
+                send = AsyncMock()
+                await app(scope, AsyncMock(), send)
+                start, data = send.await_args_list
+                self.assertEqual(start.args[0]["headers"], headers)
+                self.assertEqual(data.args[0]["body"], body)
+            finally:
+                release.set()
+                await asyncio.wait((worker,))
+            self.assertEqual(http_compression._offload_bytes_in_use, 0)
+            with self.assertRaisesRegex(RuntimeError, "gzip failed"):
+                await http_compression.compress_body(body, 5)
+            self.assertEqual(http_compression._offload_bytes_in_use, 0)
+
+
+class InventoryResponseCacheTests(unittest.IsolatedAsyncioTestCase):
+    async def test_snapshot_http_cache_invalidates_on_in_place_warnings_mutation(self) -> None:
+        from pydantic import BaseModel
+        from starlette.requests import Request
+        from app.snapshot_http_cache import cached_inventory_response
+
+        class FakeSnap(BaseModel):
+            warnings: list[str]
+            name: str = "s1"
+
+        def make_request(if_none_match: str | None = None) -> Request:
+            headers = [(b"if-none-match", if_none_match.encode())] if if_none_match else []
+            return Request({"type": "http", "method": "GET", "path": "/api/inventory", "headers": headers})
+
+        snap = FakeSnap(warnings=["initial"])
+
+        async def response(etag: str | None = None):
+            return await cached_inventory_response(
+                make_request(etag), snap, retention=None, runtime_warnings=[], write_policy={}, app_version="1.0"
+            )
+
+        first = await response()
+        etag1 = first.headers["etag"]
+        self.assertEqual(json.loads(bytes(first.body))["warnings"], ["initial"])
+        self.assertEqual((await response(etag1)).status_code, 304)
+
+        snap.warnings.append("opening-order fallback")
+        mutated = await response(etag1)
+        self.assertEqual(mutated.status_code, 200)
+        self.assertNotEqual(mutated.headers["etag"], etag1)
+        self.assertEqual(json.loads(bytes(mutated.body))["warnings"], ["initial", "opening-order fallback"])
+
+
 if __name__ == "__main__":
     unittest.main()

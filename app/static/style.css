@@ -316,6 +316,16 @@ textarea {
   margin-top: 8px;
 }
 
+.snapshot-banner-link {
+  color: var(--selected);
+  text-decoration: underline;
+}
+
+.snapshot-banner-link:focus-visible {
+  outline: 2px solid var(--selected);
+  outline-offset: 2px;
+}
+
 .snapshot-banner-meta {
   flex: 1 1 360px;
   display: grid;
@@ -4084,6 +4094,7 @@ button.fabric-trace-crumb:hover {
 }
 
 .slot-tile {
+  contain: style;
   padding: 10px 8px 30px;
   border-radius: 8px 8px 12px 12px;
   border: 1px solid rgba(255, 255, 255, 0.08);

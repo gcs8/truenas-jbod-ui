@@ -31,6 +31,146 @@ Format (see CONTRIBUTING.md, "Changelog And Release Notes"):
   Highlights and Upgrade notes prepended via scripts/render_release_notes.py.
 -->
 
+## v0.24.1 - 2026-12-03
+
+### Highlights
+
+- File-backed FULL backups can export and restore histories larger than the former fixed size limits, while restore still checks free space and archive integrity. Refs #1674.
+- Inventory, History, and Storage Fabric handle unavailable reads more explicitly and keep unverified pool and disk paths out of the display. Refs #1629, #1637, #1656.
+- TrueNAS actions that need SSH and sudo now require verified bootstrap grants, and Compose can select optional services persistently through `.env`. Refs #1658, #1670.
+- Read-only Proxmox VE inventory lists cluster member disks without inventing bay or SAN paths, and the offline demo can show multiple storage systems and per-slot M.2 carriers. Refs #1630, #1661.
+
+### Upgrade notes
+
+- If a large FULL backup failed on the former size limits, run and verify a fresh encrypted FULL backup after upgrading. The default remains `tar.zst`; choose `7z` if your rollback release needs it. Set `BACKUP_MAX_BYTES` only if you want an explicit size ceiling. Refs #1674.
+- Re-run and verify SSH setup for installations that use SSH and sudo to turn on a locate light or a TrueNAS inventory sync. Turning off a previously admitted locate light does not require re-bootstrap. Refs #1658.
+- Set `COMPOSE_PROFILES` in `.env` if you want the same optional services selected for routine starts and updates. Retain your existing site overrides and writer fence. Refs #1670.
+
+### Security
+
+- Enabled explicitly bound live crawl writes and identify checks with verified
+  signal rollback, per-boot lease issuance and bounded retirement that reject
+  cleared or pre-restart identify generations before they can relight a bay (#1636).
+- Prevented retired locate-light leases from being reissued after expiry or eviction. Lease reservations now require a known enclosure and bay and are limited per caller (#1646).
+- Changed one-time service-account setup to install command-limited read
+  permissions by default. Identify-light and disk-inventory writes now require one
+  explicit setup opt-in; upgrades do not alter permissions already installed on a
+  host (#1654).
+
+### Added
+
+- Added an optional read-only Proxmox VE cluster source with member disk lists
+  and API SMART health. Disks are shown without physical bay positions (#1630).
+- The offline demo now switches between TrueNAS CORE, TrueNAS SCALE and two
+  QuantaStor head views of a shared shelf. Each system has its own saved bay
+  details, SMART data and sample history. The project owner chose to mirror a real
+  deployment's chassis geometry, drive models, capacities, vdev layout and known
+  path wiring. All identifiers, names, serials, addresses and telemetry values
+  are synthetic. Built-in profiles stand in for unconfirmed chassis faces (#1661).
+- Added a project logo to the README and a matching favicon to the main and admin UIs (#1665).
+- The public demo’s CORE top-loader now opens a saved Storage Fabric page with
+  Storage Lanes, Impact Map, Physical Trace, Disk Path and Topology. All five
+  views work from the downloaded HTML file without a live connection. The page
+  shows which controller reaches each bay and whether that member is active or
+  passive; expanders, SES enclosures, cables and PHYs were not captured and
+  read as not read (#1664).
+- Added an offline setup builder that packages a release-pinned Compose file,
+  connection settings and a guided Linux installer for a new Docker installation (#1671).
+
+### Changed
+
+- SSH/sudo locate-on and TrueNAS disk inventory sync require a verified bootstrap receipt for the configured SSH account and targets. API, UniFi and BMC light controls retain their own checks. Turning a light off remains available during re-bootstrap (#1658).
+- Documented how to select optional Compose services once in `.env` for starts
+  and updates. The main UI now distinguishes an omitted history profile from an
+  unreachable selected service and explains when admin is not listed. Updated the
+  shutdown steps to include services started by name (#1670).
+
+### Fixed
+
+- Added a `Retry-After` header to inventory API and page responses so clients
+  could wait out the source-cache window after a failed first discovery (#1624).
+- Restored model-based enclosure layouts when sg_ses output included timing
+  lines before the slot data (#1626).
+- Fixed SMART reads over SSH reporting a generic disk error when sudo refused the
+  command or required a password. The message now points to SSH access setup (#1627).
+- Showed the observed paths to a CORE bay's disk even when no named GEOM
+  multipath provider was reported. Slot Details no longer called it a single-path
+  disk based on missing provider data (#1628).
+- Reported failed SSH or BMC disk discovery as unavailable in inventory, Storage
+  Fabric and admin drive lists instead of showing a system with no drives (#1629).
+- Stopped Connections from showing a disk's former SAS bay after a storage-view
+  refresh moves the disk or leaves the selected slot without a backing bay (#1632).
+- Kept watched disk sync jobs in the status list until their final result arrived,
+  without dropping the limit of eight finished results (#1633).
+- Fixed History rollback after an interrupted marker publication or a two-name
+  catalog and preserved retired files in quarantine (#1634).
+- Limited routine SMART status logs to one per device every 15 minutes, even
+  when status bits changed between polls. Failing-drive transitions still warned
+  immediately. SSH session summaries distinguished nonzero remote exits from
+  commands that did not return an exit status (#1635).
+- History rejected invalid disk lifetimes and distinguished refused SMART reads
+  from counters a device did not report. Saved SMART readings now show when a
+  later read became unavailable instead of presenting older values as current (#1637).
+- Refresh, export estimates, and scoped reads now share an enclosure refresh
+  already in progress. If it does not finish by its deadline, the request tells
+  the client when to retry instead of waiting for the appliance to answer (#1640).
+- Pressing Refresh during a running background inventory refresh returned that
+  refresh's result, even if the read started before the press. Refresh kept a
+  five-second wait near the worker deadline, within the 300-second total limit,
+  and reported when the refresh failed or produced no snapshot instead of
+  saying it was still running (#1645).
+- Reduced the SSH probe's banner timeout and early disconnect logs to one protocol
+  warning per failed connection attempt. Optional inventory batches still back off
+  when every command fails to connect (#1647).
+- Recovered partially removed restore copies when the transaction records proved their identity. Recovery can finish if reclaim stops just before removing an empty folder. Dry runs list what would be reclaimed; applying recovery lists what it removed and exits 3 if anything still needs manual review (#1651).
+- Removed the heat map's `Colours` selector (`Bands` / `Relative`), its wiki instructions and the `main.heatmap.relative` crawl state. Relative colours made small differences between healthy drives look like temperature alarms. `Temperature` now always uses drive thresholds; use `Temperature vs View Avg` to compare bays. Heat labels stay readable on dimmed bays, and bay buttons use their visible text as their accessible names (#1652).
+- Withheld conflicting disk SAS addresses and pool member aliases instead of assigning a disk or pool by input order (#1656).
+- Read CORE expander PHY counters once across proven paths to the same enclosure and expander. Separated repeatedly unreported unattached PHYs from other unknown readings without treating failures as zero or skipping future reads (#1657).
+- Validated crawler locate-light targets on enclosure-less systems and exposed
+  retired-generation filter saturation without reopening cleared leases (#1659).
+- The demo's four-slot M.2 carrier draws the installed module length in each
+  slot. Its SMART detail reports the same form factor as the carrier diagram (#1661).
+- File-backed FULL backups can export and restore history beyond the former 4 GiB member and 6 GiB archive limits. Restore checks staging space and manifest integrity before activation. Large 7z operations now get size-based deadlines. Set `BACKUP_MAX_BYTES` to choose a ceiling. Refs #1673 (#1674).
+- Updated the Setup Builder unpack instructions to create `jbod-install` with mode
+  `0700` before extracting `setup.zip`, so the guided installer succeeds under
+  default `umask 0002` inside a non-`0700` home directory while still rejecting
+  group-writable folders (#1684).
+- Released Storage Fabric Topology listeners and cleared the topology body class
+  when returning to the enclosure view in the public demo, redrew Topology at the
+  visible viewport width on return, and ignored Escape and resize events while the
+  Topology container sits inside a hidden ancestor (#1685).
+- Installs from `requirements.txt` no longer pull an incompatible telemetry
+  library that caused requests to fail (#1695).
+
+### Performance
+
+- Reduced repeated work when merging redundant SES paths and matching shelves across hosts. Kept bay occupancy tied to its reporting source when several bays shared a SAS address, and withheld QuantaStor disk placement when multiple disks claimed the same bay (#1649).
+- Reduced routing work and capped crossing-gap markup in dense Storage Fabric topology drawings. The page now explains when it simplifies the drawing and still shows every device and link (#1650).
+
+### Docs
+
+- Added a read-only installation and operations guide for AI agents and a Pages
+  `llms.txt` index pointing to the installation and configuration docs (#1672).
+
+### Internal
+
+- Retried transient Gitleaks download failures in CI and reported why a download
+  failed. A checksum mismatch still stopped installation without a retry (#1625).
+- Kept the Admin tests' History database out of the checkout and added regression
+  tests for orphaned-History scan expiry, invalidation and purge confirmation (#1631).
+- Added a browser check that switches between short and long system names in
+  Storage Fabric at 1600 px and checks the dropdown's text and available space (#1632).
+- Replaced a fixed wait in the opening-order route test with a completion signal
+  and expanded regression coverage for disk sync status and snapshot export retries (#1633).
+- Stopped the UI crawler from starting new states during interrupted write
+  cleanup. Kept ambiguous LED requests available for verified recovery without
+  editing the ledger, and verified restored drawer mappings against the shelf (#1638).
+- Stabilized the Storage Fabric stale-refresh browser tests by starting the page clock before the fixture's pause point (#1644).
+- Updated GitHub Actions workflows to install runtime Python dependencies with
+  `pip install --require-hashes -r requirements.lock` matching `Dockerfile`,
+  tracked `requirements.lock` in pip caches and topology mutation scope, and
+  dumped the clean-room fixture `admin.log` when readiness times out; see #1692 (#1694).
+
 ## v0.24.0 - 2026-12-01
 
 ### Highlights

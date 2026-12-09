@@ -300,13 +300,16 @@ class SupermicroBMCService:
         )
         return inventory
 
-    def get_uid_status(self) -> bool:
-        opener, csrf = self._open_web_session()
+    def _read_uid_status(self, opener: Any, csrf: str | None) -> bool:
         root = self._post_web_xml(opener, csrf, "/cgi/ipmi.cgi", {"op": "GET_UID_STATUS.XML", "r": "(0,0)"})
         uid_node = root.find("UID_INFO")
         if uid_node is None:
             raise LocalServiceError("Supermicro BMC UID status did not return a UID_INFO node.", category="response_invalid")
         return uid_node.get("uid_status") == "1"
+
+    def get_uid_status(self) -> bool:
+        opener, csrf = self._open_web_session()
+        return self._read_uid_status(opener, csrf)
 
     def set_uid_active(self, active: bool) -> bool:
         opener, csrf = self._open_web_session()
@@ -319,7 +322,7 @@ class SupermicroBMCService:
         )
         if "ok" not in response.lower():
             raise LocalServiceError("Supermicro BMC UID control did not confirm success.", category="response_invalid")
-        return self.get_uid_status()
+        return self._read_uid_status(opener, csrf)
 
     def set_drive_identify(self, controller_id: int, physical_index: int, active: bool) -> None:
         opener, csrf = self._open_web_session()
