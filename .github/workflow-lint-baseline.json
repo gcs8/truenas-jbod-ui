@@ -10,7 +10,7 @@
       "column": 11,
       "severity": "Low",
       "confidence": "High",
-      "source_sha256": "7c1cb75fa054eee5540443185bb04e433433fdfdb048e11f3731e372ece4b806",
+      "source_sha256": "35bddb57baf8df51947ab6cc17939dfe1e900f695d2bc7469f36dc9e1dc4b6ab",
       "reason": "This existing audit-only bootstrap installs exact npm 10.9.8 with lifecycle scripts disabled. It is version-pinned, not integrity-locked; the low-severity package-resolution risk is retained in this lint-only change. No application dependency or release job is installed by this step."
     },
     {
