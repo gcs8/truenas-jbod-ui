@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from enum import Enum
+import re
 from typing import Any, Literal
 from uuid import UUID
 
@@ -56,6 +57,29 @@ def preserve_optional_secret(value: str | None, *, max_length: int) -> str | Non
     if value is None:
         return None
     return str(value)[:max_length]
+
+
+POSIX_SERVICE_USER_PATTERN = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
+SERVICE_USER_INVALID_DETAIL = (
+    "Service account username must match POSIX syntax: 1 to 32 lowercase ASCII letters, "
+    "digits, underscores, or hyphens, starting with a lowercase letter or underscore."
+)
+ESXI_PACKAGE_TOKEN_PATTERN = re.compile(r"[0-9a-f]{32}")
+ESXI_UPLOAD_TOKEN_INVALID_DETAIL = (
+    "ESXi staged package token must be a 32-character lowercase hexadecimal identifier."
+)
+
+
+def validate_posix_service_user(value: str) -> str:
+    if not isinstance(value, str) or POSIX_SERVICE_USER_PATTERN.fullmatch(value) is None:
+        raise ValueError(SERVICE_USER_INVALID_DETAIL)
+    return value
+
+
+def validate_esxi_package_token(value: str) -> str:
+    if not isinstance(value, str) or ESXI_PACKAGE_TOKEN_PATTERN.fullmatch(value) is None:
+        raise ValueError(ESXI_UPLOAD_TOKEN_INVALID_DETAIL)
+    return value
 
 
 CacheState = Literal[
@@ -1488,7 +1512,6 @@ class SystemSetupBootstrapRequest(BaseModel):
         "host",
         "bootstrap_user",
         "bootstrap_key_path",
-        "service_user",
         "service_shell",
         "service_key_name",
         "service_key_path",
@@ -1499,6 +1522,13 @@ class SystemSetupBootstrapRequest(BaseModel):
     @classmethod
     def sanitize_bootstrap_text_fields(cls, value: str | None) -> str | None:
         return trim_optional_text(value, max_length=4096)
+
+    @field_validator("service_user")
+    @classmethod
+    def validate_service_user(cls, value: str) -> str:
+        if not value:
+            raise ValueError("A target service-account user is required.")
+        return validate_posix_service_user(value)
 
     @field_validator("bootstrap_password", "bootstrap_sudo_password")
     @classmethod
@@ -1551,10 +1581,17 @@ class ESXiHostPrepInstallRequest(BaseModel):
     timeout_seconds: int = 15
     upload_token: str
 
-    @field_validator("system_id", "host", "user", "key_path", "upload_token")
+    @field_validator("system_id", "host", "user", "key_path")
     @classmethod
     def sanitize_text_fields(cls, value: str | None) -> str | None:
         return trim_optional_text(value, max_length=4096)
+
+    @field_validator("upload_token")
+    @classmethod
+    def validate_upload_token(cls, value: str) -> str:
+        if not value:
+            raise ValueError("Choose a staged ESXi package before installing it.")
+        return validate_esxi_package_token(value)
 
     @field_validator("password")
     @classmethod
@@ -1595,7 +1632,9 @@ class SystemSetupSudoPreviewRequest(BaseModel):
     @field_validator("service_user")
     @classmethod
     def sanitize_service_user(cls, value: str | None) -> str:
-        return trim_optional_text(value, max_length=256) or "jbodmap"
+        if value is None or value == "":
+            return "jbodmap"
+        return validate_posix_service_user(value)
 
     @field_validator("ssh_commands_source_system_id")
     @classmethod

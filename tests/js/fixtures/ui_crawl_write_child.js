@@ -61,7 +61,7 @@ async function run() {
         const endpoint = kind === "notes" ? "/api/slots/5/mapping" : "/api/sas-fabric/aliases";
         const query = new URLSearchParams(bind);
         if (method === "DELETE") query.set("expected_revision", "0".repeat(64));
-        const body = JSON.stringify(kind === "notes" ? { notes: "probe" } : { object_kind: "enclosure", scope: "system", object_id: "enc-a", label: revert ? prior[0].label : "probe" });
+        const body = JSON.stringify(kind === "notes" ? { notes: "probe", clear_identify_after_save: false } : { object_kind: "enclosure", scope: "system", object_id: "enc-a", label: revert ? prior[0].label : "probe" });
         if (!guard.admit({ method, url: `${ui}${endpoint}?${query}`, body }).allowed) throw Error("fake write refused");
         if (!revert) {
           const journal = path.join(dir, ".tnj-crawl-write.json");
