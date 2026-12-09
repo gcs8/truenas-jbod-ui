@@ -731,7 +731,7 @@ class ScopeHistoryUnionAllTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             database_path = Path(temp_dir) / "history.db"
             store = HistoryStore(str(database_path))
-            now = datetime.now(timezone.utc).replace(microsecond=0)
+            now = datetime(2026, 6, 15, 12, 0, 0, tzinfo=timezone.utc)
             since = (now - timedelta(hours=72)).isoformat()
             tied_ts = (now - timedelta(minutes=10)).isoformat()
             older_ts = (now - timedelta(hours=1)).isoformat()
@@ -739,7 +739,7 @@ class ScopeHistoryUnionAllTests(unittest.TestCase):
             hourly_ts = (now - timedelta(hours=4)).isoformat()
             hourly_last_ts = (now - timedelta(hours=3, minutes=5)).isoformat()
             daily_ts = (now - timedelta(hours=48)).isoformat()
-            daily_last_ts = (now - timedelta(hours=25)).isoformat()
+            daily_last_ts = (now - timedelta(hours=40)).isoformat()
 
             with sqlite3.connect(database_path) as connection:
                 # Slot 0: empty; Slot 1: exact cap; Slot 2: tied timestamps + overflow + old row;
@@ -829,12 +829,19 @@ class ScopeHistoryUnionAllTests(unittest.TestCase):
 
                 return traced_connect
 
+            class FrozenDateTime(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return now if tz is None else now.astimezone(tz)
+
             with (
+                patch("history_service.operation_bounds.datetime", FrozenDateTime),
                 patch.object(scope_history_queries, "should_use_union_all", return_value=True),
                 patch.object(store, "_connect", side_effect=make_traced_connect(union_selects)),
             ):
                 union_payload = store.list_scope_history("sys-a", "enc-a", **arguments)
             with (
+                patch("history_service.operation_bounds.datetime", FrozenDateTime),
                 patch.object(scope_history_queries, "SCOPE_HISTORY_UNION_MAX_SLOTS", 0),
                 patch.object(store, "_connect", side_effect=make_traced_connect(fallback_selects)),
             ):
