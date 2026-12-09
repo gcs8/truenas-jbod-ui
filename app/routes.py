@@ -883,6 +883,7 @@ def build_router() -> APIRouter:
     async def get_inventory(
         request: Request,
         force: bool = False,
+        reuse_sources: bool = False,
         system_id: str | None = None,
         enclosure_id: str | None = None,
         retention_scope: Literal["enclosure", "system"] = "enclosure",
@@ -906,13 +907,16 @@ def build_router() -> APIRouter:
         else:
             # A forced read is the user's Refresh: it joins a running
             # background refresh rather than answering busy (#1139).
+            snapshot_kwargs: dict[str, Any] = {
+                "force_refresh": force,
+                "selected_enclosure_id": enclosure_id,
+                "allow_stale_cache": not force,
+                "require_discovery": True,
+            }
+            if force and reuse_sources:
+                snapshot_kwargs["force_source_refresh"] = False
             with user_refresh(force):
-                snapshot = await service.get_snapshot(
-                    force_refresh=force,
-                    selected_enclosure_id=enclosure_id,
-                    allow_stale_cache=not force,
-                    require_discovery=True,
-                )
+                snapshot = await service.get_snapshot(**snapshot_kwargs)
             retention = None
         if storage_probe_is_fresh(request):
             runtime_warnings = runtime_warnings_for(request)
@@ -989,6 +993,7 @@ def build_router() -> APIRouter:
     async def get_storage_views(
         request: Request,
         force: bool = False,
+        reuse_sources: bool = False,
         system_id: str | None = None,
         enclosure_id: str | None = None,
     ) -> Response:
@@ -997,12 +1002,15 @@ def build_router() -> APIRouter:
             enclosure_id=enclosure_id,
             force_refresh=force,
         )
+        runtime_kwargs: dict[str, Any] = {
+            "force_refresh": force,
+            "selected_enclosure_id": enclosure_id,
+            "require_discovery": True,
+        }
+        if force and reuse_sources:
+            runtime_kwargs["force_source_refresh"] = False
         with user_refresh(force):
-            runtime = await service.get_storage_view_runtime(
-                force_refresh=force,
-                selected_enclosure_id=enclosure_id,
-                require_discovery=True,
-            )
+            runtime = await service.get_storage_view_runtime(**runtime_kwargs)
         return await model_etag_response(request, runtime)
 
     def require_canonical_led_target(service: Any, slot: int, enclosure_id: str | None) -> SlotView:
