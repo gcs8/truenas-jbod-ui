@@ -11,10 +11,11 @@ Storage is a small SQLite database in a private directory (WAL journal, a
 in ``preserve_events``, so the history of what was removed and why stays
 auditable after the artifact itself is gone.
 
-Deleting a stored object is a three-step protocol so a pin can never race a
-deletion: ``claim_deletion`` atomically re-checks the record and marks it as
-being deleted (``set_preserve`` refuses while a claim is held), the caller
-removes the object, then ``record_deletion`` tombstones it or
+Deleting a stored object is a three-step protocol so a pin or readback update
+can never race a deletion: ``claim_deletion`` atomically re-checks the record
+and marks it as being deleted (``set_preserve``, ``clear_preserve``,
+``mark_verified``, and ``mark_unverified`` all refuse while a claim is held),
+the caller removes the object, then ``record_deletion`` tombstones it or
 ``release_deletion`` drops the claim. A claim left by a crash stays visible in
 ``claimed_deletions()`` and keeps the artifact out of later plans.
 """
@@ -28,7 +29,7 @@ import secrets
 import sqlite3
 import stat
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -437,11 +438,22 @@ class ArtifactCatalog:
             ).fetchall()
         return [row[0] for row in rows]
 
-    def _require_live(self, connection: sqlite3.Connection, artifact_id: str) -> None:
-        if connection.execute(
-            "SELECT 1 FROM artifacts WHERE artifact_id = ?", (artifact_id,)
-        ).fetchone() is None:
+    def _record_for_id(self, connection: sqlite3.Connection, artifact_id: str) -> ArtifactRecord:
+        row = connection.execute(
+            f"SELECT {self._COLUMNS} FROM artifacts WHERE artifact_id = ?", (artifact_id,)
+        ).fetchone()
+        if row is None:
             raise CatalogError("Artifact is not catalogued.")
+        return self._record_from_row(row)
+
+    def _require_unclaimed(self, connection: sqlite3.Connection, artifact_id: str, action: str) -> None:
+        row = connection.execute(
+            "SELECT deletion_claimed_at FROM artifacts WHERE artifact_id = ?", (artifact_id,)
+        ).fetchone()
+        if row is None:
+            raise CatalogError("Artifact is not catalogued.")
+        if row[0] is not None:
+            raise CatalogError(f"Artifact is being deleted and can no longer be {action}.")
 
     def set_preserve(
         self, artifact_id: str, *, reason: str, actor: str, now: datetime | None = None
@@ -452,22 +464,23 @@ class ArtifactCatalog:
         actor = _require_text(actor, label="Actor", required=True)
         stamp = _timestamp_text(now or datetime.now(timezone.utc))
         with self._write() as connection:
-            self._require_live(connection, artifact_id)
-            if connection.execute(
-                "SELECT deletion_claimed_at FROM artifacts WHERE artifact_id = ?", (artifact_id,)
-            ).fetchone()[0] is not None:
+            self._require_unclaimed(connection, artifact_id, "preserved")
+            if (
+                connection.execute(
+                    "UPDATE artifacts SET preserved = 1, preserve_reason = ?, preserved_by = ?, "
+                    "preserved_at = ? WHERE artifact_id = ? AND deletion_claimed_at IS NULL",
+                    (reason, actor, stamp, artifact_id),
+                ).rowcount
+                == 0
+            ):
                 raise CatalogError("Artifact is being deleted and can no longer be preserved.")
-            connection.execute(
-                "UPDATE artifacts SET preserved = 1, preserve_reason = ?, preserved_by = ?, "
-                "preserved_at = ? WHERE artifact_id = ?",
-                (reason, actor, stamp, artifact_id),
-            )
             connection.execute(
                 "INSERT INTO preserve_events (artifact_id, action, reason, actor, at) "
                 "VALUES (?, 'preserve', ?, ?, ?)",
                 (artifact_id, reason, actor, stamp),
             )
-        return self.get(artifact_id)  # type: ignore[return-value]
+            record = self._record_for_id(connection, artifact_id)
+        return record
 
     def clear_preserve(
         self, artifact_id: str, *, actor: str, reason: str = "", now: datetime | None = None
@@ -478,18 +491,23 @@ class ArtifactCatalog:
         actor = _require_text(actor, label="Actor", required=True)
         stamp = _timestamp_text(now or datetime.now(timezone.utc))
         with self._write() as connection:
-            self._require_live(connection, artifact_id)
-            connection.execute(
-                "UPDATE artifacts SET preserved = 0, preserve_reason = '', preserved_by = '', "
-                "preserved_at = NULL WHERE artifact_id = ?",
-                (artifact_id,),
-            )
+            self._require_unclaimed(connection, artifact_id, "unpreserved")
+            if (
+                connection.execute(
+                    "UPDATE artifacts SET preserved = 0, preserve_reason = '', preserved_by = '', "
+                    "preserved_at = NULL WHERE artifact_id = ? AND deletion_claimed_at IS NULL",
+                    (artifact_id,),
+                ).rowcount
+                == 0
+            ):
+                raise CatalogError("Artifact is being deleted and can no longer be unpreserved.")
             connection.execute(
                 "INSERT INTO preserve_events (artifact_id, action, reason, actor, at) "
                 "VALUES (?, 'unpreserve', ?, ?, ?)",
                 (artifact_id, reason, actor, stamp),
             )
-        return self.get(artifact_id)  # type: ignore[return-value]
+            record = self._record_for_id(connection, artifact_id)
+        return record
 
     def preserve_history(self, artifact_id: str | None = None) -> list[PreserveEvent]:
         where, params = ("WHERE artifact_id = ?", (artifact_id,)) if artifact_id else ("", ())
@@ -516,19 +534,28 @@ class ArtifactCatalog:
         stamp = _timestamp_text(now or datetime.now(timezone.utc))
         with self._write() as connection:
             row = connection.execute(
-                "SELECT sha256, size FROM artifacts WHERE artifact_id = ?", (artifact_id,)
+                "SELECT sha256, size, deletion_claimed_at FROM artifacts WHERE artifact_id = ?",
+                (artifact_id,),
             ).fetchone()
             if row is None:
                 raise CatalogError("Artifact is not catalogued.")
+            if row[2] is not None:
+                raise CatalogError("Artifact is being deleted and can no longer be verified.")
             if sha256 is not None and sha256 != row[0]:
                 raise CatalogError("Readback sha256 does not match the catalogued artifact.")
             if size is not None and size != row[1]:
                 raise CatalogError("Readback size does not match the catalogued artifact.")
-            connection.execute(
-                "UPDATE artifacts SET verified = 1, verified_at = ? WHERE artifact_id = ?",
-                (stamp, artifact_id),
-            )
-        return self.get(artifact_id)  # type: ignore[return-value]
+            if (
+                connection.execute(
+                    "UPDATE artifacts SET verified = 1, verified_at = ? "
+                    "WHERE artifact_id = ? AND deletion_claimed_at IS NULL",
+                    (stamp, artifact_id),
+                ).rowcount
+                == 0
+            ):
+                raise CatalogError("Artifact is being deleted and can no longer be verified.")
+            record = self._record_for_id(connection, artifact_id)
+        return record
 
     def mark_unverified(self, artifact_id: str) -> ArtifactRecord:
         """Record a failed readback: clear the copy's ``verified`` catalogue flag.
@@ -538,12 +565,18 @@ class ArtifactCatalog:
         """
 
         with self._write() as connection:
-            if connection.execute(
-                "UPDATE artifacts SET verified = 0, verified_at = NULL WHERE artifact_id = ?",
-                (artifact_id,),
-            ).rowcount == 0:
-                raise CatalogError("Artifact is not catalogued.")
-        return self.get(artifact_id)  # type: ignore[return-value]
+            self._require_unclaimed(connection, artifact_id, "marked unverified")
+            if (
+                connection.execute(
+                    "UPDATE artifacts SET verified = 0, verified_at = NULL "
+                    "WHERE artifact_id = ? AND deletion_claimed_at IS NULL",
+                    (artifact_id,),
+                ).rowcount
+                == 0
+            ):
+                raise CatalogError("Artifact is being deleted and can no longer be marked unverified.")
+            record = self._record_for_id(connection, artifact_id)
+        return record
 
     def claim_deletion(
         self,
@@ -618,6 +651,40 @@ class ArtifactCatalog:
                 "SELECT deletion_claimed_at FROM artifacts WHERE artifact_id = ?", (artifact_id,)
             ).fetchone()
         return row is not None and row[0] is not None
+
+    @contextmanager
+    def unclaimed_verified_fence(self, records: Iterable[ArtifactRecord]) -> Iterator[int]:
+        """Count ``records`` that are still live, verified, matching, and unclaimed under ``BEGIN IMMEDIATE``.
+
+        The write transaction stays open until the context exits so a concurrent
+        worker on another SQLite connection cannot claim, tombstone, or unverify
+        one of the counted copies between the check and the caller's action.
+        """
+
+        unique = {record.artifact_id: record for record in records}
+        artifact_ids = list(unique)
+        with self._write() as connection:
+            count = 0
+            for offset in range(0, len(artifact_ids), 500):
+                batch = artifact_ids[offset : offset + 500]
+                placeholders = ", ".join("?" for _ in batch)
+                rows = connection.execute(
+                    f"SELECT {self._COLUMNS} FROM artifacts "
+                    f"WHERE artifact_id IN ({placeholders}) "
+                    "AND verified = 1 AND deletion_claimed_at IS NULL",
+                    batch,
+                ).fetchall()
+                for row in rows:
+                    current = self._record_from_row(row)
+                    expected = unique[current.artifact_id]
+                    if (
+                        current.backup_class == expected.backup_class
+                        and current.location == expected.location
+                        and current.size == expected.size
+                        and current.sha256 == expected.sha256
+                    ):
+                        count += 1
+            yield count
 
     def record_deletion(
         self,

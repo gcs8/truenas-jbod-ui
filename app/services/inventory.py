@@ -9518,6 +9518,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                 raw_slot_status["present"] = None
                 self._record_ambiguous_bmc_bay(raw_slot_status, warnings, bmc_slot_number, ambiguous_rows)
             disk = None
+            bmc_enclosure_mismatch = False
             if bmc_disk is not None and isinstance(bmc_disk.slot, int):
                 bmc_enclosure_id = normalize_text(bmc_disk.raw.get("bmc_enclosure_id"))
                 # BMC controller numbers are not StorCLI controller numbers.
@@ -9526,11 +9527,12 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                     normalize_text(disk.raw.get("storcli_enclosure_id")) != bmc_enclosure_id
                 ):
                     disk = None
+                    bmc_enclosure_mismatch = True
 
-            if disk is None and isinstance(bmc_slot_number, int):
+            if disk is None and not bmc_enclosure_mismatch and isinstance(bmc_slot_number, int):
                 disk = disks_by_bmc_slot.get(bmc_slot_number)
 
-            if disk is None:
+            if disk is None and not bmc_enclosure_mismatch:
                 disk = disks_by_slot.get((selected_option.id, slot)) or disks_by_slot.get((None, slot))
             if manual_only:
                 # A layout with an unvalidated bay order (#1068) takes no disk
@@ -9592,11 +9594,12 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                     selected_option.id,
                     mapping,
                     disks_by_key,
-                    disks_by_slot,
+                    {} if bmc_enclosure_mismatch else disks_by_slot,
                     {},
                     raw_slot_status,
                     ssh_data,
                     manual_only=_profile_is_manual_only(frame.selected_profile),
+                    allow_slot_fallback=not bmc_enclosure_mismatch,
                 )
                 disk = resolution.disk
             if bmc_disk is not None:
@@ -9618,6 +9621,8 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                     else:
                         self._apply_bmc_serial_match_to_raw_slot_status(raw_slot_status, bmc_disk, disk)
                 else:
+                    if disk is None:
+                        raw_slot_status["present"] = None
                     raw_slot_status["bmc_observation"] = {
                         "source": "supermicro_bmc", "serial": bmc_disk.serial,
                         "enclosure_id": bmc_disk.raw.get("bmc_enclosure_id"),
@@ -10579,7 +10584,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                 return
             seen.add(key)
 
-            if re.match(r"^(?:sd|da|ada|nvd)\d+$", key):
+            if re.match(r"^(?:sd|da|ada|nvd)\d+$", key) or re.fullmatch(r"(?!sd(?:card|ram)$)sd[a-z]+", normalized):
                 direct_candidates.append(normalized)
             elif key.startswith("disk/by-id/scsi-"):
                 stable_candidates.append(normalized)
@@ -15741,6 +15746,7 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
         ssh_data: ParsedSSHData,
         *,
         manual_only: bool = False,
+        allow_slot_fallback: bool = True,
     ) -> DiskResolution:
         if manual_only:
             # A layout whose bay order is unvalidated (#1068): only a saved
@@ -15771,6 +15777,9 @@ class InventoryService(InventorySnapshotReadMixin, InventorySourceCollectionMixi
                     disk = disks_by_key.get(key)
                     if disk:
                         return DiskResolution(disk=disk, source=mapping.source or "manual")
+
+        if not allow_slot_fallback:
+            return DiskResolution(disk=None, source="unknown")
 
         sas_address_hint = normalize_hex_identifier(raw_slot_status.get("sas_address_hint"))
         if self.system.truenas.platform == "quantastor" and sas_address_hint and sas_address_hint != "0":
