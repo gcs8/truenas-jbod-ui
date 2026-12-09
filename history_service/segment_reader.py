@@ -184,7 +184,31 @@ class SegmentedHistoryReader:
             raise HistoryStorageUnavailableError(str(exc)) from exc
 
     @classmethod
-    def _from_catalog(
+    def load_catalog_metadata(
+        cls,
+        *,
+        hot_path: Path,
+        catalog_path: Path,
+        max_segments_per_query: int = MAX_SEGMENTS_PER_QUERY,
+        allow_pending_recovery: bool = False,
+        allow_pending_activation: bool = False,
+        enforce_segment_limit: bool = False,
+    ) -> tuple[dict[str, Any], tuple[_CatalogSegment, ...], Path]:
+        """Validate catalog JSON and segment file metadata without hashing or opening SQLite."""
+        try:
+            return cls._load_catalog_metadata(
+                hot_path=hot_path,
+                catalog_path=catalog_path,
+                max_segments_per_query=max_segments_per_query,
+                allow_pending_recovery=allow_pending_recovery,
+                allow_pending_activation=allow_pending_activation,
+                enforce_segment_limit=enforce_segment_limit,
+            )
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            raise HistoryStorageUnavailableError(str(exc)) from exc
+
+    @classmethod
+    def _load_catalog_metadata(
         cls,
         *,
         hot_path: Path,
@@ -192,8 +216,11 @@ class SegmentedHistoryReader:
         max_segments_per_query: int,
         allow_pending_recovery: bool,
         allow_pending_activation: bool,
-        quiesced_hot: bool,
-    ) -> "SegmentedHistoryReader":
+        enforce_segment_limit: bool = False,
+    ) -> tuple[dict[str, Any], tuple[_CatalogSegment, ...], Path]:
+        if type(max_segments_per_query) is not int or max_segments_per_query < 1:
+            raise ValueError("Segmented history query segment limit is invalid.")
+        cls._require_regular_file(Path(hot_path), label="hot history")
         marker_path = activation_pending_path(hot_path)
         if not allow_pending_activation and path_entry_exists(marker_path):
             raise ValueError("Segmented history activation is pending.")
@@ -272,11 +299,33 @@ class SegmentedHistoryReader:
                     coverage_end=coverage_end,
                 )
             )
+        if enforce_segment_limit and len(catalog_segments) > max_segments_per_query:
+            raise ValueError("Segmented history query exceeds its segment limit.")
         if (
             len(catalog_segments) > max_segments_per_query
             and any(segment.coverage_start is None for segment in catalog_segments)
         ):
             raise ValueError("Segmented history catalog lacks bounded query coverage.")
+        return catalog, tuple(catalog_segments), marker_path
+
+    @classmethod
+    def _from_catalog(
+        cls,
+        *,
+        hot_path: Path,
+        catalog_path: Path,
+        max_segments_per_query: int,
+        allow_pending_recovery: bool,
+        allow_pending_activation: bool,
+        quiesced_hot: bool,
+    ) -> "SegmentedHistoryReader":
+        catalog, catalog_segments, marker_path = cls._load_catalog_metadata(
+            hot_path=hot_path,
+            catalog_path=catalog_path,
+            max_segments_per_query=max_segments_per_query,
+            allow_pending_recovery=allow_pending_recovery,
+            allow_pending_activation=allow_pending_activation,
+        )
         reader = cls(
             hot_path=hot_path,
             segment_paths=(),
@@ -285,7 +334,7 @@ class SegmentedHistoryReader:
             quiesced_hot=quiesced_hot,
         )
         reader.segment_paths = tuple(segment.path for segment in catalog_segments)
-        reader._catalog_segments = tuple(catalog_segments)
+        reader._catalog_segments = catalog_segments
         reader._catalog_payload = catalog
         generation_id = catalog.get("generation_id")
         reader._catalog_generation_id = (
@@ -639,30 +688,80 @@ class SegmentedHistoryReader:
             raise ValueError("Segmented history reader was not created from a catalog.")
         return self._catalog_payload
 
+    @staticmethod
+    def _scan_segment_coverage(
+        connection: sqlite3.Connection,
+        *,
+        coverage_start: datetime | None,
+        coverage_end: datetime | None,
+    ) -> dict[str, int]:
+        actual_start: datetime | None = None
+        actual_end: datetime | None = None
+        row_counts: dict[str, int] = {}
+        for table_name, timestamp_column in HISTORY_TABLE_TIMESTAMPS.items():
+            rows = connection.execute(f"SELECT {timestamp_column} FROM {table_name}")
+            row_count = 0
+            for row in rows:
+                row_count += 1
+                if row[0] is None:
+                    continue
+                timestamp = _parse_catalog_timestamp(row[0])
+                actual_start = timestamp if actual_start is None else min(actual_start, timestamp)
+                actual_end = timestamp if actual_end is None else max(actual_end, timestamp)
+            row_counts[table_name] = row_count
+        if actual_start != coverage_start or actual_end != coverage_end:
+            raise ValueError("Segmented history catalog coverage does not match segment contents.")
+        return row_counts
+
+    @classmethod
+    def verify_segment_coverage(
+        cls,
+        segment_path: Path,
+        *,
+        coverage_start: datetime | None,
+        coverage_end: datetime | None,
+    ) -> dict[str, int]:
+        """Verify SQLite readability and row coverage on an already-hashed segment file."""
+        invalid = "Segmented history catalog segment integrity check failed."
+        try:
+            cls._require_no_sqlite_sidecars(segment_path)
+            with open_regular_file(
+                segment_path,
+                invalid=invalid,
+                single_link=True,
+            ) as (descriptor, opened):
+                connection = sqlite3.connect(
+                    f"file:/proc/self/fd/{descriptor}?mode=ro&immutable=1",
+                    uri=True,
+                )
+                try:
+                    connection.row_factory = sqlite3.Row
+                    connection.execute("PRAGMA query_only = ON")
+                    row_counts = cls._scan_segment_coverage(
+                        connection,
+                        coverage_start=coverage_start,
+                        coverage_end=coverage_end,
+                    )
+                finally:
+                    connection.close()
+                require_unchanged(segment_path, descriptor, opened, changed=invalid)
+                return row_counts
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            raise HistoryStorageUnavailableError(str(exc)) from exc
+
     def _verify_catalog_coverage(self) -> None:
         for segment in self._catalog_segments or ():
-            actual_start: datetime | None = None
-            actual_end: datetime | None = None
-            row_counts: dict[str, int] = {}
             with self._read_only_connection(
                 segment.path,
                 expected_size_bytes=segment.size_bytes,
                 expected_sha256=segment.sha256,
                 immutable=True,
             ) as connection:
-                for table_name, timestamp_column in HISTORY_TABLE_TIMESTAMPS.items():
-                    rows = connection.execute(f"SELECT {timestamp_column} FROM {table_name}")
-                    row_count = 0
-                    for row in rows:
-                        row_count += 1
-                        if row[0] is None:
-                            continue
-                        timestamp = _parse_catalog_timestamp(row[0])
-                        actual_start = timestamp if actual_start is None else min(actual_start, timestamp)
-                        actual_end = timestamp if actual_end is None else max(actual_end, timestamp)
-                    row_counts[table_name] = row_count
-            if actual_start != segment.coverage_start or actual_end != segment.coverage_end:
-                raise ValueError("Segmented history catalog coverage does not match segment contents.")
+                row_counts = self._scan_segment_coverage(
+                    connection,
+                    coverage_start=segment.coverage_start,
+                    coverage_end=segment.coverage_end,
+                )
             # This pass already read every row of the authenticated, immutable
             # segment, so its row counts come free; tracked_counts() reuses
             # them instead of scanning again (#1093).

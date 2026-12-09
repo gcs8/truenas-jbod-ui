@@ -54,7 +54,7 @@ CI_SOURCE_GATE_STEPS: Mapping[str, str] = {
 }
 CI_SOURCE_GATE_WORKFLOW_COMMANDS: Mapping[str, str] = {
     "bounded-ruff": (
-        "ruff check app admin_service history_service scripts tests --select E4,E7,E9,F"
+        "ruff check app admin_service history_service scripts tests --select E4,E7,E9,F,PGH003,PGH004"
     ),
     "diff-hygiene": "\n".join(
         (
@@ -682,7 +682,7 @@ def validate_planned_ci_source_gate_commands(
                 "scripts",
                 "tests",
                 "--select",
-                "E4,E7,E9,F",
+                "E4,E7,E9,F,PGH003,PGH004",
             ),
         ),
         "diff-hygiene": (("diff", "--check"),),
@@ -793,7 +793,7 @@ def build_plan(
                 "scripts",
                 "tests",
                 "--select",
-                "E4,E7,E9,F",
+                "E4,E7,E9,F,PGH003,PGH004",
             ),
             ci_gate="bounded-ruff",
         ),

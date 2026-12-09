@@ -731,6 +731,7 @@ class SSHProbeTests(unittest.TestCase):
             results = probe._run_planned_commands_sync(
                 lambda _results: [],
                 initial_commands=["seed", "dynamic"],
+                max_parallel_channels=1,
             )
 
         self.assertEqual([item.command for item in results], ["seed", "dynamic"])
@@ -767,6 +768,198 @@ class SSHProbeTests(unittest.TestCase):
         self.assertTrue(all("timed out" in item.stderr for item in results))
         ssh_client.connect.assert_called_once()
 
+    @patch("app.services.ssh_probe.paramiko.SSHClient")
+    def test_run_planned_commands_defaults_to_parallel_channels_and_preserves_order(
+        self,
+        ssh_client_cls: MagicMock,
+    ) -> None:
+        self.assertEqual(ssh_probe.DEFAULT_PLANNED_PARALLEL_CHANNELS, 4)
+        lock = threading.RLock()
+        counters = {"open": 0, "peak": 0}
+
+        def exec_command(command: str, timeout: int):
+            with lock:
+                counters["open"] += 1
+                counters["peak"] = max(counters["peak"], counters["open"])
+            time.sleep(0.015)
+            streams = _memory_streams(f"{command} output".encode())
+            channel = streams[1].channel
+            real_close = channel.close
+
+            def close_counted() -> None:
+                with lock:
+                    was_closed = channel.closed
+                    real_close()
+                    if not was_closed and channel.closed:
+                        counters["open"] -= 1
+
+            channel.close = close_counted
+            return streams
+
+        ssh_client = MagicMock()
+        ssh_client.__enter__.return_value = ssh_client
+        ssh_client.connect.return_value = None
+        ssh_client.exec_command.side_effect = exec_command
+        ssh_client_cls.return_value = ssh_client
+
+        probe = SSHProbe(
+            SSHConfig(
+                enabled=True,
+                host="archive-core.example.test",
+                user="jbodmap",
+                commands=[],
+                strict_host_key_checking=False,
+            )
+        )
+        batch1 = [f"initial-{index}" for index in range(6)]
+        batch2 = [f"planned-{index}" for index in range(6)]
+
+        def planner(results: list[SSHCommandResult]) -> list[str]:
+            return batch2 if len(results) == len(batch1) else []
+
+        results = probe._run_planned_commands_sync(planner, initial_commands=batch1)
+
+        self.assertEqual([item.command for item in results], batch1 + batch2)
+        self.assertTrue(all(item.ok for item in results))
+        self.assertGreater(counters["peak"], 1)
+        self.assertLessEqual(counters["peak"], ssh_probe.DEFAULT_PLANNED_PARALLEL_CHANNELS)
+        ssh_client.connect.assert_called_once()
+
+        # Explicit max_parallel_channels=1 override stays strictly serial.
+        counters["open"] = 0
+        counters["peak"] = 0
+        serial_results = probe._run_planned_commands_sync(
+            planner,
+            initial_commands=batch1,
+            max_parallel_channels=1,
+        )
+        self.assertEqual([item.command for item in serial_results], batch1 + batch2)
+        self.assertEqual(counters["peak"], 1)
+
+    @patch("app.services.ssh_probe.paramiko.SSHClient")
+    def test_run_planned_commands_backs_off_through_channel_gate_on_refusal(
+        self,
+        ssh_client_cls: MagicMock,
+    ) -> None:
+        server_limit = 2
+        lock = threading.RLock()
+        state = {"open": 0, "peak": 0, "refused": 0, "batch2_refused": 0}
+
+        def exec_command(command: str, timeout: int):
+            with lock:
+                if state["open"] >= server_limit:
+                    state["refused"] += 1
+                    if command.startswith("batch2-"):
+                        state["batch2_refused"] += 1
+                    raise paramiko.ChannelException(1, "Administratively prohibited")
+                state["open"] += 1
+                state["peak"] = max(state["peak"], state["open"])
+            time.sleep(0.015)
+            streams = _memory_streams(f"{command} output".encode())
+            channel = streams[1].channel
+            real_close = channel.close
+
+            def close_counted() -> None:
+                with lock:
+                    was_closed = channel.closed
+                    real_close()
+                    if not was_closed and channel.closed:
+                        state["open"] -= 1
+
+            channel.close = close_counted
+            return streams
+
+        ssh_client = MagicMock()
+        ssh_client.__enter__.return_value = ssh_client
+        ssh_client.connect.return_value = None
+        ssh_client.exec_command.side_effect = exec_command
+        ssh_client_cls.return_value = ssh_client
+
+        probe = SSHProbe(
+            SSHConfig(
+                enabled=True,
+                host="limited-sessions.example.test",
+                user="jbodmap",
+                commands=[],
+                strict_host_key_checking=False,
+            )
+        )
+        batch1 = [f"batch1-{index}" for index in range(6)]
+        batch2 = [f"batch2-{index}" for index in range(4)]
+
+        def planner(results: list[SSHCommandResult]) -> list[str]:
+            return batch2 if len(results) == len(batch1) else []
+
+        results = probe._run_planned_commands_sync(planner, initial_commands=batch1)
+
+        self.assertEqual([item.command for item in results], batch1 + batch2)
+        self.assertTrue(all(item.ok for item in results))
+        self.assertGreater(state["refused"], 0)
+        self.assertEqual(state["batch2_refused"], 0)
+        self.assertLessEqual(state["peak"], server_limit)
+        ssh_client.connect.assert_called_once()
+
+    @patch("app.services.ssh_probe.paramiko.SSHClient")
+    def test_run_planned_commands_parallel_preserves_completed_results_when_session_aborts(
+        self,
+        ssh_client_cls: MagicMock,
+    ) -> None:
+        ssh_client = MagicMock()
+        ssh_client.__enter__.return_value = ssh_client
+        ssh_client.connect.return_value = None
+        ssh_client.get_transport.return_value.is_active.return_value = True
+        ssh_client_cls.return_value = ssh_client
+        probe = SSHProbe(
+            SSHConfig(
+                enabled=True,
+                host="archive-core.example.test",
+                user="jbodmap",
+                strict_host_key_checking=False,
+            ),
+            idle_seconds=60,
+        )
+        self.addCleanup(probe.close_idle)
+        planner_calls = 0
+
+        def planner(_results: list[SSHCommandResult]) -> list[str]:
+            nonlocal planner_calls
+            planner_calls += 1
+            return ["must-not-run"]
+
+        all_four_started = threading.Barrier(4)
+        aborted = threading.Event()
+
+        def run_single(_client, command: str, **_kwargs) -> SSHCommandResult:
+            if command in ("cmd-0", "cmd-1", "cmd-2", "cmd-3"):
+                all_four_started.wait(timeout=5)
+            if command == "cmd-1":
+                aborted.set()
+                raise RuntimeError("session closed")
+            if command in ("cmd-0", "cmd-2", "cmd-3"):
+                # Wait until cmd-1 has tripped the gate so cmd-4/cmd-5 never start.
+                aborted.wait(timeout=5)
+                # Yield briefly so cmd-1 calls gate.stop() before a worker picks up cmd-4.
+                time.sleep(0.02)
+                return SSHCommandResult(command=command, ok=True, stdout=f"{command} output", exit_code=0)
+            raise AssertionError(f"queued command {command!r} should not run after abort")
+
+        commands = [f"cmd-{index}" for index in range(6)]
+        with patch.object(probe, "_run_single_command", side_effect=run_single):
+            results = probe._run_planned_commands_sync(planner, initial_commands=commands)
+
+        self.assertEqual([item.command for item in results], commands)
+        self.assertTrue(results[0].ok)
+        self.assertEqual(results[0].stdout, "cmd-0 output")
+        self.assertFalse(results[1].ok)
+        self.assertIn("session closed", results[1].stderr)
+        self.assertFalse(results[4].ok)
+        self.assertIn("session closed", results[4].stderr)
+        self.assertFalse(results[5].ok)
+        self.assertIn("session closed", results[5].stderr)
+        self.assertEqual(planner_calls, 0)
+        self.assertIsNone(probe._idle)
+        ssh_client.close.assert_called_once()
+
 
 class MemorySSHWire:
     """Socket-free peer for the installed SSHClient/Channel framing and buffers."""
@@ -780,6 +973,7 @@ class MemorySSHWire:
         self.before_open = None
         self.acknowledge = True
         self.closed = threading.Event()
+        self._lock = threading.Lock()
         self.client = RealSSHClient()
         self.client._transport = self
 
@@ -800,12 +994,13 @@ class MemorySSHWire:
             raise EOFError("synthetic transport closed")
         if self.before_open:
             self.before_open()
-        channel = paramiko.Channel(len(self.channels))
-        channel._set_transport(self)
-        channel._set_window(32768, 32768)
-        channel._set_remote_channel(channel.chanid, 32768, 32768)
-        self.channels.append(channel)
-        return channel
+        with self._lock:
+            channel = paramiko.Channel(len(self.channels))
+            channel._set_transport(self)
+            channel._set_window(32768, 32768)
+            channel._set_remote_channel(channel.chanid, 32768, 32768)
+            self.channels.append(channel)
+            return channel
 
     def _unlink_channel(self, _chanid):
         pass
@@ -814,11 +1009,13 @@ class MemorySSHWire:
         from paramiko.common import MSG_CHANNEL_REQUEST
         incoming = paramiko.Message(message.asbytes())
         kind = ord(incoming.get_byte())
-        channel = self.channels[incoming.get_int()]
+        with self._lock:
+            channel = self.channels[incoming.get_int()]
         if kind == MSG_CHANNEL_REQUEST and incoming.get_text() == "exec":
             incoming.get_boolean()
             command = incoming.get_text()
-            self.commands.append(command)
+            with self._lock:
+                self.commands.append(command)
             if self.acknowledge:
                 channel._request_success(paramiko.Message())
             self.respond(channel, command)

@@ -11,6 +11,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app import __version__
 from app.config import current_service_role, get_settings
+from app.http_compression import SmartGZipMiddleware
 from app.http_auth import configured_origin_identity
 from app.logging_config import configure_logging
 from app.metrics import install_metrics
@@ -124,6 +125,7 @@ def create_app() -> FastAPI:
     app.state.storage_checked_at_monotonic = time.monotonic()
 
     app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
+    app.add_middleware(SmartGZipMiddleware, minimum_size=512, compresslevel=5)
     install_metrics(app, service_name="enclosure-ui", version=__version__)
     install_perf_timing_middleware(app, startup_settings)
 
@@ -131,14 +133,8 @@ def create_app() -> FastAPI:
     install_config_reload(app, SETTINGS_RUNTIME, startup_settings, on_applied=after_config_reload)
     for mapped_exception_type in EXCEPTION_RESPONSES:
         app.add_exception_handler(mapped_exception_type, mapped_exception_handler)
-    app.add_exception_handler(
-        MappingScopeConflict,
-        mapping_scope_conflict_exception_handler,
-    )
-    app.add_exception_handler(
-        MappingDurabilityError,
-        mapping_durability_exception_handler,
-    )
+    app.add_exception_handler(MappingScopeConflict, mapping_scope_conflict_exception_handler)
+    app.add_exception_handler(MappingDurabilityError, mapping_durability_exception_handler)
     app.add_exception_handler(MappingReadBusy, mapping_read_busy_exception_handler)
 
     @app.exception_handler(HTTPException)

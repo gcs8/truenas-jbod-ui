@@ -1,18 +1,20 @@
 # Public screenshot exact-byte review
 
-[Tooling qualification](https://github.com/gcs8/truenas-jbod-ui/actions/runs/46800217458) and the [release recapture](https://github.com/gcs8/truenas-jbod-ui/actions/runs/46812626417) each captured both images twice with byte-identical results. The recapture checked out `6676fd832ff3205b50da3de5674e6324f08fd415` and used the pinned Playwright `v1.65.1-jammy` container, `file://`, UTC, a 1920 × 1080 viewport, and reduced motion. The font probes reported Liberation Sans and WenQuanYi Zen Hei Mono. Both downloaded pairs matched the candidate PNGs and the checked-in PNG copies; `sha256sums.txt` verified. The HTML now records a source revision on `main`; the captured PNG bytes did not change.
+The [release recapture](https://github.com/gcs8/truenas-jbod-ui/actions/runs/47433688774) checked out `68b8de64cbfaa7eeb74fae9787bc7ee58be62e0d` and captured each image twice using the pinned Playwright 1.65.1 Linux image, a 1920 × 1080 viewport, and reduced motion. The browser reported Liberation Sans and WenQuanYi Zen Hei Mono. Both PNGs matched their recorded SHA-256 sums, both captures, and the existing documentation and wiki copies.
 
-Source revision: `c1f369e668dfa4c3c2326707e96760abdb6d3516`
+The [source-rebind recapture](https://github.com/gcs8/truenas-jbod-ui/actions/runs/47444467723) checked out `e7053205e01c6ab8d9165111af264e3bd0b0be34` and reproduced both PNGs twice with the same pinned runtime and fonts. All four checked-in copies match the recapture byte for byte, so the recorded verdict still applies to the same two images.
 
-Source artifact SHA-256: `304982faf68af91fa582cb20a946397b798091bfb8573e3bdd090fb4e9dd6a07`
+Source revision: `46b9bcc1ebd96687f38b139238814c41b75deadf`
+
+Source artifact SHA-256: `fcd892bc8d794b22a7f9f02dc46cf902afd1c1416c8f409430210568b3daeb9c`
 
 | Image | Dimensions | Bytes | SHA-256 | Pixel review |
 |---|---:|---:|---|---|
-| `public-demo-overview.png` | 1920 × 3403 | 1014503 | `19e020b7e7074824573f2aecc416b79264181b69554aeb6bd70a73d7884a4dd1` | PASS |
-| `public-demo-history.png` | 1920 × 3438 | 879270 | `209d75e390e3f651bbae2ff0bbb4f6ecc8c3f9b3c7009803179fd2d206d17e4c` | PASS |
+| `public-demo-overview.png` | 1920 × 3722 | 1127250 | `ef6ce830394c5e2b49bc99347376a954703b4b0ba5d675fe3f2424395d04eb18` | PASS |
+| `public-demo-history.png` | 1920 × 3779 | 982532 | `6c6162b72827bd927d59df7f3921486e1e2ddc8c85dea58e8b6cbf9e20f5fd0e` | PASS |
 
-The image review examined both complete PNGs and native-resolution regions of the header, enclosure, selected bay, Connections, and History. Both show version `0.24.0`, an offline saved copy, and explicitly synthetic data. Slot 57 is selected and healthy in the map and details. The overview shows its saved connection trace; History shows five samples over seven days, temperature and read/write charts, and an empty Recent Events panel. The locate light is marked unavailable. The review found no visible private host, path, address, credential or real serial, and no unintended clipping or overlap. Compact bay and trace labels use ellipses; the timestamp and some sidebar labels wrap. The images do not establish button behavior.
+The maintainer passed both exact images on December 4, 2026. The overview shows v0.24.1 and a readable “Build a new installation” link in the app's link style. Both controllers show **Not read** for expander and SES details; neither shows inferred front or rear positions. The History charts and counters render without visible errors. Both images use synthetic identifiers and telemetry. This review does not establish interactive behavior.
 
 Final pixel verdict: `PASS`
 
-Agent vision review applies to these exact bytes only. Recapture resets the manifest to `PENDING` and requires a new review.
+Review applies to these exact bytes only. Recapture resets the manifest to `PENDING` and requires a new review.

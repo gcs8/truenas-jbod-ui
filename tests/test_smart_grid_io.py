@@ -944,7 +944,8 @@ class SmartGridIOTests(unittest.IsolatedAsyncioTestCase):
                 self.assert_other(store, other)
                 self.assertEqual(trace.operations["write"], 1)  # One outage write per grid, not per disk.
                 self.assertEqual(trace.methods["save_entries"], 1)
-                self.assertEqual(trace.operations["read"], 2)  # Initial batch read plus compare-and-save.
+                self.assertEqual(trace.methods["load_all"], 2)  # Initial batch read plus compare-and-save.
+                self.assertEqual(trace.operations["read"], 0)  # Served from stat-validated cache.
                 outage = store.file_path.read_bytes()
                 _, repeated = await self.grid(service, [s.slot for s in snapshot.slots], "same-outage")
                 self.assertEqual(store.file_path.read_bytes(), outage)
@@ -1190,24 +1191,35 @@ class SmartGridIOTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_trace_control_exact_repeat_and_timestamp_mutation(self):
         with self.fixture(1) as (service, api, store, other):
+            # Cold store instance still performs a real disk read + parse once.
+            cold = SlotDetailStore(str(store.file_path))
+            cold_repeat = StoreTrace(cold)
+            with cold_repeat.capture():
+                await asyncio.to_thread(cold.save_entries, [other])
+            self.assertEqual(cold_repeat.operations, Counter(read=1, json_load=1))
+            self.assertEqual(cold_repeat.threads["loop"], 0)
+            # Warm stat-validated cache serves unchanged repeats with zero disk I/O.
             repeat = StoreTrace(store)
             with repeat.capture():
                 await asyncio.to_thread(store.save_entries, [other])
-            self.assertEqual(repeat.operations, Counter(read=1, json_load=1))
+            self.assertEqual(repeat.operations, Counter())
+            self.assertEqual(repeat.methods["load_all"], 1)
             self.assertEqual(repeat.threads["loop"], 0)
             # A new row stamp alone is not a change (#448 item 2).
             stamped = other.model_copy(update={"updated_at": "2002-01-01T00:00:00+00:00"})
             stamp_only = StoreTrace(store)
             with stamp_only.capture():
                 await asyncio.to_thread(store.save_entries, [stamped])
-            self.assertEqual(stamp_only.operations, Counter(read=1, json_load=1))
+            self.assertEqual(stamp_only.operations, Counter())
+            self.assertEqual(stamp_only.methods["load_all"], 1)
             self.assert_other(store, other)
             changed = stamped.model_copy(update={"slot_fields": {"model": "Changed synthetic model"}})
             trace = StoreTrace(store)
             with trace.capture():
                 await asyncio.to_thread(store.save_entries, [changed])
-            self.assertEqual(trace.operations, Counter(read=1, json_load=1, write=1, json_dump=1, replace=1))
-            self.assertEqual(trace.threads["worker"], 5)
+            self.assertEqual(trace.operations, Counter(write=1, json_dump=1, replace=1))
+            self.assertEqual(trace.methods["load_all"], 1)
+            self.assertEqual(trace.threads["worker"], 3)
             self.assertEqual(trace.threads["loop"], 0)
             self.assert_other(store, changed)
 
@@ -1425,11 +1437,12 @@ class SnapshotIOTests(unittest.IsolatedAsyncioTestCase):
                     if writes is None:
                         expected = Counter()
                     elif writes:
-                        expected = Counter(read=2, json_load=2, write=1, json_dump=1, replace=1)
+                        expected = Counter(write=1, json_dump=1, replace=1)
                         written_day = day
                     else:
-                        expected = Counter(read=2, json_load=2)
+                        expected = Counter()
                     self.assertEqual(trace.operations, expected)
+                    self.assertEqual(trace.methods["load_all"], 0 if writes is None else 2)
                     self.assertEqual(trace.threads['loop'], 0)
                     entries = store.load_all()
                     self.assertEqual(entries[store._slot_key(other.system_id, other.enclosure_id, other.slot)], other)
