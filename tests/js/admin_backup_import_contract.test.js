@@ -52,10 +52,33 @@ test("backup import inspects, confirms observed mode, then imports with the sing
   assert.match(source, /"X-Backup-Inspection-Receipt": inspection\.inspection_receipt/);
 });
 
+test("uploaded restore streams the File directly without calling arrayBuffer()", async () => {
+  const source = functionSource("runImportBackup");
+  assert.doesNotMatch(source, /\.arrayBuffer\s*\(/, "runImportBackup must not buffer the backup in JS heap");
+  let arrayBufferCalls = 0;
+  const selectedFile = {
+    name: "large-full.archive",
+    size: 5 * 1024 * 1024 * 1024,
+    arrayBuffer: async () => {
+      arrayBufferCalls += 1;
+      throw new Error("arrayBuffer() must not be called");
+    },
+  };
+  const fixture = uploadFixture({ selectedFile });
+  await fixture.api.runImportBackup();
+  assert.equal(arrayBufferCalls, 0);
+  assert.equal(fixture.calls.length, 2);
+  assert.equal(fixture.calls[0].url, "/api/admin/backup/inspect");
+  assert.equal(fixture.calls[0].options.body, selectedFile);
+  assert.match(fixture.calls[1].url, /^\/api\/admin\/backup\/import\?/);
+  assert.equal(fixture.calls[1].options.body, selectedFile);
+  assert.equal(fixture.banners.at(-1).tone, "success");
+});
+
 
 const { loadAdminFunctions, transportNames, restoreNames, restoreResult, jsonResponse } = require("./helpers/admin_transport");
 
-function uploadFixture({ imported = () => jsonResponse(200, restoreResult()), confirm = true, offline = false, fileError = false, refreshError = false } = {}) {
+function uploadFixture({ imported = () => jsonResponse(200, restoreResult()), confirm = true, offline = false, fileError = false, refreshError = false, selectedFile = null } = {}) {
   const calls = [];
   const banners = [];
   const timers = new Map();
@@ -68,6 +91,13 @@ function uploadFixture({ imported = () => jsonResponse(200, restoreResult()), co
     backupImportPassphrase: { value: " synthetic phrase " },
     backupImportStopToggle: { checked: true }, backupImportRestartToggle: { checked: true },
   };
+  const file = selectedFile || {
+    name: "synthetic.tar.zst",
+    arrayBuffer: async () => {
+      if (fileError) throw new Error("Cannot read the selected file");
+      return new Uint8Array([1, 2, 3]);
+    },
+  };
   const api = loadAdminFunctions([
     ...transportNames, ...restoreNames, "runImportBackup", "readOptionalSecretValue",
     "restartFailureKeys", "describeMaintenanceOutcome", "maintenanceKeys", "describeServices", "serviceName",
@@ -75,14 +105,12 @@ function uploadFixture({ imported = () => jsonResponse(200, restoreResult()), co
     state, elements, navigator,
     setTimeout(callback, ms) { const id = ++timerId; timers.set(id, { callback, ms }); return id; },
     clearTimeout: (id) => timers.delete(id),
-    readSelectedImportFile: () => ({ name: "synthetic.tar.zst", arrayBuffer: async () => {
-      if (fileError) throw new Error("Cannot read the selected file");
-      return new Uint8Array([1, 2, 3]);
-    } }),
+    readSelectedImportFile: () => file,
     encodeUtf8Base64: (text) => Buffer.from(text).toString("base64"),
     describeBackupRestoreConfirmation: () => "Restore synthetic backup?",
     window: { confirm: () => { navigator.onLine = !offline; return confirm; } },
     fetch: async (url, options) => {
+      if (fileError) throw new Error("Cannot read the selected file");
       calls.push({ url, options });
       if (url === "/api/admin/backup/inspect") return jsonResponse(200, {
         ok: true, encryption_mode: "plaintext", inspection_receipt: `receipt-${calls.length}`,

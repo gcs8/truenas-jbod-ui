@@ -10,11 +10,13 @@ from collections.abc import Iterator
 from pathlib import Path
 
 APP_RECURSIVE_ROOTS = ("data", "history", "logs")
-APP_CONFIG_PATHS = ("config.yaml", "ssh", "tls")
+APP_CONFIG_FILE_PATHS = ("config.yaml", "runtime-overrides.yaml", "profiles.yaml", "storage-ca.pem")
+APP_CONFIG_DIR_PATHS = ("ssh", "tls")
+APP_CONFIG_PATHS = ("config.yaml", "runtime-overrides.yaml", "profiles.yaml", "storage-ca.pem", "ssh", "tls")
 # Keep in sync with the ./writer-fence:/run/writer-fence:ro Compose mounts and
 # app/writer_fence.py (CONTRIBUTING.md "Things that must move together").
 WRITER_FENCE_NAME = "writer-fence"
-WRITER_FENCE_MODE = 0o755
+WRITER_FENCE_MODE = 0o750
 MAX_ENTRIES = 100_000
 MAX_TREE_DEPTH = 256
 DESCRIPTOR_RESERVE = 64
@@ -338,7 +340,9 @@ def inventory(root: Path) -> OwnershipEntries:
                         continue
                     candidate_descriptor, candidate_metadata = candidate_bound
                     try:
-                        if stat.S_ISDIR(candidate_metadata.st_mode):
+                        if name in APP_CONFIG_DIR_PATHS:
+                            if not stat.S_ISDIR(candidate_metadata.st_mode):
+                                raise ValueError(f"config directory is not a directory: {candidate}")
                             _append_tree(
                                 entries,
                                 seen,
@@ -347,6 +351,8 @@ def inventory(root: Path) -> OwnershipEntries:
                                 candidate_metadata,
                             )
                         else:
+                            if not stat.S_ISREG(candidate_metadata.st_mode):
+                                raise ValueError(f"config artifact is not a regular file: {candidate}")
                             _append_entry(entries, seen, candidate, candidate_metadata)
                     finally:
                         _close_descriptor(candidate_descriptor)
@@ -477,7 +483,7 @@ class WriterFenceBusy(RuntimeError):
 
 
 @contextlib.contextmanager
-def writer_fence(root: Path) -> Iterator[os.stat_result]:
+def writer_fence(root: Path, *, gid: int | None = None) -> Iterator[os.stat_result]:
     """Hold ROOT/writer-fence exclusively, or refuse at once (#884).
 
     Fenced containers hold a shared flock on the same directory for their whole
@@ -494,9 +500,7 @@ def writer_fence(root: Path) -> Iterator[os.stat_result]:
         try:
             os.mkdir(WRITER_FENCE_NAME, WRITER_FENCE_MODE, dir_fd=root_descriptor)
         except FileExistsError:
-            created = False
-        else:
-            created = True
+            pass
         fence_descriptor, _ = _bind_child(
             root_descriptor,
             WRITER_FENCE_NAME,
@@ -507,9 +511,6 @@ def writer_fence(root: Path) -> Iterator[os.stat_result]:
     finally:
         _close_descriptor(root_descriptor)
     try:
-        if created:
-            # Undo a restrictive umask: non-root containers must open it to lock.
-            os.fchmod(fence_descriptor, WRITER_FENCE_MODE)
         try:
             fcntl.flock(fence_descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
@@ -517,6 +518,12 @@ def writer_fence(root: Path) -> Iterator[os.stat_result]:
                 f"a fenced writer holds {fence_path}; stop the Compose services "
                 "(COMPOSE_PROFILES='*' docker compose down) and any host job holding the fence, then retry"
             ) from exc
+        fence_stat = os.fstat(fence_descriptor)
+        if stat.S_IMODE(fence_stat.st_mode) != WRITER_FENCE_MODE:
+            # Keep host access restricted to owner + container group (0o750), never world-openable.
+            os.fchmod(fence_descriptor, WRITER_FENCE_MODE)
+        if gid is not None and fence_stat.st_gid != gid:
+            os.fchown(fence_descriptor, -1, gid)
         yield root_metadata
     finally:
         _close_descriptor(fence_descriptor)
@@ -524,7 +531,7 @@ def writer_fence(root: Path) -> Iterator[os.stat_result]:
 
 def apply_with_writer_fence(root: Path, *, uid: int, gid: int) -> OwnershipEntries:
     """Inventory and apply ownership inside one exclusive writer-fence window."""
-    with writer_fence(root) as fenced_root:
+    with writer_fence(root, gid=gid) as fenced_root:
         entries = inventory(root)
         if not _same_inode(entries.root_metadata, fenced_root):
             raise ValueError(f"deployment root changed after the writer fence was taken: {entries.root}")

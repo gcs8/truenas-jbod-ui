@@ -79,7 +79,7 @@ DOCUMENTED_PASSPHRASE_FILE = SCHEDULER_SECRET_ROOT / "scheduled-backup-passphras
 # have to be chosen again.
 ENDPOINT_FIELDS = (
     "provider", "hostname", "port", "username", "use_tls", "known_hosts_path",
-    "trust_on_first_use", "share", "domain", "export_path", "bucket", "region", "endpoint_url",
+    "trust_on_first_use", "share", "domain", "smb_encrypt", "export_path", "bucket", "region", "endpoint_url",
 )
 MAX_TARGETS = 32
 RESTART_COMMAND = "docker compose restart enclosure-backup-scheduler"
@@ -290,6 +290,7 @@ def _merge_target(
     forbidden_secret_paths: set[str] = frozenset(),  # type: ignore[assignment]
     stored_secret_owners: Mapping[str, set[tuple[str, str]]] | None = None,
     claimed_secret_paths: dict[str, str] | None = None,
+    inherited_secret_owners: dict[str, set[tuple[str, str]]] | None = None,
 ) -> dict[str, Any] | None:
     where = f"backups.targets[{index}]"
     if not isinstance(incoming, Mapping):
@@ -310,11 +311,32 @@ def _merge_target(
         if value is None or value == "":
             continue
         merged[key] = value
+    claimed = claimed_secret_paths if claimed_secret_paths is not None else {}
+    inherited = inherited_secret_owners if inherited_secret_owners is not None else {}
     same_endpoint = previous is not None and _endpoint(previous) == _endpoint(merged)
     for name in SECRET_FILE_FIELDS:
         if name not in secrets:
             if previous and previous.get(name):
                 if same_endpoint:
+                    path_key = _secret_path_key(previous[name])
+                    if path_key is not None:
+                        own = (str(previous.get("target_id")), name)
+                        saved_owners = (stored_secret_owners or {}).get(path_key, set())
+                        prior_inherited = inherited.get(path_key, set())
+                        already_shared_owner = (
+                            own in saved_owners
+                            and own not in prior_inherited
+                            and bool(prior_inherited)
+                            and prior_inherited <= saved_owners
+                        )
+                        if path_key in claimed and not already_shared_owner:
+                            problems.append(
+                                f"{where}.{name} is already used by another backup secret; "
+                                "give each target credential its own file."
+                            )
+                            continue
+                        claimed.setdefault(path_key, f"{where}.{name}")
+                        inherited.setdefault(path_key, set()).add(own)
                     merged[name] = previous[name]
                 else:
                     problems.append(
@@ -356,7 +378,6 @@ def _merge_target(
             continue
         own = (str(previous.get("target_id")), name) if previous else None
         other_owners = (stored_secret_owners or {}).get(path_key, set()) - ({own} if own else set())
-        claimed = claimed_secret_paths if claimed_secret_paths is not None else {}
         if other_owners or path_key in claimed:
             problems.append(
                 f"{where}.{name} is already used by another backup secret; "
@@ -423,6 +444,7 @@ def apply_editor_change(
                 forbidden = _forbidden_secret_paths(environ)
                 stored_owners = _stored_secret_owners(existing.get("targets"))
                 claimed: dict[str, str] = {}
+                inherited_owners: dict[str, set[tuple[str, str]]] = {}
                 merged_targets = []
                 for index, item in enumerate(incoming_targets):
                     # A target is matched to its saved row by the ID it had when
@@ -433,6 +455,7 @@ def apply_editor_change(
                     merged = _merge_target(
                         index, item, previous, problems, forbidden_secret_paths=forbidden,
                         stored_secret_owners=stored_owners, claimed_secret_paths=claimed,
+                        inherited_secret_owners=inherited_owners,
                     )
                     if merged is not None:
                         merged_targets.append(merged)
