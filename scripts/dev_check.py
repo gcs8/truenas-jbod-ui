@@ -304,6 +304,7 @@ WINDOWS_EXCLUSIONS = (
             "tests.test_smart_grid_io",
             "tests.test_smart_unread_consumers",
             "tests.test_snapshot_export",
+            "tests.test_snapshot_redaction",
             "tests.test_ssh_diagnostic_safety",
             "tests.test_storage_view_smart_batch",
             "tests.test_storcli_row_admission",

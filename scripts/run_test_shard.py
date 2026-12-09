@@ -140,6 +140,7 @@ SHARDS: dict[str, tuple[str, ...]] = {
         "test_segment_sealer",
         "test_segmented_history_reader",
         "test_snapshot_export",
+        "test_snapshot_redaction",
         "test_ssh_connection_keep",
         "test_ssh_failure_contexts",
         "test_ssh_session_reuse",
