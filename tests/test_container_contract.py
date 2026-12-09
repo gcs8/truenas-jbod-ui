@@ -1530,7 +1530,10 @@ class ContainerResourceContractTests(unittest.TestCase):
     def test_nonroot_migration_helper_is_bounded_no_follow_and_dry_run_by_default(self) -> None:
         helper = (REPO_ROOT / "scripts/prepare_nonroot_bind_mounts.py").read_text(encoding="utf-8")
         self.assertIn('APP_RECURSIVE_ROOTS = ("data", "history", "logs")', helper)
-        self.assertIn('APP_CONFIG_PATHS = ("config.yaml", "ssh", "tls")', helper)
+        self.assertIn(
+            'APP_CONFIG_PATHS = ("config.yaml", "runtime-overrides.yaml", "profiles.yaml", "storage-ca.pem", "ssh", "tls")',
+            helper,
+        )
         self.assertIn("resource.getrlimit(resource.RLIMIT_NOFILE)", helper)
         self.assertIn("apply_ownership", helper)
         self.assertIn("follow_symlinks=False", helper)
