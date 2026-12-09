@@ -105,6 +105,7 @@ class TrueNASAPIError(RuntimeError):
     """
 
     retryable = False
+    not_dispatched = False
 
     def __init__(
         self,

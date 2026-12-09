@@ -260,6 +260,7 @@ WINDOWS_EXCLUSIONS = (
             "tests.test_interrupted_restore_recovery",
             "tests.test_inventory",
             "tests.test_inventory_helpers",
+            "tests.test_inventory_led_dispatch",
             "tests.test_inventory_nested_slot_zero",
             "tests.test_inventory_parser_attribution",
             "tests.test_inventory_projection_split",

@@ -299,6 +299,7 @@ SHARDS: dict[str, tuple[str, ...]] = {
         "test_history_service",
         "test_inventory",
         "test_inventory_helpers",
+        "test_inventory_led_dispatch",
         "test_inventory_nested_slot_zero",
         "test_inventory_parser_attribution",
         "test_inventory_projection_split",
