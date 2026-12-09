@@ -1,6 +1,6 @@
 # Release wrap: v0.24.1
 
-Date: `2026-12-03`
+Published: December 4, 2026, 6:43 PM ET
 
 Release mode: full
 Previous release tag: `v0.24.0`
@@ -8,8 +8,8 @@ Previous release tag: `v0.24.0`
 Checklist: [`docs/RELEASE_CHECKLIST.md`](RELEASE_CHECKLIST.md)
 
 Release branch: `release/v0.24.1`. Original base: `b1139c68d9b0ad8fa26c50fa28ddb311ec16c466`.
-Prior recut base: `0ee9f26bb31f9c0c8d89fde3e2ff3c0b7fd95d25`. Qualified image source: `cfa5be00098425f8c8dc8bcff30b2ac3179c6f5d`. Updated base: `5eef986e52cbb19cdcdcf745ed4eeaf1ef7e7d3c`. Planned tag: `v0.24.1`.
-The release must use a merge commit so the public demo's recorded source remains reachable. No tag or release has been published.
+Prior recut base: `0ee9f26bb31f9c0c8d89fde3e2ff3c0b7fd95d25`. Qualified image source: `cfa5be00098425f8c8dc8bcff30b2ac3179c6f5d`. Updated base: `5eef986e52cbb19cdcdcf745ed4eeaf1ef7e7d3c`.
+The squash merge left the recorded demo source outside `main` ancestry, so the pre-tag verifier refused publication. #1722 rebound the demo and screenshot provenance to an ancestor on `main` without changing the Docker build inputs. The annotated [v0.24.1 release tag](https://github.com/gcs8/truenas-jbod-ui/releases/tag/v0.24.1) points to `a20e5229607140fab77fd0dc88cbd51fc0cf1e7f`, where the pre-tag verifier and main CI passed.
 
 Changelog coverage: pass (40 PRs)
 
@@ -36,12 +36,12 @@ The restore, performance, snapshot, and test-installation gates stand on their o
 | Linux QA restore gate | yes | Both real-size encrypted FULL round trips passed in the offline image drill below. On the local candidate image from `cfa5be00`, separate encrypted default `tar.zst` and explicit `7z` Docker restores passed through the disposable Admin API. Each run covered inspection of the observed format and `0.24.0-rc.5` export source, import, restart survival, aggregate counts, and browser and History readback. Cleanup was verified. A separate live-read-only restore of a `0.22.2` `7z` backup also passed import, restart survival, count reconciliation and live History collection. Each receipt is retained privately. | Pass | |
 | Restored Linux QA perf harnesses | yes | On the restored live-read-only stack, the stock application harness ran nine workflows and the History harness ran four, three iterations each. They used the `release-candidate-linux-qa-restore` and `release-candidate-history-linux-qa-restore` labels, and CSV, JSON and Markdown trails were retained. The application run skipped only the mapping import round trip, which the runtime matrix covers. The harnesses ran serially, after the History collector pass. | Pass | |
 | Snapshot/export/offline artifact gate | yes | Against the restored live-read-only UI, a redacted snapshot estimate matched the downloaded bytes and both size headers for Auto and for forced ZIP packaging. Both exported HTML files opened offline in Chromium with no external request and no page error. | Pass | |
-| Windows portable suite | yes | At `593373c7`, the native portable run exited `0` with a clean checkout at 10:40 PM ET. It ran 1,501 tests with 30 skips and no failures. Rerun pending for the changed CI test modules. | Blocked | |
+| Windows portable suite | yes | On a clean checkout at `0b5b9a9944170fe0ffd84578008627cebf5b2736`, the native portable suite ran 1,501 tests with 30 skips and no failures; exit `0`. The demo rebind did not change the test selectors or runtime inputs. | Pass | |
 | Docs/wiki/public-demo gate | yes | The [release recapture](https://github.com/gcs8/truenas-jbod-ui/actions/runs/47433688774) reproduced both PNGs byte-for-byte on the rebuilt demo. The maintainer [passed both exact images](PUBLIC_SCREENSHOT_REVIEW.md) on December 4. The overview shows v0.24.1, a readable setup link, and unread expander and SES details. History shows rendered charts and counters with no visible errors or private identifiers. | Pass | |
-| Docs/wiki/public-demo publication | yes | Pending owner publication: external wiki, public demo | Blocked | |
-| GHCR publish verification | yes | Post-publish: requires the release workflow and immutable digest readback after the tag is published. | Blocked | |
-| Deployment refresh/sniff tests | yes | Post-publish: requires GHCR publication, rollback preflight and runtime readback for both the live installation and the additional test installation. Neither installation has adopted this release. | Blocked | |
-| Post-release reopen | yes | Post-publish: requires publication and disposition of both deployment sniff tests. | Blocked | |
+| Docs/wiki/public-demo publication | yes | Wiki drift verification: PASS; Repository commit: a20e5229607140fab77fd0dc88cbd51fc0cf1e7f; External wiki commit: e9f05cf9406174e185cccf86a8f71437fae3dc40; Compared files: 28. The [Pages deployment](https://github.com/gcs8/truenas-jbod-ui/actions/runs/47450228443) passed on the release commit. Anonymous readback matched the tagged v0.24.1 demo and setup builder; both README screenshots loaded and [#501](https://github.com/gcs8/truenas-jbod-ui/issues/501) was closed as completed. | Pass | |
+| GHCR publish verification | yes | [Release workflow](https://github.com/gcs8/truenas-jbod-ui/actions/runs/47448974791) passed. Registry readback for `v0.24.1`, `0.24.1`, and `latest` matched `sha256:1c2abbf34e661649ce3b0454db4ad4fab4cd0e6002ecad858ae17fe6282ae8f9`. An independent pull verified the manifest, config, all linux/amd64 layers, and the shipped version and source revision. | Pass | |
+| Deployment refresh/sniff tests | yes | Both authorized installations passed on the pinned digest with checksummed backups, the predecessor digest retained, and independent service readback. See [deployment results](#post-publish-deployment-targets). | Pass | |
+| Post-release reopen | yes | Source work continues on `main` after the tagged release. The Debian package refresh is tracked for v0.24.2 in #1723. Live Pages checks supported closing #1660, #1680, and #1683 as completed. | Pass | |
 
 ### Local full-suite deviation
 
@@ -51,7 +51,7 @@ Linux `dev_check --full` at `96e5c0a8` ran 7,542 Python tests and exited `1` wit
 
 The encrypted default-format archive passed Admin inspection and import and the disposable stack restarted. The browser reported 16 passed, one skipped, and one failed: the first inventory page expected HTTP 200 but returned HTTP 503 with `Inventory unavailable` and `TrueNAS API could not be reached.` This is the same egress-blocked browser mismatch the preceding release handled with a separate offline assertion. The first attempt did not pass overall. The disposable runtime was removed; the original installation recovered on the same image and its parked state and protected configuration matched byte-for-byte. No live deployment adopted the candidate.
 
-The retry kept the restore and egress fence unchanged and used the preceding release's offline browser assertion. Inspect, import and restart passed again. Browser verification stopped at `expect(response.headers()["retry-after"]).toBeUndefined()` because the response contained `Retry-After: 10`. Unavailable inventory can now carry a retry hint. No failed import or data corruption was observed, but the browser gate remains blocked and there was no third attempt. The disposable resources were removed and the original services recovered with the same image, zero restarts, and matching parked data and configuration hashes. Refs #1624.
+The retry kept the restore and egress fence unchanged and used the preceding release's offline browser assertion. Inspect, import and restart passed again. Browser verification stopped at `expect(response.headers()["retry-after"]).toBeUndefined()` because the response contained `Retry-After: 10`. Unavailable inventory can now carry a retry hint. No failed import or data corruption was observed. That attempt left the browser gate incomplete; the next run used the corrected assertion. The disposable resources were removed and the original services recovered with the same image, zero restarts, and matching parked data and configuration hashes. Refs #1624.
 
 The third run replaced that assertion with the #1624 contract: a decimal `Retry-After` from zero through the restored stack's source-cache window, alongside the existing reason, authentication and no-empty-inventory checks. Offline controls rejected missing, malformed and over-limit values. The default `tar.zst` restore passed. The next leg refused to start because the QA port still held `TIME_WAIT` sockets from the previous leg's loopback proxy; no listener remained. The harness now waits for a bound-only check on every QA port before each leg, and names the holder if the wait expires.
 
@@ -73,9 +73,13 @@ At `96e5c0a8` the Windows `--full` attempt reached `npm run test:unit`. Two craw
 
 Both encrypted schema-v2 round trips passed on v0.24.1, using the [candidate image build](https://github.com/gcs8/truenas-jbod-ui/actions/runs/47254853891) from the release source above. The image was exported for QA only. The runtime had no network access outside its own loopback. Each archive expanded to 6.92 GiB; the largest history member was 6.18 GiB. Both a default `tar.zst` export and an explicit `7z` export passed inspection and restored into separate destinations. File hashes, ordered SQLite row hashes, and aggregate counts matched after reopen for both formats. Each format has a separate restricted receipt. Both archives, both restore destinations, and all drill scratch were removed and verified absent. No live installation was used. Refs #1674.
 
+## Published image scan
+
+The v0.24.1 image scan reported seven HIGH Debian package findings: two advisories across OpenSSL 3.5.9 packages and one in `libzstd1`. No secrets were flagged. [#1723](https://github.com/gcs8/truenas-jbod-ui/pull/1723) tracks the updated package revisions for v0.24.2.
+
 ## Post-publish deployment targets
 
-| Target | Result | Evidence needed |
+| Target | Result | Evidence |
 | --- | --- | --- |
-| Live installation | Blocked | Exact published digest and Compose contract, verified rollback baseline, service and UI/History readback, restart counts, and scoped log/sniff results. |
-| Additional test installation | Blocked | Exact published digest and Compose contract, verified rollback baseline, and UI/History/Admin health and browser smoke. |
+| Live installation | Pass | Pinned release image; all three services healthy with zero restarts and protected configuration unchanged. Authentication, UI and History readback passed. The first root-page request needed 22.4 seconds on cold start; warm responses had a 0.11-second median. Removing unused release and QA images reclaimed 6.37 GiB and kept both the current and rollback images. The default encrypted schema-2 FULL backup wrote 489,018,498 bytes, passed Admin integrity inspection, and was retained. The first inspection client timed out; the same archive passed with a longer deadline, without re-export. History continued collecting. The checksummed pre-update backup and rollback digest were retained. |
+| Additional test installation | Pass | Pinned release image; all three services healthy with zero restarts. History was intact, all 11 disks were present, and 30 read-only API checks passed. The first attempt rolled back after a check wrongly required the environment file to be byte-identical. The corrected check passed against the saved release-only change and rejected a non-image mutation. On retry, only the helper-managed image assignment changed; the Compose files matched. The checksummed pre-update backup and rollback digest were retained. The protected route was not verified. |
