@@ -144,6 +144,7 @@ SHARDS: dict[str, tuple[str, ...]] = {
         "test_ssh_failure_contexts",
         "test_ssh_session_reuse",
         "test_storage_view_smart_batch",
+        "test_stream_envelope_short_reads",
         "test_system_backup",
         "test_system_setup_api_dialect",
         "test_system_setup_field_ownership",
