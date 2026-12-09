@@ -134,8 +134,9 @@ def enrich_linux_sas_fabric(
     paths: list,
     warnings: list[str],
     transport_raw: dict[str, Any],
+    parsed_data: SasTransportData | None = None,
 ) -> list[dict[str, Any]] | None:
-    data = parse_sas_transport(output)
+    data = parsed_data if parsed_data is not None else parse_sas_transport(output)
     if not data.complete or not data.of_kind("sas_host"):
         if output:
             warnings.append("Linux SAS transport sysfs detail was not read as a complete survey.")
@@ -233,6 +234,9 @@ class _Projection:
         self.parent_links: dict[str, str] = {}
         self.phys = {row.path: row for row in data.of_kind("sas_phy")}
         self.ports = data.of_kind("sas_port")
+        self.ports_by_path: dict[str, list[SasTransportRow]] = defaultdict(list)
+        for port_row in self.ports:
+            self.ports_by_path[port_row.path].append(port_row)
         self.devices = {row.path: row for row in data.of_kind("sas_device")}
         self.host_details = {row.name: row for row in data.of_kind("scsi_host")}
         self.port_facts: dict[str, dict[str, Any]] = {}
@@ -337,7 +341,11 @@ class _Projection:
             )
             self.by_path[row.path] = key
             self.expander_ids.add(key)
-            ports = [item for item in self.ports if item.path == port_path and item.links.get(row.name) == row.path]
+            ports = [
+                item
+                for item in self.ports_by_path.get(port_path, ())
+                if item.links.get(row.name) == row.path
+            ]
             if parent_id and len(ports) == 1 and (parent_id in self.controller_ids or parent_id in self.parents):
                 port = ports[0]
                 link = self.link(
@@ -461,8 +469,8 @@ class _Projection:
                 port = next(
                     (
                         item
-                        for item in self.ports
-                        if item.path == row.owner_path and item.links.get(row.name) == row.path
+                        for item in self.ports_by_path.get(row.owner_path, ())
+                        if item.links.get(row.name) == row.path
                     ),
                     None,
                 )
