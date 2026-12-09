@@ -252,6 +252,90 @@ class PublicScreenshotContractTests(unittest.TestCase):
         self.assertIn("those two review fields", normalized)
         self.assertNotIn("those three review fields", normalized)
 
+    def test_screenshot_private_ipv4_detector_requires_four_octets_and_boundaries(self) -> None:
+        from scripts.check_public_screenshots import PRIVATE_IPV4_BYTES, check_screenshots
+
+        for benign in (
+            b"10.0.1",
+            b"v10.20.30",
+            b".".join((b"10", b"1", b"2", b"3", b"4")),
+            b".".join((b"1", b"10", b"1", b"2", b"3")),
+            b".".join((b"192", b"168", b"1", b"1", b"5")),
+        ):
+            with self.subTest(benign=benign):
+                self.assertIsNone(PRIVATE_IPV4_BYTES.search(benign))
+
+        for private_ip in (
+            b".".join((b"10", b"1", b"2", b"3")),
+            b"reachable at " + b".".join((b"10", b"1", b"2", b"3")) + b".",
+            b".".join((b"10", b"1", b"2", b"3")) + b"...",
+            b"host." + b".".join((b"10", b"1", b"2", b"3")),
+            b".".join((b"172", b"16", b"0", b"1")),
+            b".".join((b"192", b"168", b"1", b"1")),
+        ):
+            with self.subTest(private_ip=private_ip):
+                self.assertIsNotNone(PRIVATE_IPV4_BYTES.search(private_ip))
+
+        def build_root(root: Path, embedded: bytes) -> None:
+            docs_root = root / "docs/images/screenshots"
+            wiki_root = root / "wiki/images"
+            docs_root.mkdir(parents=True)
+            wiki_root.mkdir(parents=True)
+            (root / "public-demo").mkdir()
+            artifact_bytes = (
+                b'<!-- public-demo-source-parity {"source_revision": "'
+                + SYNTHETIC_REVISION.encode("ascii")
+                + b'"} -->\n<html></html>\n'
+            )
+            (root / "public-demo/index.html").write_bytes(artifact_bytes)
+            artifact_sha = hashlib.sha256(artifact_bytes).hexdigest()
+            overview = synthetic_png(1920, 4104, b"overview") + png_chunk(b"tEXt", b"note\x00" + embedded)
+            history = synthetic_png(1920, 4860, b"history")
+            images = {}
+            review_lines = [SYNTHETIC_REVISION, artifact_sha]
+            for name, payload, dims in (
+                ("public-demo-overview.png", overview, [1920, 4104]),
+                ("public-demo-history.png", history, [1920, 4860]),
+            ):
+                (docs_root / name).write_bytes(payload)
+                (wiki_root / name).write_bytes(payload)
+                digest = hashlib.sha256(payload).hexdigest()
+                images[name] = {
+                    "bytes": len(payload),
+                    "dimensions": dims,
+                    "pixel_review": "PASS",
+                    "sha256": digest,
+                }
+                review_lines.append(f"{name} {digest}")
+            (docs_root / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        "images": images,
+                        "provenance": "synthetic-public-demo",
+                        "schema_version": 1,
+                        "source_artifact_sha256": artifact_sha,
+                        "source_revision": SYNTHETIC_REVISION,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (root / "docs/PUBLIC_SCREENSHOT_REVIEW.md").write_text(
+                "\n".join(review_lines) + "\n",
+                encoding="utf-8",
+            )
+
+        with tempfile.TemporaryDirectory() as raw_root:
+            benign_root = Path(raw_root) / "benign"
+            build_root(benign_root, b"release 10.0.1")
+            self.assertEqual(check_screenshots(benign_root), [])
+
+            private_ip = b".".join((b"10", b"1", b"2", b"3"))
+            flagged_root = Path(raw_root) / "flagged"
+            build_root(flagged_root, b"host " + private_ip)
+            errors = check_screenshots(flagged_root)
+            self.assertEqual(errors, ["public-demo-overview.png: found private IPv4 address in PNG bytes"])
+            self.assertNotIn(private_ip.decode("ascii"), "\n".join(errors))
+
 
 if __name__ == "__main__":
     unittest.main()
