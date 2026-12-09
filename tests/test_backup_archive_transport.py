@@ -1303,32 +1303,114 @@ class SftpStallTests(_TempCase):
 
 
 class FakeSmbClient(types.ModuleType):
-    def __init__(self):
+    def __init__(self, *, require_session: bool = False):
         super().__init__("smbclient")
         self.files: dict[str, bytes] = {}
         self.dirs: set[str] = set()
+        self.symlinks: set[str] = set()
         self.log: list[str] = []
         self.corrupt = False
+        self.require_session = require_session
+        self.global_cache: dict[str, dict[str, object]] = {}
+        self.seen_caches: list[tuple[str, dict[str, object] | None, int]] = []
+        self.global_reset_called = False
+        self.register_calls: list[dict[str, object]] = []
 
-    def register_session(self, server, **kwargs):
-        self.log.append(f"register {server} encrypt={kwargs.get('encrypt')}")
-        self.session_kwargs = kwargs
+    def _cache_for(self, connection_cache):
+        return self.global_cache if connection_cache is None else connection_cache
 
-    def delete_session(self, server, port=445):
+    def _server_from_path(self, path: str) -> str:
+        parts = [part for part in path.split("\\") if part]
+        return parts[0].lower()
+
+    def _record_and_check(self, op: str, path: str, *, connection_cache=None, port: int = 445) -> None:
+        self.seen_caches.append((op, connection_cache, port))
+        if self.require_session:
+            cache = self._cache_for(connection_cache)
+            key = f"{self._server_from_path(path)}:{port}"
+            if key not in cache:
+                raise ConnectionError(f"no active SMB session for {key}")
+
+    def register_session(
+        self,
+        server,
+        *,
+        username=None,
+        password=None,
+        port=445,
+        encrypt=None,
+        connection_timeout=60,
+        connection_cache=None,
+        **kwargs,
+    ):
+        self.log.append(f"register {server} encrypt={encrypt}")
+        call_kwargs = {
+            "username": username,
+            "password": password,
+            "port": port,
+            "encrypt": encrypt,
+            "connection_timeout": connection_timeout,
+            "connection_cache": connection_cache,
+            **kwargs,
+        }
+        self.session_kwargs = call_kwargs
+        self.register_calls.append({"server": server, **call_kwargs})
+        cache = self._cache_for(connection_cache)
+        key = f"{server.lower()}:{port}"
+        existing = cache.get(key)
+        if existing is not None:
+            if existing.get("encrypt") and encrypt is False:
+                raise ValueError("Cannot disable encryption on an already negotiated session.")
+            if existing.get("username") != username:
+                raise RuntimeError("Session credentials collided in shared SMB connection cache.")
+        cache[key] = {"server": server, "port": port, "username": username, "encrypt": bool(encrypt)}
+
+    def delete_session(self, server, port=445, connection_cache=None):
+        self.seen_caches.append(("delete_session", connection_cache, port))
+        cache = self._cache_for(connection_cache)
+        cache.pop(f"{server.lower()}:{port}", None)
         self.log.append(f"delete_session {server}")
 
-    def makedirs(self, path, exist_ok=False):
+    def reset_connection_cache(self, fail_on_error=True, connection_cache=None):
+        self.seen_caches.append(("reset_connection_cache", connection_cache, 0))
+        if connection_cache is None:
+            self.global_reset_called = True
+            self.global_cache.clear()
+            self.log.append("reset_connection_cache GLOBAL")
+            return
+        keys = sorted(connection_cache.keys())
+        connection_cache.clear()
+        self.log.append(f"reset_connection_cache {keys}")
+
+    def makedirs(self, path, exist_ok=False, *, connection_cache=None, port=445):
+        self._record_and_check("makedirs", path, connection_cache=connection_cache, port=port)
         parts = path.split("\\")
         for index in range(4, len(parts) + 1):
             self.dirs.add("\\".join(parts[:index]))
 
-    def stat(self, path):
+    def stat(self, path, follow_symlinks=True, *, connection_cache=None, port=445):
+        self._record_and_check("stat", path, connection_cache=connection_cache, port=port)
+        if not follow_symlinks and path in self.symlinks:
+            return os.stat_result((stat.S_IFLNK | 0o777, 0, 0, 0, 0, 0, 0, 0, 1_790_000_000, 0))
         if path in self.dirs:
             return os.stat_result((stat.S_IFDIR | 0o755,) + (0,) * 9)
+        if path in self.files:
+            return os.stat_result((stat.S_IFREG | 0o644, 0, 0, 0, 0, 0, len(self.files[path]), 0, 1_790_000_000, 0))
+        raise FileNotFoundError(errno_enoent(), "missing")
+
+    def lstat(self, path, *, connection_cache=None, port=445):
+        self._record_and_check("lstat", path, connection_cache=connection_cache, port=port)
+        if path in self.symlinks:
+            return os.stat_result((stat.S_IFLNK | 0o777, 0, 0, 0, 0, 0, 0, 0, 1_790_000_000, 0))
+        if path in self.dirs:
+            return os.stat_result((stat.S_IFDIR | 0o755,) + (0,) * 9)
+        if path in self.files:
+            return os.stat_result((stat.S_IFREG | 0o644, 0, 0, 0, 0, 0, len(self.files[path]), 0, 1_790_000_000, 0))
         raise FileNotFoundError(errno_enoent(), "missing")
 
     @contextmanager
-    def open_file(self, path, mode="rb"):
+    def open_file(self, path, mode="rb", *, connection_cache=None, port=445):
+        self._record_and_check(f"open_file:{mode}", path, connection_cache=connection_cache, port=port)
         if "w" in mode:
             buffer = io.BytesIO()
             yield buffer
@@ -1337,39 +1419,42 @@ class FakeSmbClient(types.ModuleType):
         else:
             yield io.BytesIO(self.files[path])
 
-    def replace(self, src, dst):
+    def replace(self, src, dst, *, connection_cache=None, port=445):
+        self._record_and_check("replace", src, connection_cache=connection_cache, port=port)
         self.log.append(f"replace {src} -> {dst}")
         self.files[dst] = self.files.pop(src)
 
-    def remove(self, path):
+    def remove(self, path, *, connection_cache=None, port=445):
+        self._record_and_check("remove", path, connection_cache=connection_cache, port=port)
         if path not in self.files:
             raise FileNotFoundError(errno_enoent(), "missing")
         del self.files[path]
 
-    def scandir(self, path):
+    def scandir(self, path, *, connection_cache=None, port=445):
+        self._record_and_check("scandir", path, connection_cache=connection_cache, port=port)
         prefix = path + "\\"
         entries = []
         for directory in self.dirs:
             if directory.startswith(prefix) and "\\" not in directory[len(prefix) :]:
-                entries.append(_SmbEntry(directory[len(prefix) :], True, 0))
+                entries.append(_SmbEntry(directory[len(prefix) :], directory, True, 0))
         for name, data in self.files.items():
             if name.startswith(prefix) and "\\" not in name[len(prefix) :]:
-                entries.append(_SmbEntry(name[len(prefix) :], False, len(data)))
+                entries.append(_SmbEntry(name[len(prefix) :], name, False, len(data)))
         return iter(entries)
 
 
 class _SmbEntry:
-    def __init__(self, name, is_dir, size):
-        self.name, self._dir, self._size = name, is_dir, size
+    def __init__(self, name, path, is_dir, size):
+        self.name, self.path, self._dir, self._size = name, path, is_dir, size
 
-    def is_dir(self):
+    def is_dir(self, follow_symlinks=True):
         return self._dir
 
-    def is_file(self):
+    def is_file(self, follow_symlinks=True):
         return not self._dir
 
-    def stat(self):
-        return os.stat_result((stat.S_IFREG | 0o644, 0, 0, 0, 0, 0, self._size, 0, 1_790_000_000, 0))
+    def stat(self, follow_symlinks=True):
+        raise AssertionError("SMBDirEntry.stat() leaks port 445; call smbclient.lstat(entry.path, **kwargs)")
 
 
 class SmbTargetTests(_TempCase):
@@ -1384,12 +1469,12 @@ class SmbTargetTests(_TempCase):
                     original = fake.open_file
 
                     @contextmanager
-                    def opened(path, mode="rb"):
+                    def opened(path, mode="rb", **kwargs):
                         if mode == "rb":
                             with body:
                                 yield body
                         else:
-                            with original(path, mode=mode) as stream:
+                            with original(path, mode=mode, **kwargs) as stream:
                                 yield stream
 
                     with mock.patch.dict(sys.modules, {"smbclient": fake}), mock.patch.object(fake, "open_file", side_effect=opened):
@@ -1406,17 +1491,18 @@ class SmbTargetTests(_TempCase):
                     self.assertEqual(fake.log[-1], "delete_session nas.example.test")
 
     def settings(self, **kw) -> ArchiveTargetSettings:
-        return ArchiveTargetSettings(
-            target_id="smb1",
-            provider="smb",
-            root="jbod-ui/archive",
-            hostname="nas.example.test",
-            share="backups",
-            username="backup",
-            domain="EXAMPLE",
-            password_file=self.secret("smb-pass", "pw"),
-            **kw,
-        )
+        params: dict[str, object] = {
+            "target_id": "smb1",
+            "provider": "smb",
+            "root": "jbod-ui/archive",
+            "hostname": "nas.example.test",
+            "share": "backups",
+            "username": "backup",
+            "domain": "EXAMPLE",
+            "password_file": self.secret("smb-pass", "pw"),
+        }
+        params.update(kw)
+        return ArchiveTargetSettings(**params)
 
     def test_missing_dependency_has_install_hint(self) -> None:
         with mock.patch.dict(sys.modules, {"smbclient": None}):
@@ -1454,6 +1540,191 @@ class SmbTargetTests(_TempCase):
                 with self.assertRaises(ArchiveVerificationError):
                     target.put(self.source(b"payload"), "a.bin")
         self.assertEqual(fake.files, {})
+
+    def test_concurrent_targets_isolate_connection_caches_and_teardown(self) -> None:
+        fake = FakeSmbClient(require_session=True)
+        first_settings = self.settings(
+            target_id="smb-a",
+            root="jbod-ui/a",
+            username="backup-a",
+            smb_encrypt=True,
+            port=1445,
+        )
+        second_settings = self.settings(
+            target_id="smb-b",
+            root="jbod-ui/b",
+            username="backup-b",
+            smb_encrypt=False,
+            port=1445,
+        )
+        with mock.patch.dict(sys.modules, {"smbclient": fake}):
+            with open_target(first_settings) as first:
+                assert isinstance(first, transport.SmbTarget)
+                with open_target(second_settings) as second:
+                    assert isinstance(second, transport.SmbTarget)
+                    self.assertIsNot(first._connection_cache, second._connection_cache)
+                    self.assertEqual(fake.global_cache, {})
+                    self.assertIn("nas.example.test:1445", first._connection_cache)
+                    self.assertIn("nas.example.test:1445", second._connection_cache)
+                    self.assertTrue(second.put(self.source(b"second-bytes", "b.bin"), "b.bin").verified)
+                # Closing second must not tear down first's session or touch the global cache.
+                self.assertEqual(second._connection_cache, {})
+                self.assertIn("nas.example.test:1445", first._connection_cache)
+                stored = first.put(self.source(b"first-bytes", "a.bin"), "config/a.bin")
+                self.assertTrue(stored.verified)
+                self.assertEqual([item.name for item in first.list()], ["config/a.bin"])
+                size, digest = first.get("config/a.bin", self.tmp / "downloaded-a.bin")
+                self.assertEqual((size, digest), (len(b"first-bytes"), _sha(b"first-bytes")))
+                first.delete("config/a.bin")
+        self.assertEqual(first._connection_cache, {})
+        self.assertEqual(fake.global_cache, {})
+        self.assertFalse(fake.global_reset_called)
+        self.assertTrue(all(cache is not None for _op, cache, _port in fake.seen_caches))
+        self.assertTrue(all(port == 1445 for op, _cache, port in fake.seen_caches if op != "reset_connection_cache"))
+
+    def test_teardown_resets_only_own_cache_for_extra_connections_and_register_failures(self) -> None:
+        fake = FakeSmbClient(require_session=True)
+        with mock.patch.dict(sys.modules, {"smbclient": fake}):
+            with open_target(self.settings(target_id="smb-live", root="jbod-ui/live")) as live:
+                assert isinstance(live, transport.SmbTarget)
+                # Simulate a DFS referral adding an extra connection to a second target's cache.
+                with open_target(self.settings(target_id="smb-dfs", root="jbod-ui/dfs", username="other")) as dfs:
+                    assert isinstance(dfs, transport.SmbTarget)
+                    dfs._connection_cache["dfs-peer.example.test:445"] = {"server": "dfs-peer.example.test"}
+                self.assertEqual(dfs._connection_cache, {})
+                self.assertIn("reset_connection_cache ['dfs-peer.example.test:445']", fake.log)
+                self.assertIn("nas.example.test:445", live._connection_cache)
+
+                # Simulate register_session failing after opening a TCP connection in its own cache.
+                original_register = fake.register_session
+
+                def partial_register(server, **kwargs):
+                    original_register(server, **kwargs)
+                    raise PermissionError("synthetic auth failure")
+
+                with mock.patch.object(fake, "register_session", side_effect=partial_register):
+                    with self.assertRaises(PermissionError):
+                        with open_target(self.settings(target_id="smb-fail", username="bad")):
+                            pass
+                failed_cache = fake.register_calls[-1]["connection_cache"]
+                self.assertEqual(failed_cache, {})
+                self.assertIn("nas.example.test:445", live._connection_cache)
+                self.assertTrue(live.put(self.source(b"still-alive"), "alive.bin").verified)
+        self.assertEqual(live._connection_cache, {})
+        self.assertEqual(fake.global_cache, {})
+        self.assertFalse(fake.global_reset_called)
+
+    def test_real_smbclient_signatures_accept_isolated_cache_kwargs(self) -> None:
+        import inspect
+
+        import smbclient
+        import smbclient._pool as smb_pool
+
+        before_global = dict(smb_pool._SMB_CONNECTIONS)
+        cache: dict[str, object] = {}
+        inspect.signature(smbclient.register_session).bind(
+            "nas.example.test",
+            username="EXAMPLE\\backup",
+            password="pw",
+            port=1445,
+            encrypt=True,
+            connection_timeout=30,
+            connection_cache=cache,
+        )
+        inspect.signature(smbclient.delete_session).bind(
+            "nas.example.test", port=1445, connection_cache=cache
+        )
+        inspect.signature(smbclient.reset_connection_cache).bind(
+            fail_on_error=False, connection_cache=cache
+        )
+        smb_kwargs = transport.SmbTarget(
+            smbclient, "\\\\nas.example.test\\backups", encrypted=True, connection_cache=cache, port=1445
+        )._smb_kwargs()
+        self.assertIs(smb_kwargs["connection_cache"], cache)
+        self.assertEqual(smb_kwargs["port"], 1445)
+        inspect.signature(smbclient.makedirs).bind("\\\\nas.example.test\\backups\\sub", exist_ok=True, **smb_kwargs)
+        inspect.signature(smbclient.stat).bind("\\\\nas.example.test\\backups\\sub", **smb_kwargs)
+        inspect.signature(smbclient.lstat).bind("\\\\nas.example.test\\backups\\a.bin", **smb_kwargs)
+        inspect.signature(smbclient.open_file).bind("\\\\nas.example.test\\backups\\a.bin", mode="wb", **smb_kwargs)
+        inspect.signature(smbclient.replace).bind(
+            "\\\\nas.example.test\\backups\\a.bin.partial", "\\\\nas.example.test\\backups\\a.bin", **smb_kwargs
+        )
+        inspect.signature(smbclient.remove).bind("\\\\nas.example.test\\backups\\a.bin", **smb_kwargs)
+        inspect.signature(smbclient.scandir).bind("\\\\nas.example.test\\backups", **smb_kwargs)
+        self.assertEqual(dict(smb_pool._SMB_CONNECTIONS), before_global)
+
+    def test_list_on_custom_port_uses_explicit_lstat_with_real_smb_dir_entries(self) -> None:
+        import smbclient._os as smb_os
+        from smbprotocol.file_info import FileAttributes
+        from smbprotocol.reparse_point import ReparseTags
+
+        fake = FakeSmbClient(require_session=True)
+        root = "\\\\nas.example.test\\backups\\jbod-ui\\archive"
+        sub = f"{root}\\config"
+        regular = f"{sub}\\c1.tar"
+        symlink = f"{sub}\\link.tar"
+        payload = b"custom-port-backup-bytes"
+
+        def real_entry(full_path: str, attributes: int, *, ea_size: int = 0, size: int = 0, cache=None):
+            stamp = datetime(2026, 9, 24, 10, 15, tzinfo=timezone.utc)
+            info = smb_os.SMBDirEntryInformation(
+                creation_time=stamp,
+                last_access_time=stamp,
+                last_write_time=stamp,
+                change_time=stamp,
+                end_of_file=size,
+                allocation_size=size,
+                file_attributes=attributes,
+                ea_size=ea_size,
+                file_id=1,
+                file_name=full_path.rsplit("\\", 1)[-1],
+            )
+            return smb_os.SMBDirEntry(types.SimpleNamespace(name=full_path), info, connection_cache=cache)
+
+        def real_scandir(path, *, connection_cache=None, port=445):
+            fake._record_and_check("scandir", path, connection_cache=connection_cache, port=port)
+            if path == root:
+                return iter([real_entry(sub, FileAttributes.FILE_ATTRIBUTE_DIRECTORY, cache=connection_cache)])
+            if path == sub:
+                return iter(
+                    [
+                        real_entry(regular, FileAttributes.FILE_ATTRIBUTE_NORMAL, size=len(payload), cache=connection_cache),
+                        real_entry(
+                            symlink,
+                            FileAttributes.FILE_ATTRIBUTE_REPARSE_POINT,
+                            ea_size=ReparseTags.IO_REPARSE_TAG_SYMLINK,
+                            cache=connection_cache,
+                        ),
+                    ]
+                )
+            return iter([])
+
+        def forbid_default_port_fallback(*_args, **_kwargs):
+            raise AssertionError("SMBDirEntry fell back to smbclient._os.stat/lstat without custom port")
+
+        fake.dirs.update({root, sub})
+        fake.files[regular] = payload
+        fake.symlinks.add(symlink)
+
+        with (
+            mock.patch.dict(sys.modules, {"smbclient": fake}),
+            mock.patch.object(fake, "scandir", side_effect=real_scandir),
+            mock.patch.object(smb_os, "stat", side_effect=forbid_default_port_fallback),
+            mock.patch.object(smb_os, "lstat", side_effect=forbid_default_port_fallback),
+        ):
+            with open_target(self.settings(port=1445)) as target:
+                assert isinstance(target, transport.SmbTarget)
+                listed = target.list()
+                cache_ref = target._connection_cache
+
+        self.assertEqual(
+            listed,
+            [RemoteObject("config/c1.tar", len(payload), datetime.fromtimestamp(1_790_000_000, tz=timezone.utc))],
+        )
+        self.assertIn(("lstat", cache_ref, 1445), fake.seen_caches)
+        self.assertTrue(all(port == 1445 for op, _cache, port in fake.seen_caches if op != "reset_connection_cache"))
+        self.assertTrue(all(cache is not None for _op, cache, _port in fake.seen_caches))
+        self.assertEqual(fake.global_cache, {})
 
 
 # --------------------------------------------------------------------------

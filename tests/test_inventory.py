@@ -8189,6 +8189,7 @@ class InventoryServiceSmartSummaryTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(summary)
             assert summary is not None
             self.assertEqual(summary.transport_protocol, "SAS")
+            self.assertEqual(summary.negotiated_link_rate, "12 Gbps")
             self.assertEqual(len(observed_batches), 2)
             self.assertIn("-x -j /dev/sda", observed_batches[0][0])
             self.assertIn("-x /dev/sda", observed_batches[1][0])
