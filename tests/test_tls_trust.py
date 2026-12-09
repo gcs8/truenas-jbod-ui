@@ -517,25 +517,17 @@ class TLSContextTests(unittest.TestCase):
 
         self.assertEqual(server_name, "TrueNAS.gcs8.io")
 
-    @patch("app.services.tls_context.ssl.create_default_context")
-    def test_build_tls_client_context_loads_custom_bundle_when_present(
-        self,
-        create_default_context: MagicMock,
-    ) -> None:
-        context = MagicMock()
-        context.verify_flags = 0
-        create_default_context.return_value = context
+    def test_build_tls_client_context_loads_custom_bundle_when_present(self) -> None:
+        pem = build_self_signed_pem("archive-core.local")
+        with tempfile.TemporaryDirectory() as raw:
+            bundle = Path(raw) / "archive-core.pem"
+            bundle.write_text(pem, encoding="ascii")
+            context = build_tls_client_context(TrueNASConfig(
+                host="https://archive-core.local", verify_ssl=True, tls_ca_bundle_path=str(bundle),
+            ))
 
-        returned = build_tls_client_context(
-            TrueNASConfig(
-                host="https://archive-core.local",
-                verify_ssl=True,
-                tls_ca_bundle_path="/app/config/tls/archive-core.pem",
-            )
-        )
-
-        self.assertIs(returned, context)
-        context.load_verify_locations.assert_called_once_with(cafile="/app/config/tls/archive-core.pem")
+        assert context is not None
+        self.assertIn(ssl.PEM_cert_to_DER_cert(pem), context.get_ca_certs(binary_form=True))
         self.assertEqual(context.minimum_version, ssl.TLSVersion.TLSv1_2)
 
     def test_build_tls_client_context_names_an_unreadable_ca_bundle(self) -> None:
@@ -558,22 +550,15 @@ class TLSContextTests(unittest.TestCase):
         self.assertIn(str(missing), str(raised.exception))
         self.assertNotIsInstance(raised.exception, OSError)
 
-    @patch("app.services.tls_context.ssl.create_default_context")
-    def test_build_tls_client_context_disables_verification_when_requested(
-        self,
-        create_default_context: MagicMock,
-    ) -> None:
-        context = MagicMock()
-        create_default_context.return_value = context
-
-        returned = build_tls_client_context(
+    def test_build_tls_client_context_disables_verification_when_requested(self) -> None:
+        context = build_tls_client_context(
             TrueNASConfig(
                 host="https://archive-core.local",
                 verify_ssl=False,
             )
         )
 
-        self.assertIs(returned, context)
+        assert context is not None
         self.assertFalse(context.check_hostname)
         self.assertEqual(context.verify_mode, ssl.CERT_NONE)
         self.assertEqual(context.minimum_version, ssl.TLSVersion.TLSv1_2)
