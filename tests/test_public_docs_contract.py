@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -214,9 +215,11 @@ class OperatorRecipeTests(unittest.TestCase):
         with patch.object(probe, "_client", side_effect=client_factory):
             for _ in range(2):
                 results = probe._run_planned_commands_sync(lambda _results: [])
-                self.assertEqual(len(results), len(commands))
+                self.assertEqual([result.command for result in results], commands)
                 self.assertTrue(all(result.ok for result in results))
-        self.assertEqual(batches, [commands, commands])
+        self.assertEqual(len(batches), 2)
+        for batch in batches:
+            self.assertEqual(Counter(batch), Counter(commands))
         self.assertFalse(any(" locate " in command for batch in batches for command in batch), batches)
         self.assertIn("not a permission allowlist", guide)
         self.assertIn("verified target", guide)

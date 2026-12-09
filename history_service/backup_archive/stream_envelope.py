@@ -163,8 +163,27 @@ def encrypt_file(source_path: Path, output_path: Path, passphrase: str, *, read_
         raise
 
 
+def _read_exact(source: BinaryIO, wanted: int) -> bytes:
+    """Read ``wanted`` bytes across short reads, stopping only on EOF."""
+
+    if wanted <= 0:
+        return b""
+    first = source.read(wanted)
+    if not first or len(first) == wanted:
+        return first or b""
+    chunks = [first]
+    received = len(first)
+    while received < wanted:
+        piece = source.read(wanted - received)
+        if not piece:
+            break
+        chunks.append(piece)
+        received += len(piece)
+    return b"".join(chunks)
+
+
 def read_header(source: BinaryIO) -> tuple[bytes, int, tuple[int, int, int], bytes, bytes]:
-    header = source.read(HEADER_BYTES)
+    header = _read_exact(source, HEADER_BYTES)
     if len(header) != HEADER_BYTES:
         raise StreamEnvelopeError(CORRUPT)
     magic, version, log2_n, r, p, chunk_log2, reserved, salt, prefix, padding = _HEADER.unpack(header)
@@ -204,7 +223,7 @@ def decrypt_file(
     if not passphrase:
         raise StreamEnvelopeError("A passphrase is required for this encrypted backup.")
     total_size = source_path.stat(follow_symlinks=False).st_size
-    with source_path.open("rb", buffering=0) as source:
+    with source_path.open("rb") as source:
         header, chunk_size, (log2_n, r, p), salt, prefix = read_header(source)
         body = total_size - HEADER_BYTES
         record_size = chunk_size + TAG_BYTES
@@ -230,7 +249,7 @@ def decrypt_file(
                 for index in range(records):
                     last = index == records - 1
                     wanted = record_size if not last or remainder == 0 else remainder
-                    record = source.read(wanted)
+                    record = _read_exact(source, wanted)
                     if len(record) != wanted:
                         raise StreamEnvelopeError(CORRUPT)
                     try:

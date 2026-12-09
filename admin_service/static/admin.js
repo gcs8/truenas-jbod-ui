@@ -7463,7 +7463,6 @@
     try {
       const stopServices = Boolean(elements.backupImportStopToggle?.checked);
       const restartServices = stopServices && Boolean(elements.backupImportRestartToggle?.checked);
-      const archiveBytes = await file.arrayBuffer();
       const secretHeaders = passphrase !== null
         ? { "X-Backup-Passphrase-Base64": encodeUtf8Base64(passphrase) }
         : {};
@@ -7475,7 +7474,7 @@
           "Content-Type": "application/octet-stream",
           ...secretHeaders,
         },
-        body: archiveBytes,
+        body: file,
       });
       if (!inspectionResponse.ok || inspection?.ok === false) {
         throw new Error(
@@ -7507,7 +7506,7 @@
             "X-Backup-Expected-Encryption": inspection.encryption_mode,
             "X-Backup-Inspection-Receipt": inspection.inspection_receipt,
           },
-          body: archiveBytes,
+          body: file,
         }
       );
       state.systems = Array.isArray(payload.systems) ? payload.systems : state.systems;

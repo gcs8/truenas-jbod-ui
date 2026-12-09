@@ -237,6 +237,7 @@ jobs:
           python -m pip check
 
       - name: Install pinned promtool
+        if: matrix.shard == '1'
         env:
           PROMTOOL_VERSION: "3.5.0"
           PROMTOOL_SHA256: e811827af26d822afb09a4f28314f61b618b12cff5369835a67f674d8b46f39a
@@ -263,12 +264,14 @@ jobs:
 
       # dev-check-source-gate: prometheus-rules
       - name: Validate starter Prometheus alert rules
+        if: matrix.shard == '1'
         run: |
           promtool check rules prometheus/rules/truenas-jbod-ui-alerts-v1.yml
           python -m unittest tests.test_prometheus_alert_rules -v
 
       # dev-check-source-gate: python-compileall
       - name: Compile Python source
+        if: matrix.shard == '1'
         run: python -m compileall app admin_service history_service scripts tests
 
       # Shard 2 runs tests.test_unittest_shards and shard 4 runs
@@ -480,7 +483,7 @@ jobs:
 
       # dev-check-source-gate: bounded-ruff
       - name: Run bounded Ruff rules
-        run: ruff check app admin_service history_service scripts tests --select E4,E7,E9,F
+        run: ruff check app admin_service history_service scripts tests --select E4,E7,E9,F,PGH003,PGH004
 
   javascript-source:
     name: JavaScript syntax and npm lock
@@ -495,7 +498,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "24"
           cache: npm
@@ -608,6 +611,18 @@ jobs:
           }
           PY
           container_id="$(docker compose -f tests/fixtures/ci-smoke.compose.yml ps -q enclosure-ui)"
+          docker exec -i "$container_id" sh -eu <<'SH'
+          check_version() {
+            test "$(dpkg-query -W -f='${db:Status-Status}' "$1")" = installed
+            installed=$(dpkg-query -W -f='${Version}' "$1")
+            printf '%s %s (minimum %s)\n' "$1" "$installed" "$2"
+            dpkg --compare-versions "$installed" ge "$2"
+          }
+          for package in openssl libssl3t64 openssl-provider-legacy; do
+            check_version "$package" '3.5.10-1~deb13u1'
+          done
+          check_version libzstd1 '1.5.7+dfsg-1+deb13u1'
+          SH
           docker exec -i "$container_id" python - <<'PY'
           import errno
           import os
@@ -1044,7 +1059,7 @@ jobs:
           python -m pip check
 
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "24"
           cache: npm
@@ -1110,7 +1125,7 @@ jobs:
     name: Fixture browser specs (leg ${{ matrix.leg }})
     if: needs.route.outputs.run == 'true'
     runs-on: ubuntu-latest
-    # The longest leg carries the primary UI coverage crawl
+    # Leg 1 carries the primary UI coverage crawl
     # (qa/ui-coverage-primary-crawl.spec.js, about 9 minutes, with its own
     # 16-minute test timeout); keep headroom over that.
     timeout-minutes: 25
@@ -1123,11 +1138,8 @@ jobs:
       max-parallel: 4
       matrix:
         include:
-          # Leg 1 also runs the once-only checks: the checked-in demo
-          # integrity, the public docs and screenshots, and the current-source
-          # demo smoke with the artifact-aware JavaScript unit suite.
           - leg: "1"
-            smoke: true
+            smoke: false
             specs: >-
               qa/ui-coverage-primary-crawl.spec.js
               qa/saved-view-selection.spec.js
@@ -1146,8 +1158,11 @@ jobs:
               qa/heatmap-temperature-bands.spec.js
               qa/ui-a11y-narrow-layout.spec.js
               qa/header-and-disk-path-layout.spec.js
+          # Leg 4 also runs the once-only checks: the checked-in demo
+          # integrity, the public docs and screenshots, and the current-source
+          # demo smoke with the artifact-aware JavaScript unit suite.
           - leg: "4"
-            smoke: false
+            smoke: true
             specs: >-
               qa/admin-draft-target-ownership.spec.js
               qa/release-contract.spec.js
@@ -1193,7 +1208,7 @@ jobs:
           python scripts/check_public_screenshots.py
 
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "24"
           cache: npm
@@ -1387,7 +1402,7 @@ jobs:
 
       - name: Set up Node.js
         if: steps.scope.outputs.run == 'true' && startsWith(matrix.part, 'frontend')
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "24"
           cache: npm

@@ -225,7 +225,7 @@
       "verify": [{"reload": true}, {"selectBay": "same"}, {"waitFor": "#mapping-form:not(.hidden)"}, {"expectValue": "[name=notes]", "equals": ""}],
       "semantic_reads": [{"path": "/api/mappings/export", "pick": "mappings"}],
       "writes": [
-        {"method": "POST", "path": "/api/slots/{slot}/mapping", "max": 1, "body_excludes": "\"clear_identify_after_save\":true"},
+        {"method": "POST", "path": "/api/slots/{slot}/mapping", "max": 1, "body_json": {"clear_identify_after_save": false}},
         {"method": "DELETE", "path": "/api/slots/{slot}/mapping", "query": ["expected_revision"], "max": 3},
         {"method": "GET", "path": "/api/inventory", "force": true, "max": 8},
         {"method": "GET", "path": "/api/storage-views", "force": true, "max": 8}

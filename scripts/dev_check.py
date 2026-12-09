@@ -54,7 +54,7 @@ CI_SOURCE_GATE_STEPS: Mapping[str, str] = {
 }
 CI_SOURCE_GATE_WORKFLOW_COMMANDS: Mapping[str, str] = {
     "bounded-ruff": (
-        "ruff check app admin_service history_service scripts tests --select E4,E7,E9,F"
+        "ruff check app admin_service history_service scripts tests --select E4,E7,E9,F,PGH003,PGH004"
     ),
     "diff-hygiene": "\n".join(
         (
@@ -304,9 +304,11 @@ WINDOWS_EXCLUSIONS = (
             "tests.test_smart_grid_io",
             "tests.test_smart_unread_consumers",
             "tests.test_snapshot_export",
+            "tests.test_snapshot_redaction",
             "tests.test_ssh_diagnostic_safety",
             "tests.test_storage_view_smart_batch",
             "tests.test_storcli_row_admission",
+            "tests.test_stream_envelope_short_reads",
             "tests.test_system_backup",
             "tests.test_system_setup_field_ownership",
             "tests.test_system_setup_legacy_add",
@@ -682,7 +684,7 @@ def validate_planned_ci_source_gate_commands(
                 "scripts",
                 "tests",
                 "--select",
-                "E4,E7,E9,F",
+                "E4,E7,E9,F,PGH003,PGH004",
             ),
         ),
         "diff-hygiene": (("diff", "--check"),),
@@ -793,7 +795,7 @@ def build_plan(
                 "scripts",
                 "tests",
                 "--select",
-                "E4,E7,E9,F",
+                "E4,E7,E9,F,PGH003,PGH004",
             ),
             ci_gate="bounded-ruff",
         ),

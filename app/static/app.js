@@ -738,6 +738,7 @@
     buildNvmeRuntimeTileMarkup, buildSatadomRuntimeTileMarkup, isSatadomBootTemplate,
     buildEmbeddedBootMediaRuntimeTileMarkup, nvmeCarrierBoardLayout, nvmeCarrierSlotMetrics,
     storageViewRuntimeShortLabel, storageViewRuntimeSecondaryLabel, storageViewRuntimeTertiaryLabel,
+    chooseStateChipSpot,
   } = window.createStorageViewTiles({ slotOccupancy, escapeHtml, stateLabel });
 
   function storageViewRuntimeMatchesFilter(slot) {
@@ -3157,6 +3158,9 @@
   function writePolicyControls() {
     const controls = [
       ...ledButtons,
+      ...(typeof diskInventorySyncButtons !== "undefined" && Array.isArray(diskInventorySyncButtons)
+        ? diskInventorySyncButtons
+        : []),
       clearMappingButton,
       importMappingsButton,
       enclosureAliasEditButton,
@@ -3306,6 +3310,9 @@
     state.writePolicy = nextPolicy;
     renderWritePolicyNotice();
     syncWritePolicyControls();
+    if (typeof renderDiskInventorySyncControls === "function") {
+      renderDiskInventorySyncControls();
+    }
     renderReadUiAuth();
   }
 
@@ -6553,8 +6560,7 @@
     }
     const selectedView = getSelectedStorageViewRuntime();
     if (selectedView) {
-      const storageViewSlot = (selectedView.slots || [])
-        .find((slot) => Number(slot.slot_index) === slotNumber);
+      const storageViewSlot = storageViewRuntimeSlotByIndex(selectedView, slotNumber);
       if (!storageViewSlot) {
         return !state.search;
       }
@@ -6837,16 +6843,36 @@
       positionSlotTooltip(event.clientX, event.clientY);
       void requestDelegatedSlotSmartSummary(target);
     });
+    let tooltipMoveFrameId = null;
+    let pendingTooltipX = 0;
+    let pendingTooltipY = 0;
     grid.addEventListener("mousemove", (event) => {
       const tile = delegatedGridTile(event);
       if (tile && state.hoveredSlot === Number(tile.dataset.slot)) {
-        positionSlotTooltip(event.clientX, event.clientY);
+        pendingTooltipX = event.clientX;
+        pendingTooltipY = event.clientY;
+        if (typeof window.requestAnimationFrame === "function") {
+          if (tooltipMoveFrameId === null) {
+            tooltipMoveFrameId = window.requestAnimationFrame(() => {
+              tooltipMoveFrameId = null;
+              if (state.hoveredSlot !== null) {
+                positionSlotTooltip(pendingTooltipX, pendingTooltipY);
+              }
+            });
+          }
+        } else {
+          positionSlotTooltip(pendingTooltipX, pendingTooltipY);
+        }
       }
     });
     grid.addEventListener("mouseout", (event) => {
       const tile = delegatedGridTile(event);
       if (!tile || tile.contains(event.relatedTarget)) {
         return;
+      }
+      if (tooltipMoveFrameId !== null && typeof window.cancelAnimationFrame === "function") {
+        window.cancelAnimationFrame(tooltipMoveFrameId);
+        tooltipMoveFrameId = null;
       }
       endDelegatedTileHover(tile);
     });
@@ -7011,79 +7037,6 @@
     return true;
   }
 
-  // #913: prefer one full-size chip spot for the face. #1150/#1151: if
-  // none clears every bay, place each bay separately before shrinking through
-  // 20 and 16 px to a 12 px marker. Number, value, LED, latch and labels win.
-  // No clear marker position returns null, never a least-overlap placement;
-  // that bay keeps its accessible state name without a painted chip.
-  function chooseStateChipSpot(bays, size = 24, inset = 6, scanOnly = false) {
-    const overlaps = (a, b) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
-    // #1145: a chip grazing a part by under a pixel still clears it.
-    const covers = (a, b) => Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1
-      && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1;
-    let right = inset;
-    let top = inset;
-    bays.forEach((bay) => {
-      const corner = { left: bay.width - inset - size, top: inset, right: bay.width - inset, bottom: inset + size };
-      const blocking = bay.parts.filter((part) => overlaps(corner, part));
-      if (blocking.length) {
-        right = Math.max(right, Math.ceil(bay.width - Math.min(...blocking.map((part) => part.left))) + 4);
-        top = Math.max(top, Math.ceil(Math.max(...blocking.map((part) => part.bottom))) + 4);
-      }
-    });
-    const spots = {
-      corner: (bay) => [bay.width - inset - size, inset],
-      beside: (bay) => [bay.width - right - size, inset],
-      under: (bay) => [bay.width - inset - size, top],
-      middle: (bay) => [(bay.width - size) / 2, (bay.height - size) / 2],
-      foot: (bay) => [(bay.width - size) / 2, bay.height - 10 - size],
-      start: () => [inset, inset],
-    };
-    for (const [spot, place] of scanOnly ? [] : Object.entries(spots)) {
-      let hits = 0;
-      bays.forEach((bay) => {
-        const [left, chipTop] = place(bay);
-        const chip = { left, top: chipTop, right: left + size, bottom: chipTop + size };
-        if (left < 0 || chipTop < 0 || chip.right > bay.width || chip.bottom > bay.height) {
-          hits += 1;
-        }
-        hits += bay.parts.filter((part) => covers(chip, part)).length;
-      });
-      if (!hits) {
-        return { spot, hits, right, top, size };
-      }
-    }
-    // Free places touch a part's edge or the bay's 2px margin; one geometry
-    // per distinct bay keeps the scan short on big faces.
-    const shapes = [...new Map(bays.map((bay) => [JSON.stringify(bay), bay])).values()];
-    for (const chipSize of (bays.length > 1 ? [size] : [size, 20, 16, 12]).filter((value) => value <= size)) {
-      const tops = new Set([2]);
-      const rights = new Set([2]);
-      shapes.forEach((bay) => {
-        tops.add(Math.floor(bay.height) - 2 - chipSize);
-        rights.add(Math.floor(bay.width) - 2 - chipSize);
-      });
-      shapes.forEach((bay) => bay.parts.forEach((part) => {
-        tops.add(Math.ceil(part.bottom)).add(Math.floor(part.top) - chipSize);
-        rights.add(Math.ceil(bay.width - part.left)).add(Math.floor(bay.width - part.right) - chipSize);
-      }));
-      const order = (values) => [...values].filter((value) => value >= 2).sort((a, b) => a - b);
-      for (const chipTop of order(tops)) {
-        for (const chipRight of order(rights)) {
-          const clear = shapes.every((bay) => {
-            const left = bay.width - chipRight - chipSize;
-            const chip = { left, top: chipTop, right: left + chipSize, bottom: chipTop + chipSize };
-            return left >= 2 && chip.bottom <= bay.height - 2 && !bay.parts.some((part) => overlaps(chip, part));
-          });
-          if (clear) {
-            return { spot: "free", hits: 0, right: chipRight, top: chipTop, size: chipSize };
-          }
-        }
-      }
-    }
-    return null;
-  }
-
   let stateChipFrameId = null;
   const STATE_CHIP_OBSTACLES = [
     ".slot-status-led, .slot-latch, .slot-number, .slot-device, .slot-pool, .slot-tertiary, .slot-heatmap-value",
@@ -7098,50 +7051,148 @@
   // stay; the title keeps the whole value. A face takes one step for all its
   // bays of a shape, the first at which every value fits, so they read alike
   // and the state chip has one badge shape to clear.
-  function fitHeatmapBadges() {
+  function fitHeatmapBadges(tileMetricsCache = new Map()) {
+    const badges = Array.from(grid.querySelectorAll(".slot-tile > .slot-number ~ .slot-heatmap-value"));
+    if (!badges.length) {
+      return;
+    }
+    const readTileMetrics = (tile) => {
+      const key = `${tile.className || ""}|${tile.style?.borderWidth || ""}|${tile.style?.padding || ""}`;
+      let metrics = tileMetricsCache.get(key);
+      if (!metrics) {
+        const pad = getComputedStyle(tile);
+        const inset = (side) => parseFloat(pad[`border-${side}-width`]) + parseFloat(pad[`padding-${side}`]) - 3;
+        metrics = {
+          left: inset("left"),
+          top: inset("top"),
+          right: inset("right"),
+          bottom: inset("bottom"),
+          borderRight: parseFloat(pad.borderRightWidth),
+          borderBottom: parseFloat(pad.borderBottomWidth),
+        };
+        tileMetricsCache.set(key, metrics);
+      }
+      return metrics;
+    };
+    // Write phase 0: reset badges to full values before any layout reads.
+    badges.forEach((badge) => {
+      const value = badge.dataset.value ??= badge.textContent;
+      if (badge.textContent !== value) {
+        badge.textContent = value;
+      }
+      if ("fit" in badge.dataset) {
+        delete badge.dataset.fit;
+      }
+    });
+    // Read phase 0: classify visible badges, cache shape insets and label elements.
+    const groups = { tall: [], short: [] };
+    badges.forEach((badge) => {
+      if (!badge.clientWidth) {
+        return;
+      }
+      const tile = badge.parentElement;
+      const tileWidth = tile.clientWidth;
+      const shape = tile.clientHeight > tileWidth * 1.5 ? "tall" : "short";
+      const rect = tile.getBoundingClientRect();
+      const insets = readTileMetrics(tile);
+      const lines = Array.from(tile.querySelectorAll(":scope > :is(.slot-device, .slot-pool, .slot-tertiary)"));
+      const value = badge.dataset.value;
+      const compact = /\d [KMGTPE]?B\b/.test(value) ? value.replace(/\/\w+$/, "") : value.split(" ")[0];
+      groups[shape].push({
+        badge,
+        tile,
+        height: rect.height,
+        width: tileWidth,
+        insets,
+        lines,
+        value,
+        compact,
+        tight: compact.replace(" ", ""),
+      });
+    });
     // The bay keeps its height; the badge and the labels stay in its content
     // box (the padding holds the latch, LED and chip), the labels at full
     // height.
-    const fits = (badge, height) => {
-      const tile = badge.parentElement;
+    const within = (box, area) => box.left >= area.left - 1 && box.top >= area.top - 1
+      && box.right <= area.right + 1 && box.bottom <= area.bottom + 1;
+    const fits = (member) => {
+      const { badge, tile, height, insets, lines } = member;
+      if (badge.scrollWidth > badge.clientWidth + 1 || badge.scrollHeight > badge.clientHeight + 1) {
+        return false;
+      }
       const bay = tile.getBoundingClientRect();
-      const pad = getComputedStyle(tile);
-      const inset = (side) => parseFloat(pad[`border-${side}-width`]) + parseFloat(pad[`padding-${side}`]) - 3;
-      const content = { left: bay.left + inset("left"), top: bay.top + inset("top"), right: bay.right - inset("right"), bottom: bay.bottom - inset("bottom") };
-      const within = (box, area) => box.left >= area.left - 1 && box.top >= area.top - 1 && box.right <= area.right + 1 && box.bottom <= area.bottom + 1;
-      return Math.abs(bay.height - height) < 1 && badge.scrollWidth <= badge.clientWidth + 1 && badge.scrollHeight <= badge.clientHeight + 1
-        && within(badge.getBoundingClientRect(), content)
-        && Array.from(tile.querySelectorAll(":scope > :is(.slot-device, .slot-pool, .slot-tertiary)"))
-          .every((line) => !line.checkVisibility({ visibilityProperty: true })
-            || (line.scrollHeight <= line.clientHeight + 1 && within(line.getBoundingClientRect(), content)));
+      if (Math.abs(bay.height - height) >= 1) {
+        return false;
+      }
+      const content = {
+        left: bay.left + insets.left,
+        top: bay.top + insets.top,
+        right: bay.right - insets.right,
+        bottom: bay.bottom - insets.bottom,
+      };
+      if (!within(badge.getBoundingClientRect(), content)) {
+        return false;
+      }
+      for (const line of lines) {
+        if (!line.checkVisibility({ visibilityProperty: true })) {
+          continue;
+        }
+        if (line.scrollHeight > line.clientHeight + 1 || !within(line.getBoundingClientRect(), content)) {
+          return false;
+        }
+      }
+      return true;
     };
-    const badges = Array.from(grid.querySelectorAll(".slot-tile > .slot-number ~ .slot-heatmap-value"));
-    badges.forEach((badge) => {
-      badge.textContent = badge.dataset.value ??= badge.textContent;
-      delete badge.dataset.fit;
-    });
-    const groups = { tall: [], short: [] };
-    badges.filter((badge) => badge.clientWidth).forEach((badge) => {
-      const tile = badge.parentElement;
-      groups[tile.clientHeight > tile.clientWidth * 1.5 ? "tall" : "short"].push({ badge, height: tile.getBoundingClientRect().height });
-    });
     const steps = {
       tall: ["small", "vertical", "vertical small", "compact small", "compact vertical small", "compact vertical small tight"],
       short: ["small", "compact small"],
     };
-    Object.entries(groups).forEach(([shape, members]) => {
-      for (let step = 0; step < steps[shape].length && members.some(({ badge, height }) => !fits(badge, height)); step += 1) {
-        const fit = steps[shape][step];
-        members.forEach(({ badge }) => {
-          const { value } = badge.dataset;
-          badge.dataset.fit = fit;
-          // Compact keeps the number; a size keeps its unit ("12.3 TB"),
-          // joined to it at the tight step ("12.3TB").
-          const compact = /\d [KMGTPE]?B\b/.test(value) ? value.replace(/\/\w+$/, "") : value.split(" ")[0];
-          badge.textContent = !fit.startsWith("compact") ? value : fit.endsWith("tight") ? compact.replace(" ", "") : compact;
-        });
+    // Check worst-case members first (longest label, narrowest bay) and batch
+    // reads across all active shape groups before applying the next write step.
+    let active = Object.entries(groups)
+      .filter(([, members]) => members.length > 0)
+      .map(([shape, members]) => {
+        const ordered = [...members].sort((a, b) => (b.value.length - a.value.length) || (a.width - b.width));
+        return { shape, members, ordered, step: 0, blocker: ordered[0] };
+      });
+    while (active.length) {
+      const pendingWrites = [];
+      const nextActive = [];
+      for (const group of active) {
+        let failed = null;
+        if (group.blocker && !fits(group.blocker)) {
+          failed = group.blocker;
+        } else {
+          for (const member of group.ordered) {
+            if (member !== group.blocker && !fits(member)) {
+              failed = member;
+              break;
+            }
+          }
+        }
+        if (failed) {
+          group.blocker = failed;
+          pendingWrites.push(group);
+        }
       }
-    });
+      for (const group of pendingWrites) {
+        const fit = steps[group.shape][group.step];
+        const isCompact = fit.startsWith("compact");
+        const isTight = fit.endsWith("tight");
+        for (const member of group.members) {
+          member.badge.dataset.fit = fit;
+          const nextText = !isCompact ? member.value : isTight ? member.tight : member.compact;
+          if (member.badge.textContent !== nextText) {
+            member.badge.textContent = nextText;
+          }
+        }
+        group.step += 1;
+        if (group.step < steps[group.shape].length) {
+          nextActive.push(group);
+        }
+      }
+      active = nextActive;
+    }
   }
 
   function placeStateChips() {
@@ -7149,9 +7200,12 @@
     if (!chassisShell) {
       return;
     }
-    fitHeatmapBadges();
+    const tileMetricsCache = new Map();
+    fitHeatmapBadges(tileMetricsCache);
     const bays = [];
     const tiles = [];
+    const tileBorderCache = new Map();
+    const partVisibilityCache = new Map();
     // #925: every bay draws its chip, ringed ones included (the ring is an
     // outline on the tile), so every bay steers the spot.
     grid.querySelectorAll(".slot-tile[data-slot]").forEach((tile) => {
@@ -7161,15 +7215,42 @@
       const box = tile.getBoundingClientRect();
       const left = box.left + tile.clientLeft;
       const top = box.top + tile.clientTop;
+      const tileClass = tile.className || "";
       const parts = [];
       tile.querySelectorAll(STATE_CHIP_OBSTACLES).forEach((part) => {
         const rect = part.getBoundingClientRect();
-        if (rect.width && rect.height && getComputedStyle(part).visibility !== "hidden") {
+        if (!rect.width || !rect.height) {
+          return;
+        }
+        let visible;
+        const inlineVisibility = part.style?.visibility;
+        if (inlineVisibility) {
+          visible = inlineVisibility !== "hidden";
+        } else {
+          const visKey = `${tileClass}|${part.className || ""}`;
+          visible = partVisibilityCache.get(visKey);
+          if (visible === undefined) {
+            visible = getComputedStyle(part).visibility !== "hidden";
+            partVisibilityCache.set(visKey, visible);
+          }
+        }
+        if (visible) {
           parts.push({ left: rect.left - left, top: rect.top - top, right: rect.right - left, bottom: rect.bottom - top });
         }
       });
-      const style = getComputedStyle(tile);
-      bays.push({ width: box.right - left - parseFloat(style.borderRightWidth), height: box.bottom - top - parseFloat(style.borderBottomWidth), parts });
+      const borderKey = `${tileClass}|${tile.style?.borderWidth || ""}`;
+      let borders = tileBorderCache.get(borderKey);
+      if (!borders) {
+        const cached = tileMetricsCache.get(`${tileClass}|${tile.style?.borderWidth || ""}|${tile.style?.padding || ""}`);
+        if (cached) {
+          borders = { right: cached.borderRight, bottom: cached.borderBottom };
+        } else {
+          const style = getComputedStyle(tile);
+          borders = { right: parseFloat(style.borderRightWidth), bottom: parseFloat(style.borderBottomWidth) };
+        }
+        tileBorderCache.set(borderKey, borders);
+      }
+      bays.push({ width: box.right - left - borders.right, height: box.bottom - top - borders.bottom, parts });
       tiles.push(tile);
     });
     if (!bays.length) {
@@ -7183,20 +7264,23 @@
       element.style.setProperty("--chip-size", `${choice.size}px`);
       element.dataset.chipSize = choice.size;
     };
-    tiles.forEach((tile) => {
-      delete tile.dataset.chipSize;
-      delete tile.dataset.chipHidden;
-      ["--chip-right", "--chip-top", "--chip-size"].forEach((name) => tile.style.removeProperty(name));
-    });
     const choice = chooseStateChipSpot(bays);
+    const perBayChoices = choice ? null : bays.map((bay) => chooseStateChipSpot([bay], 24, 6, true));
+    // Write phase: apply all DOM mutations after reads and placement math finish.
+    tiles.forEach((tile) => {
+      if ("chipSize" in tile.dataset) delete tile.dataset.chipSize;
+      if ("chipHidden" in tile.dataset) delete tile.dataset.chipHidden;
+      if (tile.style.getPropertyValue("--chip-right")) tile.style.removeProperty("--chip-right");
+      if (tile.style.getPropertyValue("--chip-top")) tile.style.removeProperty("--chip-top");
+      if (tile.style.getPropertyValue("--chip-size")) tile.style.removeProperty("--chip-size");
+    });
     chassisShell.dataset.chipSpot = choice?.spot || "free";
     if (choice) {
       apply(chassisShell, choice);
     } else {
       delete chassisShell.dataset.chipSize;
-      bays.forEach((bay, index) => {
+      perBayChoices.forEach((own, index) => {
         // Scan per bay, full size first. All results use the free-spot offsets.
-        const own = chooseStateChipSpot([bay], 24, 6, true);
         if (own) apply(tiles[index], own);
         else tiles[index].dataset.chipHidden = "true";
       });
@@ -7504,15 +7588,39 @@
     }
   }
 
-  function sortHistorySamplesAscending(samples) {
-    return [...(samples || [])]
-      .filter((sample) => Number.isFinite(nullableMetricNumber(sample?.value)))
-      .sort((left, right) => new Date(left.observed_at).getTime() - new Date(right.observed_at).getTime());
-  }
-
   function sampleTimestampMs(sample) {
+    if (sample && typeof sample === "object") {
+      const cache = sampleTimestampMs._cache || (sampleTimestampMs._cache = new WeakMap());
+      if (cache.has(sample)) {
+        return cache.get(sample);
+      }
+      const raw = sample.observed_at;
+      const timestamp = typeof raw === "string" ? Date.parse(raw) : new Date(raw).getTime();
+      const result = Number.isFinite(timestamp) ? timestamp : null;
+      cache.set(sample, result);
+      return result;
+    }
     const timestamp = new Date(sample?.observed_at).getTime();
     return Number.isFinite(timestamp) ? timestamp : null;
+  }
+
+  function sortHistorySamplesAscending(samples) {
+    const source = samples || [];
+    const pairs = [];
+    for (let index = 0; index < source.length; index += 1) {
+      const sample = source[index];
+      if (!Number.isFinite(nullableMetricNumber(sample?.value))) {
+        continue;
+      }
+      const ts = sampleTimestampMs(sample);
+      pairs.push([sample, ts === null ? Number.NaN : ts]);
+    }
+    pairs.sort((left, right) => left[1] - right[1]);
+    const ordered = new Array(pairs.length);
+    for (let index = 0; index < pairs.length; index += 1) {
+      ordered[index] = pairs[index][0];
+    }
+    return ordered;
   }
 
   function currentHistoryWindowHours() {
@@ -8608,20 +8716,47 @@
   }
 
   function buildHistoryChartScale(sampleGroups) {
-    const samples = sampleGroups
-      .flat()
-      .filter((sample) => Number.isFinite(nullableMetricNumber(sample?.value)) && Number.isFinite(sampleTimestampMs(sample)));
-    if (!samples.length) {
+    let minTimestamp = Infinity;
+    let maxTimestamp = -Infinity;
+    let minValue = Infinity;
+    let maxValue = -Infinity;
+    let count = 0;
+
+    const visitSample = (sample) => {
+      const value = nullableMetricNumber(sample?.value);
+      if (!Number.isFinite(value)) {
+        return;
+      }
+      const timestamp = sampleTimestampMs(sample);
+      if (timestamp === null) {
+        return;
+      }
+      if (timestamp < minTimestamp) minTimestamp = timestamp;
+      if (timestamp > maxTimestamp) maxTimestamp = timestamp;
+      if (value < minValue) minValue = value;
+      if (value > maxValue) maxValue = value;
+      count += 1;
+    };
+
+    for (let g = 0; g < sampleGroups.length; g += 1) {
+      const group = sampleGroups[g];
+      if (Array.isArray(group)) {
+        for (let i = 0; i < group.length; i += 1) {
+          visitSample(group[i]);
+        }
+      } else if (group) {
+        visitSample(group);
+      }
+    }
+    if (!count) {
       return null;
     }
 
-    const timestamps = samples.map((sample) => sampleTimestampMs(sample));
-    const values = samples.map((sample) => Number(sample.value));
     return {
-      minTimestamp: Math.min(...timestamps),
-      maxTimestamp: Math.max(...timestamps),
-      minValue: Math.min(...values),
-      maxValue: Math.max(...values),
+      minTimestamp,
+      maxTimestamp,
+      minValue,
+      maxValue,
     };
   }
 
@@ -11753,6 +11888,9 @@
       setStatus("Select a system before syncing its TrueNAS disk inventory.", "error");
       return;
     }
+    if (typeof writeBlockedByPolicy === "function" && writeBlockedByPolicy()) {
+      return;
+    }
     if (state.diskInventorySync[mode]) return;
     const sequence = state.diskInventorySync.sequence = (state.diskInventorySync.sequence || 0) + 1;
     const owner = { mode, systemId, sequence, result: null };
@@ -11797,6 +11935,8 @@
     };
     showProgress();
     const progressTimerId = window.setInterval(showProgress, 1000);
+    let pollTimerId = null;
+    const activeAuthToken = state.writeAuthRequestToken || 0;
     try {
       let result;
       try {
@@ -11830,13 +11970,29 @@
         if (systemId !== (state.selectedSystemId || state.snapshot?.selected_system_id)) break;
         publish(result);
         if (!["WAITING", "RUNNING", "UNKNOWN"].includes(result?.state) || !Number.isInteger(result?.job_id)) break;
-        await new Promise((resolve) => window.setTimeout(resolve, 5000));
+        await new Promise((resolve) => {
+          pollTimerId = window.setTimeout(resolve, 5000);
+        });
+        pollTimerId = null;
         if (systemId !== (state.selectedSystemId || state.snapshot?.selected_system_id)) break;
+        const pollAuthToken = state.writeAuthRequestToken || 0;
         try {
           result = await fetchJson(`/api/systems/${encodeURIComponent(systemId)}/disk-inventory-sync?job_id=${result.job_id}`, {
             method: "GET", readUiAuth: true,
           });
-        } catch (_error) {
+        } catch (error) {
+          const status = Number(error?.status);
+          if (status === 401 || status === 403) {
+            if (pollAuthToken === (state.writeAuthRequestToken || 0) && typeof handleWriteRejection === "function") {
+              handleWriteRejection(error);
+            }
+            result = {
+              state: "UNKNOWN",
+              job_id: result?.job_id,
+              message: `Could not check the disk sync job: ${error?.message || error}`,
+            };
+            break;
+          }
           result = { state: "UNKNOWN", job_id: result?.job_id,
             message: "The disk sync job's state is unknown. Checking again; TrueNAS will queue a new sync if requested." };
         }
@@ -11853,9 +12009,16 @@
       }
     } catch (error) {
       window.clearInterval(progressTimerId);
+      if (activeAuthToken === (state.writeAuthRequestToken || 0) && typeof handleWriteRejection === "function") {
+        handleWriteRejection(error);
+      }
       publish({ state: "FAILED", message: `TrueNAS disk inventory sync failed: ${error.message || error}` });
     } finally {
       window.clearInterval(progressTimerId);
+      if (pollTimerId !== null && typeof window.clearTimeout === "function") {
+        window.clearTimeout(pollTimerId);
+        pollTimerId = null;
+      }
       releaseAdmission();
       if (observations.get(observationKey) === owner) observations.delete(observationKey);
       // Limit finished history, not outstanding requests or watched jobs. A

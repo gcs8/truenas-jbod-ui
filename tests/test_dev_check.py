@@ -74,7 +74,7 @@ class DevCheckPlanTests(unittest.TestCase):
                 "scripts",
                 "tests",
                 "--select",
-                "E4,E7,E9,F",
+                "E4,E7,E9,F,PGH003,PGH004",
             ),
             argv,
         )
@@ -508,7 +508,7 @@ class DevCheckPlanTests(unittest.TestCase):
                 "python -m unittest tests.test_perf_budgets -v",
             ),
             "bounded-ruff": (
-                "ruff check app admin_service history_service scripts tests --select E4,E7,E9,F",
+                "ruff check app admin_service history_service scripts tests --select E4,E7,E9,F,PGH003,PGH004",
                 "ruff check app --select E4",
             ),
             "javascript-syntax": (

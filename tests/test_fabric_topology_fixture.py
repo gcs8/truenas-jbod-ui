@@ -667,6 +667,39 @@ class TransportAddressIdentityTests(unittest.TestCase):
     def test_agreeing_inventory_and_transport_mark_nothing(self) -> None:
         self.assertTrue(all("remote_address_state" not in record for record in self._survey("agreement")))
 
+    def test_non_hex_inventory_enclosure_ids_do_not_falsely_mark_ambiguous(self) -> None:
+        from tests import topology_generality_fixtures as generality
+
+        host_addr, exp_addr, disk_addr = _address(0x101), _address(0xA1B2), _address(0xD010)
+        sysfs_enc, other_enc = _address(0xF0), _address(0xAA)
+        for slot_enclosure_id in (
+            "/dev/sg0",
+            "mapped_enclosure_0",
+            "1234abcd",
+            f"{sysfs_enc}+{other_enc}",
+            f"{sysfs_enc}::drawer_a",
+            f"{other_enc}::drawer_a",
+            "0" * 16,
+        ):
+            with self.subTest(slot_enclosure_id=slot_enclosure_id):
+                survey = generality.Survey()
+                host = survey.host(1, address=host_addr, phys=4)
+                expander = survey.expander(host, [0, 1], index=0, address=exp_addr, phys=4, uplink=[2, 3])
+                survey.end(expander, [0], bay=0, enclosure=sysfs_enc, address=disk_addr, block="wdcase0")
+                shelf = {
+                    "id": slot_enclosure_id,
+                    "label": "Test shelf",
+                    "layout": [[0]],
+                    "slots": [{"slot": 0, "address": disk_addr, "block": "wdcase0"}],
+                }
+                fabric, _inventory, ok = generality.enriched(
+                    {"id": "example", "label": "Test box", "enclosures": [shelf]}, shelf, survey.text()
+                )
+                self.assertTrue(ok)
+                records = [r for r in fabric["raw"]["sas_transport_ports"] if r["remote_kind"] == "end_device"]
+                self.assertEqual(len(records), 1)
+                self.assertNotIn("remote_address_state", records[0])
+
 
 if __name__ == "__main__":
     import sys

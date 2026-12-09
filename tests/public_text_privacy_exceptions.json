@@ -751,7 +751,15 @@
         "sha256:6cb8593861b5a374425ec6c3b1fd75ccb83715cba8df9695ac9bcfa8396bae02": 6
       },
       "sas_wwn_identifier": {
-        "sha256:950e847264bb19aedf35eae180e0e31c60d206b3c8765ca84a75abd18c851bab": 12
+        "sha256:7bbd27ec206bdda268a36863d2f4515fe610edac1efb8478d009e31b34b261f0": 4
+      }
+    },
+    "reason": "Synthetic or adversarial test literal; exact detector counts are pinned."
+  },
+  "tests/test_snapshot_redaction.py": {
+    "findings": {
+      "sas_wwn_identifier": {
+        "sha256:ce4e49f1d3381513d363d79d90502a7ffe67601e7155e4c03e2f674c835c5eb6": 8
       }
     },
     "reason": "Synthetic or adversarial test literal; exact detector counts are pinned."
@@ -781,7 +789,7 @@
   "tests/test_tls_trust.py": {
     "findings": {
       "internal_hostname": {
-        "sha256:ccac22412e166043a753e965c5a1266766799e1739cda8dbcb9e76a0210856fd": 25
+        "sha256:ac144a266844fa7886b77d77fd97b3f6c9fe31554d3b45e0d98c8c966b9012a9": 26
       },
       "rfc1918_ipv4": {
         "sha256:1813f298dc7fefe34f88cd24b72c2468fe9a50456db28ceae1e60761363122ca": 6

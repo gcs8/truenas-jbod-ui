@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from app.config import SSHConfig
-from app.models.domain import ESXiHostPrepInstallRequest
+from app.models.domain import ESXI_PACKAGE_TOKEN_PATTERN, ESXiHostPrepInstallRequest
 from app.services.ssh_probe import SSHCommandResult, SSHProbe
 
 
@@ -33,7 +33,7 @@ ALLOWED_UPLOAD_EXTENSIONS: dict[str, str] = {
     ".zip": "component_bundle",
     ".vib": "vib",
 }
-PACKAGE_TOKEN_PATTERN = re.compile(r"[0-9a-f]{32}")
+PACKAGE_TOKEN_PATTERN = ESXI_PACKAGE_TOKEN_PATTERN
 logger = logging.getLogger(__name__)
 
 
@@ -415,6 +415,12 @@ class ESXiHostPrepService:
                 self._active_tokens.pop(cleaned_token, None)
 
     def list_staged_packages(self) -> list[dict[str, Any]]:
+        try:
+            root_lstat = self.staging_root.lstat()
+        except OSError:
+            return []
+        if not stat.S_ISDIR(root_lstat.st_mode):
+            return []
         packages: list[dict[str, Any]] = []
         for package_dir in self.staging_root.iterdir():
             package = self._load_package(package_dir)
@@ -732,9 +738,12 @@ class ESXiHostPrepService:
         }
 
     def get_staged_package(self, token: str) -> dict[str, Any]:
-        cleaned_token = str(token or "").strip()
+        raw_token = str(token or "")
+        cleaned_token = raw_token.strip()
         if not cleaned_token:
             raise ValueError("A staged ESXi package token is required.")
+        if raw_token != cleaned_token or PACKAGE_TOKEN_PATTERN.fullmatch(cleaned_token) is None:
+            raise ValueError("The selected staged ESXi package token is invalid.")
         package = self._load_package(self.staging_root / cleaned_token)
         if package is None:
             raise ValueError("The selected staged ESXi package could not be found in the admin temp area.")
@@ -765,40 +774,172 @@ class ESXiHostPrepService:
         raise ValueError(f"Unsupported ESXi package type: {extension}")
 
     def _load_package(self, package_dir: Path) -> dict[str, Any] | None:
+        if ".." in package_dir.parts:
+            return None
+        token = package_dir.name
+        if PACKAGE_TOKEN_PATTERN.fullmatch(token) is None:
+            return None
+        root_fd: int | None = None
+        package_fd: int | None = None
         try:
-            if not stat.S_ISDIR(package_dir.lstat().st_mode):
+            root_lstat = self.staging_root.lstat()
+            if not stat.S_ISDIR(root_lstat.st_mode):
                 return None
-        except OSError:
-            return None
-        meta_path = package_dir / "meta.json"
-        try:
-            if not stat.S_ISREG(meta_path.lstat().st_mode):
+            parent_lstat = package_dir.parent.lstat()
+            if (parent_lstat.st_dev, parent_lstat.st_ino) != (
+                root_lstat.st_dev,
+                root_lstat.st_ino,
+            ):
                 return None
+            if package_dir.parent.resolve(strict=True) != self.staging_root.resolve(strict=True):
+                return None
+            root_fd = os.open(
+                self.staging_root,
+                os.O_RDONLY
+                | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+                | getattr(os, "O_NOFOLLOW", 0),
+            )
+            root_fstat = os.fstat(root_fd)
+            if (root_fstat.st_dev, root_fstat.st_ino) != (
+                root_lstat.st_dev,
+                root_lstat.st_ino,
+            ):
+                return None
+            directory_lstat = os.stat(token, dir_fd=root_fd, follow_symlinks=False)
+            if (
+                not stat.S_ISDIR(directory_lstat.st_mode)
+                or directory_lstat.st_dev != root_fstat.st_dev
+                or directory_lstat.st_uid != self._service_uid
+            ):
+                return None
+            package_fd = os.open(
+                token,
+                os.O_RDONLY
+                | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+                | getattr(os, "O_NOFOLLOW", 0),
+                dir_fd=root_fd,
+            )
+            directory_fstat = os.fstat(package_fd)
+            if (directory_fstat.st_dev, directory_fstat.st_ino) != (
+                directory_lstat.st_dev,
+                directory_lstat.st_ino,
+            ):
+                return None
+            metadata_lstat = os.stat(
+                "meta.json",
+                dir_fd=package_fd,
+                follow_symlinks=False,
+            )
+            if (
+                not stat.S_ISREG(metadata_lstat.st_mode)
+                or metadata_lstat.st_dev != root_fstat.st_dev
+                or metadata_lstat.st_uid != self._service_uid
+                or metadata_lstat.st_nlink != 1
+                or metadata_lstat.st_size > MAX_METADATA_BYTES
+            ):
+                return None
+            metadata_fd = os.open(
+                "meta.json",
+                os.O_RDONLY
+                | getattr(os, "O_CLOEXEC", 0)
+                | getattr(os, "O_NOFOLLOW", 0),
+                dir_fd=package_fd,
+            )
+            try:
+                metadata_fstat = os.fstat(metadata_fd)
+                if (metadata_fstat.st_dev, metadata_fstat.st_ino) != (
+                    metadata_lstat.st_dev,
+                    metadata_lstat.st_ino,
+                ):
+                    return None
+                with os.fdopen(metadata_fd, "rb", closefd=True) as metadata_file:
+                    metadata_fd = -1
+                    raw_metadata = metadata_file.read(MAX_METADATA_BYTES + 1)
+            finally:
+                if metadata_fd >= 0:
+                    os.close(metadata_fd)
+            if len(raw_metadata) > MAX_METADATA_BYTES:
+                return None
+            try:
+                metadata = json.loads(raw_metadata.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return None
+            if not isinstance(metadata, dict):
+                return None
+            filename = metadata.get("filename")
+            if not isinstance(filename, str) or not filename:
+                return None
+            try:
+                if self._sanitize_filename(filename) != filename:
+                    return None
+            except ValueError:
+                return None
+            extension = Path(filename).suffix.lower()
+            install_mode = ALLOWED_UPLOAD_EXTENSIONS.get(extension)
+            if install_mode is None:
+                return None
+            if (
+                metadata.get("token") != token
+                or metadata.get("extension") != extension
+                or metadata.get("install_mode") != install_mode
+                or type(metadata.get("size_bytes")) is not int
+                or type(metadata.get("created_at")) is not str
+            ):
+                return None
+            try:
+                created_at = datetime.fromisoformat(metadata["created_at"])
+            except ValueError:
+                return None
+            if created_at.tzinfo is None or created_at.utcoffset() is None:
+                return None
+            staged_lstat = os.stat(
+                filename,
+                dir_fd=package_fd,
+                follow_symlinks=False,
+            )
+            if (
+                not stat.S_ISREG(staged_lstat.st_mode)
+                or staged_lstat.st_dev != root_fstat.st_dev
+                or staged_lstat.st_uid != self._service_uid
+                or staged_lstat.st_nlink != 1
+                or staged_lstat.st_size != metadata["size_bytes"]
+            ):
+                return None
+            staged_fd = os.open(
+                filename,
+                os.O_RDONLY
+                | getattr(os, "O_CLOEXEC", 0)
+                | getattr(os, "O_NOFOLLOW", 0),
+                dir_fd=package_fd,
+            )
+            try:
+                staged_fstat = os.fstat(staged_fd)
+                if (staged_fstat.st_dev, staged_fstat.st_ino) != (
+                    staged_lstat.st_dev,
+                    staged_lstat.st_ino,
+                ):
+                    return None
+            finally:
+                os.close(staged_fd)
+            staged_path = self.staging_root / token / filename
+            return {
+                "token": token,
+                "filename": filename,
+                "extension": extension,
+                "install_mode": install_mode,
+                "size_bytes": staged_lstat.st_size,
+                "created_at": metadata["created_at"],
+                "staged_path": str(staged_path),
+            }
         except OSError:
             return None
-        try:
-            metadata = json.loads(meta_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            return None
-        filename = str(metadata.get("filename") or "").strip()
-        if not filename:
-            return None
-        staged_path = package_dir / filename
-        try:
-            staged_stat = staged_path.lstat()
-        except OSError:
-            return None
-        if not stat.S_ISREG(staged_stat.st_mode):
-            return None
-        return {
-            "token": str(metadata.get("token") or package_dir.name),
-            "filename": filename,
-            "extension": str(metadata.get("extension") or staged_path.suffix.lower()),
-            "install_mode": str(metadata.get("install_mode") or ALLOWED_UPLOAD_EXTENSIONS.get(staged_path.suffix.lower(), "unknown")),
-            "size_bytes": int(metadata.get("size_bytes") or staged_path.stat().st_size),
-            "created_at": str(metadata.get("created_at") or utcnow().isoformat()),
-            "staged_path": str(staged_path),
-        }
+        finally:
+            if package_fd is not None:
+                os.close(package_fd)
+            if root_fd is not None:
+                os.close(root_fd)
 
     @staticmethod
     def _run_remote_command(client: Any, command: str, timeout_seconds: int) -> SSHCommandResult:

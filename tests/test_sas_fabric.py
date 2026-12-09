@@ -2376,6 +2376,11 @@ class SasFabricAliasStoreTests(unittest.TestCase):
 
             with patch("app.services.sas_fabric_alias_store.Path.open", side_effect=OSError("synthetic read failure")):
                 self.assertEqual(store.load_all(), {})
+                self.assertEqual(store.load_all_with_status(), ({}, False))
+                self.assertEqual(store.list_aliases_with_status("sys-a"), ([], False))
+            missing_store = SasFabricAliasStore(Path(temp_dir) / "missing_aliases.json")
+            self.assertEqual(missing_store.load_all_with_status(), ({}, True))
+            self.assertEqual(missing_store.list_aliases_with_status("sys-a"), ([], True))
 
     def test_enclosure_alias_overrides_system_alias_for_same_object(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -2479,8 +2484,8 @@ class FabricAliasMutationRegressionTests(unittest.TestCase):
 
     @staticmethod
     def make_service(store, slots):
-        service = object.__new__(InventoryService)
-        service.system = SystemConfig(id="synthetic", truenas=TrueNASConfig(platform="linux"))
+        system = SystemConfig(id="synthetic", truenas=TrueNASConfig(platform="linux"))
+        service = build_inventory_service(Settings(), system, AsyncMock(), AsyncMock(), str(store.file_path.parent))
         service.sas_fabric_alias_store = store
         service._cache = {"synthetic-shelf": InventorySnapshot(
             slots=slots, refresh_interval_seconds=30, selected_enclosure_id="synthetic-shelf")}
@@ -3672,11 +3677,8 @@ class SasFabricSnapshotTests(unittest.TestCase):
     def test_saved_canonical_alias_disambiguates_a_legacy_token_collision(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             store = SasFabricAliasStore(Path(temp_dir) / "sas_fabric_aliases.json")
-            service = object.__new__(InventoryService)
-            service.system = SystemConfig(
-                id="synthetic-linux",
-                truenas=TrueNASConfig(platform="linux"),
-            )
+            system = SystemConfig(id="synthetic-linux", truenas=TrueNASConfig(platform="linux"))
+            service = build_inventory_service(Settings(), system, AsyncMock(), AsyncMock(), temp_dir)
             service.sas_fabric_alias_store = store
             service.save_sas_fabric_alias(
                 object_id="pool:pool-a",
@@ -6910,3 +6912,89 @@ class CoreExpanderCounterHungTests(unittest.TestCase):
         self.assertEqual((summary["state"], summary["reason"]), ("available", "time_budget"))
         self.assertIn(f"read stopped at PHY {summary['stopped_at_phy']} (refresh time budget)", node.metrics["phy_error_counters"])
         self.assertGreater(summary["measured_phys"], 0)
+
+
+class SasFabricParserAndIdentityRegressionTests(unittest.TestCase):
+    def test_parse_mpr_expanders_unknown_rates_on_decimal_and_hex_handles(self) -> None:
+        header = f"8 {0x5000:016x} 0009 0001 0016 1"
+        text = "\n".join([
+            header,
+            "  Phy  Remote Phy  DevHandle  Speed  Min  Max  Device",
+            "    0       0      0010       Unk    3.0   12    SAS Target",
+            "    1       1      0010       ???    1.5   22.5  SAS Target",
+            "    2       2      000a       Unk    3.0   12.0  SAS Target",
+            "    3       3      001f       ???    Unk   22.5  SAS Target",
+            "    4       4      0010       6.0    Unk   ???   SATA Target",
+            "    5       5      000a       22.5   1.5   22.5  SAS Target",
+            "    6                                Unk   12    No Device",
+            "    7                                ???   Unk   No Device",
+        ])
+        [exp] = parse_mpr_expanders(text)
+        self.assertEqual(exp["linked_phys"], 6)
+        self.assertEqual(exp["device_counts"], {"SAS Target": 5, "SATA Target": 1, "No Device": 2})
+        self.assertEqual(
+            [(r["phy"], r["remote_phy"], r["dev_handle"], r["speed"], r["min"], r["max"], r["device"]) for r in exp["phys"]],
+            [
+                ("0", "0", "0010", "Unk", "3.0", "12", "SAS Target"),
+                ("1", "1", "0010", "???", "1.5", "22.5", "SAS Target"),
+                ("2", "2", "000a", "Unk", "3.0", "12.0", "SAS Target"),
+                ("3", "3", "001f", "???", "Unk", "22.5", "SAS Target"),
+                ("4", "4", "0010", "6.0", "Unk", "???", "SATA Target"),
+                ("5", "5", "000a", "22.5", "1.5", "22.5", "SAS Target"),
+                ("6", None, None, None, "Unk", "12", "No Device"),
+                ("7", None, None, None, "???", "Unk", "No Device"),
+            ],
+        )
+
+    def test_project_enclosures_rejects_all_zero_logical_id(self) -> None:
+        from app.models.domain import SasFabricNode
+        from app.services.sas_fabric_enclosures import logical_id, project_enclosures
+
+        zero = "0" * 16
+        valid = f"5{0x1234:015x}"
+        for bad in (zero, f"0x{zero}", f"0X{zero}", f" {zero} ", "/dev/sg0", "mapped_enclosure_0", f"{valid}::drawer_a", None):
+            self.assertIsNone(logical_id(bad), bad)
+        self.assertEqual(logical_id(f"0x{valid.upper()}"), valid)
+        nodes = {
+            f"mpr-enclosure:controller:mpr{u}:0001": SasFabricNode(
+                id=f"mpr-enclosure:controller:mpr{u}:0001", kind="mpr-enclosure", label=zero, raw_id=zero,
+                controller_id=f"controller:mpr{u}", metrics={"device_count": u + 1},
+                raw={"logical_id": zero, "enc_handle": "0001", "unit": u},
+            )
+            for u in (0, 1)
+        }
+        snapshot = InventorySnapshot(
+            slots=[
+                SlotView(slot=0, slot_label="00", row_index=0, column_index=0, present=True, enclosure_id=zero, physical_location_known=True),
+            ],
+            refresh_interval_seconds=30,
+        )
+        links: dict = {}
+        project_enclosures(nodes, links, {}, snapshot)
+        self.assertNotIn(f"enclosure:{zero}", nodes)
+        self.assertEqual(links, {})
+        for u in (0, 1):
+            self.assertNotIn("physical_enclosure_id", nodes[f"mpr-enclosure:controller:mpr{u}:0001"].raw)
+
+    def test_mark_inventory_identities_compares_only_valid_16_hex_enclosure_ids(self) -> None:
+        from types import SimpleNamespace
+        from app.services.linux_sas_transport import SasTransportData
+        from app.services.sas_fabric_linux_sas import _Projection
+
+        enc_a, enc_b, disk = f"5{0xF0:015x}", f"5{0xAA:015x}", f"5{0x10:015x}"
+        zero = "0" * 16
+
+        def run(slot_specs: list[tuple[str | None, int]], sysfs_enc: str | None) -> dict:
+            proj = _Projection(SasTransportData(), {}, {})
+            proj.port_census = [{"remote_kind": "end_device", "remote_sas_address": disk, "enclosure_identifier": sysfs_enc}]
+            slots = [SimpleNamespace(sas_address=disk, enclosure_id=eid, slot=idx) for eid, idx in slot_specs]
+            proj.mark_inventory_identities(SimpleNamespace(slots=slots))
+            return proj.port_census[0]
+
+        for non_hex in ("/dev/sg0", "mapped_enclosure_0", zero, f"{enc_a}+{enc_b}", f"{enc_a}::drawer_a", f"{enc_b}::drawer_a", f"0x{enc_a.upper()}"):
+            with self.subTest(enclosure_id=non_hex):
+                self.assertNotIn("remote_address_state", run([(non_hex, 0)], enc_a))
+        self.assertEqual(run([(enc_b, 0)], enc_a).get("remote_address_state"), "ambiguous")
+        self.assertNotIn("remote_address_state", run([(enc_b, 0)], "/dev/sg0"))
+        self.assertNotIn("remote_address_state", run([(enc_b, 0)], zero))
+        self.assertEqual(run([("/dev/sg0", 0), ("/dev/sg1", 0)], enc_a).get("remote_address_state"), "ambiguous")

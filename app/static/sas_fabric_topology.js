@@ -237,9 +237,8 @@ function decimal(value) {
     return typeof value === "string" && /^[0-9]{1,9}$/.test(value) ? Number(value) : null;
   }
 
-function naturalCompare(left, right) {
-    return String(left ?? "").localeCompare(String(right ?? ""), undefined, { numeric: true, sensitivity: "base" });
-  }
+const NATURAL_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+function naturalCompare(left, right) { return NATURAL_COLLATOR.compare(String(left ?? ""), String(right ?? "")); }
 
 function plural(count, one, many = `${one}s`) {
     return `${count} ${count === 1 ? one : many}`;
@@ -428,8 +427,8 @@ function identityTerms(item, trace, slot) {
 function reportedPlace(item, trace, slot) {
     const records = [item.metrics, item.raw, trace?.metrics, slot, slot?.raw_status,
       ...[trace?.metrics?.path_states, trace?.metrics?.sas_transport_ports, trace?.metrics?.mpr_devices].flatMap(list)].filter(isRecord);
-    const values = (key) => [...new Set(records.map((record) => sasAddressOf(record[key])).filter(Boolean))].sort();
-    return { addresses: values("sas_address"), enclosures: values("enclosure_id") };
+    const values = (key, parse) => [...new Set(records.map((record) => parse(record[key])).filter(Boolean))].sort();
+    return { addresses: values("sas_address", sasAddressOf), enclosures: values("enclosure_id", enclosureLogicalId) };
   }
 
 function bayNumberOf(label, inventoryLabel) {
@@ -444,20 +443,21 @@ function sasRate(value) {
     return typeof value === "string" && /^[0-9]{1,3}(\.[0-9]{1,2})?$/.test(value) && Number(value) > 0 ? Number(value) : null;
   }
 
-function text(value) {
-    return typeof value === "string" ? value : "";
-  }
-
+function text(value) { return typeof value === "string" ? value : ""; }
 function sasAddressOf(value) {
     const found = text(value).trim().toLowerCase().replace(/^0x/, "");
     return /^[0-9a-f]{8,32}$/.test(found) && !/^0+$/.test(found) ? found : "";
   }
-
-let tailDigits = 4;
-
-function tail(address) {
-    return `…${String(address).slice(-tailDigits)}`;
+function enclosureLogicalId(value) {
+    const found = sasAddressOf(value);
+    return found.length === 16 ? found : "";
   }
+function enclosureIdentity(value) {
+    const found = text(value).trim().toLowerCase().replace(/^0x(?=[0-9a-f]+$)/, "");
+    return found && !/^0+$/.test(found) ? found : "";
+  }
+let tailDigits = 4;
+function tail(address) { return `…${String(address).slice(-tailDigits)}`; }
 
 function addressTail(fabric) {
     const all = new Set();
@@ -1023,9 +1023,7 @@ function nodeFacts(item, mode, kind) {
 function slotIdentities(slot) {
     const found = new Set();
     if (!isRecord(slot)) return found;
-    const add = (value) => {
-      if (typeof value === "string" && value.trim()) found.add(value.trim().toLowerCase());
-    };
+    const add = (value) => { const id = enclosureIdentity(value); if (id) found.add(id); };
     if (isRecord(slot.raw_status)) add(slot.raw_status.enclosure_id);
     for (const target of list(slot.ssh_ses_targets)) if (isRecord(target)) add(target.enclosure_id);
     return found;
@@ -1060,8 +1058,7 @@ function physicalEnclosures({ nodes, links, bayLinks, bayRows, payloadNodeIds, i
     // Linux SES device's row by the enclosure id it reports.
     const identityOf = (entry) => {
       const raw = payloadNodeIds.get(entry.id)?.raw;
-      const value = raw?.logical_id || raw?.shared_backplane_id || (raw?.source === "linux_ses" ? raw?.enclosure_id : "");
-      return typeof value === "string" && value.trim() ? value.trim().toLowerCase() : "";
+      return enclosureIdentity(raw?.logical_id) || enclosureIdentity(raw?.shared_backplane_id) || (raw?.source === "linux_ses" ? enclosureIdentity(raw?.enclosure_id) : "");
     };
     const enclosures = new Map();
     const unidentified = [];
@@ -1118,9 +1115,10 @@ function physicalEnclosures({ nodes, links, bayLinks, bayRows, payloadNodeIds, i
     const sesNamed = new Map();
     for (const slot of inventory.values()) {
       for (const target of list(slot.ssh_ses_targets)) {
-        if (!isRecord(target) || typeof target.ses_device !== "string" || typeof target.enclosure_id !== "string") continue;
+        const id = isRecord(target) && typeof target.ses_device === "string" ? enclosureIdentity(target.enclosure_id) : "";
+        if (!id) continue;
         if (!sesNamed.has(target.ses_device)) sesNamed.set(target.ses_device, new Set());
-        sesNamed.get(target.ses_device).add(target.enclosure_id.trim().toLowerCase());
+        sesNamed.get(target.ses_device).add(id);
       }
     }
     // Every SES device is judged against what the HBAs and the inventory
@@ -1260,7 +1258,7 @@ function planNeighbours(context) {
       const address = sasAddressOf(entry.rawId);
       const owned = census.filter((port) => port.owner_id === entry.id);
       const ports = owned.filter((port) => port.remote_kind === "end_device");
-      const identities = [...new Set(ports.map((port) => text(port.enclosure_identifier).toLowerCase()).filter(Boolean))];
+      const identities = [...new Set(ports.map((port) => enclosureIdentity(port.enclosure_identifier)).filter(Boolean))];
       const found = identities.length === 1 ? byIdentity.get(identities[0]) : !identities.length && address ? byIdentity.get(address) : null;
       const relation = entry.below === 1 ? "Next in chain" : entry.below ? "Further down the chain" : above.get(entry.id) === 1 ? "Reached through" : above.has(entry.id) ? "Further up the chain" : "Elsewhere in the fabric";
       entry.address = address;

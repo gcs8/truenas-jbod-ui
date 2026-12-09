@@ -275,11 +275,18 @@ class JsonStateBudgetSizingTests(_TempDirTestCase):
         store = SlotDetailStore(str(self.temp_dir / "slot_detail_cache.json"))
         sample = 64
         store.save_entries([_realistic_entry(index) for index in range(sample)])
-        data = store.file_path.read_bytes()
-        bytes_per_bay = len(data) / sample
-        items_per_bay = _counted_items(data) / sample
-        self.assertGreater(bytes_per_bay, 2_500, "the sample is not the largest entry")
-        self.assertLessEqual(DESIGN_BAYS * bytes_per_bay, FILE_BYTE_LIMIT)
+        compact_data = store.file_path.read_bytes()
+        # Existing installs and older backups can still hold indented JSON until
+        # rewritten, so size the worst-case entry against the indented form while
+        # also confirming compact writes stay well within budget.
+        indented_data = json.dumps(json.loads(compact_data), indent=2, sort_keys=True).encode("utf-8")
+        indented_bytes_per_bay = len(indented_data) / sample
+        compact_bytes_per_bay = len(compact_data) / sample
+        items_per_bay = _counted_items(compact_data) / sample
+        self.assertGreater(indented_bytes_per_bay, 2_500, "the sample is not the largest entry")
+        self.assertLessEqual(DESIGN_BAYS * indented_bytes_per_bay, FILE_BYTE_LIMIT)
+        self.assertLess(compact_bytes_per_bay, indented_bytes_per_bay)
+        self.assertLessEqual(DESIGN_BAYS * compact_bytes_per_bay, FILE_BYTE_LIMIT)
         self.assertLessEqual(DESIGN_BAYS * items_per_bay, FILE_ITEM_LIMIT)
 
     def test_realistic_large_installation_loads_and_passes_backup_validation(self) -> None:

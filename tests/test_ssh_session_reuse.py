@@ -28,7 +28,9 @@ from app.services.mapping_store import MappingStore
 from app.services.parsers import ParsedSSHData
 from app.services.profile_registry import ProfileRegistry
 from app.services.slot_detail_store import SlotDetailStore
+from app.services import ssh_probe as ssh_probe_module
 from app.services.ssh_probe import (
+    DEFAULT_PLANNED_PARALLEL_CHANNELS,
     MAX_PARALLEL_CHANNELS_PER_CONNECTION,
     AutoPinHostKeyPolicy,
     SSHCommandResult,
@@ -585,7 +587,16 @@ class OwnedSSHWorkerTests(unittest.IsolatedAsyncioTestCase):
                     late_failure.set()
                     raise RuntimeError("synthetic late worker failure")
 
-        with patch.object(self.probe, "_client", return_value=wire.client), patch.object(self.probe, "_run_single_command", side_effect=command), patch.object(self.probe, "_run_commands_sync", side_effect=batch):
+        with (
+            patch.object(self.probe, "_client", return_value=wire.client),
+            patch.object(self.probe, "_run_single_command", side_effect=command),
+            patch.object(self.probe, "_run_commands_sync", side_effect=batch),
+            patch.object(
+                ssh_probe_module,
+                "DEFAULT_PLANNED_PARALLEL_CHANNELS",
+                1 if kind == "plan" else DEFAULT_PLANNED_PARALLEL_CHANNELS,
+            ),
+        ):
             task = asyncio.create_task(call)
             contender = None
             try:
@@ -641,6 +652,68 @@ class OwnedSSHWorkerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_plan_drain_shutdown_cancel_retains_host_lock(self):
         await self.exercise_cancel("plan")
+
+    async def test_parallel_planned_cancel_retains_active_workers_and_stops_queued_commands(self):
+        from tests.test_ssh_probe import MemorySSHWire
+        release = threading.Event()
+        cleanup: set[str] = set()
+        finished: set[str] = set()
+        issued: list[str] = []
+        planners: list[int] = []
+        state_lock = threading.Lock()
+        original = self.probe._run_single_command
+        wire = MemorySSHWire(lambda _channel, _command: None)
+
+        def command(*args, **kwargs):
+            name = args[1]
+            with state_lock:
+                issued.append(name)
+            try:
+                return original(*args, **kwargs)
+            finally:
+                with state_lock:
+                    cleanup.add(name)
+                if not release.wait(3):
+                    raise AssertionError("parallel planned cleanup was not released")
+                with state_lock:
+                    finished.add(name)
+
+        def planner(results):
+            planners.append(len(results))
+            return ["planned-after-cancel"]
+
+        commands = [f"cmd-{index}" for index in range(DEFAULT_PLANNED_PARALLEL_CHANNELS + 2)]
+        with (
+            patch.object(self.probe, "_client", return_value=wire.client),
+            patch.object(self.probe, "_run_single_command", side_effect=command),
+        ):
+            task = asyncio.create_task(
+                self.service._run_ssh_planned_commands(planner, initial_commands=commands, host=HOST)
+            )
+            try:
+                await self.wait_until(lambda: len(wire.commands) == DEFAULT_PLANNED_PARALLEL_CHANNELS)
+                drain = self.service._ssh_plan_drains[HOST]
+                drain.cancel()
+                for _ in range(10):
+                    await asyncio.sleep(0)
+                self.assertFalse(drain.done(), "cancel abandoned parallel planned workers")
+                await self.wait_until(lambda: len(cleanup) == DEFAULT_PLANNED_PARALLEL_CHANNELS)
+                self.assertTrue(self.service._ssh_session_lock_for_host(HOST).locked())
+                self.assertTrue(all(channel.closed for channel in wire.channels))
+                release.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                expected_started = set(commands[:DEFAULT_PLANNED_PARALLEL_CHANNELS])
+                self.assertEqual(set(issued), expected_started)
+                self.assertEqual(finished, expected_started)
+                self.assertEqual(planners, [])
+                self.assertEqual(self.service._ssh_plan_drains, {})
+                self.assertFalse(self.service._ssh_session_lock_for_host(HOST).locked())
+            finally:
+                release.set()
+                wire.close()
+                await asyncio.gather(task, return_exceptions=True)
+                await asyncio.gather(*list(self.service._ssh_plan_drains.values()), return_exceptions=True)
 
     async def test_group_cancel_stops_queued_groups_and_planner_batches(self):
         await self.exercise_cancel("groups")
@@ -831,7 +904,15 @@ class SSHRunnerShutdownTests(unittest.TestCase):
                         while not wire.commands:
                             await asyncio.sleep(0.001)
                     # Returning enters asyncio.Runner's real all-task cancellation.
-                with patch.object(probe, "_client", return_value=wire.client), patch.object(probe, "_run_single_command", side_effect=command):
+                with (
+                    patch.object(probe, "_client", return_value=wire.client),
+                    patch.object(probe, "_run_single_command", side_effect=command),
+                    patch.object(
+                        ssh_probe_module,
+                        "DEFAULT_PLANNED_PARALLEL_CHANNELS",
+                        1 if planned else DEFAULT_PLANNED_PARALLEL_CHANNELS,
+                    ),
+                ):
                     try:
                         asyncio.run(main())
                     finally:
