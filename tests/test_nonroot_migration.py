@@ -56,6 +56,77 @@ class NonRootMigrationTests(unittest.TestCase):
                 },
             )
 
+    def test_inventory_and_apply_prepare_active_config_artifacts(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            (root / "config").mkdir(mode=0o700)
+            active_files = (
+                "config/config.yaml",
+                "config/runtime-overrides.yaml",
+                "config/profiles.yaml",
+                "config/storage-ca.pem",
+            )
+            for rel_path in active_files:
+                file_path = root / rel_path
+                file_path.write_text("synthetic\n", encoding="utf-8")
+                file_path.chmod(0o600)
+            (root / "config/backup-secrets").mkdir(mode=0o700)
+            secret = root / "config/backup-secrets/archive-passphrase"
+            secret.write_text("synthetic-secret\n", encoding="utf-8")
+            secret.chmod(0o600)
+
+            entries = MODULE.inventory(root)
+
+            self.assertEqual(
+                {path.relative_to(root).as_posix() for path, _ in entries},
+                {"config", *active_files},
+            )
+            MODULE.apply_ownership(entries, uid=os.getuid(), gid=os.getgid())
+            self.assertEqual(stat.S_IMODE((root / "config").stat().st_mode), 0o770)
+            for rel_path in active_files:
+                self.assertEqual(stat.S_IMODE((root / rel_path).stat().st_mode), 0o660)
+            self.assertEqual(stat.S_IMODE(secret.stat().st_mode), 0o600)
+
+    def test_inventory_rejects_symlinks_for_active_config_artifacts(self) -> None:
+        for name in ("runtime-overrides.yaml", "profiles.yaml", "storage-ca.pem"):
+            with self.subTest(config_name=name), tempfile.TemporaryDirectory() as temp_dir:
+                root = Path(temp_dir)
+                (root / "config").mkdir(mode=0o700)
+                victim = root / "victim"
+                victim.write_text("keep", encoding="utf-8")
+                (root / "config" / name).symlink_to(victim)
+
+                with self.assertRaisesRegex(ValueError, "symlink"):
+                    MODULE.inventory(root)
+
+                self.assertEqual(victim.read_text(encoding="utf-8"), "keep")
+
+    def test_inventory_rejects_directories_at_config_file_paths_and_files_at_config_dir_paths(self) -> None:
+        for name in ("config.yaml", "runtime-overrides.yaml", "profiles.yaml", "storage-ca.pem"):
+            with self.subTest(config_file=name), tempfile.TemporaryDirectory() as temp_dir:
+                root = Path(temp_dir)
+                (root / "config").mkdir(mode=0o700)
+                unexpected_dir = root / "config" / name
+                unexpected_dir.mkdir(mode=0o700)
+                child = unexpected_dir / "nested-secret"
+                child.write_text("keep", encoding="utf-8")
+                child.chmod(0o600)
+
+                with self.assertRaisesRegex(ValueError, "not a regular file"):
+                    MODULE.inventory(root)
+
+                self.assertEqual(stat.S_IMODE(child.stat().st_mode), 0o600)
+
+        for name in ("ssh", "tls"):
+            with self.subTest(config_dir=name), tempfile.TemporaryDirectory() as temp_dir:
+                root = Path(temp_dir)
+                (root / "config").mkdir(mode=0o700)
+                unexpected_file = root / "config" / name
+                unexpected_file.write_text("not-a-dir", encoding="utf-8")
+
+                with self.assertRaisesRegex(ValueError, "not a directory"):
+                    MODULE.inventory(root)
+
     def test_inventory_rejects_tree_beyond_explicit_depth_limit(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -881,8 +952,58 @@ class NonRootWriterFenceTests(unittest.TestCase):
             os.umask(previous)
         metadata = self.fence.stat(follow_symlinks=False)
         self.assertTrue(stat.S_ISDIR(metadata.st_mode))
-        self.assertEqual(stat.S_IMODE(metadata.st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE(metadata.st_mode), 0o750)
         self.assertTrue(self._try_exclusive())
+
+    def test_apply_normalizes_preexisting_writer_fence_permissions(self) -> None:
+        for initial_mode in (0o700, 0o755, 0o775):
+            with self.subTest(initial_mode=oct(initial_mode)):
+                self.fence.mkdir(exist_ok=True)
+                self.fence.chmod(initial_mode)
+                fence_ino = self.fence.stat(follow_symlinks=False).st_ino
+                fchmod_modes: list[tuple[int, int]] = []
+                fchown_calls: list[tuple[int, int, int]] = []
+                target_gid = os.getgid() + 1
+
+                def recording_fchmod(descriptor, mode):
+                    fchmod_modes.append((os.fstat(descriptor).st_ino, mode))
+                    return self.REAL_FCHMOD(descriptor, mode)
+
+                def recording_fchown(descriptor, uid, gid):
+                    fchown_calls.append((os.fstat(descriptor).st_ino, uid, gid))
+                    return None
+
+                with (
+                    patch.object(MODULE.os, "fchmod", side_effect=recording_fchmod),
+                    patch.object(MODULE.os, "fchown", side_effect=recording_fchown),
+                ):
+                    MODULE.apply_with_writer_fence(self.root, uid=os.getuid(), gid=target_gid)
+
+                metadata = self.fence.stat(follow_symlinks=False)
+                self.assertTrue(stat.S_ISDIR(metadata.st_mode))
+                self.assertEqual(stat.S_IMODE(metadata.st_mode), 0o750)
+                self.assertIn((fence_ino, 0o750), fchmod_modes)
+                self.assertIn((fence_ino, -1, target_gid), fchown_calls)
+                self.assertTrue(self._try_exclusive())
+
+    def test_apply_does_not_chmod_preexisting_restrictive_fence_while_busy(self) -> None:
+        self.fence.mkdir()
+        self.fence.chmod(0o700)
+        writer = self._container(self.HOLD)
+        self.assertEqual(self._readline(writer.stdout).strip(), "running")
+        with (
+            patch.object(MODULE.os, "geteuid", return_value=0),
+            patch.object(MODULE.os, "fchown", wraps=os.fchown) as fchown,
+            patch.object(MODULE.os, "fchmod", wraps=os.fchmod) as fchmod,
+        ):
+            code, stderr = self._run_main("--apply")
+        self.assertEqual(code, 1)
+        self.assertIn("writer fence busy", stderr)
+        fchown.assert_not_called()
+        fchmod.assert_not_called()
+        self.assertEqual(stat.S_IMODE(self.fence.stat(follow_symlinks=False).st_mode), 0o700)
+        writer.stdin.close()
+        self.assertEqual(writer.wait(timeout=10), 0)
 
     def test_apply_refuses_a_substituted_fence_before_any_change(self) -> None:
         elsewhere = self.root / "elsewhere"
