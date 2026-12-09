@@ -31,10 +31,14 @@ class ReleaseStatusTests(unittest.TestCase):
 
         from app import __version__
 
-        self.assertEqual(__version__, "0.24.0")
         self.assertEqual(package["version"], __version__)
         self.assertEqual(package_lock["version"], __version__)
         self.assertEqual(package_lock["packages"][""]["version"], __version__)
+        release_headings = re.findall(r"^## v([^ ]+) - \d{4}-\d{2}-\d{2}$", changelog, re.MULTILINE)
+        self.assertTrue(release_headings)
+        self.assertEqual(release_headings[0], __version__)
+        current_notes = (repository / "docs" / f"RELEASE_NOTES_{__version__}.md").read_text(encoding="utf-8")
+        self.assertIn(f"# Release Notes - v{__version__}\n", current_notes)
         self.assertIn("# Release Notes - v0.24.0\n", final_notes)
         self.assertIn("## Before upgrading from v0.23.x", final_notes)
         self.assertLess(changelog.index("## v0.24.0 - "), changelog.index("## v0.24.0-rc.5"))
@@ -84,7 +88,7 @@ class ReleaseStatusTests(unittest.TestCase):
         release_notes_url = "https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.0.md"
         normalized_wiki_home = " ".join(wiki_home.split())
         self.assertIn(release_notes_url, wiki_home)
-        self.assertIn("beginner installation remains pinned to `v0.22.2`", normalized_wiki_home)
+        self.assertIn("beginner installation remains pinned to `v0.24.0`", normalized_wiki_home)
         self.assertNotIn("`v0.22.2` is the latest published release", wiki_home)
 
     def test_roadmap_is_short_and_points_at_the_archived_history(self) -> None:

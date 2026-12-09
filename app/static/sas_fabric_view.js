@@ -4010,7 +4010,6 @@
     }).join("");
     setSelectOptionsIfChanged(elements.systemSelect, systemOptions);
     elements.systemSelect.value = state.selectedSystemId || "";
-    elements.systemSelect.disabled = state.offline || systems.length <= 1 || state.loading;
     syncSelectTitle(elements.systemSelect);
 
     const enclosureOptions = enclosures.length
@@ -4021,7 +4020,6 @@
       : '<option value="">No enclosures found</option>';
     setSelectOptionsIfChanged(elements.enclosureSelect, enclosureOptions);
     elements.enclosureSelect.value = state.selectedEnclosureId || "";
-    elements.enclosureSelect.disabled = state.offline || enclosures.length <= 1 || state.loading;
     syncSelectTitle(elements.enclosureSelect);
     syncHeaderSelectRoom();
   }
@@ -4368,10 +4366,6 @@
   // back before it aims an expanded or collapsed shelf's control.
   function renderMap(pageScroll = null) {
     const fabric = state.fabric;
-    const inert = !fabricScopeIsCurrent();
-    elements.mapPanel.inert = inert;
-    elements.inspectorBody.inert = inert;
-    elements.focusStrip.inert = inert;
     state.diagnosticPayloads = {};
     // Leaving Topology clears its pin, trace and search, with or without a payload.
     if (state.mode !== "topology") {
@@ -4550,6 +4544,17 @@
     }
   }
 
+  function renderInteractionGuards() {
+    const disabled = state.offline || state.loading;
+    elements.refreshButton.disabled = disabled;
+    elements.systemSelect.disabled = disabled || list(state.snapshot.systems).length <= 1;
+    elements.enclosureSelect.disabled = disabled || list(state.snapshot.enclosures).length <= 1;
+    const inert = !fabricScopeIsCurrent();
+    elements.mapPanel.inert = inert;
+    elements.inspectorBody.inert = inert;
+    elements.focusStrip.inert = inert;
+  }
+
   function render() {
     const focusMemory = rememberFocus();
     const scrollMemory = [rememberScroll(elements.mapPanel), rememberScroll(elements.inspectorBody)];
@@ -4558,6 +4563,7 @@
       ...rememberRegionScroll(elements.inspectorBody),
     ];
     const pageScroll = { x: window.scrollX || 0, y: window.scrollY || 0 };
+    renderInteractionGuards();
     renderSelectors();
     renderSummary();
     renderStatus();
@@ -4568,7 +4574,6 @@
     renderMap(pageScroll);
     ensureSelectedSmartSummary();
     syncLocation();
-    elements.refreshButton.disabled = state.offline || state.loading;
     scrollMemory.forEach(restoreScroll);
     regionScrollMemory.forEach(restoreRegionScroll);
     if (typeof window.scrollTo === "function" && (window.scrollX !== pageScroll.x || window.scrollY !== pageScroll.y)) {
@@ -4630,7 +4635,12 @@
     state.fabricScopeReady = false;
     state.loading = true;
     state.error = null;
-    render();
+    if (state.fabric) {
+      renderStatus();
+      renderInteractionGuards();
+    } else {
+      render();
+    }
     try {
       const [snapshot, fabric] = await Promise.all([
         fetchJson(scopedUrl("/api/inventory", { force })),

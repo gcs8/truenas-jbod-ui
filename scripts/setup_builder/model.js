@@ -147,7 +147,7 @@ sudo install -d -o 0 -g ${o.gid} -m 2750 backup-status`);
     const needsSsh = o.ssh || sshOnly(o.platform), needsCa = o.trust === 'file' && !sshOnly(o.platform);
     const instructions = [
       'Copy setup.zip to a private folder on your Linux Docker host, not the storage box. Start where there is no jbod-install folder.',
-      'unzip setup.zip -d jbod-install && cd jbod-install',
+      'mkdir -m 700 jbod-install && unzip setup.zip -d jbod-install && cd jbod-install',
       ...(needsCa ? ['Put the trusted certificate for your storage box in config/storage-ca.pem. This lets the UI verify the connection.'] : []),
       ...(needsSsh ? [`Put your read-only SSH key in config/ssh/${m.sshKey.split('/').pop()} and the verified host key in config/ssh/known_hosts. Do not grant hardware control commands.`] : []),
       './install.sh',

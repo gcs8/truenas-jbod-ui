@@ -227,10 +227,13 @@ def _ata_attributes_unreadable(payload: dict[str, Any]) -> bool:
     if not isinstance(table, list):
         return True
     # ATA attribute numbers are 1 to 255; any other id is not an identity.
-    return any(
-        not isinstance(entry, dict) or type(entry.get("id")) is not int or not 1 <= entry["id"] <= 255
-        for entry in table
-    )
+    for entry in table:
+        if not isinstance(entry, dict):
+            return True
+        entry_id = entry.get("id")
+        if type(entry_id) is not int or not 1 <= entry_id <= 255:
+            return True
+    return False
 
 
 # smartctl's raw string for these attributes is the decimal count, optionally
@@ -261,18 +264,17 @@ def _ata_raw_count(raw: Any) -> int | None:
 
 
 def _iter_ata_attribute_entries(payload: dict[str, Any]) -> Iterator[dict[str, Any]]:
-    table = (
-        payload.get("ata_smart_attributes", {}).get("table")
-        if isinstance(payload.get("ata_smart_attributes"), dict)
-        else None
-    )
+    block = payload.get("ata_smart_attributes")
+    if not isinstance(block, dict):
+        return
+    table = block.get("table")
     if not isinstance(table, list):
         return
     # Only rows with an exact integer id are attributes: a list or object id
     # cannot be looked up, and a float or boolean id is not an attribute number.
-    yield from (
-        entry for entry in table if isinstance(entry, dict) and type(entry.get("id")) is int
-    )
+    for entry in table:
+        if isinstance(entry, dict) and type(entry.get("id")) is int:
+            yield entry
 
 
 def _extract_ata_attribute_raw_value(
@@ -295,9 +297,8 @@ def _extract_ata_attribute_raw_value(
 
 
 def _extract_ata_attribute_entry(payload: dict[str, Any], *attribute_ids: int) -> dict[str, Any] | None:
-    attribute_id_set = set(attribute_ids)
     for entry in _iter_ata_attribute_entries(payload):
-        if entry.get("id") in attribute_id_set:
+        if entry.get("id") in attribute_ids:
             return entry
     return None
 
@@ -820,13 +821,23 @@ def _extract_smartctl_sas_ports(payload: dict[str, Any]) -> list[dict[str, Any]]
     """
     rows = _BoundedIdentityRows(SMART_SAS_PORT_ROW_CAP)
     for key, value in payload.items():
-        if not isinstance(key, str) or re.fullmatch(r"scsi_sas_port_[0-9]+", key) is None or not isinstance(value, dict):
+        if (
+            type(key) is not str
+            or not key.startswith("scsi_sas_port_")
+            or re.fullmatch(r"scsi_sas_port_[0-9]+", key) is None
+            or not isinstance(value, dict)
+        ):
             continue
         port = value.get("relative_target_port_id")
         if type(port) is not int or not 0 <= port <= 65535:
             continue
         for subkey, phy in value.items():
-            if not isinstance(subkey, str) or re.fullmatch(r"phy_[0-9]+", subkey) is None or not isinstance(phy, dict):
+            if (
+                type(subkey) is not str
+                or not subkey.startswith("phy_")
+                or re.fullmatch(r"phy_[0-9]+", subkey) is None
+                or not isinstance(phy, dict)
+            ):
                 continue
             phy_id = phy.get("identifier")
             if type(phy_id) is not int or not 0 <= phy_id <= 255:

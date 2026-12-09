@@ -256,7 +256,7 @@ node --check admin_service/static/admin.js
 node --check history_service/static/dashboard.js
 for spec in qa/*.spec.js; do node --check "$spec"; done
 git diff --check
-ruff check app admin_service history_service scripts tests --select E4,E7,E9,F
+ruff check app admin_service history_service scripts tests --select E4,E7,E9,F,PGH003,PGH004
 npm run test:unit
 python scripts/build_perf_baseline.py --check
 promtool check rules prometheus/rules/truenas-jbod-ui-alerts-v1.yml

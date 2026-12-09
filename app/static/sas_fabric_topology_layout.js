@@ -1757,7 +1757,8 @@ function renderPort(model, bay, port, path, used) {
     used.add(`path-${tone}`);
     const flagged = context.flagTier(model, "port", port.key);
     const highlight = onPathClass(path, "ports", port.key) + (pinnedRef(path, "port", port.key) ? " is-pinned" : "");
-    const controller = model.nodes.find((entry) => entry.kind === "controller" && entry.id === port.controllerId);
+    const candidateController = port.controllerId ? model.nodeById.get(port.controllerId) : null;
+    const controller = candidateController?.kind === "controller" ? candidateController : null;
     const chain = chainClass(controller ? model.chains.indexOf(controller.id) : -1);
     const name = context.cardText(context.cardFor(model, { kind: "port", id: port.key }));
     // The port's target is its mark's band only: never over its bay's box,

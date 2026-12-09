@@ -1366,6 +1366,7 @@ def _build_linux_ses_fabric_snapshot(context: SasFabricBuildContext) -> SasFabri
         output=context.normalized_outputs.get(SAS_TRANSPORT_KEY, ""), snapshot=snapshot,
         nodes=nodes, links=links, traces=traces, controllers=controllers,
         paths=paths, warnings=fabric_warnings, transport_raw=transport_raw,
+        parsed_data=transport,
     )
     if expanders is None and not slots_with_ses:
         fallback = _build_platform_storage_fabric_snapshot(context)
