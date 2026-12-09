@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import http.client
 import io
+import os
 import ssl
+import threading
 import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
@@ -11,6 +13,9 @@ from app.config import TrueNASConfig
 
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 CROSS_ORIGIN_REDIRECT_REASON = "redirect to a different origin was refused"
+_TLS_CONTEXT_CACHE: dict[tuple[bool, str | None, tuple[int, int, int, int] | None], ssl.SSLContext] = {}
+_TLS_CONTEXT_CACHE_LOCK = threading.Lock()
+_TLS_CONTEXT_CACHE_MAX = 32
 
 
 def _url_origin(url: str) -> tuple[str, str, int | None] | None:
@@ -156,22 +161,43 @@ def build_tls_client_context(config: TrueNASConfig) -> ssl.SSLContext | None:
     if not host_uses_tls(config.host):
         return None
 
+    checks_hostname = tls_checks_hostname(config)
+    ca_bundle = config.tls_ca_bundle_path if checks_hostname else None
+    cache_key: tuple[bool, str | None, tuple[int, int, int, int] | None] | None = (checks_hostname, None, None)
+    if ca_bundle:
+        try:
+            st = os.stat(ca_bundle)
+        except OSError:
+            cache_key = None
+        else:
+            cache_key = (checks_hostname, ca_bundle, (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size))
+    if cache_key is not None:
+        with _TLS_CONTEXT_CACHE_LOCK:
+            cached = _TLS_CONTEXT_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
+
     context = ssl.create_default_context()
     context.minimum_version = ssl.TLSVersion.TLSv1_2
-    if tls_checks_hostname(config):
-        if config.tls_ca_bundle_path:
+    if checks_hostname:
+        if ca_bundle:
             try:
-                context.load_verify_locations(cafile=config.tls_ca_bundle_path)
+                context.load_verify_locations(cafile=ca_bundle)
             except OSError as exc:
                 # Includes ssl.SSLError for a malformed bundle. Verification
                 # was asked for, so this fails rather than falling back.
-                raise TlsTrustConfigurationError(config.tls_ca_bundle_path, exc) from exc
+                raise TlsTrustConfigurationError(ca_bundle, exc) from exc
             if hasattr(ssl, "VERIFY_X509_PARTIAL_CHAIN"):
                 context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
-        return context
+    else:
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
 
-    context.check_hostname = False
-    context.verify_mode = ssl.CERT_NONE
+    if cache_key is not None:
+        with _TLS_CONTEXT_CACHE_LOCK:
+            if len(_TLS_CONTEXT_CACHE) >= _TLS_CONTEXT_CACHE_MAX:
+                _TLS_CONTEXT_CACHE.clear()
+            _TLS_CONTEXT_CACHE[cache_key] = context
     return context
 
 

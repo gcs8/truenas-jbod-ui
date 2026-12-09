@@ -538,10 +538,10 @@ print("history-store-posix-lock: PASS")
         documentation = (ROOT / "docs" / "PERFORMANCE_BUDGETS.md").read_text(encoding="utf-8")
 
         for case in baseline["cases"].values():
-            self.assertEqual(case["inlined_static_asset_bytes"], 672_074)
+            self.assertEqual(case["inlined_static_asset_bytes"], 741_487)
             self.assertEqual(case["thresholds"]["inlined_static_asset_bytes"], 2_097_152)
         self.assertIn(
-            "672,074 of 2,097,152 bytes (32.05%), leaving 1,425,078 bytes (67.95%)",
+            "741,487 of 2,097,152 bytes (35.36%), leaving 1,355,665 bytes (64.64%)",
             documentation,
         )
         self.assertIn("The 2 MiB ceiling remains unchanged", documentation)

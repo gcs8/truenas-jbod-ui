@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 import tempfile
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from app.config import PathConfig, Settings, SystemConfig, TrueNASConfig
@@ -435,6 +439,299 @@ class SlotDetailStorePruneTests(unittest.TestCase):
             self.assertEqual([entry.system_id for entry in remaining.values()], ["new-id"])
             self.assertEqual(len(captured.records), 1)
             self.assertIn("Pruned 2 stale slot-detail cache rows", captured.records[0].getMessage())
+
+
+class SlotDetailStoreCacheAndCompactJsonTests(unittest.TestCase):
+    @staticmethod
+    def _entry(slot: int = 0, **updates) -> SlotDetailCacheEntry:
+        fields = dict(
+            system_id="system-a",
+            enclosure_id="enc-1",
+            slot=slot,
+            identifiers=[f"disk-{slot}"],
+            slot_fields={"model": f"model-{slot}", "serial": f"SN-{slot:04d}"},
+            smart_fields={"available": True, "temperature": 31 + slot, "power_on_hours": 1000 + slot},
+            smart_updated_at="2026-01-01T00:00:00+00:00",
+            collection_binding="synthetic-binding",
+            updated_at="2026-01-01T00:00:00+00:00",
+        )
+        fields.update(updates)
+        return SlotDetailCacheEntry.model_validate(fields)
+
+    def test_stat_cache_hits_avoid_reparsing_and_revalidating_unchanged_file(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "slot_detail_cache.json"
+            store = SlotDetailStore(str(path))
+            entries = [self._entry(slot=index) for index in range(12)]
+            store.save_entries(entries)
+
+            # Writing populated the stat cache, so subsequent reads hit memory
+            # without reopening/parsing the file or re-running Pydantic validation.
+            with (
+                patch("app.services.slot_detail_store.json.load", wraps=json.load) as json_load,
+                patch.object(
+                    SlotDetailCacheEntry,
+                    "model_validate",
+                    wraps=SlotDetailCacheEntry.model_validate,
+                ) as validate,
+            ):
+                first = store.load_all()
+                second = store.load_all()
+
+            self.assertEqual(len(first), 12)
+            self.assertEqual(first, second)
+            self.assertEqual(json_load.call_count, 0)
+            self.assertEqual(validate.call_count, 0)
+
+            # A fresh store parses once, then serves subsequent reads from cache.
+            cold_store = SlotDetailStore(str(path))
+            with (
+                patch("app.services.slot_detail_store.json.load", wraps=json.load) as json_load,
+                patch.object(
+                    SlotDetailCacheEntry,
+                    "model_validate",
+                    wraps=SlotDetailCacheEntry.model_validate,
+                ) as validate,
+            ):
+                loaded_once = cold_store.load_all()
+                loaded_twice = cold_store.load_all()
+
+            self.assertEqual(len(loaded_once), 12)
+            self.assertEqual(loaded_once, loaded_twice)
+            self.assertEqual(json_load.call_count, 1)
+            self.assertEqual(validate.call_count, 12)
+
+            # Batch flush with expected_entries avoids re-dumping unchanged slots.
+            baseline = cold_store.load_all()
+            updated = self._entry(slot=0, smart_fields={"available": True, "temperature": 42})
+            with patch.object(SlotDetailStore, "_dump_entry", wraps=SlotDetailStore._dump_entry) as dump:
+                cold_store.save_entries([updated], expected_entries=baseline)
+            # First write after cold load dumps each cached slot at most once plus
+            # the changed slot's defensive baseline copy and replacement entry.
+            self.assertLessEqual(dump.call_count, 14)
+
+            baseline2 = cold_store.load_all()
+            updated2 = self._entry(slot=0, smart_fields={"available": True, "temperature": 43})
+            with patch.object(SlotDetailStore, "_dump_entry", wraps=SlotDetailStore._dump_entry) as dump2:
+                cold_store.save_entries([updated2], expected_entries=baseline2)
+            # Subsequent 1-slot update with expected_entries dumps only the 1 slot's
+            # defensive baseline copy and updated entry, never the 11 unchanged slots.
+            self.assertEqual(dump2.call_count, 2)
+
+            updated3 = self._entry(slot=0, smart_fields={"available": True, "temperature": 44})
+            with patch.object(SlotDetailStore, "_dump_entry", wraps=SlotDetailStore._dump_entry) as dump3:
+                cold_store.save_entries([updated3])
+            self.assertEqual(dump3.call_count, 1)
+
+    def test_stat_cache_invalidates_on_external_edit_inode_change_mtime_change_and_removal(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "slot_detail_cache.json"
+            store = SlotDetailStore(str(path))
+            initial = self._entry(slot=0, smart_fields={"available": True, "temperature": 30})
+            store.save_entries([initial])
+            self.assertEqual(store.load_all()["system-a:enc-1:0"].smart_fields["temperature"], 30)
+
+            # 1. External edit with different content and size.
+            external_payload = {
+                "version": 1,
+                "updated_at": "2026-01-02T00:00:00+00:00",
+                "slot_details": {
+                    "system-a:enc-1:0": self._entry(
+                        slot=0,
+                        smart_fields={"available": True, "temperature": 35, "note": "external-edit"},
+                    ).model_dump(mode="json")
+                },
+            }
+            path.write_text(json.dumps(external_payload), encoding="utf-8")
+            self.assertEqual(store.load_all()["system-a:enc-1:0"].smart_fields["temperature"], 35)
+
+            # 2. Atomic replace (new inode, same byte length).
+            replacement_payload = {
+                "version": 1,
+                "updated_at": "2026-01-02T00:00:00+00:00",
+                "slot_details": {
+                    "system-a:enc-1:0": self._entry(
+                        slot=0,
+                        smart_fields={"available": True, "temperature": 39, "note": "external-edit"},
+                    ).model_dump(mode="json")
+                },
+            }
+            staging = Path(temp_dir) / "replacement.json"
+            staging.write_text(json.dumps(replacement_payload), encoding="utf-8")
+            self.assertEqual(staging.stat().st_size, path.stat().st_size)
+            staging.replace(path)
+            self.assertEqual(store.load_all()["system-a:enc-1:0"].smart_fields["temperature"], 39)
+
+            # 3. mtime_ns change triggers a re-read from disk.
+            before_stat = path.stat()
+            os.utime(path, ns=(before_stat.st_atime_ns, before_stat.st_mtime_ns + 1_000_000))
+            with patch("app.services.slot_detail_store.json.load", wraps=json.load) as json_load:
+                reloaded = store.load_all()
+            self.assertEqual(json_load.call_count, 1)
+            self.assertEqual(reloaded["system-a:enc-1:0"].smart_fields["temperature"], 39)
+
+            # 4. External file removal clears the cached view.
+            path.unlink()
+            self.assertEqual(store.load_all(), {})
+
+    def test_compact_json_serialization_preserves_schema_permissions_and_round_trip(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "slot_detail_cache.json"
+            entries = [self._entry(slot=index) for index in range(10)]
+            legacy_payload = {
+                "version": 1,
+                "updated_at": "2026-01-01T00:00:00+00:00",
+                "slot_details": {
+                    f"system-a:enc-1:{entry.slot}": entry.model_dump(mode="json")
+                    for entry in entries
+                },
+            }
+            pretty_text = json.dumps(legacy_payload, indent=2, sort_keys=True)
+            path.write_text(pretty_text, encoding="utf-8")
+            if os.name != "nt":
+                os.chmod(path, 0o640)
+
+            store = SlotDetailStore(str(path))
+            # Reads legacy indented format identically.
+            loaded_legacy = store.load_all()
+            self.assertEqual(len(loaded_legacy), 10)
+
+            # Rewriting produces compact deterministic JSON and preserves mode + schema.
+            updated = self._entry(slot=0, smart_fields={"available": True, "temperature": 44})
+            store.save_entries([updated])
+            raw_text = path.read_text(encoding="utf-8")
+            self.assertNotIn("\n", raw_text)
+            self.assertLess(len(raw_text), len(pretty_text))
+            parsed = json.loads(raw_text)
+            self.assertEqual(parsed["version"], 1)
+            self.assertIn("updated_at", parsed)
+            self.assertEqual(len(parsed["slot_details"]), 10)
+            self.assertEqual(raw_text, json.dumps(parsed, sort_keys=True, separators=(",", ":")))
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o640)
+
+            reloaded = SlotDetailStore(str(path)).load_all()
+            self.assertEqual(reloaded["system-a:enc-1:0"], updated)
+            self.assertEqual(len(reloaded), 10)
+
+    def test_mutating_loaded_or_saved_entries_does_not_corrupt_cache_or_skip_saves(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "slot_detail_cache.json"
+            initial = self._entry(
+                slot=0,
+                slot_fields={
+                    "model": "model-0",
+                    "serial": "SN-0000",
+                    "smart_device_names": ["da0"],
+                },
+            )
+            store = SlotDetailStore(str(path))
+            store.save_entries([initial])
+
+            # Mutating the object passed to save_entries after saving must not
+            # corrupt the in-memory cache or skip a subsequent save of it.
+            initial.slot_fields["model"] = "post-save-mutation"
+            initial.slot_fields["smart_device_names"].append("da99")
+            cached_after_save_mutation = store.load_all()["system-a:enc-1:0"]
+            self.assertEqual(cached_after_save_mutation.slot_fields["model"], "model-0")
+            self.assertEqual(cached_after_save_mutation.slot_fields["smart_device_names"], ["da0"])
+
+            # Mutating a cold-miss load_all() result must not corrupt the cache.
+            cold_store = SlotDetailStore(str(path))
+            cold_entry = cold_store.load_all()["system-a:enc-1:0"]
+            cold_entry.slot_fields["model"] = "cold-mutated"
+            cold_entry.slot_fields["smart_device_names"].append("da1")
+            cold_entry.identifiers.append("extra-id")
+            cold_entry.smart_fields["temperature"] = 77
+
+            warm_entry = cold_store.load_all()["system-a:enc-1:0"]
+            self.assertEqual(warm_entry.slot_fields["model"], "model-0")
+            self.assertEqual(warm_entry.slot_fields["smart_device_names"], ["da0"])
+            self.assertEqual(warm_entry.identifiers, ["disk-0"])
+            self.assertEqual(warm_entry.smart_fields["temperature"], 31)
+
+            # Mutating a warm-hit load_all() / get_entry() result must neither
+            # corrupt subsequent reads nor cause save_entries() to skip writing.
+            warm_entry.slot_fields["model"] = "warm-mutated"
+            warm_entry.slot_fields["smart_device_names"].append("da2")
+            warm_entry.smart_fields["temperature"] = 55
+            again = cold_store.load_all()["system-a:enc-1:0"]
+            self.assertEqual(again.slot_fields["model"], "model-0")
+            self.assertEqual(again.slot_fields["smart_device_names"], ["da0"])
+            self.assertEqual(again.smart_fields["temperature"], 31)
+
+            with patch.object(cold_store, "_write", wraps=cold_store._write) as write:
+                cold_store.save_entries([warm_entry])
+            self.assertEqual(write.call_count, 1)
+
+            persisted = SlotDetailStore(str(path)).load_all()["system-a:enc-1:0"]
+            self.assertEqual(persisted.slot_fields["model"], "warm-mutated")
+            self.assertEqual(persisted.slot_fields["smart_device_names"], ["da0", "da2"])
+            self.assertEqual(persisted.smart_fields["temperature"], 55)
+
+            # A second mutation of the saved object must also persist, not be skipped.
+            warm_entry.smart_fields["temperature"] = 66
+            with patch.object(cold_store, "_write", wraps=cold_store._write) as write_again:
+                cold_store.save_entries([warm_entry])
+            self.assertEqual(write_again.call_count, 1)
+            self.assertEqual(
+                SlotDetailStore(str(path)).load_all()["system-a:enc-1:0"].smart_fields["temperature"],
+                66,
+            )
+
+    def test_stat_cache_invalidates_on_same_size_restored_mtime_in_place_edit(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "slot_detail_cache.json"
+            store = SlotDetailStore(str(path))
+            store.save_entries([self._entry(slot=0, smart_fields={"available": True, "temperature": 31})])
+            self.assertEqual(store.load_all()["system-a:enc-1:0"].smart_fields["temperature"], 31)
+
+            before_bytes = path.read_bytes()
+            before_stat = path.stat()
+            edited_bytes = before_bytes.replace(b'"temperature":31', b'"temperature":88', 1)
+            self.assertEqual(len(edited_bytes), len(before_bytes))
+            self.assertNotEqual(edited_bytes, before_bytes)
+
+            def overwrite_and_restore_mtime() -> os.stat_result:
+                with path.open("r+b") as handle:
+                    handle.write(edited_bytes)
+                    handle.flush()
+                os.utime(path, ns=(before_stat.st_atime_ns, before_stat.st_mtime_ns))
+                return path.stat()
+
+            if os.name == "posix":
+                # Wait briefly if needed so coarse filesystem ticks advance st_ctime_ns.
+                after_stat = overwrite_and_restore_mtime()
+                deadline = time.monotonic() + 0.25
+                while after_stat.st_ctime_ns == before_stat.st_ctime_ns and time.monotonic() < deadline:
+                    time.sleep(0.005)
+                    after_stat = overwrite_and_restore_mtime()
+                self.assertEqual(
+                    (after_stat.st_dev, after_stat.st_ino, after_stat.st_size, after_stat.st_mtime_ns),
+                    (before_stat.st_dev, before_stat.st_ino, before_stat.st_size, before_stat.st_mtime_ns),
+                )
+                self.assertNotEqual(after_stat.st_ctime_ns, before_stat.st_ctime_ns)
+                with patch("app.services.slot_detail_store.json.load", wraps=json.load) as json_load:
+                    reloaded = store.load_all()
+                self.assertEqual(json_load.call_count, 1)
+                self.assertEqual(reloaded["system-a:enc-1:0"].smart_fields["temperature"], 88)
+            else:
+                after_stat = overwrite_and_restore_mtime()
+                bumped_stat = SimpleNamespace(
+                    st_mode=after_stat.st_mode,
+                    st_dev=before_stat.st_dev,
+                    st_ino=before_stat.st_ino,
+                    st_size=before_stat.st_size,
+                    st_mtime_ns=before_stat.st_mtime_ns,
+                    st_ctime_ns=before_stat.st_ctime_ns + 1,
+                )
+                with (
+                    patch("app.services.slot_detail_store.os.stat", return_value=bumped_stat),
+                    patch("app.services.slot_detail_store.json.load", wraps=json.load) as json_load,
+                ):
+                    reloaded = store.load_all()
+                self.assertEqual(json_load.call_count, 1)
+                self.assertEqual(reloaded["system-a:enc-1:0"].smart_fields["temperature"], 88)
 
 
 if __name__ == "__main__":

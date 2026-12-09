@@ -334,8 +334,8 @@ class CIWorkflowContractTests(unittest.TestCase):
 
         self.assertRegex(requirements, r"(?m)^ruff(?:==|>=).+$")
         self.assertIn("ruff-check:", workflow_text)
-        self.assertIn("ruff check app admin_service history_service scripts tests --select E4,E7,E9,F", workflow_text)
-        self.assertIn("select = [\"E4\", \"E7\", \"E9\", \"F\"]", pyproject)
+        self.assertIn("ruff check app admin_service history_service scripts tests --select E4,E7,E9,F,PGH003,PGH004", workflow_text)
+        self.assertIn("select = [\"E4\", \"E7\", \"E9\", \"F\", \"PGH003\", \"PGH004\"]", pyproject)
 
     def test_ci_smoke_fixture_disables_live_dependencies(self) -> None:
         config = yaml.safe_load(self.read(SMOKE_CONFIG))
