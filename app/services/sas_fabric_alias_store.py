@@ -34,6 +34,11 @@ class SasFabricAliasStore:
         self.file_path = Path(file_path)
         self.file_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        self._version = 0
+
+    @property
+    def version(self) -> int:
+        return self._version
 
     def _key(self, system_id: str | None, enclosure_id: str | None, object_id: str) -> str:
         return f"{system_id or 'default_system'}:{enclosure_id or 'system'}:{object_id}"
@@ -64,15 +69,24 @@ class SasFabricAliasStore:
         except ValueError as exc:
             raise ValueError("Invalid authoritative SAS Fabric alias store; no changes were saved.") from exc
 
+    def load_all_with_status(self) -> tuple[dict[str, SasFabricAlias], bool]:
+        """Tolerant display read that distinguishes a valid empty store from a read error."""
+        try:
+            return self._load_authoritative(), True
+        except ValueError:
+            return {}, False
+
     def load_all(self) -> dict[str, SasFabricAlias]:
         """Tolerant display read. Mutations must use the strict reader under lock."""
-        try:
-            return self._load_authoritative()
-        except ValueError:
-            return {}
+        aliases, _read_ok = self.load_all_with_status()
+        return aliases
 
-    def list_aliases(self, system_id: str | None = None, enclosure_id: str | None = None) -> list[SasFabricAlias]:
-        aliases = self.load_all()
+    def list_aliases_with_status(
+        self, system_id: str | None = None, enclosure_id: str | None = None,
+    ) -> tuple[list[SasFabricAlias], bool]:
+        aliases, read_ok = self.load_all_with_status()
+        if not read_ok:
+            return [], False
         selected: dict[str, SasFabricAlias] = {}
         sorted_aliases = sorted(aliases.items(), key=lambda item: item[1].enclosure_id is not None)
         for key, alias in sorted_aliases:
@@ -84,7 +98,11 @@ class SasFabricAliasStore:
             # System-scoped aliases are loaded first and enclosure-scoped aliases
             # override them for the same object in the selected physical view.
             selected[alias.object_id] = alias
-        return sorted(selected.values(), key=lambda item: (item.object_kind or "", item.object_id))
+        return sorted(selected.values(), key=lambda item: (item.object_kind or "", item.object_id)), True
+
+    def list_aliases(self, system_id: str | None = None, enclosure_id: str | None = None) -> list[SasFabricAlias]:
+        aliases, _read_ok = self.list_aliases_with_status(system_id, enclosure_id)
+        return aliases
 
     def _mutation_keys(
         self,
@@ -132,6 +150,7 @@ class SasFabricAliasStore:
                 current.pop(key)
             current[self._key(saved.system_id, saved.enclosure_id, saved.object_id)] = saved
             self._write(current)
+            self._version += 1
         record_config_change("sas_alias.save", f"{saved.system_id or ''}:{saved.object_id}")
         return saved
 
@@ -159,6 +178,7 @@ class SasFabricAliasStore:
             for key in keys:
                 current.pop(key)
             self._write(current)
+            self._version += 1
         record_config_change("sas_alias.clear", f"{system_id or ''}:{object_id}")
         return True
 

@@ -29,6 +29,14 @@ from history_service.hot_summary_counts import (
     sqlite_order,
 )
 from history_service.operation_bounds import validate_store_scope_request
+from history_service.scope_history_queries import (
+    SCOPE_HISTORY_UNION_MAX_SLOTS,
+    build_scope_coverage_query,
+    build_scope_events_query,
+    build_scope_metric_rollups_query,
+    build_scope_metric_samples_query,
+    min_rows_for_union_all,
+)
 from history_service.metric_observations import (
     apply_observations,
     has_observation_column,
@@ -3292,10 +3300,16 @@ class HistoryStore:
             return
 
         def apply(connection: sqlite3.Connection) -> None:
+            all_events: list[SlotEvent] = []
+            state_rows: list[tuple[Any, ...]] = []
             for update in updates:
                 if update.events:
-                    self._insert_event_rows(connection, list(update.events))
-                self._upsert_slot_state_row(connection, update.record, update.observed_at)
+                    all_events.extend(update.events)
+                state_rows.append(_slot_state_record_values(update.record, update.observed_at))
+            if all_events:
+                self._insert_event_rows(connection, all_events)
+            if state_rows:
+                connection.executemany(SLOT_STATE_UPSERT_SQL, state_rows)
 
         self._execute_write(apply)
 
@@ -4218,15 +4232,21 @@ class HistoryStore:
         connection: sqlite3.Connection,
         payload_by_slot: dict[int, dict[str, Any]],
         *,
-        where_clauses: list[str],
-        parameters: list[Any],
+        system_id: str,
+        enclosure_key: str,
         metric_name: str,
         limit: int,
         since: str | None,
+        eligible_slots: set[int] | None = None,
+        table_row_count: int | None = None,
     ) -> None:
+        if eligible_slots is not None and not eligible_slots:
+            return
         for bucket_seconds in (3600, 86400):
             quotas: list[tuple[int, int, str | None]] = []
             for slot, payload in payload_by_slot.items():
+                if eligible_slots is not None and slot not in eligible_slots:
+                    continue
                 samples = payload.setdefault("metrics", {}).setdefault(metric_name, [])
                 remaining = limit - len(samples)
                 if remaining <= 0:
@@ -4243,48 +4263,29 @@ class HistoryStore:
             if not quotas:
                 continue
 
-            quota_values = ", ".join("(?, ?, ?)" for _ in quotas)
-            quota_parameters = [value for quota in quotas for value in quota]
-            rollup_where = [
-                *where_clauses,
-                "metric_name = ?",
-                "bucket_seconds = ?",
-                "(quotas.boundary IS NULL OR CASE"
-                f" WHEN metric_name IN ({_ROLLUP_COUNTER_METRICS_SQL})"
-                " THEN last_observed_at ELSE bucket_start END < quotas.boundary)",
-            ]
-            rollup_parameters = [*quota_parameters, *parameters, metric_name, bucket_seconds]
-            if since is not None:
-                rollup_where.append("bucket_start >= ?")
-                rollup_parameters.append(since)
-            rows = connection.execute(
-                f"""
-                WITH quotas(slot_number, remaining, boundary) AS (
-                    VALUES {quota_values}
-                )
-                SELECT *
-                FROM (
-                    SELECT
-{_indent_sql(ROLLUP_TO_SAMPLE_PROJECTION, 4)},
-                        quotas.remaining AS remaining,
-                        ROW_NUMBER() OVER (
-                            PARTITION BY slot, metric_name
-                            ORDER BY bucket_start DESC
-                        ) AS row_number
-                    FROM metric_rollups
-                    JOIN quotas ON quotas.slot_number = metric_rollups.slot
-                    WHERE {' AND '.join(rollup_where)}
-                )
-                WHERE row_number <= remaining
-                ORDER BY slot, observed_at DESC
-                """,
-                rollup_parameters,
-            ).fetchall()
+            rollup_sql, rollup_parameters = build_scope_metric_rollups_query(
+                system_id,
+                enclosure_key,
+                quotas=quotas,
+                metric_name=metric_name,
+                bucket_seconds=bucket_seconds,
+                since=since,
+                projection_sql=ROLLUP_TO_SAMPLE_PROJECTION,
+                counter_metrics=ROLLUP_COUNTER_METRICS,
+                table_row_count=table_row_count,
+            )
+            rows = connection.execute(rollup_sql, rollup_parameters).fetchall()
+            added_by_slot: dict[int, list[dict[str, Any]]] = {}
             for item in cls._metric_rows_to_payload(rows):
                 item.pop("remaining", None)
                 item.pop("row_number", None)
                 slot = int(item["slot"])
-                payload_by_slot[slot]["metrics"][metric_name].append(item)
+                added_by_slot.setdefault(slot, []).append(item)
+            sort_counter = metric_name in ROLLUP_COUNTER_METRICS
+            for slot, added in added_by_slot.items():
+                if sort_counter and len(added) > 1:
+                    added.sort(key=lambda item: item["observed_at"], reverse=True)
+                payload_by_slot[slot]["metrics"][metric_name].extend(added)
 
     @staticmethod
     def _empty_slot_history_payload(metric_names: Iterable[str]) -> dict[str, Any]:
@@ -4335,131 +4336,123 @@ class HistoryStore:
             for slot in slot_numbers
         }
 
-        where_clauses = ["system_id = ?", "enclosure_key = ?"]
-        parameters: list[Any] = [system_id, enclosure_key]
-        if slot_numbers:
-            placeholders = ", ".join("?" for _ in slot_numbers)
-            where_clauses.append(f"slot IN ({placeholders})")
-            parameters.extend(slot_numbers)
         observations = {}
+        table_counts: dict[str, int] = {}
+        rollup_slots_by_metric: dict[str, set[int]] = {}
         with closing(self._connect()) as connection:
             # Coverage and samples describe one SQLite read snapshot.
             connection.execute("BEGIN")
             # Explicit slots already initialize every target; use the former
-            # slot-discovery query budget for bounded coverage metadata instead.
-            # Retained rollups can overlap raw/hourly/daily representations. Do
-            # not infer complete source coverage from their returned row count.
-            # This metadata query hydrates at most targets * selected metrics
-            # pairs, never extra history rows or an unbounded count result.
-            rollup_where = [*where_clauses]
-            rollup_parameters = [*parameters]
-            if since:
-                rollup_where.append("bucket_start >= ?")
-                rollup_parameters.append(since)
+            # slot-discovery query budget for bounded coverage metadata,
+            # rollup presence discovery, and O(1) table row counts.
             if metric_limits:
-                rollup_where.append(f"metric_name IN ({', '.join('?' for _ in metric_limits)})")
-                rollup_parameters.extend(metric_limits)
-                coverage_sql = (
-                    f"SELECT slot, metric_name, NULL AS markers FROM metric_rollups WHERE {' AND '.join(rollup_where)} "
-                    "GROUP BY slot, metric_name"
+                scope_count_limits: dict[str, int] | None = None
+                if 1 <= len(slot_numbers) <= SCOPE_HISTORY_UNION_MAX_SLOTS:
+                    scope_count_limits = {}
+                    if event_limit > 0:
+                        scope_count_limits["slot_events"] = min_rows_for_union_all(len(slot_numbers), event_limit)
+                    for metric_name, limit in metric_limits.items():
+                        threshold = min_rows_for_union_all(len(slot_numbers), limit)
+                        scope_count_limits[f"metric_samples:{metric_name}"] = threshold
+                        scope_count_limits[f"metric_rollups:{metric_name}"] = threshold
+                coverage_sql, coverage_parameters = build_scope_coverage_query(
+                    system_id,
+                    enclosure_key,
+                    slot_numbers=slot_numbers,
+                    metric_names=tuple(metric_limits),
+                    since=since,
+                    include_observations=has_observation_column(connection),
+                    scope_count_limits=scope_count_limits,
                 )
-                if has_observation_column(connection):
-                    coverage_sql += (
-                        " UNION ALL SELECT slot, NULL, metric_observations_json FROM slot_state_current "
-                        f"WHERE {' AND '.join(where_clauses)} AND metric_observations_json != '{{}}'"
-                    )
-                    rollup_parameters.extend(parameters)
-                for row in connection.execute(coverage_sql, rollup_parameters).fetchall():
-                    if row["markers"]:
-                        observations[int(row["slot"])] = row["markers"]
+                for row in connection.execute(coverage_sql, coverage_parameters).fetchall():
+                    row_slot = int(row["slot"])
+                    if row_slot < 0:
+                        marker = str(row["markers"] or "")
+                        if "=" in marker:
+                            table_name, marker_value = marker.split("=", 1)
+                            if marker_value == "dense" and scope_count_limits and table_name in scope_count_limits:
+                                table_counts[table_name] = scope_count_limits[table_name]
+                            else:
+                                try:
+                                    table_counts[table_name] = int(marker_value)
+                                except ValueError:
+                                    pass
                         continue
-                    coverage = payload_by_slot[int(row["slot"])]["coverage"]["metrics"]
-                    if coverage[row["metric_name"]] != "truncated":
-                        coverage[row["metric_name"]] = "unknown"
+                    if row["markers"]:
+                        observations[row_slot] = row["markers"]
+                        continue
+                    metric = str(row["metric_name"])
+                    rollup_slots_by_metric.setdefault(metric, set()).add(row_slot)
+                    coverage = payload_by_slot[row_slot]["coverage"]["metrics"]
+                    if coverage[metric] != "truncated":
+                        coverage[metric] = "unknown"
 
-            # Rank with the existing streaming window, then bound its output
-            # BEFORE counting. A full-partition COUNT would retain all omitted
-            # rows in SQLite's MEMORY temp store. Only cap + one sentinel per
-            # partition enters either count window below; the outer filter
-            # keeps the sentinel out of hydration and the response row budget.
-            # bounded_count is overflow evidence, never an exact source total.
+            # Bound each slot to cap + one overflow sentinel. Dense tables
+            # within SQLite's compound-SELECT and bind-variable budgets use
+            # per-slot index-backed UNION ALL arms (LIMIT cap + 1, sentinel
+            # stripped in Python); sparse or very large scopes use a single
+            # json_each()-backed ROW_NUMBER() window with bounded COUNT(*) OVER.
             if event_limit > 0:
-                event_where_clauses = [*where_clauses]
-                event_parameters = [*parameters]
-                if since:
-                    event_where_clauses.append("observed_at >= ?")
-                    event_parameters.append(since)
-                event_rows = connection.execute(
-                    f"""
-                    SELECT *
-                    FROM (
-                        SELECT *, COUNT(*) OVER (PARTITION BY slot) AS bounded_count
-                        FROM (
-                            SELECT *, ROW_NUMBER() OVER (
-                                PARTITION BY slot
-                                ORDER BY observed_at DESC, id DESC
-                            ) AS row_number
-                            FROM slot_events
-                            WHERE {' AND '.join(event_where_clauses)}
-                        )
-                        WHERE row_number <= ?
-                    )
-                    WHERE row_number <= ?
-                    ORDER BY slot, observed_at DESC, id DESC
-                    """,
-                    [*event_parameters, event_limit + 1, event_limit],
-                ).fetchall()
+                event_sql, event_parameters = build_scope_events_query(
+                    system_id,
+                    enclosure_key,
+                    slot_numbers=slot_numbers,
+                    event_limit=event_limit,
+                    since=since,
+                    table_row_count=table_counts.get("slot_events", 0),
+                )
+                event_rows = connection.execute(event_sql, event_parameters).fetchall()
                 for row in event_rows:
                     item = dict(row)
                     slot = int(item["slot"])
                     item.pop("row_number", None)
-                    payload_by_slot[slot]["coverage"]["events"] = (
-                        "truncated" if item.pop("bounded_count") > event_limit else "complete"
-                    )
-                    payload_by_slot[slot]["events"].append(item)
+                    bounded_count = item.pop("bounded_count", None)
+                    events = payload_by_slot[slot]["events"]
+                    if bounded_count is not None:
+                        payload_by_slot[slot]["coverage"]["events"] = (
+                            "truncated" if bounded_count > event_limit else "complete"
+                        )
+                        events.append(item)
+                    elif len(events) >= event_limit:
+                        payload_by_slot[slot]["coverage"]["events"] = "truncated"
+                    else:
+                        events.append(item)
 
             for metric_name, limit in metric_limits.items():
-                metric_where_clauses = [*where_clauses, "metric_name = ?"]
-                metric_parameters = [*parameters, metric_name]
-                if since:
-                    metric_where_clauses.append("observed_at >= ?")
-                    metric_parameters.append(since)
-                metric_rows = connection.execute(
-                    f"""
-                    SELECT *
-                    FROM (
-                        SELECT *, COUNT(*) OVER (PARTITION BY slot, metric_name) AS bounded_count
-                        FROM (
-                            SELECT *, ROW_NUMBER() OVER (
-                                PARTITION BY slot, metric_name
-                                ORDER BY observed_at DESC, id DESC
-                            ) AS row_number
-                            FROM metric_samples
-                            WHERE {' AND '.join(metric_where_clauses)}
-                        )
-                        WHERE row_number <= ?
-                    )
-                    WHERE row_number <= ?
-                    ORDER BY slot, observed_at DESC, id DESC
-                    """,
-                    [*metric_parameters, limit + 1, limit],
-                ).fetchall()
-                for row in metric_rows:
-                    item = dict(row)
-                    slot = int(item["slot"])
-                    item["value"] = item["value_integer"] if item["value_integer"] is not None else item["value_real"]
-                    item.pop("row_number", None)
-                    if item.pop("bounded_count") > limit:
-                        payload_by_slot[slot]["coverage"]["metrics"][metric_name] = "truncated"
-                    payload_by_slot[slot]["metrics"][metric_name].append(item)
-                self._append_scope_metric_rollups(
-                    connection,
-                    payload_by_slot,
-                    where_clauses=where_clauses,
-                    parameters=parameters,
+                metric_sql, metric_parameters = build_scope_metric_samples_query(
+                    system_id,
+                    enclosure_key,
+                    slot_numbers=slot_numbers,
                     metric_name=metric_name,
                     limit=limit,
                     since=since,
+                    table_row_count=table_counts.get(f"metric_samples:{metric_name}", 0),
+                )
+                metric_rows = connection.execute(metric_sql, metric_parameters).fetchall()
+                for row in metric_rows:
+                    item = dict(row)
+                    slot = int(item["slot"])
+                    item.pop("row_number", None)
+                    bounded_count = item.pop("bounded_count", None)
+                    samples = payload_by_slot[slot]["metrics"][metric_name]
+                    if bounded_count is not None:
+                        if bounded_count > limit:
+                            payload_by_slot[slot]["coverage"]["metrics"][metric_name] = "truncated"
+                    elif len(samples) >= limit:
+                        payload_by_slot[slot]["coverage"]["metrics"][metric_name] = "truncated"
+                        continue
+                    item["value"] = item["value_integer"] if item["value_integer"] is not None else item["value_real"]
+                    samples.append(item)
+                self._append_scope_metric_rollups(
+                    connection,
+                    payload_by_slot,
+                    system_id=system_id,
+                    enclosure_key=enclosure_key,
+                    metric_name=metric_name,
+                    limit=limit,
+                    since=since,
+                    eligible_slots=rollup_slots_by_metric.get(metric_name, set()),
+                    table_row_count=table_counts.get(f"metric_rollups:{metric_name}", 0),
                 )
         for slot, payload in payload_by_slot.items():
             metrics = payload.setdefault("metrics", {})

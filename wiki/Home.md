@@ -20,14 +20,16 @@ Identify LEDs are available only on supported, configured paths.
 [[Visual Tour|Visual-Tour]] shows the interface with synthetic sample data.
 [[Troubleshooting]] covers missing disks, slots, and history.
 
-For v0.24.0, see the
-[release notes](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.0.md)
-and [[Upgrading]] before changing an existing deployment. The
-[release wrap](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_WRAP_0.24.0.md)
-records qualification. The beginner
-installation remains pinned to `v0.22.2`; follow [[Quick Start|Quick-Start]] so
-its Compose file and image tag stay matched until the newer installation path
-completes lifecycle qualification.
+For v0.24.1, see the
+[release notes](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.1.md)
+and the
+[release wrap](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_WRAP_0.24.1.md).
+See [[Upgrading]] before changing an existing deployment. For upgrades from
+v0.23.x, read the
+[v0.24.0 release notes](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.0.md)
+and [release wrap](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_WRAP_0.24.0.md).
+The beginner installation remains pinned to `v0.24.0`; follow
+[[Quick Start|Quick-Start]] so its Compose file and image tag stay matched.
 
 ## What runs
 

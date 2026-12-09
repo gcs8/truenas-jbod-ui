@@ -632,7 +632,7 @@ class CIShardContractTests(unittest.TestCase):
         self.assertIn('"$RUNNER_TEMP/test-identities/candidate.json"', runs[discover])
         self.assertNotIn("if", gate["steps"][discover])
         # Discovery imports every test module, so the gate installs what the shards install.
-        self.assertIn("-r requirements.txt", runs[install])
+        self.assertIn("--require-hashes -r requirements.lock", runs[install])
         self.assertIn("-r requirements-dev.txt", runs[install])
         self.assertNotIn("unittest_test_counts", CI_WORKFLOW.read_text(encoding="utf-8"))
 
@@ -714,6 +714,20 @@ class CIShardContractTests(unittest.TestCase):
         combine = next(step for step in gate["steps"] if "coverage combine" in str(step.get("run") or ""))
         self.assertEqual(combine["if"], "matrix.python-version == '3.14'")
         self.assertIn("coverage xml -o coverage.xml", combine["run"])
+
+    def test_promtool_and_compileall_are_scoped_to_shard_one_per_python_version(self) -> None:
+        shard_job = self.workflow["jobs"]["python-unittest"]
+        steps_by_name = {step.get("name"): step for step in shard_job["steps"]}
+        for step_name in (
+            "Install pinned promtool",
+            "Validate starter Prometheus alert rules",
+            "Compile Python source",
+        ):
+            with self.subTest(step=step_name):
+                self.assertIn(step_name, steps_by_name)
+                self.assertEqual(steps_by_name[step_name].get("if"), "matrix.shard == '1'")
+        # test_prometheus_alert_rules depends on promtool being installed on its shard.
+        self.assertIn("test_prometheus_alert_rules", run_test_shard.SHARDS["1"])
 
 
 def _flatten(suite: unittest.TestSuite):

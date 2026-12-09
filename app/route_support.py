@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import http.client
 import json
 import logging
@@ -545,6 +546,29 @@ async def _load_storage_view_export_source(
         return filtered_runtime, {}
 
     smart_summary_cache: dict[str, dict[str, dict[str, Any]]] = {}
+    slot_semaphore = asyncio.Semaphore(8)
+
+    async def _fetch_view_slot_smart(
+        view_id: str,
+        slot_index: int,
+    ) -> tuple[str, dict[str, Any]]:
+        async with slot_semaphore:
+            try:
+                summary = await service.get_storage_view_slot_smart_summary(
+                    view_id,
+                    slot_index,
+                    selected_enclosure_id=enclosure_id,
+                    allow_stale_cache=True,
+                )
+            except TrueNASAPIError as exc:
+                if not is_local_failure_message(exc):
+                    log_failure(logger, "Snapshot export storage-view SMART read", exc)
+                return str(slot_index), {
+                    "available": False,
+                    "message": public_smart_failure_message(exc),
+                }
+            return str(slot_index), summary.model_dump(mode="json")
+
     for view in filtered_runtime.views:
         if preview is not None:
             occupied = [slot for slot in view.slots if slot_occupancy(slot) == "present"]
@@ -552,27 +576,18 @@ async def _load_storage_view_export_source(
             smart_summary_cache[view.id] = summaries
             preview.unread_smart_bays += len(occupied) - len(summaries)
             continue
-        slot_cache: dict[str, dict[str, Any]] = {}
-        for runtime_slot in view.slots:
-            if slot_occupancy(runtime_slot) != "present":
-                continue
-            try:
-                summary = await service.get_storage_view_slot_smart_summary(
-                    view.id,
-                    runtime_slot.slot_index,
-                    selected_enclosure_id=enclosure_id,
-                    allow_stale_cache=True,
-                )
-            except TrueNASAPIError as exc:
-                if not is_local_failure_message(exc):
-                    log_failure(logger, "Snapshot export storage-view SMART read", exc)
-                slot_cache[str(runtime_slot.slot_index)] = {
-                    "available": False,
-                    "message": public_smart_failure_message(exc),
-                }
-                continue
-            slot_cache[str(runtime_slot.slot_index)] = summary.model_dump(mode="json")
-        smart_summary_cache[view.id] = slot_cache
+        occupied_indices = [
+            runtime_slot.slot_index
+            for runtime_slot in view.slots
+            if slot_occupancy(runtime_slot) == "present"
+        ]
+        if not occupied_indices:
+            smart_summary_cache[view.id] = {}
+            continue
+        results = await asyncio.gather(
+            *(_fetch_view_slot_smart(view.id, slot_index) for slot_index in occupied_indices)
+        )
+        smart_summary_cache[view.id] = dict(results)
     return filtered_runtime, smart_summary_cache
 
 
@@ -636,25 +651,40 @@ async def _load_live_enclosure_export_sources(
             for slot_number, summary in smart_summary_cache.items()
         }
 
-    for selected_enclosure_id in selected_enclosure_ids:
-        if selected_enclosure_id in snapshots_by_enclosure:
-            continue
-        next_snapshot, next_smart_summary_cache = await _load_snapshot_export_source(
-            service=service,
-            payload=payload,
-            enclosure_id=selected_enclosure_id,
-            stage_prefix=stage_prefix,
-            settings=settings,
-            preview=preview,
+    remaining_enclosure_ids = [
+        selected_enclosure_id
+        for selected_enclosure_id in selected_enclosure_ids
+        if selected_enclosure_id not in snapshots_by_enclosure
+    ]
+    if remaining_enclosure_ids:
+        enclosure_semaphore = asyncio.Semaphore(4)
+
+        async def _load_one_enclosure(
+            selected_enclosure_id: str,
+        ) -> tuple[str, InventorySnapshot, dict[str, dict[str, Any]]]:
+            async with enclosure_semaphore:
+                next_snapshot, next_smart_summary_cache = await _load_snapshot_export_source(
+                    service=service,
+                    payload=payload,
+                    enclosure_id=selected_enclosure_id,
+                    stage_prefix=stage_prefix,
+                    settings=settings,
+                    preview=preview,
+                )
+                return selected_enclosure_id, next_snapshot, next_smart_summary_cache
+
+        loaded = await asyncio.gather(
+            *(_load_one_enclosure(selected_enclosure_id) for selected_enclosure_id in remaining_enclosure_ids)
         )
-        resolved_enclosure_id = next_snapshot.selected_enclosure_id or selected_enclosure_id
-        if not resolved_enclosure_id:
-            continue
-        snapshots_by_enclosure[resolved_enclosure_id] = next_snapshot
-        smart_summaries_by_enclosure[resolved_enclosure_id] = {
-            str(slot_number): summary
-            for slot_number, summary in next_smart_summary_cache.items()
-        }
+        for selected_enclosure_id, next_snapshot, next_smart_summary_cache in loaded:
+            resolved_enclosure_id = next_snapshot.selected_enclosure_id or selected_enclosure_id
+            if not resolved_enclosure_id:
+                continue
+            snapshots_by_enclosure[resolved_enclosure_id] = next_snapshot
+            smart_summaries_by_enclosure[resolved_enclosure_id] = {
+                str(slot_number): summary
+                for slot_number, summary in next_smart_summary_cache.items()
+            }
 
     add_perf_metadata(snapshot_export_live_enclosure_count=len(snapshots_by_enclosure))
     return snapshots_by_enclosure, smart_summaries_by_enclosure
@@ -1221,6 +1251,18 @@ def refresh_storage_problems(request: Request) -> list[str]:
         app_state.startup_problems = current
         app_state.storage_checked_at_monotonic = now
         return list(current)
+
+
+def storage_probe_is_fresh(request: Request) -> bool:
+    """True when ``runtime_warnings_for`` will not touch disk on this call."""
+    app_state = getattr(getattr(request, "app", None), "state", None)
+    if app_state is None:
+        return True
+    directories = getattr(app_state, "writable_directories", None)
+    if not directories:
+        return True
+    checked_at = getattr(app_state, "storage_checked_at_monotonic", None)
+    return isinstance(checked_at, (int, float)) and (time.monotonic() - checked_at) < STORAGE_REPROBE_SECONDS
 
 
 def runtime_warnings_for(request: Request) -> list[str]:

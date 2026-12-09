@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import platform
@@ -363,8 +364,9 @@ def install_metrics(app: FastAPI, *, service_name: str, version: str) -> None:
     if enabled:
         @app.get(metrics_mount_path, include_in_schema=False)
         async def prometheus_metrics_endpoint() -> Response:
+            content = await asyncio.to_thread(generate_latest)
             return Response(
-                content=generate_latest(),
+                content=content,
                 headers={"Content-Type": CONTENT_TYPE_LATEST},
             )
 
