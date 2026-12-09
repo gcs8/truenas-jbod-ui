@@ -10,7 +10,9 @@ from app.models.domain import InventorySnapshot, SasFabricLink, SasFabricNode, S
 def logical_id(value: object) -> str | None:
     if not isinstance(value, str):
         return None
-    value = value.lower().removeprefix("0x")
+    value = value.strip().lower().removeprefix("0x")
+    if value == "0" * 16:
+        return None
     return value if re.fullmatch(r"[0-9a-f]{16}", value) else None
 
 
