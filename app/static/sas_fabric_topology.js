@@ -237,9 +237,8 @@ function decimal(value) {
     return typeof value === "string" && /^[0-9]{1,9}$/.test(value) ? Number(value) : null;
   }
 
-function naturalCompare(left, right) {
-    return String(left ?? "").localeCompare(String(right ?? ""), undefined, { numeric: true, sensitivity: "base" });
-  }
+const NATURAL_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+function naturalCompare(left, right) { return NATURAL_COLLATOR.compare(String(left ?? ""), String(right ?? "")); }
 
 function plural(count, one, many = `${one}s`) {
     return `${count} ${count === 1 ? one : many}`;

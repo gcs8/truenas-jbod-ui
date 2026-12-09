@@ -13,7 +13,7 @@ from app.services.core_expander_counters import SYSFS_COUNTER_ATTRIBUTES
 
 MAX_TRANSPORT_BYTES = 2 * 1024 * 1024
 MAX_TRANSPORT_ROWS = 4096
-KINDS = {"sas_host", "scsi_host", "sas_expander", "sas_port", "sas_phy", "sas_device", "sas_end_device"}
+KINDS = frozenset({"sas_host", "scsi_host", "sas_expander", "sas_port", "sas_phy", "sas_device", "sas_end_device"})
 NAME_PATTERNS = {
     "sas_host": r"host[0-9]+",
     "scsi_host": r"host[0-9]+",
@@ -23,6 +23,15 @@ NAME_PATTERNS = {
     "sas_device": r"(?:expander|end_device)-[0-9]+(?::[0-9]+){1,2}",
     "sas_end_device": r"end_device-[0-9]+(?::[0-9]+){1,2}",
 }
+_COMPILED_NAME_PATTERNS = {kind: re.compile(pattern) for kind, pattern in NAME_PATTERNS.items()}
+_ADDRESS_RE = re.compile(r"(?:0x)?[0-9a-fA-F]{16}")
+_RATE_RE = re.compile(r"[0-9]{1,2}(?:\.[0-9]{1,3})? Gbit")
+_PATH_RE = re.compile(r"/[A-Za-z0-9_./:+-]+")
+_ATTR_KEY_RE = re.compile(r"[a-z_]{1,64}")
+_LINK_KEY_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}")
+_ROW_KEYS = frozenset({"kind", "name", "path", "attrs", "links"})
+_BAD_UNICODE_CATEGORIES = frozenset({"Cc", "Cf", "Cs"})
+_UNREAD_ATTR_VALUES = frozenset({"unknown", "invalid argument"})
 
 
 @dataclass(frozen=True)
@@ -42,10 +51,10 @@ class SasTransportRow:
     counters: dict[str, int | None] = field(default_factory=dict)
     not_read: tuple[str, ...] = ()
     minimum_rate_gbps: float | None = None
+    owner_path: str = field(init=False, repr=False, compare=False)
 
-    @property
-    def owner_path(self) -> str:
-        return self.path.rsplit("/", 1)[0]
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "owner_path", self.path.rsplit("/", 1)[0])
 
 
 @dataclass(frozen=True)
@@ -86,71 +95,79 @@ def transport_matches_selected_blocks(data: SasTransportData, blocks: list[str])
 
 
 def _integer(value: str | None, maximum: int) -> int | None:
-    if value is None or re.fullmatch(r"[0-9]{1,10}", value) is None:
+    if value is None or not value or len(value) > 10 or not (value.isascii() and value.isdigit()):
         return None
     number = int(value)
     return number if number <= maximum else None
 
 
 def _address(value: str | None) -> str | None:
-    if value is None or re.fullmatch(r"(?:0x)?[0-9a-fA-F]{16}", value) is None:
+    if value is None or _ADDRESS_RE.fullmatch(value) is None:
         return None
     value = value.lower().removeprefix("0x")
     return value if int(value, 16) else None
 
 
 def _rate(value: str | None) -> float | None:
-    if value is None or re.fullmatch(r"[0-9]{1,2}(?:\.[0-9]{1,3})? Gbit", value) is None:
+    if value is None or _RATE_RE.fullmatch(value) is None:
         return None
-    result = float(value.split()[0])
+    result = float(value[:-5])
     return result if 0 < result <= 100 else None
 
 
 def _path(value: Any) -> bool:
     return (
-        isinstance(value, str)
+        type(value) is str
         and len(value) <= 4096
         and value.startswith("/sys/devices/")
-        and re.fullmatch(r"/[A-Za-z0-9_./:+-]+", value) is not None
-        and all(part not in {"", ".", ".."} for part in value.split("/")[1:])
+        and _PATH_RE.fullmatch(value) is not None
+        and "//" not in value
+        and "/./" not in value
+        and "/../" not in value
+        and not value.endswith(("/", "/.", "/.."))
     )
 
 
+def _has_control_or_format_char(item: str) -> bool:
+    if item.isascii():
+        return not item.isprintable()
+    return any(unicodedata.category(c) in _BAD_UNICODE_CATEGORIES for c in item)
+
+
 def _row(value: Any) -> SasTransportRow:
-    if not isinstance(value, dict) or set(value) != {"kind", "name", "path", "attrs", "links"}:
+    if type(value) is not dict or len(value) != 5 or value.keys() != _ROW_KEYS:
         raise ValueError("row_shape")
-    kind, name, path = (value[key] for key in ("kind", "name", "path"))
-    if not isinstance(kind, str) or kind not in KINDS:
+    kind = value["kind"]
+    name = value["name"]
+    path = value["path"]
+    if type(kind) is not str or kind not in KINDS:
         raise ValueError("row_kind")
-    if not isinstance(name, str) or len(name) > 128 or re.fullmatch(NAME_PATTERNS[kind], name) is None:
+    if type(name) is not str or len(name) > 128 or _COMPILED_NAME_PATTERNS[kind].fullmatch(name) is None:
         raise ValueError("row_name")
     if not _path(path) or path.rsplit("/", 1)[-1] != name:
         raise ValueError("row_path")
     attrs, links = value["attrs"], value["links"]
-    if not isinstance(attrs, dict) or len(attrs) > 32 or not isinstance(links, dict) or len(links) > 2048:
+    if type(attrs) is not dict or len(attrs) > 32 or type(links) is not dict or len(links) > 2048:
         raise ValueError("row_fields")
-    if any(
-        not isinstance(key, str)
-        or re.fullmatch(r"[a-z_]{1,64}", key) is None
-        or (item is not None and (not isinstance(item, str) or len(item) > 512))
-        for key, item in attrs.items()
-    ):
-        raise ValueError("row_attributes")
     # A bad firmware string is one unread field, not a failed topology census.
     # Preserve structural/type refusal above and do not mutate the source row.
-    attrs = {
-        key: None if isinstance(item, str) and any(unicodedata.category(c) in {"Cc", "Cf", "Cs"} for c in item) else item
-        for key, item in attrs.items()
-    }
-    if any(
-        not isinstance(key, str) or re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}", key) is None or not _path(item)
-        for key, item in links.items()
-    ):
-        raise ValueError("row_links")
-    numbers = {
-        key: _integer(attrs.get(key), maximum)
-        for key, maximum in (("phy_identifier", 255), ("bay_identifier", 65535), ("num_phys", 256))
-    }
+    cleaned_attrs: dict[str, str | None] = {}
+    for key, item in attrs.items():
+        if type(key) is not str or _ATTR_KEY_RE.fullmatch(key) is None:
+            raise ValueError("row_attributes")
+        if item is not None:
+            if type(item) is not str or len(item) > 512:
+                raise ValueError("row_attributes")
+            cleaned_attrs[key] = None if _has_control_or_format_char(item) else item
+        else:
+            cleaned_attrs[key] = None
+    attrs = cleaned_attrs
+    for key, item in links.items():
+        if type(key) is not str or _LINK_KEY_RE.fullmatch(key) is None or not _path(item):
+            raise ValueError("row_links")
+    phy_id = _integer(attrs.get("phy_identifier"), 255)
+    bay_id = _integer(attrs.get("bay_identifier"), 65535)
+    num_phys = _integer(attrs.get("num_phys"), 256)
     counters = (
         {target: _integer(attrs.get(source), 0xFFFFFFFF) for source, target in SYSFS_COUNTER_ATTRIBUTES.items()}
         if kind == "sas_phy"
@@ -158,13 +175,20 @@ def _row(value: Any) -> SasTransportRow:
     )
     rate = _rate(attrs.get("negotiated_linkrate"))
     maximum = _rate(attrs.get("maximum_linkrate"))
-    not_read = [key for key, item in attrs.items() if item is None or item.lower() in {"unknown", "invalid argument"}]
-    not_read.extend(key for key, item in numbers.items() if key in attrs and item is None)
-    not_read.extend(key for key, item in counters.items() if item is None)
+    not_read = [key for key, item in attrs.items() if item is None or item.lower() in _UNREAD_ATTR_VALUES]
+    if phy_id is None and "phy_identifier" in attrs:
+        not_read.append("phy_identifier")
+    if bay_id is None and "bay_identifier" in attrs:
+        not_read.append("bay_identifier")
+    if num_phys is None and "num_phys" in attrs:
+        not_read.append("num_phys")
+    if counters:
+        not_read.extend(key for key, item in counters.items() if item is None)
     if kind == "sas_phy":
-        not_read.extend(
-            key for key, item in (("negotiated_linkrate", rate), ("maximum_linkrate", maximum)) if item is None
-        )
+        if rate is None:
+            not_read.append("negotiated_linkrate")
+        if maximum is None:
+            not_read.append("maximum_linkrate")
     return SasTransportRow(
         kind,
         name,
@@ -173,13 +197,13 @@ def _row(value: Any) -> SasTransportRow:
         links,
         _address(attrs.get("sas_address") or attrs.get("host_sas_address")),
         _address(attrs.get("enclosure_identifier")),
-        numbers["bay_identifier"],
-        numbers["phy_identifier"],
-        numbers["num_phys"],
+        bay_id,
+        phy_id,
+        num_phys,
         rate,
         maximum,
         counters,
-        tuple(sorted(set(not_read))),
+        tuple(sorted(set(not_read))) if not_read else (),
         _rate(attrs.get("minimum_linkrate")),
     )
 

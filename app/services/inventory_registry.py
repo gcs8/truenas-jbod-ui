@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from app.config import Settings, SystemConfig
@@ -149,6 +150,15 @@ class InventoryRegistry:
         )
 
     async def prewarm_all(self, *, warm_smart: bool = False) -> None:
-        for system in self.settings.systems:
-            service = self.get_service(system.id)
-            await service.prewarm_cache(warm_smart=warm_smart)
+        systems = self.settings.systems
+        # Limit concurrent startup reads across appliances.
+        semaphore = asyncio.Semaphore(4)
+
+        async def _warm_one(system_id: str) -> None:
+            async with semaphore:
+                await self.get_service(system_id).prewarm_cache(warm_smart=warm_smart)
+
+        results = await asyncio.gather(*(_warm_one(system.id) for system in systems), return_exceptions=True)
+        for system, result in zip(systems, results):
+            if isinstance(result, BaseException):
+                logger.warning("Startup inventory prewarm failed for system %s (%s).", system.id, type(result).__name__)
