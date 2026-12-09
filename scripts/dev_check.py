@@ -261,6 +261,7 @@ WINDOWS_EXCLUSIONS = (
             "tests.test_inventory",
             "tests.test_inventory_helpers",
             "tests.test_inventory_nested_slot_zero",
+            "tests.test_inventory_parser_attribution",
             "tests.test_inventory_projection_split",
             "tests.test_inventory_registry_routes",
             "tests.test_inventory_ses_split",
