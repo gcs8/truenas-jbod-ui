@@ -413,7 +413,7 @@ class _LedLeaseGenerationGate:
         key: tuple[str, str | None, int],
         generation: UUID,
     ) -> bool:
-        """Allow cache-bypass only for identified or off-only retry generations."""
+        """Allow cache-bypass only for active or off-only retry generations."""
 
         target = self._targets.get(key)
         if target is None:
@@ -421,13 +421,15 @@ class _LedLeaseGenerationGate:
         self._expire_issued(target, now=time.monotonic())
         generation_text = str(generation)
         return target["clear_retry"] == generation_text or (
-            target["current"] == generation_text and target["identified"]
+            target["current"] == generation_text
+            and (target["identified"] or target["in_flight"])
         )
 
     def _expire_issued(self, target: dict[str, Any], *, now: float) -> None:
         if (
             target["current"] is not None
             and not target["identified"]
+            and not target["in_flight"]
             and target["current_expires"] is not None
             and now >= target["current_expires"]
         ):
@@ -444,6 +446,7 @@ class _LedLeaseGenerationGate:
         if target["current"] == generation:
             target["current"] = None
             target["identified"] = False
+            target["in_flight"] = False
             target["current_expires"] = None
 
     def _make_room(self, caller: str, *, new_target: bool) -> None:
@@ -479,6 +482,7 @@ class _LedLeaseGenerationGate:
             "lock": asyncio.Lock(),
             "current": None,
             "identified": False,
+            "in_flight": False,
             "current_expires": None,
             "clear_retry": None,
             "retired": deque(),
@@ -544,10 +548,32 @@ class _LedLeaseGenerationGate:
                     target["caller"] = caller
                 target["current"] = generation_text
                 target["identified"] = False
+                target["in_flight"] = False
                 target["current_expires"] = now + self.ISSUED_TTL_SECONDS
                 return self._boot_epoch
         finally:
             self._release_target(target)
+
+    @staticmethod
+    def _clear_result_unconfirmed(result: Any) -> bool:
+        if not isinstance(result, dict):
+            return True
+        if (
+            result.get("confirmed") is False
+            or bool(result.get("partial"))
+            or result.get("identify_active") is True
+        ):
+            return True
+        readback_supported = result.get("readback_supported")
+        if readback_supported is True and result.get("identify_active") is not False:
+            return True
+        if (
+            readback_supported is not False
+            and "identify_active" in result
+            and result.get("identify_active") is not False
+        ):
+            return True
+        return False
 
     async def run(
         self,
@@ -558,6 +584,7 @@ class _LedLeaseGenerationGate:
         action: LedAction,
         operation: Any,
         caller: str = "",
+        require_cleanup_eligible: bool = False,
     ) -> Any:
         if generation is None:
             return await operation()
@@ -587,7 +614,21 @@ class _LedLeaseGenerationGate:
                             else "Another locate-light lease generation is active for this bay."
                         )
                         raise self._refusal(detail)
-                    result = await operation()
+                    previous_expires = target["current_expires"]
+                    target["in_flight"] = True
+                    target["current_expires"] = None
+                    try:
+                        result = await operation()
+                    except BaseException as exc:
+                        target["in_flight"] = False
+                        if getattr(exc, "not_dispatched", False) is True:
+                            target["current_expires"] = previous_expires
+                            self._expire_issued(target, now=time.monotonic())
+                        else:
+                            target["identified"] = True
+                            target["current_expires"] = None
+                        raise
+                    target["in_flight"] = False
                     target["identified"] = True
                     target["current_expires"] = None
                     return result
@@ -596,20 +637,26 @@ class _LedLeaseGenerationGate:
                         raise self._refusal(
                             "This clear does not match the active locate-light lease generation."
                         )
+                    if require_cleanup_eligible and not (
+                        target["clear_retry"] == generation_text
+                        or (target["current"] == generation_text and target["identified"])
+                    ):
+                        raise self._refusal(
+                            "Unknown locate-light enclosure or bay.",
+                            status_code=404,
+                        )
                     result = await operation()
-                    if isinstance(result, dict) and result.get("identify_active") is True:
-                        previous_retry = target["clear_retry"]
-                        if previous_retry is not None and previous_retry != generation_text:
-                            self._retire(target, previous_retry)
+                    previous_retry = target["clear_retry"]
+                    if previous_retry is not None and previous_retry != generation_text:
+                        self._retire(target, previous_retry)
+                    if self._clear_result_unconfirmed(result):
                         if target["current"] == generation_text:
                             target["current"] = None
                             target["identified"] = False
+                            target["in_flight"] = False
                             target["current_expires"] = None
                         target["clear_retry"] = generation_text
                     else:
-                        previous_retry = target["clear_retry"]
-                        if previous_retry is not None and previous_retry != generation_text:
-                            self._retire(target, previous_retry)
                         self._retire(target, generation_text)
                     return result
                 raise self._refusal(
@@ -1086,6 +1133,7 @@ def build_router() -> APIRouter:
                 "Issuing a locate-light lease requires a generation."
             )
         lease_key = (service.system.id, enclosure_id, slot)
+        cache_miss_clear = False
         if generation_bound:
             try:
                 target = require_canonical_led_target(service, slot, enclosure_id)
@@ -1102,6 +1150,7 @@ def build_router() -> APIRouter:
                     )
                 ):
                     raise
+                cache_miss_clear = True
             else:
                 if payload.action == LedAction.issue and target.led_backend in InventoryService.SUDO_LED_BACKENDS:
                     await require_appliance_writes(service, led=True)
@@ -1141,6 +1190,7 @@ def build_router() -> APIRouter:
                 action=payload.action,
                 operation=apply_led_action,
                 caller=caller,
+                require_cleanup_eligible=cache_miss_clear,
             )
         except BootstrapWritesUnavailable as exc:
             raise HTTPException(status_code=409, detail=str(exc),
@@ -1170,6 +1220,11 @@ def build_router() -> APIRouter:
             raise HTTPException(
                 status_code=400,
                 detail=_authorized_action_failure_detail(exc, operation="Locate light action"),
+                headers=(
+                    {"X-LED-Dispatch": "not-started"}
+                    if getattr(exc, "not_dispatched", False) is True
+                    else None
+                ),
             ) from exc
         service.schedule_led_snapshot_refresh(enclosure_id=enclosure_id)
         response = {

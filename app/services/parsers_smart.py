@@ -1394,6 +1394,86 @@ def parse_smartctl_text_enrichment(output: str) -> dict[str, Any]:
     sas_ports = _extract_smartctl_sas_ports_text(output)
     sata_phy_events = _extract_smartctl_sata_phy_text(output)
 
+    valid_first_phy: dict[str, str | None] | None = None
+    valid_active_phy: dict[str, str | None] | None = None
+    unheaded_first_phy: dict[str, str | None] | None = None
+    unheaded_active_phy: dict[str, str | None] | None = None
+    malformed_first_phy: dict[str, str | None] | None = None
+    malformed_active_phy: dict[str, str | None] | None = None
+    current_phy: dict[str, str | None] | None = None
+    current_phy_header = "unheaded"
+
+    def _is_active_phy_field(field: str, value: str | None) -> bool:
+        if field == "attached_sas_address":
+            return value not in {None, "0x0"}
+        if field == "attached_device_type":
+            return bool(value and value.lower() != "no device attached")
+        if field == "negotiated_link_rate":
+            return bool(value and any(unit in value.lower() for unit in ("gbps", "gb/s", "mbps", "mb/s")))
+        return False
+
+    def _is_inactive_phy_field(field: str, value: str | None) -> bool:
+        if field == "attached_sas_address":
+            return value == "0x0"
+        if field == "attached_device_type":
+            return bool(value and value.lower() == "no device attached")
+        if field == "negotiated_link_rate":
+            return bool(value and "phy disabled" in value.lower())
+        return False
+
+    def _is_active_sas_phy(phy: dict[str, str | None]) -> bool:
+        return any(
+            _is_active_phy_field(key, phy.get(key))
+            for key in ("attached_sas_address", "attached_device_type", "negotiated_link_rate")
+        )
+
+    def _has_inactive_sas_phy_marker(phy: dict[str, str | None]) -> bool:
+        return any(
+            _is_inactive_phy_field(key, phy.get(key))
+            for key in ("attached_sas_address", "attached_device_type", "negotiated_link_rate")
+        )
+
+    def _flush_phy(next_header: str = "unheaded") -> None:
+        nonlocal valid_first_phy, valid_active_phy
+        nonlocal unheaded_first_phy, unheaded_active_phy
+        nonlocal malformed_first_phy, malformed_active_phy
+        nonlocal current_phy, current_phy_header
+        if current_phy and any(
+            current_phy.get(key) is not None
+            for key in ("sas_address", "attached_sas_address", "negotiated_link_rate")
+        ):
+            is_active = _is_active_sas_phy(current_phy)
+            if current_phy_header == "valid":
+                if valid_first_phy is None:
+                    valid_first_phy = current_phy
+                if valid_active_phy is None and is_active:
+                    valid_active_phy = current_phy
+            elif current_phy_header == "unheaded":
+                if unheaded_first_phy is None:
+                    unheaded_first_phy = current_phy
+                if unheaded_active_phy is None and is_active:
+                    unheaded_active_phy = current_phy
+            else:
+                if malformed_first_phy is None:
+                    malformed_first_phy = current_phy
+                if malformed_active_phy is None and is_active:
+                    malformed_active_phy = current_phy
+        current_phy = None
+        current_phy_header = next_header
+
+    def _record_phy_field(field: str, value: str | None) -> None:
+        nonlocal current_phy
+        if current_phy is not None and (
+            field in current_phy
+            or field == "attached_device_type"
+            or (_has_inactive_sas_phy_marker(current_phy) and _is_active_phy_field(field, value))
+            or (_is_active_sas_phy(current_phy) and _is_inactive_phy_field(field, value))
+        ):
+            _flush_phy("unheaded")
+        if current_phy is None:
+            current_phy = {}
+        current_phy[field] = value
+
     for raw_line in output.splitlines():
         line = raw_line.strip()
         cache_toggle = next(
@@ -1431,12 +1511,21 @@ def parse_smartctl_text_enrichment(output: str) -> dict[str, Any]:
             transport_protocol = normalize_text(line.split(":", 1)[1])
         elif line.startswith("Logical Unit id:"):
             logical_unit_id = format_hex_identifier(line.split(":", 1)[1])
+        elif line == "Protocol Specific port log page for SAS SSP" or line.startswith(
+            "relative target port id ="
+        ):
+            _flush_phy("unheaded")
+        elif line.startswith("phy identifier ="):
+            match = re.fullmatch(r"phy identifier =\s*([0-9]{1,3})", line)
+            _flush_phy("valid" if match and int(match.group(1)) <= 255 else "malformed")
+        elif line.startswith("attached device type:"):
+            _record_phy_field("attached_device_type", normalize_text(line.split(":", 1)[1]))
         elif line.startswith("SAS address ="):
-            sas_address = format_hex_identifier(line.split("=", 1)[1])
+            _record_phy_field("sas_address", format_hex_identifier(line.split("=", 1)[1]))
         elif line.startswith("attached SAS address ="):
-            attached_sas_address = format_hex_identifier(line.split("=", 1)[1])
+            _record_phy_field("attached_sas_address", format_hex_identifier(line.split("=", 1)[1]))
         elif line.startswith("negotiated logical link rate:"):
-            negotiated_link_rate = normalize_text(line.split(":", 1)[1])
+            _record_phy_field("negotiated_link_rate", normalize_text(line.split(":", 1)[1]))
         elif line.startswith("TRIM Command:"):
             value = normalize_text(line.split(":", 1)[1])
             if value:
@@ -1445,6 +1534,21 @@ def parse_smartctl_text_enrichment(output: str) -> dict[str, Any]:
                     trim_supported = True
                 elif lowered.startswith("unavailable") or lowered.startswith("not supported"):
                     trim_supported = False
+
+    _flush_phy()
+    selected_phy = (
+        valid_active_phy
+        or unheaded_active_phy
+        or valid_first_phy
+        or unheaded_first_phy
+        or malformed_active_phy
+        or malformed_first_phy
+    )
+    if selected_phy is not None:
+        sas_address = selected_phy.get("sas_address")
+        attached_sas_address = selected_phy.get("attached_sas_address")
+        if selected_phy.get("negotiated_link_rate") is not None:
+            negotiated_link_rate = selected_phy.get("negotiated_link_rate")
 
     return {
         "available": any(
