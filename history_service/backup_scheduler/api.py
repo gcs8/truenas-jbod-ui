@@ -143,7 +143,10 @@ def build_app(scheduler: BackupScheduler) -> FastAPI:
 
     @app.post("/internal/backups/{artifact_id}/verify")
     async def verify(artifact_id: str) -> dict[str, Any]:
-        return await asyncio.to_thread(scheduler.verify, artifact_id)
+        try:
+            return await asyncio.to_thread(scheduler.verify, artifact_id)
+        except CatalogError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/internal/backups/{artifact_id}/preserve")
     async def preserve(artifact_id: str, request: Request) -> dict[str, Any]:

@@ -4,18 +4,19 @@ import asyncio
 import errno
 import json
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, Mock, call, patch
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import HTTPException, Request
 
 from app import main as app_main
 from app import routes as app_routes
-from app.config import Settings, SystemConfig, TrueNASConfig
+from app.config import Settings, SSHConfig, SystemConfig, TrueNASConfig
 from app.models.domain import (
     EnclosureOption,
     InventorySnapshot,
@@ -28,7 +29,8 @@ from app.models.domain import (
     SasFabricAliasRequest,
     SlotView,
 )
-from app.services.inventory import InventoryService
+from app.services.bootstrap_grants import BootstrapWritesUnavailable
+from app.services.inventory import InventoryService, LedSessionBusyError, LedTargetMovedError
 from app.services.mapping_store import (
     MappingDurabilityError,
     MappingImportDigestMismatch,
@@ -41,6 +43,7 @@ from app.services.mapping_store import (
 from app.services.profile_registry import ProfileRegistry
 from app.services.sas_fabric_alias_store import SasFabricAliasStorageUnwritable
 from app.services.slot_detail_store import SlotDetailStore
+from app.services.ssh_probe import SSHCommandResult
 from app.services.truenas_ws import LocalServiceError, TrueNASAPIError
 
 
@@ -857,6 +860,1135 @@ class MappingImportRouteTests(unittest.TestCase):
         self.assertEqual(relight.headers, {"X-LED-Dispatch": "not-started"})
         self.assertEqual(expired_clear, {"identify_active": False})
 
+    def test_led_partial_clear_preserves_off_only_retry_until_confirmed_off(self) -> None:
+        key = ("system-generation", "enc-generation", 2)
+        generation = UUID("11111111-1111-4111-8111-111111111111")
+        gate = app_routes._LedLeaseGenerationGate()
+
+        async def scenario() -> tuple[HTTPException, HTTPException]:
+            boot_epoch = await gate.issue(key=key, generation=generation)
+            await gate.run(
+                key=key,
+                generation=generation,
+                boot_epoch=boot_epoch,
+                action=LedAction.identify,
+                operation=AsyncMock(return_value={"identify_active": True}),
+            )
+            partial = await gate.run(
+                key=key,
+                generation=generation,
+                action=LedAction.clear,
+                operation=AsyncMock(
+                    return_value={
+                        "identify_active": None,
+                        "confirmed": False,
+                        "readback_supported": True,
+                        "partial": True,
+                    }
+                ),
+            )
+            self.assertIsNone(partial["identify_active"])
+            self.assertTrue(
+                gate.matches_active_generation(key, generation),
+                "unconfirmed CLEAR must keep cleanup-retry eligibility",
+            )
+            self.assertNotIn(str(generation), gate._targets[key]["retired"])
+
+            identify_after_partial = AsyncMock(return_value={"identify_active": True})
+            with self.assertRaises(HTTPException) as relight:
+                await gate.run(
+                    key=key,
+                    generation=generation,
+                    boot_epoch=boot_epoch,
+                    action=LedAction.identify,
+                    operation=identify_after_partial,
+                )
+            identify_after_partial.assert_not_awaited()
+
+            with self.assertRaises(HTTPException) as reissue:
+                await gate.issue(key=key, generation=generation)
+
+            await gate.run(
+                key=key,
+                generation=generation,
+                action=LedAction.clear,
+                operation=AsyncMock(
+                    return_value={
+                        "identify_active": False,
+                        "confirmed": True,
+                        "readback_supported": True,
+                    }
+                ),
+            )
+            self.assertFalse(gate.matches_active_generation(key, generation))
+            self.assertIn(str(generation), gate._targets[key]["retired"])
+            return relight.exception, reissue.exception
+
+        relight, reissue = asyncio.run(scenario())
+
+        self.assertEqual(relight.status_code, 409)
+        self.assertEqual(relight.headers, {"X-LED-Dispatch": "not-started"})
+        self.assertEqual(reissue.status_code, 409)
+        self.assertEqual(reissue.headers, {"X-LED-Dispatch": "not-started"})
+
+    def test_led_route_allows_cache_miss_clear_after_partial_clear_or_dispatched_identify_error(self) -> None:
+        for mode in ("partial_clear", "failed_identify"):
+            with self.subTest(mode=mode):
+                route: Any = next(
+                    item
+                    for item in app_routes.build_router().routes
+                    if getattr(item, "path", "") == "/api/slots/{slot}/led"
+                )
+                service = Mock()
+                service.system.id = "system-enclosureless"
+                service.system.truenas.platform = "linux"
+                service.peek_cached_snapshot.return_value = InventorySnapshot(
+                    selected_system_id="system-enclosureless",
+                    selected_enclosure_id=None,
+                    slots=[SlotView(slot=42, slot_label="42", row_index=0, column_index=0)],
+                    refresh_interval_seconds=30,
+                )
+                clear_attempts = {"count": 0}
+
+                def led_result(
+                    slot: int,
+                    action: LedAction,
+                    *,
+                    case: str = mode,
+                    **_kwargs: object,
+                ) -> dict[str, object]:
+                    if action == LedAction.identify:
+                        if case == "failed_identify":
+                            raise TrueNASAPIError("SSH LED action failed after dispatch.")
+                        return {
+                            "slot": slot,
+                            "requested_active": True,
+                            "identify_active": True,
+                            "confirmed": True,
+                            "readback_supported": True,
+                            "paths": [],
+                        }
+                    clear_attempts["count"] += 1
+                    if case == "partial_clear" and clear_attempts["count"] == 1:
+                        return {
+                            "slot": slot,
+                            "requested_active": False,
+                            "identify_active": None,
+                            "confirmed": False,
+                            "readback_supported": True,
+                            "partial": True,
+                            "paths": [],
+                        }
+                    return {
+                        "slot": slot,
+                        "requested_active": False,
+                        "identify_active": False,
+                        "confirmed": True,
+                        "readback_supported": True,
+                        "paths": [],
+                    }
+
+                service.set_slot_led = AsyncMock(side_effect=led_result)
+                service.schedule_led_snapshot_refresh = Mock()
+                registry = Mock()
+                registry.has_system.return_value = True
+                registry.get_service.return_value = service
+                request = Request({"type": "http", "client": ("peer-a", 1)})
+                generation = UUID("33333333-3333-4333-8333-333333333333")
+
+                async def scenario(case: str = mode) -> dict[str, object]:
+                    issued = await route.endpoint(
+                        slot=42,
+                        payload=LedRequest(action=LedAction.issue, lease_generation=generation),
+                        request=request,
+                        system_id="system-enclosureless",
+                        enclosure_id=None,
+                    )
+                    boot_epoch = UUID(json.loads(issued.body)["lease_boot_epoch"])
+                    if case == "failed_identify":
+                        with self.assertRaises(HTTPException) as failed:
+                            await route.endpoint(
+                                slot=42,
+                                payload=LedRequest(
+                                    action=LedAction.identify,
+                                    lease_generation=generation,
+                                    lease_boot_epoch=boot_epoch,
+                                ),
+                                request=request,
+                                system_id="system-enclosureless",
+                                enclosure_id=None,
+                            )
+                        self.assertEqual(failed.exception.status_code, 400)
+                        service.peek_cached_snapshot.return_value = None
+                        cleared = await route.endpoint(
+                            slot=42,
+                            payload=LedRequest(
+                                action=LedAction.clear,
+                                lease_generation=generation,
+                                lease_boot_epoch=boot_epoch,
+                            ),
+                            request=request,
+                            system_id="system-enclosureless",
+                            enclosure_id=None,
+                        )
+                        return json.loads(cleared.body)
+                    await route.endpoint(
+                        slot=42,
+                        payload=LedRequest(
+                            action=LedAction.identify,
+                            lease_generation=generation,
+                            lease_boot_epoch=boot_epoch,
+                        ),
+                        request=request,
+                        system_id="system-enclosureless",
+                        enclosure_id=None,
+                    )
+                    service.peek_cached_snapshot.return_value = None
+                    partial = await route.endpoint(
+                        slot=42,
+                        payload=LedRequest(
+                            action=LedAction.clear,
+                            lease_generation=generation,
+                            lease_boot_epoch=boot_epoch,
+                        ),
+                        request=request,
+                        system_id="system-enclosureless",
+                        enclosure_id=None,
+                    )
+                    self.assertIsNone(json.loads(partial.body)["identify_active"])
+                    cleared = await route.endpoint(
+                        slot=42,
+                        payload=LedRequest(
+                            action=LedAction.clear,
+                            lease_generation=generation,
+                            lease_boot_epoch=boot_epoch,
+                        ),
+                        request=request,
+                        system_id="system-enclosureless",
+                        enclosure_id=None,
+                    )
+                    return json.loads(cleared.body)
+
+                with (
+                    patch.object(app_routes, "get_inventory_registry", return_value=registry),
+                    patch.object(app_routes, "add_perf_metadata"),
+                ):
+                    cleared_body = asyncio.run(scenario())
+
+                self.assertFalse(cleared_body["identify_active"])
+                self.assertEqual(cleared_body["lease_generation"], str(generation))
+
+    def test_led_failed_identify_distinguishes_dispatched_from_not_dispatched(self) -> None:
+        key = ("system-generation", "enc-generation", 2)
+        generation = UUID("11111111-1111-4111-8111-111111111111")
+        other_generation = UUID("22222222-2222-4222-8222-222222222222")
+
+        dispatched_busy = LedSessionBusyError("SSH session busy after earlier path.")
+        dispatched_busy.not_dispatched = False
+        dispatched_errors: tuple[Exception, ...] = (
+            TrueNASAPIError("SSH LED action failed."),
+            dispatched_busy,
+            BootstrapWritesUnavailable("API attempt failed before SSH fallback.", not_dispatched=False),
+        )
+        for error in dispatched_errors:
+            with self.subTest(dispatched_error=type(error).__name__):
+                gate = app_routes._LedLeaseGenerationGate()
+
+                async def dispatched_scenario(exc: Exception = error) -> HTTPException:
+                    with patch.object(app_routes.time, "monotonic", return_value=10.0):
+                        boot_epoch = await gate.issue(key=key, generation=generation)
+                        with self.assertRaises(type(exc)):
+                            await gate.run(
+                                key=key,
+                                generation=generation,
+                                boot_epoch=boot_epoch,
+                                action=LedAction.identify,
+                                operation=AsyncMock(side_effect=exc),
+                            )
+                    target = gate._targets[key]
+                    self.assertTrue(target["identified"])
+                    self.assertIsNone(target["current_expires"])
+                    with patch.object(
+                        app_routes.time,
+                        "monotonic",
+                        return_value=10.0 + gate.ISSUED_TTL_SECONDS + 1,
+                    ):
+                        self.assertTrue(
+                            gate.matches_active_generation(key, generation),
+                            "dispatched IDENTIFY failure must stay clearable after TTL",
+                        )
+                        with self.assertRaises(HTTPException) as blocked:
+                            await gate.issue(key=key, generation=other_generation)
+                        await gate.run(
+                            key=key,
+                            generation=generation,
+                            action=LedAction.clear,
+                            operation=AsyncMock(return_value={"identify_active": False}),
+                        )
+                        self.assertFalse(gate.matches_active_generation(key, generation))
+                        await gate.issue(key=key, generation=other_generation)
+                    return blocked.exception
+
+                blocked = asyncio.run(dispatched_scenario())
+                self.assertEqual(blocked.status_code, 409)
+                self.assertEqual(blocked.headers, {"X-LED-Dispatch": "not-started"})
+
+        pre_dispatch_busy = LedSessionBusyError("No SSH session opened.")
+        pre_dispatch_busy.not_dispatched = True
+        not_dispatched_errors: tuple[Exception, ...] = (
+            pre_dispatch_busy,
+            BootstrapWritesUnavailable("Bootstrap writes unavailable.", not_dispatched=True),
+        )
+        for error in not_dispatched_errors:
+            with self.subTest(not_dispatched_error=type(error).__name__):
+                gate = app_routes._LedLeaseGenerationGate()
+
+                async def not_dispatched_scenario(exc: Exception = error) -> None:
+                    with patch.object(app_routes.time, "monotonic", return_value=10.0):
+                        boot_epoch = await gate.issue(key=key, generation=generation)
+                        with self.assertRaises(type(exc)):
+                            await gate.run(
+                                key=key,
+                                generation=generation,
+                                boot_epoch=boot_epoch,
+                                action=LedAction.identify,
+                                operation=AsyncMock(side_effect=exc),
+                            )
+                        target = gate._targets[key]
+                        self.assertFalse(target["identified"])
+                        self.assertIsNotNone(target["current_expires"])
+                        self.assertFalse(gate.matches_active_generation(key, generation))
+                    with patch.object(
+                        app_routes.time,
+                        "monotonic",
+                        return_value=10.0 + gate.ISSUED_TTL_SECONDS + 1,
+                    ):
+                        self.assertFalse(gate.matches_active_generation(key, generation))
+                        self.assertIsNone(gate._targets[key]["current"])
+                        self.assertIn(str(generation), gate._targets[key]["retired"])
+
+                asyncio.run(not_dispatched_scenario())
+
+    def test_led_in_flight_identify_does_not_expire_at_ttl_during_cache_miss_clear_probe(self) -> None:
+        key = ("system-inflight", "enc-inflight", 5)
+        generation = UUID("44444444-4444-4444-8444-444444444444")
+        next_generation = UUID("55555555-5555-4555-8555-555555555555")
+        gate = app_routes._LedLeaseGenerationGate()
+        clock = [10.0]
+
+        async def scenario() -> list[str]:
+            events: list[str] = []
+            identify_started = asyncio.Event()
+            release_identify = asyncio.Event()
+
+            async def slow_identify() -> dict[str, object]:
+                events.append("identify-start")
+                identify_started.set()
+                await release_identify.wait()
+                events.append("identify-end")
+                return {"identify_active": True, "confirmed": True, "readback_supported": True}
+
+            async def clear_op() -> dict[str, object]:
+                events.append("clear")
+                return {"identify_active": False, "confirmed": True, "readback_supported": True}
+
+            with patch.object(app_routes.time, "monotonic", side_effect=lambda: clock[0]):
+                boot_epoch = await gate.issue(key=key, generation=generation)
+                identify_task = asyncio.create_task(
+                    gate.run(
+                        key=key,
+                        generation=generation,
+                        boot_epoch=boot_epoch,
+                        action=LedAction.identify,
+                        operation=slow_identify,
+                    )
+                )
+                await identify_started.wait()
+                clock[0] = 10.0 + gate.ISSUED_TTL_SECONDS + 5.0
+
+                self.assertTrue(
+                    gate.matches_active_generation(key, generation),
+                    "in-flight IDENTIFY must stay active across TTL for cache-miss CLEAR",
+                )
+                target = gate._targets[key]
+                self.assertEqual(target["current"], str(generation))
+                self.assertTrue(target["in_flight"])
+                self.assertNotIn(str(generation), target["retired"])
+
+                clear_task = asyncio.create_task(
+                    gate.run(
+                        key=key,
+                        generation=generation,
+                        action=LedAction.clear,
+                        operation=clear_op,
+                    )
+                )
+                await asyncio.sleep(0)
+                self.assertFalse(clear_task.done())
+
+                release_identify.set()
+                await identify_task
+                await clear_task
+
+                self.assertFalse(gate.matches_active_generation(key, generation))
+                self.assertIn(str(generation), target["retired"])
+                await gate.issue(key=key, generation=next_generation)
+            return events
+
+        events = asyncio.run(scenario())
+        self.assertEqual(events, ["identify-start", "identify-end", "clear"])
+
+    def test_led_cancelled_supermicro_bmc_identify_cannot_write_on_after_clear(self) -> None:
+        route: Any = next(
+            item
+            for item in app_routes.build_router().routes
+            if getattr(item, "path", "") == "/api/slots/{slot}/led"
+        )
+        bmc_calls: list[tuple[int, int, bool]] = []
+        identify_entered = threading.Event()
+        release_identify = threading.Event()
+
+        class FakeBMCService:
+            def set_drive_identify(self, controller_id: int, physical_index: int, active: bool) -> None:
+                if active:
+                    identify_entered.set()
+                    assert release_identify.wait(timeout=5.0), "IDENTIFY worker barrier timed out"
+                bmc_calls.append((controller_id, physical_index, active))
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            settings = Settings()
+            system = SystemConfig(
+                id="system-bmc",
+                truenas=TrueNASConfig(platform="esxi"),
+            )
+            service = InventoryService(
+                settings,
+                system,
+                AsyncMock(),
+                AsyncMock(),
+                FakeBMCService(),  # type: ignore[arg-type]
+                MappingStore(str(Path(temp_dir) / "mappings.json")),
+                ProfileRegistry(settings),
+                SlotDetailStore(str(Path(temp_dir) / "slot-details.json")),
+            )
+            slot_view = SlotView(
+                slot=2,
+                slot_label="03",
+                row_index=0,
+                column_index=2,
+                enclosure_id="enc-bmc",
+                led_supported=True,
+                led_backend="supermicro_bmc",
+                raw_status={"bmc_controller_id": 0, "bmc_physical_index": 7},
+            )
+            snapshot = InventorySnapshot(
+                selected_system_id="system-bmc",
+                selected_enclosure_id="enc-bmc",
+                slots=[slot_view],
+                refresh_interval_seconds=30,
+            )
+            service._cache["enc-bmc"] = snapshot
+            service.get_snapshot = AsyncMock(return_value=snapshot)  # type: ignore[method-assign]
+            service.schedule_led_snapshot_refresh = Mock()  # type: ignore[method-assign]
+
+            registry = Mock()
+            registry.has_system.return_value = True
+            registry.get_service.return_value = service
+            request = Request({"type": "http", "client": ("peer-bmc", 1)})
+            generation = UUID("66666666-6666-4666-8666-666666666666")
+
+            async def scenario() -> dict[str, object]:
+                issued = await route.endpoint(
+                    slot=2,
+                    payload=LedRequest(action=LedAction.issue, lease_generation=generation),
+                    request=request,
+                    system_id="system-bmc",
+                    enclosure_id="enc-bmc",
+                )
+                boot_epoch = UUID(json.loads(issued.body)["lease_boot_epoch"])
+                identify_task = asyncio.create_task(
+                    route.endpoint(
+                        slot=2,
+                        payload=LedRequest(
+                            action=LedAction.identify,
+                            lease_generation=generation,
+                            lease_boot_epoch=boot_epoch,
+                        ),
+                        request=request,
+                        system_id="system-bmc",
+                        enclosure_id="enc-bmc",
+                    )
+                )
+                for _ in range(200):
+                    if identify_entered.is_set():
+                        break
+                    await asyncio.sleep(0.01)
+                self.assertTrue(identify_entered.is_set(), "BMC IDENTIFY thread never started")
+
+                identify_task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await identify_task
+
+                # Simulate cache miss right after cancelled IDENTIFY.
+                service._cache.clear()
+                clear_task = asyncio.create_task(
+                    route.endpoint(
+                        slot=2,
+                        payload=LedRequest(
+                            action=LedAction.clear,
+                            lease_generation=generation,
+                            lease_boot_epoch=boot_epoch,
+                        ),
+                        request=request,
+                        system_id="system-bmc",
+                        enclosure_id="enc-bmc",
+                    )
+                )
+                await asyncio.sleep(0.05)
+                self.assertFalse(
+                    clear_task.done(),
+                    "CLEAR must wait for the cancelled BMC IDENTIFY thread to finish",
+                )
+                self.assertEqual(bmc_calls, [])
+
+                release_identify.set()
+                cleared = await clear_task
+                return json.loads(cleared.body)
+
+            with (
+                patch.object(app_routes, "get_inventory_registry", return_value=registry),
+                patch.object(app_routes, "add_perf_metadata"),
+            ):
+                cleared_body = asyncio.run(scenario())
+
+        self.assertEqual(bmc_calls, [(0, 7, True), (0, 7, False)])
+        self.assertFalse(cleared_body["requested_active"])
+        self.assertFalse(cleared_body["readback_supported"])
+
+    def test_led_pre_dispatch_unsupported_bay_refusal_preserves_issue_ttl(self) -> None:
+        key = ("system-unsupported", "enc-unsupported", 3)
+        generation = UUID("77777777-7777-4777-8777-777777777777")
+        replacement = UUID("88888888-8888-4888-8888-888888888888")
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            settings = Settings()
+            system = SystemConfig(
+                id="system-unsupported",
+                truenas=TrueNASConfig(platform="scale"),
+            )
+            truenas_client = AsyncMock()
+            service = InventoryService(
+                settings,
+                system,
+                truenas_client,
+                AsyncMock(),
+                None,
+                MappingStore(str(Path(temp_dir) / "mappings.json")),
+                ProfileRegistry(settings),
+                SlotDetailStore(str(Path(temp_dir) / "slot-details.json")),
+            )
+            unsupported_slot = SlotView(
+                slot=3,
+                slot_label="04",
+                row_index=0,
+                column_index=3,
+                enclosure_id="enc-unsupported",
+                led_supported=False,
+                led_backend=None,
+                led_reason="Bay LED control is unsupported on this chassis.",
+            )
+            service._cache["enc-unsupported"] = InventorySnapshot(
+                selected_system_id="system-unsupported",
+                selected_enclosure_id="enc-unsupported",
+                slots=[unsupported_slot],
+                refresh_interval_seconds=30,
+            )
+
+            gate = app_routes._LedLeaseGenerationGate()
+
+            async def unsupported_scenario() -> None:
+                with patch.object(app_routes.time, "monotonic", return_value=10.0):
+                    boot_epoch = await gate.issue(key=key, generation=generation)
+                    with self.assertRaises(TrueNASAPIError) as refused:
+                        await gate.run(
+                            key=key,
+                            generation=generation,
+                            boot_epoch=boot_epoch,
+                            action=LedAction.identify,
+                            operation=lambda: service.set_slot_led(
+                                3,
+                                LedAction.identify,
+                                selected_enclosure_id="enc-unsupported",
+                                invalidate_snapshot=False,
+                            ),
+                        )
+                    self.assertTrue(refused.exception.not_dispatched)
+                    target = gate._targets[key]
+                    self.assertFalse(target["identified"])
+                    self.assertFalse(target["in_flight"])
+                    self.assertIsNotNone(target["current_expires"])
+                    self.assertFalse(gate.matches_active_generation(key, generation))
+                with patch.object(
+                    app_routes.time,
+                    "monotonic",
+                    return_value=10.0 + gate.ISSUED_TTL_SECONDS + 1.0,
+                ):
+                    await gate.issue(key=key, generation=replacement)
+                    self.assertIn(str(generation), gate._targets[key]["retired"])
+                    self.assertEqual(gate._targets[key]["current"], str(replacement))
+
+            asyncio.run(unsupported_scenario())
+
+            # API fallback to disabled SSH must stay dispatched (not_dispatched=False)
+            # because the TrueNAS API call ran before SSH validation failed.
+            api_slot = SlotView(
+                slot=4,
+                slot_label="05",
+                row_index=0,
+                column_index=4,
+                enclosure_id="enc-api",
+                led_supported=True,
+                led_backend="api",
+                ssh_ses_device="/dev/sg1",
+                ssh_ses_element_id=4,
+                ssh_ses_targets=[
+                    {
+                        "ses_device": "/dev/sg1",
+                        "ses_element_id": 4,
+                        "ses_slot_number": 4,
+                        "enclosure_id": "enc-api",
+                    }
+                ],
+            )
+            service._cache["enc-api"] = InventorySnapshot(
+                selected_system_id="system-unsupported",
+                selected_enclosure_id="enc-api",
+                slots=[api_slot],
+                refresh_interval_seconds=30,
+            )
+            truenas_client.set_slot_status = AsyncMock(side_effect=TrueNASAPIError("API failed"))
+            service.require_bootstrap_writes = Mock()  # type: ignore[method-assign]
+
+            async def api_fallback_scenario() -> None:
+                with self.assertRaises(TrueNASAPIError) as fallback_error:
+                    await service.set_slot_led(
+                        4,
+                        LedAction.identify,
+                        selected_enclosure_id="enc-api",
+                        invalidate_snapshot=False,
+                    )
+                truenas_client.set_slot_status.assert_awaited_once()
+                self.assertIn("SSH is off", str(fallback_error.exception))
+                self.assertFalse(fallback_error.exception.not_dispatched)
+
+            asyncio.run(api_fallback_scenario())
+
+    def test_led_cache_miss_clear_refuses_after_in_flight_identify_pre_dispatch_refusal(self) -> None:
+        sg_aes_moved = (
+            "  ExampleCo SgShelf 0001\n"
+            "  Primary enclosure logical identifier (hex): synthetic-shelf-b\n"
+            "Additional element status diagnostic page:\n"
+        )
+        scenarios = (
+            (
+                "moved_shelf",
+                lambda command: SSHCommandResult(command=command, ok=True, stdout=sg_aes_moved, exit_code=0),
+            ),
+            (
+                "failed_shelf_read",
+                lambda command: SSHCommandResult(
+                    command=command, ok=False, stderr="synthetic preflight failure", exit_code=1
+                ),
+            ),
+        )
+        for label, preflight_reply in scenarios:
+            with self.subTest(preflight=label):
+                route: Any = next(
+                    item
+                    for item in app_routes.build_router().routes
+                    if getattr(item, "path", "") == "/api/slots/{slot}/led"
+                )
+                sent_commands: list[str] = []
+                identify_entered = asyncio.Event()
+                release_identify = asyncio.Event()
+
+                async def run_ssh_command(command: str, _host: str | None = None) -> SSHCommandResult:
+                    sent_commands.append(command)
+                    if " -p aes " in command:
+                        identify_entered.set()
+                        await release_identify.wait()
+                        return preflight_reply(command)
+                    raise AssertionError(f"Unexpected locate command after preflight refusal: {command}")
+
+                with tempfile.TemporaryDirectory() as temp_dir:
+                    settings = Settings()
+                    system = SystemConfig(
+                        id="system-ses-race",
+                        truenas=TrueNASConfig(platform="scale"),
+                        ssh=SSHConfig(enabled=True, host="scale.example.test", username="jbodmap"),
+                    )
+                    service = InventoryService(
+                        settings,
+                        system,
+                        AsyncMock(),
+                        AsyncMock(),
+                        None,
+                        MappingStore(str(Path(temp_dir) / "mappings.json")),
+                        ProfileRegistry(settings),
+                        SlotDetailStore(str(Path(temp_dir) / "slot-details.json")),
+                    )
+                    slot_view = SlotView(
+                        slot=2,
+                        slot_label="03",
+                        row_index=0,
+                        column_index=2,
+                        enclosure_id="enc-ses",
+                        led_supported=True,
+                        led_backend="scale_sg_ses",
+                        ssh_ses_device="/dev/sg27",
+                        ssh_ses_element_id=0,
+                        ssh_ses_targets=[
+                            {
+                                "ses_device": "/dev/sg27",
+                                "ses_element_id": 0,
+                                "ses_slot_number": 0,
+                                "enclosure_id": "synthetic-shelf-a",
+                            }
+                        ],
+                    )
+                    service._cache["enc-ses"] = InventorySnapshot(
+                        selected_system_id="system-ses-race",
+                        selected_enclosure_id="enc-ses",
+                        slots=[slot_view],
+                        refresh_interval_seconds=30,
+                    )
+                    service.require_bootstrap_writes = Mock()  # type: ignore[method-assign]
+                    service._ssh_destination_authority_approved = Mock(return_value=True)  # type: ignore[method-assign]
+                    service._ssh_probe_for_host = Mock(return_value=None)  # type: ignore[method-assign]
+                    service._run_ssh_command = AsyncMock(side_effect=run_ssh_command)  # type: ignore[method-assign]
+                    service.schedule_led_snapshot_refresh = Mock()  # type: ignore[method-assign]
+
+                    registry = Mock()
+                    registry.has_system.return_value = True
+                    registry.get_service.return_value = service
+                    request = Request({"type": "http", "client": ("peer-ses", 1)})
+                    generation = uuid4()
+
+                    async def scenario() -> tuple[HTTPException, HTTPException]:
+                        issued = await route.endpoint(
+                            slot=2,
+                            payload=LedRequest(action=LedAction.issue, lease_generation=generation),
+                            request=request,
+                            system_id="system-ses-race",
+                            enclosure_id="enc-ses",
+                        )
+                        boot_epoch = UUID(json.loads(issued.body)["lease_boot_epoch"])
+                        identify_task = asyncio.create_task(
+                            route.endpoint(
+                                slot=2,
+                                payload=LedRequest(
+                                    action=LedAction.identify,
+                                    lease_generation=generation,
+                                    lease_boot_epoch=boot_epoch,
+                                ),
+                                request=request,
+                                system_id="system-ses-race",
+                                enclosure_id="enc-ses",
+                            )
+                        )
+                        await identify_entered.wait()
+
+                        # Simulate cache miss while IDENTIFY is still in flight.
+                        service._cache.clear()
+                        clear_task = asyncio.create_task(
+                            route.endpoint(
+                                slot=2,
+                                payload=LedRequest(
+                                    action=LedAction.clear,
+                                    lease_generation=generation,
+                                    lease_boot_epoch=boot_epoch,
+                                ),
+                                request=request,
+                                system_id="system-ses-race",
+                                enclosure_id="enc-ses",
+                            )
+                        )
+                        await asyncio.sleep(0)
+                        self.assertFalse(clear_task.done())
+
+                        release_identify.set()
+                        with self.assertRaises(HTTPException) as identify_refused:
+                            await identify_task
+                        with self.assertRaises(HTTPException) as clear_refused:
+                            await clear_task
+                        return identify_refused.exception, clear_refused.exception
+
+                    with (
+                        patch.object(app_routes, "get_inventory_registry", return_value=registry),
+                        patch.object(app_routes, "add_perf_metadata"),
+                    ):
+                        identify_exc, clear_exc = asyncio.run(scenario())
+
+                self.assertEqual(identify_exc.status_code, 400)
+                self.assertEqual(identify_exc.headers, {"X-LED-Dispatch": "not-started"})
+                self.assertEqual(clear_exc.status_code, 404)
+                self.assertEqual(clear_exc.headers, {"X-LED-Dispatch": "not-started"})
+                self.assertEqual(sent_commands, ["sudo -n /usr/bin/sg_ses -p aes /dev/sg27"])
+                self.assertFalse(any("--clear=ident" in cmd or "--set=ident" in cmd for cmd in sent_commands))
+
+    def test_led_ses_preflight_refusals_preserve_not_dispatched_and_allow_reissue_after_ttl(self) -> None:
+        sg_aes_moved = (
+            "  ExampleCo SgShelf 0001\n"
+            "  Primary enclosure logical identifier (hex): synthetic-shelf-b\n"
+            "Additional element status diagnostic page:\n"
+        )
+        cases = (
+            (
+                "moved_shelf",
+                LedTargetMovedError,
+                lambda command: SSHCommandResult(command=command, ok=True, stdout=sg_aes_moved, exit_code=0),
+            ),
+            (
+                "failed_shelf_read",
+                TrueNASAPIError,
+                lambda command: SSHCommandResult(
+                    command=command, ok=False, stderr="synthetic read failure", exit_code=1
+                ),
+            ),
+        )
+        for label, expected_exc, preflight_reply in cases:
+            with self.subTest(preflight=label), tempfile.TemporaryDirectory() as temp_dir:
+                key = ("system-ses-ttl", "enc-ses-ttl", 2)
+                generation = uuid4()
+                replacement = uuid4()
+                settings = Settings()
+                system = SystemConfig(
+                    id="system-ses-ttl",
+                    truenas=TrueNASConfig(platform="scale"),
+                    ssh=SSHConfig(enabled=True, host="scale.example.test", username="jbodmap"),
+                )
+                service = InventoryService(
+                    settings,
+                    system,
+                    AsyncMock(),
+                    AsyncMock(),
+                    None,
+                    MappingStore(str(Path(temp_dir) / "mappings.json")),
+                    ProfileRegistry(settings),
+                    SlotDetailStore(str(Path(temp_dir) / "slot-details.json")),
+                )
+                slot_view = SlotView(
+                    slot=2,
+                    slot_label="03",
+                    row_index=0,
+                    column_index=2,
+                    enclosure_id="enc-ses-ttl",
+                    led_supported=True,
+                    led_backend="scale_sg_ses",
+                    ssh_ses_device="/dev/sg27",
+                    ssh_ses_element_id=0,
+                    ssh_ses_targets=[
+                        {
+                            "ses_device": "/dev/sg27",
+                            "ses_element_id": 0,
+                            "ses_slot_number": 0,
+                            "enclosure_id": "synthetic-shelf-a",
+                        }
+                    ],
+                )
+                service._cache["enc-ses-ttl"] = InventorySnapshot(
+                    selected_system_id="system-ses-ttl",
+                    selected_enclosure_id="enc-ses-ttl",
+                    slots=[slot_view],
+                    refresh_interval_seconds=30,
+                )
+                service.require_bootstrap_writes = Mock()  # type: ignore[method-assign]
+                service._ssh_destination_authority_approved = Mock(return_value=True)  # type: ignore[method-assign]
+                service._ssh_probe_for_host = Mock(return_value=None)  # type: ignore[method-assign]
+                service._run_ssh_command = AsyncMock(  # type: ignore[method-assign]
+                    side_effect=lambda command, _host=None: preflight_reply(command)
+                )
+                service.schedule_led_snapshot_refresh = Mock()  # type: ignore[method-assign]
+                gate = app_routes._LedLeaseGenerationGate()
+
+                async def ttl_scenario() -> None:
+                    with patch.object(app_routes.time, "monotonic", return_value=20.0):
+                        boot_epoch = await gate.issue(key=key, generation=generation)
+                        with self.assertRaises(expected_exc) as refused:
+                            await gate.run(
+                                key=key,
+                                generation=generation,
+                                boot_epoch=boot_epoch,
+                                action=LedAction.identify,
+                                operation=lambda: service.set_slot_led(
+                                    2,
+                                    LedAction.identify,
+                                    selected_enclosure_id="enc-ses-ttl",
+                                    invalidate_snapshot=False,
+                                ),
+                            )
+                        self.assertTrue(refused.exception.not_dispatched)
+                        target = gate._targets[key]
+                        self.assertFalse(target["identified"])
+                        self.assertIsNotNone(target["current_expires"])
+                        self.assertFalse(gate.matches_active_generation(key, generation))
+                    with patch.object(
+                        app_routes.time,
+                        "monotonic",
+                        return_value=20.0 + gate.ISSUED_TTL_SECONDS + 1.0,
+                    ):
+                        await gate.issue(key=key, generation=replacement)
+                        self.assertIn(str(generation), gate._targets[key]["retired"])
+                        self.assertEqual(gate._targets[key]["current"], str(replacement))
+
+                asyncio.run(ttl_scenario())
+
+    def test_led_400_refusal_forwards_not_started_header_only_when_not_dispatched(self) -> None:
+        route: Any = next(
+            item
+            for item in app_routes.build_router().routes
+            if getattr(item, "path", "") == "/api/slots/{slot}/led"
+        )
+        for not_dispatched in (True, False):
+            with self.subTest(not_dispatched=not_dispatched):
+                error = TrueNASAPIError("Locate light failed.")
+                error.not_dispatched = not_dispatched
+                service = Mock()
+                service.system = Mock(id="system-400", truenas=Mock(platform="scale"))
+                service.set_slot_led = AsyncMock(side_effect=error)
+                service.schedule_led_snapshot_refresh = Mock()
+                registry = Mock()
+                registry.has_system.return_value = True
+                registry.get_service.return_value = service
+
+                with (
+                    patch.object(app_routes, "get_inventory_registry", return_value=registry),
+                    patch.object(app_routes, "add_perf_metadata"),
+                    self.assertRaises(HTTPException) as raised,
+                ):
+                    asyncio.run(
+                        route.endpoint(
+                            slot=5,
+                            payload=LedRequest(action=LedAction.identify),
+                            request=Request({"type": "http"}),
+                            system_id="system-400",
+                            enclosure_id="enc-400",
+                        )
+                    )
+                self.assertEqual(raised.exception.status_code, 400)
+                if not_dispatched:
+                    self.assertEqual(raised.exception.headers, {"X-LED-Dispatch": "not-started"})
+                else:
+                    self.assertNotIn("X-LED-Dispatch", raised.exception.headers or {})
+
+    def test_led_failed_preflight_then_busy_second_host_preserves_not_dispatched_and_refuses_clear(self) -> None:
+        from app.services.inventory import LedSessionBusyError
+
+        gate = app_routes._LedLeaseGenerationGate()
+        with patch.object(app_routes, "_LedLeaseGenerationGate", return_value=gate):
+            route: Any = next(
+                item
+                for item in app_routes.build_router().routes
+                if getattr(item, "path", "") == "/api/slots/{slot}/led"
+            )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            key = ("system-ses-busy", "enc-ses-busy", 2)
+            generation = uuid4()
+            settings = Settings()
+            system = SystemConfig(
+                id="system-ses-busy",
+                truenas=TrueNASConfig(platform="scale"),
+                ssh=SSHConfig(
+                    enabled=True,
+                    host="scale-a.example.test",
+                    extra_hosts=["scale-b.example.test"],
+                    username="jbodmap",
+                ),
+            )
+            service = InventoryService(
+                settings,
+                system,
+                AsyncMock(),
+                AsyncMock(),
+                None,
+                MappingStore(str(Path(temp_dir) / "mappings.json")),
+                ProfileRegistry(settings),
+                SlotDetailStore(str(Path(temp_dir) / "slot-details.json")),
+            )
+            slot_view = SlotView(
+                slot=2,
+                slot_label="03",
+                row_index=0,
+                column_index=2,
+                enclosure_id="enc-ses-busy",
+                led_supported=True,
+                led_backend="scale_sg_ses",
+                ssh_ses_device="/dev/sg27",
+                ssh_ses_element_id=0,
+                ssh_ses_targets=[
+                    {
+                        "ses_device": "/dev/sg27",
+                        "ses_element_id": 0,
+                        "ses_slot_number": 0,
+                        "enclosure_id": "synthetic-shelf-a",
+                        "ssh_host": "scale-a.example.test",
+                    },
+                    {
+                        "ses_device": "/dev/sg28",
+                        "ses_element_id": 0,
+                        "ses_slot_number": 0,
+                        "enclosure_id": "synthetic-shelf-a",
+                        "ssh_host": "scale-b.example.test",
+                    },
+                ],
+            )
+            service._cache["enc-ses-busy"] = InventorySnapshot(
+                selected_system_id="system-ses-busy",
+                selected_enclosure_id="enc-ses-busy",
+                slots=[slot_view],
+                refresh_interval_seconds=30,
+            )
+            service.require_bootstrap_writes = Mock()  # type: ignore[method-assign]
+            service._ssh_destination_authority_approved = Mock(return_value=True)  # type: ignore[method-assign]
+            service._ssh_probe_for_host = Mock(return_value=None)  # type: ignore[method-assign]
+            service.schedule_led_snapshot_refresh = Mock()  # type: ignore[method-assign]
+            commands_seen: list[tuple[str | None, list[str]]] = []
+
+            async def fake_sequence(host, preflight_commands, *, then=None):
+                commands_seen.append((host, list(preflight_commands)))
+                if host == "scale-a.example.test":
+                    err = TrueNASAPIError("synthetic shelf read failed")
+                    err.not_dispatched = True
+                    raise err
+                busy = LedSessionBusyError("SSH admission busy.")
+                busy.not_dispatched = True
+                raise busy
+
+            service._run_led_ssh_sequence = AsyncMock(side_effect=fake_sequence)  # type: ignore[method-assign]
+            registry = Mock()
+            registry.has_system.return_value = True
+            registry.get_service.return_value = service
+
+            async def scenario() -> None:
+                boot_epoch = await gate.issue(key=key, generation=generation)
+                with (
+                    patch.object(app_routes, "get_inventory_registry", return_value=registry),
+                    patch.object(app_routes, "add_perf_metadata"),
+                ):
+                    with self.assertRaises(HTTPException) as identify_err:
+                        await route.endpoint(
+                            slot=2,
+                            payload=LedRequest(
+                                action=LedAction.identify,
+                                lease_generation=generation,
+                                lease_boot_epoch=boot_epoch,
+                            ),
+                            request=Request({"type": "http"}),
+                            system_id="system-ses-busy",
+                            enclosure_id="enc-ses-busy",
+                        )
+                    self.assertEqual(identify_err.exception.status_code, 503)
+                    self.assertEqual((identify_err.exception.headers or {}).get("X-LED-Dispatch"), "not-started")
+                    target = gate._targets[key]
+                    self.assertFalse(target["identified"])
+                    self.assertIsNotNone(target["current_expires"])
+
+                    # Evict snapshot cache: cache-miss CLEAR must be refused and send no commands.
+                    service._cache.clear()
+                    with self.assertRaises(HTTPException) as clear_err:
+                        await route.endpoint(
+                            slot=2,
+                            payload=LedRequest(
+                                action=LedAction.clear,
+                                lease_generation=generation,
+                                lease_boot_epoch=boot_epoch,
+                            ),
+                            request=Request({"type": "http"}),
+                            system_id="system-ses-busy",
+                            enclosure_id="enc-ses-busy",
+                        )
+                    self.assertEqual(clear_err.exception.status_code, 404)
+                    self.assertEqual(clear_err.exception.headers, {"X-LED-Dispatch": "not-started"})
+                    self.assertEqual(len(commands_seen), 2)
+
+            asyncio.run(scenario())
+
+    def test_led_clear_without_readback_retires_and_does_not_exhaust_64_bay_cap(self) -> None:
+        gate = app_routes._LedLeaseGenerationGate()
+        no_readback_clear = {
+            "identify_active": None,
+            "confirmed": None,
+            "readback_supported": False,
+            "paths": [],
+        }
+
+        async def capacity_scenario() -> None:
+            for slot in range(gate.MAX_TARGETS_PER_CALLER + 6):
+                key = ("system-noreadback", "enc-noreadback", slot)
+                generation = uuid4()
+                boot_epoch = await gate.issue(key=key, generation=generation, caller="peer-a")
+                await gate.run(
+                    key=key,
+                    generation=generation,
+                    boot_epoch=boot_epoch,
+                    action=LedAction.identify,
+                    operation=AsyncMock(return_value={
+                        "identify_active": None,
+                        "confirmed": None,
+                        "readback_supported": False,
+                        "paths": [],
+                    }),
+                    caller="peer-a",
+                )
+                await gate.run(
+                    key=key,
+                    generation=generation,
+                    action=LedAction.clear,
+                    operation=AsyncMock(return_value=dict(no_readback_clear)),
+                    caller="peer-a",
+                )
+                self.assertFalse(gate.matches_active_generation(key, generation))
+                self.assertIsNone(gate._targets[key]["clear_retry"])
+
+        asyncio.run(capacity_scenario())
+
+        unconfirmed_results: tuple[tuple[str, Any], ...] = (
+            ("non_dict_none", None),
+            ("non_dict_str", "ok"),
+            ("partial_true", {"identify_active": None, "confirmed": None, "readback_supported": False, "partial": True}),
+            ("confirmed_false", {"identify_active": False, "confirmed": False, "readback_supported": False}),
+            ("identify_active_true", {"identify_active": True, "confirmed": None, "readback_supported": False}),
+            ("readback_true_none", {"identify_active": None, "confirmed": None, "readback_supported": True}),
+            ("readback_true_missing", {"readback_supported": True}),
+            ("readback_omitted_none", {"identify_active": None}),
+        )
+        for label, clear_payload in unconfirmed_results:
+            with self.subTest(unconfirmed=label):
+                retry_gate = app_routes._LedLeaseGenerationGate()
+                key = ("system-unconfirmed", "enc-unconfirmed", 1)
+                generation = uuid4()
+
+                async def unconfirmed_scenario(payload: Any = clear_payload) -> None:
+                    boot_epoch = await retry_gate.issue(key=key, generation=generation)
+                    await retry_gate.run(
+                        key=key,
+                        generation=generation,
+                        boot_epoch=boot_epoch,
+                        action=LedAction.identify,
+                        operation=AsyncMock(return_value={"identify_active": True}),
+                    )
+                    await retry_gate.run(
+                        key=key,
+                        generation=generation,
+                        action=LedAction.clear,
+                        operation=AsyncMock(return_value=payload),
+                    )
+                    self.assertTrue(retry_gate.matches_active_generation(key, generation))
+                    self.assertEqual(retry_gate._targets[key]["clear_retry"], str(generation))
+                    self.assertNotIn(str(generation), retry_gate._targets[key]["retired"])
+
+                asyncio.run(unconfirmed_scenario())
+
     def test_led_identify_and_clear_refuse_unknown_or_ambiguous_targets(self) -> None:
         for action in (LedAction.identify, LedAction.clear):
             for slots, status in (
@@ -972,11 +2104,21 @@ class MappingImportRouteTests(unittest.TestCase):
             self.assertEqual(full.exception.headers, {"X-LED-Dispatch": "not-started"})
             self.assertNotIn(second, gate._targets)
             await gate.issue(key=second, generation=generation, caller="peer-b")
-            await gate.run(key=first, generation=generation, action=LedAction.clear, operation=AsyncMock())
+            await gate.run(
+                key=first,
+                generation=generation,
+                action=LedAction.clear,
+                operation=AsyncMock(return_value={}),
+            )
             await gate.issue(key=("system", "shelf", 3), generation=generation, caller="peer-a")
             self.assertNotIn(first, gate._targets)
             # An idle entry owned by another peer cannot shelter another grant.
-            await gate.run(key=second, generation=generation, action=LedAction.clear, operation=AsyncMock())
+            await gate.run(
+                key=second,
+                generation=generation,
+                action=LedAction.clear,
+                operation=AsyncMock(return_value={}),
+            )
             with self.assertRaises(HTTPException) as transfer:
                 await gate.issue(key=second, generation=UUID(int=2), caller="peer-a")
             self.assertEqual(transfer.exception.status_code, 503)

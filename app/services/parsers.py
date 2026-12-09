@@ -137,17 +137,23 @@ from app.services.profile_registry import (
 
 
 DEVICE_REGEX = re.compile(
-    r"(?P<device>(?:/dev/)?(?:(?:da|ada|sd|nvd)\d+|nvme\d+(?:n\d+)?|multipath/disk[0-9A-Za-z-]+)(?:p\d+)?)",
+    r"(?P<device>"
+    r"(?:/dev/)?(?:(?:da|ada|sd|nvd)\d+|nvme\d+(?:n\d+)?|multipath/disk[0-9A-Za-z-]+)(?:p\d+)?"
+    r"|(?<![A-Za-z0-9_./:-])(?:/dev/(?-i:(?!sd(?:card|ram)(?![A-Za-z]))sd[a-z]+\d*)|(?-i:(?!sd(?:card|ram)(?![A-Za-z]))sd[a-z]{1,3}\d*))(?![A-Za-z0-9_/-]|[:.][A-Za-z0-9])"
+    r")",
     re.IGNORECASE,
 )
 # Same token set as DEVICE_REGEX, but the device may not start inside a longer
-# name. Used only for identity normalization: without the guard the FreeBSD
-# `da<N>` alternative matches the tail of the Linux partition name `sda1` and
-# turns it into the bogus disk key `da1`. Free-text scanners keep
-# the unanchored DEVICE_REGEX.
+# name and allows 4+-letter Linux `sd[a-z]+` disk names (e.g. `sdaaaa`). Used
+# for identity normalization, structured device fields, and whole zpool leaves:
+# without the leading guard the FreeBSD `da<N>` alternative matches inside
+# `sda1` and turns it into `da1`. Free-text scanners keep DEVICE_REGEX.
 DEVICE_NAME_REGEX = re.compile(
     r"(?<![A-Za-z0-9])"
-    r"(?P<device>(?:/dev/)?(?:(?:da|ada|sd|nvd)\d+|nvme\d+(?:n\d+)?|multipath/disk[0-9A-Za-z-]+)(?:p\d+)?)",
+    r"(?P<device>"
+    r"(?:/dev/)?(?:(?:da|ada|sd|nvd)\d+|nvme\d+(?:n\d+)?|multipath/disk[0-9A-Za-z-]+)(?:p\d+)?"
+    r"|(?<![A-Za-z0-9_./:-])(?:/dev/)?(?-i:(?!sd(?:card|ram)(?![A-Za-z]))sd[a-z]+\d*)(?![A-Za-z0-9_/-]|[:.][A-Za-z0-9])"
+    r")",
     re.IGNORECASE,
 )
 GPTID_REGEX = re.compile(r"(?P<gptid>(?:/dev/)?gptid/[A-Za-z0-9\-_.]+)", re.IGNORECASE)
@@ -156,6 +162,12 @@ GPTID_REGEX = re.compile(r"(?P<gptid>(?:/dev/)?gptid/[A-Za-z0-9\-_.]+)", re.IGNO
 # device out of it attributes another disk's label to that bay (#1059).
 GEOM_LABEL_NAMESPACES = (
     "gptid/", "gpt/", "diskid/", "label/", "ufsid/", "ufs/", "msdosfs/", "ntfs/", "ext2fs/", "iso9660/",
+)
+# Linux persistent device path namespaces (`disk/by-id/...`, `mapper/...`, etc.).
+# Substrings inside a persistent path (for example `.sda.` in a SCSI by-id
+# symlink) must never be extracted as a bare Linux device node.
+PERSISTENT_DEVICE_NAMESPACES = (
+    "disk/", "mapper/", "md/", "zvol/",
 )
 GUID_REGEX = re.compile(r"^[0-9]{16,}$")
 SLOT_REGEX = re.compile(r"(?:slot|bay|element)\D{0,4}(?P<slot>\d{1,3})", re.IGNORECASE)
@@ -422,12 +434,14 @@ class CamcontrolInfo:
 def normalize_device_name(value: str | None) -> str | None:
     if not value:
         return None
-    if is_geom_label_path(value):
+    if is_geom_label_path(value) or is_persistent_device_path(value):
         return value.strip().removeprefix("/dev/")
     match = DEVICE_NAME_REGEX.search(value)
     if not match:
         return value.strip().removeprefix("/dev/")
     normalized = match.group("device").removeprefix("/dev/")
+    if len(normalized) > 2 and normalized[:2].lower() == "sd" and normalized[2].isalpha():
+        return normalized
     return re.sub(r"(p\d+)$", "", normalized, flags=re.IGNORECASE)
 
 
@@ -436,6 +450,13 @@ def is_geom_label_path(value: str | None) -> bool:
     if not value:
         return False
     return value.strip().removeprefix("/dev/").lower().startswith(GEOM_LABEL_NAMESPACES)
+
+
+def is_persistent_device_path(value: str | None) -> bool:
+    """Whether a value names a persistent path (`disk/by-id/...`, `mapper/...`), not a bare node."""
+    if not value:
+        return False
+    return value.strip().removeprefix("/dev/").lower().startswith(PERSISTENT_DEVICE_NAMESPACES)
 
 
 def normalize_gptid(value: str | None) -> str | None:
@@ -3312,8 +3333,22 @@ def extract_enclosure_slot_candidates(
             device_hint = None
             for key in ("dev", "device", "original", "value_raw", "value"):
                 value = candidate.get(key)
-                if isinstance(value, str) and DEVICE_REGEX.search(value):
-                    device_hint = normalize_device_name(value)
+                if not isinstance(value, str):
+                    continue
+                stripped = value.strip()
+                if (
+                    stripped
+                    and not any(ch.isspace() for ch in stripped)
+                    and (is_geom_label_path(stripped) or is_persistent_device_path(stripped))
+                ):
+                    device_hint = normalize_device_name(stripped)
+                    break
+                if key in ("dev", "device") and DEVICE_NAME_REGEX.fullmatch(stripped):
+                    device_hint = normalize_device_name(stripped)
+                    break
+                matched = DEVICE_REGEX.search(value)
+                if matched:
+                    device_hint = normalize_device_name(matched.group(0))
                     break
 
             scored[slot] = (
@@ -3388,7 +3423,7 @@ def parse_zpool_status(output: str) -> dict[str, ZpoolMember]:
     }
 
     for raw_line in output.splitlines():
-        line = raw_line.rstrip()
+        line = raw_line.rstrip().expandtabs(8)
         stripped = line.strip()
 
         if stripped.startswith("pool:"):
@@ -3432,7 +3467,13 @@ def parse_zpool_status(output: str) -> dict[str, ZpoolMember]:
         if kind == "pool" or current_pool is None:
             continue
 
-        is_leaf = bool(DEVICE_REGEX.search(name) or GPTID_REGEX.search(name) or name.startswith("/dev/") or GUID_REGEX.match(name))
+        is_leaf = bool(
+            DEVICE_REGEX.search(name)
+            or DEVICE_NAME_REGEX.fullmatch(name.removesuffix("/old"))
+            or GPTID_REGEX.search(name)
+            or name.startswith("/dev/")
+            or GUID_REGEX.match(name)
+        )
         if not is_leaf:
             continue
 

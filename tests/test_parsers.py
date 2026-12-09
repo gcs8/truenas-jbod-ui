@@ -123,6 +123,72 @@ Slot13          -       -                         -                    Not Insta
         self.assertEqual(normalize_device_name("(pass0,da0)"), "da0")
         self.assertEqual(normalize_device_name("gptid/abc"), "gptid/abc")
 
+    def test_device_regex_and_normalize_handle_linux_sd_letters_without_false_positives(self) -> None:
+        for raw, expected in (
+            ("sda", "sda"), ("sdd", "sdd"), ("sdz", "sdz"), ("sdaa", "sdaa"), ("sdaz", "sdaz"),
+            ("/dev/sda", "sda"), ("/dev/sdaa", "sdaa"), ("sda1", "sda1"), ("/dev/sda1", "sda1"),
+            ("sda12", "sda12"), ("sdp1", "sdp1"), ("sdap1", "sdap1"), ("/dev/sdaa2", "sdaa2"),
+            ("da0", "da0"), ("da0p2", "da0"), ("ada0p2", "ada0"), ("ada3p1", "ada3"), ("nvd0", "nvd0"),
+            ("nvme0n1p1", "nvme0n1"), ("/dev/multipath/disk12p2", "multipath/disk12"), ("sd0", "sd0"),
+            ("/dev/sdaaaa", "sdaaaa"), ("/dev/sdaaaa1", "sdaaaa1"),
+        ):
+            with self.subTest(raw=raw):
+                self.assertIsNotNone(parsers.DEVICE_REGEX.search(raw))
+                self.assertEqual(normalize_device_name(raw), expected)
+
+        for raw, expected in (("sdaaaa", "sdaaaa"), ("sdaaaa1", "sdaaaa1")):
+            with self.subTest(structured=raw):
+                self.assertIsNotNone(parsers.DEVICE_NAME_REGEX.fullmatch(raw))
+                self.assertEqual(normalize_device_name(raw), expected)
+
+        for non_device in (
+            "SSDs", "ssd", "bsd", "msdos", "osdisk", "_SDSSDH3_",
+            "SDRAM OK", "SDCARD present", "sdcard present", "sdram present",
+            "/dev/disk/by-id/ata-SanDisk_SDSSDH3_1T00",
+            "/dev/disk/by-id/scsi-SYNTH.sda.123",
+            "disk/by-id/scsi-SYNTH.sda.123",
+            "/dev/disk/by-id/scsi-SYNTH.da0.123",
+            "/dev/mapper/vg0-sda",
+        ):
+            with self.subTest(non_device=non_device):
+                if "da0" not in non_device:
+                    self.assertIsNone(parsers.DEVICE_REGEX.search(non_device))
+                self.assertEqual(normalize_device_name(non_device), non_device.removeprefix("/dev/"))
+                self.assertNotIn("sda", normalize_lookup_keys(non_device))
+
+        enclosures = [{
+            "id": "enc-scale",
+            "name": "Synthetic SCALE Enclosure",
+            "elements": [{
+                "name": "Array Device Slot",
+                "elements": [
+                    {"slot": 0, "descriptor": "Slot 00", "dev": "sda", "status": "OK"},
+                    {"slot": 1, "descriptor": "Slot 01", "dev": "sdz", "status": "OK"},
+                    {"slot": 2, "descriptor": "Slot 02", "dev": "sdaa", "status": "OK"},
+                    {"slot": 3, "descriptor": "Slot 03", "dev": "/dev/sdaz", "status": "OK"},
+                    {"slot": 4, "descriptor": "Slot 04", "dev": "sdaaaa", "status": "OK"},
+                    {"slot": 5, "descriptor": "Slot 05", "dev": "/dev/sdaaaa1", "status": "OK"},
+                    {"slot": 6, "descriptor": "Slot 06", "value": "SDRAM OK", "status": "OK"},
+                    {"slot": 7, "descriptor": "Slot 07", "value": "SDCARD present", "status": "OK"},
+                    {"slot": 8, "descriptor": "Slot 08", "value": "sdcard present", "status": "OK"},
+                    {"slot": 9, "descriptor": "Slot 09", "value": "sdram present", "status": "OK"},
+                    {"slot": 10, "descriptor": "Slot 10", "value": "sdcardreader present on /dev/sdb", "status": "OK"},
+                    {"slot": 11, "descriptor": "Slot 11", "dev": "/dev/disk/by-id/ata-example-da12", "status": "OK"},
+                    {"slot": 12, "descriptor": "Slot 12", "dev": "gptid/aaaa1202-da12-4000-8000-000000000004", "status": "OK"},
+                    {"slot": 13, "descriptor": "Slot 13", "value": "/dev/disk/by-id/ata-example resolves to /dev/sdb", "status": "OK"},
+                ],
+            }],
+        }]
+        candidates, _meta = parsers.extract_enclosure_slot_candidates(enclosures, None, 14, 0)
+        self.assertEqual(
+            [candidates[slot]["device_hint"] for slot in range(14)],
+            [
+                "sda", "sdz", "sdaa", "sdaz", "sdaaaa", "sdaaaa1",
+                None, None, None, None, "sdb",
+                "disk/by-id/ata-example-da12", "gptid/aaaa1202-da12-4000-8000-000000000004", "sdb",
+            ],
+        )
+
     def test_glabel_takes_the_provider_from_its_column_not_from_the_label_hex(self) -> None:
         # #1059: a GPTID's hex can contain `da<N>`. Scanning the whole row keyed
         # that label under bare `da1`, so da1's bay borrowed another geom's
@@ -394,6 +460,67 @@ errors: No known data errors
                 self.assertEqual(parsed[key].vdev_name, "spares")
                 self.assertEqual(parsed[key].topology_label, "tank > spares > spare")
         self.assertEqual(parsed["gptid/data-a"].vdev_name, "raidz2-0")
+
+    def test_parse_zpool_status_expands_leading_tabs_and_matches_bare_linux_sd_leaves(self) -> None:
+        output = (
+            "  pool: tank\n"
+            " state: ONLINE\n"
+            "config:\n\n"
+            "\tNAME                      STATE     READ WRITE CKSUM\n"
+            "\ttank                      ONLINE       0     0     0\n"
+            "\t  raidz2-0                ONLINE       0     0     0\n"
+            "\t    /dev/sda2             ONLINE       0     0     0\n"
+            "\t    sdaa                  ONLINE       0     0     0\n"
+            "\t    sdaz                  ONLINE       0     0     0\n"
+            "\t    12345678901234567890  ONLINE       0     0     0\n"
+            "\tspares\n"
+            "\t  sdp                     AVAIL\n\n"
+            "errors: No known data errors\n"
+        )
+
+        parsed = parse_zpool_status(output)
+
+        for key in ("sda2", "sdaa", "sdaz", "12345678901234567890"):
+            with self.subTest(key=key):
+                self.assertIn(key, parsed)
+                self.assertEqual(parsed[key].pool_name, "tank")
+                self.assertEqual(parsed[key].vdev_class, "data")
+                self.assertEqual(parsed[key].vdev_name, "raidz2-0")
+                self.assertEqual(parsed[key].topology_label, "tank > raidz2-0 > data")
+        self.assertEqual(parsed["sdp"].vdev_class, "spare")
+        self.assertEqual(parsed["sdp"].vdev_name, "spares")
+
+        mirror_parsed = parse_zpool_status(
+            "  pool: tank\n state: ONLINE\nconfig:\n\n"
+            "\tNAME        STATE     READ WRITE CKSUM\n"
+            "\ttank        ONLINE       0     0     0\n"
+            "\t  mirror-0  ONLINE       0     0     0\n"
+            "\t    sdaaaa  ONLINE       0     0     0\n"
+            "\t    sdb     ONLINE       0     0     0\n\n"
+            "errors: No known data errors\n"
+        )
+        self.assertEqual(mirror_parsed["sdaaaa"].vdev_name, "mirror-0")
+        self.assertEqual(mirror_parsed["sdb"].vdev_name, "mirror-0")
+
+    def test_parse_zpool_status_does_not_publish_sd_alias_from_by_id_persistent_path(self) -> None:
+        output = (
+            "  pool: tank\n"
+            " state: ONLINE\n"
+            "config:\n\n"
+            "\tNAME                                    STATE     READ WRITE CKSUM\n"
+            "\ttank                                    ONLINE       0     0     0\n"
+            "\t  mirror-0                              ONLINE       0     0     0\n"
+            "\t    /dev/disk/by-id/scsi-SYNTH.sda.123  ONLINE       0     0     0\n"
+            "\t    /dev/sdb                            ONLINE       0     0     0\n\n"
+            "errors: No known data errors\n"
+        )
+
+        parsed = parse_zpool_status(output)
+
+        self.assertNotIn("sda", parsed)
+        self.assertIn("disk/by-id/scsi-synth.sda.123", parsed)
+        self.assertEqual(parsed["disk/by-id/scsi-synth.sda.123"].vdev_name, "mirror-0")
+        self.assertEqual(parsed["sdb"].vdev_name, "mirror-0")
 
     def test_fixed_device_sg_ses_reads_are_recognised(self) -> None:
         from app.services.parsers import is_fixed_device_sg_ses_read
@@ -3223,6 +3350,177 @@ Writeback Cache is:   Disabled
         self.assertEqual(parsed["sas_address"], "0x5000cca23b713c81")
         self.assertEqual(parsed["attached_sas_address"], "0x5000c500ee000003")
         self.assertEqual(parsed["negotiated_link_rate"], "phy enabled; 12 Gbps")
+
+    def test_parse_smartctl_text_enrichment_preserves_active_sas_phy_over_inactive_secondary_phy(self) -> None:
+        addr_p0 = "0x5" + "0" * 14 + "1"
+        addr_p1 = "0x5" + "0" * 14 + "2"
+        attached_p0 = "0x5" + "0" * 14 + "3"
+        attached_p1 = "0x5" + "0" * 14 + "4"
+
+        phy0_active = (
+            "Transport protocol: SAS (SPL-4)\n"
+            "Protocol Specific port log page for SAS SSP\n"
+            "relative target port id = 1\n"
+            "  phy identifier = 0\n"
+            "    attached device type: expander device\n"
+            "    negotiated logical link rate: phy enabled; 12 Gbps\n"
+            f"    SAS address = {addr_p0}\n"
+            f"    attached SAS address = {attached_p0}\n"
+            "relative target port id = 2\n"
+            "  phy identifier = 1\n"
+            "    attached device type: no device attached\n"
+            "    negotiated logical link rate: phy enabled; unknown\n"
+            f"    SAS address = {addr_p1}\n"
+            "    attached SAS address = 0x0\n"
+        )
+        parsed_p0 = parse_smartctl_text_enrichment(phy0_active)
+        self.assertEqual(parsed_p0["sas_address"], addr_p0)
+        self.assertEqual(parsed_p0["attached_sas_address"], attached_p0)
+        self.assertEqual(parsed_p0["negotiated_link_rate"], "phy enabled; 12 Gbps")
+        self.assertEqual(len(parsed_p0["sas_ports"]), 2)
+
+        phy1_active = (
+            "Protocol Specific port log page for SAS SSP\n"
+            "relative target port id = 1\n"
+            "  phy identifier = 0\n"
+            "    attached device type: no device attached\n"
+            "    negotiated logical link rate: phy disabled\n"
+            f"    SAS address = {addr_p0}\n"
+            "    attached SAS address = 0x0\n"
+            "relative target port id = 2\n"
+            "  phy identifier = 1\n"
+            "    attached device type: expander device\n"
+            "    negotiated logical link rate: phy enabled; 12 Gbps\n"
+            f"    SAS address = {addr_p1}\n"
+            f"    attached SAS address = {attached_p1}\n"
+        )
+        parsed_p1 = parse_smartctl_text_enrichment(phy1_active)
+        self.assertEqual(parsed_p1["sas_address"], addr_p1)
+        self.assertEqual(parsed_p1["attached_sas_address"], attached_p1)
+        self.assertEqual(parsed_p1["negotiated_link_rate"], "phy enabled; 12 Gbps")
+
+        fragment_missing_speed = (
+            "  phy identifier = 0\n"
+            "    negotiated logical link rate: phy enabled; 12 Gbps\n"
+            f"    SAS address = {addr_p0}\n"
+            f"    attached SAS address = {attached_p0}\n"
+            "  phy identifier = 1\n"
+            f"    SAS address = {addr_p1}\n"
+            "    attached SAS address = 0x0\n"
+        )
+        parsed_frag = parse_smartctl_text_enrichment(fragment_missing_speed)
+        self.assertEqual(parsed_frag["sas_address"], addr_p0)
+        self.assertEqual(parsed_frag["attached_sas_address"], attached_p0)
+        self.assertEqual(parsed_frag["negotiated_link_rate"], "phy enabled; 12 Gbps")
+
+        both_inactive = (
+            "  phy identifier = 0\n"
+            "    attached device type: no device attached\n"
+            "    negotiated logical link rate: phy disabled\n"
+            f"    SAS address = {addr_p0}\n"
+            "    attached SAS address = 0x0\n"
+            "  phy identifier = 1\n"
+            "    attached device type: no device attached\n"
+            "    negotiated logical link rate: phy enabled; unknown\n"
+            f"    SAS address = {addr_p1}\n"
+            "    attached SAS address = 0x0\n"
+        )
+        parsed_inactive = parse_smartctl_text_enrichment(both_inactive)
+        self.assertEqual(parsed_inactive["sas_address"], addr_p0)
+        self.assertEqual(parsed_inactive["attached_sas_address"], "0x0")
+        self.assertEqual(parsed_inactive["negotiated_link_rate"], "phy disabled")
+
+    def test_parse_smartctl_text_enrichment_isolates_disabled_phy_from_headerless_and_malformed_phys(self) -> None:
+        addr_p0 = "0x5" + "0" * 14 + "1"
+        addr_p1 = "0x5" + "0" * 14 + "2"
+        attached_p1 = "0x5" + "0" * 14 + "4"
+        addr_bad = "0x5" + "0" * 14 + "9"
+        attached_bad = "0x5" + "0" * 14 + "a"
+
+        disabled_then_headerless_active = (
+            "Protocol Specific port log page for SAS SSP\n"
+            "relative target port id = 1\n"
+            "  phy identifier = 0\n"
+            "    negotiated logical link rate: phy disabled\n"
+            f"    SAS address = {addr_p0}\n"
+            "    attached SAS address = 0x0\n"
+            "    attached device type: expander device\n"
+            "    negotiated logical link rate: phy enabled; 12 Gbps\n"
+            f"    SAS address = {addr_p1}\n"
+            f"    attached SAS address = {attached_p1}\n"
+        )
+        parsed_headerless = parse_smartctl_text_enrichment(disabled_then_headerless_active)
+        self.assertEqual(parsed_headerless["sas_address"], addr_p1)
+        self.assertEqual(parsed_headerless["attached_sas_address"], attached_p1)
+        self.assertEqual(parsed_headerless["negotiated_link_rate"], "phy enabled; 12 Gbps")
+
+        malformed_then_valid_active = (
+            "Protocol Specific port log page for SAS SSP\n"
+            "relative target port id = 1\n"
+            "  phy identifier = invalid\n"
+            "    attached device type: expander device\n"
+            "    negotiated logical link rate: phy enabled; 12 Gbps\n"
+            f"    SAS address = {addr_bad}\n"
+            f"    attached SAS address = {attached_bad}\n"
+            "relative target port id = 2\n"
+            "  phy identifier = 0\n"
+            "    attached device type: expander device\n"
+            "    negotiated logical link rate: phy enabled; 6 Gbps\n"
+            f"    SAS address = {addr_p1}\n"
+            f"    attached SAS address = {attached_p1}\n"
+        )
+        parsed_valid_active = parse_smartctl_text_enrichment(malformed_then_valid_active)
+        self.assertEqual(parsed_valid_active["sas_address"], addr_p1)
+        self.assertEqual(parsed_valid_active["attached_sas_address"], attached_p1)
+        self.assertEqual(parsed_valid_active["negotiated_link_rate"], "phy enabled; 6 Gbps")
+
+        malformed_active_then_valid_inactive = (
+            "Protocol Specific port log page for SAS SSP\n"
+            "relative target port id = 1\n"
+            "  phy identifier = invalid\n"
+            "    attached device type: expander device\n"
+            "    negotiated logical link rate: phy enabled; 12 Gbps\n"
+            f"    SAS address = {addr_bad}\n"
+            f"    attached SAS address = {attached_bad}\n"
+            "relative target port id = 2\n"
+            "  phy identifier = 0\n"
+            "    attached device type: no device attached\n"
+            "    negotiated logical link rate: phy disabled\n"
+            f"    SAS address = {addr_p0}\n"
+            "    attached SAS address = 0x0\n"
+        )
+        parsed_valid_inactive = parse_smartctl_text_enrichment(malformed_active_then_valid_inactive)
+        self.assertEqual(parsed_valid_inactive["sas_address"], addr_p0)
+        self.assertEqual(parsed_valid_inactive["attached_sas_address"], "0x0")
+        self.assertEqual(parsed_valid_inactive["negotiated_link_rate"], "phy disabled")
+
+        headed_addr_only_then_headerless_active = (
+            "Protocol Specific port log page for SAS SSP\n"
+            "relative target port id = 1\n"
+            "  phy identifier = 0\n"
+            f"    SAS address = {addr_p0}\n"
+            "    attached device type: expander device\n"
+            "    negotiated logical link rate: phy enabled; 12 Gbps\n"
+            f"    SAS address = {addr_p1}\n"
+            f"    attached SAS address = {attached_p1}\n"
+        )
+        parsed_split = parse_smartctl_text_enrichment(headed_addr_only_then_headerless_active)
+        self.assertEqual(parsed_split["sas_address"], addr_p1)
+        self.assertEqual(parsed_split["attached_sas_address"], attached_p1)
+        self.assertEqual(parsed_split["negotiated_link_rate"], "phy enabled; 12 Gbps")
+
+        headed_unknown_rate_then_headerless_active = (
+            "  phy identifier = 0\n"
+            "    negotiated logical link rate: phy enabled; unknown\n"
+            "    attached device type: expander device\n"
+            "    negotiated logical link rate: phy enabled; 12 Gbps\n"
+            f"    SAS address = {addr_p1}\n"
+            f"    attached SAS address = {attached_p1}\n"
+        )
+        parsed_rate_split = parse_smartctl_text_enrichment(headed_unknown_rate_then_headerless_active)
+        self.assertEqual(parsed_rate_split["sas_address"], addr_p1)
+        self.assertEqual(parsed_rate_split["attached_sas_address"], attached_p1)
+        self.assertEqual(parsed_rate_split["negotiated_link_rate"], "phy enabled; 12 Gbps")
 
     def test_parse_smartctl_text_enrichment_strips_scsi_identifier_error_suffixes(self) -> None:
         output = """
