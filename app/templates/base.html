@@ -9,7 +9,7 @@
   {% else %}
   <link rel="icon" type="image/svg+xml" href="{{ url_for('static', path='logo.svg') }}">
   {% endif %}
-  <link rel="stylesheet" href="{{ url_for('static', path='style.css') }}?v={{ app_version }}">
+  <link rel="stylesheet" href="{{ url_for('static', path='style.css') }}?v={{ app_version }}">{% block head %}{% endblock %}
 </head>
 <body>
   {% block body %}{% endblock %}

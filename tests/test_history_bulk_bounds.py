@@ -20,7 +20,7 @@ from starlette.requests import Request
 
 from history_service import main as history_main
 from history_service import scope_history_queries
-from history_service.operation_bounds import MAX_RESPONSE_BYTES, MAX_TARGETS
+from history_service.operation_bounds import MAX_TARGETS
 from history_service.segment_catalog import MIGRATION_PENDING_MARKER, activation_pending_path
 from history_service.store import (
     ROLLUP_COUNTER_METRICS,
@@ -337,16 +337,14 @@ class HistoryBulkRouteBoundsTests(unittest.TestCase):
         self.assertEqual(store.list_scope_history.call_count, 2)
 
     def test_exact_serialized_response_overflow_returns_small_413(self) -> None:
-        payload = {"histories": {"0": {"events": [], "metrics": {"temperature_c": ["x" * 1000]}}}}
-        with patch.object(history_main, "JSONResponse", wraps=history_main.JSONResponse) as response_type:
-            response = history_main.bounded_history_json_response(payload, max_bytes=100)
+        payload: dict[str, object] = {"histories": {"0": {"events": [], "metrics": {"temperature_c": ["x" * 1000]}}}}
+        response = history_main.bounded_history_json_response(payload, max_bytes=100)
         self.assertEqual(response.status_code, 413)
-        self.assertEqual(response_type.call_count, 1)
         self.assertLess(len(response.body), 500)
         self.assertNotIn(b"xxxxxxxx", response.body)
-        self.assertIn(str(MAX_RESPONSE_BYTES).encode(), response.body)
+        self.assertEqual(json.loads(bytes(response.body))["limit"], 100)
 
-    def test_response_budget_is_exact_with_one_serialization_across_digit_boundaries(self) -> None:
+    def test_response_budget_is_exact_across_digit_boundaries(self) -> None:
         cases = ((57, 99), (58, 101), (956, 999), (957, 1001))
 
         for value_length, expected_bytes in cases:
@@ -355,15 +353,8 @@ class HistoryBulkRouteBoundsTests(unittest.TestCase):
                     "data": "x" * value_length,
                     "budget": {"response_bytes": 0},
                 }
-                with patch.object(
-                    history_main,
-                    "JSONResponse",
-                    wraps=history_main.JSONResponse,
-                ) as response_type:
-                    response = history_main.bounded_history_json_response(payload)
-
-                document = json.loads(response.body)
-                self.assertEqual(response_type.call_count, 1)
+                response = history_main.bounded_history_json_response(payload, max_bytes=expected_bytes)
+                document = json.loads(bytes(response.body))
                 self.assertEqual(len(response.body), expected_bytes)
                 self.assertEqual(document["budget"]["response_bytes"], expected_bytes)
 
@@ -373,9 +364,15 @@ class HistoryBulkRouteBoundsTests(unittest.TestCase):
             "budget": {"response_bytes": 0},
         }
 
-        response = history_main.bounded_history_json_response(payload)
+        with patch.object(json, "dumps", wraps=json.dumps) as dumps:
+            response = history_main.bounded_history_json_response(payload)
 
-        document = json.loads(response.body)
+        # Count encodings that include the large scopes field, not the small budget.
+        bulk_encodes = sum(
+            call.args[0] is payload or call.args[0] is payload["scopes"] for call in dumps.call_args_list
+        )
+        self.assertEqual(bulk_encodes, 1)
+        document = json.loads(bytes(response.body))
         self.assertEqual(document["budget"]["response_bytes"], len(response.body))
         self.assertEqual(document["scopes"][0]["histories"]["5"]["label"], "temp\néra")
 
@@ -428,6 +425,10 @@ class HistoryBulkRouteBoundsTests(unittest.TestCase):
 
 
 class HistoryReadAdmissionTests(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def _render(_scope_payloads, _returned_rows) -> history_main.Response:
+        return history_main.Response()
+
     def _plan_arguments(self) -> dict[str, Any]:
         return {
             "system_id": "synthetic",
@@ -497,20 +498,30 @@ class HistoryReadAdmissionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_admission_releases_after_success(self) -> None:
         admission = history_main.BulkHistoryReadAdmission(max_concurrency=1)
-        plan = history_main.build_history_read_plan(
-            scopes=[{"system_id": "synthetic", "enclosure_id": "front", "slots": [0]}],
-            metrics=["temperature_c"],
-            since=SINCE,
-            event_limit=0,
-            metric_limit=1,
-        )
+        available_during_render = []
+        encode = history_main.bounded_history_json_response
+
+        def check_admission(payload):
+            acquired = admission.try_acquire()
+            available_during_render.append(acquired)
+            if acquired:
+                admission.release()
+            return encode(payload)
+
+        args = self._plan_arguments()
+        scope = {key: args.pop(key) for key in ("system_id", "enclosure_id", "slots")}
+        request = HistoryBulkRouteBoundsTests._request(json.dumps({"scopes": [scope], **args}).encode())
         with (
             patch.object(history_main, "bulk_history_read_admission", admission),
-            patch.object(history_main, "_execute_history_plan", AsyncMock(return_value=([], 0))) as execute,
+            patch.object(history_main, "store", Mock(list_scope_history=Mock(return_value={}))),
+            patch.object(history_main, "bounded_history_json_response", check_admission),
         ):
-            await history_main._execute_admitted_history_plan(plan)
-            await history_main._execute_admitted_history_plan(plan)
-        self.assertEqual(execute.await_count, 2)
+            get = await history_main.scope_slot_history(**scope, **args)
+            post = await history_main.scopes_history_bundle(request)
+        self.assertEqual((get.status_code, post.status_code), (200, 200))
+        self.assertEqual(available_during_render, [False, False])
+        self.assertTrue(admission.try_acquire())
+        admission.release()
 
     async def test_admission_releases_after_exception(self) -> None:
         admission = history_main.BulkHistoryReadAdmission(max_concurrency=1)
@@ -527,8 +538,8 @@ class HistoryReadAdmissionTests(unittest.IsolatedAsyncioTestCase):
             patch.object(history_main, "_execute_history_plan", execute),
         ):
             with self.assertRaisesRegex(RuntimeError, "synthetic failure"):
-                await history_main._execute_admitted_history_plan(plan)
-            await history_main._execute_admitted_history_plan(plan)
+                await history_main._execute_admitted_history_plan(plan, self._render)
+            await history_main._execute_admitted_history_plan(plan, self._render)
         self.assertEqual(execute.await_count, 2)
 
     async def test_admission_releases_after_cancellation(self) -> None:
@@ -554,7 +565,7 @@ class HistoryReadAdmissionTests(unittest.IsolatedAsyncioTestCase):
             patch.object(history_main, "bulk_history_read_admission", admission),
             patch.object(history_main, "store", Mock(list_scope_history=blocked_store)),
         ):
-            task = asyncio.create_task(history_main._execute_admitted_history_plan(plan))
+            task = asyncio.create_task(history_main._execute_admitted_history_plan(plan, self._render))
             await asyncio.to_thread(entered.wait)
             operation, = history_main.bulk_history_read_operations
             task.cancel()
@@ -583,7 +594,8 @@ class HistoryReadAdmissionTests(unittest.IsolatedAsyncioTestCase):
             patch.object(history_main, "bulk_history_read_admission", admission),
             patch.object(history_main, "_execute_history_plan", AsyncMock(return_value=([], 0))),
         ):
-            self.assertEqual(await history_main._execute_admitted_history_plan(plan), ([], 0))
+            response = await history_main._execute_admitted_history_plan(plan, self._render)
+            self.assertEqual(response.status_code, 200)
 
     async def test_repeated_cancellation_retains_admission_until_worker_finishes(self) -> None:
         admission = history_main.BulkHistoryReadAdmission(max_concurrency=1)
@@ -608,7 +620,7 @@ class HistoryReadAdmissionTests(unittest.IsolatedAsyncioTestCase):
             patch.object(history_main, "bulk_history_read_admission", admission),
             patch.object(history_main, "store", Mock(list_scope_history=blocked_store)),
         ):
-            task = asyncio.create_task(history_main._execute_admitted_history_plan(plan))
+            task = asyncio.create_task(history_main._execute_admitted_history_plan(plan, self._render))
             await asyncio.to_thread(entered.wait)
             operation, = history_main.bulk_history_read_operations
             try:
@@ -661,11 +673,11 @@ class HistoryReadAdmissionTests(unittest.IsolatedAsyncioTestCase):
         loop.set_exception_handler(lambda _loop, context: loop_errors.append(context))
 
         def python314_shield(
-            operation: asyncio.Future[tuple[list[dict[str, object]], int]],
-        ) -> asyncio.Future[tuple[list[dict[str, object]], int]]:
-            outer: asyncio.Future[tuple[list[dict[str, object]], int]] = loop.create_future()
+            operation: asyncio.Future[history_main.Response],
+        ) -> asyncio.Future[history_main.Response]:
+            outer: asyncio.Future[history_main.Response] = loop.create_future()
 
-            def finish(inner: asyncio.Future[tuple[list[dict[str, object]], int]]) -> None:
+            def finish(inner: asyncio.Future[history_main.Response]) -> None:
                 if outer.cancelled():
                     if not inner.cancelled() and inner.exception() is not None:
                         loop.call_exception_handler(
@@ -694,7 +706,7 @@ class HistoryReadAdmissionTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(history_main, "store", Mock(list_scope_history=failing_store)),
                 patch.object(history_main.asyncio, "shield", side_effect=python314_shield),
             ):
-                task = asyncio.create_task(history_main._execute_admitted_history_plan(plan))
+                task = asyncio.create_task(history_main._execute_admitted_history_plan(plan, self._render))
                 await asyncio.to_thread(entered.wait)
                 operation, = history_main.bulk_history_read_operations
                 task.cancel()
