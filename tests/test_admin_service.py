@@ -5866,7 +5866,7 @@ class AdminSudoPreviewRouteTests(unittest.TestCase):
             "cleanup_result": {"ok": True, "exit_code": 0, "stdout": "", "stderr": ""},
         }
         host_prep_service.list_staged_packages.return_value = [
-            {"token": "storcli-1", "filename": "BCM-vmware-storcli64.zip"}
+            {"token": "a" * 32, "filename": "BCM-vmware-storcli64.zip"}
         ]
 
         with patch("admin_service.routes.reload_app_settings", return_value=settings):
@@ -5879,7 +5879,7 @@ class AdminSudoPreviewRouteTests(unittest.TestCase):
                             password="secret",
                             known_hosts_path="/request-selected-known-hosts",
                             strict_host_key_checking=False,
-                            upload_token="storcli-1",
+                            upload_token="a" * 32,
                         )
                     )
                 )
@@ -5890,7 +5890,7 @@ class AdminSudoPreviewRouteTests(unittest.TestCase):
         self.assertTrue(payload["ok"])
         self.assertFalse(payload["install_ok"])
         self.assertIn("no compatible MegaRAID controller", payload["detail"])
-        self.assertEqual(payload["packages"][0]["token"], "storcli-1")
+        self.assertEqual(payload["packages"][0]["token"], "a" * 32)
         self.assertEqual(
             host_prep_service.install_package.call_args.kwargs["known_hosts_path"],
             "/runtime/data/known_hosts",
@@ -5946,7 +5946,7 @@ class AdminSudoPreviewRouteTests(unittest.TestCase):
                             user="root",
                             password=PRESERVE_SECRET_SENTINEL,
                             timeout_seconds=240,
-                            upload_token="storcli-1",
+                            upload_token="a" * 32,
                         )
                     )
                 )
@@ -5984,7 +5984,7 @@ class AdminSudoPreviewRouteTests(unittest.TestCase):
                                 host="198.51.100.25",
                                 user="root",
                                 password=PRESERVE_SECRET_SENTINEL,
-                                upload_token="storcli-1",
+                                upload_token="a" * 32,
                             )
                         )
                     )

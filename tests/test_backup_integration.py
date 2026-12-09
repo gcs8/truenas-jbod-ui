@@ -3864,6 +3864,68 @@ class PolicyEditorTests(unittest.TestCase):
             ["/run/backup-secrets/archive_sftp_key"] * 2,
         )
 
+    def test_toggling_smb_encrypt_requires_reselecting_secret_file(self) -> None:
+        document = yaml.safe_load(self.config.read_text())
+        document["backups"]["targets"] = [{
+            "target_id": "smb-nas", "provider": "smb", "hostname": "smb.example.test",
+            "username": "backup", "share": "backups", "root": "jbod", "smb_encrypt": True,
+            "password_file": "/run/backup-secrets/archive_smb_password",
+        }]
+        self.config.write_text(yaml.safe_dump(document, sort_keys=False))
+        view = self.view()
+        before = self.config.read_bytes()
+        toggled_off = dict(view["targets"][0]["values"], smb_encrypt=False)
+        with self.assertRaisesRegex(self.editor.PolicyEditError, "choose its password_file again"):
+            self.save(self._target_payload(view, toggled_off, original="smb-nas"))
+        with self.assertRaisesRegex(self.editor.PolicyEditError, "new secret file"):
+            self.save(self._target_payload(
+                view, toggled_off, {"password_file": "/run/backup-secrets/archive_smb_password"}, original="smb-nas",
+            ))
+        self.assertEqual(self.config.read_bytes(), before)
+
+        self.save(self._target_payload(
+            view, toggled_off, {"password_file": "/run/backup-secrets/archive_smb_password_plain"}, original="smb-nas",
+        ))
+        view = self.view()
+        before = self.config.read_bytes()
+        toggled_on = dict(view["targets"][0]["values"], smb_encrypt=True)
+        with self.assertRaisesRegex(self.editor.PolicyEditError, "choose its password_file again"):
+            self.save(self._target_payload(view, toggled_on, original="smb-nas"))
+        self.assertEqual(self.config.read_bytes(), before)
+
+    def test_inherited_secret_cannot_be_shared_across_two_targets_in_one_save(self) -> None:
+        view = self.view()
+        before = self.config.read_bytes()
+        base_values = dict(view["targets"][0]["values"])
+        second_values = dict(base_values, target_id="office-nas-copy")
+        cases = (
+            (
+                {"values": base_values, "original_target_id": "office-nas", "secrets": {}},
+                {"values": second_values, "original_target_id": "office-nas", "secrets": {}},
+            ),
+            (
+                {"values": base_values, "original_target_id": "office-nas", "secrets": {}},
+                {
+                    "values": second_values,
+                    "original_target_id": "office-nas",
+                    "secrets": {"private_key_file": "/run/backup-secrets/archive_sftp_key"},
+                },
+            ),
+            (
+                {
+                    "values": base_values,
+                    "original_target_id": "office-nas",
+                    "secrets": {"private_key_file": "/run/backup-secrets/archive_sftp_key"},
+                },
+                {"values": second_values, "original_target_id": "office-nas", "secrets": {}},
+            ),
+        )
+        for index, pair in enumerate(cases):
+            with self.subTest(case=index):
+                with self.assertRaisesRegex(self.editor.PolicyEditError, "already used by another backup secret"):
+                    self.save({"revision": view["revision"], "targets": list(pair)})
+                self.assertEqual(self.config.read_bytes(), before)
+
     def _rewrite_target(self, **changes: Any) -> None:
         document = yaml.safe_load(self.config.read_text())
         document["backups"]["targets"][0].update(changes)
