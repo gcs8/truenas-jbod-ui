@@ -1,7 +1,9 @@
 {% extends "base.html" %}
 {% block title %}Storage Fabric - TrueNAS JBOD Enclosure UI{% endblock %}
-{% block body %}
+{% block head %}
 <link rel="stylesheet" href="{{ url_for('static', path='sas_fabric_topology.css') }}?v={{ app_version }}">
+{% endblock %}
+{% block body %}
 <div class="app-shell fabric-page-shell">
   <header class="topbar fabric-page-topbar">
     <div class="topbar-copy">
@@ -170,10 +172,10 @@
 </script>
 {% endblock %}
 {% block scripts %}
-<script src="{{ url_for('static', path='sas_fabric_transport.js') }}" defer></script>
-<script src="{{ url_for('static', path='sas_fabric_topology_layout.js') }}" defer></script>
-<script src="{{ url_for('static', path='sas_fabric_topology_ui.js') }}" defer></script>
-<script src="{{ url_for('static', path='sas_fabric_topology_evidence.js') }}" defer></script>
-<script src="{{ url_for('static', path='sas_fabric_topology.js') }}" defer></script>
-<script src="{{ url_for('static', path='sas_fabric_view.js') }}" defer></script>
+<script src="{{ url_for('static', path='sas_fabric_transport.js') }}?v={{ app_version }}" defer></script>
+<script src="{{ url_for('static', path='sas_fabric_topology_layout.js') }}?v={{ app_version }}" defer></script>
+<script src="{{ url_for('static', path='sas_fabric_topology_ui.js') }}?v={{ app_version }}" defer></script>
+<script src="{{ url_for('static', path='sas_fabric_topology_evidence.js') }}?v={{ app_version }}" defer></script>
+<script src="{{ url_for('static', path='sas_fabric_topology.js') }}?v={{ app_version }}" defer></script>
+<script src="{{ url_for('static', path='sas_fabric_view.js') }}?v={{ app_version }}" defer></script>
 {% endblock %}

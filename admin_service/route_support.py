@@ -645,13 +645,22 @@ def build_combined_shelf_history_warnings(history_settings: Any) -> list[dict[st
 async def build_admin_state_payload(request: Request) -> dict[str, Any]:
     settings = reload_app_settings()
     runtime_service = get_runtime_service()
-    runtime_payload = await build_runtime_payload(runtime_service)
     key_manager = SSHKeyManager(settings.config_file)
-    ssh_keys, key_warnings = await asyncio.to_thread(list_keys_with_warnings, key_manager, settings)
     admin_settings = get_admin_settings()
     history_settings = get_history_settings()
     expires_at = compute_expires_at(admin_settings)
     release_status = get_release_status_service().snapshot()
+    (
+        runtime_payload,
+        (ssh_keys, key_warnings),
+        combined_shelf_warnings,
+        staged_packages,
+    ) = await asyncio.gather(
+        build_runtime_payload(runtime_service),
+        asyncio.to_thread(list_keys_with_warnings, key_manager, settings),
+        asyncio.to_thread(build_combined_shelf_history_warnings, history_settings),
+        asyncio.to_thread(get_esxi_host_prep_service().list_staged_packages),
+    )
     return {
         "ok": True,
         "app_version": __version__,
@@ -673,7 +682,7 @@ async def build_admin_state_payload(request: Request) -> dict[str, Any]:
         "configuration_warnings": [
             *build_unknown_config_key_warnings(settings),
             *build_profile_reference_warnings(settings),
-            *await asyncio.to_thread(build_combined_shelf_history_warnings, history_settings),
+            *combined_shelf_warnings,
         ],
         "storage_view_templates": serialize_storage_view_templates(),
         "setup_platform_defaults": serialize_platform_defaults(),
@@ -681,7 +690,7 @@ async def build_admin_state_payload(request: Request) -> dict[str, Any]:
         "ssh_key_warnings": key_warnings,
         "esxi_host_prep": {
             "temp_dir": admin_settings.host_prep_temp_dir,
-            "staged_packages": await asyncio.to_thread(get_esxi_host_prep_service().list_staged_packages),
+            "staged_packages": staged_packages,
         },
         "runtime": runtime_payload,
         "runtime_behavior": runtime_behavior_settings_payload(settings),

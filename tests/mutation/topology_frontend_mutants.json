@@ -568,8 +568,8 @@
   "to": "      if (false) add(\"disk\");"
  },
  "CLS5": {
-  "from": "(chipOfNode(model, port.owner_id)?.id || port.owner_id) === chip && ",
-  "to": "port.owner_id === id && "
+  "from": "const ownerChip = chipOfNode(model, port.owner_id)?.id || port.owner_id;",
+  "to": "const ownerChip = port.owner_id;"
  },
  "SEP1": {
   "from": "[\"SEP Target\", \"sep\"],",
@@ -796,7 +796,7 @@
   "to": "if (hba?.ambiguousHandles?.has(row.handle) || kinds.length > 1"
  },
  "HS2": {
-  "from": "bays: [...new Set(model.bays.filter((bay) => bay.ports.some((port) => port.controllerId === id && port.handle === handle)))],",
+  "from": "bays: bays ? [...bays] : [],",
   "to": "bays: [],"
  },
  "HS3": {
@@ -832,8 +832,8 @@
   "to": ""
  },
  "TG1": {
-  "from": "      if (address) {\n        const found = [...new Set(",
-  "to": "      if (address && !remote) {\n        const found = [...new Set("
+  "from": "      if (address) {\n        if (!model._expandersByAddress) {",
+  "to": "      if (address && !remote) {\n        if (!model._expandersByAddress) {"
  },
  "TG2": {
   "from": "      if (remote?.kind === \"expander\") targets.set(",
@@ -1198,8 +1198,8 @@
   "to": "values.every((value) => value === values[0])"
  },
  "JOIN6": {
-  "from": "filter((record) => record.units.has(id) && record.handles.has(handle))",
-  "to": "filter((record) => record.controllerId === id && record.handle === handle)"
+  "from": "      for (const record of model.sas.expanders.values()) {\n        for (const unit of record.units) {\n          for (const h of record.handles) addMapSet(expByKey, `${unit}|${h}`, record.id);\n        }\n      }",
+  "to": "      for (const record of model.sas.expanders.values()) {\n        if (record.controllerId && record.handle) addMapSet(expByKey, `${record.controllerId}|${record.handle}`, record.id);\n      }"
  },
  "JOIN7": {
   "from": "filter((record) => record.units.has(farChip.controllerId));",
@@ -1290,7 +1290,7 @@
   "to": "      else if (address && (own.size && !own.has(address))) found.push({ ...at,"
  },
  "HBAOWN1": {
-  "from": "      hbas: list(model.sas.controllers.get(id)?.phys).some((row) => row.ownHandle === handle) ? [id] : [],",
+  "from": "      hbas: idx.hbaByKey.has(key) ? [id] : [],",
   "to": "      hbas: [],"
  },
  "HBAOWN2": {

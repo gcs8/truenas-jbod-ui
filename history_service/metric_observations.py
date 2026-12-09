@@ -188,29 +188,66 @@ def update_metric_observations(
     updates: list[tuple[str, str, str, int]],
 ) -> None:
     """Patch observation rows, replacing any corrupt stored base object first."""
+    if not updates:
+        return
+    clear_only: list[tuple[str, str, str, int]] = []
+    active_updates: list[tuple[str, str, str, int]] = []
+    for item in updates:
+        encoded_patch = item[0]
+        try:
+            decoded_patch = json.loads(encoded_patch)
+        except (TypeError, ValueError):
+            active_updates.append(item)
+            continue
+        if isinstance(decoded_patch, dict) and all(val is None for val in decoded_patch.values()):
+            clear_only.append(item)
+        else:
+            active_updates.append(item)
+
     connection.create_function(
         "history_metric_observations_valid",
         1,
         lambda encoded: int(valid_metric_observations(encoded)),
         deterministic=True,
     )
-    connection.executemany(
-        """
-        UPDATE slot_state_current
-        SET metric_observations_json = json_patch(
-            CASE
-                WHEN NOT json_valid(metric_observations_json)
-                THEN '{}'
-                WHEN history_metric_observations_valid(metric_observations_json)
-                THEN metric_observations_json
-                ELSE '{}'
-            END,
-            ?
+    if clear_only:
+        # Healthy ticks only clear prior non-readings; skip rows already at '{}'.
+        connection.executemany(
+            """
+            UPDATE slot_state_current
+            SET metric_observations_json = json_patch(
+                CASE
+                    WHEN NOT json_valid(metric_observations_json)
+                    THEN '{}'
+                    WHEN history_metric_observations_valid(metric_observations_json)
+                    THEN metric_observations_json
+                    ELSE '{}'
+                END,
+                ?
+            )
+            WHERE system_id = ? AND enclosure_key = ? AND slot = ?
+              AND metric_observations_json != '{}'
+            """,
+            clear_only,
         )
-        WHERE system_id = ? AND enclosure_key = ? AND slot = ?
-        """,
-        updates,
-    )
+    if active_updates:
+        connection.executemany(
+            """
+            UPDATE slot_state_current
+            SET metric_observations_json = json_patch(
+                CASE
+                    WHEN NOT json_valid(metric_observations_json)
+                    THEN '{}'
+                    WHEN history_metric_observations_valid(metric_observations_json)
+                    THEN metric_observations_json
+                    ELSE '{}'
+                END,
+                ?
+            )
+            WHERE system_id = ? AND enclosure_key = ? AND slot = ?
+            """,
+            active_updates,
+        )
 
 
 def valid_lifetime(value: Any) -> bool:
