@@ -433,7 +433,11 @@ class FleetAlertEvidenceTests(unittest.TestCase):
         collector, _store = UnreadBayHistoryTests.collector(self)  # type: ignore[arg-type]
         stage: list[dict[str, tuple[SlotView, dict]]] = [stages[0]]
 
-        async def fetch_inventory(system_id=None, enclosure_id=None, **_kwargs):
+        async def fetch(path, *, params, **_kwargs):
+            if path == "/api/storage-views":
+                return {"views": []}
+            self.assertEqual(path, "/api/inventory")
+            enclosure_id = params.get("enclosure_id")
             enclosures = stage[0]
             selected = enclosure_id if enclosure_id in enclosures else next(iter(enclosures))
             view, _summaries = enclosures[selected]
@@ -447,8 +451,7 @@ class FleetAlertEvidenceTests(unittest.TestCase):
         async def smart(scope, _slots, **_kwargs):
             return stage[0][scope.enclosure_id][1]
 
-        collector._fetch_inventory = fetch_inventory  # type: ignore[method-assign]
-        collector._fetch_storage_views = AsyncMock(return_value={"views": []})  # type: ignore[method-assign]
+        collector._fetch_json = fetch  # type: ignore[method-assign]
         collector._fetch_smart_summaries = smart  # type: ignore[method-assign]
         start = datetime(2026, 9, 5, 12, 0, tzinfo=timezone.utc)
         statuses = []

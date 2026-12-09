@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from functools import lru_cache
 
 from app.config import EnclosureProfileConfig, Settings, SystemConfig
 from app.models.domain import EnclosureOption, EnclosureProfileView
@@ -135,7 +136,16 @@ def dell_md1280_drawer_slot_layout() -> list[list[int | None]]:
     ]
 
 
+@lru_cache(maxsize=1)
+def _cached_built_in_profiles() -> tuple[EnclosureProfileConfig, ...]:
+    return tuple(_build_built_in_profiles())
+
+
 def _built_in_profiles() -> list[EnclosureProfileConfig]:
+    return list(_cached_built_in_profiles())
+
+
+def _build_built_in_profiles() -> list[EnclosureProfileConfig]:
     return [
         EnclosureProfileConfig(
             id=CORE_CSE_946_PROFILE_ID,

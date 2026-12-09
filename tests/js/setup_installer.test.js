@@ -110,3 +110,65 @@ test('installer explains its Linux and flock prerequisites before opening a lock
     assert.doesNotMatch(result.stderr,/Another installer/);
   }
 });
+
+test('documented unpack command creates a 0700 folder under umask 0002 inside a non-0700 home',
+  {skip: !process.env.SETUP_INSTALLER_MANIFEST || process.platform !== 'linux'}, async t => {
+    const m = JSON.parse(fs.readFileSync(process.env.SETUP_INSTALLER_MANIFEST, 'utf8'));
+    const uid = process.getuid();
+    const hasPrivateAncestor = dir => {
+      let cur = fs.realpathSync(dir);
+      while (true) {
+        const st = fs.lstatSync(cur);
+        if (st.uid === uid && (st.mode & 0o777) === 0o700) return true;
+        const parent = path.dirname(cur);
+        if (parent === cur) return false;
+        cur = parent;
+      }
+    };
+    const baseTmp = hasPrivateAncestor(os.tmpdir()) && fs.existsSync('/tmp') ? '/tmp' : os.tmpdir();
+    const tmp = fs.mkdtempSync(path.join(baseTmp, 'jbod-unpack-'));
+    t.after(() => fs.rmSync(tmp, {recursive: true, force: true}));
+    fs.chmodSync(tmp, 0o755);
+    const home = path.join(tmp, 'home');
+    const bin = path.join(tmp, 'bin');
+    const log = path.join(tmp, 'calls');
+    fs.mkdirSync(home, {mode: 0o750});
+    fs.chmodSync(home, 0o750);
+    fs.mkdirSync(bin);
+    fs.writeFileSync(log, '');
+    assert.equal(fs.statSync(tmp).mode & 0o777, 0o755);
+    assert.equal(fs.statSync(home).mode & 0o777, 0o750);
+
+    const opts = {...defaults(m), host: 'nas.example.test', trust: 'system', key: 'synthetic-fixture-only'};
+    const {files, instructions} = build(m, opts, 'test-only');
+    const archive = await seal(files, m);
+    fs.writeFileSync(path.join(home, 'setup.zip'), zip(archive), {mode: 0o600});
+    fs.writeFileSync(path.join(bin, 'docker'), `#!/bin/bash\nprintf '%s\\n' "$*" >> '${log}'\n`, {mode: 0o700});
+
+    const env = {HOME: home, PATH: bin + ':/usr/bin:/bin'};
+    const ok = spawnSync('/bin/bash', ['--norc', '--noprofile', '-euo', 'pipefail', '-c', `umask 0002 && ${instructions[1]} && ./install.sh`], {
+      cwd: home, encoding: 'utf8', timeout: 10000, env,
+    });
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.match(ok.stdout, /http:\/\/127\.0\.0\.1:8080/);
+    assert.equal(instructions[1], 'mkdir -m 700 jbod-install && unzip setup.zip -d jbod-install && cd jbod-install');
+    assert.ok(files['README.txt'].includes(instructions[1]), 'README.txt must include the private unpack command');
+    const unpacked = path.join(home, 'jbod-install');
+    assert.equal(fs.statSync(unpacked).mode & 0o777, 0o700);
+    assert.equal(fs.statSync(path.join(unpacked, 'installation')).mode & 0o777, 0o700);
+
+    // Bare unzip under umask 0002 creates a group-writable 0775 folder that validate_root() must still reject.
+    const unsafeDir = path.join(home, 'unsafe-install');
+    const unpackUnsafe = spawnSync('/bin/bash', ['--norc', '--noprofile', '-euo', 'pipefail', '-c', 'umask 0002 && unzip -q setup.zip -d unsafe-install'], {
+      cwd: home, encoding: 'utf8', timeout: 10000, env: {HOME: home, PATH: '/usr/bin:/bin'},
+    });
+    assert.equal(unpackUnsafe.status, 0, unpackUnsafe.stderr);
+    assert.equal(fs.statSync(unsafeDir).mode & 0o777, 0o775);
+    fs.writeFileSync(log, '');
+    const rejected = spawnSync('./install.sh', [], {
+      cwd: unsafeDir, encoding: 'utf8', timeout: 10000, env,
+    });
+    assert.notEqual(rejected.status, 0);
+    assert.match(rejected.stderr, /Unpack setup\.zip into a new private folder/);
+    assert.equal(fs.readFileSync(log, 'utf8'), '');
+  });

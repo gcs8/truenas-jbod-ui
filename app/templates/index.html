@@ -75,7 +75,7 @@
       <h2 id="snapshot-banner-title">{% if demo_systems_json %}Offline system catalog{% else %}{{ snapshot_export_meta.scope_label or snapshot.selected_enclosure_label or "Enclosure" }}{% endif %} - captured <span id="snapshot-banner-captured">{{ snapshot_export_meta.generated_at or snapshot.last_updated }}</span></h2>
       <p class="subtle">
         {% if demo_systems_json %}The project owner chose to mirror a real deployment: chassis geometry, drive models, capacities, vdev layout and known path wiring. Every identifier, name, serial, address and telemetry value is synthetic. Built-in profiles stand in for the unconfirmed SCALE and QuantaStor chassis faces.{% elif snapshot_is_demo %}Nothing here is live. Click bays, open history, try the heat map.{% else %}This is a saved copy, not live data. Live actions are off; search, bay details and history still work.{% endif %}
-        {% if demo_systems_json or snapshot_is_demo %}<a href="https://gcs8.github.io/truenas-jbod-ui/setup/">Build a new installation</a>{% endif %}
+        {% if demo_systems_json or snapshot_is_demo %}<a class="snapshot-banner-link" href="https://gcs8.github.io/truenas-jbod-ui/setup/">Build a new installation</a>{% endif %}
       </p>
     </div>
     <div class="snapshot-banner-meta">
