@@ -50,6 +50,7 @@ from history_service.backup_archive.catalog import (
     LOCAL_LOCATION,
     ArtifactCatalog,
     ArtifactRecord,
+    CatalogError,
     new_artifact_id,
     validate_record,
 )
@@ -604,6 +605,7 @@ class BackupScheduler:
             or record.backup_class != "full"
             or record.location != LOCAL_LOCATION
             or not record.verified
+            or self.catalog.is_deletion_claimed(artifact_id)
             or self._artifact_state(record, meta) != "ok"
             or meta.get("history_replacement") is not True
             or _iso(record.created_at) != created_at
@@ -919,13 +921,14 @@ class BackupScheduler:
         except Exception as exc:  # noqa: BLE001 - grooming failure never fails the backup
             logger.warning("Backup grooming failed after %s backup (%s).", backup_class, type(exc).__name__)
         if can_replace_history and grooming_succeeded:
-            full_copy_count = self._verified_local_full_count(local_digests)
-            sidecar_keep = max(0, HISTORY_REPLACEMENT_COPIES - full_copy_count)
             try:
-                removed = self._remove_replaced_history_snapshots(
-                    record.created_at,
-                    keep_count=sidecar_keep,
-                )
+                verified_fulls = self._verify_local_full_candidates(local_digests)
+                with self.catalog.unclaimed_verified_fence(verified_fulls) as full_copy_count:
+                    sidecar_keep = max(0, HISTORY_REPLACEMENT_COPIES - full_copy_count)
+                    removed = self._remove_replaced_history_snapshots(
+                        record.created_at,
+                        keep_count=sidecar_keep,
+                    )
             except Exception as exc:  # noqa: BLE001 - the verified FULL remains valid if cleanup fails
                 logger.warning(
                     "Older history sidecar copies could not be removed after the verified FULL (%s).",
@@ -1000,8 +1003,8 @@ class BackupScheduler:
             metadata.st_ctime_ns,
         )
 
-    def _verified_local_full_count(self, digests: _LocalReads | None = None) -> int:
-        """Local FULLs with history whose bytes match the catalog right now (#1188).
+    def _verify_local_full_candidates(self, digests: _LocalReads | None = None) -> list[ArtifactRecord]:
+        """Digest-check candidate local FULLs with history outside any catalog write lock (#1188).
 
         Candidates are checked newest first with a bounded size-and-SHA-256
         read. ``digests`` carries the local FULL reads grooming's keeper check
@@ -1020,7 +1023,7 @@ class BackupScheduler:
         local = LocalBackupDirectory(self.paths.local_dir)
         prior = dict(digests or {})
         unused = set(prior)
-        count = 0
+        verified: list[ArtifactRecord] = []
         attempts = len(prior)
         downgraded = False
         for artifact in reversed(self.catalog.list(backup_class="full", location=LOCAL_LOCATION)):
@@ -1029,6 +1032,8 @@ class BackupScheduler:
             if not reused and attempts >= HISTORY_REPLACEMENT_COPIES:
                 if not unused:
                     break
+                continue
+            if self.catalog.is_deletion_claimed(artifact.artifact_id):
                 continue
             meta = metadata.get(artifact.artifact_id) or {}
             if meta.get("history_replacement") is not True or self._artifact_state(artifact, meta) != "ok":
@@ -1047,13 +1052,24 @@ class BackupScheduler:
                     logger.warning("A local FULL earned no history sidecar credit (%s).", exc.reason)
                     continue
             if observed != (artifact.size, artifact.sha256):
-                self.catalog.mark_unverified(artifact.artifact_id)
+                try:
+                    self.catalog.mark_unverified(artifact.artifact_id)
+                except CatalogError:
+                    # A deletion claim or tombstone won the race during readback; earn no credit.
+                    continue
                 downgraded = True
                 continue
-            count += 1
+            verified.append(artifact)
         if downgraded:
             self._write_status()
-        return count
+        return verified
+
+    def _verified_local_full_count(self, digests: _LocalReads | None = None) -> int:
+        """Local FULLs with history whose bytes match and remain unclaimed in the catalog."""
+
+        verified = self._verify_local_full_candidates(digests)
+        with self.catalog.unclaimed_verified_fence(verified) as count:
+            return count
 
     @staticmethod
     def _open_snapshot_directory(root: Path) -> int | None:
@@ -1823,32 +1839,35 @@ class BackupScheduler:
         # (opening or reading the copy failed, so nothing was checked).
         outcome: str | None = "not_read"
         record = self.get(artifact_id)
+        updated: ArtifactRecord | None = None
         ambient = sys.exc_info()[1]  # what the caller is already handling is not about this copy
         try:
             with self.materialize(artifact_id):
                 outcome = None  # read and matched; a later failure claims no outcome
-            self.catalog.mark_verified(artifact_id, sha256=record.sha256, size=record.size, now=self._clock())
+            updated = self.catalog.mark_verified(artifact_id, sha256=record.sha256, size=record.size, now=self._clock())
             ok = True
             outcome = "matched"
             detail = "Readback matched the catalogued size and SHA-256."
+        except CatalogError:
+            raise
         except (ArchiveIntegrityError, ArchiveDownloadTooLargeError) as exc:
             # A copy that no longer matches must lose its verified flag, so it is
             # neither offered for restore nor protected as the newest copy that
             # passed its last completed check.
-            self.catalog.mark_unverified(artifact_id)
+            updated = self.catalog.mark_unverified(artifact_id)
             outcome = "mismatch"
             detail = str(exc)
         except ArtifactNotFoundError as exc:
             if record.location != LOCAL_LOCATION:
                 raise
-            self.catalog.mark_unverified(artifact_id)
+            updated = self.catalog.mark_unverified(artifact_id)
             outcome = "mismatch"
             detail = str(exc)
         except Exception as exc:  # noqa: BLE001 - e.g. target unreachable; state unknown, keep flag
             detail = describe_error(exc)
             rejection = rejected_copy_error(exc, ambient)
             if rejection is not None:  # a later failure (e.g. clean-up) must not hide the rejection
-                self.catalog.mark_unverified(artifact_id)
+                updated = self.catalog.mark_unverified(artifact_id)
                 outcome, detail = "mismatch", str(rejection)
         with self._state_lock:
             meta = self._meta.setdefault(artifact_id, {})
@@ -1861,7 +1880,12 @@ class BackupScheduler:
         # the history sidecar never suppresses its own copy after a failed
         # readback of the replacement artifact.
         self._write_status()
-        return {"ok": ok, "outcome": outcome, "artifact": self.serialize(self.get(artifact_id)), "detail": detail}
+        return {
+            "ok": ok,
+            "outcome": outcome,
+            "artifact": self.serialize(updated if updated is not None else self.get(artifact_id)),
+            "detail": detail,
+        }
 
     def test_target(self, target_id: str) -> dict[str, Any]:
         target = self.policy.target(target_id)

@@ -160,6 +160,7 @@ SHARDS: dict[str, tuple[str, ...]] = {
         "test_admin_upload_staging_event_loop",
         "test_background_refresh_busy_routes",
         "test_background_refresh_deadlines",
+        "test_backup_deletion_claims",
         "test_backup_integration",
         "test_benchmark_report_address_space",
         "test_benchmark_worker_address_space",
