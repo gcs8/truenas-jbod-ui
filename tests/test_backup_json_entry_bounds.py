@@ -115,6 +115,26 @@ class FileBackedJsonEntryBoundTests(unittest.TestCase):
             "validating one entry retained its ignored array",
         )
 
+    def test_long_object_keys_spill_before_exceeding_heap_budget(self) -> None:
+        path = self.temp_dir / "long-keys.json"
+        prefix = "x" * 32_000 + "🍏"
+        with path.open("w", encoding="utf-8") as out:
+            out.write('{"slot_mappings":{"entry":{"slot":0,"ignored":{')
+            for index in range(96):
+                out.write(f'"{prefix}{index}":0,')
+            out.write('"end":0}}}}')
+
+        accepted, peak = self._measure_peak(path)
+        self.assertEqual(accepted, 1)
+        self.assertLess(peak, 4 * 1024 * 1024)
+
+        # The first key still counts after its scope spills to SQLite.
+        with path.open("r+b") as out:
+            out.seek(-4, os.SEEK_END)
+            out.write(f',"{prefix}0":0'.encode() + b"}}}}")
+        with self.assertRaisesRegex(ValueError, "duplicate object key"):
+            _validate(path, "slot_mappings", ManualMapping)
+
     def test_model_receives_only_the_fields_it_declares(self) -> None:
         path = self.temp_dir / "ignored-field.json"
         path.write_text(

@@ -1174,6 +1174,9 @@ def _set_path_value(target: dict[str, Any], path: tuple[str, ...], value: Any) -
     cursor[path[-1]] = value
 
 
+_YAML_SAFE_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
 def _load_yaml_document(
     path: Path,
     read_yaml_file: Callable[[Path], bytes | None] | None = None,
@@ -1182,14 +1185,14 @@ def _load_yaml_document(
     absolute_path = path.absolute()
     if captured_files is not None and absolute_path in captured_files:
         content = captured_files[absolute_path]
-        return None if content is None else (yaml.safe_load(content.decode("utf-8")) or {})
+        return None if content is None else (yaml.load(content.decode("utf-8"), Loader=_YAML_SAFE_LOADER) or {})
     if read_yaml_file is not None:
         content = read_yaml_file(path)
-        return None if content is None else (yaml.safe_load(content.decode("utf-8")) or {})
+        return None if content is None else (yaml.load(content.decode("utf-8"), Loader=_YAML_SAFE_LOADER) or {})
     if not path.exists():
         return None
     with path.open("r", encoding="utf-8") as handle:
-        return yaml.safe_load(handle) or {}
+        return yaml.load(handle, Loader=_YAML_SAFE_LOADER) or {}
 
 
 def _load_yaml_config(

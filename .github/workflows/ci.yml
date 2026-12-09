@@ -226,17 +226,18 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
           cache-dependency-path: |
-            requirements.txt
+            requirements.lock
             requirements-dev.txt
 
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt
+          python -m pip install --require-hashes -r requirements.lock
           python -m pip install -r requirements-dev.txt
           python -m pip check
 
       - name: Install pinned promtool
+        if: matrix.shard == '1'
         env:
           PROMTOOL_VERSION: "3.5.0"
           PROMTOOL_SHA256: e811827af26d822afb09a4f28314f61b618b12cff5369835a67f674d8b46f39a
@@ -263,12 +264,14 @@ jobs:
 
       # dev-check-source-gate: prometheus-rules
       - name: Validate starter Prometheus alert rules
+        if: matrix.shard == '1'
         run: |
           promtool check rules prometheus/rules/truenas-jbod-ui-alerts-v1.yml
           python -m unittest tests.test_prometheus_alert_rules -v
 
       # dev-check-source-gate: python-compileall
       - name: Compile Python source
+        if: matrix.shard == '1'
         run: python -m compileall app admin_service history_service scripts tests
 
       # Shard 2 runs tests.test_unittest_shards and shard 4 runs
@@ -352,14 +355,15 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
           cache-dependency-path: |
-            requirements.txt
+            requirements.lock
             requirements-dev.txt
 
       # Discovery imports every test module, so it needs the same runtime and
       # development dependencies as the shards.
       - name: Install Python dependencies
         run: |
-          python -m pip install -r requirements.txt -r requirements-dev.txt
+          python -m pip install --require-hashes -r requirements.lock
+          python -m pip install -r requirements-dev.txt
           python -m pip check
 
       - name: Download shard results
@@ -408,10 +412,11 @@ jobs:
           base_python=python
           # Reuse this job's environment only when the base installs the same
           # requirement files; otherwise give the base its own environment.
-          if ! git diff --quiet "$BASE_SHA" HEAD -- requirements.txt requirements-dev.txt; then
+          if ! git diff --quiet "$BASE_SHA" HEAD -- requirements.txt requirements.lock requirements-dev.txt; then
             python -m venv "$RUNNER_TEMP/base-venv"
             base_python="$RUNNER_TEMP/base-venv/bin/python"
-            "$base_python" -m pip install -r "$base_dir/requirements.txt" -r "$base_dir/requirements-dev.txt"
+            "$base_python" -m pip install --require-hashes -r "$base_dir/requirements.lock"
+            "$base_python" -m pip install -r "$base_dir/requirements-dev.txt"
           fi
           # -I plus --root keeps this checkout's app and scripts off the
           # import path while the base's tests are imported.
@@ -478,7 +483,7 @@ jobs:
 
       # dev-check-source-gate: bounded-ruff
       - name: Run bounded Ruff rules
-        run: ruff check app admin_service history_service scripts tests --select E4,E7,E9,F
+        run: ruff check app admin_service history_service scripts tests --select E4,E7,E9,F,PGH003,PGH004
 
   javascript-source:
     name: JavaScript syntax and npm lock
@@ -1033,12 +1038,12 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: requirements.txt
+          cache-dependency-path: requirements.lock
 
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt
+          python -m pip install --require-hashes -r requirements.lock
           python -m pip check
 
       - name: Set up Node.js
@@ -1086,6 +1091,9 @@ jobs:
             fi
             sleep 1
           done
+          if [ "$ready" != true ]; then
+            cat "$runtime_root/admin.log" >&2 || true
+          fi
           test "$ready" = true
           npx playwright test qa/admin-operations.spec.js
           status="$(git status --short)"
@@ -1105,7 +1113,7 @@ jobs:
     name: Fixture browser specs (leg ${{ matrix.leg }})
     if: needs.route.outputs.run == 'true'
     runs-on: ubuntu-latest
-    # The longest leg carries the primary UI coverage crawl
+    # Leg 1 carries the primary UI coverage crawl
     # (qa/ui-coverage-primary-crawl.spec.js, about 9 minutes, with its own
     # 16-minute test timeout); keep headroom over that.
     timeout-minutes: 25
@@ -1118,11 +1126,8 @@ jobs:
       max-parallel: 4
       matrix:
         include:
-          # Leg 1 also runs the once-only checks: the checked-in demo
-          # integrity, the public docs and screenshots, and the current-source
-          # demo smoke with the artifact-aware JavaScript unit suite.
           - leg: "1"
-            smoke: true
+            smoke: false
             specs: >-
               qa/ui-coverage-primary-crawl.spec.js
               qa/saved-view-selection.spec.js
@@ -1141,8 +1146,11 @@ jobs:
               qa/heatmap-temperature-bands.spec.js
               qa/ui-a11y-narrow-layout.spec.js
               qa/header-and-disk-path-layout.spec.js
+          # Leg 4 also runs the once-only checks: the checked-in demo
+          # integrity, the public docs and screenshots, and the current-source
+          # demo smoke with the artifact-aware JavaScript unit suite.
           - leg: "4"
-            smoke: false
+            smoke: true
             specs: >-
               qa/admin-draft-target-ownership.spec.js
               qa/release-contract.spec.js
@@ -1164,7 +1172,7 @@ jobs:
 
       - name: Install runtime dependencies
         run: |
-          python -m pip install -r requirements.txt
+          python -m pip install --require-hashes -r requirements.lock
           python -m pip check
 
       - name: Load every setup package with the target release and Docker Compose
@@ -1365,7 +1373,7 @@ jobs:
           # (tests/test_ci_contract.py) holds this pattern to that set, and
           # each runner's unmutated run fails when its tests read a tracked
           # file this pattern misses (tests/mutation/read_trace/).
-          pattern='^(app/.*|history_service/.*|qa/ui-crawl/.*|qa/ui-states\.json|scripts/(build_current_source_browser_fixture|build_ui_crawl_fixture|preview_system_sas_fabric)\.py|tests/js/helpers/.*|tests/js/fabric_topology[^/]*\.test\.js|tests/js/fabric_linux_sas_transport\.test\.js|tests/js/fabric_aggregate_provenance\.test\.js|tests/fixtures/.*|tests/mutation/.*|tests/(__init__|inventory_fixtures|topology_generality_fixtures|test_inventory|test_core_fabric_direct_paths|test_sas_fabric|test_core_fabric_legacy_controller|test_linux_sas_transport|test_fabric_topology_fixture|test_core_adapter_summary_admission|test_topology_mutation_runners|test_history_bulk_bounds|test_snapshot_export|wait_bounds)\.py|package(-lock)?\.json|requirements[^/]*\.txt|\.github/workflows/ci\.yml)$'
+          pattern='^(app/.*|history_service/.*|qa/ui-crawl/.*|qa/ui-states\.json|scripts/(build_current_source_browser_fixture|build_ui_crawl_fixture|preview_system_sas_fabric)\.py|tests/js/helpers/.*|tests/js/fabric_topology[^/]*\.test\.js|tests/js/fabric_linux_sas_transport\.test\.js|tests/js/fabric_aggregate_provenance\.test\.js|tests/fixtures/.*|tests/mutation/.*|tests/(__init__|inventory_fixtures|topology_generality_fixtures|test_inventory|test_core_fabric_direct_paths|test_sas_fabric|test_core_fabric_legacy_controller|test_linux_sas_transport|test_fabric_topology_fixture|test_core_adapter_summary_admission|test_topology_mutation_runners|test_history_bulk_bounds|test_snapshot_export|wait_bounds)\.py|package(-lock)?\.json|requirements[^/]*\.(txt|lock)|\.github/workflows/ci\.yml)$'
           # The changed names go to a file first: a pipe into an early-exiting
           # grep can kill git with SIGPIPE and, under pipefail, skip the run.
           changed="${RUNNER_TEMP:-/tmp}/topology-changed-files.txt"
@@ -1408,14 +1416,14 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: |
-            requirements.txt
+            requirements.lock
             requirements-dev.txt
 
       - name: Install Python dependencies
         if: steps.scope.outputs.run == 'true' && matrix.part == 'backend'
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt
+          python -m pip install --require-hashes -r requirements.lock
           python -m pip install -r requirements-dev.txt
           python -m pip check
 
