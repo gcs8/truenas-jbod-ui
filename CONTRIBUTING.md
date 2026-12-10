@@ -910,12 +910,15 @@ Rules:
 7. Public-demo output must not contain real hostnames, private IPs, serials,
    WWNs/SAS addresses, keys, configured system names, credentials, or secrets.
 
-At release time, regenerate and verify from a clean checkout of the release commit:
+For a stable release, squash-merge the version bump and final demo inputs into
+`main` first. In a separate artifact-only PR, generate `public-demo/index.html`
+with `--source-revision` set to the **landed squash commit**, not a commit from
+the source PR. Follow [Public demo rebuild](docs/RELEASE_CHECKLIST.md#public-demo-rebuild)
+for the build and screenshot review. Then verify the artifact PR from a clean
+checkout:
 
 ```bash
 python -m unittest tests.test_public_demo_fixture tests.test_public_demo_deterministic -v
-SOURCE_COMMIT="$(git rev-parse HEAD)"
-python scripts/build_public_demo.py --output public-demo/index.html --source-revision "$SOURCE_COMMIT"
 python scripts/build_public_demo.py --output public-demo/index.html --check
 python scripts/check_public_demo_artifact.py public-demo --require-current
 python scripts/check_public_docs.py

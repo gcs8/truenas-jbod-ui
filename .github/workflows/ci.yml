@@ -1199,7 +1199,18 @@ jobs:
 
       - name: Verify checked-in public demo is publishable
         if: matrix.smoke
-        run: python scripts/check_public_demo_artifact.py public-demo
+        run: |
+          set -euo pipefail
+          source_root="$PWD"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            # The preview merge's first parent is the exact base it tested.
+            # Check the candidate artifact against that history: a squash
+            # will not preserve commits reachable only from the second parent.
+            source_root=$(mktemp -d "$RUNNER_TEMP/demo-pr-base.XXXXXXXX")
+            git worktree add --detach --no-checkout "$source_root" "${GITHUB_SHA}^1"
+            trap 'git worktree remove --force "$source_root"' EXIT
+          fi
+          python scripts/check_public_demo_artifact.py public-demo --source-root "$source_root"
 
       - name: Verify current README, Wiki, and screenshots
         if: matrix.smoke

@@ -62,7 +62,14 @@ The banner shows two different identities:
 
 The leading source-parity manifest also records the artifact hash and the combined source/output hash. `scripts/check_public_demo_artifact.py` checks every field and requires the recorded source revision to be an ancestor of the current checkout. By default it reads the declared inputs at that recorded revision, so a pull request that changes a demo input still passes as long as the artifact is an exact build of the commit it records. With `--require-current`, used when a release is cut, it also rejects any declared input changed after that revision.
 
-The demo is rebuilt when a stable release is cut, not in every pull request or prerelease, so between stable releases it trails `main`. The release uses two commits: the first freezes the source graph, and the next adds the artifact generated with `--source-revision` set to that first commit. This avoids claiming that a file contains the Git commit that already contains the same file. `docs/RELEASE_CHECKLIST.md` ("Public demo rebuild") has the steps, and `scripts/validate_release_wrap.py <version> --public-demo-only` refuses a release until they are done.
+Between stable releases the checked-in demo trails `main`; prereleases do not rebuild it.
+A stable release uses two PRs. The first freezes the version and demo inputs and
+is squash-merged into `main`. The second is artifact-only: it rebuilds the HTML
+with `--source-revision` set to that squash commit and records the screenshot
+review. PR CI requires the recorded revision to be reachable from the PR base,
+so a commit that exists only on the release branch cannot supply the demo.
+`scripts/validate_release_wrap.py <version> --public-demo-only` checks the
+artifact and screenshot review before tagging.
 
 ## Screenshot provenance
 
@@ -97,14 +104,12 @@ before publication.
 
 ## Build and local verification
 
-At release time, build from the committed release source:
+Build `public-demo/index.html` using [Public demo rebuild](RELEASE_CHECKLIST.md#public-demo-rebuild).
+In the artifact PR, check the reviewed bytes against the frozen inputs without rewriting the file:
 
 ```bash
-SOURCE_COMMIT="$(git rev-parse HEAD)"
-python3 scripts/build_public_demo.py \
-  --source-revision "$SOURCE_COMMIT" \
-  --output public-demo/index.html
-python3 scripts/check_public_demo_artifact.py public-demo
+python3 scripts/build_public_demo.py --output public-demo/index.html --check
+python3 scripts/check_public_demo_artifact.py public-demo --require-current
 ```
 
 The screenshot and documentation gates are separate:

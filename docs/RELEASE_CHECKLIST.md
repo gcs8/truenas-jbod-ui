@@ -32,8 +32,8 @@ The goal is to make releases boring, repeatable, and easy to audit later.
   release that documents the gap, remediation, and full gate evidence.
 - If this checklist changes during release prep, rerun or re-evaluate the
   affected gates and update the release wrap before cutting the tag.
-- Every stable release rebuilds the public demo from the release source. Pull
-  requests do not, so the checked-in demo is normally older than `main`. Follow
+- Every stable release rebuilds the public demo from the release source. Ordinary
+  pull requests do not, so the checked-in demo is normally older than `main`. Follow
   "Public demo rebuild" below before tagging. The pre-tag and final validators
   and the GHCR release workflow run
   `python scripts/validate_release_wrap.py <version> --public-demo-only` and
@@ -112,10 +112,10 @@ python scripts/validate_release_wrap.py "$version" \
 2. Confirm scope, release branch, version, and whether the release is a normal
    feature release, patch, hotfix, docs-only correction, or process correction.
 3. Draft or update the release notes and release wrap before tagging. Bump
-   `app/__init__.py` to the release version. For a stable release, do the
-   "Public demo rebuild" below from that commit; a prerelease skips it (see
-   "Prereleases"). `validate_release_wrap.py <version> --public-demo-only`
-   must pass before the next step.
+   `app/__init__.py` to the release version. For a stable release, follow
+   "Public demo rebuild" through the `--public-demo-only` check and leave
+   the artifact PR open for the remaining pre-tag gates. A prerelease skips
+   the rebuild (see "Prereleases").
 4. Run local unit, syntax, hygiene, Docker health, optional-sidecar, browser,
    feature-specific, public-demo, perf, docs/wiki source-diff, and privacy gates.
 5. Run the Linux QA Docker restore gate and restored-stack perf/browser gates.
@@ -426,28 +426,38 @@ Required for every stable release; a prerelease skips it. Ordinary pull
 requests leave the demo alone, so this is the only place it catches up with
 the source.
 
-1. On the release branch, after the version bump and the last source change,
-   commit, then build from that exact commit:
+1. Squash-merge the source-freeze PR into `main` first. Include the version
+   bump and final demo inputs, but leave the demo and screenshots unchanged.
+2. Set `freeze_pr` to the merged PR number. In a clean checkout, start the
+   artifact-only PR from `origin/main`. Use the squash commit on `main` as
+   the source revision, not the old release-branch head:
 
    ```bash
-   release_source_commit="$(git rev-parse HEAD)"
+   set -euo pipefail
+   git fetch origin main
+   release_source_commit="$(gh pr view "$freeze_pr" --json mergeCommit --jq '.mergeCommit.oid')"
+   git merge-base --is-ancestor "$release_source_commit" origin/main
+   git switch -c "release/demo-${version}" origin/main
    python scripts/build_public_demo.py --output public-demo/index.html \
      --source-revision "$release_source_commit"
    python scripts/check_public_demo_artifact.py public-demo --require-current
    ```
 
-2. Commit the rebuilt artifact, push, and recapture the screenshots from that
-   commit with the pinned Linux workflow in "Screenshots" below.
-3. Review the exact PNG bytes, set `pixel_review` to `PASS`, and update
-   `docs/PUBLIC_SCREENSHOT_REVIEW.md`.
+   PR CI checks the recorded revision against the PR base. `--require-current`
+   also checks that the declared inputs still match. If an input changed on
+   `main` after the freeze, settle the release source on `main` before rebuilding.
+3. Commit `public-demo/index.html` and push the artifact branch. Recapture the
+   screenshots from that commit with the pinned Linux workflow in "Screenshots"
+   below. Add the reviewed PNGs, manifest, and `docs/PUBLIC_SCREENSHOT_REVIEW.md`
+   to the same PR; set `pixel_review` to `PASS` only after reviewing the bytes.
 4. Run the release gate. It must print `Public demo is current for release`:
 
    ```bash
    python scripts/validate_release_wrap.py "$version" --public-demo-only
    ```
 
-5. Merge the release pull request with a merge commit, not a squash, so the
-   recorded source commit stays reachable from `main` and the tag.
+5. Once the pre-tag gates pass, squash-merge the artifact PR. Rerun the release
+   gate on the resulting `main` commit before tagging it.
 
 The same check runs in `.github/workflows/publish-ghcr.yml` when the GitHub
 release is published, and fails before any image is pushed if a step was
@@ -593,8 +603,9 @@ owner-approved `workflow_dispatch`.
 - add the completed checklist evidence table to the release wrap before the
   tag is cut
 - if the release changes public-demo behavior or data, review the synthetic
-  fixture at `tests/fixtures/public_demo/public_demo.json`, then regenerate and
-  verify the checked-in artifact from a clean checkout:
+  fixture at `tests/fixtures/public_demo/public_demo.json` in the source-freeze
+  PR. After the "Public demo rebuild" and screenshot review, verify the
+  artifact PR from a clean checkout without overwriting the reviewed bytes:
   - on POSIX, use failure-safe temporary-file and environment cleanup:
 
     ```bash
@@ -605,10 +616,8 @@ owner-approved `workflow_dispatch`.
     }
     trap cleanup_public_demo_check EXIT
     python -m unittest tests.test_public_demo_fixture tests.test_public_demo_deterministic -v
-    public_demo_source_commit="$(git rev-parse HEAD)"
-    python scripts/build_public_demo.py --output public-demo/index.html --source-revision "$public_demo_source_commit"
     python scripts/build_public_demo.py --output public-demo/index.html --check
-    python scripts/check_public_demo_artifact.py public-demo
+    python scripts/check_public_demo_artifact.py public-demo --require-current
     python scripts/check_public_docs.py
     python scripts/check_public_screenshots.py
     python scripts/build_current_source_browser_fixture.py --output "$slot_focus_artifact"
@@ -621,10 +630,8 @@ owner-approved `workflow_dispatch`.
     ```powershell
     try {
         & .\.venv\Scripts\python.exe -m unittest tests.test_public_demo_fixture tests.test_public_demo_deterministic -v
-        $public_demo_source_commit = (git rev-parse HEAD).Trim()
-        & .\.venv\Scripts\python.exe scripts/build_public_demo.py --output public-demo\index.html --source-revision $public_demo_source_commit
         & .\.venv\Scripts\python.exe scripts/build_public_demo.py --output public-demo\index.html --check
-        & .\.venv\Scripts\python.exe scripts/check_public_demo_artifact.py public-demo
+        & .\.venv\Scripts\python.exe scripts/check_public_demo_artifact.py public-demo --require-current
         & .\.venv\Scripts\python.exe scripts/check_public_docs.py
         & .\.venv\Scripts\python.exe scripts/check_public_screenshots.py
         $slot_focus_artifact = [System.IO.Path]::GetTempFileName()
