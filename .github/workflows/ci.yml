@@ -1200,6 +1200,7 @@ jobs:
       - name: Verify checked-in public demo is publishable
         if: matrix.smoke
         run: |
+          set -euo pipefail
           source_root="$PWD"
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             # The preview merge's first parent is the exact base it tested.
