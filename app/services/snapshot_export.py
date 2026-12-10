@@ -919,6 +919,11 @@ class SnapshotExportService:
                 )
                 for original, exported in zip(storage_view_runtime.views, storage_view_runtime_for_export.views, strict=True):
                     exported.id = storage_view_aliases[original.id]
+                    # Inventory copies the backing enclosure label into snapshot-backed slot targets.
+                    if original.backing_enclosure_label:
+                        for slot, out in zip(original.slots, exported.slots, strict=True):
+                            if slot.target_system_label == original.backing_enclosure_label:
+                                out.target_system_label = exported.backing_enclosure_label
 
                 # Map order entries from the original ids. Token redaction can
                 # rewrite a view id that equals an enclosure id to the
