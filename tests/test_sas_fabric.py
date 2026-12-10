@@ -6991,10 +6991,10 @@ class SasFabricParserAndIdentityRegressionTests(unittest.TestCase):
             proj.mark_inventory_identities(SimpleNamespace(slots=slots))
             return proj.port_census[0]
 
-        for non_hex in ("/dev/sg0", "mapped_enclosure_0", zero, f"{enc_a}+{enc_b}", f"{enc_a}::drawer_a", f"{enc_b}::drawer_a", f"0x{enc_a.upper()}"):
-            with self.subTest(enclosure_id=non_hex):
-                self.assertNotIn("remote_address_state", run([(non_hex, 0)], enc_a))
-        self.assertEqual(run([(enc_b, 0)], enc_a).get("remote_address_state"), "ambiguous")
+        for eid in ("/dev/sg0", "mapped_enclosure_0", zero, f"{enc_a}+{enc_b}", f"{enc_a}::drawer_a", f"0x{enc_a.upper()}"):
+            self.assertNotIn("remote_address_state", run([(eid, 0)], enc_a), eid)
+        for eid in (enc_b, f"{enc_b}::drawer_a"):
+            self.assertEqual(run([(eid, 0)], enc_a).get("remote_address_state"), "ambiguous", eid)
         self.assertNotIn("remote_address_state", run([(enc_b, 0)], "/dev/sg0"))
         self.assertNotIn("remote_address_state", run([(enc_b, 0)], zero))
         self.assertEqual(run([("/dev/sg0", 0), ("/dev/sg1", 0)], enc_a).get("remote_address_state"), "ambiguous")

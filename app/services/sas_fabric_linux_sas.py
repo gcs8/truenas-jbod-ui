@@ -429,7 +429,11 @@ class _Projection:
         bays: dict[str, set[tuple[str | None, str, Any]]] = defaultdict(set)
         for slot in getattr(snapshot, "slots", None) or []:
             if key(slot.sas_address):
-                bays[key(slot.sas_address)].add((logical_id(slot.enclosure_id), key(slot.enclosure_id), slot.slot))
+                # Compare the physical enclosure to sysfs, but keep each drawer's bay distinct.
+                enclosure_id = slot.enclosure_id or ""
+                base, separator, drawer = enclosure_id.rpartition("::")
+                physical_id = logical_id(base if separator and drawer else enclosure_id)
+                bays[key(slot.sas_address)].add((physical_id, key(enclosure_id), slot.slot))
         for record in self.port_census:
             if record["remote_kind"] != "end_device" or not key(record["remote_sas_address"]):
                 continue

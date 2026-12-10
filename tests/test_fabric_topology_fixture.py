@@ -698,7 +698,10 @@ class TransportAddressIdentityTests(unittest.TestCase):
                 self.assertTrue(ok)
                 records = [r for r in fabric["raw"]["sas_transport_ports"] if r["remote_kind"] == "end_device"]
                 self.assertEqual(len(records), 1)
-                self.assertNotIn("remote_address_state", records[0])
+                if slot_enclosure_id == f"{other_enc}::drawer_a":
+                    self.assertEqual(records[0].get("remote_address_state"), "ambiguous")
+                else:
+                    self.assertNotIn("remote_address_state", records[0])
 
 
 if __name__ == "__main__":

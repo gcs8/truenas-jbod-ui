@@ -350,7 +350,7 @@ class SnapshotRedactorIdentifierKeyTests(unittest.TestCase):
                     label="Offline View",
                     kind="nvme_carrier",
                     template_id="nvme-4",
-                    slot_layout=[[0]],
+                    slot_layout=[[0, 1]],
                     source="inventory_binding",
                     backing_enclosure_id="enc-01",
                     backing_enclosure_label="Offline Enclosure Label",
@@ -361,7 +361,7 @@ class SnapshotRedactorIdentifierKeyTests(unittest.TestCase):
                         serials=["ABSENTSERIAL7777", "BOUNDSERIAL8888"],
                     ),
                     matched_count=1,
-                    slot_count=1,
+                    slot_count=2,
                     slots=[
                         StorageViewRuntimeSlot(
                             slot_index=0,
@@ -374,6 +374,14 @@ class SnapshotRedactorIdentifierKeyTests(unittest.TestCase):
                             snapshot_slot=0,
                             snapshot_enclosure_id="enc-01",
                             serial="BOUNDSERIAL8888",
+                        ),
+                        StorageViewRuntimeSlot(
+                            slot_index=1,
+                            slot_label="Bay 2",
+                            target_system_label="Offline Enclosure Label",
+                            occupied=False,
+                            state="empty",
+                            source="placeholder",
                         ),
                     ],
                 ),
@@ -415,6 +423,8 @@ class SnapshotRedactorIdentifierKeyTests(unittest.TestCase):
         self.assertEqual(slot["target_system_id"], view["binding"]["target_system_id"])
         self.assertEqual(view["binding"]["serials"], ["...7777", "...8888"])
         self.assertEqual(slot["serial"], "...8888")
+        self.assertRegex(slot["target_system_label"], r"^host-\d+$")
+        self.assertEqual(view["slots"][1]["target_system_label"], view["backing_enclosure_label"])
 
 
 class SnapshotRedactorHostnameFormTests(unittest.TestCase):
