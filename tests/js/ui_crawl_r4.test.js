@@ -746,13 +746,18 @@ test("#1702 supervisor recovers overrunning leases with stale or mismatched clea
   wdServer.close();
 });
 
+// During setup the watchdog gets the full observation window for its first CLEAR/read.
+// Switch to the short-grace supervisor only while that watchdog request is held.
+const WATCHDOG_HANDOFF = { graceMs: 15_000, recheckStaleMs: 15_000 };
+
 test("#1702 slow successful CLEAR refreshes watchdog ownership without duplicate CLEAR or false overrun abort", async (t) => {
   const lit = new Set(["5"]);
   let clearCount = 0;
+  const releaseClear = Promise.withResolvers();
   const server = http.createServer((request, response) => {
     let body = "";
     request.on("data", (chunk) => { body += chunk; });
-    request.on("end", () => {
+    request.on("end", async () => {
       const url = new URL(request.url, "http://127.0.0.1");
       response.setHeader("Content-Type", "application/json");
       const led = /^\/api\/slots\/(\d+)\/led$/.exec(url.pathname);
@@ -760,14 +765,11 @@ test("#1702 slow successful CLEAR refreshes watchdog ownership without duplicate
         const payload = JSON.parse(body || "{}");
         if (payload.action === "CLEAR") {
           clearCount += 1;
-          // Deliberately slower than both leaseMs + graceMs (600ms) and clearingTimeoutMs (400ms).
-          setTimeout(() => {
-            lit.delete(led[1]);
-            response.end(JSON.stringify({
-              ok: true, slot: Number(led[1]), identify_active: false, requested_active: false, lease_generation: payload.lease_generation,
-            }));
-          }, 900);
-          return;
+          if (clearCount === 1) await releaseClear.promise;
+          lit.delete(led[1]);
+          return response.end(JSON.stringify({
+            ok: true, slot: Number(led[1]), identify_active: false, requested_active: false, lease_generation: payload.lease_generation,
+          }));
         }
       }
       if (url.pathname === "/api/inventory") {
@@ -780,7 +782,7 @@ test("#1702 slow successful CLEAR refreshes watchdog ownership without duplicate
   leftovers.push(() => { server.closeAllConnections(); server.close(); });
   const origin = await new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve(`http://127.0.0.1:${server.address().port}`)));
 
-  const { LedLedger, armedEntry } = req("qa/ui-crawl/ledger");
+  const { LedLedger, armedEntry, monoNow } = req("qa/ui-crawl/ledger");
   const { startLedSupervisor } = req("qa/ui-crawl/led-supervisor");
   const dir = tmpDir("slow-clear-handoff");
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -793,11 +795,24 @@ test("#1702 slow successful CLEAR refreshes watchdog ownership without duplicate
   leftovers.push(() => watchdog.kill("SIGKILL"));
   await waitFor(() => ledger.watchdogAlive(process.pid), () => "watchdog did not start heartbeating", 4000);
 
-  const supervisor = await startLedSupervisor({
-    ledger, intervalMs: 50, graceMs: 100, verifyMs: 1000, requestMs: 5000, clearingTimeoutMs: 400, recheckMs: 150,
-  });
+  let supervisor = await startLedSupervisor({ ledger, ...WATCHDOG_HANDOFF });
   try {
     const lease = ledger.arm(armedEntry(`${origin}/api/slots/5/led?system_id=sys-a&enclosure_id=enc-1`, "main.led"));
+    await waitFor(() => clearCount === 1, () => "watchdog CLEAR never arrived", 5000);
+    assert.deepEqual(supervisor.events, []);
+    await supervisor.stop();
+    const clearingTimeoutMs = 1000;
+    supervisor = await startLedSupervisor({
+      ledger, intervalMs: 50, graceMs: 100, verifyMs: 1000, requestMs: 5000, clearingTimeoutMs, recheckMs: 150,
+    });
+    // Keep CLEAR in flight through a whole claim lifetime with the competing supervisor running.
+    const refreshedAfter = monoNow() + clearingTimeoutMs;
+    await waitFor(() => {
+      const entry = ledger.entries().find((e) => e.requestId === lease.requestId);
+      return clearCount > 1 || (entry?.clearingOwner === "watchdog" && entry.clearingMono >= refreshedAfter);
+    }, () => "watchdog did not refresh its in-flight CLEAR claim", 4000);
+    assert.equal(clearCount, 1, "supervisor must defer to the refreshed watchdog claim");
+    releaseClear.resolve();
     await waitFor(() => {
       const entry = ledger.entries().find((e) => e.requestId === lease.requestId);
       return Boolean(entry && entry.watchdogClearedAt && entry.watchdogClearedRequestId === lease.requestId && !lit.has("5"));
@@ -810,6 +825,7 @@ test("#1702 slow successful CLEAR refreshes watchdog ownership without duplicate
     const settled = ledger.entries().find((e) => e.requestId === lease.requestId);
     assert.ok(Number.isFinite(settled.watchdogRecheckedMono), "watchdog stamps monotonic post-clear recheck progress");
   } finally {
+    releaseClear.resolve();
     await supervisor.stop();
     watchdog.kill("SIGKILL");
     await new Promise((resolve) => watchdog.once("exit", resolve));
@@ -941,9 +957,7 @@ test("#1702 overlapping slow post-clear readIdentify coordinates clearing owners
   leftovers.push(() => watchdog.kill("SIGKILL"));
   await waitFor(() => ledger.watchdogAlive(process.pid), () => "watchdog did not start heartbeating", 4000);
 
-  const supervisor = await startLedSupervisor({
-    ledger, intervalMs: 40, graceMs: 100, verifyMs: 2000, requestMs: 5000, clearingTimeoutMs: 2000, recheckMs: 200, recheckStaleMs: 420,
-  });
+  let supervisor = await startLedSupervisor({ ledger, ...WATCHDOG_HANDOFF });
   try {
     const lease = ledger.arm(armedEntry(`${origin}/api/slots/5/led?system_id=sys-a&enclosure_id=enc-1`, "main.led"));
     // Step 1: watchdog completes the initial CLEAR (#1) and stamps watchdogClearedMono.
@@ -960,6 +974,12 @@ test("#1702 overlapping slow post-clear readIdentify coordinates clearing owners
     lit.add("5");
     holdSecondClear = Promise.withResolvers();
     holdPostClearReads = true;
+    await waitFor(() => heldReads.length === 1, () => "watchdog post-clear read never arrived", 5000);
+    assert.deepEqual(supervisor.events, []);
+    await supervisor.stop();
+    supervisor = await startLedSupervisor({
+      ledger, intervalMs: 40, graceMs: 100, verifyMs: 2000, requestMs: 5000, clearingTimeoutMs: 2000, recheckMs: 200, recheckStaleMs: 420,
+    });
     await waitFor(() => heldReads.length === 2, () => `expected 2 overlapping post-clear reads, saw ${heldReads.length}`, 5000);
 
     // Release watchdog's read first: watchdog claims clearing ownership and starts CLEAR #2.
@@ -1058,9 +1078,7 @@ test("#1702 supervisor skips duplicate CLEAR when slow readIdentify resolves aft
   leftovers.push(() => watchdog.kill("SIGKILL"));
   await waitFor(() => ledger.watchdogAlive(process.pid), () => "watchdog did not start heartbeating", 4000);
 
-  const supervisor = await startLedSupervisor({
-    ledger, intervalMs: 40, graceMs: 100, verifyMs: 2000, requestMs: 5000, clearingTimeoutMs: 2000, recheckMs: 200, recheckStaleMs: 420,
-  });
+  let supervisor = await startLedSupervisor({ ledger, ...WATCHDOG_HANDOFF });
   try {
     const lease = ledger.arm(armedEntry(`${origin}/api/slots/5/led?system_id=sys-a&enclosure_id=enc-1`, "main.led"));
     await waitFor(() => {
@@ -1073,6 +1091,12 @@ test("#1702 supervisor skips duplicate CLEAR when slow readIdentify resolves aft
     // BEFORE releasing supervisor's stale read (which captured identify_active: true).
     lit.add("5");
     holdPostClearReads = true;
+    await waitFor(() => heldReads.length === 1, () => "watchdog post-clear read never arrived", 5000);
+    assert.deepEqual(supervisor.events, []);
+    await supervisor.stop();
+    supervisor = await startLedSupervisor({
+      ledger, intervalMs: 40, graceMs: 100, verifyMs: 2000, requestMs: 5000, clearingTimeoutMs: 2000, recheckMs: 200, recheckStaleMs: 420,
+    });
     await waitFor(() => heldReads.length === 2, () => `expected 2 overlapping reads, saw ${heldReads.length}`, 5000);
 
     holdPostClearReads = false;
