@@ -21,6 +21,7 @@ from contextlib import ExitStack, closing, contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from email.message import Message
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
@@ -6854,6 +6855,50 @@ def _storage_view_smart_batch_reply(summary: dict[str, object]):
 
 
 class HistoryCollectorTests(unittest.TestCase):
+    def test_source_fetch_refuses_redirects_and_caps_responses_at_24_mib(self) -> None:
+        limit = 24 * 1024 * 1024
+        at_limit = b'{"slots":[]}'.ljust(limit)
+        requests = []
+
+        class Source(BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append(self.path)
+                if self.path == "/redirect":
+                    self.send_response_only(302)
+                    self.send_header("Location", "/at-limit")
+                    self.end_headers()
+                    return
+                self.send_response_only(200)
+                if self.path == "/declared-over":
+                    self.send_header("Content-Length", str(limit + 1))
+                    self.end_headers()
+                    return
+                self.end_headers()
+                self.wfile.write(at_limit)
+                if self.path == "/streamed-over":
+                    self.wfile.write(b" ")
+
+        server = self.enterContext(HTTPServer(("127.0.0.1", 0), Source))
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        self.enterContext(patch.dict(os.environ, no_proxy="127.0.0.1"))
+        collector = HistoryCollector(HistorySettings(source_base_url=f"http://127.0.0.1:{server.server_port}"), MagicMock())
+
+        def fetch(path):
+            return collector._fetch_json_sync(path, {}, "GET", None, {})
+
+        with self.subTest(path="/redirect"):
+            with self.assertRaises(HistorySourceError) as rejected:
+                fetch("/redirect")
+            self.assertEqual(rejected.exception.status_code, 302)
+            self.assertEqual(requests, ["/redirect"])
+        self.assertEqual(fetch("/at-limit"), {"slots": []})
+        for path in ("/declared-over", "/streamed-over"):
+            with self.subTest(path=path), self.assertRaisesRegex(HistorySourceError, f"exceeded {limit} bytes"):
+                fetch(path)
+
     def test_ipmi_snapshot_requires_healthy_bmc_source(self) -> None:
         snapshot = {
             "selected_system_platform": "ipmi",
