@@ -1508,6 +1508,7 @@ class ParsersSmartModuleTests(unittest.TestCase):
         "_record_unmapped_ses_slot", "_replace_ses_device_names", "_reported", "_reported_cache_flag",
         "_reported_kelvin", "_reported_namespace_eui64", "_reported_object", "_reported_sas_address",
         "_reported_test_text", "_reported_text", "_reported_threshold", "_sas_port_row", "_sata_phy_event_row",
+        "_select_sas_phy",
         "_scan_sg_ses_signed_decimal", "_scsi_gigabytes_processed_to_bytes", "_search_lsscsi_transport",
         "_ses_candidate_presence", "_ses_control_host", "_ses_control_slot_number",
         "_ses_enclosures_share_identity", "_ses_evidence_strength", "_ses_input_exceeds_bounds",
@@ -1554,7 +1555,7 @@ class ParsersSmartModuleTests(unittest.TestCase):
         "_parse_enabled_disabled", "SMARTCTL_CACHE_TOGGLE_PREFIXES", "SMART_SUMMARY_UNREAD_MESSAGE",
         "_finalize_summary", "_NVME_HEALTH_FIELDS", "_derived_unread", "_extract_smartctl_traffic_and_wear",
         "_SMART_LATEST_TEST_FIELDS", "_SCSI_SELF_TEST_INDEX_REGEX", "_reported_test_text",
-        "_extract_smartctl_latest_test", "_reported_sas_address", "_extract_smartctl_sas_phy",
+        "_extract_smartctl_latest_test", "_reported_sas_address", "_extract_smartctl_sas_phy", "_select_sas_phy",
         "SMART_SAS_PORT_ROW_CAP", "SMART_SATA_PHY_EVENT_CAP", "_SMART_ROW_CONFLICT", "_SMART_ROW_MISSING",
         "_BoundedIdentityRows", "SMART_COUNTER_METADATA_MAX_CHARS", "_smart_counter_metadata", "_sas_port_row",
         "_extract_smartctl_sas_ports", "_SAS_PORT_TEXT_LABELS", "_extract_smartctl_sas_ports_text",
@@ -1584,7 +1585,7 @@ class ParsersSmartModuleTests(unittest.TestCase):
         import app.services.parsers as parsers
         import app.services.parsers_smart as smart
 
-        self.assertEqual(len(self.MOVED_NAMES), 84)
+        self.assertEqual(len(self.MOVED_NAMES), 85)
         smart_names = {name for name in vars(smart) if not name.startswith("__")}
         self.assertEqual(smart_names, set(self.MOVED_NAMES) | set(self.SMART_IMPORTS))
         self.assertEqual(sorted(set(self.BASE_PARSERS_NAMES) - set(dir(parsers))), [])

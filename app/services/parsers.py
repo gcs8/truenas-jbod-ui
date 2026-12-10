@@ -75,6 +75,7 @@ from app.services.parsers_smart import (  # noqa: F401 - re-exported; callers im
     _extract_smartctl_latest_test,
     _reported_sas_address,
     _extract_smartctl_sas_phy,
+    _select_sas_phy,
     SMART_SAS_PORT_ROW_CAP,
     SMART_SATA_PHY_EVENT_CAP,
     _SMART_ROW_CONFLICT,

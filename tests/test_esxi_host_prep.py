@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from pydantic import ValidationError
-from admin_service.services.esxi_host_prep import ESXiHostPrepService
+from admin_service.services.esxi_host_prep import ESXiHostPrepService, HostPrepStagingQuotaError
 from app.models.domain import ESXiHostPrepInstallRequest
 from app.services.ssh_probe import SSHCommandResult
 
@@ -342,6 +342,11 @@ class ESXiHostPrepServiceTests(unittest.TestCase):
                 summary,
                 {"removed": 0, "skipped": 1, "failed": 0, "limited": False},
             )
+            self.assertEqual(service.list_staged_packages(), [])
+            with self.assertRaises(ValueError):
+                service.get_staged_package(staged["token"])
+            with self.assertRaises(HostPrepStagingQuotaError):
+                service.stage_package("another.vib", b"payload")
             self.assertEqual(unrelated_path.read_text(encoding="utf-8"), "preserve me")
             self.assertTrue(Path(str(staged["staged_path"])).is_file())
 
