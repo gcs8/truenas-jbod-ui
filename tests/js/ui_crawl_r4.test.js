@@ -832,8 +832,10 @@ test("#1702 supervisor recovers late IDENTIFY when watchdog verifies first CLEAR
   leftovers.push(() => watchdog.kill("SIGKILL"));
   await waitFor(() => ledger.watchdogAlive(process.pid), () => "watchdog did not start heartbeating", 4000);
 
+  // The watchdog owns the first CLEAR; test the supervisor's short stall window only after that handoff.
+  const initialClearTimeoutMs = 5000;
   const supervisor = await startLedSupervisor({
-    ledger, intervalMs: 50, graceMs: 100, verifyMs: 500, recheckStaleMs: 300,
+    ledger, intervalMs: 50, graceMs: initialClearTimeoutMs, verifyMs: 500, recheckStaleMs: 300,
   });
   let stalledHeartbeat = null;
   let recoverySupervisor = null;
@@ -844,7 +846,7 @@ test("#1702 supervisor recovers late IDENTIFY when watchdog verifies first CLEAR
     await waitFor(() => {
       const entry = ledger.entries().find((e) => e.requestId === lease.requestId);
       return Boolean(entry && entry.watchdogClearedAt && entry.watchdogClearedRequestId === lease.requestId && !appliance.lit.has("5"));
-    }, () => `watchdog did not complete initial clear: ${JSON.stringify(ledger.entries())}`, 5000);
+    }, () => `watchdog did not complete initial clear: ${JSON.stringify(ledger.entries())}`, initialClearTimeoutMs);
     assert.deepEqual(supervisor.events, [], "no supervisor overrun before stall");
 
     // Step 2: transition cleanly (no race with watchdog SIGKILL) to a stalled

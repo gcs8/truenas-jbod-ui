@@ -1549,6 +1549,14 @@ class ReadsDuringARunningRefreshTests(RefreshDeadlineTests):
         response = await asyncio.wait_for(request, timeout=ANSWER_CEILING_SECONDS)
         return response, loop.time() - started
 
+    async def read_before_source_refresh(self, request):
+        refresh = self.service._source_bundle_refresh_task
+        # A read that waits for the refresh must not pass by timing out and using the cache.
+        with patch.object(inventory_module, "SNAPSHOT_REFRESH_WAIT_SECONDS", HANG_TIMEOUT_SECONDS):
+            response = await asyncio.wait_for(request, timeout=ANSWER_CEILING_SECONDS)
+        self.assertTrue(refresh is not None and not refresh.done(), "read must finish while the refresh is running")
+        return response
+
     def assert_no_new_appliance_call(self) -> None:
         # Setup, then the running refresh's hung read: nothing was added behind it.
         self.assertEqual(self.appliance.reads, 2)
@@ -1808,9 +1816,8 @@ class ReadsDuringARunningRefreshTests(RefreshDeadlineTests):
         with patch.object(inventory_module, "BACKGROUND_REFRESH_DEADLINE_SECONDS", 60.0, create=True):
             # The shared source refresh hangs, but the shelf's view is current.
             await self.start_hung_source_refresh()
-            (status, _headers, content), elapsed = await self.timed(self.export())
+            status, _headers, content = await self.read_before_source_refresh(self.export())
         self.assertEqual(status, 200, content[:300])
-        self.assertLess(elapsed, USER_WAIT_SECONDS)
         self.assertEqual(json.loads(content)["inventory_read_at"], current.last_updated.isoformat())
         self.assertIsNone(json.loads(content)["inventory_note"])
         self.assertIs(self.exported_snapshots[0], current)
@@ -2220,9 +2227,8 @@ class ReadsDuringARunningRefreshTests(RefreshDeadlineTests):
             await self.start_hung_source_refresh()
             for name, request in self.scoped_reads().items():
                 with self.subTest(route=name):
-                    (status, _headers, content), elapsed = await self.timed(request)
+                    status, _headers, content = await self.read_before_source_refresh(request)
                     self.assertEqual(status, 200, content[:300])
-                    self.assertLess(elapsed, USER_WAIT_SECONDS)
             self.assert_no_new_appliance_call()
 
     async def test_scoped_reads_with_no_cached_view_answer_retryably_or_from_cache(self) -> None:
@@ -2276,9 +2282,8 @@ class ReadsDuringARunningRefreshTests(RefreshDeadlineTests):
             await self.start_hung_source_refresh()
             for name, request in self.storage_view_reads().items():
                 with self.subTest(route=name):
-                    (status, _headers, content), elapsed = await self.timed(request)
+                    status, _headers, content = await self.read_before_source_refresh(request)
                     self.assertEqual(status, 200, content[:300])
-                    self.assertLess(elapsed, USER_WAIT_SECONDS)
             self.assert_no_new_appliance_call()
 
     async def test_storage_view_smart_and_history_with_an_expired_view_answer_from_it(self) -> None:
