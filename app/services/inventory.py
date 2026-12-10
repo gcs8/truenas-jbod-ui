@@ -3344,7 +3344,7 @@ class InventoryService(
             self.system.id,
             self.system.label,
             self.system.truenas.platform,
-            selected_enclosure_id,
+            effective_enclosure_id,
             snapshot.selected_enclosure_id,
             snapshot.selected_enclosure_label,
             snapshot.selected_enclosure_name,

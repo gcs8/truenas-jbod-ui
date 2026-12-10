@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import gzip
 import json
 import tempfile
 import threading
@@ -2863,6 +2864,52 @@ class UnwritableDataDirectoryRouteTests(unittest.TestCase):
 
 
 class HttpCompressionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_wire_encoding_respects_q_values_and_partial_responses(self) -> None:
+        from starlette.responses import Response
+        from app.http_compression import SmartGZipMiddleware
+
+        body = b"x" * 1024
+        for status, headers, accept, encoded in (
+            (200, {}, b"gzip;q=0.5", True),
+            (200, {}, b"*;q=0.5", True),
+            (200, {}, b"*;q=1, gzip;q=0", False),
+            (206, {}, b"gzip", False),
+            (200, {"Content-Range": "bytes 0-1023/2048"}, b"gzip", False),
+        ):
+            with self.subTest(status=status, headers=headers, accept=accept):
+                source = Response(body, status_code=status, headers=headers)
+                original_headers = dict(source.raw_headers)
+                scope = {"type": "http", "headers": [(b"accept-encoding", accept)]}
+                send = AsyncMock()
+                await SmartGZipMiddleware(source)(scope, AsyncMock(), send)
+                start, data = (c.args[0] for c in send.await_args_list)
+                wire_headers, wire_body = dict(start["headers"]), data["body"]
+                self.assertEqual(start["status"], status)
+                if encoded:
+                    self.assertEqual(wire_headers[b"content-encoding"], b"gzip")
+                    self.assertEqual(int(wire_headers[b"content-length"]), len(wire_body))
+                    self.assertEqual(gzip.decompress(wire_body), body)
+                else:
+                    self.assertEqual((wire_headers, wire_body), (original_headers, body))
+
+    async def test_unknown_length_stream_forwards_first_chunk_before_producer_finishes(self) -> None:
+        from starlette.responses import StreamingResponse
+        from app.http_compression import SmartGZipMiddleware
+
+        first = b"a" * 1024
+        send = AsyncMock()
+
+        async def chunks():
+            yield first
+            self.assertEqual(send.await_count, 2, "headers and first chunk must already be on the wire")
+            yield b"end"
+
+        scope = {"type": "http", "asgi": {"spec_version": "2.4"}, "headers": [(b"accept-encoding", b"gzip")]}
+        await SmartGZipMiddleware(StreamingResponse(chunks()))(scope, AsyncMock(), send)
+        start, *chunks_sent = (c.args[0] for c in send.await_args_list)
+        self.assertNotIn(b"content-encoding", dict(start["headers"]))
+        self.assertEqual([(c["body"], c["more_body"]) for c in chunks_sent], [(first, True), (b"end", True), (b"", False)])
+
     async def test_cancelled_gzip_keeps_budget_until_worker_exits(self) -> None:
         from starlette.responses import Response
         from app import http_compression
@@ -2881,8 +2928,10 @@ class HttpCompressionTests(unittest.IsolatedAsyncioTestCase):
                 await release.wait()
             raise RuntimeError("gzip failed")
 
+        # Leave exactly one worker-sized slot under the real 64 MiB cap.
+        occupied = 64 * 1024 * 1024 - len(body)
         with (
-            patch.object(http_compression, "_OFFLOAD_BUDGET_BYTES", len(body)),
+            patch.object(http_compression, "_offload_bytes_in_use", occupied),
             patch.object(asyncio, "to_thread", failing_worker),
         ):
             caller = asyncio.create_task(http_compression.compress_body(body, 5))
@@ -2899,10 +2948,11 @@ class HttpCompressionTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 release.set()
                 await asyncio.wait((worker,))
-            self.assertEqual(http_compression._offload_bytes_in_use, 0)
+            self.assertEqual(http_compression._offload_bytes_in_use, occupied)
+            self.assertIsNone(await http_compression.compress_body(body + b"x", 5))
             with self.assertRaisesRegex(RuntimeError, "gzip failed"):
                 await http_compression.compress_body(body, 5)
-            self.assertEqual(http_compression._offload_bytes_in_use, 0)
+            self.assertEqual(http_compression._offload_bytes_in_use, occupied)
 
 
 class InventoryResponseCacheTests(unittest.IsolatedAsyncioTestCase):

@@ -24473,7 +24473,7 @@ class SasFabricSnapshotCacheTests(unittest.IsolatedAsyncioTestCase):
                 return SasFabricSnapshot(available=True, warnings=[item.label for item in (kwargs.get("aliases") or [])])
 
             with patch("app.services.inventory.build_sas_fabric_snapshot", side_effect=fake_build):
-                first = await service.get_sas_fabric_snapshot(selected_enclosure_id="enc-a")
+                first = await service.get_sas_fabric_snapshot()
                 self.assertEqual(build_calls, 1)
                 self.assertEqual((first.snapshot_cache_state, first.source_cache_state), ("fresh", "fresh"))
 
