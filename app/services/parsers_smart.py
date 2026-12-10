@@ -683,6 +683,15 @@ def _reported_sas_address(container: dict[str, Any], key: str, unread: set[str],
     return _reported(container, key, lambda value: format_hex_identifier(_json_text(value)), unread, field)
 
 
+def _select_sas_phy(phys: list[dict[str, Any]], *, type_key: str) -> dict[str, Any] | None:
+    """First attached PHY in report order, otherwise the first reported PHY."""
+    for phy in phys:
+        address = format_hex_identifier(_json_text(phy.get("attached_sas_address")))
+        if address not in {None, "0x0"} or _json_text(phy.get(type_key)) not in {None, "no device attached"}:
+            return phy
+    return phys[0] if phys else None
+
+
 def _extract_smartctl_sas_phy(
     payload: dict[str, Any],
     unread: set[str] | None = None,
@@ -700,15 +709,7 @@ def _extract_smartctl_sas_phy(
             return None, None, None
         sas_port_phys.extend(phys)
 
-    selected_phy = next(
-        (
-            phy
-            for phy in sas_port_phys
-            if format_hex_identifier(_json_text(phy.get("attached_sas_address"))) not in {None, "0x0"}
-            or _json_text(phy.get("attached_device_type")) not in {None, "no device attached"}
-        ),
-        sas_port_phys[0] if sas_port_phys else None,
-    )
+    selected_phy = _select_sas_phy(sas_port_phys, type_key="attached_device_type")
     if not selected_phy:
         return None
     return (
@@ -788,7 +789,7 @@ def _smart_counter_metadata(value: Any) -> str | None:
     return normalize_text(value)
 
 
-def _sas_port_row(port: int, phy_id: int, phy: dict[str, Any]) -> dict[str, Any]:
+def _sas_port_row(port: int | None, phy_id: int | None, phy: dict[str, Any]) -> dict[str, Any]:
     # Optional metadata is reported text, never coerced from malformed JSON
     # values. Keep this admission local to the port-row readers.
     row = {
@@ -864,23 +865,29 @@ _SAS_PORT_TEXT_LABELS = {
 }
 
 
-def _extract_smartctl_sas_ports_text(output: str) -> list[dict[str, Any]] | None:
+def _extract_smartctl_sas_ports_text(output: str, *, fragments: bool = False) -> list[dict[str, Any]] | None:
     """Parse the SAS SSP port log text with the same identity and bounds as JSON.
 
     Identity comes from the ``relative target port id`` and ``phy identifier``
     lines. Each PHY block is admitted when the next header or the section end
-    arrives, so the scan never holds more than one in-progress PHY.
+    arrives, so the scan never holds more than one in-progress PHY. Headerless
+    enrichment fragments supply summary metadata only, never identified port rows.
     """
     rows = _BoundedIdentityRows(SMART_SAS_PORT_ROW_CAP)
-    active = False
+    best_fragment: dict[str, Any] | None = None
+    active = fragments
     port: int | None = None
     phy_id: int | None = None
     fields: dict[str, Any] = {}
 
     def flush() -> bool:
-        nonlocal phy_id, fields
+        nonlocal phy_id, fields, best_fragment
         admitted = True
-        if port is not None and phy_id is not None:
+        if fragments and fields:
+            row = _sas_port_row(None, None, fields)
+            best_fragment = (row if best_fragment is None else
+                             _select_sas_phy([best_fragment, row], type_key="attached_type"))
+        elif port is not None and phy_id is not None:
             admitted = rows.admit((port, phy_id), _sas_port_row(port, phy_id, fields))
         phy_id, fields = None, {}
         return admitted
@@ -906,8 +913,13 @@ def _extract_smartctl_sas_ports_text(output: str) -> list[dict[str, Any]] | None
             if match and int(match.group(1)) <= 255 and port is not None:
                 phy_id = int(match.group(1))
         elif (label := next((key for key in _SAS_PORT_TEXT_LABELS if line.startswith(key)), None)) is not None:
-            if phy_id is not None:
+            if phy_id is not None or fragments:
                 field = _SAS_PORT_TEXT_LABELS[label]
+                if fragments and (field.endswith("_count") or field == "attached_reason"):
+                    continue
+                if fragments and fields and (field in fields or field == "attached_device_type"):
+                    if not flush():
+                        return None
                 value = line[len(label):].strip()
                 fields[field] = (
                     int(value) if re.fullmatch(r"[0-9]{1,10}", value) else None
@@ -916,9 +928,11 @@ def _extract_smartctl_sas_ports_text(output: str) -> list[dict[str, Any]] | None
             # Do not let another log's labels leak into the last disk PHY.
             if not flush():
                 return None
-            active, port = False, None
+            active, port = fragments, None
     if not flush():
         return None
+    if fragments:
+        return [best_fragment] if best_fragment is not None else None
     return rows.rows()
 
 
@@ -1391,88 +1405,10 @@ def parse_smartctl_text_enrichment(output: str) -> dict[str, Any]:
     attached_sas_address: str | None = None
     negotiated_link_rate: str | None = None
     trim_supported: bool | None = None
-    sas_ports = _extract_smartctl_sas_ports_text(output)
+    fragments = "Protocol Specific port log page" not in output
+    phys = _extract_smartctl_sas_ports_text(output, fragments=fragments)
+    sas_ports = None if fragments else phys
     sata_phy_events = _extract_smartctl_sata_phy_text(output)
-
-    valid_first_phy: dict[str, str | None] | None = None
-    valid_active_phy: dict[str, str | None] | None = None
-    unheaded_first_phy: dict[str, str | None] | None = None
-    unheaded_active_phy: dict[str, str | None] | None = None
-    malformed_first_phy: dict[str, str | None] | None = None
-    malformed_active_phy: dict[str, str | None] | None = None
-    current_phy: dict[str, str | None] | None = None
-    current_phy_header = "unheaded"
-
-    def _is_active_phy_field(field: str, value: str | None) -> bool:
-        if field == "attached_sas_address":
-            return value not in {None, "0x0"}
-        if field == "attached_device_type":
-            return bool(value and value.lower() != "no device attached")
-        if field == "negotiated_link_rate":
-            return bool(value and any(unit in value.lower() for unit in ("gbps", "gb/s", "mbps", "mb/s")))
-        return False
-
-    def _is_inactive_phy_field(field: str, value: str | None) -> bool:
-        if field == "attached_sas_address":
-            return value == "0x0"
-        if field == "attached_device_type":
-            return bool(value and value.lower() == "no device attached")
-        if field == "negotiated_link_rate":
-            return bool(value and "phy disabled" in value.lower())
-        return False
-
-    def _is_active_sas_phy(phy: dict[str, str | None]) -> bool:
-        return any(
-            _is_active_phy_field(key, phy.get(key))
-            for key in ("attached_sas_address", "attached_device_type", "negotiated_link_rate")
-        )
-
-    def _has_inactive_sas_phy_marker(phy: dict[str, str | None]) -> bool:
-        return any(
-            _is_inactive_phy_field(key, phy.get(key))
-            for key in ("attached_sas_address", "attached_device_type", "negotiated_link_rate")
-        )
-
-    def _flush_phy(next_header: str = "unheaded") -> None:
-        nonlocal valid_first_phy, valid_active_phy
-        nonlocal unheaded_first_phy, unheaded_active_phy
-        nonlocal malformed_first_phy, malformed_active_phy
-        nonlocal current_phy, current_phy_header
-        if current_phy and any(
-            current_phy.get(key) is not None
-            for key in ("sas_address", "attached_sas_address", "negotiated_link_rate")
-        ):
-            is_active = _is_active_sas_phy(current_phy)
-            if current_phy_header == "valid":
-                if valid_first_phy is None:
-                    valid_first_phy = current_phy
-                if valid_active_phy is None and is_active:
-                    valid_active_phy = current_phy
-            elif current_phy_header == "unheaded":
-                if unheaded_first_phy is None:
-                    unheaded_first_phy = current_phy
-                if unheaded_active_phy is None and is_active:
-                    unheaded_active_phy = current_phy
-            else:
-                if malformed_first_phy is None:
-                    malformed_first_phy = current_phy
-                if malformed_active_phy is None and is_active:
-                    malformed_active_phy = current_phy
-        current_phy = None
-        current_phy_header = next_header
-
-    def _record_phy_field(field: str, value: str | None) -> None:
-        nonlocal current_phy
-        if current_phy is not None and (
-            field in current_phy
-            or field == "attached_device_type"
-            or (_has_inactive_sas_phy_marker(current_phy) and _is_active_phy_field(field, value))
-            or (_is_active_sas_phy(current_phy) and _is_inactive_phy_field(field, value))
-        ):
-            _flush_phy("unheaded")
-        if current_phy is None:
-            current_phy = {}
-        current_phy[field] = value
 
     for raw_line in output.splitlines():
         line = raw_line.strip()
@@ -1511,21 +1447,6 @@ def parse_smartctl_text_enrichment(output: str) -> dict[str, Any]:
             transport_protocol = normalize_text(line.split(":", 1)[1])
         elif line.startswith("Logical Unit id:"):
             logical_unit_id = format_hex_identifier(line.split(":", 1)[1])
-        elif line == "Protocol Specific port log page for SAS SSP" or line.startswith(
-            "relative target port id ="
-        ):
-            _flush_phy("unheaded")
-        elif line.startswith("phy identifier ="):
-            match = re.fullmatch(r"phy identifier =\s*([0-9]{1,3})", line)
-            _flush_phy("valid" if match and int(match.group(1)) <= 255 else "malformed")
-        elif line.startswith("attached device type:"):
-            _record_phy_field("attached_device_type", normalize_text(line.split(":", 1)[1]))
-        elif line.startswith("SAS address ="):
-            _record_phy_field("sas_address", format_hex_identifier(line.split("=", 1)[1]))
-        elif line.startswith("attached SAS address ="):
-            _record_phy_field("attached_sas_address", format_hex_identifier(line.split("=", 1)[1]))
-        elif line.startswith("negotiated logical link rate:"):
-            _record_phy_field("negotiated_link_rate", normalize_text(line.split(":", 1)[1]))
         elif line.startswith("TRIM Command:"):
             value = normalize_text(line.split(":", 1)[1])
             if value:
@@ -1535,15 +1456,7 @@ def parse_smartctl_text_enrichment(output: str) -> dict[str, Any]:
                 elif lowered.startswith("unavailable") or lowered.startswith("not supported"):
                     trim_supported = False
 
-    _flush_phy()
-    selected_phy = (
-        valid_active_phy
-        or unheaded_active_phy
-        or valid_first_phy
-        or unheaded_first_phy
-        or malformed_active_phy
-        or malformed_first_phy
-    )
+    selected_phy = _select_sas_phy(phys or [], type_key="attached_type")
     if selected_phy is not None:
         sas_address = selected_phy.get("sas_address")
         attached_sas_address = selected_phy.get("attached_sas_address")

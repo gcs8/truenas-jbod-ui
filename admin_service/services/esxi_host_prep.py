@@ -42,6 +42,9 @@ class _OwnedStagedPackage:
     token: str
     filename: str
     created_at: datetime
+    created_at_text: str
+    extension: str
+    install_mode: str
     directory_identity: tuple[int, int]
     metadata_identity: tuple[int, int]
     package_identity: tuple[int, int]
@@ -143,7 +146,7 @@ class ESXiHostPrepService:
                             summary["skipped"] = int(summary["skipped"]) + 1
                             continue
                         try:
-                            package = self._load_owned_package_for_cleanup(
+                            package = self._load_owned_package(
                                 root_fd,
                                 root_fstat,
                                 token,
@@ -167,7 +170,7 @@ class ESXiHostPrepService:
                 os.close(root_fd)
         return summary
 
-    def _load_owned_package_for_cleanup(
+    def _load_owned_package(
         self,
         root_fd: int,
         root_stat: os.stat_result,
@@ -262,10 +265,12 @@ class ESXiHostPrepService:
             except ValueError:
                 return None
             extension = Path(filename).suffix.lower()
+            install_mode = ALLOWED_UPLOAD_EXTENSIONS.get(extension)
             if (
-                metadata["token"] != token
+                install_mode is None
+                or metadata["token"] != token
                 or metadata["extension"] != extension
-                or metadata["install_mode"] != ALLOWED_UPLOAD_EXTENSIONS.get(extension)
+                or metadata["install_mode"] != install_mode
                 or type(metadata["size_bytes"]) is not int
                 or type(metadata["created_at"]) is not str
                 or set(entry_names) != {"meta.json", filename}
@@ -285,6 +290,16 @@ class ESXiHostPrepService:
                 or package_lstat.st_size != metadata["size_bytes"]
             ):
                 return None
+            package_identity = (package_lstat.st_dev, package_lstat.st_ino)
+            file_fd = os.open(
+                filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=package_fd,
+            )
+            try:
+                opened = os.fstat(file_fd)
+                if (opened.st_dev, opened.st_ino) != package_identity:
+                    return None
+            finally:
+                os.close(file_fd)
             try:
                 created_at = datetime.fromisoformat(metadata["created_at"])
             except ValueError:
@@ -295,9 +310,12 @@ class ESXiHostPrepService:
                 token=token,
                 filename=filename,
                 created_at=created_at,
+                created_at_text=metadata["created_at"],
+                extension=extension,
+                install_mode=install_mode,
                 directory_identity=directory_identity,
                 metadata_identity=metadata_identity,
-                package_identity=(package_lstat.st_dev, package_lstat.st_ino),
+                package_identity=package_identity,
                 size_bytes=package_lstat.st_size,
             )
         finally:
@@ -326,7 +344,7 @@ class ESXiHostPrepService:
                 root_lstat.st_ino,
             ):
                 return "skipped"
-            package = self._load_owned_package_for_cleanup(
+            package = self._load_owned_package(
                 root_fd,
                 root_fstat,
                 token,
@@ -566,7 +584,7 @@ class ESXiHostPrepService:
                     if self._entry_has_pending_stage_reservation(entry.name):
                         continue
                     try:
-                        package = self._load_owned_package_for_cleanup(
+                        package = self._load_owned_package(
                             root_fd,
                             root_fstat,
                             entry.name,
@@ -776,11 +794,7 @@ class ESXiHostPrepService:
     def _load_package(self, package_dir: Path) -> dict[str, Any] | None:
         if ".." in package_dir.parts:
             return None
-        token = package_dir.name
-        if PACKAGE_TOKEN_PATTERN.fullmatch(token) is None:
-            return None
         root_fd: int | None = None
-        package_fd: int | None = None
         try:
             root_lstat = self.staging_root.lstat()
             if not stat.S_ISDIR(root_lstat.st_mode):
@@ -806,138 +820,21 @@ class ESXiHostPrepService:
                 root_lstat.st_ino,
             ):
                 return None
-            directory_lstat = os.stat(token, dir_fd=root_fd, follow_symlinks=False)
-            if (
-                not stat.S_ISDIR(directory_lstat.st_mode)
-                or directory_lstat.st_dev != root_fstat.st_dev
-                or directory_lstat.st_uid != self._service_uid
-            ):
+            package = self._load_owned_package(root_fd, root_fstat, package_dir.name)
+            if package is None:
                 return None
-            package_fd = os.open(
-                token,
-                os.O_RDONLY
-                | getattr(os, "O_DIRECTORY", 0)
-                | getattr(os, "O_CLOEXEC", 0)
-                | getattr(os, "O_NOFOLLOW", 0),
-                dir_fd=root_fd,
-            )
-            directory_fstat = os.fstat(package_fd)
-            if (directory_fstat.st_dev, directory_fstat.st_ino) != (
-                directory_lstat.st_dev,
-                directory_lstat.st_ino,
-            ):
-                return None
-            metadata_lstat = os.stat(
-                "meta.json",
-                dir_fd=package_fd,
-                follow_symlinks=False,
-            )
-            if (
-                not stat.S_ISREG(metadata_lstat.st_mode)
-                or metadata_lstat.st_dev != root_fstat.st_dev
-                or metadata_lstat.st_uid != self._service_uid
-                or metadata_lstat.st_nlink != 1
-                or metadata_lstat.st_size > MAX_METADATA_BYTES
-            ):
-                return None
-            metadata_fd = os.open(
-                "meta.json",
-                os.O_RDONLY
-                | getattr(os, "O_CLOEXEC", 0)
-                | getattr(os, "O_NOFOLLOW", 0),
-                dir_fd=package_fd,
-            )
-            try:
-                metadata_fstat = os.fstat(metadata_fd)
-                if (metadata_fstat.st_dev, metadata_fstat.st_ino) != (
-                    metadata_lstat.st_dev,
-                    metadata_lstat.st_ino,
-                ):
-                    return None
-                with os.fdopen(metadata_fd, "rb", closefd=True) as metadata_file:
-                    metadata_fd = -1
-                    raw_metadata = metadata_file.read(MAX_METADATA_BYTES + 1)
-            finally:
-                if metadata_fd >= 0:
-                    os.close(metadata_fd)
-            if len(raw_metadata) > MAX_METADATA_BYTES:
-                return None
-            try:
-                metadata = json.loads(raw_metadata.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                return None
-            if not isinstance(metadata, dict):
-                return None
-            filename = metadata.get("filename")
-            if not isinstance(filename, str) or not filename:
-                return None
-            try:
-                if self._sanitize_filename(filename) != filename:
-                    return None
-            except ValueError:
-                return None
-            extension = Path(filename).suffix.lower()
-            install_mode = ALLOWED_UPLOAD_EXTENSIONS.get(extension)
-            if install_mode is None:
-                return None
-            if (
-                metadata.get("token") != token
-                or metadata.get("extension") != extension
-                or metadata.get("install_mode") != install_mode
-                or type(metadata.get("size_bytes")) is not int
-                or type(metadata.get("created_at")) is not str
-            ):
-                return None
-            try:
-                created_at = datetime.fromisoformat(metadata["created_at"])
-            except ValueError:
-                return None
-            if created_at.tzinfo is None or created_at.utcoffset() is None:
-                return None
-            staged_lstat = os.stat(
-                filename,
-                dir_fd=package_fd,
-                follow_symlinks=False,
-            )
-            if (
-                not stat.S_ISREG(staged_lstat.st_mode)
-                or staged_lstat.st_dev != root_fstat.st_dev
-                or staged_lstat.st_uid != self._service_uid
-                or staged_lstat.st_nlink != 1
-                or staged_lstat.st_size != metadata["size_bytes"]
-            ):
-                return None
-            staged_fd = os.open(
-                filename,
-                os.O_RDONLY
-                | getattr(os, "O_CLOEXEC", 0)
-                | getattr(os, "O_NOFOLLOW", 0),
-                dir_fd=package_fd,
-            )
-            try:
-                staged_fstat = os.fstat(staged_fd)
-                if (staged_fstat.st_dev, staged_fstat.st_ino) != (
-                    staged_lstat.st_dev,
-                    staged_lstat.st_ino,
-                ):
-                    return None
-            finally:
-                os.close(staged_fd)
-            staged_path = self.staging_root / token / filename
             return {
-                "token": token,
-                "filename": filename,
-                "extension": extension,
-                "install_mode": install_mode,
-                "size_bytes": staged_lstat.st_size,
-                "created_at": metadata["created_at"],
-                "staged_path": str(staged_path),
+                "token": package.token,
+                "filename": package.filename,
+                "extension": package.extension,
+                "install_mode": package.install_mode,
+                "size_bytes": package.size_bytes,
+                "created_at": package.created_at_text,
+                "staged_path": str(self.staging_root / package.token / package.filename),
             }
         except OSError:
             return None
         finally:
-            if package_fd is not None:
-                os.close(package_fd)
             if root_fd is not None:
                 os.close(root_fd)
 

@@ -3357,47 +3357,32 @@ Writeback Cache is:   Disabled
         attached_p0 = "0x5" + "0" * 14 + "3"
         attached_p1 = "0x5" + "0" * 14 + "4"
 
-        phy0_active = (
-            "Transport protocol: SAS (SPL-4)\n"
-            "Protocol Specific port log page for SAS SSP\n"
-            "relative target port id = 1\n"
-            "  phy identifier = 0\n"
-            "    attached device type: expander device\n"
-            "    negotiated logical link rate: phy enabled; 12 Gbps\n"
-            f"    SAS address = {addr_p0}\n"
-            f"    attached SAS address = {attached_p0}\n"
-            "relative target port id = 2\n"
-            "  phy identifier = 1\n"
-            "    attached device type: no device attached\n"
-            "    negotiated logical link rate: phy enabled; unknown\n"
-            f"    SAS address = {addr_p1}\n"
-            "    attached SAS address = 0x0\n"
-        )
-        parsed_p0 = parse_smartctl_text_enrichment(phy0_active)
-        self.assertEqual(parsed_p0["sas_address"], addr_p0)
-        self.assertEqual(parsed_p0["attached_sas_address"], attached_p0)
-        self.assertEqual(parsed_p0["negotiated_link_rate"], "phy enabled; 12 Gbps")
-        self.assertEqual(len(parsed_p0["sas_ports"]), 2)
-
-        phy1_active = (
-            "Protocol Specific port log page for SAS SSP\n"
-            "relative target port id = 1\n"
-            "  phy identifier = 0\n"
-            "    attached device type: no device attached\n"
-            "    negotiated logical link rate: phy disabled\n"
-            f"    SAS address = {addr_p0}\n"
-            "    attached SAS address = 0x0\n"
-            "relative target port id = 2\n"
-            "  phy identifier = 1\n"
-            "    attached device type: expander device\n"
-            "    negotiated logical link rate: phy enabled; 12 Gbps\n"
-            f"    SAS address = {addr_p1}\n"
-            f"    attached SAS address = {attached_p1}\n"
-        )
-        parsed_p1 = parse_smartctl_text_enrichment(phy1_active)
-        self.assertEqual(parsed_p1["sas_address"], addr_p1)
-        self.assertEqual(parsed_p1["attached_sas_address"], attached_p1)
-        self.assertEqual(parsed_p1["negotiated_link_rate"], "phy enabled; 12 Gbps")
+        enabled, disabled = "phy enabled; 12 Gbps", "phy disabled"
+        active = ("expander device", attached_p1, enabled)
+        idle = ("no device attached", "0x0", disabled)
+        rate_only = (None, None, "phy enabled; 6 Gbps")
+        for phys, selected in (((active, idle), 0), ((rate_only, active), 1), ((idle, idle), 0)):
+            text = ["Protocol Specific port log page for SAS SSP"]
+            payload = {}
+            for i, (device_type, attached, rate) in enumerate(phys):
+                address = (addr_p0, addr_p1)[i]
+                phy = {"identifier": i, "sas_address": address, "negotiated_logical_link_rate": rate}
+                payload[f"scsi_sas_port_{i}"] = {"relative_target_port_id": i + 1, "phy_0": phy}
+                text.extend([f"relative target port id = {i + 1}", f"  phy identifier = {i}"])
+                if device_type is not None:
+                    phy["attached_device_type"] = device_type
+                    text.append(f"    attached device type: {device_type}")
+                text.extend([f"    negotiated logical link rate: {rate}", f"    SAS address = {address}"])
+                if attached is not None:
+                    phy["attached_sas_address"] = attached
+                    text.append(f"    attached SAS address = {attached}")
+            with self.subTest(phys=phys):
+                for parsed in (parse_smartctl_summary(json.dumps(payload)),
+                               parse_smartctl_text_enrichment("\n".join(text))):
+                    self.assertEqual(len(parsed["sas_ports"]), 2)
+                    self.assertEqual(parsed["sas_address"], (addr_p0, addr_p1)[selected])
+                    self.assertEqual(parsed["attached_sas_address"], phys[selected][1])
+                    self.assertEqual(parsed["negotiated_link_rate"], phys[selected][2])
 
         fragment_missing_speed = (
             "  phy identifier = 0\n"
