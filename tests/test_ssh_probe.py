@@ -20,9 +20,9 @@ from app.services import ssh_probe
 from app.services.ssh_probe import AutoPinHostKeyPolicy, SSHCommandResult, SSHProbe, redact_ssh_command
 
 
-def _memory_streams(output=b"ok", error=b""):
+def _memory_streams(output=b"ok", error=b"", status=0):
     wire = MemorySSHWire(lambda channel, _command: MemorySSHWire.feed(
-        channel, output, error, eof=True, status=0,
+        channel, output, error, eof=True, status=status,
     ))
     _stdin, stdout, stderr = wire.client.exec_command("synthetic")
     # Existing input tests assert exact writes without copying synthetic secrets
@@ -959,6 +959,117 @@ class SSHProbeTests(unittest.TestCase):
         self.assertEqual(planner_calls, 0)
         self.assertIsNone(probe._idle)
         ssh_client.close.assert_called_once()
+
+    @staticmethod
+    def _single_passthru_controller_client() -> tuple[MagicMock, dict[str, int]]:
+        """A host whose mpr(4) driver takes one passthrough command at a time.
+
+        Like FreeBSD's mpr/mps drivers, a controller read that starts while
+        another is in flight gets EBUSY and the mprutil/mpsutil process exits 1.
+        Every other command takes the same time and never conflicts.
+        """
+        lock = threading.Lock()
+        state = {"controller_busy": 0, "controller_peak": 0, "other_open": 0, "other_peak": 0, "ebusy": 0}
+
+        def exec_command(command: str, timeout: int):
+            controller_read = "mprutil" in command or "mpsutil" in command
+            with lock:
+                if controller_read and state["controller_busy"]:
+                    state["ebusy"] += 1
+                    return _memory_streams(b"", b"mprutil: Device busy\n", status=1)
+                key = "controller" if controller_read else "other"
+                busy_key = "controller_busy" if controller_read else "other_open"
+                state[busy_key] += 1
+                state[f"{key}_peak"] = max(state[f"{key}_peak"], state[busy_key])
+            try:
+                time.sleep(0.02)
+            finally:
+                with lock:
+                    state[busy_key] -= 1
+            return _memory_streams(f"{command} output".encode())
+
+        ssh_client = MagicMock()
+        ssh_client.__enter__.return_value = ssh_client
+        ssh_client.connect.return_value = None
+        ssh_client.exec_command.side_effect = exec_command
+        return ssh_client, state
+
+    @patch("app.services.ssh_probe.paramiko.SSHClient")
+    def test_run_planned_commands_runs_controller_passthru_reads_one_at_a_time(
+        self,
+        ssh_client_cls: MagicMock,
+    ) -> None:
+        ssh_client, state = self._single_passthru_controller_client()
+        ssh_client_cls.return_value = ssh_client
+        probe = SSHProbe(
+            SSHConfig(
+                enabled=True,
+                host="archive-core.example.test",
+                user="jbodmap",
+                commands=[],
+                strict_host_key_checking=False,
+            )
+        )
+        initial = ["camcontrol devlist -v", "sesutil map", "glabel status", "zpool status -LP"]
+        seed = ["sudo -n /usr/sbin/mprutil show adapters"]
+        unit_reads = [
+            f"sudo -n /usr/sbin/mprutil -u {unit} show {subcommand}"
+            for unit in (0, 1)
+            for subcommand in ("adapter", "devices", "enclosures", "expanders", "iocfacts")
+        ]
+        # A saved command list may mix controller reads with other reads.
+        mixed = ["sysctl dev.mpr", "sudo -n /usr/sbin/mpsutil show adapter", "pciconf -lv", "dmesg -a"]
+
+        def planner(results: list[SSHCommandResult]) -> list[str]:
+            done = {item.command for item in results}
+            for batch in (seed, unit_reads, mixed):
+                if not set(batch) <= done:
+                    return batch
+            return []
+
+        results = probe._run_planned_commands_sync(planner, initial_commands=initial)
+
+        self.assertEqual([item.command for item in results], initial + seed + unit_reads + mixed)
+        failed = [item.command for item in results if not item.ok]
+        self.assertEqual(failed, [], f"controller reads overlapped {state['ebusy']} time(s)")
+        self.assertEqual(state["controller_peak"], 1)
+        # Reads that do not use the controller passthrough keep their parallel channels.
+        self.assertGreater(state["other_peak"], 1)
+        ssh_client.connect.assert_called_once()
+
+    @patch("app.services.ssh_probe.paramiko.SSHClient")
+    def test_run_planned_command_groups_never_overlap_controller_passthru_reads(
+        self,
+        ssh_client_cls: MagicMock,
+    ) -> None:
+        ssh_client, state = self._single_passthru_controller_client()
+        ssh_client_cls.return_value = ssh_client
+        probe = SSHProbe(
+            SSHConfig(
+                enabled=True,
+                host="archive-core.example.test",
+                user="jbodmap",
+                commands=[],
+                strict_host_key_checking=False,
+            )
+        )
+
+        def no_more(_results: list[SSHCommandResult]) -> list[str]:
+            return []
+
+        groups: list[tuple[ssh_probe.CommandPlanner, list[str]]] = [
+            (no_more, [f"sudo -n /usr/sbin/mprutil -u {unit} show {subcommand}", f"other-{unit}-{subcommand}"])
+            for unit in (0, 1)
+            for subcommand in ("adapter", "devices")
+        ]
+
+        outcomes = probe._run_planned_command_groups_sync(groups, max_parallel_channels=4)
+
+        self.assertEqual([[item.command for item in outcome] for outcome in outcomes], [commands for _p, commands in groups])
+        failed = [item.command for outcome in outcomes for item in outcome if not item.ok]
+        self.assertEqual(failed, [], f"controller reads overlapped {state['ebusy']} time(s)")
+        self.assertEqual(state["controller_peak"], 1)
+        ssh_client.connect.assert_called_once()
 
 
 class MemorySSHWire:
