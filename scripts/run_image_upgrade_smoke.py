@@ -13,8 +13,8 @@ commands.
 
 * ``base``: the root-owned base Compose file, as above.
 * ``hardened``: the previous release's base file plus its
-  ``docker-compose.nonroot.yml`` overlay, on bind mounts prepared with the
-  ownership commands documented in ``wiki/Troubleshooting.md``. The same
+  ``docker-compose.nonroot.yml`` overlay, on synthetic bind mounts prepared
+  for the documented app and backup identities. The same
   upgrade and rollback, with the services running as uid 10001 throughout.
 * ``interrupted-migration``: the new release's history container is killed
   (``docker kill``) while its own startup is paused inside each schema-
@@ -135,22 +135,6 @@ ENOSPC_FILES = ("docker-compose.yml", "docker-compose.enospc.yml")
 UNAVAILABLE_BACKUP_FILES = ("docker-compose.yml", "docker-compose.unavailable-backup.yml")
 BACKUP_TARGET_ID = "smoke-nas"
 APP_UID = 10001
-
-# The one-time ownership step for adopting docker-compose.nonroot.yml, exactly
-# as wiki/Troubleshooting.md documents it ("A non-root container gets
-# permission denied"); a contract test keeps the two identical. It runs once,
-# before the hardened install first starts, never as part of an upgrade.
-# The documented operator step (wiki/Troubleshooting.md), kept verbatim as the
-# reference. The smoke runs it as hardened_ownership_commands(): the same
-# entries and owners, as separate checked commands that follow no link.
-HARDENED_OWNERSHIP_PREP = (
-    'app_uid="${APP_UID:-10001}"',
-    'app_gid="${APP_GID:-10001}"',
-    'backup_uid="${BACKUP_UID:-1000}"',
-    'sudo find ./config -path ./config/backup-secrets -prune -o -exec chown "$app_uid:$app_gid" {} +',
-    'sudo chown -R "$app_uid:$app_gid" ./data ./logs ./history',
-    'sudo install -d -o "$backup_uid" -g "$app_gid" -m 2750 ./backup-status',
-)
 
 # HistoryStore schema-initialization steps, in order. These are migration-capable
 # seams used by the released-schema kill tests (#603, KILL_PHASES there), but a
@@ -452,9 +436,9 @@ def _ownership_identity(name: str, default: str) -> str:
 
 
 def hardened_ownership_commands() -> list[list[str]]:
-    """The documented ownership step as separate privileged commands that follow no link.
+    """Prepare only the smoke's freshly created, private fixture, not an existing installation.
 
-    Same entries and owners as HARDENED_OWNERSHIP_PREP: ./config except
+    The fixture assigns the app identity to ./config except
     config/backup-secrets, then ./data, ./logs and ./history recursively, then
     ./backup-status for the backup identity. find lists ./config deepest
     first and ``chown -h`` changes each entry itself, so no directory is handed
@@ -515,8 +499,7 @@ def prepare_root(root: Path, compose_fixture: Path, config_fixture: Path, nonroo
                      str(root / "config" / "config.yaml")])
     if nonroot_fixture is not None:
         # Adopting the overlay is a separate, one-time change made before the
-        # hardened install first starts: the documented ownership step, as
-        # hardened_ownership_commands() runs it, one checked command at a time.
+        # hardened install first starts, one checked command at a time.
         owned_write(root, root / "docker-compose.nonroot.yml", nonroot_fixture.read_bytes(), 0o644)
         for command in ownership:
             owned_run(root, command, cwd=root)

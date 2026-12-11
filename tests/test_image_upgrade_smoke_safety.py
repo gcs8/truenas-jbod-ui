@@ -1437,7 +1437,7 @@ class DescendantHandoffTests(RoundThreeCase):
 
     def test_symlink_safe_step_changes_the_same_paths_to_the_same_owners_as_the_documented_one(self):
         # Healthy control: on an ordinary tree the script's step and the
-        # documented shell step change exactly the same entries, and both
+        # documented helper assign the same app entries, and both
         # leave config/backup-secrets to the backup identity.
         def populate(root: Path) -> None:
             for name in ("config/ssh", "config/backup-secrets", "data/sub"):
@@ -1448,20 +1448,14 @@ class DescendantHandoffTests(RoundThreeCase):
         root = self.shared / "smoke-root"
         outcome, host = self.hardened(root, populate=populate, attacks=False)
         self.assertEqual(outcome, "completed")
-        documented_root = self.shared / "documented-root"
-        self.prepare(documented_root, TreeHost())
-        populate(documented_root)
-        documented = HandoffHost(documented_root, self.shared, self.outside, attacks=False)
-        for line in self.smoke.HARDENED_OWNERSHIP_PREP:
-            documented.interpret_line(line, documented_root)
-
-        def relative(recorded, base):
-            return sorted((str(target.relative_to(base)), *rest) for target, *rest in recorded)
-
-        self.assertEqual(relative(host.targets, root), relative(documented.targets, documented_root))
-        self.assertEqual(relative(host.installs, root), relative(documented.installs, documented_root))
-        self.assertNotIn("config/backup-secrets", [path for path, _ in relative(host.targets, root)])
-        self.assertIn(("config/config.yaml", "10001:10001"), relative(host.targets, root))
+        # Compare the smoke's handoff on this fixture with the actual operator
+        # helper's allowlist, not a second copy of a shell recipe.
+        from scripts.prepare_nonroot_bind_mounts import inventory
+        expected = {(path, "10001:10001") for path, _ in inventory(root)}
+        self.assertCountEqual(host.targets, expected)
+        self.assertIn((root / "config/config.yaml", "10001:10001"), expected)
+        self.assertFalse(any(path.is_relative_to(root / "config/backup-secrets") for path, _ in expected))
+        self.assertEqual(host.installs, [(root / "backup-status", "1000:10001", "2750")])
 
     def test_identities_follow_the_documented_defaults_and_are_refused_unless_numeric(self):
         root = self.shared / "smoke-root"

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import importlib
 import importlib.util
 import os
@@ -30,6 +31,55 @@ SPEC.loader.exec_module(MODULE)
 
 
 class NonRootMigrationTests(unittest.TestCase):
+    def test_no_checkout_repair_commands_refuse_links_and_exclude_secrets(self) -> None:
+        guide = (SCRIPT_PATH.parents[1] / "wiki/Troubleshooting.md").read_text(encoding="utf-8")
+        section = guide.split("## A non-root container gets permission denied", 1)[1].split("\n## ", 1)[0]
+        # Use the pinned download's exact bytes offline. Never invoke sudo or Compose in a test.
+        self.assertIn(hashlib.sha256(SCRIPT_PATH.read_bytes()).hexdigest(), section)
+        self.assertRegex(section, r"githubusercontent\.com/gcs8/truenas-jbod-ui/[a-f0-9]{40}/scripts/prepare_nonroot_bind_mounts\.py")
+        dry = 'sudo python3 -I "${helper:?download and verify helper first}" . --uid "$app_uid" --gid "$app_gid"'
+        self.assertNotIn('sudo python3 -I "$helper"', guide)
+        self.assertIn(dry + "\n```", section)
+        self.assertIn(dry + " --apply\n```", section)
+        body = section.split("sudo python3 -I - \"$backup_uid\" \"$app_gid\" <<'PY'\n", 1)[1].split("\nPY\n```", 1)[0]
+        uid, gid = str(os.getuid()), str(os.getgid())
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "deployment"
+            private = root / "config/backup-secrets"
+            private.mkdir(parents=True)
+            outside = Path(temp) / "outside"
+            outside.mkdir(mode=0o700)
+            (private / "excluded-link").symlink_to(outside)
+            private.chmod(0o700)
+            data = root / "data"
+            data.mkdir(mode=0o700)
+            trap = data / "link"
+            trap.symlink_to(outside)
+            command = [sys.executable, "-I", str(SCRIPT_PATH), ".", "--uid", uid, "--gid", gid]
+            result = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("refusing symlink", result.stderr)
+            trap.unlink()
+            result = subprocess.run(command, cwd=root, capture_output=True, text=True, check=True, timeout=10)
+            self.assertIn("preflight=ok entries=2 apply=false", result.stdout)
+            # Use our own IDs to exercise the apply path without needing host root.
+            MODULE.apply_with_writer_fence(root, uid=int(uid), gid=int(gid))
+            self.assertEqual(stat.S_IMODE(data.stat().st_mode), 0o770)
+            self.assertEqual(stat.S_IMODE(private.stat().st_mode), 0o700)
+
+            def prepare_status():
+                return subprocess.run([sys.executable, "-I", "-", uid, gid], cwd=root, input=body,
+                                      text=True, capture_output=True, timeout=10)
+
+            status_dir = root / "backup-status"
+            status_dir.symlink_to(outside)
+            self.assertNotEqual(prepare_status().returncode, 0)
+            self.assertEqual(stat.S_IMODE(outside.stat().st_mode), 0o700)
+            status_dir.unlink()
+            result = prepare_status()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(stat.S_IMODE(status_dir.stat().st_mode), 0o2750)
+
     def test_inventory_accepts_regular_bounded_runtime_tree(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)

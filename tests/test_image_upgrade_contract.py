@@ -496,15 +496,13 @@ class ImageOnlyUpgradeSmokeContractTests(unittest.TestCase):
             smoke.readonly_state, smoke.install_readonly_history_mount,
             *(value for value in vars(smoke.Deployment).values() if inspect.isfunction(value)))]
         for forbidden in ("chown", "prepare_nonroot_bind_mounts", "migrate_segmented_history", '"down"',
-                          "HARDENED_OWNERSHIP_PREP"):
+                          "hardened_ownership_commands"):
             for phase in phases:
                 with self.subTest(forbidden=forbidden, phase=phase.split("(", 1)[0]):
                     self.assertNotIn(forbidden, phase)
         # The only ownership change is the documented one-time step that adopts
         # the overlay, and it runs in prepare_root, before the first start.
-        prep = source.split("HARDENED_OWNERSHIP_PREP = (", 1)[1].split("\n)\n", 1)[0]
-        # A diagnostic may reject chown without executing an ownership repair.
-        self.assertEqual(source.count("sudo chown "), prep.count("sudo chown "))
+        self.assertNotIn("sudo chown ", source)
         # prepare_root runs it through hardened_ownership_commands(), one checked command at a time.
         self.assertIn("hardened_ownership_commands()", inspect.getsource(smoke.prepare_root))
         calls = []
@@ -2770,11 +2768,11 @@ class UpgradeScenarioContractTests(unittest.TestCase):
         smoke = self.load_smoke()
         guide = (self.ROOT / "wiki" / "Troubleshooting.md").read_text(encoding="utf-8")
         section = guide.split("## A non-root container gets permission denied", 1)[1].split("\n## ", 1)[0]
-        block = section.split("```bash\n", 1)[1].split("```", 1)[0].splitlines()
-        # The documented block is: down, the preparation, then up with the overlay.
-        self.assertEqual(block[0], "COMPOSE_PROFILES='*' docker compose down")
-        self.assertEqual(block[-1], "docker compose -f docker-compose.yml -f docker-compose.nonroot.yml up -d")
-        self.assertEqual(tuple(block[1:-1]), smoke.HARDENED_OWNERSHIP_PREP)
+        compose = "docker compose " + " ".join(f"-f {name}" for name in smoke.HARDENED_FILES)
+        steps = [f"COMPOSE_PROFILES='*' {compose} down", '--uid "$app_uid" --gid "$app_gid" --apply',
+                 '"$backup_uid" "$app_gid"', f"{compose} up -d"]
+        positions = [section.index(step) for step in steps]
+        self.assertEqual(positions, sorted(positions))
         self.assertEqual(smoke.HARDENED_FILES, ("docker-compose.yml", "docker-compose.nonroot.yml"))
 
     def test_hardened_scenario_runs_every_compose_command_with_the_overlay(self):
