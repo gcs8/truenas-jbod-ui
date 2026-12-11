@@ -13,6 +13,8 @@ Source artifact SHA-256: `6b5c7cf80ead56769523b3d1eba54571991964dc0c9341894a9a7b
 
 Both exact images were inspected on December 11, 2026. The overview shows `0.24.2` and a readable "Build a new installation" link in the app's link style. Both controllers show **Not read** for expander and SES details; neither shows inferred front or rear positions. The History charts and counters render without visible errors. Both images use synthetic identifiers and telemetry. This review does not establish interactive behavior.
 
+Known pre-existing defect: in the overview's Connections card, the 60-bay mini bay map clips its right-most column and crowds adjacent chips ([#1770](https://github.com/gcs8/truenas-jbod-ui/issues/1770)). That region is pixel-identical to the v0.24.1 screenshot, so it is not a v0.24.2 regression.
+
 Final pixel verdict: `PASS`
 
 Review applies to these exact bytes only. Recapture resets the manifest to `PENDING` and requires a new review.
