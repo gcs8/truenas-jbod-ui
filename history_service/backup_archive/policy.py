@@ -51,6 +51,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from app.config_errors import ConfigurationError, describe_validation_error
 from history_service.backup_archive.cron import CronError, CronSchedule
+from history_service.backup_archive.documents import MAX_STRUCTURED_YAML_MEMBER_BYTES, open_document, read_document
 from history_service.backup_archive.settings import (
     ArchiveConfigError,
     ArchiveRootUnavailableError,
@@ -258,12 +259,12 @@ def config_backups_enabled_from_environment(yaml_backups: Mapping[str, Any] | No
 
 
 def _read_backups_section(config_path: Path) -> dict[str, Any]:
-    if not config_path.exists():
-        return {}
     try:
-        with config_path.open("r", encoding="utf-8") as handle:
-            loaded = yaml.safe_load(handle) or {}
-    except (OSError, yaml.YAMLError) as exc:
+        with open_document(config_path) as source:
+            loaded = yaml.safe_load(read_document(source, MAX_STRUCTURED_YAML_MEMBER_BYTES).decode("utf-8")) or {}
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, yaml.YAMLError) as exc:
         raise ConfigurationError([f"{config_path} could not be read as YAML ({type(exc).__name__})."]) from None
     if not isinstance(loaded, dict):
         return {}

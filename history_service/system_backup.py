@@ -39,6 +39,7 @@ from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
 from history_service import backup_7z, backup_capacity, backup_tar
 from history_service.backup_archive import stream_envelope
+from history_service.backup_archive.documents import MAX_STRUCTURED_YAML_MEMBER_BYTES
 # The six JSON limits are re-exported so existing imports keep working. The
 # reader and the duplicate-key tracker read them in history_service.backup_json;
 # replacing one on this module does not change what they enforce.
@@ -336,8 +337,6 @@ MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 MAX_7Z_COMMAND_OUTPUT_BYTES = 8 * 1024 * 1024
 ARCHIVE_READ_CHUNK_BYTES = 1024 * 1024
 ZSTD_BOUNDED_INPUT_BYTES = 32
-# The settings loader builds the whole YAML document in memory.
-MAX_STRUCTURED_YAML_MEMBER_BYTES = 2 * 1024 * 1024
 
 ExtractedMember = bytes | Path
 

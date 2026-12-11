@@ -55,6 +55,7 @@ from history_service.backup_archive.catalog import (
     validate_record,
 )
 from history_service.backup_archive.cron import CronSchedule
+from history_service.backup_archive.documents import MAX_STRUCTURED_YAML_MEMBER_BYTES, open_document, read_document
 from history_service.backup_archive.errors import describe_error as _describe_error
 from history_service.backup_archive.journal import (
     SNAPSHOT_ERROR_PREFIX,
@@ -99,6 +100,7 @@ SHARED_STATUS_DIRECTORY_MODE = 0o2750
 PLAN_TTL_SECONDS = 600
 MAX_PLANS = 16
 MAX_DETAIL_CHARS = 300
+MAX_ARTIFACT_META_BYTES = 64 * 1024 * 1024
 BACKUP_CLASSES = ("config", "full")
 HISTORY_GROUP = "history_db"
 HISTORY_REPLACEMENT_COPIES = 14
@@ -294,7 +296,8 @@ class BackupScheduler:
 
     def _load_meta(self) -> dict[str, dict[str, Any]]:
         try:
-            payload = json.loads(self._meta_path.read_text(encoding="utf-8"))
+            with open_document(self._meta_path) as source:
+                payload = json.loads(read_document(source, MAX_ARTIFACT_META_BYTES).decode("utf-8"))
         except FileNotFoundError:
             return {}
         # This file also holds publication ownership. Corruption or unreadable
@@ -321,8 +324,10 @@ class BackupScheduler:
                 with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
                     json.dump(payload, handle, sort_keys=True)
                     handle.flush()
-                    os.fsync(handle.fileno())
                     written = os.fstat(handle.fileno())
+                    if written.st_size > MAX_ARTIFACT_META_BYTES:
+                        raise ValueError("Backup artifact metadata exceeds its size limit.")
+                    os.fsync(handle.fileno())
                 try:
                     os.replace(temporary, self._meta_path)
                 except BaseException:
@@ -2350,13 +2355,16 @@ def snapshot_config_files(
     snapshot: dict[str, Any] = {}
     files: dict[Path, bytes | None] = {}
     for logical, path in paths.items():
-        if not path.exists():
+        try:
+            source = open_document(path)
+        except FileNotFoundError:
             content = None
-        elif logical in JSON_STATE_SNAPSHOT_FILES:
-            with path.open("rb") as source:
-                content = read_json_state(source, path.name)
         else:
-            content = path.read_bytes()
+            with source:
+                if logical in JSON_STATE_SNAPSHOT_FILES:
+                    content = read_json_state(source, path.name)
+                else:
+                    content = read_document(source, MAX_STRUCTURED_YAML_MEMBER_BYTES)
         files[path.absolute()] = content
         if content is None:
             snapshot[logical] = None
@@ -2398,21 +2406,13 @@ def write_shared_status(path: Path, payload: Mapping[str, Any], *, app_gid: int)
 def read_archive_status(path: str | Path, *, max_bytes: int = 256 * 1024) -> dict[str, Any] | None:
     """Read the scheduler status file; ``None`` when absent, unsafe or malformed."""
 
-    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
-        descriptor = os.open(Path(path), flags)
-    except OSError:
-        return None
-    try:
-        metadata = os.fstat(descriptor)
-        if not stat.S_ISREG(metadata.st_mode) or stat.S_IMODE(metadata.st_mode) & 0o022 or metadata.st_size > max_bytes:
-            return None
-        content = os.read(descriptor, max_bytes + 1)
-    finally:
-        os.close(descriptor)
-    try:
+        with open_document(Path(path)) as source:
+            if stat.S_IMODE(os.fstat(source.fileno()).st_mode) & 0o022:
+                return None
+            content = read_document(source, max_bytes)
         payload = json.loads(content)
-    except (UnicodeDecodeError, ValueError):
+    except (OSError, ValueError):
         return None
     if not isinstance(payload, dict) or payload.get("schema_version") != STATUS_SCHEMA_VERSION:
         return None
