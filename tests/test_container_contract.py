@@ -1395,7 +1395,8 @@ class ContainerResourceContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             shutil.copyfile(REPO_ROOT / "docker-compose.yml", root / "compose.yaml")
-            shutil.copyfile(REPO_ROOT / "docker-compose.secrets.yml", root / "docker-compose.secrets.yml")
+            for name in ("docker-compose.yml", "docker-compose.nonroot.yml", "docker-compose.secrets.yml"):
+                shutil.copyfile(REPO_ROOT / name, root / name)
             expected = yaml.safe_load((root / "compose.yaml").read_text())["services"]
             for command in commands:
                 argv = shlex.split(command)

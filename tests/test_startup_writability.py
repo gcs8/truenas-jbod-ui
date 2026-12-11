@@ -529,6 +529,14 @@ class TroubleshootingHostPathTests(unittest.TestCase):
                     offenders.append(f"{page.name}: {target}")
         self.assertEqual(offenders, [], "\n".join(offenders))
 
+    def test_ownership_guides_do_not_recommend_path_based_recursive_chown(self) -> None:
+        for page in ("wiki/Troubleshooting.md", "docs/RELEASE_NOTES_0.23.0.md"):
+            text = (self.ROOT / page).read_text(encoding="utf-8").replace("\\\n", " ")
+            with self.subTest(page=page):
+                for line in text.splitlines():
+                    self.assertNotRegex(line, r"\bchown\s+(?:-\S+\s+)*(?:-\w*R\w*|--recursive)\b")
+                    self.assertNotRegex(line, r"\bfind\b[^`]*?-exec(?:dir)?\s+(?:sudo\s+)?chown\b")
+
     def test_the_quoted_log_line_is_the_line_the_code_emits(self) -> None:
         text = (self.ROOT / "wiki" / "Troubleshooting.md").read_text(encoding="utf-8")
         symptom, guarded = text.split("## A non-root container gets permission denied", 1)
@@ -551,8 +559,8 @@ class TroubleshootingHostPathTests(unittest.TestCase):
         ):
             with self.subTest(precondition=required):
                 self.assertIn(required, preconditions)
-        self.assertIn('-path ./config/backup-secrets -prune', guarded)
-        self.assertIn('-o "$backup_uid" -g "$app_gid"', guarded)
+        self.assertIn('never enters `config/backup-secrets`', guarded)
+        self.assertIn('backup_uid="${BACKUP_UID:-1000}"', guarded)
         self.assertIn("Run the dry check first", guarded)
         self.assertIn("point-in-time", guarded)
 
