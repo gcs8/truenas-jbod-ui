@@ -37,7 +37,8 @@ class NonRootMigrationTests(unittest.TestCase):
         # Use the pinned download's exact bytes offline. Never invoke sudo or Compose in a test.
         self.assertIn(hashlib.sha256(SCRIPT_PATH.read_bytes()).hexdigest(), section)
         self.assertRegex(section, r"githubusercontent\.com/gcs8/truenas-jbod-ui/[a-f0-9]{40}/scripts/prepare_nonroot_bind_mounts\.py")
-        dry = 'sudo python3 -I "$helper" . --uid "$app_uid" --gid "$app_gid"'
+        dry = 'sudo python3 -I "${helper:?download and verify helper first}" . --uid "$app_uid" --gid "$app_gid"'
+        self.assertNotIn('sudo python3 -I "$helper"', guide)
         self.assertIn(dry + "\n```", section)
         self.assertIn(dry + " --apply\n```", section)
         body = section.split("sudo python3 -I - \"$backup_uid\" \"$app_gid\" <<'PY'\n", 1)[1].split("\nPY\n```", 1)[0]

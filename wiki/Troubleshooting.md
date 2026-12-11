@@ -209,10 +209,15 @@ not print `OK`.** Do not run an unverified download as root.
 
 ```bash
 unset helper
-download="$(mktemp)" &&
-curl -fsS -o "$download" https://raw.githubusercontent.com/gcs8/truenas-jbod-ui/c4a0661d53e867a9e970c7e9f25c09abdc531c0d/scripts/prepare_nonroot_bind_mounts.py &&
-printf '%s  %s\n' 99e692048b7ae35557efe6718152da8576ef09d632fa8841adc915cfee952872 "$download" | sha256sum --check - &&
-helper="$download"
+if download="$(mktemp)" &&
+   curl -fsS -o "$download" https://raw.githubusercontent.com/gcs8/truenas-jbod-ui/c4a0661d53e867a9e970c7e9f25c09abdc531c0d/scripts/prepare_nonroot_bind_mounts.py &&
+   printf '%s  %s\n' 99e692048b7ae35557efe6718152da8576ef09d632fa8841adc915cfee952872 "$download" | sha256sum --check -; then
+    helper="$download"
+else
+    rm -f -- "$download"
+    unset download
+    false
+fi
 ```
 
 With a trusted source checkout, set `helper` to the absolute path of its
@@ -232,14 +237,14 @@ Run the dry check first. The helper checks known app config paths, not all of
 multiply-linked regular files in the paths it manages.
 
 ```bash
-sudo python3 -I "$helper" . --uid "$app_uid" --gid "$app_gid"
+sudo python3 -I "${helper:?download and verify helper first}" . --uid "$app_uid" --gid "$app_gid"
 ```
 
 Only after `preflight=ok`, apply the app ownership and modes (`0770` for
 directories, `0660` for files):
 
 ```bash
-sudo python3 -I "$helper" . --uid "$app_uid" --gid "$app_gid" --apply
+sudo python3 -I "${helper:?download and verify helper first}" . --uid "$app_uid" --gid "$app_gid" --apply
 ```
 
 The helper leaves `backup-status` alone. After a successful apply, prepare
@@ -253,8 +258,8 @@ import os
 import sys
 
 uid, gid = map(int, sys.argv[1:])
-if min(uid, gid) < 0:
-    raise SystemExit("expected non-negative numeric IDs")
+if not (0 <= uid < 0xFFFFFFFF and 0 <= gid < 0xFFFFFFFF):
+    raise SystemExit("expected numeric IDs in the range 0 through 4294967294")
 try:
     os.mkdir("backup-status", 0o700)
 except FileExistsError:
@@ -268,9 +273,26 @@ finally:
 PY
 ```
 
+Before restarting, check the two kinds of SSH files separately:
+
+- **Private keys:** `--apply` sets files under `config/ssh/` to `0660`.
+  Group write on a configured private key makes `/healthz` report degraded.
+  With writers still stopped, tighten each private key, not its `.pub` file.
+  Open each directory component with `O_DIRECTORY | O_NOFOLLOW` relative to
+  its parent descriptor, then open the key relative to the last directory with
+  `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`. Use `os.fstat(fd)` to confirm it is a
+  regular file with one link and check its ownership. Use `os.fchmod` on that
+  same descriptor: set mode `0600` for an `APP_UID`-owned key or `0640` for a
+  `root:APP_GID` key. Stop on any other ownership. See [Docker host key setup](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/SSH_READ_ONLY_SETUP.md#docker-host-key-setup).
+- **Known hosts:** If SSH cannot load `data/known_hosts` (or the file named by
+  `ssh.known_hosts_path` / `SSH_KNOWN_HOSTS_PATH`), verify that the configured
+  app UID/GID owns it and its mode is `0660`.
+
 On any error, leave writers stopped and inspect the reported path; do not
-bypass a refusal. After both repairs succeed, restart with your original
-project, files and profiles, for example:
+bypass a refusal. Once the repairs succeed, remove the temporary helper with
+`rm -f -- "$download" && unset download helper` if you downloaded it. Skip
+this cleanup for a source checkout. Restart with your original project, files
+and profiles, for example:
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.nonroot.yml up -d
@@ -293,10 +315,7 @@ stopped until it finishes: services started from an older Compose file without
 the `./writer-fence` mount, one-off `docker compose run --entrypoint ...`
 commands, and host jobs not wrapped in `flock`. The helper's hard link checks
 are point-in-time and do not protect against files linked or renamed by such a
-writer during the run. Do not use recursive `chmod 777`. If SSH then fails to
-load `known_hosts`, verify that `data/known_hosts` (or the file named by
-`ssh.known_hosts_path` / `SSH_KNOWN_HOSTS_PATH`, if set) is owned by the
-configured app UID/GID and uses mode `0660`.
+writer during the run. Do not use recursive `chmod 777`.
 
 ## Saving bay mappings
 
