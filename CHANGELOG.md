@@ -3361,6 +3361,12 @@ them before starting the new images.
   backup runner requires before it will write status. No repository checkout
   is needed:
 
+  > **Superseded.** Do not run the commands below.
+  > `find -exec chown` and `chown -R` can follow symbolic links inside the
+  > bind mounts. Use the guarded no-follow procedure in
+  > [Troubleshooting](https://github.com/gcs8/truenas-jbod-ui/wiki/Troubleshooting#a-non-root-container-gets-permission-denied)
+  > instead (#1766). The original v0.23.0 text is kept below as a record.
+
   ```bash
   docker compose down
   app_uid="${APP_UID:-10001}"
