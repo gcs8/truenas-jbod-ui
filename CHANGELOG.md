@@ -138,6 +138,11 @@ Format (see CONTRIBUTING.md, "Changelog And Release Notes"):
   targeted it. Storage Fabric marked a disk's address ambiguous when its drawer
   belonged to a different enclosure than Linux reported (#1757).
 - Stopped offering staged ESXi packages for installation when their directories contained unexpected files. SMART text and JSON summaries now select the same attached SAS PHY instead of treating a reported link speed as proof of attachment (#1760).
+- Fixed TrueNAS CORE Storage Fabric controller reads that failed intermittently
+  once read-only SSH commands ran in parallel. `mprutil` and `mpsutil` reads now
+  run one at a time on each SSH session because the FreeBSD SAS controller driver
+  refuses a second controller passthrough request while one is in progress. Other
+  read-only commands still run in parallel (#1772).
 
 ### Performance
 
@@ -154,6 +159,7 @@ Format (see CONTRIBUTING.md, "Changelog And Release Notes"):
 - Replaced recursive ownership commands in the non-root troubleshooting guide
   with a verified host helper and a no-follow repair for the backup status directory (#1766).
 - Prepared the v0.24.2 version metadata, release notes, and collected changelog (#1768).
+- Added the CORE controller read fix to the v0.24.2 changelog and release notes (#PRNUM).
 
 ## v0.24.1 - 2026-12-03
 
