@@ -12,6 +12,7 @@ from fastapi import HTTPException, Request
 
 import tests.admin_test_env  # noqa: F401 - establish the synthetic origin before importing admin.main
 from admin_service.main import app as admin_app
+from admin_service.services.account_bootstrap import CORE_SERVICE_HOME_EXAMPLE
 from admin_service.services.esxi_host_prep import ESXiHostPrepService
 from app.config import SSHConfig, Settings, SystemConfig, TrueNASConfig
 from app.main import app
@@ -146,7 +147,7 @@ class SSHActionResponseTests(unittest.IsolatedAsyncioTestCase):
         for stderr, expected in (
             (f"{STDERR}\n{missing}\n{EXCEPTION}",
              "The TrueNAS CORE service account does not exist. Nothing was changed on the host. "
-             "Fill in Home directory with a folder on a pool, for example /mnt/tank/home/jbodmap. "
+             f"Fill in Home directory with a folder on a pool, for example {CORE_SERVICE_HOME_EXAMPLE}. "
              "Or create the account in Accounts > Users with a home directory under /mnt, shell sh, "
              "Disable Password on and this app's SSH public key pasted in. Then run this setup again."),
             (f"{missing} {STDERR}\n{policy}\n{EXCEPTION}", "Unable to verify sudo policy: visudo is required."),
