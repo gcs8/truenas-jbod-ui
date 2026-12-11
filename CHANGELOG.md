@@ -44,7 +44,7 @@ Format (see CONTRIBUTING.md, "Changelog And Release Notes"):
 
 - Record your current image digest and take a verified encrypted FULL backup before upgrading. Existing Compose files, overlays, and writer fences stay compatible.
 - If you run the optional `docker-compose.nonroot.yml` overlay, follow the updated no-follow host helper procedure in `wiki/Troubleshooting.md` for any ownership repair instead of recursive `chown` commands. Refs #1709, #1766.
-- Backup scheduler config and state files must be regular files (not symlinks or named pipes). If your installation previously symlinked `config.yaml` or scheduler state files, replace those links with regular files before upgrading. Refs #1765.
+- Backup scheduler config and state files must be regular files (not symlinks or named pipes), and YAML configuration files read by the scheduler are bounded to 2 MiB. Replace any symlinked `config.yaml` or scheduler state files with regular files before upgrading. Refs #1765.
 
 ### Security
 
@@ -153,6 +153,7 @@ Format (see CONTRIBUTING.md, "Changelog And Release Notes"):
 
 - Replaced recursive ownership commands in the non-root troubleshooting guide
   with a verified host helper and a no-follow repair for the backup status directory (#1766).
+- Prepared the v0.24.2 version metadata, release notes, and collected changelog (#1768).
 
 ## v0.24.1 - 2026-12-03
 
