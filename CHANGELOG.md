@@ -31,6 +31,129 @@ Format (see CONTRIBUTING.md, "Changelog And Release Notes"):
   Highlights and Upgrade notes prepended via scripts/render_release_notes.py.
 -->
 
+## v0.24.2 - 2026-12-11
+
+### Highlights
+
+- Hardened container packages and security boundaries across SSH actions, admin setup, backup target confinement, redacted exports, and scheduler document reads, updating Debian OpenSSL, Zstandard, and glibc to their patched Debian 13 revisions. Refs #1687, #1688, #1689, #1723, #1764, #1765, #1767.
+- Improved end-to-end performance across HTTP gzip and ETag caching, history SQLite queries and batched writes, streaming TAR-into-Zstd backup export and restore, parallel read-only SSH probes, and Storage Fabric Topology rendering. Refs #1716, #1717, #1718, #1719, #1720, #1721, #1736, #1737, #1740, #1741, #1756.
+- Hardened multi-GiB FULL backup restores, concurrent backup catalog mutations, SMB target isolation, and non-root bind-mount ownership repair for image-only installations. Refs #1690, #1709, #1711, #1766.
+- Improved inventory, parser, and LED reliability across ESXi BMC checks, Linux `sd[a-z]+` devices, `mprutil` expander rates, SMART SAS PHY selection, history retention rollups, and locate-light retry and watchdog behavior. Refs #1686, #1710, #1712, #1713, #1714, #1715, #1757, #1760.
+
+### Upgrade notes
+
+- Record your current image digest and take a verified encrypted FULL backup before upgrading. Existing Compose files, overlays, and writer fences stay compatible.
+- If you run the optional `docker-compose.nonroot.yml` overlay, follow the updated no-follow host helper procedure in `wiki/Troubleshooting.md` for any ownership repair instead of recursive `chown` commands. Refs #1709, #1766.
+- Backup scheduler config and state files must be regular files (not symlinks or named pipes). If your installation previously symlinked `config.yaml` or scheduler state files, replace those links with regular files before upgrading. Refs #1765.
+
+### Security
+
+- Enforced strict POSIX username validation on `service_user` across bootstrap
+  request models and `ServiceAccountBootstrapService`, quoted sudoers path
+  composition in the Linux policy script, and enforced hexadecimal token
+  validation and non-symlink staging-root confinement in `ESXiHostPrepService` (#1687).
+- Extended `SnapshotRedactor` path classification to redact `StorageViewRuntime`
+  serial lists, backing and snapshot enclosure fields, enclosure ID lists, and
+  system and target-system fields consistently across redacted exports. Tightened
+  private IPv4 detection in the public demo and screenshot checkers to require
+  four octets with numeric-dot boundaries, and changed public demo sensitive-match
+  diagnostics to report only the pattern label without echoing matched text (#1688).
+- Enforced backup archive confinement before directory creation with mode `0o750`,
+  strict boolean, string, port, and finite-timeout validation in target settings,
+  and complete SMB encryption and inherited secret-claim binding during policy
+  saves (#1689).
+- Updated the container's OpenSSL and Zstandard packages to the patched Debian
+  13 revisions (#1723).
+- Updated the container's Debian glibc packages (`libc6` and `libc-bin`) to the
+  patched Debian 13 revisions (`2.41-12+deb13u6` or newer) (#1764).
+- Changed the backup scheduler to reject symlinks, special files and oversized
+  configuration or state documents without waiting on named pipes (#1765).
+- Replaced raw SSH command output in locate-light, disk sync, account setup,
+  QuantaStor node discovery, and ESXi host preparation responses with the
+  operation, failure category, and exit status when available (#1767).
+
+### Changed
+
+- Forced history passes reuse each system's refreshed source data for sibling shelves and storage views until the source cache expires. A synthetic four-shelf system needed one full refresh instead of six. The collector enumerates up to four systems concurrently and preserves fleet order. See #1704 (#1716).
+- Optimized unsegmented `HistoryStore.list_scope_history()` SQLite queries with density-gated per-slot `UNION ALL` (using `LIMIT cap + 1` without per-arm `COUNT(*) OVER ()` windows and skipping absent rollup queries via the existing coverage metadata pass) plus `json_each(?)`-backed `ROW_NUMBER()` fallbacks that keep SQL bind variables well below SQLite's 999-variable limit up to 16,384 slots while preserving exact ordering, tie-breaking, and bounded coverage parity (#1717).
+- Streamed deterministic TAR output directly into Zstd and Gzip compression
+  without staging an intermediate `.tar.tmp` file, moved sealed history segment
+  copying and verification off `history_write_lock` in a single pass, and streamed
+  manifest-first encrypted FULL `tar.zst` restores without materializing
+  `bundle.tar` on disk (#1718).
+- Cached snapshot export redaction patterns and bounded the optional prefilter.
+  Large token sets and long identifiers still used the same ordered redaction
+  rules. Removed repeated serialization and history redaction during downsampling
+  and moved CPU-bound export work off the FastAPI event loop (#1719).
+- Parallelized read-only planned SSH command batches over up to four concurrent channels with automatic channel-refusal backoff, added a stat-validated in-memory cache and compact deterministic JSON output to the slot detail store, and scoped CI `promtool` installation, Prometheus alert rule validation, and `compileall` checks to shard 1 per Python version (#1720).
+- Cached Storage Fabric Topology hover obstacle geometry, short-circuited repeated same-element hovers, replaced full-canvas tooltip grid scans with a bounded anchor search, and throttled pointer moves with `requestAnimationFrame`. Batched enclosure heat-map badge and state-chip layout passes with cached style reads and quantized obstacle deduplication. Storage Fabric snapshot builds now run off-loop and cache only the latest build per system and selected enclosure. Refs #1707 (#1721).
+- The history collector stopped following HTTP redirects and began rejecting responses larger than 24 MiB from the main UI (#1759).
+
+### Fixed
+
+- Normalized SSH host entries in bootstrap write-grant checks and system setup
+  saves, and excluded auto-copied QuantaStor HA REST VIP hosts matching
+  `truenas.host`, including host:port and URL-with-path forms. An unparseable SSH
+  entry no longer blocked other configured nodes at runtime. Missing node grants
+  still blocked writes, and unparseable destinations still blocked password reuse (#1686).
+- Hardened multi-GiB FULL backup restores: browser uploads now stream selected
+  files directly instead of buffering via `file.arrayBuffer()`, catalog restores
+  enforce `BACKUP_MAX_BYTES` and temporary-storage free-space preflight while
+  reporting local disk-full errors as HTTP 507 instead of scheduler
+  unavailability, scheduler remote materialization checks free scratch space
+  before downloading, and `TJBENC02` decryption assembles headers and records
+  across short reads (#1690).
+- Included `config/runtime-overrides.yaml`, `config/profiles.yaml`, and
+  `config/storage-ca.pem` in `prepare_nonroot_bind_mounts.py` ownership
+  migration, and restricted `writer-fence` directory access to `0750` owned by
+  the target container group via descriptor-based `fchmod`/`fchown` after taking
+  the exclusive fence lock so non-root containers can start cleanly without
+  exposing the lock directory to other host users (#1709).
+- Preserved off-only cleanup-retry eligibility on unconfirmed locate-light CLEARs, kept in-flight and dispatched failed IDENTIFY leases clearable while serializing cancelled Supermicro BMC locate workers, and returned sanitized errors for malformed `/livez` version probe replies in the admin sidecar (#1710).
+- Refused concurrent backup verification and unpreserve mutations (with HTTP 409
+  on verify conflicts and transaction-scoped readback), fenced history sidecar
+  replacement counts and cleanup inside a catalog write transaction so concurrent
+  deletion claims cannot remove the last required sidecar, released deletion
+  claims on cancellation only when the target confirms the object is still
+  present (keeping claims held when removal succeeded or the outcome is unknown),
+  and isolated each SMB archive target's `smbclient` connection cache and
+  custom-port metadata lookups (#1711).
+- Parsed `Unk` and `???` link rates in `mprutil show expanders` PHY rows with
+  whitespace-separated rate columns without shifting columns on decimal handles
+  or rejecting hexadecimal handles, rejected all-zero enclosure logical IDs from
+  merging unrelated direct-attached enclosures across backend and Topology views,
+  and restricted inventory-to-sysfs enclosure ambiguity checks to valid 16-hex
+  logical IDs (#1712).
+- Fixed history retention rollup bucket naming and sample ordering for
+  restore-admitted ISO-8601 UTC offsets such as `+0000`, and installed count
+  maintenance triggers when admin restores seed `history_table_counts` on
+  pre-counter v1 backups (#1713).
+- Fixed four inventory attribution and parser defects: prevented ESXi BMC enclosure-ID mismatches from re-binding rejected StorCLI disks, extended Linux `sd[a-z]+` device recognition across enclosure hints, `zpool status`, and QuantaStor SMART candidates, expanded leading tabs in `parse_zpool_status`, and stopped unconnected secondary SAS PHYs from overwriting active PHY 0 link metadata in `smartctl` text enrichment (#1714).
+- Enforced write policy and session-scoped authorization for TrueNAS disk sync.
+  Bound `read-heavy` crawler requests to the selected system and enclosure and
+  required `clear_identify_after_save: false` for mapping-note writes. The LED
+  watchdog and supervisor now expire stale claims, recheck late identify requests,
+  and still send CLEAR and verify the bay when a ledger claim cannot be written (#1715).
+- Redacted snapshot exports showed the backing enclosure's alias for slots that
+  targeted it. Storage Fabric marked a disk's address ambiguous when its drawer
+  belonged to a different enclosure than Linux reported (#1757).
+- Stopped offering staged ESXi packages for installation when their directories contained unexpected files. SMART text and JSON summaries now select the same attached SAS PHY instead of treating a reported link speed as proof of attachment (#1760).
+
+### Performance
+
+- Added gzip for eligible HTTP responses and conditional ETag reads for inventory, Storage Fabric and storage views. Large responses stay uncompressed when their input would exceed the 64 MiB worker gzip budget. Unchanged inventory responses reuse serialized bytes. History requests now send the JSON bytes used to check the response budget. Backup JSON validation scans strings in chunks and spills duplicate keys to disk when its memory budget fills (#1736).
+- Indexed MappingStore revisions, sped up Linux SAS decoding and YAML loading, and cached TLS contexts and built-in profiles. Parallelized inventory prewarming and read-only admin probes. Reused one session for Supermicro BMC UID changes and their status readback. Skipped a Storage Fabric map rebuild at refresh start and added `contain: style` to slot tiles (#1737).
+- Batched slot-state updates within each history transaction, reused parsed Linux
+  SAS transport data, and reduced repeated work when parsing SMART JSON (#1740).
+- Accelerated frontend history sample sorting and chart scaling, indexed storage-view filter and Storage Fabric topology evidence lookups, and animation-frame-throttled bay tooltip positioning (#1741).
+- Reused the cached Storage Fabric snapshot when callers switched between the
+  default enclosure and the same enclosure selected explicitly (#1756).
+
+### Docs
+
+- Replaced recursive ownership commands in the non-root troubleshooting guide
+  with a verified host helper and a no-follow repair for the backup status directory (#1766).
+
 ## v0.24.1 - 2026-12-03
 
 ### Highlights

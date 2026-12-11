@@ -1,9 +1,10 @@
 # Roadmap
 
 See the [releases page](https://github.com/gcs8/truenas-jbod-ui/releases) for the
-latest published release. The [v0.24.1 release notes](./RELEASE_NOTES_0.24.1.md)
+latest published release. The [v0.24.2 release notes](./RELEASE_NOTES_0.24.2.md)
 and `CHANGELOG.md` explain what changed and what to check before upgrading. The
-[v0.24.0 release notes](./RELEASE_NOTES_0.24.0.md) cover upgrades from v0.23.x.
+[v0.24.1 release notes](./RELEASE_NOTES_0.24.1.md) and
+[v0.24.0 release notes](./RELEASE_NOTES_0.24.0.md) cover upgrades from earlier releases.
 
 The milestone-by-milestone history from `v0.2` through `v0.22.2`, including the
 older execution plans it links, lives in
