@@ -159,7 +159,7 @@ Format (see CONTRIBUTING.md, "Changelog And Release Notes"):
 - Replaced recursive ownership commands in the non-root troubleshooting guide
   with a verified host helper and a no-follow repair for the backup status directory (#1766).
 - Prepared the v0.24.2 version metadata, release notes, and collected changelog (#1768).
-- Added the CORE controller read fix to the v0.24.2 changelog and release notes (#PRNUM).
+- Added the CORE controller read fix to the v0.24.2 changelog and release notes (#1774).
 
 ## v0.24.1 - 2026-12-03
 
