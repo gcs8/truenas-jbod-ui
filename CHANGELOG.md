@@ -38,7 +38,7 @@ Format (see CONTRIBUTING.md, "Changelog And Release Notes"):
 - Hardened container packages and security boundaries across SSH actions, admin setup, backup target confinement, redacted exports, and scheduler document reads, updating Debian OpenSSL, Zstandard, and glibc to their patched Debian 13 revisions. Refs #1687, #1688, #1689, #1723, #1764, #1765, #1767.
 - Improved end-to-end performance across HTTP gzip and ETag caching, history SQLite queries and batched writes, streaming TAR-into-Zstd backup export and restore, parallel read-only SSH probes, and Storage Fabric Topology rendering. Refs #1716, #1717, #1718, #1719, #1720, #1721, #1736, #1737, #1740, #1741, #1756.
 - Hardened multi-GiB FULL backup restores, concurrent backup catalog mutations, SMB target isolation, and non-root bind-mount ownership repair for image-only installations. Refs #1690, #1709, #1711, #1766.
-- Improved inventory, parser, and LED reliability across ESXi BMC checks, Linux `sd[a-z]+` devices, `mprutil` expander rates, SMART SAS PHY selection, history retention rollups, locate-light retry and watchdog behavior, and TrueNAS CORE Storage Fabric controller reads run in parallel. Refs #1686, #1710, #1712, #1713, #1714, #1715, #1757, #1760, #1772.
+- Improved inventory, parser, and LED reliability across ESXi BMC checks, Linux `sd[a-z]+` devices, `mprutil` expander rates, SMART SAS PHY selection, history retention rollups, locate-light retry and watchdog behavior, and TrueNAS CORE Storage Fabric controller reads during parallel SSH batches. Refs #1686, #1710, #1712, #1713, #1714, #1715, #1757, #1760, #1772.
 
 ### Upgrade notes
 
