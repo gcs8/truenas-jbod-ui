@@ -1632,6 +1632,78 @@ class CapturedConfigSchedulerTests(SchedulerTestBase):
         self.assertEqual(captured.files[alias_path.absolute()], alias_bytes)
         self.assertEqual(captured.files[overrides_path.absolute()], overrides_bytes)
 
+    def test_snapshot_rejects_linked_documents_including_dangling_links(self) -> None:
+        from app.services.json_state_budget import read_json_state
+        from history_service.backup_scheduler.service import snapshot_config_files
+
+        for logical, target in self.hashed.items():
+            path = self.root / f"linked-{target.name}"
+            path.symlink_to(target)
+            for nofollow in (getattr(os, "O_NOFOLLOW", 0), 0):
+                with self.subTest(logical=logical, nofollow=nofollow), patch.object(os, "O_NOFOLLOW", nofollow, create=True):
+                    with self.assertRaises((OSError, ValueError)):
+                        snapshot_config_files({logical: path}, read_json_state=read_json_state)
+            target.unlink()
+            with self.subTest(dangling=logical), self.assertRaises((OSError, ValueError)):
+                snapshot_config_files({logical: path}, read_json_state=read_json_state)
+            captured = snapshot_config_files({logical: target}, read_json_state=read_json_state)
+            self.assertEqual(dict(captured), {logical: None})
+            self.assertEqual(dict(captured.files), {target.absolute(): None})
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires POSIX named pipes")
+    def test_scheduler_document_readers_refuse_fifo_without_a_writer(self) -> None:
+        import signal
+
+        from history_service.backup_scheduler.service import read_archive_status, snapshot_config_files
+
+        path = self.root / "document"
+        os.mkfifo(path)
+
+        def blocked(*_args):
+            self.fail("Document reader blocked on a FIFO with no writer")
+
+        previous = signal.signal(signal.SIGALRM, blocked)
+        try:
+            for logical in self.hashed:
+                with self.subTest(logical=logical), self.assertRaises((OSError, ValueError)):
+                    signal.alarm(2)
+                    snapshot_config_files({logical: path}, read_json_state=lambda *_: self.fail("FIFO handed to reader"))
+            signal.alarm(2)
+            self.assertIsNone(read_archive_status(path))
+            signal.alarm(2)
+            with self.assertRaises(ConfigurationError):
+                load_backup_policy(path, {})
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, previous)
+
+    def test_yaml_snapshot_accepts_exact_limit_but_not_one_more_byte(self) -> None:
+        from app.services.json_state_budget import read_json_state
+        from history_service.backup_scheduler.service import snapshot_config_files
+        from history_service.system_backup import MAX_STRUCTURED_YAML_MEMBER_BYTES
+
+        content = b"systems: []\n#".ljust(MAX_STRUCTURED_YAML_MEMBER_BYTES, b"x")
+        self.config_path.write_bytes(content)
+        captured = snapshot_config_files({"config": self.config_path}, read_json_state=read_json_state)
+        self.assertEqual(dict(captured), {"config": {"systems": []}})
+        self.assertEqual(dict(captured.files), {self.config_path.absolute(): content})
+        self.config_path.write_bytes(content + b"\n")
+        with self.assertRaisesRegex(ValueError, "size limit"):
+            snapshot_config_files({"config": self.config_path}, read_json_state=read_json_state)
+
+    def test_artifact_metadata_budget_preserves_the_last_readable_generation(self) -> None:
+        from history_service.backup_scheduler import service
+
+        with patch.object(service, "MAX_ARTIFACT_META_BYTES", 2):
+            self.scheduler._save_meta({})
+            with self.assertRaisesRegex(ValueError, "size limit"):
+                self.scheduler._save_meta({"new": {}})
+            self.assertEqual(self.scheduler._meta_path.read_bytes(), b"{}")
+            self.assertEqual(self.scheduler._load_meta(), {})
+            self.scheduler._meta_path.write_bytes(b"{}\n")
+            with self.assertRaisesRegex(ValueError, "size limit"):
+                self.scheduler._load_meta()
+
     def test_config_snapshot_refuses_mapping_and_alias_over_the_shared_budget(self) -> None:
         from app.services import json_state_budget
         from history_service.backup_scheduler.service import snapshot_config_files
