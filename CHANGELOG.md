@@ -3361,7 +3361,7 @@ them before starting the new images.
   backup runner requires before it will write status. No repository checkout
   is needed:
 
-  > **Superseded.** Do not run the commands below on a current installation.
+  > **Superseded.** Do not run the commands below.
   > `find -exec chown` and `chown -R` can follow symbolic links inside the
   > bind mounts. Use the guarded no-follow procedure in
   > [Troubleshooting](https://github.com/gcs8/truenas-jbod-ui/wiki/Troubleshooting#a-non-root-container-gets-permission-denied)
