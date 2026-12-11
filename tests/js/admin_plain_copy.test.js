@@ -66,6 +66,8 @@ class FakeElement {
 
 test("ESXi cleanup failure shows its category without command output", () => {
   const { describeEsxiHostPrepInstall } = load(["describeEsxiHostPrepInstall"]);
+  assert.equal(describeEsxiHostPrepInstall({ cleanup_result: { ok: false } }),
+    "Remote cleanup failed (unknown; exit unknown).");
   for (const [code, text] of [[1, "1"], [null, "unknown"]]) {
     const cleanup_result = { ok: false, reason: "ssh_transport_failed", exit_code: code };
     assert.equal(describeEsxiHostPrepInstall({ install_ok: true, cleanup_result }),

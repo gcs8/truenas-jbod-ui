@@ -19,7 +19,9 @@ from app.models.domain import (
     DiskInventorySyncRequest, ESXiHostPrepInstallRequest, LedRequest,
     QuantastorNodeDiscoveryRequest, SystemSetupBootstrapRequest,
 )
-from app.services.ssh_probe import SSHCommandResult, SSHLocalFailure, SSHProbe
+from app.services.ssh_probe import (
+    SSH_DESTINATION_REFUSAL_MESSAGE, SSH_INTERNAL_ERROR_SENTENCE, SSHCommandResult, SSHLocalFailure, SSHProbe,
+)
 from app.services.truenas_ws import TrueNASRawData
 from tests.inventory_fixtures import build_inventory_service
 from tests.test_inventory import partial_locate_fixture
@@ -97,7 +99,8 @@ class SSHActionResponseTests(unittest.IsolatedAsyncioTestCase):
         service.require_bootstrap_writes = Mock()
         service._disk_inventory_sync_sleep = AsyncMock()
         with self.bind_inventory(service):
-            for failed, reason, code in failures():
+            refused = SSHCommandResult(COMMAND, False, STDOUT, STDERR, 255, SSHLocalFailure("destination_not_approved"))
+            for failed, reason, code in (*failures(), (refused, "destination_not_approved", 255)):
                 with self.subTest(reason=reason):
                     ssh.run_command = AsyncMock(return_value=failed, side_effect=failed if isinstance(failed, Exception) else None)
                     with self.assertRaises(HTTPException) as caught:
@@ -105,6 +108,10 @@ class SSHActionResponseTests(unittest.IsolatedAsyncioTestCase):
                             system_id=system.id, payload=DiskInventorySyncRequest(mode="multipath", confirm=True),
                         )
                     suffix = f"{reason}; exit {code if code is not None else 'unknown'}"
+                    if reason == "internal_error":
+                        suffix += f" {SSH_INTERNAL_ERROR_SENTENCE}"
+                    elif reason == "destination_not_approved":
+                        suffix += f" {SSH_DESTINATION_REFUSAL_MESSAGE}"
                     self.assertEqual(caught.exception.detail, f"TrueNAS could not rebuild its multipath table: {suffix}")
                     reply = await endpoint(app, "disk_inventory_sync_status")(system_id=system.id, job_id=7)
                     body = json.loads(reply.body)
@@ -123,7 +130,36 @@ class SSHActionResponseTests(unittest.IsolatedAsyncioTestCase):
                     await endpoint(admin_app, "bootstrap_service_account")(payload)
                 self.assertEqual(caught.exception.status_code, 400)
                 self.assert_safe(caught.exception.detail)
-                self.assertEqual(caught.exception.detail, f"SSH account setup failed: {reason}; exit {code if code is not None else 'unknown'}")
+                expected = f"SSH account setup failed: {reason}; exit {code if code is not None else 'unknown'}"
+                if reason == "internal_error":
+                    expected += f" {SSH_INTERNAL_ERROR_SENTENCE}"
+                self.assertEqual(caught.exception.detail, expected)
+
+    async def test_bootstrap_refusal_codes_only_select_fixed_local_guidance(self):
+        payload = SystemSetupBootstrapRequest(
+            platform="core", host="node.example.test", bootstrap_user="root", bootstrap_password="synthetic",
+            service_user="reader", service_public_key="ssh-ed25519 synthetic",
+        )
+        missing = "TNJ_BOOTSTRAP_REFUSAL=core_account_missing"
+        policy = "TNJ_BOOTSTRAP_REFUSAL=sudo_visudo_required"
+        generic = "SSH account setup failed: ssh_command_failed; exit 1"
+        for stderr, expected in (
+            (f"{STDERR}\n{missing}\n{EXCEPTION}",
+             "The TrueNAS CORE service account does not exist. Nothing was changed on the host. "
+             "Fill in Home directory with a folder on a pool, for example /mnt/tank/home/jbodmap. "
+             "Or create the account in Accounts > Users with a home directory under /mnt, shell sh, "
+             "Disable Password on and this app's SSH public key pasted in. Then run this setup again."),
+            (f"{missing} {STDERR}\n{policy}\n{EXCEPTION}", "Unable to verify sudo policy: visudo is required."),
+            (f"TNJ_BOOTSTRAP_REFUSAL=arbitrary-secret\n{STDERR}", generic),
+            (f"{EXCEPTION}{missing}\n{policy} {STDERR}", generic),
+        ):
+            failed = SSHCommandResult(COMMAND, False, f"{STDOUT}\n{missing}", stderr, 1)
+            with self.subTest(stderr=stderr), patch.object(SSHProbe, "run_command_sync", return_value=failed):
+                with self.assertRaises(HTTPException) as caught:
+                    await endpoint(admin_app, "bootstrap_service_account")(payload)
+                self.assertEqual(caught.exception.status_code, 400)
+                self.assert_safe(caught.exception.detail)
+                self.assertEqual(caught.exception.detail, expected)
 
     async def test_service_authored_refusal_and_sudo_guidance(self):
         service, _ = partial_locate_fixture(self)

@@ -6483,7 +6483,7 @@ class InventoryService(
         except Exception as exc:
             result = ssh_exception_result("disk inventory sync", exc)
         if not result.ok:
-            raise DiskSyncSSHFailure(f"{failure_prefix}: {ssh_failure_public_summary(result)}")
+            raise DiskSyncSSHFailure(f"{failure_prefix}: {ssh_failure_public_summary(result, explain_local=True)}")
         return result
 
     async def _run_full_disk_inventory_sync(self, midclt: str, started: float) -> DiskInventorySyncResult:

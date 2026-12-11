@@ -842,7 +842,6 @@ class BootstrapRemoteExecTests(unittest.TestCase):
 
     def assert_only_the_account_lookup_ran(self, completed, logged, received) -> None:
         self.assertNotEqual(completed.returncode, 0, completed.stdout)
-        self.assertIn("Nothing was changed on the host.", completed.stderr)
         self.assertNotIn("BOOTSTRAP_", completed.stdout)
         self.assertEqual(len(logged), 1, logged)
         self.assertTrue(logged[0].startswith("midclt call user.query "), logged)
@@ -853,15 +852,16 @@ class BootstrapRemoteExecTests(unittest.TestCase):
     def test_core_missing_service_user_fails_closed_before_any_change(self) -> None:
         completed, logged, received = self.run_core_script("[]")
         self.assert_only_the_account_lookup_ran(completed, logged, received)
-        for text in ("jbodmap", "Accounts > Users", "/mnt", "shell sh", "Disable Password", "public key"):
-            self.assertIn(text, completed.stderr)
+        self.assertIn("TNJ_BOOTSTRAP_REFUSAL=core_account_missing", completed.stderr.splitlines())
+        self.assertIn("Nothing was changed on the host.", completed.stderr)
 
     def test_core_service_user_without_a_mnt_home_fails_closed_before_any_change(self) -> None:
         completed, logged, received = self.run_core_script(
             '[{"id": 54, "username": "jbodmap", "home": "/nonexistent"}]'
         )
         self.assert_only_the_account_lookup_ran(completed, logged, received)
-        self.assertIn("/nonexistent", completed.stderr)
+        self.assertNotIn("/nonexistent", completed.stderr)
+        self.assertIn("TNJ_BOOTSTRAP_REFUSAL=core_home_outside_mnt", completed.stderr.splitlines())
         self.assertIn("/mnt", completed.stderr)
 
     # --- #947 follow-up: create a missing CORE account through the middleware ---
@@ -1024,7 +1024,8 @@ class BootstrapRemoteExecTests(unittest.TestCase):
             service_home=SYNTHETIC_CORE_HOME,
         )
         self.assertNotEqual(completed.returncode, 0)
-        self.assertIn("synthetic collision", completed.stderr)
+        self.assertNotIn("synthetic collision", completed.stderr)
+        self.assertIn("TNJ_BOOTSTRAP_REFUSAL=core_create_failed", completed.stderr.splitlines())
         self.assertEqual([line.split(" ", 3)[2] for line in logged], ["user.query", "user.get_next_uid", "user.create"])
         self.assertEqual(self.created_payload, {**self.expected_user_create(), "uid": 3001})
         self.assertNotIn("BOOTSTRAP_", completed.stdout)
@@ -1083,16 +1084,17 @@ class BootstrapRemoteExecTests(unittest.TestCase):
         )
         self.assert_only_the_account_lookup_ran(completed, logged, received)
         self.assertIsNone(self.created_payload)
-        self.assertIn("/nonexistent", completed.stderr)
+        self.assertNotIn("/nonexistent", completed.stderr)
+        self.assertIn("TNJ_BOOTSTRAP_REFUSAL=core_home_outside_mnt", completed.stderr.splitlines())
 
     def test_core_refused_user_create_stops_before_the_key_and_grants(self) -> None:
         completed, logged, received = self.run_core_script(
             "[]", create_fails=True, service_home=SYNTHETIC_CORE_HOME
         )
         self.assertNotEqual(completed.returncode, 0)
-        self.assertIn("synthetic refusal", completed.stderr)
+        self.assertNotIn("synthetic refusal", completed.stderr)
         self.assertIn("could not create", completed.stderr)
-        self.assertIn(SYNTHETIC_CORE_HOME, completed.stderr)
+        self.assertNotIn(SYNTHETIC_CORE_HOME, completed.stderr)
         self.assertNotIn("BOOTSTRAP_", completed.stdout)
         self.assertEqual(
             [line.split(" ", 3)[2] for line in logged],
@@ -1105,7 +1107,7 @@ class BootstrapRemoteExecTests(unittest.TestCase):
             "[]", created_output="[]", service_home=SYNTHETIC_CORE_HOME
         )
         self.assertNotEqual(completed.returncode, 0)
-        self.assertIn("jbodmap", completed.stderr)
+        self.assertIn("TNJ_BOOTSTRAP_REFUSAL=core_created_account_missing", completed.stderr.splitlines())
         self.assertNotIn("BOOTSTRAP_", completed.stdout)
         self.assertEqual(
             [line.split(" ", 3)[2] for line in logged if line.startswith("midclt ")],
@@ -1268,9 +1270,11 @@ class BootstrapPolicyEvidenceTests(unittest.TestCase):
     def test_mocked_ssh_policy_failure_is_not_grant_success(self):
         with tempfile.TemporaryDirectory() as temp:
             service = ServiceAccountBootstrapService(str(Path(temp) / 'config.yaml'), probe_factory=FakeProbe)
+            failed, _, _ = self.run_policy('#includedir /etc/sudoers.d\n', validator='fail')
+            self.assertNotEqual(failed.returncode, 0)
             with patch.object(FakeProbe, 'run_command_sync', return_value=SSHCommandResult(
-                command='synthetic', ok=False, stdout='', stderr='Unable to verify sudo policy.', exit_code=1
-            )), self.assertRaisesRegex(ValueError, '^SSH account setup failed: ssh_command_failed; exit 1$'):
+                command='synthetic', ok=False, stdout=failed.stdout, stderr=failed.stderr, exit_code=failed.returncode,
+            )), self.assertRaisesRegex(ValueError, 'verify sudo policy'):
                 service.bootstrap_service_account(self.payload())
 
 
