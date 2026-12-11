@@ -155,9 +155,7 @@ class DiskInventorySyncServiceTests(unittest.IsolatedAsyncioTestCase):
             await service.sync_disk_inventory(DiskInventorySyncMode.multipath)
 
         message = str(caught.exception)
-        self.assertTrue(message.startswith("TrueNAS could not rebuild its multipath table: "), message)
-        self.assertLess(len(message), 500)
-        self.assertTrue(message.endswith("..."), message)
+        self.assertEqual(message, "TrueNAS could not rebuild its multipath table: sudo_password_required; exit 1")
         self.assertNotEqual(service._cache, {}, "a failed sync must not drop the cached inventory")
 
     async def test_multipath_mode_clamps_the_configured_sync_timeout_to_one_second(self) -> None:

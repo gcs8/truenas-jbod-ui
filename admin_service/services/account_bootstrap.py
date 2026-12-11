@@ -13,7 +13,7 @@ from app.models.domain import SystemSetupBootstrapRequest, validate_posix_servic
 from app.services.bootstrap_grants import recording_bootstrap
 from app.services.core_expander_counters import SMP_PHY_ERROR_LOG_SUDO_GRANT
 from app.services.ssh_key_manager import SSHKeyManager
-from app.services.ssh_probe import SSHProbe, redact_ssh_command
+from app.services.ssh_probe import SSHProbe, redact_ssh_command, ssh_exception_result, ssh_failure_public_summary
 
 
 PUBLIC_KEY_PREFIXES = ("ssh-ed25519 ", "ssh-rsa ", "ecdsa-", "sk-ssh-")
@@ -39,6 +39,43 @@ CORE_SERVICE_HOME_INVALID_DETAIL = (
     "Use a path under /mnt/<pool>/ made of letters, digits, '_', '.', '-' and '/' only, "
     "with no '.' or '..' parts."
 )
+# Only a complete stderr marker can select one of these local messages.
+_BOOTSTRAP_REFUSAL_PREFIX = "TNJ_BOOTSTRAP_REFUSAL="
+_BOOTSTRAP_REFUSALS = {
+    "user_management_unavailable": "No supported user-management command was found on the remote host.",
+    "service_user_invalid": "Service account username is invalid. Nothing was changed on the host.",
+    "core_midclt_missing": "TrueNAS CORE midclt was not found on the remote host. Nothing was changed on the host.",
+    "core_home_invalid": f"{CORE_SERVICE_HOME_INVALID_DETAIL} Nothing was changed on the host.",
+    "core_uid_unavailable": "TrueNAS CORE user.get_next_uid did not return a safe available UID. Nothing was changed on the host.",
+    "core_create_failed": "TrueNAS CORE could not create the service account. Check Accounts > Users and the requested home directory.",
+    "core_created_account_missing": (
+        "TrueNAS CORE reported creating the service account, but the account was not found afterwards. "
+        "Check Accounts > Users, then run this setup again."
+    ),
+    "core_account_missing": (
+        "The TrueNAS CORE service account does not exist. Nothing was changed on the host. "
+        f"Fill in Home directory with a folder on a pool, for example {CORE_SERVICE_HOME_EXAMPLE}. "
+        f"Or create the account in Accounts > Users {CORE_SERVICE_HOME_HELP}. Then run this setup again."
+    ),
+    "core_home_outside_mnt": (
+        "TrueNAS CORE keeps SSH keys only for accounts whose home directory is under /mnt. "
+        f"In Accounts > Users, edit the service account {CORE_SERVICE_HOME_HELP}, then run this setup again."
+    ),
+    "sudo_visudo_required": "Unable to verify sudo policy: visudo is required.",
+    "sudo_timeout_required": "Unable to verify sudo policy: timeout is required.",
+    "sudo_root_unavailable": "Unable to verify sudo policy: root policy is unavailable.",
+    "sudo_root_read_failed": "Unable to verify sudo policy: root policy read failed.",
+    "sudo_root_too_large": "Unable to verify sudo policy: root policy exceeds 64 KiB.",
+    "sudo_include_unsupported": "Unable to verify sudo policy: unsupported include syntax or continued policy lines.",
+    "sudo_includedir_missing": "Unable to verify sudo policy: no supported active includedir was found.",
+    "sudo_includedir_unwritable": "Unable to verify sudo policy: includedir is not writable.",
+    "sudo_validation_failed": "Unable to verify sudo policy: default policy validation failed or exceeded its bounds.",
+    "sudo_root_unsupported": "Unable to verify sudo policy: the default policy root is unsupported.",
+    "sudo_fragment_invalid": "Unable to verify sudo policy: the requested fragment failed validation.",
+    "sudo_fragment_unconfirmed": (
+        "Unable to verify sudo policy: the installed file is not confirmed in the default policy; inspect it manually."
+    ),
+}
 CORE_SERVICE_HOME_SEGMENT = re.compile(r"[A-Za-z0-9_.-]+")
 CORE_SERVICE_ACCOUNT_FULL_NAME = "TrueNAS JBOD UI service account"
 ESXI_BOOTSTRAP_UNSUPPORTED_DETAIL = (
@@ -223,6 +260,21 @@ SUDO_COMMANDS_BY_PLATFORM = READ_SUDO_COMMANDS_BY_PLATFORM
 SUPPLEMENTAL_SUDO_COMMANDS_BY_PLATFORM = SUPPLEMENTAL_READ_SUDO_COMMANDS_BY_PLATFORM
 
 
+def _refusal_command(code: str) -> str:
+    """Build a single shell command from static data, including when used after ||."""
+    guidance = shlex.quote(_BOOTSTRAP_REFUSALS[code])
+    return f"{{ printf '%s\\n' {_BOOTSTRAP_REFUSAL_PREFIX}{code} {guidance} >&2; exit 1; }}"
+
+
+def _refusal_guidance(stderr: str) -> str | None:
+    for line in stderr.split("\n"):
+        if line.startswith(_BOOTSTRAP_REFUSAL_PREFIX):
+            code = line.removeprefix(_BOOTSTRAP_REFUSAL_PREFIX).removesuffix("\r")
+            if guidance := _BOOTSTRAP_REFUSALS.get(code):
+                return guidance
+    return None
+
+
 def saved_sudo_commands_for_system(settings: Settings, source_system_id: str | None) -> list[str]:
     """Return the saved ``sudo ...`` SSH command lines of a configured system.
 
@@ -294,14 +346,18 @@ class ServiceAccountBootstrapService:
             timeout_seconds=payload.timeout_seconds,
             commands=[],
         )
-        probe = self.probe_factory(ssh_config)
         command = self._build_bootstrap_command(payload)
         script = self._build_remote_script(payload, public_key) + "\n"
         with recording_bootstrap(self.config_path, payload.host, payload.port, payload.service_user, payload.platform) as record:
-            result = probe.run_command_sync(command, stdin_data=script)
+            try:
+                result = self.probe_factory(ssh_config).run_command_sync(command, stdin_data=script)
+            except Exception as exc:
+                result = ssh_exception_result("account setup", exc)
             if not result.ok:
-                detail = result.stderr.strip() or result.stdout.strip() or "Unknown SSH bootstrap error."
-                raise ValueError(detail)
+                if result.local_failure is None and result.exit_code is not None and result.exit_code > 0:
+                    if guidance := _refusal_guidance(result.stderr):
+                        raise ValueError(guidance)
+                raise ValueError(f"SSH account setup failed: {ssh_failure_public_summary(result, explain_local=True)}")
             details = self._parse_output(result.stdout)
             sudo_verified = (details.get("sudo_rules_installed") == "1"
                              and details.get("service_user") == payload.service_user)
@@ -338,7 +394,6 @@ class ServiceAccountBootstrapService:
                 if not policy_unverified else
                 "The requested sudo policy installation could not be verified. Account setup may have completed."
             ),
-            "stdout": result.stdout.strip(),
         }
 
     def _resolve_public_key(self, payload: SystemSetupBootstrapRequest) -> tuple[str, str]:
@@ -447,22 +502,21 @@ class ServiceAccountBootstrapService:
             else ""
         )
         if payload.platform == "core":
-            home_error = None
+            invalid_home = False
             try:
                 service_home = self._core_service_home(payload)
             except ValueError:
                 # Existence is only known after the remote read-only lookup.
                 # Never send an invalid home; reject it only if creation is needed.
                 service_home = None
-                home_error = CORE_SERVICE_HOME_INVALID_DETAIL
+                invalid_home = True
             account_lines = self._core_account_lookup_script(
                 self._build_core_midclt_user_create_payload(
                     service_user, service_shell, service_home, public_key
                 )
                 if service_home
                 else None,
-                service_home,
-                home_error=home_error,
+                invalid_home=invalid_home,
                 service_user=service_user,
             )
         else:
@@ -474,8 +528,7 @@ class ServiceAccountBootstrapService:
                 "elif command -v useradd >/dev/null 2>&1; then",
                 "  useradd -m -s \"$svc_shell\" \"$svc_user\"",
                 "else",
-                "  echo \"No supported user-management command was found on the remote host.\" >&2",
-                "  exit 1",
+                f"  {_refusal_command('user_management_unavailable')}",
                 "fi",
                 "home_dir=$(awk -F: -v user=\"$svc_user\" '$1 == user { print $6 }' /etc/passwd | head -n1)",
                 "if [ -z \"$home_dir\" ]; then",
@@ -562,9 +615,8 @@ class ServiceAccountBootstrapService:
     def _core_account_lookup_script(
         cls,
         create_payload: str | None = None,
-        service_home: str | None = None,
         *,
-        home_error: str | None = None,
+        invalid_home: bool = False,
         service_user: str | None = None,
     ) -> list[str]:
         """Resolve the CORE middleware account before anything on the host changes.
@@ -580,21 +632,11 @@ class ServiceAccountBootstrapService:
         validated_user = (
             validate_posix_service_user(service_user) if service_user is not None else None
         )
-        nothing_changed = "Nothing was changed on the host."
-        if home_error:
+        if invalid_home:
+            missing_lines = [f"  {_refusal_command('core_home_invalid')}"]
+        elif create_payload:
             missing_lines = [
-                f"  printf '%s\\n' {shlex.quote(f'{home_error} {nothing_changed}')} >&2",
-                "  exit 1",
-            ]
-        elif create_payload and service_home:
-            missing_lines = [
-                "  core_uid_error() {",
-                (
-                    "    echo \"TrueNAS CORE user.get_next_uid did not return a safe available UID. "
-                    f"{nothing_changed}\" >&2"
-                ),
-                "    exit 1",
-                "  }",
+                f"  core_uid_error() {{ {_refusal_command('core_uid_unavailable')}; }}",
                 "  svc_uid=$(midclt call user.get_next_uid 2>/dev/null) || core_uid_error",
                 "  case \"$svc_uid\" in ''|*[!0-9]*|0*) core_uid_error ;; esac",
                 # Bound length before numeric tests; reject system/nobody IDs
@@ -607,33 +649,17 @@ class ServiceAccountBootstrapService:
                 # The local template is a JSON object. Only validated decimal
                 # digits cross into its numeric uid field; never eval output.
                 '  create_payload=$(printf \'{"uid":%s,%s\' "$svc_uid" "${create_payload#?}")',
-                "  if ! create_output=$(midclt call user.create \"$create_payload\" 2>&1); then",
-                (
-                    "    echo \"TrueNAS CORE could not create the account $svc_user with home directory "
-                    f"{service_home}: $create_output\" >&2"
-                ),
-                "    exit 1",
+                '  if ! midclt call user.create "$create_payload" >/dev/null 2>&1; then',
+                f"    {_refusal_command('core_create_failed')}",
                 "  fi",
                 "  account_created=1",
                 *(f"  {line}" for line in cls._core_account_query_lines()),
                 "  if [ -z \"$svc_id\" ]; then",
-                (
-                    "    echo \"TrueNAS CORE reported creating $svc_user, but the account was not found "
-                    "afterwards. Check Accounts > Users, then run this setup again.\" >&2"
-                ),
-                "    exit 1",
+                f"    {_refusal_command('core_created_account_missing')}",
                 "  fi",
             ]
         else:
-            missing_lines = [
-                (
-                    "  echo \"The TrueNAS CORE account $svc_user does not exist. "
-                    f"{nothing_changed} To create it, {CORE_SERVICE_HOME_FIELD_HELP}. Or create it "
-                    f"in the CORE web UI under Accounts > Users {CORE_SERVICE_HOME_HELP}. "
-                    "Then run this setup again.\" >&2"
-                ),
-                "  exit 1",
-            ]
+            missing_lines = [f"  {_refusal_command('core_account_missing')}"]
         svc_query_line = (
             f'svc_query={shlex.quote(json.dumps([["username", "=", validated_user]], separators=(",", ":")))}'
             if validated_user is not None
@@ -642,17 +668,14 @@ class ServiceAccountBootstrapService:
         return [
             "case \"$svc_user\" in",
             "  ''|[!abcdefghijklmnopqrstuvwxyz_]*|*[!abcdefghijklmnopqrstuvwxyz0123456789_-]*)",
-            f"    echo \"Service account username is invalid. {nothing_changed}\" >&2",
-            "    exit 1",
+            f"    {_refusal_command('service_user_invalid')}",
             "    ;;",
             "esac",
             "if [ \"${#svc_user}\" -gt 32 ]; then",
-            f"  echo \"Service account username is invalid. {nothing_changed}\" >&2",
-            "  exit 1",
+            f"  {_refusal_command('service_user_invalid')}",
             "fi",
             "if ! command -v midclt >/dev/null 2>&1; then",
-            f"  echo \"TrueNAS CORE midclt was not found on the remote host. {nothing_changed}\" >&2",
-            "  exit 1",
+            f"  {_refusal_command('core_midclt_missing')}",
             "fi",
             "account_created=0",
             svc_query_line,
@@ -664,13 +687,7 @@ class ServiceAccountBootstrapService:
             "case \"$home_dir\" in",
             "  \"$pool_root\"/?*) ;;",
             "  *)",
-            (
-                "    echo \"The TrueNAS CORE account $svc_user has home directory '$home_dir'. "
-                "CORE keeps SSH keys only for accounts whose home directory is under /mnt. "
-                f"{nothing_changed} In Accounts > Users, edit $svc_user {CORE_SERVICE_HOME_HELP}, "
-                "then run this setup again.\" >&2"
-            ),
-            "    exit 1",
+            f"    {_refusal_command('core_home_outside_mnt')}",
             "    ;;",
             "esac",
         ]
@@ -685,13 +702,12 @@ class ServiceAccountBootstrapService:
         return "\n".join([
             "  sudoers_dir=",
             "  export LC_ALL=C",
-            "  policy_error() { echo \"Unable to verify sudo policy: $*\" >&2; exit 1; }",
-            "  command -v visudo >/dev/null 2>&1 || policy_error 'visudo is required.'",
-            "  command -v timeout >/dev/null 2>&1 || policy_error 'timeout is required.'",
-            "  [ -f /etc/sudoers ] && [ -r /etc/sudoers ] || policy_error 'root policy is unavailable.'",
-            "  policy=$(head -c 65537 /etc/sudoers && printf '.') || policy_error 'root policy read failed.'",
+            f"  command -v visudo >/dev/null 2>&1 || {_refusal_command('sudo_visudo_required')}",
+            f"  command -v timeout >/dev/null 2>&1 || {_refusal_command('sudo_timeout_required')}",
+            f"  [ -f /etc/sudoers ] && [ -r /etc/sudoers ] || {_refusal_command('sudo_root_unavailable')}",
+            f"  policy=$(head -c 65537 /etc/sudoers && printf '.') || {_refusal_command('sudo_root_read_failed')}",
             "  policy=${policy%.}",
-            "  [ ${#policy} -le 65536 ] || policy_error 'root policy exceeds 64 KiB.'",
+            f"  [ ${{#policy}} -le 65536 ] || {_refusal_command('sudo_root_too_large')}",
             "  included_dirs=$(printf '%s\\n' \"$policy\" | awk '",
             r"    /\\$/ { bad=1 }",
             "    $1 ~ /^[@#]include/ {",
@@ -700,14 +716,14 @@ class ServiceAccountBootstrapService:
             "          (NF > 2 && $3 !~ /^#/)) bad=1; else dirs[$2]=1",
             "    }",
             "    END { if (bad) exit 1; for (dir in dirs) print dir }",
-            "  ') || policy_error 'unsupported include syntax or continued policy lines.'",
+            f"  ') || {_refusal_command('sudo_include_unsupported')}",
             f"  for candidate in {' '.join(SUDOERS_DIR_CANDIDATES)}; do",
             "    if printf '%s\\n' \"$included_dirs\" | grep -Fxq \"$candidate\"; then",
             "      sudoers_dir=$candidate; break",
             "    fi",
             "  done",
-            "  [ -n \"$sudoers_dir\" ] || policy_error 'no supported active includedir was found.'",
-            "  mkdir -p \"$sudoers_dir\" || policy_error 'includedir is not writable.'",
+            f"  [ -n \"$sudoers_dir\" ] || {_refusal_command('sudo_includedir_missing')}",
+            f"  mkdir -p \"$sudoers_dir\" || {_refusal_command('sudo_includedir_unwritable')}",
             f"  sudoers_filename={shlex.quote(sudoers_filename)}",
             '  sudoers_path="$sudoers_dir/$sudoers_filename"',
             '  temp_sudoers_path="$sudoers_path.tmp"',
@@ -715,10 +731,10 @@ class ServiceAccountBootstrapService:
             "  trap 'rm -f \"$policy_check\" \"$temp_sudoers_path\"' 0",
             "  check_sudo_policy() {",
             "    if ! (ulimit -f 128 && timeout 10 visudo -c > \"$policy_check\" 2>&1); then",
-            "      policy_error 'default policy validation failed or exceeded its bounds.'",
+            f"      {_refusal_command('sudo_validation_failed')}",
             "    fi",
             "    grep -Fxq '/etc/sudoers: parsed OK' \"$policy_check\" ||",
-            "      policy_error 'the default policy root is unsupported.'",
+            f"      {_refusal_command('sudo_root_unsupported')}",
             "  }",
             "  check_sudo_policy",
             "  cat > \"$temp_sudoers_path\" <<'EOF_SUDOERS'",
@@ -726,11 +742,11 @@ class ServiceAccountBootstrapService:
             "EOF_SUDOERS",
             '  chmod 440 "$temp_sudoers_path"',
             '  timeout 10 visudo -cf "$temp_sudoers_path" >/dev/null 2>&1 ||',
-            "    policy_error 'the requested fragment failed validation.'",
+            f"    {_refusal_command('sudo_fragment_invalid')}",
             '  mv "$temp_sudoers_path" "$sudoers_path"',
             "  check_sudo_policy",
             '  grep -Fxq "$sudoers_path: parsed OK" "$policy_check" ||',
-            "    policy_error 'the installed file is not confirmed in the default policy; inspect it manually.'",
+            f"    {_refusal_command('sudo_fragment_unconfirmed')}",
             '  rm -f "$policy_check"',
             "  trap - 0",
             '  permission_target="$sudoers_path"',

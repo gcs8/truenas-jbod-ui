@@ -53,7 +53,7 @@ from app.services.profile_registry import ProfileRegistry, build_profile_referen
 from app.services.quantastor_cli import build_quantastor_cli_invocation
 from app.services.release_status import ReleaseStatusService, describe_release_status
 from app.services.ssh_key_manager import SSHKeyManager, list_keys_with_warnings
-from app.services.ssh_probe import SSHProbe
+from app.services.ssh_probe import SSHCommandResult, SSHLocalFailure, SSHProbe, ssh_exception_result, ssh_failure_public_summary
 from app.services.storage_view_templates import list_storage_view_templates
 from app.services.storage_views import resolve_system_storage_views, system_storage_views_are_generated
 from app.services.system_setup import (
@@ -1102,18 +1102,15 @@ async def enrich_quantastor_nodes_from_ssh(
                 results = await probe.run_commands([command])
             else:
                 results = await probe.run_commands([command], stdin_data=stdin_data)
-        except Exception:  # noqa: BLE001 - keep discovery helper best-effort.
-            # Transport exceptions may contain credentials derived from SSH stdin.
-            logger.warning(
-                "Quantastor HA node host discovery failed; SSH interface discovery unavailable",
-                extra={"discovery_stage": "ssh_interface_discovery"},
+        except Exception as exc:
+            result = ssh_exception_result("cluster node interface discovery", exc)
+        else:
+            result = results[0] if results else SSHCommandResult(
+                command=command, ok=False, local_failure=SSHLocalFailure("result_missing"),
             )
-            failures.append(f"{seed_host}: SSH interface discovery failed; see admin logs")
-            continue
-        result = results[0] if results else None
-        if result is None or not result.ok:
-            detail = normalize_text(getattr(result, "stderr", None)) or normalize_text(getattr(result, "stdout", None))
-            failures.append(f"{seed_host}: {detail or 'network-port-list failed'}")
+        if not result.ok:
+            hint = "; see admin logs" if result.local_failure and result.local_failure.exception_type else ""
+            failures.append(f"{seed_host}: SSH interface discovery failed: {ssh_failure_public_summary(result)}{hint}")
             continue
         parsed = InventoryService._parse_quantastor_cli_json(result.stdout)
         rows = ensure_quantastor_rows(parsed)

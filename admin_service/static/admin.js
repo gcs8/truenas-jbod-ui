@@ -4871,7 +4871,7 @@
       result?.remote_path ? `Copied to ${result.remote_path}.` : "",
       result?.install_ok === false ? "The install command failed." : "",
       typeof verification === "string" && verification ? verification : "",
-      result?.cleanup_result?.detail ? String(result.cleanup_result.detail) : "",
+      result?.cleanup_result?.ok === false ? `Remote cleanup failed (${result.cleanup_result.reason || "unknown"}; exit ${result.cleanup_result.exit_code ?? "unknown"}).` : "",
     ].filter(Boolean).join(" ");
   }
 

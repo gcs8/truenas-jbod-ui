@@ -2148,12 +2148,13 @@ class ActionPathLogTests(_InventoryFixture):
         for name, error in await self._ssh_led_errors():
             with self.subTest(producer=name):
                 self.assertIsInstance(error, TrueNASAPIError)
-                # The message is this service's own sentence; the output is only the reason.
+                # Both the action sentence and its reason are value-safe.
                 message = str(error)
                 for fragment in (PRIVATE_MARKER, "\x1b", "\x00", "xxxx"):
                     self.assertNotIn(fragment, message)
                 reason = error.reason or ""
-                self.assertIn(PRIVATE_MARKER, reason)
+                self.assertNotIn(PRIVATE_MARKER, reason)
+                self.assertIn("ssh_command_failed; exit 1", reason)
                 self.assertLessEqual(len(reason), 300)
                 self.assertTrue(all(character.isprintable() for character in reason), repr(reason[:60]))
 
@@ -2235,7 +2236,8 @@ class ActionPathLogTests(_InventoryFixture):
         self.assertTrue(result["partial"])
         self.assertEqual(len(result["failures"]), 1)
         failure = result["failures"][0]
-        self.assertIn(PRIVATE_MARKER, failure)
+        self.assertNotIn(PRIVATE_MARKER, failure)
+        self.assertIn("ssh_command_failed; exit 1", failure)
         self.assertLessEqual(len(failure), 240)
         self.assertTrue(all(character.isprintable() for character in failure), repr(failure[:60]))
 

@@ -786,7 +786,8 @@ class ESXiHostPrepServiceTests(unittest.TestCase):
             )
 
             self.assertTrue(result["ok"])
-            self.assertEqual(result["install_command"], install_command)
+            self.assertIn(install_command, FakeProbe.next_client.commands)
+            self.assertNotIn("install_command", result)
             self.assertEqual(result["remote_path"], remote_path)
             self.assertIn("PCI passthrough", result["detail"])
             self.assertTrue(result["verification"]["summary"]["storcli_installed"])
@@ -833,7 +834,8 @@ class ESXiHostPrepServiceTests(unittest.TestCase):
             )
 
             self.assertTrue(result["ok"])
-            self.assertEqual(result["install_command"], install_command)
+            self.assertIn(install_command, FakeProbe.next_client.commands)
+            self.assertNotIn("install_command", result)
             self.assertTrue(result["verification"]["summary"]["controller_visible"])
             self.assertEqual(result["verification"]["summary"]["controller_count"], 1)
             self.assertFalse(package_dir.exists())
@@ -894,7 +896,7 @@ class ESXiHostPrepServiceTests(unittest.TestCase):
             ) as run_remote_command:
                 with self.assertRaisesRegex(
                     ValueError,
-                    r"Remote upload error: unable to start sftp subsystem$",
+                    r"upload_package: ssh_transport_failed; exit unknown\.",
                 ):
                     service.install_package(payload)
 
@@ -941,7 +943,7 @@ class ESXiHostPrepServiceTests(unittest.TestCase):
             ) as run_remote_command:
                 with self.assertRaisesRegex(
                     ValueError,
-                    r"Remote upload error: partial upload failed$",
+                    r"upload_package: ssh_transport_failed; exit unknown\.",
                 ):
                     service.install_package(payload)
 

@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from contextlib import contextmanager
 
-from app.services.disk_sync_status import _bounded_middleware_text
-from app.services.ssh_probe import SSHCommandResult
+from app.services.ssh_probe import SSHCommandResult, ssh_exception_result, ssh_failure_public_summary
 from app.services.truenas_ws import TrueNASAPIError, bounded_remote_reason
 
 
@@ -74,12 +74,20 @@ class InventoryLedDispatchMixin:
             raise
 
     @staticmethod
+    @contextmanager
+    def _led_ssh_error_boundary():
+        try:
+            yield
+            return
+        except TrueNASAPIError:
+            raise  # Preserve the action's own refusals and dispatch state.
+        except Exception as exc:
+            result = ssh_exception_result("locate light", exc)
+        raise TrueNASAPIError("SSH LED action failed.", reason=ssh_failure_public_summary(result))
+
+    @staticmethod
     def _led_command_failure_detail(result: SSHCommandResult) -> str:
-        return (
-            _bounded_middleware_text(result.stderr)
-            or _bounded_middleware_text(result.stdout)
-            or f"exit {result.exit_code}"
-        )
+        return ssh_failure_public_summary(result, explain_local=True)
 
     @classmethod
     def _led_command_failure(
@@ -89,7 +97,7 @@ class InventoryLedDispatchMixin:
         *,
         not_dispatched: bool = False,
     ) -> TrueNASAPIError:
-        """A fixed message; the command's output is only the action reason."""
+        """A fixed message; the action reason contains only projected SSH facts."""
 
         exc = TrueNASAPIError(message, reason=cls._led_command_failure_detail(result))
         exc.not_dispatched = not_dispatched

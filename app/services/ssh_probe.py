@@ -248,6 +248,17 @@ _FAILURE_LOG_FRAME_LIMIT = 20
 _FRAME_FILE_NAME_RE = re.compile(r"[A-Za-z0-9_.<>-]{1,80}")
 _FRAME_FUNCTION_NAME_RE = re.compile(r"[A-Za-z0-9_.<>]{1,80}")
 SSH_DISABLED_MESSAGE = "SSH fallback is disabled."
+SSH_DESTINATION_REFUSAL_MESSAGE = "SSH target is not an operator-approved destination for this credential authority."
+SSH_RESULT_MISSING_MESSAGE = "SSH command result missing."
+SSH_INTERNAL_ERROR_SENTENCE = "The read stopped on an internal error in this service; the service log has the details."
+# This service's own sentence for a local failure category. It is chosen by
+# the category alone; result text never selects or supplies it.
+SSH_LOCAL_FAILURE_SENTENCES: dict[str, str] = {
+    "destination_not_approved": SSH_DESTINATION_REFUSAL_MESSAGE,
+    "result_missing": SSH_RESULT_MISSING_MESSAGE,
+    "ssh_disabled": SSH_DISABLED_MESSAGE,
+    SSH_INTERNAL_ERROR_REASON: SSH_INTERNAL_ERROR_SENTENCE,
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -361,6 +372,20 @@ def ssh_failure_reason(result: SSHCommandResult) -> str:
         # A disk can report permission errors too. Only the runner classifies sudo.
         return result.smartctl_sudo_failure or classify_ssh_command_failure(exit_code=result.exit_code)
     return classify_ssh_command_failure(exit_code=result.exit_code, stderr=result.stderr)
+
+
+def ssh_failure_public_summary(result: SSHCommandResult, *, explain_local: bool = False) -> str:
+    reason = ssh_failure_reason(result)
+    exit_status = result.exit_code if result.exit_code is not None else "unknown"
+    sentence = SSH_LOCAL_FAILURE_SENTENCES.get(reason) if explain_local else None
+    return f"{reason}; exit {exit_status}" + (f" {sentence}" if sentence else "")
+
+
+def ssh_exception_result(operation: str, exc: Exception) -> SSHCommandResult:
+    """A raised SSH operation has no exit status. Log facts, never exception text."""
+    failure = classify_ssh_exception(exc)
+    _log_local_failure("SSH %s failed: {detail}", (operation,), failure, exc)
+    return SSHCommandResult(command="", ok=False, local_failure=failure)
 
 
 def _frame_fact(value: object, pattern: re.Pattern[str], placeholder: str) -> str:

@@ -5860,10 +5860,9 @@ class AdminSudoPreviewRouteTests(unittest.TestCase):
             "ok": False,
             "detail": "StorCLI is installed, but no compatible MegaRAID controller is currently visible to it on this ESXi host.",
             "remote_path": "/tmp/truenas-jbod-ui-storcli.zip",
-            "install_command": "esxcli software component apply -d /tmp/truenas-jbod-ui-storcli.zip",
-            "install_result": {"ok": False, "exit_code": 1, "stdout": "", "stderr": "Controller 0 not found"},
+            "install_result": {"operation": "install_package", "ok": False, "exit_code": 1, "reason": "ssh_command_failed"},
             "verification": {"summary": {"controller_visible": False, "controller_count": 0}},
-            "cleanup_result": {"ok": True, "exit_code": 0, "stdout": "", "stderr": ""},
+            "cleanup_result": {"operation": "cleanup_package", "ok": True, "exit_code": 0, "reason": None},
         }
         host_prep_service.list_staged_packages.return_value = [
             {"token": "a" * 32, "filename": "BCM-vmware-storcli64.zip"}
@@ -6301,9 +6300,9 @@ class AdminSudoPreviewRouteTests(unittest.TestCase):
             self.assertFalse(sensitive in log_text, "Credential-bearing transport data leaked into warning logs")
             self.assertFalse(sensitive in response.body.decode(), "Credential-bearing data leaked into response")
         record = captured.records[0]
-        self.assertEqual(record.getMessage(), "Quantastor HA node host discovery failed; SSH interface discovery unavailable")
-        self.assertEqual(record.discovery_stage, "ssh_interface_discovery")
-        self.assertEqual(record.levelname, "WARNING")
+        self.assertIn("SSH cluster node interface discovery failed: reason=internal_error type=RuntimeError", record.getMessage())
+        self.assertIn("Stack (exception message omitted)", record.getMessage())
+        self.assertEqual(record.levelname, "ERROR")
         self.assertIsNone(record.exc_info)
         self.assertIsNone(record.exc_text)
 

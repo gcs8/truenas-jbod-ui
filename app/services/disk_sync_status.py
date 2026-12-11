@@ -19,6 +19,10 @@ DISK_INVENTORY_SYNC_TERMINAL_JOB_STATES = frozenset({"SUCCESS", "FAILED", "ABORT
 DISK_INVENTORY_SYNC_ERROR_MAX_CHARS = 400
 
 
+class DiskSyncSSHFailure(TrueNASAPIError):
+    """A sync command failed; its message contains only projected SSH facts."""
+
+
 class DiskInventorySyncUnavailable(TrueNASAPIError):
     """The requested disk inventory sync mode cannot run on this system."""
 
@@ -145,6 +149,7 @@ class DiskSyncStatusMixin:
     async def _read_disk_sync_job(self, midclt: str, job_id: int, *, budget: float) -> tuple[str, str | None]:
         deadline = self._disk_inventory_sync_clock() + max(0.0, budget)
         self._disk_inventory_sync_state.observation = None
+        last_failure = None
         for attempt in range(3):
             remaining = deadline - self._disk_inventory_sync_clock()
             if remaining <= 0:
@@ -167,10 +172,11 @@ class DiskSyncStatusMixin:
                 entry = _job_entry(result.stdout, job_id)
                 self._disk_inventory_sync_state.observation = entry
                 return _job_state(entry), _bounded_middleware_text(entry.get("error"))
-            except (TrueNASAPIError, TimeoutError, OSError):
+            except (TrueNASAPIError, TimeoutError, OSError) as exc:
+                last_failure = str(exc) if isinstance(exc, DiskSyncSSHFailure) else None
                 if attempt < 2 and deadline - self._disk_inventory_sync_clock() > backoff:
                     await self._disk_inventory_sync_sleep(backoff)
-        return "UNKNOWN", None
+        return "UNKNOWN", last_failure
 
     async def _disk_sync_status_result(self, midclt: str, job_id: int, *, budget: float) -> DiskInventorySyncResult:
         started = self._disk_inventory_sync_clock()
