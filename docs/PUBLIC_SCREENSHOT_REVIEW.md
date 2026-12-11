@@ -1,19 +1,17 @@
 # Public screenshot exact-byte review
 
-The [release recapture](https://github.com/gcs8/truenas-jbod-ui/actions/runs/47433688774) checked out `68b8de64cbfaa7eeb74fae9787bc7ee58be62e0d` and captured each image twice using the pinned Playwright 1.65.1 Linux image, a 1920 × 1080 viewport, and reduced motion. The browser reported Liberation Sans and WenQuanYi Zen Hei Mono. Both PNGs matched their recorded SHA-256 sums, both captures, and the existing documentation and wiki copies.
+The [release recapture](https://github.com/gcs8/truenas-jbod-ui/actions/runs/48740057137) checked out `a29309de6fdaa715b015b3558c4011de213b3d99` and captured each image twice using the pinned Playwright 1.65.2 Linux image, a 1920 × 1080 viewport, and reduced motion. The browser reported Liberation Sans and WenQuanYi Zen Hei Mono. Both PNGs matched their recorded SHA-256 sums, both captures, and all four checked-in documentation and wiki copies.
 
-The [source-rebind recapture](https://github.com/gcs8/truenas-jbod-ui/actions/runs/47444467723) checked out `e7053205e01c6ab8d9165111af264e3bd0b0be34` and reproduced both PNGs twice with the same pinned runtime and fonts. All four checked-in copies match the recapture byte for byte, so the recorded verdict still applies to the same two images.
+Source revision: `f4b51835d8ff931aedd2c47540235fb1ade2d04d`
 
-Source revision: `46b9bcc1ebd96687f38b139238814c41b75deadf`
-
-Source artifact SHA-256: `fcd892bc8d794b22a7f9f02dc46cf902afd1c1416c8f409430210568b3daeb9c`
+Source artifact SHA-256: `6b5c7cf80ead56769523b3d1eba54571991964dc0c9341894a9a7b28f8d1dec4`
 
 | Image | Dimensions | Bytes | SHA-256 | Pixel review |
 |---|---:|---:|---|---|
-| `public-demo-overview.png` | 1920 × 3722 | 1127250 | `ef6ce830394c5e2b49bc99347376a954703b4b0ba5d675fe3f2424395d04eb18` | PASS |
-| `public-demo-history.png` | 1920 × 3779 | 982532 | `6c6162b72827bd927d59df7f3921486e1e2ddc8c85dea58e8b6cbf9e20f5fd0e` | PASS |
+| `public-demo-overview.png` | 1920 × 3722 | 1127226 | `7c9865d3af3f46abb92ef31188f802e0210778d504eba30c8976ceaf2a5a541e` | PASS |
+| `public-demo-history.png` | 1920 × 3779 | 982509 | `c70041cb777a1b37b7a39f2fa76a7311a8c4e69beee43f4360cd43037e6fe06f` | PASS |
 
-The maintainer passed both exact images on December 4, 2026. The overview shows v0.24.1 and a readable “Build a new installation” link in the app's link style. Both controllers show **Not read** for expander and SES details; neither shows inferred front or rear positions. The History charts and counters render without visible errors. Both images use synthetic identifiers and telemetry. This review does not establish interactive behavior.
+Both exact images were inspected on December 11, 2026. The overview shows `0.24.2` and a readable "Build a new installation" link in the app's link style. Both controllers show **Not read** for expander and SES details; neither shows inferred front or rear positions. The History charts and counters render without visible errors. Both images use synthetic identifiers and telemetry. This review does not establish interactive behavior.
 
 Final pixel verdict: `PASS`
 
