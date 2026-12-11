@@ -17647,7 +17647,7 @@ Consumers:
         self.assertEqual(inventory_module._bay_peer_devices({"device_names": ["da0", "da1"]}, None, {}), [])
 
 
-def partial_locate_fixture(test_case, *, same_host=False, reverse=False, failure="action", observed=True):
+def partial_locate_fixture(test_case, *, same_host=False, reverse=False, failure="action", observed=True, failure_result=None):
     """Real LED aggregation/session sequencing, with synthetic command transport only."""
     directory = tempfile.TemporaryDirectory()
     test_case.addCleanup(directory.cleanup)
@@ -17684,6 +17684,10 @@ def partial_locate_fixture(test_case, *, same_host=False, reverse=False, failure
         failed_action = failure == "all_actions" or bad_path and failure == "action"
         failed = (bad_path and failure == "preflight" and preflight) or (failed_action and not preflight and not readback)
         if failed:
+            if isinstance(failure_result, Exception):
+                raise failure_result
+            if failure_result is not None:
+                return failure_result
             return SSHCommandResult(command=command, ok=False, stderr="synthetic failure " * 200, exit_code=1)
         shelf = "synthetic-shelf-b" if bad_path and failure == "moved" else "synthetic-shelf-a"
         stdout = sg_aes_header(shelf) if preflight else ""
@@ -17726,7 +17730,8 @@ class InventoryServiceLedTests(InventoryLedFixtures, unittest.IsolatedAsyncioTes
                         self.assertEqual(states, {"/dev/sg27": requested, "/dev/sg9": None})
                         self.assertEqual(len(result["failures"]), 1)
                         self.assertLessEqual(len(result["failures"][0]), 240)
-                        self.assertIn("synthetic failure", result["failures"][0])
+                        self.assertIn("ssh_command_failed; exit 1", result["failures"][0])
+                        self.assertNotIn("synthetic failure", result["failures"][0])
                         if failure == "preflight":
                             self.assertFalse(any("--dev-slot-num" in command for _, command in sent if command.endswith("/dev/sg9")))
                         service.schedule_led_snapshot_refresh.assert_not_called()
@@ -18187,9 +18192,9 @@ ses0:
         message = str(refused.exception)
         self.assertNotIn("was switched through", message)
         self.assertIn("was not switched", message)
-        # The other path's command output is the action reason, not the message.
-        self.assertNotIn("synthetic failure", message)
-        self.assertIn("synthetic failure", refused.exception.reason or "")
+        # Keep the earlier path's category, never its output.
+        self.assertNotIn("synthetic failure", message + (refused.exception.reason or ""))
+        self.assertIn("ssh_command_failed; exit 1", refused.exception.reason or "")
         self.assertFalse(any("--set=ident" in command for host, command in sent if host == "node-b.example.test"))
 
     async def test_locate_without_a_recorded_shelf_rereads_the_snapshot_first(self) -> None:

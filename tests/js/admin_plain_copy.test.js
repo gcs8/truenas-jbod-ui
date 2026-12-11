@@ -64,6 +64,15 @@ class FakeElement {
   }
 }
 
+test("ESXi cleanup failure shows its category without command output", () => {
+  const { describeEsxiHostPrepInstall } = load(["describeEsxiHostPrepInstall"]);
+  for (const [code, text] of [[1, "1"], [null, "unknown"]]) {
+    const cleanup_result = { ok: false, reason: "ssh_transport_failed", exit_code: code };
+    assert.equal(describeEsxiHostPrepInstall({ install_ok: true, cleanup_result }),
+      `Remote cleanup failed (ssh_transport_failed; exit ${text}).`);
+  }
+});
+
 test("the one-time bootstrap panel and SSH command list are collapsed by default", () => {
   const bootstrap = TEMPLATE.match(/<details id="setup-bootstrap-details"[^>]*>/);
   assert.ok(bootstrap, "bootstrap panel must sit inside a <details> element");

@@ -13,7 +13,7 @@ from app.models.domain import SystemSetupBootstrapRequest, validate_posix_servic
 from app.services.bootstrap_grants import recording_bootstrap
 from app.services.core_expander_counters import SMP_PHY_ERROR_LOG_SUDO_GRANT
 from app.services.ssh_key_manager import SSHKeyManager
-from app.services.ssh_probe import SSHProbe, redact_ssh_command
+from app.services.ssh_probe import SSHProbe, redact_ssh_command, ssh_exception_result, ssh_failure_public_summary
 
 
 PUBLIC_KEY_PREFIXES = ("ssh-ed25519 ", "ssh-rsa ", "ecdsa-", "sk-ssh-")
@@ -294,14 +294,15 @@ class ServiceAccountBootstrapService:
             timeout_seconds=payload.timeout_seconds,
             commands=[],
         )
-        probe = self.probe_factory(ssh_config)
         command = self._build_bootstrap_command(payload)
         script = self._build_remote_script(payload, public_key) + "\n"
         with recording_bootstrap(self.config_path, payload.host, payload.port, payload.service_user, payload.platform) as record:
-            result = probe.run_command_sync(command, stdin_data=script)
+            try:
+                result = self.probe_factory(ssh_config).run_command_sync(command, stdin_data=script)
+            except Exception as exc:
+                result = ssh_exception_result("account setup", exc)
             if not result.ok:
-                detail = result.stderr.strip() or result.stdout.strip() or "Unknown SSH bootstrap error."
-                raise ValueError(detail)
+                raise ValueError(f"SSH account setup failed: {ssh_failure_public_summary(result)}")
             details = self._parse_output(result.stdout)
             sudo_verified = (details.get("sudo_rules_installed") == "1"
                              and details.get("service_user") == payload.service_user)
@@ -338,7 +339,6 @@ class ServiceAccountBootstrapService:
                 if not policy_unverified else
                 "The requested sudo policy installation could not be verified. Account setup may have completed."
             ),
-            "stdout": result.stdout.strip(),
         }
 
     def _resolve_public_key(self, payload: SystemSetupBootstrapRequest) -> tuple[str, str]:

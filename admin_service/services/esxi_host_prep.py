@@ -18,7 +18,7 @@ from typing import Any, Callable, Iterator
 
 from app.config import SSHConfig
 from app.models.domain import ESXI_PACKAGE_TOKEN_PATTERN, ESXiHostPrepInstallRequest
-from app.services.ssh_probe import SSHCommandResult, SSHProbe
+from app.services.ssh_probe import SSHCommandResult, SSHProbe, ssh_exception_result, ssh_failure_public_summary, ssh_failure_reason
 
 
 MAX_UPLOAD_BYTES = 512 * 1024 * 1024
@@ -35,6 +35,10 @@ ALLOWED_UPLOAD_EXTENSIONS: dict[str, str] = {
 }
 PACKAGE_TOKEN_PATTERN = ESXI_PACKAGE_TOKEN_PATTERN
 logger = logging.getLogger(__name__)
+
+
+class _PreUploadCleanupFailed(ValueError):
+    """The previous remote temp file could not be removed; no upload was attempted."""
 
 
 @dataclass(frozen=True)
@@ -673,42 +677,33 @@ class ESXiHostPrepService:
             timeout_seconds=payload.timeout_seconds,
             commands=[],
         )
-        probe = self.probe_factory(ssh_config)
         remote_name = self._build_remote_filename(str(package["token"]), str(package["filename"]))
         remote_path = f"/tmp/{remote_name}"
 
-        cleanup_result: SSHCommandResult | None = None
+        operation = "connect"
         try:
-            with probe.open_client() as client:
+            with self.probe_factory(ssh_config).open_client() as client:
+                operation = "pre_upload_cleanup"
                 pre_upload_cleanup = self._run_remote_command(
                     client,
                     f"rm -f {shlex.quote(remote_path)}",
                     payload.timeout_seconds,
                 )
                 if not pre_upload_cleanup.ok:
-                    cleanup_detail = (
-                        pre_upload_cleanup.stderr.strip()
-                        or pre_upload_cleanup.stdout.strip()
-                        or "Unknown remote cleanup error."
-                    )
-                    raise ValueError(
-                        f"Unable to clear the previous ESXi temp file at {remote_path} before upload: "
-                        f"{cleanup_detail}"
+                    raise _PreUploadCleanupFailed(
+                        "Unable to clear the previous ESXi temp file before upload: "
+                        f"{ssh_failure_public_summary(pre_upload_cleanup)}"
                     )
                 remote_cleanup_required = False
                 try:
-                    try:
-                        with client.open_sftp() as sftp:
-                            remote_cleanup_required = True
-                            sftp.put(str(local_path), remote_path)
-                    except Exception as exc:
-                        raise ValueError(
-                            f"Unable to upload {filename} to {remote_path} on the ESXi host. "
-                            "The admin flow clears any previous temp file at that path before upload, "
-                            f"so this was not a simple existing-file conflict. Remote upload error: {exc}"
-                        ) from exc
+                    operation = "upload_package"
+                    with client.open_sftp() as sftp:
+                        remote_cleanup_required = True
+                        sftp.put(str(local_path), remote_path)
+                    operation = "install_package"
                     install_command = self._build_install_command(remote_path, str(package["extension"]))
                     install_result = self._run_remote_command(client, install_command, payload.timeout_seconds)
+                    operation = "verify_package"
                     verification = self._run_verification_commands(client, payload.timeout_seconds)
                 finally:
                     if remote_cleanup_required:
@@ -718,41 +713,33 @@ class ESXiHostPrepService:
                                 f"rm -f {shlex.quote(remote_path)}",
                                 payload.timeout_seconds,
                             )
-                        except Exception:
-                            logger.warning(
-                                "Host-prep remote cleanup did not complete outcome=exception"
-                            )
-                        else:
-                            if not cleanup_result.ok:
-                                logger.warning(
-                                    "Host-prep remote cleanup did not complete "
-                                    "outcome=command_failed"
-                                )
-        except TimeoutError as exc:
-            raise ValueError(
-                f"Timed out while installing or verifying {filename} on ESXi host {payload.host} "
-                f"after {payload.timeout_seconds} seconds. ESXi package apply plus post-install "
-                "verification can take longer on some hosts; retry with a larger host-prep timeout."
-            ) from exc
+                        except Exception as exc:
+                            cleanup_result = ssh_exception_result("cleanup_package", exc)
+                        if not cleanup_result.ok:
+                            logger.warning("Host-prep remote cleanup did not complete: %s", ssh_failure_public_summary(cleanup_result))
+                operation = "close_session"
+        except _PreUploadCleanupFailed:
+            raise
+        except Exception as exc:
+            failure = ssh_exception_result(operation, exc)
+            detail = f"ESXi host preparation failed during {operation}: {ssh_failure_public_summary(failure)}."
+            if operation == "upload_package":
+                detail += " The previous temp file was cleared before upload, so this was not a simple existing-file conflict."
+            elif isinstance(exc, TimeoutError):
+                detail += (f" Timed out while installing or verifying {filename} on ESXi host {payload.host} "
+                           f"after {payload.timeout_seconds} seconds. ESXi package apply plus post-install "
+                           "verification can take longer on some hosts; retry with a larger host-prep timeout.")
+            raise ValueError(detail) from None
 
-        if cleanup_result is None:
-            cleanup_result = SSHCommandResult(
-                command="remote package cleanup",
-                ok=False,
-                stdout="",
-                stderr="",
-                exit_code=-1,
-            )
         detail = self._build_install_detail(package, install_result, verification)
         return {
             "ok": install_result.ok,
             "detail": detail,
             "package": package,
             "remote_path": remote_path,
-            "install_command": install_command,
-            "install_result": self._serialize_command_result(install_result),
+            "install_result": self._serialize_command_result("install_package", install_result),
             "verification": verification,
-            "cleanup_result": self._serialize_command_result(cleanup_result),
+            "cleanup_result": self._serialize_command_result("cleanup_package", cleanup_result),
         }
 
     def get_staged_package(self, token: str) -> dict[str, Any]:
@@ -873,14 +860,14 @@ class ESXiHostPrepService:
             "pcipassthru_list": "esxcli hardware pci pcipassthru list",
             "megaraid_pci": "lspci",
         }
-        results = {
-            name: self._serialize_command_result(self._run_remote_command(client, command, timeout_seconds))
+        raw_results = {
+            name: self._run_remote_command(client, command, timeout_seconds)
             for name, command in command_map.items()
         }
 
         def successful_stdout(name: str) -> str | None:
-            result = results[name]
-            return result["stdout"] if result["ok"] and result["exit_code"] == 0 else None
+            result = raw_results[name]
+            return result.stdout.strip() if result.ok and result.exit_code == 0 else None
 
         package_states = [
             self._package_listing_evidence(successful_stdout(name))
@@ -904,6 +891,7 @@ class ESXiHostPrepService:
         megaraid_passthrough_addresses = [
             address for address in megaraid_pci_addresses if address in passthrough_enabled_addresses
         ]
+        results = {name: self._serialize_command_result(name, result) for name, result in raw_results.items()}
         results["summary"] = {
             "storcli_installed": installed,
             "package_installed": package_installed,
@@ -945,12 +933,11 @@ class ESXiHostPrepService:
         return any(re.fullmatch(r"(?:bcm-)?(?:vmware-)?storcli(?:64)?", name) for name in names)
 
     @staticmethod
-    def _serialize_command_result(result: SSHCommandResult) -> dict[str, Any]:
+    def _serialize_command_result(operation: str, result: SSHCommandResult) -> dict[str, Any]:
         return {
-            "command": result.command,
+            "operation": operation,
             "ok": result.ok,
-            "stdout": result.stdout.strip(),
-            "stderr": result.stderr.strip(),
+            "reason": None if result.ok else ssh_failure_reason(result),
             "exit_code": result.exit_code,
         }
 
@@ -1047,8 +1034,7 @@ class ESXiHostPrepService:
     ) -> str:
         filename = str(package.get("filename") or "package")
         if not install_result.ok:
-            error_detail = install_result.stderr.strip() or install_result.stdout.strip() or "Unknown ESXi install error."
-            return f"Uploaded {filename}, but the ESXi install command failed: {error_detail}"
+            return f"Uploaded {filename}, but the ESXi install command failed: {ssh_failure_public_summary(install_result)}"
         verification_summary = verification.get("summary") if isinstance(verification, dict) else {}
         detail = (
             verification_summary.get("detail")

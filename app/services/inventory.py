@@ -81,9 +81,9 @@ from app.services.disk_sync_status import (
     DISK_INVENTORY_SYNC_TERMINAL_JOB_STATES,
     DiskInventorySyncBusy,
     DiskInventorySyncUnavailable,
+    DiskSyncSSHFailure,
     DiskSyncStatusMixin,
     _DiskInventorySyncState,
-    _bounded_middleware_text,
     _parse_disk_inventory_sync_job as _parse_disk_inventory_sync_job,
     _parse_disk_inventory_sync_job_id,
 )
@@ -232,12 +232,16 @@ from app.services.parsers import (
 from app.services import ssh_probe as ssh_probe_module
 from app.services.ssh_probe import (
     MAX_PARALLEL_CHANNELS_PER_CONNECTION,
-    SSH_DISABLED_MESSAGE,
+    SSH_DESTINATION_REFUSAL_MESSAGE,
+    SSH_LOCAL_FAILURE_SENTENCES,
+    SSH_RESULT_MISSING_MESSAGE,
     SSH_INTERNAL_ERROR_REASON,
     SSHCommandResult,
     SSHLocalFailure,
     SSHProbe,
     SSHSession,
+    ssh_exception_result,
+    ssh_failure_public_summary,
     ssh_failure_reason,
 )
 from app.services import snapshot_export
@@ -262,7 +266,6 @@ from app.services.truenas_ws import (
     TrueNASAPIError,
     TrueNASRawData,
     TrueNASWebsocketClient,
-    bounded_remote_reason,
     classify_remote_failure,
     is_local_failure_message,
     log_failure,
@@ -398,17 +401,6 @@ SG_SES_NON_ENCLOSURE_TYPES = ("0", "1", "4", "5", "7", "14")
 # Addresses one QuantaStor node may contribute as SSH destinations, per system
 # row and per system's gateway ports. Reaching it is shown on the page.
 QUANTASTOR_MAX_REPORTED_HOSTS = 256
-SSH_DESTINATION_REFUSAL_MESSAGE = "SSH target is not an operator-approved destination for this credential authority."
-SSH_RESULT_MISSING_MESSAGE = "SSH command result missing."
-SSH_INTERNAL_ERROR_SENTENCE = "The read stopped on an internal error in this service; the service log has the details."
-# This service's own sentence for a local failure category. It is chosen by
-# the category alone; result text never selects or supplies it.
-SSH_LOCAL_FAILURE_SENTENCES: dict[str, str] = {
-    "destination_not_approved": SSH_DESTINATION_REFUSAL_MESSAGE,
-    "result_missing": SSH_RESULT_MISSING_MESSAGE,
-    "ssh_disabled": SSH_DISABLED_MESSAGE,
-    SSH_INTERNAL_ERROR_REASON: SSH_INTERNAL_ERROR_SENTENCE,
-}
 # Raw slot status keys that carry a state word; every other key is free text
 # or an identifier and must not drive presence, fault, or identify detection.
 SLOT_STATUS_TEXT_KEYS = ("status", "value", "value_raw", "state", "sas_device_type")
@@ -6198,7 +6190,8 @@ class InventoryService(
         async def dispatch_sudo_led() -> dict[str, Any]:
             if action != LedAction.clear:
                 await asyncio.to_thread(self.require_bootstrap_writes)
-            return await self._set_slot_led_over_ssh(slot_view, action)
+            with self._led_ssh_error_boundary():
+                return await self._set_slot_led_over_ssh(slot_view, action)
 
         requested_active = self._locate_action_state(action)
         confirmation: dict[str, Any] = {
@@ -6245,7 +6238,8 @@ class InventoryService(
                 self.schedule_led_snapshot_refresh(enclosure_id=selected_enclosure_id)
                 raise
         elif slot_view.led_backend == "unifi_fault":
-            confirmation = await self._set_unifi_slot_led_over_ssh(slot_view, action)
+            with self._led_ssh_error_boundary():
+                confirmation = await self._set_unifi_slot_led_over_ssh(slot_view, action)
         elif slot_view.led_backend == "supermicro_bmc":
             if self.bmc_service is None:
                 raise self._led_pre_dispatch_error("BMC / IPMI access is not configured for this system.")
@@ -6484,14 +6478,12 @@ class InventoryService(
         timeout_seconds: float | None = None,
     ) -> Any:
         command = shlex.join(["sudo", "-n", *argv])
-        result = await self._run_ssh_command(command, timeout_seconds=timeout_seconds)
+        try:
+            result = await self._run_ssh_command(command, timeout_seconds=timeout_seconds)
+        except Exception as exc:
+            result = ssh_exception_result("disk inventory sync", exc)
         if not result.ok:
-            detail = (
-                _bounded_middleware_text(result.stderr)
-                or _bounded_middleware_text(result.stdout)
-                or f"exit {result.exit_code}"
-            )
-            raise TrueNASAPIError(f"{failure_prefix}: {detail}")
+            raise DiskSyncSSHFailure(f"{failure_prefix}: {ssh_failure_public_summary(result)}")
         return result
 
     async def _run_full_disk_inventory_sync(self, midclt: str, started: float) -> DiskInventorySyncResult:
@@ -12394,11 +12386,7 @@ class InventoryService(
         sentence = SSH_LOCAL_FAILURE_SENTENCES.get(reason)
         return f" {sentence}" if sentence else ""
 
-    @staticmethod
-    def _ssh_failure_public_summary(result: SSHCommandResult) -> str:
-        reason = ssh_failure_reason(result)
-        exit_status = result.exit_code if result.exit_code is not None else "unknown"
-        return f"{reason}; exit {exit_status}"
+    _ssh_failure_public_summary = staticmethod(ssh_failure_public_summary)
 
     @staticmethod
     def _format_optional_ssh_transport_failure(
@@ -16665,11 +16653,10 @@ class InventoryService(
                     duration_seconds=action_duration,
                 )
                 if not action_result.ok:
+                    device = target_device if SG_SES_DEVICE_RE.fullmatch(target_device) else f"path {host_index + 1}.{index + 1}"
                     failures.append(
-                        bounded_remote_reason(
-                            f"{target_device}:{target_element}: {self._led_command_failure_detail(action_result)}"
-                        )
-                        or f"{target_element}: exit {action_result.exit_code}"
+                        f"SSH LED action failed ({device}, element {target_element}): "
+                        f"{self._led_command_failure_detail(action_result)}"
                     )
                     continue
                 observed = None

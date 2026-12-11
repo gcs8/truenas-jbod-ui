@@ -1270,7 +1270,7 @@ class BootstrapPolicyEvidenceTests(unittest.TestCase):
             service = ServiceAccountBootstrapService(str(Path(temp) / 'config.yaml'), probe_factory=FakeProbe)
             with patch.object(FakeProbe, 'run_command_sync', return_value=SSHCommandResult(
                 command='synthetic', ok=False, stdout='', stderr='Unable to verify sudo policy.', exit_code=1
-            )), self.assertRaisesRegex(ValueError, 'verify sudo policy'):
+            )), self.assertRaisesRegex(ValueError, '^SSH account setup failed: ssh_command_failed; exit 1$'):
                 service.bootstrap_service_account(self.payload())
 
 
