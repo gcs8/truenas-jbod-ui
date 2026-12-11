@@ -19,10 +19,11 @@ COPY requirements.lock /app/requirements.lock
 RUN apt-get update \
     # nfs-common provides mount.nfs for opt-in NFS archive targets
     # (docker-compose.backup-nfs.yml); about 1.1 MB plus small libraries.
-    # Request the four base packages explicitly so signed security updates are
+    # Request the six base packages explicitly so signed security updates are
     # installed even when the pinned Python base predates them.
     && apt-get install -y --no-install-recommends 7zip nfs-common \
         openssl libssl3t64 openssl-provider-legacy libzstd1 \
+        libc6 libc-bin \
     && rm -rf /var/lib/apt/lists/* \
     # requirements.lock pins every package, direct and transitive, by version
     # and hash, so the image never resolves a dependency at build time. It is

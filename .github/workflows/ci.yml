@@ -622,6 +622,9 @@ jobs:
             check_version "$package" '3.5.10-1~deb13u1'
           done
           check_version libzstd1 '1.5.7+dfsg-1+deb13u1'
+          for package in libc6 libc-bin; do
+            check_version "$package" '2.41-12+deb13u6'
+          done
           SH
           docker exec -i "$container_id" python - <<'PY'
           import errno
