@@ -95,6 +95,12 @@ MAX_PARALLEL_CHANNELS_PER_CONNECTION = 8
 # Conservative relative to OpenSSH's default MaxSessions=10; _ChannelGate
 # still lowers the limit automatically when a server refuses extra channels.
 DEFAULT_PLANNED_PARALLEL_CHANNELS = 4
+# FreeBSD's mpr(4) and mps(4) drivers take one MPTIOCTL_PASS_THRU at a time per
+# controller and answer EBUSY to the next, and mprutil and mpsutil send every
+# read through it, so an overlapping `mprutil show ...` exits 1. A planned
+# session runs commands that name either program one at a time; every other
+# command keeps its parallel channel.
+_CONTROLLER_PASSTHRU_PROGRAM_RE = re.compile(r"(?<![\w.-])(?:mprutil|mpsutil)(?![\w.-])")
 # How long the app keeps a finished connection open for the next SSH call to the
 # same host. A refresh makes several SSH calls, and the browser refreshes every
 # 30 s by default; outliving that interval lets them all share one login, which
@@ -1032,8 +1038,19 @@ class SSHProbe:
         logged_width = [1 if single_group else width]
         root_error: list[Exception | None] = [None]
         root_error_lock = threading.Lock()
+        controller_passthru_lock = threading.Lock()
 
         def run_one(command: str) -> SSHCommandResult:
+            if _CONTROLLER_PASSTHRU_PROGRAM_RE.search(command) is None:
+                return run_channel(command)
+            while not controller_passthru_lock.acquire(timeout=0.05):
+                _cancel.check()
+            try:
+                return run_channel(command)
+            finally:
+                controller_passthru_lock.release()
+
+        def run_channel(command: str) -> SSHCommandResult:
             while True:
                 gate.acquire(_cancel)
                 try:
