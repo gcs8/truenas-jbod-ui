@@ -2351,6 +2351,44 @@ class HistoryStoreTests(unittest.TestCase):
             self.assertEqual(replacement_root.stat().st_mode & 0o777, 0o700)
             self.assertEqual(list(replacement_root.iterdir()), [])
 
+    def test_backup_snapshot_under_setgid_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            store = HistoryStore(str(root / "history.db"))
+            backups = root / "backups"
+            backups.mkdir()
+            try:
+                backups.chmod(0o2770)
+            except PermissionError:
+                self.skipTest("Cannot set setgid on the backup directory")
+            if not backups.stat().st_mode & stat.S_ISGID:
+                self.skipTest("Filesystem did not retain setgid")
+
+            snapshot = store.create_backup(backups, snapshot_label="2030-01-02T03:04:05+00:00")
+
+            self.assertIsNotNone(snapshot)
+            self.assertTrue((backups / "history-20300102T030405Z.sqlite3").is_file())
+            staging = backups / f".history-replacement-{os.geteuid()}"
+            self.assertEqual(stat.S_IMODE(staging.stat().st_mode), 0o2700)
+
+    def test_replacement_refuses_unsafe_cleanup_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            staging = Path(temp_dir) / "staging"
+            staging.mkdir()
+            for mode in (0o740, 0o2701, 0o600):
+                staging.chmod(mode)
+                with self.subTest(mode=oct(mode)), self.assertRaisesRegex(ValueError, "non-private"):
+                    HistoryStore._open_private_cleanup_directory(staging)
+
+            staging.chmod(0o700)
+            with patch("history_service.store.os.geteuid", return_value=os.geteuid() + 1):
+                with self.assertRaisesRegex(ValueError, "foreign"):
+                    HistoryStore._open_private_cleanup_directory(staging)
+            link = Path(temp_dir) / "link"
+            link.symlink_to(staging)
+            with self.assertRaisesRegex(ValueError, "non-private"):
+                HistoryStore._open_private_cleanup_directory(link)
+
     def test_default_promotion_replacement_preserves_existing_target_mode(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
