@@ -35,7 +35,7 @@ def _folder(directory: Path, *, create: bool) -> Iterator[int | None]:
             st = os.fstat(fd)
             if st.st_dev != os.fstat(parent).st_dev:
                 raise ValueError("History migration quarantine must share the segments filesystem.")
-            if st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o700:
+            if st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) not in (0o700, 0o2700):
                 raise ValueError("History migration quarantine must be an owner-only directory.")
             if create:
                 os.fsync(parent)

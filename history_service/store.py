@@ -5270,7 +5270,7 @@ class HistoryStore:
     @staticmethod
     def _open_private_cleanup_directory(path: Path) -> int:
         initial_metadata = path.lstat()
-        if not stat.S_ISDIR(initial_metadata.st_mode) or stat.S_IMODE(initial_metadata.st_mode) != 0o700:
+        if not stat.S_ISDIR(initial_metadata.st_mode) or stat.S_IMODE(initial_metadata.st_mode) not in (0o700, 0o2700):
             raise ValueError(f"History replacement refuses non-private cleanup directory {path}.")
         if initial_metadata.st_uid != os.geteuid():
             raise ValueError(f"History replacement refuses foreign cleanup directory {path}.")
