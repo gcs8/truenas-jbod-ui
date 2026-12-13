@@ -1,6 +1,8 @@
 # Release wrap: v0.24.2
 
-Published: pending
+Published: December 11, 2026, 5:46 PM ET
+
+The annotated [v0.24.2 release tag](https://github.com/gcs8/truenas-jbod-ui/releases/tag/v0.24.2) points to `931fa78e0ba916b032ad6ec88483d00ec52c5798`. GitHub lists it as the latest stable release.
 
 Release mode: full
 Previous release tag: `v0.24.1`
@@ -35,10 +37,10 @@ Between the two freezes only `app/services/ssh_probe.py`, `tests/test_ssh_probe.
 | Restored Linux QA perf harnesses | yes | On the restored live-read-only stack, after the History collector pass, the application harness and then the History harness each ran three iterations, serially, with the `release-candidate-linux-qa-restore` and `release-candidate-history-linux-qa-restore` labels at commit `d4d0a16`. CSV, JSON and Markdown trails were retained privately. | Pass | |
 | Snapshot/export/offline artifact gate | yes | Against the restored live-read-only UI, a redacted snapshot estimate matched the downloaded bytes and both size headers for Auto and for forced ZIP packaging. Both exported HTML files opened offline in Chromium with no external request and no page error. | Pass | |
 | Docs/wiki/public-demo gate | yes | #1768 changed `CHANGELOG.md`, `docs/RELEASE_NOTES_0.24.2.md`, `docs/ROADMAP.md` and `wiki/Upgrading.md`; #1774 changed `CHANGELOG.md` and the release notes; #1766 changed `wiki/Troubleshooting.md`; #1775 points `wiki/Home.md` at the v0.24.2 notes and wrap. `check_public_docs.py`, `test_public_doc_privacy` and `test_public_docs_contract` passed. `public-demo/index.html` was rebuilt from `d4d0a16c` (artifact SHA-256 `7947c61afb547b654e4b9ce2ffe163237b31091b44ad749b11240409836723f2`). `tests.test_public_demo_fixture` and `tests.test_public_demo_deterministic` passed 63 tests; `build_public_demo.py --check`, `check_public_demo_artifact.py --require-current`, `check_public_screenshots.py` and `validate_release_wrap.py 0.24.2 --public-demo-only` passed; `qa/public-demo.spec.js` passed 12 of 12 against the rebuilt artifact. The [pinned recapture](https://github.com/gcs8/truenas-jbod-ui/actions/runs/48867972379) reproduced both PNGs byte for byte across two captures, matching the images that [passed review](PUBLIC_SCREENSHOT_REVIEW.md). The 60-bay Connections mini map clipping in the overview (#1770) is identical in v0.24.1 and is not a regression. | Pass | |
-| Docs/wiki/public-demo publication | yes | Pending owner publication: external wiki, public demo | Blocked | |
-| GHCR publish verification | yes | Pending GitHub release and `Publish GHCR Image` run. | Blocked | |
-| Deployment refresh/sniff tests | yes | Pending GHCR publication. | Blocked | |
-| Post-release reopen | yes | Pending deployment evidence. | Blocked | |
+| Docs/wiki/public-demo publication | yes | Wiki drift verification: PASS; Repository commit: 931fa78e0ba916b032ad6ec88483d00ec52c5798; External wiki commit: f5b82b1f86a6c0b59747ca235dc08e91df9275a7; Compared files: 28. [Publish Public Demo](https://github.com/gcs8/truenas-jbod-ui/actions/runs/48892416496) verified, deployed, and read back the release commit's artifact. The [live Pages demo](https://gcs8.github.io/truenas-jbod-ui/) shows v0.24.2 and matches the tagged artifact (SHA-256 `7947c61afb547b654e4b9ce2ffe163237b31091b44ad749b11240409836723f2`). Both screenshots render on the GitHub README and match the tagged PNGs. | Pass | |
+| GHCR publish verification | yes | [Publish GHCR Image](https://github.com/gcs8/truenas-jbod-ui/actions/runs/48892078581) passed on `931fa78e0ba916b032ad6ec88483d00ec52c5798`. The `v0.24.2`, `0.24.2`, and `latest` tags resolve to `ghcr.io/gcs8/truenas-jbod-ui@sha256:23036935292ce18824bf051efbd9c655d614846ac02787eab2aa34667da1fe72`. The linux/amd64 manifest is `sha256:7a754aae9b68a2f244c50dbf350ceadca916d92f44cbef458a14aae8dddb48fd`, with config `sha256:9de125a072e0768365350952a66e4aef16155b4e5ea29f2866e1befdd75a3f06`, OCI revision `931fa78e0ba916b032ad6ec88483d00ec52c5798`, version `0.24.2`, and user `app`. `dev` is unchanged. | Pass | |
+| Deployment refresh/sniff tests | yes | The Kubernetes canary and live installations passed on the pinned release image. The live installation had verified local and remote copies of its encrypted pre-update FULL backup and retained the prior digest for rollback. Health, restart counts, and independent service and browser readback are recorded under [deployment targets](#post-publish-deployment-targets). | Pass | |
+| Post-release reopen | yes | Development continues on `main` after `v0.24.2` (`931fa78e0ba916b032ad6ec88483d00ec52c5798`). The app remains at `0.24.2`; this closeout does not assign the next version. Follow-up changes that need release notes use `changelog.d/` fragments. `CHANGELOG.md` stays closed. | Pass | |
 
 ### Local full-suite deviation
 
@@ -64,8 +66,17 @@ An earlier run at `f4b51835` under CPython 3.13.9 reported four errors in `tests
 
 ## Published image scan
 
-Pending publication.
+The scheduled published-image scans on [December 12](https://github.com/gcs8/truenas-jbod-ui/actions/runs/49025753894) and [December 13](https://github.com/gcs8/truenas-jbod-ui/actions/runs/49158871123) passed. The nine Debian package findings (#1556, #1729, #1730, #1731, #1732, #1733, #1734, #1748, and #1749) remain open for `dev` only. None lists `latest` or `v0.24.2` after reconciliation. The `dev` alias still points to v0.24.0-rc.5 (`sha256:477ceec407512f788951f6e1cbbaf824db4578aaf2f63ee334ed95b6c54dea6d`); stable publication does not move it.
+
+The released image has `openssl`, `libssl3t64`, and `openssl-provider-legacy` at `3.5.10-1~deb13u1`; `libzstd1` at `1.5.7+dfsg-1+deb13u1`; and `libc6` and `libc-bin` at `2.41-12+deb13u6`.
 
 ## Post-publish deployment targets
 
-Pending publication.
+| Target | Result | Evidence |
+| --- | --- | --- |
+| Canary test installation | Pass | Updated first on Kubernetes with fixture data. Health, version, inventory, conditional inventory read (`ETag` and HTTP 304), storage views, History, and log checks passed. |
+| Live installation | Pass | Both copies of the encrypted FULL backup taken on v0.24.1 were verified before the update. A reviewed GitOps PR pinned the release digest and recreated one pod. All running containers matched the release image, with zero restarts at 30 minutes and again two days later. The edge redirected unauthenticated users and refused admin access; on the authorized admin path, unauthenticated and authenticated requests returned 401 and 200 respectively. The scheduler was healthy and disallowed write routes returned 405. Inventory was verified for all eight systems with gzip, ETag, and 304 readback. History advanced for all sampled systems. CORE Storage Fabric recorded zero controller read failures in 150 refreshes over 24 hours. The owner checked the overview, CORE multipath and storage views, and the SCALE bay view in a browser. Nightly encrypted FULL backups on December 12 and 13 ran on v0.24.2; both were verified as restorable and their remote copies were read back. |
+| Standby Docker restore installation | N/A | Being decommissioned; not upgraded. The disposable Linux QA restore resources were already removed and verified absent, as recorded in the restore gate above. |
+| Additional ad hoc test installation | N/A | Not part of this release. |
+
+Both updated targets use Kubernetes, so a Compose deployment contract does not apply. The live rollback target is `ghcr.io/gcs8/truenas-jbod-ui@sha256:1c2abbf34e661649ce3b0454db4ad4fab4cd0e6002ecad858ae17fe6282ae8f9`, the previous v0.24.1 image. No schema migration was required, and rollback was not needed.
