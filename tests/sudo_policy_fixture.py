@@ -40,6 +40,32 @@ timeout() {{ shift; "$@"; }}
 """
 
 
+def check_effective_arguments(case):
+    from admin_service.services.account_bootstrap import ServiceAccountBootstrapService
+    from app.services.ssh_probe import SSHCommandResult
+
+    service = ServiceAccountBootstrapService("unused.yaml")
+    for platform in ("linux", "quantastor"):
+        for writes in (False, True):
+            policy = service._build_sudoers_content("jbodmap", platform, allow_write_commands=writes)
+            # Expand the rendered Cmnd_Alias as one sudo -l command list.
+            listing = policy.replace("\\\n  ", "").splitlines()[2].split(" = ", 1)[1]
+            for version, risk, status in (("1.9.15p5", "review", "pass"), ("1.9.9", "unsafe", "warn")):
+                with case.subTest(platform=platform, writes=writes, version=version):
+                    done, _, _ = case.run_policy("@includedir /etc/sudoers.d\n", platform=platform, preflight=True,
+                                                 banner=f"Sudo version {version}", fragments={MANAGED: policy},
+                                                 listing="(root) NOPASSWD: " + listing)
+                    case.assertEqual(done.returncode, 0, done.stderr)
+                    case.assertIn(f"TNJ_EFFECTIVE={risk}:", done.stdout)
+                    result = SSHCommandResult("synthetic", True, done.stdout, exit_code=0)
+                    payload = case.payload().model_copy(update={"platform": platform, "allow_write_commands": writes})
+                    case.assertEqual(service._preflight_report(payload, result, True)["results"][0]["status"], status)
+    for args in ("^a.*$", "^a.+$", "a*", "a?", "[ab]", ""):
+        with case.subTest(args=args):
+            done, _, _ = case.run_policy("@includedir /etc/sudoers.d\n", preflight=True, listing="(root) /bin/id " + args)
+            case.assertIn("TNJ_EFFECTIVE=unsafe:id", done.stdout)
+
+
 def review_matrix(case):
     policy = "@includedir /etc/sudoers.d\n"
     # (source, effective command) including both reviewers' adversarial forms.

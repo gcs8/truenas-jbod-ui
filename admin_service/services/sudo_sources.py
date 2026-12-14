@@ -15,7 +15,7 @@ function commands(spec,    i,n,parts,name,args) {
         while (sub(/^([A-Z_]+:|[A-Z_]+=[^ \t]+)[ \t]*/, "", name)) {}
         sub(/^![ \t]*/, "", name)
         args=name; sub(/^[^ \t]+[ \t]*/, "", args)
-        if (!length(args) || args ~ /\*/ || (args ~ /^\^.*\$$/ ? mode != "regex" : args ~ /[?\[]/)) unsafe=1
+        if (!length(args) || (args ~ /^\^.*\$$/ ? (mode != "regex" || args ~ /\.[*+]/) : args ~ /[*?\[]/)) unsafe=1
         sub(/[ \t].*/, "", name)
         if (name !~ /^\// && name != "ALL") name="other"
         sub(/^.*\//, "", name)

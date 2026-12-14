@@ -46,7 +46,7 @@ from app.services.slot_detail_store import SlotDetailStore
 from app.services.ssh_key_manager import SSHKeyManager
 from app.services.ssh_probe import SSHCommandResult, SSHProbe
 from app.services.system_setup import default_ssh_commands_for_platform
-from tests.sudo_policy_fixture import policy_stubs, review_matrix
+from tests.sudo_policy_fixture import check_effective_arguments, policy_stubs, review_matrix
 
 
 Platform = Literal["core", "scale", "quantastor", "linux"]
@@ -1460,6 +1460,8 @@ class BootstrapPolicyEvidenceTests(unittest.TestCase):
             else:
                 self.assertEqual(files, source)
 
+    def test_managed_effective_arguments_follow_sudo_version(self):
+        check_effective_arguments(self)
 
     def test_deny_and_shared_grants_stay_and_admin_accounts_stop(self):
         review_matrix(self)
