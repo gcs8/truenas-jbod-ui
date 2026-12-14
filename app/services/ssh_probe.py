@@ -5,9 +5,11 @@ import contextvars
 import errno
 import functools
 import logging
+import os
 import re
 import shlex
 import socket
+import stat
 import sys
 import threading
 import time
@@ -302,23 +304,22 @@ def _pin_name(host: str, port: int) -> str:
 
 def _pin_matches(alias: str, name: str, spelling: str) -> bool:
     if not alias.startswith("|1|"):
-        return alias.lower() == name
+        return alias.isascii() and alias.lower() == name
     # OpenSSH hashes the exact bytes, including brackets and port.
     return any(paramiko.HostKeys.hash_host(candidate, alias) == alias for candidate in {name, spelling})
 
 
 def _load_endpoint_pins(pins: paramiko.HostKeys, name: str, spelling: str):
-    # Paramiko's lookup is case sensitive. Prefer an existing canonical pin;
-    # otherwise expose the old pin at that name in this connection only.
-    current = pins.lookup(name)
-    if current:
-        return current
+    # Keep canonical pins. Separately salted aliases may each supply a
+    # different algorithm; as in Paramiko, the first key of each type wins.
+    algorithms = set(pins.lookup(name) or ())
     for alias in pins.keys():
-        if _pin_matches(alias, name, spelling):
+        if alias != name and _pin_matches(alias, name, spelling):
             for algorithm, key in pins.lookup(alias).items():
-                pins.add(name, algorithm, key)
-            return pins.lookup(name)
-    return None
+                if algorithm not in algorithms:
+                    pins.add(name, algorithm, key)
+                    algorithms.add(algorithm)
+    return pins.lookup(name)
 
 
 class HostKeyReview(paramiko.SSHException):
@@ -1451,8 +1452,22 @@ class SSHProbe:
                 def unchanged():
                     yield not path.is_symlink() and (path.read_bytes() if path.exists() else b"") == before
 
-                if not write_atomically(path, lambda stream: stream.write(updated.encode()),
-                                        binary=True, commit_guard=unchanged):
+                # Admin can run as root while the UI reads a user-owned file.
+                existing = path.stat() if os.name == "posix" and path.exists() else None
+
+                def write_pins(stream):
+                    stream.write(updated.encode())
+                    if existing is not None:
+                        stream.flush()
+                        fd = stream.fileno()
+                        staged = os.fstat(fd)
+                        owner = existing.st_uid, existing.st_gid
+                        if (staged.st_uid, staged.st_gid) != owner:
+                            os.fchown(fd, *owner)
+                        os.fchmod(fd, stat.S_IMODE(existing.st_mode))
+
+                if not write_atomically(path, write_pins, binary=True, commit_guard=unchanged,
+                                        mode=0o600 if existing is not None else None):
                     raise ValueError("Trust file changed during verification")
                 pins = paramiko.HostKeys(str(path)).lookup(name)
                 if not pins or pins.get(review.key.get_name()) != review.key:
