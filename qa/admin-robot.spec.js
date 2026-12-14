@@ -7,7 +7,7 @@ const path = require("node:path");
 const { fixtureHandler } = require("./ui-crawl/transport");
 const { system, scenarios } = require("./admin-robot-scenarios.json");
 const target = process.env.ROBOT_TARGET || "fixture";
-if (target !== "fixture") throw new Error(`Unsupported ROBOT_TARGET: ${target}`);
+if (!["fixture", "fake"].includes(target)) throw new Error(`Unsupported ROBOT_TARGET: ${target}`);
 const admin = "https://admin.synthetic.invalid";
 const ui = "https://ui.synthetic.invalid";
 const setup = "/api/admin/system-setup";
@@ -18,7 +18,7 @@ const render = input => JSON.parse(execFileSync(process.env.PYTHON || "python3",
 }));
 let clean;
 test.use({ serviceWorkers: "block" });
-test.beforeAll(() => { clean = render({}); });
+test.beforeAll(() => { if (target === "fixture") clean = render({}); });
 
 async function fixture(page, platform) {
   const state = structuredClone(clean.state);
@@ -244,7 +244,16 @@ async function run(page, scenario, mock, platform) {
   }
 }
 
-for (const scenario of scenarios) {
+if (target === "fake") {
+  // The process owns the temporary endpoints and all credentials. No page,
+  // trace, Playwright request log or operator-supplied address in this mode.
+  test("Admin and UI over HTTP against disposable SSH appliances", () => {
+    test.setTimeout(6 * 60_000);
+    execFileSync(process.env.PYTHON || "python3", ["-m", "scripts.run_admin_robot"], {
+      cwd: path.resolve(__dirname, ".."), stdio: "inherit",
+    });
+  });
+} else for (const scenario of scenarios) {
   test(scenario.name, async ({ page }) => {
     const platform = scenario.platform || "scale";
     const mock = await fixture(page, platform);
