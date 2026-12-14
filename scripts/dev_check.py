@@ -116,6 +116,7 @@ CI_SOURCE_GATE_MARKER = re.compile(
     re.MULTILINE,
 )
 WINDOWS_PORTABLE_TEST_MODULES = (
+    "tests.test_account_bootstrap_host_keys",
     "tests.test_admin_command_state",
     "tests.test_admin_config",
     "tests.test_admin_secret_models",

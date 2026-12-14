@@ -94,6 +94,7 @@ LISTED_IDS = 25
 SHARDS: dict[str, tuple[str, ...]] = {
     "1": (
         "test_account_bootstrap",
+        "test_account_bootstrap_host_keys",
         "test_admin_config",
         "test_backup_7z_split",
         "test_bmc_inventory_scale",
