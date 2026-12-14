@@ -440,6 +440,13 @@
       "covers": ["#setup-system-label", "#setup-system-id", "#setup-platform", "#setup-profile", "#setup-make-default", "#setup-truenas-host", "#setup-verify-ssl", "#setup-tls-ca-bundle-path", "#setup-tls-server-name", "[data-tls-server-name]", "#setup-enclosure-filter", "#setup-api-key", "#setup-api-user", "#setup-api-password", "#setup-bmc-enabled", "#setup-bmc-host", "#setup-bmc-username", "#setup-bmc-password", "#setup-bmc-verify-ssl", "#setup-bmc-timeout-seconds", "#setup-ssh-enabled", "#setup-ha-enabled", "#setup-ssh-host", "#setup-ssh-user", "#setup-ssh-port", "#setup-ssh-key-mode", "#setup-ssh-key-path", "#setup-ssh-password", "#setup-ssh-sudo-password", "#setup-ssh-strict-host-key", "#setup-ssh-existing-key", "#setup-generate-key-name", "#setup-bootstrap-details", "#setup-bootstrap-enabled", "#setup-bootstrap-host", "#setup-bootstrap-user", "#setup-bootstrap-password", "#setup-bootstrap-key-path", "#setup-bootstrap-service-home", "#setup-bootstrap-install-sudo", "#setup-bootstrap-allow-writes", "#setup-ssh-commands-details", "#setup-ssh-commands", "#setup-load-recommended-button", "#setup-tls-ca-file", "#setup-tls-ca-pick-button"]
     },
     {
+      "id": "admin.robot.setup", "page": "admin", "safety": "read", "ci": true, "fixture_only": true,
+      "description": "Inspect a fresh bootstrap draft. Only the intercepted robot spec submits checks, setup and saves.",
+      "matrix": {"platform": ["core", "scale", "linux"]},
+      "steps": [{"select": "#setup-platform", "value": "{platform}"}, {"check": "#setup-ssh-enabled"}, {"open": "#setup-bootstrap-details"}, {"check": "#setup-bootstrap-enabled"}, {"check": "#setup-bootstrap-install-sudo"}, {"check": "#setup-bootstrap-allow-writes"}, {"requireVisible": "#setup-bootstrap-write-note"}],
+      "covers": ["#setup-platform", "#setup-ssh-enabled", "#setup-bootstrap-details", "#setup-bootstrap-enabled", "#setup-bootstrap-install-sudo", "#setup-bootstrap-allow-writes"]
+    },
+    {
       "id": "admin.system-form.proxmox", "page": "admin", "safety": "read", "ci": true, "fixture_only": true,
       "description": "Select Proxmox in an unsaved synthetic form. Never enter a token secret or contact a cluster.",
       "steps": [{"select": "#setup-platform", "value": "proxmox"}, {"requireVisible": "#setup-proxmox-token-id"}, {"requireVisible": "#setup-proxmox-pin"}],

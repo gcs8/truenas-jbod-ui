@@ -441,6 +441,14 @@ class CIWorkflowContractTests(unittest.TestCase):
         self.assertIn('cp qa/fixtures/admin-cleanroom-config.yaml "$APP_CONFIG_PATH"', commands)
         self.assertIn("npm ci --ignore-scripts", commands)
         self.assertIn("npx playwright test qa/admin-operations.spec.js", commands)
+        # The disposable appliance requires a hosted, bounded job with no
+        # retries; defaulting to fixture mode would silently skip real SSH.
+        robot, = (step for step in job["steps"] if "qa/admin-robot.spec.js" in step.get("run", ""))
+        self.assertEqual(job["runs-on"], "ubuntu-latest")
+        self.assertEqual(robot["env"]["ROBOT_TARGET"], "fake")
+        self.assertEqual(robot["env"]["ROBOT_RUNNER"], "${{ runner.environment }}")
+        self.assertIn("--retries=0", robot["run"])
+        self.assertLess(robot["timeout-minutes"], job["timeout-minutes"])
         self.assertIn("http://127.0.0.1:8082/healthz", commands)
         self.assertIn('cat "$runtime_root/admin.log"', commands)
         self.assertIn("git status --short", commands)
@@ -511,7 +519,7 @@ class CIWorkflowContractTests(unittest.TestCase):
         # secret-scan checkout and Python setup (#1513).
         # Release fixture QA uses checkout plus the Python and Node setup actions.
         # Successful setup-builder browser QA also uploads its synthetic PNGs.
-        self.assertEqual(action_count, 62)
+        self.assertEqual(action_count, 63)
         self.assertEqual(unpinned, [])
         self.assertEqual(uncommented, [])
 
