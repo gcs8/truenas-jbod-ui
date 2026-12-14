@@ -215,18 +215,29 @@ and retires it after five minutes. It never shares a login across systems or
 settings generations.
 
 The main UI allows **four new TCP connection attempts per host in any rolling
-120 seconds**. Set `app.ssh_connect_limit_per_120s` in `config.yaml` (1 to 120)
-or `APP_SSH_CONNECT_LIMIT_PER_120S` in the app environment. This counts failed
-attempts, alternate addresses and separate operator sessions, not SSH channels.
-The log entry `reason=connection_budget` gives the next retry time. Existing
-connections can still serve reads. Work needing a new connection returns a
-local failure rather than holding a web request open. Refresh again later. The
-app does not replay operator actions.
+120 seconds** by default. Set `app.ssh_connect_limit_per_120s` in `config.yaml`
+(3 to 120) or `APP_SSH_CONNECT_LIMIT_PER_120S` in the app environment. Failed
+attempts and alternate addresses count. Opening a channel does not. All ports
+on a host share this limit. A settings reload keeps the budget. A restart resets it.
 
-After a connection timeout, reset or banner failure, optional batches pause for
-300 seconds plus up to 30 seconds of jitter. Look for `retry_seconds` in the
-warning. Scheduled inventory still tries on its usual cadence, subject to the
-same connection limit. A settings reload keeps the budget. A restart resets it.
+Optional SMART and SES reads leave one attempt for scheduled inventory and one
+for locate lights. A locate press uses the system's idle connection if available.
+It does not wait for a busy inventory connection. If a new connection would exceed
+the limit, `reason=connection_budget` gives the next retry time in the log. The
+app reports a refusal before dispatch and never replays a press automatically.
+
+After a connection timeout, reset or banner failure, optional reads pause for
+300 seconds plus up to 30 seconds of jitter. The SSH part of inventory waits
+60 seconds after the first failure, 120 after the next, then 300 after each
+further failure. A successful SSH refresh resets this sequence. API and BMC
+collection continue on schedule. Each host and port has its own pauses. Look
+for `system`, `retry_seconds` and `refresh_retry_seconds` in the warning.
+
+On Linux with `TCP_SYNCNT`, `app.ssh_syn_retries` (`APP_SSH_SYN_RETRIES`) sets
+one or two retries. The default is two, targeting at most three SYNs including
+the initial request. Linux may add linear retries, so the UI also limits the TCP
+connect wait to 1.5 or 2.5 seconds respectively. SSH negotiation and commands
+keep their own timeouts. Other platforms retain their normal TCP settings.
 
 Suricata and UniFi IPS can report legitimate monitoring as **ET SCAN Potential
 SSH Scan** (SID 2001219). Check the alert's source address, especially behind
