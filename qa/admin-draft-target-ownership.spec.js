@@ -1186,6 +1186,15 @@ test("preflight blocks setup for the checked host until a successful recheck", a
   await check.click();
   await expect(result).toContainText("Account will be created");
   await expect(setup).toBeEnabled();
+  const strict = page.locator("#setup-ssh-strict-host-key");
+  for (const [code, enforce] of [["host_key_rejected", true], ["host_key_rejected", false], ["timeout", true]]) {
+    await strict.setChecked(enforce);
+    codes.push(code);
+    await check.click();
+    await expect(result).toContainText(`Remedy for ${code}`);
+    if (enforce && code === "host_key_rejected") await expect(setup).toBeDisabled();
+    else await expect(setup).toBeEnabled();
+  }
   expect(pending.edits).toEqual([]);
   expect(pending.errors).toEqual([]);
 });

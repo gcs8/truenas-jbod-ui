@@ -7929,6 +7929,7 @@
       || !(result.ok === false ? row.status === "fail" : result.ok === true && ["pass", "warn"].includes(row.status))) {
       return false;
     }
+    if (!elements.setupPreflightResult) return true;
     elements.setupPreflightResult.textContent = `${host} · ${row.status}${row.code ? ` (${row.code})` : ""}`;
     for (const text of row.guidance.split("\n")) {
       const line = document.createElement("div");
@@ -7952,7 +7953,10 @@
     }
 
     const owner = captureAdminEditorOperation("bootstrap");
-    let blocked = checkOnly;
+    let blocked = false;
+    const transportFailure = (code) => [
+      "timeout", "connection_refused", "host_unreachable", "dns_failed", "ssh_transport_failed", "channel_refused", "protocol_error",
+    ].includes(code);
     if (elements.setupBootstrapButton) elements.setupBootstrapButton.disabled = true;
     if (elements.setupPreflightButton) elements.setupPreflightButton.disabled = true;
     if (elements.setupPreflightResult) elements.setupPreflightResult.hidden = true;
@@ -7968,9 +7972,17 @@
           acceptPartialResult: (value) => value.ok === false,
         });
         if (!owner.owns()) return;
-        blocked = !showPreflight(report, payload.host) || !report.ok;
-        elements.setupBootstrapResult.textContent = blocked
-          ? "Setup blocked. Correct the problem and check again." : "Checks complete. No changes made.";
+        // Standalone checks never auto-pin. Setup still applies the selected trust policy.
+        const code = report.results?.[0]?.code;
+        const firstUse = code === "host_key_rejected" && payload.bootstrap_strict_host_key_checking === false;
+        blocked = !showPreflight(report, payload.host) || (!report.ok && !firstUse && !transportFailure(code));
+        if (elements.setupBootstrapResult) {
+          let message = "Checks complete. No changes made.";
+          if (blocked) message = "Setup blocked. Correct the problem and check again.";
+          else if (firstUse) message = "Check setup requires a trusted key. Setup can pin a new key but cannot replace a changed key.";
+          else if (!report.ok) message = "Check the connection and retry.";
+          elements.setupBootstrapResult.textContent = message;
+        }
         return;
       }
       const result = await fetchBootstrapResult(payload);
@@ -8026,7 +8038,9 @@
       setBanner(`Bootstrap complete for ${result.service_user || payload.service_user}.`, "success");
     } catch (error) {
       if (!checkOnly) recordAdminEditorOutcome("bootstrap", payload.host, error.adminOutcome || "error");
-      if (owner.owns() && error.preflight) blocked = showPreflight(error.preflight, payload.host);
+      if (owner.owns() && error.preflight) {
+        blocked = showPreflight(error.preflight, payload.host) && !transportFailure(error.preflight.results[0].code);
+      }
       const message = checkOnly ? error.message : describeMutationFailure("Bootstrap", error);
       if (owner.owns() && elements.setupBootstrapResult) {
         elements.setupBootstrapResult.textContent = message;
