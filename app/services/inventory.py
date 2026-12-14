@@ -10256,6 +10256,7 @@ class InventoryService(
             return ses_data.ses_slot_candidates
 
         selected_enclosure_aliases: set[str] = set()
+        logical_ids: set[str] = set()
         for row in self._quantastor_hw_enclosure_rows(raw_data):
             owner_id = normalize_text(
                 str(row.get("storageSystemId")) if row.get("storageSystemId") is not None else None
@@ -10265,6 +10266,10 @@ class InventoryService(
             row_id = self._quantastor_hw_enclosure_id(row)
             if selected_enclosure_id and row_id != selected_enclosure_id:
                 continue
+            # The SES primary logical identifier need not be the port SAS address.
+            logical_id = normalize_hex_identifier((normalize_value_text(row.get("logicalId")) or "").lower())
+            if logical_id and logical_id != "0":
+                logical_ids.add(logical_id)
             for key in ("id", "enclosureId", "enclosure_id", "sasAddress", "sas_address", "wwn", "wwid"):
                 value = normalize_value_text(row.get(key))
                 if not value:
@@ -10274,6 +10279,7 @@ class InventoryService(
                 if normalized_hex:
                     selected_enclosure_aliases.add(normalized_hex)
 
+        logical_matches = []
         selected_enclosures = []
         for enclosure in ses_data.ses_enclosures:
             enclosure_id = normalize_text(enclosure.enclosure_id)
@@ -10281,19 +10287,21 @@ class InventoryService(
             normalized_hex = normalize_hex_identifier(enclosure_id)
             if normalized_hex:
                 aliases.add(normalized_hex)
+            if normalized_hex in logical_ids:
+                logical_matches.append(enclosure)
             if aliases & selected_enclosure_aliases:
                 selected_enclosures.append(enclosure)
 
-        if not selected_enclosures and selected_enclosure_id is None:
-            profile_matches = [
-                enclosure
-                for enclosure in ses_data.ses_enclosures
-                if enclosure.profile_id == selected_profile_id
-            ]
-            if len(profile_matches) == 1:
-                selected_enclosures = profile_matches
-            elif len(ses_data.ses_enclosures) == 1:
-                selected_enclosures = list(ses_data.ses_enclosures)
+        selected_enclosures = logical_matches or selected_enclosures
+        if not selected_enclosures and selected_enclosure_id is None and not logical_ids:
+            # On HA grids the last reachable shelf may belong to the peer.
+            # Scope weaker profile/single-shelf guesses to the reporting host.
+            eligible = ses_data.ses_enclosures
+            if self._quantastor_has_several_nodes(raw_data):
+                host = self._configured_quantastor_host_for_system(selected_system_id, raw_data=raw_data)
+                eligible = [e for e in eligible if self._quantastor_hosts_match(e.ssh_host, host)]
+            profile_matches = [e for e in eligible if e.profile_id == selected_profile_id]
+            selected_enclosures = profile_matches if len(profile_matches) == 1 else eligible
 
         if len(selected_enclosures) != 1:
             return {}
@@ -16157,10 +16165,7 @@ class InventoryService(
         elif self.system.truenas.platform == "quantastor":
             led_supported = False
             led_backend = None
-            led_reason = (
-                "Bay lights cannot be controlled on this QuantaStor cluster: the appliance rejected the "
-                "identify command and no SES enclosure was reachable over SSH."
-            )
+            led_reason = "Bay lights are unavailable: no SES enclosure target was matched for this bay."
         elif self.system.truenas.platform == "esxi":
             led_supported = False
             led_backend = None
