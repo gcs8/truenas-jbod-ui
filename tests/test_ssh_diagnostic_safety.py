@@ -897,7 +897,7 @@ class SSHFailureOriginTests(unittest.IsolatedAsyncioTestCase):
     async def test_backoff_retry_time_comes_from_local_state(self) -> None:
         service = self._service()
         retry_at = datetime(2030, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
-        service._optional_ssh_backoff_until["node.example.test"] = retry_at
+        service._optional_ssh_backoff_until[("node.example.test", 22)] = retry_at
 
         with patch.object(SSHProbe, "run_commands", new=AsyncMock(side_effect=AssertionError("no transport"))):
             results = await service._run_ssh_commands(["synthetic-a", "synthetic-b"], "node.example.test")
@@ -935,7 +935,7 @@ class SSHFailureOriginTests(unittest.IsolatedAsyncioTestCase):
         )
         with patch.object(paramiko.SSHClient, "connect", _raise(refused)), self.assertLogs(level="WARNING"):
             await service._run_ssh_commands(["synthetic"], "node.example.test")
-        self.assertIn("node.example.test", service._optional_ssh_backoff_until)
+        self.assertIn(("node.example.test", 22), service._optional_ssh_backoff_until)
 
     def test_expander_chunk_no_response_comes_from_the_local_deadline(self) -> None:
         sas_address = "0" * 15 + "1"  # synthetic expander address
@@ -975,7 +975,7 @@ class SSHFailureOriginTests(unittest.IsolatedAsyncioTestCase):
             SlotDetailStore(str(Path(self.directory) / "slot_detail_cache.json")),
         )
         retry_at = datetime(2030, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
-        service._optional_ssh_backoff_until["192.0.2.30"] = retry_at
+        service._optional_ssh_backoff_until[("192.0.2.30", 22)] = retry_at
 
         with patch.object(SSHProbe, "run_commands", new=AsyncMock(side_effect=AssertionError("no transport"))):
             _overlay, cli_failures = await service._fetch_quantastor_cli_overlay()

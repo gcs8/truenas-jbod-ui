@@ -123,6 +123,7 @@ class InventoryRegistry:
                 ssh_probe=SSHProbe(
                     system.ssh, idle_seconds=self.ssh_idle_seconds, budget=self._ssh_budget,
                     connect_limit=self.settings.app.ssh_connect_limit_per_120s,
+                    syn_retries=self.settings.app.ssh_syn_retries,
                 ),
                 bmc_service=SupermicroBMCService(system.bmc) if system.bmc.enabled else None,
                 mapping_store=self.mapping_store,

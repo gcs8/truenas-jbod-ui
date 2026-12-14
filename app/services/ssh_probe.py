@@ -20,6 +20,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import TracebackType
+from typing import Literal
 from weakref import WeakValueDictionary
 
 import paramiko
@@ -744,47 +745,82 @@ class _ConnectionDeferred(Exception):
         self.retry_after = datetime.now(timezone.utc) + timedelta(seconds=retry_seconds)
 
 
+SSHWork = Literal["optional", "refresh", "locate"]
+# _run_owned copies the caller's context into the worker. No priority state
+# lives on the shared probe while a locate and a refresh run concurrently.
+_work: contextvars.ContextVar[SSHWork] = contextvars.ContextVar("ssh_work", default="optional")
+
+
+@contextmanager
+def ssh_work(kind: SSHWork):
+    token = _work.set(kind)
+    try:
+        yield
+    finally:
+        _work.reset(token)
+
+
 class SSHConnectionBudget:
     """One rolling history per inventory registry, including its replacement generations."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._starts: dict[str, deque[float]] = {}
+        self._starts: dict[str, deque[tuple[float, SSHWork]]] = {}
         # Only the inventory event loop touches the read locks and pauses.
         # Never share a logged-in client or command results across systems.
-        self._reads: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
-        self.optional_until: dict[str, datetime] = {}
+        self._reads: WeakValueDictionary[tuple[str, int], asyncio.Lock] = WeakValueDictionary()
+        self.optional_until: dict[tuple[str, int], datetime] = {}
+        self.refresh_pauses: dict[tuple[str, int], tuple[int, datetime]] = {}
 
     @staticmethod
     def host_key(host: str) -> str:
         return (normalize_ssh_host(host) or host.strip().lower()).rstrip(".")
 
-    def read_lock(self, host: str) -> asyncio.Lock:
-        return self._reads.setdefault(self.host_key(host), asyncio.Lock())
+    def read_lock(self, host: str, port: int) -> asyncio.Lock:
+        return self._reads.setdefault((self.host_key(host), port), asyncio.Lock())
+
+    def pause(self, endpoint: tuple[str, int], now: datetime, optional_seconds: int) -> int:
+        # Keep failure history between scheduled attempts, not indefinitely
+        # after an endpoint disappears from the configuration.
+        for old in [key for key, deadline in self.optional_until.items() if deadline <= now]:
+            del self.optional_until[old]
+        for old in [key for key, (_, deadline) in self.refresh_pauses.items() if deadline + timedelta(hours=1) <= now]:
+            del self.refresh_pauses[old]
+        self.optional_until[endpoint] = now + timedelta(seconds=optional_seconds)
+        previous, _ = self.refresh_pauses.get(endpoint, (0, now))
+        seconds = {0: 60, 60: 120}.get(previous, 300)
+        self.refresh_pauses[endpoint] = (seconds, now + timedelta(seconds=seconds))
+        return seconds
 
     def reserve(self, host: str, limit: int) -> None:
         key = self.host_key(host)
         with self._lock:
             now = time.monotonic()
             # Forget removed hosts, but never evict a still-charged attempt.
-            expired = [name for name, starts in self._starts.items() if starts[-1] <= now - 120]
+            expired = [name for name, starts in self._starts.items() if starts[-1][0] <= now - 120]
             for name in expired:
                 del self._starts[name]
             starts = self._starts.setdefault(key, deque())
-            while starts and starts[0] <= now - 120:
+            while starts and starts[0][0] <= now - 120:
                 starts.popleft()
-            if len(starts) >= limit:
-                # A reload may have lowered the limit below the current count.
-                raise _ConnectionDeferred(starts[-limit] + 120 - now)
-            starts.append(now)
+            # Leave a slot for each priority not yet represented in the
+            # rolling window. Count backwards to find the first expiry that
+            # makes room, including when a reload lowered the limit.
+            kind = _work.get()
+            missing = {"refresh", "locate"} - {kind}
+            for count, (started, role) in enumerate(reversed(starts), start=2):
+                missing.discard(role)
+                if count + len(missing) > limit:
+                    raise _ConnectionDeferred(started + 120 - now)
+            starts.append((now, kind))
             used = len(starts)
-        logger.debug("SSH connect admitted: used=%d limit=%d window_seconds=120", used, limit)
+        logger.debug("SSH connect admitted: work=%s used=%d limit=%d window_seconds=120", kind, used, limit)
 
 
 class SSHProbe:
     def __init__(
         self, config: SSHConfig, *, idle_seconds: float = 0.0,
-        budget: SSHConnectionBudget | None = None, connect_limit: int = 4,
+        budget: SSHConnectionBudget | None = None, connect_limit: int = 4, syn_retries: int = 2,
     ) -> None:
         """``idle_seconds`` > 0 keeps one finished connection for the next call.
 
@@ -798,6 +834,7 @@ class SSHProbe:
         self.idle_seconds = idle_seconds
         self.budget = budget
         self.connect_limit = connect_limit
+        self.syn_retries = syn_retries
         self._idle: tuple[paramiko.SSHClient, threading.Timer] | None = None
         self._idle_lock = threading.Lock()
         self._opened_at: dict[int, float] = {}
@@ -974,9 +1011,9 @@ class SSHProbe:
         finally:
             self._return_client(client, cancellation, reusable=reusable)
 
-    def open_session(self) -> SSHSession:
-        """One reusable connection for a series of commands; see :class:`SSHSession`."""
-        return SSHSession(self)
+    def open_session(self, *, locate: bool = False) -> SSHSession:
+        """Locate sessions borrow the spare; long disk-sync sessions stay separate."""
+        return SSHSession(self, locate=locate)
 
     async def run_command(
         self,
@@ -1404,11 +1441,22 @@ class SSHProbe:
         for family, kind, proto, _, address in socket.getaddrinfo(host, self.config.port, type=socket.SOCK_STREAM):
             sock = socket.socket(family, kind, proto)
             try:
-                sock.settimeout(self.config.timeout_seconds + 1)
+                timeout = self.config.timeout_seconds + 1
+                connect_timeout = timeout
+                if sys.platform == "linux" and hasattr(socket, "TCP_SYNCNT"):
+                    # Recent kernels can add linear SYN retries to TCP_SYNCNT.
+                    # Also bound connect itself, not SSH negotiation or reads.
+                    connect_timeout = min(timeout, self.syn_retries + 0.5)
+                    try:
+                        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_SYNCNT, self.syn_retries)
+                    except OSError:
+                        logger.debug("SSH TCP_SYNCNT unavailable; using connect deadline")
+                sock.settimeout(connect_timeout)
                 if cancellation is not None:
                     cancellation.check()
                 self.budget.reserve(host, self.connect_limit)
                 sock.connect(address)
+                sock.settimeout(timeout)
                 return sock
             except BaseException as exc:
                 sock.close()
@@ -1715,8 +1763,10 @@ class SSHSession:
     through cancellation. Synchronous callers close from their worker thread.
     """
 
-    def __init__(self, probe: SSHProbe) -> None:
+    def __init__(self, probe: SSHProbe, *, locate: bool = False) -> None:
         self._probe = probe
+        self._locate = locate
+        self._clean = True
         self._client: paramiko.SSHClient | None = None
         self._lock = threading.Lock()
         self.connections = 0
@@ -1725,6 +1775,7 @@ class SSHSession:
         try:
             return await self._probe._run_owned(self.run_command, command, timeout_seconds=timeout_seconds)
         except asyncio.CancelledError as cancelled:
+            self._clean = False
             # _run_owned has drained both the command and its interrupt helper.
             # Finish session teardown before the caller releases its host lock,
             # including cancellation racing with a successful worker return.
@@ -1763,9 +1814,15 @@ class SSHSession:
                     _cancel.register(client)
                     _cancel.check()
                 with self._probe._controller_passthru(command, _cancel):
-                    return self._probe._run_single_command(
+                    result = self._probe._run_single_command(
                         client, command, timeout_seconds=timeout_seconds, _cancel=_cancel,
                     )
+                if result.local_failure is not None:
+                    self._clean = False
+                return result
+            except BaseException:
+                self._clean = False
+                raise
             finally:
                 if _cancel is not None:
                     _cancel.discard(client)
@@ -1774,7 +1831,10 @@ class SSHSession:
         with self._lock:
             client, self._client = self._client, None
         if client is not None:
-            client.close()
+            if self._locate:
+                self._probe._return_client(client, _WorkerCancellation(), reusable=self._clean)
+            else:
+                client.close()
 
     def _connected_client(self, *, _cancel: _WorkerCancellation | None = None) -> paramiko.SSHClient:
         client = self._client
@@ -1782,9 +1842,15 @@ class SSHSession:
         if client is not None and transport is not None and transport.is_active():
             return client
         if client is not None:
-            client.close()
+            self._probe._close(client)
             self._client = None
-        client = self._probe._client() if _cancel is None else self._probe._client(_cancel=_cancel)
+        if self._locate:
+            with ssh_work("locate"):
+                client, reused = self._probe._lease_client(_cancel or _WorkerCancellation())
+        else:
+            client = self._probe._client() if _cancel is None else self._probe._client(_cancel=_cancel)
+            reused = False
         self._client = client
-        self.connections += 1
+        if not reused:
+            self.connections += 1
         return client

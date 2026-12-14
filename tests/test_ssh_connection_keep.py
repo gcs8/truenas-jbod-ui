@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import socket
 import tempfile
 import threading
 import time
@@ -26,6 +27,7 @@ from app.models.domain import InventorySnapshot, SlotView
 from app.services import ssh_probe as ssh_probe_module
 from app.services.inventory_registry import InventoryRegistry
 from app.services.ssh_probe import SSH_CONNECTION_IDLE_SECONDS, SSHConnectionBudget, SSHProbe
+from app.services.truenas_ws import TrueNASAPIError, TrueNASRawData
 from tests.test_ssh_probe import _memory_streams
 from tests.test_ssh_session_reuse import HOST, OTHER_HOST, _fake_ssh_client, _service
 
@@ -235,7 +237,6 @@ class RegistryReuseScopeTests(unittest.TestCase):
     def test_address_fallback_and_config_reload_share_the_configured_budget(self, factory, tcp):
         with tempfile.TemporaryDirectory() as root:
             settings = self._settings(root)
-            settings.app.ssh_connect_limit_per_120s = 2
             registry = InventoryRegistry(settings, ssh_idle_seconds=90)
             client = factory.return_value = _fake_ssh_client()
             tcp.getaddrinfo.return_value = [(2, 1, 6, "", (ip, 22)) for ip in (HOST, OTHER_HOST)]
@@ -246,8 +247,12 @@ class RegistryReuseScopeTests(unittest.TestCase):
             self.assertTrue(probe.run_command_sync("reuse").ok)
             self.assertEqual(client.connect.call_args.kwargs["hostname"], HOST)
             self.assertIs(client.connect.call_args.kwargs["sock"], tcp.socket.return_value)
+            settings.app.ssh_connect_limit_per_120s = 3
+            settings.app.ssh_syn_retries = 1
             replacement = InventoryRegistry(settings, previous=registry, ssh_idle_seconds=90)
-            result = replacement.get_service("a").ssh_probe.run_command_sync("next")
+            replacement_probe = replacement.get_service("a").ssh_probe
+            self.assertEqual(replacement_probe.syn_retries, 1)
+            result = replacement_probe.run_command_sync("next")
             self.assertEqual(tcp.socket.return_value.connect.call_count, 2)
             assert result.local_failure is not None
             self.assertEqual(result.local_failure.reason, "connection_budget")
@@ -316,28 +321,110 @@ class InventoryKeepsOneProbePerHostTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tcp.socket.return_value.connect.call_count, 1)
 
     @patch("app.services.ssh_probe.paramiko.SSHClient")
-    async def test_connection_churn_defers_until_rolling_window_expires(self, factory):
+    @patch("app.services.ssh_probe.socket")
+    async def test_locate_borrows_and_returns_the_healthy_read_connection(self, tcp, factory):
+        tcp.getaddrinfo.return_value = [(2, 1, 6, "", (HOST, 22))]
+        clients = _clients(factory)
         probe = SSHProbe(_config(), idle_seconds=90, budget=SSHConnectionBudget())
+        self.addCleanup(probe.close_idle)
         service = _service(self._temp.name, ssh_probe=probe)
+        for _ in range(3):
+            self.assertTrue((await service._run_ssh_commands(["smart"]))[0].ok)
+            press = await service._run_led_ssh_sequence(None, ["check"], then=lambda _: ["locate", "read"])
+            self.assertTrue(all(result.ok for result, _ in press))
+        self.assertTrue((await service._run_ssh_commands(["ses"]))[0].ok)
+        self.assertEqual(tcp.socket.return_value.connect.call_count, 1)
+        self.assertEqual(clients[0].exec_command.call_count, 13)
+
+    @patch("app.services.ssh_probe.paramiko.SSHClient")
+    async def test_connection_churn_reserves_refresh_and_locate_until_rolling_window_expires(self, factory):
+        probe = SSHProbe(_config(), budget=SSHConnectionBudget())
+        service = _service(self._temp.name, ssh_probe=probe, platform="linux")
+        probe.config.commands = service.system.ssh.commands = ["lsblk -J"]
         client = factory.return_value = _fake_ssh_client()
-        client.get_transport.return_value.is_active.return_value = False
         with (patch.object(ssh_probe_module, "time", wraps=time) as clock,
               patch.object(ssh_probe_module, "socket") as tcp):
             tcp.getaddrinfo.return_value = [(2, 1, 6, "", (HOST, 22))]
             clock.monotonic.return_value = 0
-            await probe.run_planned_commands(lambda _: [], initial_commands=["inventory"])
+            self.assertTrue((await service._run_ssh_commands(["ses"]))[0].ok)
             clock.monotonic.return_value = 60
             for _ in range(20):
                 results = await service._run_ssh_planned_commands(lambda _: [], initial_commands=["smart"])
-            self.assertEqual(client.connect.call_count, 4)
-            self.assertEqual(tcp.socket.return_value.connect.call_count, 4)
+            self.assertEqual(client.connect.call_count, 2)
             assert results[0].local_failure is not None
             self.assertEqual(results[0].local_failure.reason, "connection_budget")
+            self.assertTrue((await service._collect_inventory_source_bundle()).sources["ssh"].ok)
+            self.assertTrue((await service._run_led_ssh_sequence(None, ["locate"]))[0][0].ok)
+            with self.assertRaises(TrueNASAPIError) as busy:
+                await service._run_led_ssh_sequence(None, ["locate", "read"])
+            self.assertTrue(busy.exception.not_dispatched)
+            self.assertEqual(tcp.socket.return_value.connect.call_count, 4)
             self.assertTrue((await service._run_ssh_commands(["ses"], OTHER_HOST))[0].ok)
             clock.monotonic.return_value = 120
             self.assertTrue((await service._run_ssh_commands(["ses"]))[0].ok)
             self.assertFalse((await service._run_ssh_commands(["ses"]))[0].ok)
             self.assertEqual(client.connect.call_count, 6)
+
+    @patch("app.services.ssh_probe.paramiko.SSHClient")
+    @patch("app.services.ssh_probe.socket")
+    async def test_ports_have_independent_pauses_but_share_tcp_attempts(self, tcp, factory):
+        tcp.gaierror = socket.gaierror
+        tcp.getaddrinfo.side_effect = lambda host, port, **kw: [(2, 1, 6, "", (host, port))]
+        client = factory.return_value = _fake_ssh_client()
+        client.connect.side_effect = [TimeoutError("private detail"), None]
+        budget = SSHConnectionBudget()
+        services = []
+        for port in (22, 2222):
+            probe = SSHProbe(_config(), budget=budget)
+            service = _service(self._temp.name, ssh_probe=probe)
+            service.system.ssh.port = probe.config.port = port
+            services.append(service)
+        a, b = services
+        with self.assertLogs("app.services.inventory", "WARNING") as logs:
+            self.assertFalse((await a._run_ssh_commands(["smart"]))[0].ok)
+        self.assertTrue((await b._run_ssh_commands(["smart"]))[0].ok)
+        self.assertFalse((await a._run_ssh_commands(["smart"]))[0].ok)
+        self.assertFalse((await b._run_ssh_commands(["smart"]))[0].ok)
+        self.assertEqual(tcp.socket.return_value.connect.call_count, 2)
+        self.assertIn("system=ssh-reuse", logs.output[0])
+        self.assertNotIn("private detail", logs.output[0])
+        self.assertIsNot(budget.read_lock(HOST, 22), budget.read_lock(HOST, 2222))
+
+    @patch("app.services.ssh_probe.paramiko.SSHClient")
+    @patch("app.services.ssh_probe.socket")
+    def test_linux_connect_bounds_retries_then_restores_handshake_timeout(self, tcp, factory):
+        tcp.getaddrinfo.return_value = [(2, 1, 6, "", (HOST, 22))]
+        factory.return_value = _fake_ssh_client()
+        probe = SSHProbe(_config(), budget=SSHConnectionBudget())
+        sock = tcp.socket.return_value
+        with patch.object(ssh_probe_module.sys, "platform", "linux"):
+            self.assertTrue(probe.run_command_sync("read").ok)
+        sock.setsockopt.assert_called_once_with(tcp.IPPROTO_TCP, tcp.TCP_SYNCNT, 2)
+        self.assertLess(sock.settimeout.call_args_list[0].args[0], 3)
+        sock.settimeout.assert_called_with(probe.config.timeout_seconds + 1)
+        sock.reset_mock()
+        with patch.object(ssh_probe_module.sys, "platform", "darwin"):
+            self.assertTrue(probe.run_command_sync("read").ok)
+        sock.setsockopt.assert_not_called()
+        self.assertEqual(sock.settimeout.call_args_list[0].args[0], probe.config.timeout_seconds + 1)
+
+    @patch("app.services.ssh_probe.paramiko.SSHClient")
+    async def test_ssh_refresh_backoff_leaves_api_running_and_resets_on_success(self, factory):
+        service = _service(self._temp.name, platform="core")
+        service.system.ssh.commands = ["sesutil map"]
+        api = AsyncMock(return_value=TrueNASRawData([], [], [], {}, []))
+        client = factory.return_value = _fake_ssh_client()
+        client.connect.side_effect = [TimeoutError(), ConnectionResetError(), TimeoutError(), None, TimeoutError(), None]
+        start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        with patch("app.services.inventory.utcnow") as clock, patch.object(service.truenas_client, "fetch_all", api):
+            for index, (seconds, attempts) in enumerate([(0, 1), (59, 1), (60, 2), (179, 2), (180, 3),
+                                                        (479, 3), (480, 4), (481, 5), (540, 5), (541, 6)]):
+                clock.return_value = start + timedelta(seconds=seconds)
+                bundle = await service._collect_inventory_source_bundle()
+                self.assertTrue(bundle.sources["api"].ok)
+                self.assertEqual(api.await_count, index + 1)
+                self.assertEqual(client.connect.call_count, attempts, seconds)
+                self.assertEqual(bundle.sources["ssh"].ok, seconds in (480, 541))
 
     @patch("app.services.ssh_probe.paramiko.SSHClient")
     async def test_queued_optional_reads_pause_but_refresh_retries(self, factory):
