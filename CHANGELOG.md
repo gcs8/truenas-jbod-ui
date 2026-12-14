@@ -64,6 +64,10 @@ Format (see CONTRIBUTING.md, "Changelog And Release Notes"):
   TrueNAS middleware to install and verify rules for an existing local service
   account instead of looking for a sudoers directory (#1793).
 
+### Docs
+
+- Prepared the v0.24.3 version metadata, release notes, and collected changelog (#1811).
+
 ## v0.24.2 - 2026-12-11
 
 ### Highlights
