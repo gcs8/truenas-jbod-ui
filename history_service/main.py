@@ -667,7 +667,7 @@ async def healthz() -> JSONResponse:
             },
             status_code=503,
         )
-    collector_status = public_collector_status(await asyncio.to_thread(collector.status))
+    collector_status = public_collector_status(await asyncio.to_thread(collector.status, probe=True))
     # A quarantine replaces an unreadable database with a fresh empty one. That
     # database works, so nothing sets last_error, but the service is running on
     # history it lost: grade it degraded until the recovery is acknowledged so
@@ -685,6 +685,8 @@ async def healthz() -> JSONResponse:
         if recovery_required
         else await asyncio.to_thread(collector.degraded_reason)
     )
+    if not degraded_reason and collector_status.get("history_recovery_required", False) is None:
+        degraded_reason = "History storage is busy; recovery status is temporarily unknown."
     # Segmented history reads its catalog to size the database. A fresh
     # segmented deployment has no catalog until a migration or restore
     # publishes one, and a pending recovery marker also refuses the read.

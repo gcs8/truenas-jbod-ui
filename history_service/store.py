@@ -1633,7 +1633,7 @@ class HistoryStore:
         return str(row[0]) if row else "no result"
 
     @contextmanager
-    def _readonly_connection(self) -> Iterator[sqlite3.Connection]:
+    def _readonly_connection(self, *, timeout: float = SQLITE_CONNECT_TIMEOUT_SECONDS) -> Iterator[sqlite3.Connection]:
         """A `mode=ro` connection that cannot change the file or its journal mode.
 
         Ordinary reads go through `_connect_locked()`, which switches a database
@@ -1643,7 +1643,7 @@ class HistoryStore:
         connection = sqlite3.connect(
             f"{self.file_path.absolute().as_uri()}?mode=ro",
             uri=True,
-            timeout=SQLITE_CONNECT_TIMEOUT_SECONDS,
+            timeout=timeout,
         )
         try:
             connection.row_factory = sqlite3.Row
@@ -1651,7 +1651,9 @@ class HistoryStore:
         finally:
             connection.close()
 
-    def read_quarantine_recovery(self, *, readonly: bool = False) -> datetime | None:
+    def read_quarantine_recovery(
+        self, *, readonly: bool = False, timeout: float = SQLITE_CONNECT_TIMEOUT_SECONDS,
+    ) -> datetime | None:
         """Return when history was quarantined, or None once it is acknowledged.
 
         The row lives in `history_maintenance_state` beside the retention
@@ -1663,7 +1665,7 @@ class HistoryStore:
         `readonly=True` reads through a `mode=ro` connection (recovery CLI).
         """
 
-        with (self._readonly_connection() if readonly else self._read_connection()) as connection:
+        with (self._readonly_connection(timeout=timeout) if readonly else self._read_connection()) as connection:
             row = connection.execute(
                 """
                 SELECT backup_at, state
@@ -1684,17 +1686,31 @@ class HistoryStore:
         later_evidence = [timestamp for timestamp in evidence if timestamp > marked_at]
         return later_evidence[0] if later_evidence else None
 
-    def quarantine_recovery_status(self, *, readonly: bool = False) -> dict[str, Any]:
+    def quarantine_recovery_status(self, *, readonly: bool = False, probe: bool = False) -> dict[str, Any]:
         """Report the recovery indication for status surfaces, failing closed.
 
         A marker that cannot be read is not evidence of a healthy database, so
         an unreadable or invalid one still reports that recovery is required -
-        with no timestamp, because none is known.
+        with no timestamp, because none is known. A busy probe reports an
+        unknown flag instead: neither healthy nor evidence of quarantine.
         """
 
         try:
-            quarantined_at = self.read_quarantine_recovery(readonly=readonly)
-        except (HistoryStartupError, sqlite3.Error, OSError, ValueError):
+            if probe:
+                # FULL publication and segmented snapshots own this fence. Never
+                # bypass it (restore also uses it), or queue probe threads behind it.
+                with history_write_lock(self.file_path, blocking=False):
+                    self._require_no_pending_quarantine_intent()
+                    self._require_no_pending_lifecycle_markers()
+                    quarantined_at = self.read_quarantine_recovery(readonly=True, timeout=0.1)
+            else:
+                quarantined_at = self.read_quarantine_recovery(readonly=readonly)
+        except (HistoryStartupError, sqlite3.Error, OSError, ValueError) as exc:
+            if probe and isinstance(exc, sqlite3.OperationalError) and (
+                getattr(exc.__cause__, "errno", None) in (errno.EADDRINUSE, errno.EAGAIN)
+                or (getattr(exc, "sqlite_errorcode", 0) & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+            ):
+                return {"history_recovery_required": None, "history_quarantined_at": None}
             logger.warning(
                 "History quarantine recovery marker for %s could not be read; reporting recovery required.",
                 self.file_path,
