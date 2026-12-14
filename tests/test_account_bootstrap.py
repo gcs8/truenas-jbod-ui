@@ -712,13 +712,17 @@ class BootstrapRemoteExecTests(unittest.TestCase):
         self.assertEqual(run_single.call_args.args[1], "/bin/sh -s")
         self.assertEqual(run_single.call_args.kwargs["stdin_data"], "SYNTHETIC-SCRIPT\n")
 
-    def test_scale_grants_require_matching_middleware_readback(self) -> None:
+    def scale_fixture(self):
         from app.services.bootstrap_grants import _receipt
 
         root = Path(self.temp.name)
-        calls = root / "calls"
-        account = {"id": 61, "username": "jbodmap", "home": SYNTHETIC_CORE_HOME,
-                   "local": True, "builtin": False, "sudo_commands_nopasswd": []}
+        self.scale_user: dict[str, object] = {
+            "id": 61, "uid": 3001, "username": "jbodmap", "home": SYNTHETIC_CORE_HOME,
+            "local": True, "builtin": False, "immutable": False, "group": {"id": 42},
+            "groups": [], "sudo_commands": [], "sudo_commands_nopasswd": [],
+        }
+        self.drift = {}
+        self.save = "yes"
         (root / "midclt").write_text(
             f"#!{sys.executable}\n"
             "import json, os, sys\n"
@@ -726,10 +730,16 @@ class BootstrapRemoteExecTests(unittest.TestCase):
             "with open('calls', 'a') as log: print(json.dumps(sys.argv[1:]), file=log)\n"
             "if sys.argv[1:3] == ['call', 'user.query']:\n"
             "    row = json.loads(os.environ['ACCOUNT'])\n"
-            "    if row and Path('installed').exists(): row.update(json.loads(Path('installed').read_text()))\n"
-            "    print(json.dumps([row] if row else []))\n"
+            "    if row and Path('installed').exists():\n"
+            "        row.update(json.loads(Path('installed').read_text()))\n"
+            "        row.update(json.loads(os.environ['DRIFT']))\n"
+            "    print(json.dumps([{k: row[k] for k in json.loads(sys.argv[4])['select']}] if row else []))\n"
+            "elif sys.argv[1:3] == ['call', 'group.query']:\n"
+            "    groups = {'builtin_administrators': 17, 'builtin_readonly_administrators': 18}\n"
+            "    print(json.dumps([{'id': groups[json.loads(sys.argv[3])[0][2]]}]))\n"
             "elif sys.argv[1:4] == ['call', 'user.update', '61']:\n"
-            "    if os.environ['SAVE']: Path('installed').write_text(sys.argv[4])\n"
+            "    if os.environ['SAVE'] == 'fail': sys.exit(1)\n"
+            "    Path('installed').write_text(sys.argv[4])\n"
             "else: sys.exit(1)\n"
         )
         for name in ("mkdir", "chmod", "touch", "grep", "id", "chown"):
@@ -741,18 +751,25 @@ class BootstrapRemoteExecTests(unittest.TestCase):
         def execute(command, *, stdin_data):
             completed = subprocess.run(
                 shlex.split(command), text=True, capture_output=True, input=stdin_data,
-                cwd=root, timeout=10, env={"PATH": str(root), "ACCOUNT": json.dumps(row), "SAVE": save},
+                cwd=root, timeout=10, env={
+                    "PATH": str(root), "ACCOUNT": json.dumps(self.scale_user),
+                    "SAVE": self.save, "DRIFT": json.dumps(self.drift),
+                },
             )
             return SSHCommandResult(command=command, ok=completed.returncode == 0,
                                     stdout=completed.stdout, stderr=completed.stderr, exit_code=completed.returncode)
 
         self.service.probe_factory = lambda config: SimpleNamespace(run_command_sync=execute)
         payload = self.payload("scale", allow_write_commands=True)
+        receipt = _receipt(self.service.config_path, payload.host, payload.port, payload.service_user)
+        return root, payload, receipt
+
+    def test_scale_grants_require_matching_middleware_readback(self) -> None:
+        root, payload, receipt = self.scale_fixture()
         script = self.service._build_remote_script(payload, SYNTHETIC_PUBLIC_KEY)
         self.assertNotIn("sudoers.d", script)
         self.assertNotIn("useradd", script)
-        receipt = _receipt(self.service.config_path, payload.host, payload.port, payload.service_user)
-        row, save = account, "yes"
+        self.scale_user["groups"] = [18]  # builtin_readonly_administrators
         result = self.service.bootstrap_service_account(payload)
         self.assertEqual(result["permission_target"], "midclt:user.update:61")
         self.assertTrue(result["write_rules_installed"])
@@ -761,17 +778,57 @@ class BootstrapRemoteExecTests(unittest.TestCase):
         self.assertEqual(json.loads((root / "installed").read_text()), {"sudo_commands_nopasswd": expected})
         self.assertTrue(all("\\" not in command for command in expected))
         self.assertNotIn("/usr/local/sbin/smartctl", " ".join(expected))
-        # A successful update exit alone must not publish a receipt.
-        (root / "installed").unlink()
-        save = ""
-        with self.assertRaisesRegex(ValueError, "verify"):
+        with self.subTest("local filter"):
+            for line in (root / "calls").read_text().splitlines():
+                args = json.loads(line)
+                if args[:2] == ["call", "user.query"]:
+                    self.assertEqual(json.loads(args[2]), [["username", "=", "jbodmap"], ["local", "=", True]])
+        # The existing write policy is ours: permit reruns, key-only setup and downgrade.
+        self.assertTrue(self.service.bootstrap_service_account(payload)["write_rules_installed"])
+        self.service.bootstrap_service_account(self.payload("scale", install_sudo_rules=False))
+        self.assertEqual(receipt.read_text(), "scale:unverified\n")
+        self.assertEqual(json.loads((root / "installed").read_text())["sudo_commands_nopasswd"], expected)
+        self.service.bootstrap_service_account(self.payload("scale"))
+        self.assertEqual(receipt.read_text(), "scale:read\n")
+        self.assertEqual(json.loads((root / "installed").read_text())["sudo_commands_nopasswd"],
+                         list(SUDO_COMMANDS_BY_PLATFORM["scale"]))
+        for self.drift in ({"id": 62}, {"home": SYNTHETIC_CORE_HOME + "-moved"}, {"sudo_commands_nopasswd": []}):
+            with self.subTest(drift=self.drift):
+                (root / "installed").unlink()
+                with self.assertRaisesRegex(ValueError, "verify"):
+                    self.service.bootstrap_service_account(payload)
+                self.assertEqual(receipt.read_text(), "scale:unverified\n")
+        self.drift = {}
+        self.save = "fail"
+        with self.assertRaisesRegex(ValueError, "user.update"):
             self.service.bootstrap_service_account(payload)
         self.assertEqual(receipt.read_text(), "scale:unverified\n")
-        calls.unlink()
-        row = None
-        with self.assertRaisesRegex(ValueError, "TrueNAS SCALE"):
+
+    def test_scale_refuses_unsafe_accounts_before_key_or_policy_changes(self) -> None:
+        root, payload, receipt = self.scale_fixture()
+        account = dict(self.scale_user)
+        calls = root / "calls"
+        for changes, reason in (
+            ({"immutable": True}, "immutable"), ({"uid": 950}, "UID 950"),
+            ({"groups": [18, 17]}, "builtin_administrators"),
+            ({"group": {"id": 17}}, "builtin_administrators"),
+            ({"sudo_commands": ["/usr/bin/id"]}, "password-required"),
+            ({"sudo_commands_nopasswd": [*SUDO_COMMANDS_BY_PLATFORM["scale"], "ALL"]}, "passwordless"),
+            ({"local": False}, "local service account"), ({"builtin": True}, "local service account"),
+            ({"home": "/nonexistent"}, "home"), (None, "local service account"),
+        ):
+            with self.subTest(changes=changes):
+                self.scale_user = account | changes if changes is not None else {}
+                calls.unlink(missing_ok=True)
+                (root / "installed").unlink(missing_ok=True)
+                with self.assertRaisesRegex(ValueError, reason):
+                    self.service.bootstrap_service_account(payload)
+                self.assertEqual(receipt.read_text(), "scale:unverified\n")
+                for line in calls.read_text().splitlines():
+                    self.assertIn(json.loads(line)[:2], (["call", "user.query"], ["call", "group.query"]))
+        (root / "midclt").unlink()
+        with self.assertRaisesRegex(ValueError, "midclt was not found"):
             self.service.bootstrap_service_account(payload)
-        self.assertEqual([json.loads(line)[:2] for line in calls.read_text().splitlines()], [["call", "user.query"]])
 
     def test_core_script_never_creates_accounts_outside_the_middleware(self) -> None:
         for install_sudo_rules in (True, False):
@@ -1788,6 +1845,13 @@ class BootstrapSudoGrantContractTests(unittest.IsolatedAsyncioTestCase):
                         arguments = grant.split(maxsplit=1)[1]
                         self.assertTrue(arguments.startswith("^"), grant)
                         self.assertTrue(arguments.endswith("$"), grant)
+
+    def test_scale_smart_grants_survive_middleware_escaping(self) -> None:
+        for command in ("/usr/sbin/smartctl -x /dev/disk/by-id/scsi-synthetic:01",
+                        "/usr/sbin/smartctl -d megaraid,12 -x -j /dev/sda"):
+            with self.subTest(command=command):
+                self.assertTrue(grant_covers("scale", SUDO_COMMANDS_BY_PLATFORM["scale"], command))
+                self.assertFalse(grant_covers("scale", SUDO_COMMANDS_BY_PLATFORM["scale"], command + " -t long"))
 
     def test_smartctl_grants_reject_mutating_and_trailing_options(self) -> None:
         legitimate = (

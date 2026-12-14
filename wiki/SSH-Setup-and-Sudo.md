@@ -268,9 +268,12 @@ midclt call user.update USER_ID '{"sudo":true,"sudo_nopasswd":true,"sudo_command
 ### TrueNAS SCALE
 
 Create a dedicated local user in TrueNAS first, with a home under `/mnt` or
-`/home`. Bootstrap looks up its middleware ID with `user.query`. It replaces
-that user's **Allowed sudo commands (no password)** list and reads it back
-before reporting success. Review any existing entries before proceeding.
+`/home`. Bootstrap looks up its middleware ID with `user.query`. Before it
+installs the key, it refuses immutable accounts, UID 950, full administrators,
+users with password-required sudo commands and users with passwordless commands
+outside the app's policy. Readonly Admin membership is allowed. Bootstrap
+replaces the user's **Allowed sudo commands (no password)** list and reads it
+back before reporting success.
 SCALE regenerates sudoers, so do not install a file in `sudoers.d`.
 
 For manual setup, substitute the middleware ID for `USER_ID`, not the Unix

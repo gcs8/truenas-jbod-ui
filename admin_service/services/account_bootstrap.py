@@ -44,6 +44,19 @@ _BOOTSTRAP_REFUSAL_PREFIX = "TNJ_BOOTSTRAP_REFUSAL="
 _BOOTSTRAP_REFUSALS = {
     "user_management_unavailable": "No supported user-management command was found on the remote host.",
     "service_user_invalid": "Service account username is invalid. Nothing was changed on the host.",
+    "scale_midclt_missing": "TrueNAS SCALE midclt was not found. Nothing was changed on the host.",
+    "scale_immutable": "This TrueNAS SCALE account is immutable. Use a dedicated service account.",
+    "scale_admin_uid": "UID 950 is reserved for the TrueNAS SCALE administrator. Use a dedicated service account.",
+    "scale_admin_group": (
+        "This user belongs to builtin_administrators. Use a dedicated service account without full admin access."
+    ),
+    "scale_password_sudo": "This user has password-required sudo commands. Use a dedicated service account.",
+    "scale_foreign_sudo": (
+        "This user has passwordless sudo commands outside the app's policy. Use a dedicated service account."
+    ),
+    "scale_update_failed": (
+        "TrueNAS SCALE user.update failed. The SSH key may already be installed. Check the user's sudo policy."
+    ),
     "scale_account_required": (
         "TrueNAS SCALE requires an existing local service account with a home under /mnt or /home. "
         "Check or create that user in TrueNAS, then run setup again. Nothing was changed on the host."
@@ -578,10 +591,13 @@ class ServiceAccountBootstrapService:
             "if [ \"$install_sudo\" = \"1\" ]; then",
         ]
         if middleware:
+            update = '  midclt call user.update "$svc_id" "$midclt_payload" >/dev/null'
+            if payload.platform == "scale":
+                update += f" 2>/dev/null || {_refusal_command('scale_update_failed')}"
             script_lines.extend(
                 [
                     f"  midclt_payload={shlex.quote(midclt_payload)}",
-                    "  midclt call user.update \"$svc_id\" \"$midclt_payload\" >/dev/null",
+                    update,
                     "  sudoers_path=\"midclt:user.update:$svc_id\"",
                     "  permission_target=\"$sudoers_path\"",
                 ]
@@ -631,12 +647,22 @@ class ServiceAccountBootstrapService:
     def _scale_account_lookup_script(service_user: str) -> list[str]:
         # SCALE ships Python with middleware. Decode the selected fields as JSON:
         # command regexes contain punctuation and escaped quotes, not shell text.
-        query = json.dumps([["username", "=", service_user]], separators=(",", ":"))
-        fields = ["id", "username", "local", "builtin", "home", "sudo_commands_nopasswd"]
+        query = json.dumps([["username", "=", service_user], ["local", "=", True]], separators=(",", ":"))
+        fields = [
+            "id", "uid", "username", "local", "builtin", "immutable", "home", "group", "groups",
+            "sudo_commands", "sudo_commands_nopasswd",
+        ]
+        # Recognize our previous write grants even when downgrading to read-only.
+        allowed = json.dumps(READ_SUDO_COMMANDS_BY_PLATFORM["scale"] + WRITE_SUDO_COMMANDS_BY_PLATFORM["scale"])
         options = json.dumps({"select": fields}, separators=(",", ":"))
         parse_account = r"""
 import json, sys
-username, expected = sys.argv[1:]
+username, expected, admin_group, allowed = sys.argv[1:]
+
+def refuse(code):
+    print(code)
+    sys.exit(1)
+
 rows = json.load(sys.stdin)
 if not isinstance(rows, list) or len(rows) != 1:
     sys.exit(1)
@@ -650,18 +676,44 @@ if not home.startswith(("/mnt/", "/home/")) or not home.isprintable() or ":" in 
     sys.exit(1)
 if any(part in ("", ".", "..") for part in home.split("/")[2:]):
     sys.exit(1)
-if expected and user["sudo_commands_nopasswd"] != json.loads(expected)["sudo_commands_nopasswd"]:
+if user["immutable"] is not False:
+    refuse("scale_immutable")
+if type(user["uid"]) is not int or user["uid"] <= 0:
+    sys.exit(1)
+if user["uid"] == 950:
+    refuse("scale_admin_uid")
+# SCALE reports middleware group IDs, not Unix GIDs. Check primary and auxiliary membership.
+admin, = json.loads(admin_group)
+groups = user["groups"] + [user["group"]["id"]]
+if not all(type(group) is int and group > 0 for group in [admin["id"], *groups]):
+    sys.exit(1)
+if admin["id"] in groups:
+    refuse("scale_admin_group")
+if user["sudo_commands"] != []:
+    refuse("scale_password_sudo")
+commands = user["sudo_commands_nopasswd"]
+if not isinstance(commands, list) or not set(commands).issubset(json.loads(allowed)):
+    refuse("scale_foreign_sudo")
+if expected and commands != json.loads(expected)["sudo_commands_nopasswd"]:
     sys.exit(1)
 print(f"{identifier}:{home}")
 """
         return [
+            f"command -v midclt >/dev/null 2>&1 || {_refusal_command('scale_midclt_missing')}",
             f"svc_query={shlex.quote(query)}",
             f"svc_options={shlex.quote(options)}",
+            f"scale_allowed={shlex.quote(allowed)}",
             "scale_account() {",
             '  rows=$(midclt call user.query "$svc_query" "$svc_options") || return 1',
-            f'  printf \'%s\\n\' "$rows" | python3 -I -c {shlex.quote(parse_account)} "$svc_user" "$1"',
+            '  admin=$(midclt call group.query \'[["name","=","builtin_administrators"],["local","=",true]]\' '
+            '\'{"select":["id"]}\') || return 1',
+            f'  printf \'%s\\n\' "$rows" | python3 -I -c {shlex.quote(parse_account)} '
+            '"$svc_user" "$1" "$admin" "$scale_allowed"',
             "}",
-            f"svc_account=$(scale_account '') || {_refusal_command('scale_account_required')}",
+            "if ! svc_account=$(scale_account ''); then",
+            f'  printf \'{_BOOTSTRAP_REFUSAL_PREFIX}%s\\n\' "${{svc_account:-scale_account_required}}" >&2',
+            "  exit 1",
+            "fi",
             'svc_id=${svc_account%%:*}',
             'home_dir=${svc_account#*:}',
         ]
