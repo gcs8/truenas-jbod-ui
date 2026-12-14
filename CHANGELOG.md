@@ -31,6 +31,39 @@ Format (see CONTRIBUTING.md, "Changelog And Release Notes"):
   Highlights and Upgrade notes prepended via scripts/render_release_notes.py.
 -->
 
+## v0.24.3 - 2026-12-14
+
+### Highlights
+
+- Fixed command-limited sudo setup on TrueNAS SCALE: Admin now installs and verifies the rules for an existing local service account through the TrueNAS middleware. Refs #1793.
+- Admin validation errors no longer return submitted passwords, API keys or other request values. Refs #1808.
+- Fixed TrueNAS CORE Storage Fabric controller reads that failed with "Device busy" when separate SSH sessions overlapped on the same host. Refs #1778.
+- Fixed History backup snapshots on setgid parent directories and the bay numbers in 60-bay Connections maps. Refs #1780, #1781.
+
+### Upgrade notes
+
+- Record your current image digest and take a verified encrypted FULL backup before upgrading. Existing Compose files, overlays, and writer fences stay compatible.
+- On TrueNAS SCALE, create a dedicated local service account (home under `/mnt` or `/home`) before running Admin's account setup. Admin installs that account's passwordless command list through the middleware and replaces any list it already had; it refuses a missing account and immutable built-in accounts such as `truenas_admin` rather than creating or changing them. Refs #1793.
+
+### Security
+
+- Stopped Admin validation errors from returning submitted passwords, API keys
+  and other request data. The errors still identify the field and explain what
+  to correct (#1808).
+
+### Fixed
+
+- Prevented overlapping `mprutil` and `mpsutil` reads from failing with
+  "Device busy" when separate SSH sessions in the same process queried the
+  same TrueNAS CORE host and port (#1778).
+- Fixed History backup snapshots and migration quarantine when private directories
+  inherited setgid from their parent (#1780).
+- Fixed clipped and overlapping bay numbers in the Connections maps for
+  60-bay top loaders (#1781).
+- Fixed command-limited sudo setup on TrueNAS SCALE. Admin now uses the
+  TrueNAS middleware to install and verify rules for an existing local service
+  account instead of looking for a sudoers directory (#1793).
+
 ## v0.24.2 - 2026-12-11
 
 ### Highlights
