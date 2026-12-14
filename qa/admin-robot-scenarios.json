@@ -1,15 +1,21 @@
 {
   "system": {"id": "demo-system", "host": "192.0.2.46", "user": "jbodmap", "key": "robot-reader", "replacement": "robot-second"},
+  "fake": [
+    {"platform": "scale", "suite": "noble", "checks": ["host_key_rejected", "auth_password_disabled_scale", "platform_mismatch"], "grants": ["read", "write"]},
+    {"platform": "core", "suite": "noble", "checks": ["host_key_rejected", "auth_password_disabled_core", "core_account_missing"], "grants": ["read", "write"]},
+    {"platform": "linux", "suite": "noble", "checks": ["host_key_rejected", "auth_password_disabled_linux", "sudo_includedir_missing"], "mode": "regex", "grants": ["read", "write"]},
+    {"platform": "linux", "suite": "jammy", "checks": ["host_key_rejected", "auth_password_disabled_linux", "sudo_includedir_missing"], "mode": "exact", "grants": ["read", "downgrade"]}
+  ],
   "scenarios": [
     {"name": "Start with no saved keys or systems", "action": "empty"},
     {"name": "Create a key and inspect its fingerprint", "action": "generate"},
     {"name": "Add a system with an existing key", "action": "add"},
     {"name": "Check setup blocks password login on SCALE", "action": "check", "code": "auth_password_disabled_scale", "guidance": "Allow Password Authentication"},
-    {"name": "Set up the user read-only", "action": "install", "writes": false, "status": "unavailable", "summary": "read-only permissions"},
-    {"name": "Opt in to identify lights and disk inventory sync", "action": "install", "writes": true, "status": "available", "summary": "installed write permissions"},
+    {"name": "Set up the user read-only", "id": "read", "action": "install", "writes": false, "status": "unavailable", "summary": "read-only permissions"},
+    {"name": "Opt in to identify lights and disk inventory sync", "id": "write", "action": "install", "writes": true, "status": "available", "summary": "installed write permissions"},
     {"name": "Edit the saved system and switch keys", "action": "edit"},
     {"name": "Type a path instead of choosing a key", "action": "manual", "path": "/synthetic/ssh/reader"},
-    {"name": "Old sudo uses exact rules and no SES slots downgrades writes", "action": "install", "platform": "linux", "writes": true, "mode": "exact", "reason": "no_ses_slots", "status": "unavailable", "summary": "read-only permissions"},
+    {"name": "Old sudo uses exact rules and no SES slots downgrades writes", "id": "downgrade", "action": "install", "platform": "linux", "writes": true, "mode": "exact", "reason": "no_ses_slots", "status": "unavailable", "summary": "read-only permissions"},
     {"name": "Check setup rejects mismatched platform", "action": "check", "code": "platform_mismatch", "guidance": "Switch Platform to TrueNAS CORE"},
     {"name": "Check setup refuses unknown keys in strict mode", "action": "check", "code": "host_key_rejected", "guidance": "fingerprint"},
     {"name": "Setup rechecks before installing", "action": "refuse", "code": "scale_account_required", "guidance": "existing local service account"},
