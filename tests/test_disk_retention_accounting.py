@@ -743,6 +743,42 @@ class QuantaStorNodeScopedRetentionTests(unittest.TestCase):
                 })
         return disks, pool_devices
 
+    def test_linked_ha_stacks_place_one_disk_per_bay_on_both_nodes(self) -> None:
+        disks, members = self._dm_shaped_pair()
+        hardware = []
+        for i, member in enumerate(members):
+            member["physicalDiskId"] = f"node-a-crypt-{i}"
+            for node in ("node-a", "node-b"):
+                hardware.append({"id": f"{node}-hw-{i}", "storageSystemId": node, "slot": str(i),
+                                 "enclosureId": f"{node}-shelf"})
+        for row in disks:
+            node, layer, index = row["id"].rsplit("-", 2)
+            if layer == "boot":
+                continue
+            row.update(hwDiskId=f"{node}-hw-{index}", healthStatus="ONLINE")
+            if layer == "raw":
+                row["multipathParentDiskId"] = f"{node}-mpath-{index}"
+            elif layer == "mpath":
+                row["multipathParentDiskId"] = f"{node}-crypt-{index}"
+                row["devicePath"] = row["devicePath"].replace("/by-id/", "/by-dmuuid/")
+
+        system = SystemConfig(id="qs", truenas=TrueNASConfig(platform="quantastor"),
+                              default_profile_id="supermicro-ssg-2028r-shared-front-24")
+        raw = TrueNASRawData(enclosures=[], disks=disks, pools=[], disk_temperatures={}, smart_test_results=[],
+                             systems=[{"id": "node-a"}, {"id": "node-b"}], hw_disks=hardware, pool_devices=members)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            service = build_service(Settings(systems=[system]), system, temp_dir)
+            for order in (1, -1):
+                raw.disks = disks[::order]
+                for node in ("node-a", "node-b"):
+                    with self.subTest(node=node, order=order):
+                        slots, *_ = service._correlate_quantastor(raw, [], node, ParsedSSHData())
+                        self.assertEqual([(s.slot, s.raw_status["disk_raw"]["id"]) for s in slots if s.serial],
+                                         [(i, f"{node}-crypt-{i}") for i in range(self.SHARED_DISKS)])
+                        counts = build_disk_retention_accounting(
+                            source_disks=service._build_quantastor_disk_records(raw, node), slots=slots)
+                        self.assertEqual((counts.source_disk_count, counts.unplaced_disk_count), (29, 2))
+
     def _dm_shaped_slots(self, disks, pool_devices):
         """Each node's bays and boot views, built from that node's raw by-id records."""
         system = SystemConfig(id="qs", truenas=TrueNASConfig(platform="quantastor"))
