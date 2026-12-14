@@ -20,6 +20,67 @@ from app.services.ssh_probe import (
 )
 
 
+# Parse only the optional leading field, never comments. Preserve restrictions:
+# an existing restricted key must not get an unrestricted second entry.
+_MERGE_KEYS = r"""
+import json, re, sys
+user, = json.load(sys.stdin)
+identifier, username, home, key, policy = sys.argv[1:]
+if (str(user["id"]), user["username"], user["home"]) != (identifier, username, home):
+    sys.exit(1)
+existing = user["sshpubkey"]
+if existing is None:
+    existing = ""
+kind, blob = key.split()[:2]
+pattern = re.compile(r'^[ \t]*(?:(?P<options>(?:[^" \t]|"(?:[^"\\]|\\.)*")+)[ \t]+)?'
+                     + re.escape(kind) + r'[ \t]+' + re.escape(blob) + r'(?=[ \t]|$)')
+lines, seen = [], set()
+for line in existing.rstrip("\n").split("\n") if existing else ():
+    line = line.rstrip("\r")
+    match = None if line.lstrip().startswith("#") else pattern.match(line)
+    if match:
+        options = match["options"]
+        if options in seen:
+            continue
+        seen.add(options)
+    lines.append(line)
+if not seen:
+    lines.append(key)
+update = json.loads(policy)
+update["sshpubkey"] = "\n".join(lines)
+if seen and None not in seen:
+    print("restricted:", end="")
+print(json.dumps(update, separators=(",", ":")))
+"""
+
+_LINUX_KEYS = r"""mkdir -p "$ssh_dir"
+chmod 700 "$ssh_dir"
+touch "$authorized_keys_path"
+present=$(TNJ_PUBLIC_KEY="$pubkey" awk '
+    BEGIN { split(ENVIRON["TNJ_PUBLIC_KEY"], key) }
+    /^[ \t]*#/ { next }
+    {
+        sub(/\r$/, "")
+        if ($1 == key[1] && $2 == key[2]) plain=1
+        # The options field can contain quoted whitespace and escaped quotes.
+        sub(/^[ \t]*/, "")
+        if (sub(/^([^" \t]|"([^"\\]|\\.)*")+[ \t]+/, "") && $1 == key[1] && $2 == key[2]) found=1
+    }
+    END { print (plain ? 1 : found ? 2 : 0) }
+' "$authorized_keys_path")
+if [ "$present" = 2 ]; then
+    echo TNJ_KEY_RESTRICTED=1
+elif [ "$present" = 0 ]; then
+    if [ -s "$authorized_keys_path" ] && [ -n "$(tail -c 1 "$authorized_keys_path")" ]; then
+        printf '\n' >> "$authorized_keys_path"
+    fi
+    printf '%s\n' "$pubkey" >> "$authorized_keys_path"
+fi
+chmod 600 "$authorized_keys_path"
+primary_group=$(id -gn "$svc_user" 2>/dev/null || echo "$svc_user")
+chown -R "$svc_user":"$primary_group" "$ssh_dir" 2>/dev/null || chown -R "$svc_user" "$ssh_dir"
+"""
+
 PUBLIC_KEY_PREFIXES = ("ssh-ed25519 ", "ssh-rsa ", "ecdsa-", "sk-ssh-")
 SUDOERS_DIR_CANDIDATES = ("/usr/local/etc/sudoers.d", "/etc/sudoers.d")
 SAVED_SUDO_COMMAND_PREFIX = re.compile(r"^sudo\b", re.IGNORECASE)
@@ -88,6 +149,8 @@ _BOOTSTRAP_REFUSALS = {
         "Unable to verify TrueNAS SCALE sudo policy. Check the service user's passwordless sudo commands."
     ),
     "core_account_unsafe": "Use a dedicated local CORE account without admin groups or password-required sudo. Check Accounts > Users.",
+    "key_merge_failed": "Unable to read and merge SSH keys for this TrueNAS account. Check the account and retry.",
+    "core_update_failed": "TrueNAS CORE user.update failed. Check the user's SSH keys and sudo policy.",
     "core_midclt_missing": "TrueNAS CORE midclt was not found on the remote host. Check Platform and PATH for /usr/local/bin/midclt.",
     "core_home_invalid": f"{CORE_SERVICE_HOME_INVALID_DETAIL} Nothing was changed on the host.",
     "core_uid_unavailable": "TrueNAS CORE user.get_next_uid did not return a safe available UID. Nothing was changed on the host.",
@@ -498,6 +561,9 @@ class ServiceAccountBootstrapService:
             if key is None:
                 return report
             installed = self._install(payload, *key, run)
+            if installed.get("key_restricted"):
+                return {**installed, "results": [{"host": payload.host, "status": "warn",
+                                                "code": "key_restricted", "guidance": installed["detail"]}]}
             if payload.install_sudo_rules and payload.platform in {"linux", "quantastor"}:
                 # The check described the previous policy. Show the final state instead.
                 results = report.get("results")
@@ -674,13 +740,21 @@ class ServiceAccountBootstrapService:
                 record(writes_installed)
         policy_unverified = payload.install_sudo_rules and not sudo_verified
         account_created = details.get("account_created") == "1"
+        restricted = "TNJ_KEY_RESTRICTED=1" in result.stdout.splitlines()
         provisioned = (
             f"Created {payload.service_user} on {payload.host} through the TrueNAS middleware"
             if account_created
             else f"Provisioned {payload.service_user} on {payload.host}"
         )
+        if restricted:
+            provisioned = (
+                "Warning: service login is restricted by existing SSH key options. "
+                "Verify the restrictions or choose a different service key and run setup again. "
+                "No unrestricted copy was added"
+            )
         return {
             "ok": not policy_unverified,
+            "key_restricted": restricted,
             "host": payload.host,
             "platform": payload.platform,
             "bootstrap_user": payload.bootstrap_user,
@@ -695,8 +769,8 @@ class ServiceAccountBootstrapService:
             "permission_target": details.get("permission_target") or details.get("sudoers_path"),
             "key_source": key_source,
             "detail": (
-                f"{provisioned} using one-time setup credentials. "
-                "Those bootstrap credentials were used only for this action and were not written to config.yaml."
+                (f"{provisioned}. " if restricted else f"{provisioned} using one-time setup credentials. ")
+                + "Those bootstrap credentials were used only for this action and were not written to config.yaml."
                 + (" Installed read-only permissions. Identify lights are unavailable: no SES slots found." if no_slots else "")
                 + (grant_notes(result.stdout) if payload.platform in {"linux", "quantastor"} else "")
                 if not policy_unverified else
@@ -849,31 +923,28 @@ class ServiceAccountBootstrapService:
             *account_lines,
             "ssh_dir=\"$home_dir/.ssh\"",
             "authorized_keys_path=\"$ssh_dir/authorized_keys\"",
-            "mkdir -p \"$ssh_dir\"",
-            "chmod 700 \"$ssh_dir\"",
-            "touch \"$authorized_keys_path\"",
-            "if ! grep -Fqx \"$pubkey\" \"$authorized_keys_path\" 2>/dev/null; then",
-            "  printf '%s\\n' \"$pubkey\" >> \"$authorized_keys_path\"",
-            "fi",
-            "chmod 600 \"$authorized_keys_path\"",
-            "primary_group=$(id -gn \"$svc_user\" 2>/dev/null || echo \"$svc_user\")",
-            "chown -R \"$svc_user\":\"$primary_group\" \"$ssh_dir\" 2>/dev/null || chown -R \"$svc_user\" \"$ssh_dir\"",
             "sudoers_path=",
             "permission_target=",
-            "if [ \"$install_sudo\" = \"1\" ]; then",
         ]
         if middleware:
-            update = '  midclt call user.update "$svc_id" "$midclt_payload" >/dev/null'
-            if payload.platform == "scale":
-                update += f" 2>/dev/null || {_refusal_command('scale_update_failed')}"
-            script_lines.extend(
-                [
-                    f"  midclt_payload={shlex.quote(midclt_payload)}",
-                    update,
-                    "  sudoers_path=\"midclt:user.update:$svc_id\"",
-                    "  permission_target=\"$sudoers_path\"",
-                ]
-            )
+            select = json.dumps({"select": ["id", "username", "home", "sshpubkey"]}, separators=(",", ":"))
+            script_lines.extend([
+                f'rows=$(midclt call user.query "$svc_query" {shlex.quote(select)}) || {_refusal_command("key_merge_failed")}',
+                f"midclt_payload={shlex.quote(midclt_payload or '{}')}",
+                f'midclt_payload=$(printf \'%s\\n\' "$rows" | python3 -I -c {shlex.quote(_MERGE_KEYS)} '
+                f'"$svc_id" "$svc_user" "$home_dir" "$pubkey" "$midclt_payload") || {_refusal_command("key_merge_failed")}',
+                'case "$midclt_payload" in restricted:*) echo TNJ_KEY_RESTRICTED=1; midclt_payload=${midclt_payload#restricted:} ;; esac',
+                'midclt call user.update "$svc_id" "$midclt_payload" >/dev/null 2>&1 || '
+                + _refusal_command(f"{payload.platform}_update_failed"),
+            ])
+        else:
+            script_lines.append(_LINUX_KEYS)
+        script_lines.append('if [ "$install_sudo" = "1" ]; then')
+        if middleware:
+            script_lines.extend([
+                '  sudoers_path="midclt:user.update:$svc_id"',
+                '  permission_target="$sudoers_path"',
+            ])
             if payload.platform == "scale":
                 script_lines.extend([
                     f'  installed=$(scale_account "$midclt_payload") || {_refusal_command("scale_policy_unverified")}',

@@ -8045,6 +8045,11 @@
           : "Identify-light and other write actions were not granted and will be refused by the appliance.";
         elements.setupBootstrapResult.textContent = `${result.detail || `Provisioned ${result.service_user || payload.service_user}.`} ${sudoState} ${writeState}`;
       }
+      if (result.key_restricted) {
+        if (elements.setupResult) elements.setupResult.textContent = result.detail;
+        setBanner("Service login is restricted. Review SSH key options before saving.", "warning");
+        return;
+      }
       if (elements.setupResult) {
         elements.setupResult.textContent = `User ${result.service_user || payload.service_user} is ready. Press Save to keep these settings.`;
       }

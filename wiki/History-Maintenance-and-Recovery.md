@@ -86,11 +86,20 @@ shelf gets no second fresh read for one more deadline while the main UI may
 still be working on the first; a forced inventory read of that system or shelf
 reads the cached inventory instead until then.
 
-The history service `/healthz` answers HTTP 503 with `status: down` only when
-the history database could not be opened at startup (for example an unwritable
-`./history` folder); `reason` carries the plain line from the log. Otherwise it
-answers HTTP 200. Its `status` is `degraded`, with a plain `detail`, when the last background
-collection failed, the history database is read-only, cleanup failed twice in a
+The history service `/healthz` answers HTTP 503 with `status: down` if the
+history database could not be opened at startup (for example an unwritable
+`./history` folder); `reason` carries the plain line from the log. During a
+FULL backup, a busy storage lock instead returns HTTP 200 `degraded` with
+`history_recovery_required: null` (unknown). If every probe stays busy for
+`HISTORY_READINESS_BUSY_GRACE_SECONDS` (default 900, range 1–86400), the
+next probe at or beyond that limit returns HTTP 503 with reason
+`history_storage_busy_timeout`. Check the backup or restore before restarting.
+The timer starts at the first busy probe and resets on a non-busy probe or
+process restart. It does not limit how long a backup can run.
+
+Otherwise the probe answers HTTP 200. Its `status` is `degraded`, with a plain
+`detail`, when the last background collection failed, the history database is
+read-only, cleanup failed twice in a
 row, or earlier history was quarantined and needs recovery. A failed manual
 refresh shows in `Last error` but does not make the service degraded. The
 Collector card reads `Starting` during the startup grace period, and a scheduled

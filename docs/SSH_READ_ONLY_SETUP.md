@@ -172,6 +172,12 @@ other commands under **Credentials > Users > Edit > Allowed sudo commands with
 no password** on SCALE or **Accounts > Users > Edit > Sudo Commands** on CORE.
 Do not use an administrator or shared account.
 
+On TrueNAS, setup reads the user's SSH public keys with `user.query` and
+merges the selected key through `user.update`, even when sudo setup is off.
+It keeps other keys and existing options, and collapses repeated copies of
+the selected key with the same options. Linux and QuantaStor append only a
+missing key. A different comment does not make a key new.
+
 Use **Check setup** before **Set up the user**. Admin checks the host key and
 asks which login methods the server accepts before offering credentials. If
 the method is available, it logs in to check the platform, account and sudo

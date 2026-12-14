@@ -1117,6 +1117,14 @@ jobs:
             exit 1
           fi
 
+      - name: Exercise Admin with disposable SSH appliances
+        timeout-minutes: 7
+        env:
+          ROBOT_TARGET: fake
+          ROBOT_RUNNER: ${{ runner.environment }}
+          PYTHON: python
+        run: npx playwright test qa/admin-robot.spec.js --workers=1 --retries=0 --reporter=list
+
   # The fixture-only browser specs run as four parallel legs (#1191). Each leg
   # runs an explicit spec list with one Playwright worker; the lists are
   # balanced from measured per-spec times on ubuntu-latest (about 9.5 minutes
