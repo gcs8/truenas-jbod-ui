@@ -10189,6 +10189,67 @@ class HistoryCollectorContractTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(json.loads(events[0]["details_json"])["present"],
                                      {"label": "Present", "previous": True, "current": False})
 
+    async def test_healthz_answers_during_backup_snapshot_and_publication(self):
+        with (
+            patch.object(history_main, "collector", self.collector),
+            patch.object(history_main, "store", self.store),
+            patch.object(history_main, "startup_failure_reason", None),
+        ):
+            with closing(sqlite3.connect(self.store.file_path)) as snapshot:
+                snapshot.execute("BEGIN")
+                snapshot.execute("SELECT count(*) FROM history_maintenance_state").fetchone()
+                response = await asyncio.wait_for(history_main.healthz(), 1)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(json.loads(bytes(response.body))["status"], "ok")
+                task = asyncio.create_task(history_main.healthz())
+                try:
+                    with history_write_lock(self.store.file_path, blocking=False):
+                        response = await asyncio.wait_for(asyncio.shield(task), 1)
+                    self.assertEqual(response.status_code, 200)
+                    payload = json.loads(bytes(response.body))
+                    self.assertEqual(payload["status"], "degraded")
+                    self.assertIsNone(payload["collector"]["history_recovery_required"])
+                    self.assertIn("busy", payload["detail"])
+                finally:
+                    await task
+                snapshot.rollback()
+                snapshot.execute("PRAGMA locking_mode=EXCLUSIVE")
+                snapshot.execute("BEGIN EXCLUSIVE")
+                response = await asyncio.wait_for(history_main.healthz(), 1)
+                self.assertEqual(response.status_code, 200)
+                self.assertIn("busy", json.loads(bytes(response.body))["detail"])
+            self.store.record_quarantine_recovery(self.now)
+            response = await history_main.healthz()
+            self.assertTrue(json.loads(bytes(response.body))["collector"]["history_recovery_required"])
+
+    async def test_healthz_busy_grace_expires_and_resets_after_read(self):
+        with (
+            patch.object(history_main, "collector", self.collector),
+            patch.object(history_main, "store", self.store),
+            patch.object(history_main, "startup_failure_reason", None),
+            patch.object(history_main, "time", wraps=time) as clock,
+        ):
+            with history_write_lock(self.store.file_path, blocking=False):
+                for elapsed, expected in ((0, 200), (899, 200), (900, 503), (901, 503)):
+                    clock.monotonic.return_value = 100 + elapsed
+                    response = await asyncio.wait_for(history_main.healthz(), 1)
+                    self.assertEqual(response.status_code, expected)
+                payload = json.loads(bytes(response.body))
+                self.assertEqual(payload["status"], "down")
+                self.assertEqual(payload["reason"], "history_storage_busy_timeout")
+            self.assertEqual((await history_main.healthz()).status_code, 200)
+            with history_write_lock(self.store.file_path, blocking=False):
+                self.assertEqual((await history_main.healthz()).status_code, 200)
+
+    def test_probe_releases_writer_fence_before_evidence_scan(self):
+        def scan():
+            with history_write_lock(self.store.file_path, blocking=False):
+                return [self.now]
+
+        with patch.object(self.store, "_quarantine_evidence_timestamps", side_effect=scan):
+            status = self.store.quarantine_recovery_status(probe=True)
+        self.assertEqual(status["history_quarantined_at"], self.now.isoformat())
+
     async def test_durable_status_does_not_block_liveness_under_lifecycle_lock(self):
         self.store.record_quarantine_recovery(self.now)
         for surface in ("health", "index", "overview", "metrics-success", "metrics-error"):
@@ -10211,12 +10272,16 @@ class HistoryCollectorContractTests(unittest.IsolatedAsyncioTestCase):
                 locked.set()
                 holder_saw_heartbeat.append(heartbeat.wait(2))
 
-        def observed_read():
+        def observed_read(**kwargs):
             reader_threads.append(threading.get_ident())
             entered.set()
             if not locked.wait(3):
                 raise AssertionError("Lifecycle lock holder did not start")
-            result = reader()
+            if surface == "health":
+                # Hold the simulated slow read until liveness answers, then let
+                # the nonblocking probe see the actual recovery marker.
+                holder.join(3)
+            result = reader(**kwargs)
             if surface.startswith("metrics"):
                 loop.call_soon_threadsafe(self.collector._stopping.set)
             return result

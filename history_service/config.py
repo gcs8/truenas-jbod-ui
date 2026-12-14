@@ -70,6 +70,7 @@ class HistorySettings(BaseModel):
     poll_interval_seconds: int = 300
     fast_interval_seconds: int = 300
     slow_interval_seconds: int = 3600
+    readiness_busy_grace_seconds: int = Field(default=900, ge=1, le=86400)
     request_timeout_seconds: int = 45
     # Deadline for fresh SMART batches and forced inventory/storage-view reads
     # (#1168). A large CORE system can take over a minute to answer one; the
@@ -203,6 +204,7 @@ ENV_OVERRIDES: dict[str, str] = {
     "HISTORY_POLL_INTERVAL_SECONDS": "poll_interval_seconds",
     "HISTORY_FAST_INTERVAL_SECONDS": "fast_interval_seconds",
     "HISTORY_SLOW_INTERVAL_SECONDS": "slow_interval_seconds",
+    "HISTORY_READINESS_BUSY_GRACE_SECONDS": "readiness_busy_grace_seconds",
     "HISTORY_REQUEST_TIMEOUT_SECONDS": "request_timeout_seconds",
     "HISTORY_FRESH_REQUEST_TIMEOUT_SECONDS": "fresh_request_timeout_seconds",
     "HISTORY_FAILURE_BACKOFF_INITIAL_SECONDS": "failure_backoff_initial_seconds",
