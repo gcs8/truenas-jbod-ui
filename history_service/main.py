@@ -655,8 +655,8 @@ async def healthz() -> JSONResponse:
 
     ``ok`` and ``degraded`` answer HTTP 200: a failed collection pass usually
     means a monitored system is unreachable, which is outside this container.
-    ``down`` answers HTTP 503 only when the history database could not be
-    opened, a local fault the service cannot operate through.
+    ``down`` answers HTTP 503 for startup failure or persistent storage
+    contention beyond the configured readiness grace period.
     """
     if startup_failure_reason is not None or collector is None or store is None:
         return JSONResponse(
@@ -668,6 +668,17 @@ async def healthz() -> JSONResponse:
             status_code=503,
         )
     collector_status = public_collector_status(await asyncio.to_thread(collector.status, probe=True))
+    busy = collector_status.get("history_recovery_required", False) is None
+    if collector.readiness_busy_expired(busy=busy, now=time.monotonic()):
+        return JSONResponse(
+            {
+                "status": "down",
+                "reason": "history_storage_busy_timeout",
+                "detail": "History storage has remained busy past the readiness grace period.",
+                "collector": collector_status,
+            },
+            status_code=503,
+        )
     # A quarantine replaces an unreadable database with a fresh empty one. That
     # database works, so nothing sets last_error, but the service is running on
     # history it lost: grade it degraded until the recovery is acknowledged so
@@ -685,7 +696,7 @@ async def healthz() -> JSONResponse:
         if recovery_required
         else await asyncio.to_thread(collector.degraded_reason)
     )
-    if not degraded_reason and collector_status.get("history_recovery_required", False) is None:
+    if not degraded_reason and busy:
         degraded_reason = "History storage is busy; recovery status is temporarily unknown."
     # Segmented history reads its catalog to size the database. A fresh
     # segmented deployment has no catalog until a migration or restore

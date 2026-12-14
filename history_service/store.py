@@ -1651,9 +1651,18 @@ class HistoryStore:
         finally:
             connection.close()
 
-    def read_quarantine_recovery(
-        self, *, readonly: bool = False, timeout: float = SQLITE_CONNECT_TIMEOUT_SECONDS,
-    ) -> datetime | None:
+    @contextmanager
+    def _probe_recovery_connection(self) -> Iterator[sqlite3.Connection]:
+        # Never cross a restore or a FULL publication. Keep the intent check
+        # atomic with opening the database, but don't wait for SQLite or hold
+        # the writer fence while enumerating retained evidence.
+        with history_write_lock(self.file_path, blocking=False):
+            self._require_no_pending_quarantine_intent()
+            self._require_no_pending_lifecycle_markers()
+            with self._readonly_connection(timeout=0) as connection:
+                yield connection
+
+    def read_quarantine_recovery(self, *, readonly: bool = False, probe: bool = False) -> datetime | None:
         """Return when history was quarantined, or None once it is acknowledged.
 
         The row lives in `history_maintenance_state` beside the retention
@@ -1665,7 +1674,11 @@ class HistoryStore:
         `readonly=True` reads through a `mode=ro` connection (recovery CLI).
         """
 
-        with (self._readonly_connection(timeout=timeout) if readonly else self._read_connection()) as connection:
+        if probe:
+            reader = self._probe_recovery_connection()
+        else:
+            reader = self._readonly_connection() if readonly else self._read_connection()
+        with reader as connection:
             row = connection.execute(
                 """
                 SELECT backup_at, state
@@ -1696,15 +1709,7 @@ class HistoryStore:
         """
 
         try:
-            if probe:
-                # FULL publication and segmented snapshots own this fence. Never
-                # bypass it (restore also uses it), or queue probe threads behind it.
-                with history_write_lock(self.file_path, blocking=False):
-                    self._require_no_pending_quarantine_intent()
-                    self._require_no_pending_lifecycle_markers()
-                    quarantined_at = self.read_quarantine_recovery(readonly=True, timeout=0.1)
-            else:
-                quarantined_at = self.read_quarantine_recovery(readonly=readonly)
+            quarantined_at = self.read_quarantine_recovery(readonly=readonly, probe=probe)
         except (HistoryStartupError, sqlite3.Error, OSError, ValueError) as exc:
             if probe and isinstance(exc, sqlite3.OperationalError) and (
                 getattr(exc.__cause__, "errno", None) in (errno.EADDRINUSE, errno.EAGAIN)

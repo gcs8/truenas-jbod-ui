@@ -302,6 +302,7 @@ class HistoryCollector:
         self.settings = settings
         self.store = store
         self._paused_in_memory_at: datetime | None = None
+        self._readiness_busy_since: float | None = None
         self._task: asyncio.Task[None] | None = None
         self._stopping = asyncio.Event()
         # Native SQLite progress runs in the retained index worker thread.
@@ -974,6 +975,15 @@ class HistoryCollector:
         if self._index_build_failures > 0:
             return INDEX_BUILD_DEGRADED_REASON
         return self._scope_collection_degraded_reason or self._smart_metric_degraded_reason
+
+    def readiness_busy_expired(self, *, busy: bool, now: float) -> bool:
+        """Called on the event loop only, once per completed probe read."""
+        if not busy:
+            self._readiness_busy_since = None
+            return False
+        if self._readiness_busy_since is None:
+            self._readiness_busy_since = now
+        return now - self._readiness_busy_since >= self.settings.readiness_busy_grace_seconds
 
     def status(self, *, probe: bool = False) -> dict[str, Any]:
         collection_started_at = self.current_collection_started_at

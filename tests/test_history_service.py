@@ -10222,6 +10222,34 @@ class HistoryCollectorContractTests(unittest.IsolatedAsyncioTestCase):
             response = await history_main.healthz()
             self.assertTrue(json.loads(bytes(response.body))["collector"]["history_recovery_required"])
 
+    async def test_healthz_busy_grace_expires_and_resets_after_read(self):
+        with (
+            patch.object(history_main, "collector", self.collector),
+            patch.object(history_main, "store", self.store),
+            patch.object(history_main, "startup_failure_reason", None),
+            patch.object(history_main, "time", wraps=time) as clock,
+        ):
+            with history_write_lock(self.store.file_path, blocking=False):
+                for elapsed, expected in ((0, 200), (899, 200), (900, 503), (901, 503)):
+                    clock.monotonic.return_value = 100 + elapsed
+                    response = await asyncio.wait_for(history_main.healthz(), 1)
+                    self.assertEqual(response.status_code, expected)
+                payload = json.loads(bytes(response.body))
+                self.assertEqual(payload["status"], "down")
+                self.assertEqual(payload["reason"], "history_storage_busy_timeout")
+            self.assertEqual((await history_main.healthz()).status_code, 200)
+            with history_write_lock(self.store.file_path, blocking=False):
+                self.assertEqual((await history_main.healthz()).status_code, 200)
+
+    def test_probe_releases_writer_fence_before_evidence_scan(self):
+        def scan():
+            with history_write_lock(self.store.file_path, blocking=False):
+                return [self.now]
+
+        with patch.object(self.store, "_quarantine_evidence_timestamps", side_effect=scan):
+            status = self.store.quarantine_recovery_status(probe=True)
+        self.assertEqual(status["history_quarantined_at"], self.now.isoformat())
+
     async def test_durable_status_does_not_block_liveness_under_lifecycle_lock(self):
         self.store.record_quarantine_recovery(self.now)
         for surface in ("health", "index", "overview", "metrics-success", "metrics-error"):
