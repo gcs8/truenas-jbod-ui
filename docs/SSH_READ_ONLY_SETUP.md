@@ -159,6 +159,19 @@ The standalone check requires a trusted host key and does not add one. Inspect
 `results` for the host, status, guidance and, on success, `sudo_path` (`middleware`,
 `includedir` or `skipped`). A warning means setup would create a missing account.
 
+On Linux and QuantaStor with sudo enabled, **Check setup** lists other direct
+user grants by file and command name. Wildcard arguments are unsafe. Choose
+**Remove other sudo grants for this user** only for a dedicated account.
+Setup keeps other grants by default. With consent it removes simple single-user
+fragments, validates the result with `visudo -c` and restores the previous
+policy on failure. Review mixed files and `/etc/sudoers` separately. Group and
+alias grants need separate review too.
+
+On TrueNAS, Admin replaces recognized legacy passwordless commands. Check any
+other commands under **Credentials > Users > Edit > Allowed sudo commands with
+no password** on SCALE or **Accounts > Users > Edit > Sudo Commands** on CORE.
+Do not use an administrator or shared account.
+
 Use **Check setup** before **Set up the user**. Admin checks the host key and
 asks which login methods the server accepts before offering credentials. If
 the method is available, it logs in to check the platform, account and sudo
