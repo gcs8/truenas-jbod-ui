@@ -395,7 +395,8 @@ class ServiceAccountBootstrapService:
 
     def _setup(self, payload: SystemSetupBootstrapRequest, *, check_only: bool) -> dict[str, object]:
         validate_posix_service_user(payload.service_user)
-        host = normalize_ssh_host(payload.host)
+        configured_host = payload.host
+        host = normalize_ssh_host(configured_host)
         if not host:
             raise ValueError("Enter a valid SSH host and specify the port separately.")
         payload = payload.model_copy(update={"host": host})
@@ -417,7 +418,7 @@ class ServiceAccountBootstrapService:
         key = None if check_only else self._resolve_public_key(payload)
         ssh_config = SSHConfig(
             enabled=True,
-            host=payload.host,
+            host=configured_host,
             port=payload.port,
             user=payload.bootstrap_user,
             key_path=payload.bootstrap_key_path or "",

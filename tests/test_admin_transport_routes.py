@@ -14,6 +14,7 @@ import inspect
 import json
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -147,6 +148,55 @@ class AdminTransportRouteReplacementTests(unittest.TestCase):
         endpoint = _app_endpoint(name)
         self.assertEqual(endpoint.__module__, NEW_MODULE)
         return endpoint
+
+    def test_admin_and_runtime_migrate_case_variants_of_the_same_endpoint(self):
+        import paramiko
+        from app.config import SSHConfig
+        from app.models.domain import SSHHostKeyTrustRequest, SystemSetupBootstrapRequest
+        from app.services.ssh_probe import SSHProbe
+
+        check = _app_endpoint("preflight_service_account")
+        trust = self._endpoint("trust_ssh_host_key")
+        old, new = paramiko.ECDSAKey.generate(), paramiko.ECDSAKey.generate()
+        host = "NAS.Example.test"
+        name = f"[{host}]:2222"
+        target = name.lower()
+        params = dict(host=host.lower(), port=2222)
+        request = SystemSetupBootstrapRequest(**params, bootstrap_user="root", bootstrap_key_path="unused",
+                                              service_key_path="unused", platform="linux")
+
+        def handshake(client, **options):
+            client._transport = MagicMock()
+            endpoint = f'[{options["hostname"]}]:{options["port"]}'
+            pins = client.get_host_keys().lookup(endpoint)
+            if not pins:
+                client._policy.missing_host_key(client, endpoint, new)
+            elif pins[new.get_name()] != new:
+                raise paramiko.BadHostKeyException(options["hostname"], new, pins[new.get_name()])
+
+        with tempfile.TemporaryDirectory() as root, patch.object(paramiko.SSHClient, "connect", handshake):
+            path = Path(root) / "known_hosts"
+            ssh = SSHConfig(host=host, port=2222, known_hosts_path=str(path))
+            settings = SimpleNamespace(config_file=str(Path(root) / "config.yaml"), ssh=SSHConfig(),
+                                       systems=[SimpleNamespace(id="main", ssh=ssh)])
+            hashed = paramiko.HostKeys.hash_host(name)
+            for entries in ([], [name.swapcase()], [hashed], [name, hashed, target]):
+                with self.subTest(count=len(entries)), patch.object(admin_routes, "reload_app_settings", return_value=settings):
+                    path.write_text("".join(f"{entry} {old.get_name()} {old.get_base64()}\n" for entry in entries))
+                    row, = json.loads(asyncio.run(check(request)).body)["results"]
+                    prior = old.fingerprint if entries else None
+                    self.assertEqual(row["previous_fingerprint"], prior)
+                    with self.assertRaises(paramiko.SSHException) as refused:
+                        SSHProbe(ssh)._client()
+                    self.assertEqual(isinstance(refused.exception, paramiko.BadHostKeyException), bool(entries))
+                    action = SSHHostKeyTrustRequest(**params, fingerprint=new.fingerprint,
+                                                    action="replace" if prior else "trust", previous_fingerprint=prior)
+                    self.assertEqual(asyncio.run(trust(action)).status_code, 200)
+                    self.assertEqual(len(path.read_text().splitlines()), 1)
+                    self.assertEqual(path.read_text().startswith("|1|"), hashed in entries)
+                    self.assertEqual(paramiko.HostKeys(str(path)).lookup(target)[new.get_name()], new)
+                    with SSHProbe(ssh)._client() as client:
+                        self.assertEqual(client.get_host_keys().lookup(target)[new.get_name()], new)
 
     def test_replaced_reload_app_settings_reaches_the_moved_endpoint(self) -> None:
         endpoint = self._endpoint("saved_tls_bundle_status")

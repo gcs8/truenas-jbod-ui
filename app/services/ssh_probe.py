@@ -300,6 +300,27 @@ def _pin_name(host: str, port: int) -> str:
     return host if port == 22 else f"[{host}]:{port}"
 
 
+def _pin_matches(alias: str, name: str, spelling: str) -> bool:
+    if not alias.startswith("|1|"):
+        return alias.lower() == name
+    # OpenSSH hashes the exact bytes, including brackets and port.
+    return any(paramiko.HostKeys.hash_host(candidate, alias) == alias for candidate in {name, spelling})
+
+
+def _load_endpoint_pins(pins: paramiko.HostKeys, name: str, spelling: str):
+    # Paramiko's lookup is case sensitive. Prefer an existing canonical pin;
+    # otherwise expose the old pin at that name in this connection only.
+    current = pins.lookup(name)
+    if current:
+        return current
+    for alias in pins.keys():
+        if _pin_matches(alias, name, spelling):
+            for algorithm, key in pins.lookup(alias).items():
+                pins.add(name, algorithm, key)
+            return pins.lookup(name)
+    return None
+
+
 class HostKeyReview(paramiko.SSHException):
     """A refused handshake, never a source of credentials or remote text."""
 
@@ -323,11 +344,10 @@ class _NoLoginClient(paramiko.SSHClient):
         raise paramiko.SSHException("Host key already trusted")
 
 
-def _updated_pins(text: str, review: HostKeyReview) -> str:
-    # Keep comments, unrelated keys and aliases on shared known_hosts lines.
-    # A replace is authorized for exactly one old pin, never a family of keys.
+def _updated_pins(text: str, review: HostKeyReview, spelling: str) -> str:
+    # Replace this endpoint only. Preserve comments, other aliases and ports.
     retained = []
-    matches = 0
+    found_previous = False
     hashed = any(line.lstrip().startswith("|1|") for line in text.splitlines())
     pin_name = paramiko.HostKeys.hash_host(review.name) if hashed else review.name
     for line in text.splitlines(keepends=True):
@@ -336,26 +356,17 @@ def _updated_pins(text: str, review: HostKeyReview) -> str:
             retained.append(line)
             continue
         aliases = fields[0].split(",")
-        keep = [alias for alias in aliases if alias != review.name and not (
-            alias.startswith("|1|") and paramiko.HostKeys.hash_host(review.name, alias) == alias
-        )]
+        keep = [alias for alias in aliases if not _pin_matches(alias, review.name, spelling)]
         if len(keep) == len(aliases):
             retained.append(line)
             continue
-        if (review.previous and len(fields) == 3 and fields[1] != review.previous.get_name()
-                and fields[1] != review.key.get_name()):
-            retained.append(line)  # Other host key algorithms were not reviewed.
-            continue
-        matches += 1
-        removed = next(alias for alias in aliases if alias not in keep)
-        if removed.startswith("|1|"):
-            pin_name = removed
-        if (not review.previous or len(fields) != 3 or fields[1] != review.previous.get_name()
-                or fields[2].split()[0] != review.previous.get_base64()):
+        if not review.previous or len(fields) != 3:
             raise ValueError("Pin changed")
+        if fields[1] == review.previous.get_name() and fields[2].split()[0] == review.previous.get_base64():
+            found_previous = True
         if keep:
             retained.append(line.replace(fields[0], ",".join(keep), 1))
-    if matches != int(review.previous is not None):
+    if review.previous and not found_previous:
         raise ValueError("Pin changed")
     prefix = "".join(retained)
     if prefix and not prefix.endswith("\n"):
@@ -665,8 +676,9 @@ def _redact_unparsed_command(command: str) -> str:
 class AutoPinHostKeyPolicy(paramiko.MissingHostKeyPolicy):
     """Trust on first use, then persist the observed host key."""
 
-    def __init__(self, known_hosts_path: str) -> None:
+    def __init__(self, known_hosts_path: str, spelling: str | None = None) -> None:
         self.known_hosts_path = known_hosts_path
+        self.spelling = spelling
 
     def missing_host_key(
         self,
@@ -683,13 +695,16 @@ class AutoPinHostKeyPolicy(paramiko.MissingHostKeyPolicy):
             # #737: a competing first use may have pinned this host since the
             # handshake started. Never replace or add beside that pin; the same
             # key needs no write, and any other key is a host key mismatch.
-            pinned = host_keys.lookup(hostname)
+            spelling = self.spelling or hostname
+            hostname = hostname.lower()
+            pinned = _load_endpoint_pins(host_keys, hostname, spelling)
             if pinned:
                 if pinned.get(key.get_name()) == key:
                     return
                 expected = pinned.get(key.get_name()) or next(iter(pinned.values()))
                 raise paramiko.BadHostKeyException(hostname, key, expected)
-            host_keys.add(hostname, key.get_name(), key)
+            hashed = any(alias.startswith("|1|") for alias in host_keys.keys())
+            host_keys.add(paramiko.HostKeys.hash_host(hostname) if hashed else hostname, key.get_name(), key)
             client.save_host_keys(self.known_hosts_path)
         logger.info(
             "Pinned new SSH host key for %s (%s) in %s",
@@ -1416,6 +1431,9 @@ class SSHProbe:
         name = _pin_name(host, self.config.port)
         if path.is_symlink() or (path.exists() and not path.is_file()):
             raise ValueError("Invalid trust file")
+        # Removing duplicate spellings requires a stable snapshot across the
+        # fresh handshake, not only while staging the atomic file replacement.
+        before = path.read_bytes() if path.exists() else b""
         try:
             with self._client(bootstrap=True, observe_only=True):
                 raise ValueError("Expected a host key refusal")
@@ -1427,8 +1445,7 @@ class SSHProbe:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 if path.is_symlink() or (path.exists() and not path.is_file()):
                     raise ValueError("Invalid trust file")
-                before = path.read_bytes() if path.exists() else b""
-                updated = _updated_pins(before.decode(), review)
+                updated = _updated_pins(before.decode(), review, self._configured_pin_name())
 
                 @contextmanager
                 def unchanged():
@@ -1440,6 +1457,12 @@ class SSHProbe:
                 pins = paramiko.HostKeys(str(path)).lookup(name)
                 if not pins or pins.get(review.key.get_name()) != review.key:
                     raise ValueError("Could not verify saved pin")
+
+    def _configured_pin_name(self) -> str:
+        # Only a spelling of the same endpoint may participate in hash matching.
+        raw = self.config.host.strip().split("://", 1)[-1].rstrip("/").strip("[]")
+        host = normalize_ssh_host(self.config.host)
+        return _pin_name(raw if raw.lower() == host else host or self.config.host, self.config.port)
 
     def _client(self, *, _cancel: _WorkerCancellation | None = None, bootstrap: bool = False,
                 observe_only: bool = False):
@@ -1457,20 +1480,14 @@ class SSHProbe:
             if self.config.known_hosts_path:
                 known_hosts_path = self._prepare_known_hosts_path(self.config.known_hosts_path)
                 client.load_host_keys(known_hosts_path)
-                client.set_missing_host_key_policy(AutoPinHostKeyPolicy(known_hosts_path))
+                client.set_missing_host_key_policy(AutoPinHostKeyPolicy(known_hosts_path, self._configured_pin_name()))
             else:
                 client.set_missing_host_key_policy(paramiko.RejectPolicy())
 
-        connect_host = self.config.host
-        normalized = normalize_ssh_host(connect_host)
-        if bootstrap or "://" in connect_host or connect_host.strip().startswith("["):
-            connect_host = normalized or connect_host
-        elif normalized and normalized != connect_host and self.config.known_hosts_path and Path(self.config.known_hosts_path).is_file():
-            # Keep existing case-sensitive runtime pins. New Admin pins use the
-            # canonical name and may be the only entry for a mixed-case target.
-            pins = client.get_host_keys()
-            if not pins.lookup(_pin_name(connect_host, self.config.port)) and pins.lookup(_pin_name(normalized, self.config.port)):
-                connect_host = normalized
+        connect_host = normalize_ssh_host(self.config.host) or self.config.host
+        if self.config.known_hosts_path and Path(self.config.known_hosts_path).is_file():
+            _load_endpoint_pins(client.get_host_keys(), _pin_name(connect_host, self.config.port),
+                                self._configured_pin_name())
 
         connect_kwargs = {
             "hostname": connect_host,

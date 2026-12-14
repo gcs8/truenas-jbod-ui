@@ -80,6 +80,9 @@ class SSHProbeTests(unittest.TestCase):
             def add(self, hostname: str, _key_type: str, _key) -> None:
                 self.hosts.add(hostname)
 
+            def keys(self):
+                return self.hosts
+
             def lookup(self, _hostname: str) -> None:
                 return None
 

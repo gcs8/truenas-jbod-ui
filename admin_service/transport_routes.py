@@ -60,14 +60,10 @@ def add_transport_routes(router: APIRouter, routes: ModuleType) -> None:
     @router.post("/api/admin/ssh-keys/trust-host")
     async def trust_ssh_host_key(payload: SSHHostKeyTrustRequest) -> JSONResponse:
         settings = routes.reload_app_settings()
-        service = routes.ServiceAccountBootstrapService(
-            settings.config_file,
-            known_hosts_path=routes.known_hosts_path_for_target(
-                settings, system_id=payload.system_id, target_host=routes.normalize_ssh_host(payload.target_host),
-            ),
-        )
+        host, path = routes.bootstrap_ssh_target(settings, payload.target_host, payload.system_id)
+        service = routes.ServiceAccountBootstrapService(settings.config_file, known_hosts_path=path)
         try:
-            await asyncio.to_thread(service.trust_host_key, payload.target_host, payload.port,
+            await asyncio.to_thread(service.trust_host_key, host, payload.port,
                                     payload.fingerprint, payload.previous_fingerprint)
         except Exception:
             # Transport and file errors can contain key material and private paths.
