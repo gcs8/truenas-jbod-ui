@@ -1676,7 +1676,7 @@ class SSHProbe:
             # behind; close before propagating so repeated failures can't
             # accumulate threads/FDs. A cancellation before the handshake can
             # also leave a socket not yet owned by Paramiko.
-            for resource in (sock, client):
+            for resource in (client, sock):
                 if resource is not None:
                     try:
                         resource.close()
