@@ -12,11 +12,12 @@ import sys
 import threading
 import time
 import traceback
+from collections import deque
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import TracebackType
 from weakref import WeakValueDictionary
@@ -276,6 +277,7 @@ class SSHLocalFailure:
     exception_type: str | None = None
     errno: int | None = None
     retry_after: datetime | None = None
+    during_command: bool = False
 
 
 def _raised_in(exc: BaseException, frames: frozenset[tuple[str, str]]) -> bool:
@@ -348,6 +350,8 @@ def _socket_error_reason(error_number: int | None) -> str:
 def classify_ssh_exception(exc: BaseException) -> SSHLocalFailure:
     """Map a local SSH exception to a fixed category by type, errno and origin frame."""
 
+    if isinstance(exc, _ConnectionDeferred):
+        return SSHLocalFailure("connection_budget", retry_after=exc.retry_after)
     type_name = type(exc).__name__
     error_number = exc.errno if isinstance(exc, OSError) and isinstance(exc.errno, int) else None
     expected_type = isinstance(exc, (OSError, EOFError, paramiko.SSHException))
@@ -452,6 +456,9 @@ def format_value_safe_frames(tb: TracebackType | None) -> str:
 def _log_local_failure(template: str, args: tuple[object, ...], failure: SSHLocalFailure, exc: BaseException) -> None:
     """Log a local SSH failure with value-safe facts, never the exception message."""
 
+    if isinstance(exc, _ConnectionDeferred):
+        logger.info("SSH connect deferred: reason=connection_budget retry_after=%s", exc.retry_after.isoformat())
+        return
     if failure.reason == SSH_INTERNAL_ERROR_REASON:
         logger.error(
             template.replace("{detail}", "reason=%s type=%s") + "\nStack (exception message omitted):\n%s",
@@ -731,8 +738,54 @@ class _CommandDeadline:
         self._timer.join()
 
 
+class _ConnectionDeferred(Exception):
+    def __init__(self, retry_seconds: float) -> None:
+        super().__init__("SSH connection budget exhausted; retry later.")
+        self.retry_after = datetime.now(timezone.utc) + timedelta(seconds=retry_seconds)
+
+
+class SSHConnectionBudget:
+    """One rolling history per inventory registry, including its replacement generations."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._starts: dict[str, deque[float]] = {}
+        # Only the inventory event loop touches the read locks and pauses.
+        # Never share a logged-in client or command results across systems.
+        self._reads: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+        self.optional_until: dict[str, datetime] = {}
+
+    @staticmethod
+    def host_key(host: str) -> str:
+        return (normalize_ssh_host(host) or host.strip().lower()).rstrip(".")
+
+    def read_lock(self, host: str) -> asyncio.Lock:
+        return self._reads.setdefault(self.host_key(host), asyncio.Lock())
+
+    def reserve(self, host: str, limit: int) -> None:
+        key = self.host_key(host)
+        with self._lock:
+            now = time.monotonic()
+            # Forget removed hosts, but never evict a still-charged attempt.
+            expired = [name for name, starts in self._starts.items() if starts[-1] <= now - 120]
+            for name in expired:
+                del self._starts[name]
+            starts = self._starts.setdefault(key, deque())
+            while starts and starts[0] <= now - 120:
+                starts.popleft()
+            if len(starts) >= limit:
+                # A reload may have lowered the limit below the current count.
+                raise _ConnectionDeferred(starts[-limit] + 120 - now)
+            starts.append(now)
+            used = len(starts)
+        logger.debug("SSH connect admitted: used=%d limit=%d window_seconds=120", used, limit)
+
+
 class SSHProbe:
-    def __init__(self, config: SSHConfig, *, idle_seconds: float = 0.0) -> None:
+    def __init__(
+        self, config: SSHConfig, *, idle_seconds: float = 0.0,
+        budget: SSHConnectionBudget | None = None, connect_limit: int = 4,
+    ) -> None:
         """``idle_seconds`` > 0 keeps one finished connection for the next call.
 
         Only one caller uses a connection at a time: a call that finds the spare
@@ -743,6 +796,8 @@ class SSHProbe:
         """
         self.config = config
         self.idle_seconds = idle_seconds
+        self.budget = budget
+        self.connect_limit = connect_limit
         self._idle: tuple[paramiko.SSHClient, threading.Timer] | None = None
         self._idle_lock = threading.Lock()
         self._opened_at: dict[int, float] = {}
@@ -1340,6 +1395,30 @@ class SSHProbe:
         with self._client(bootstrap=True) as client:
             yield functools.partial(self._run_single_command, client)
 
+    def _connect_socket(self, host: str, cancellation: _WorkerCancellation | None) -> socket.socket:
+        # Paramiko normally tries several resolved addresses inside one connect().
+        # Charge each actual TCP attempt, preserving its address order, fallback
+        # errnos and timeouts. Paramiko still checks the configured host name.
+        assert self.budget is not None
+        errors = {}
+        for family, kind, proto, _, address in socket.getaddrinfo(host, self.config.port, type=socket.SOCK_STREAM):
+            sock = socket.socket(family, kind, proto)
+            try:
+                sock.settimeout(self.config.timeout_seconds + 1)
+                if cancellation is not None:
+                    cancellation.check()
+                self.budget.reserve(host, self.connect_limit)
+                sock.connect(address)
+                return sock
+            except BaseException as exc:
+                sock.close()
+                if not isinstance(exc, OSError) or exc.errno not in (errno.ECONNREFUSED, errno.EHOSTUNREACH):
+                    raise
+                errors[address] = exc
+        if not errors:
+            raise socket.gaierror("SSH host has no stream address.")
+        raise paramiko.ssh_exception.NoValidConnectionsError(errors)
+
     def _client(self, *, _cancel: _WorkerCancellation | None = None, bootstrap: bool = False):
         client = _BootstrapClient() if bootstrap else paramiko.SSHClient()
         if _cancel is not None:
@@ -1379,12 +1458,18 @@ class SSHProbe:
             "transport_factory": _ProbeTransport,
         }
 
+        sock = None
         try:
             try:
                 # Host-key preparation can block after registration. Refuse a
                 # new connection phase if cancellation was observed meanwhile.
                 if _cancel is not None:
                     _cancel.check()
+                if self.budget is not None and not bootstrap:
+                    sock = self._connect_socket(connect_host, _cancel)
+                    connect_kwargs["sock"] = sock
+                    if _cancel is not None:
+                        _cancel.check()
                 client.connect(**connect_kwargs)
             except paramiko.BadAuthenticationType as exc:
                 if _cancel is not None:
@@ -1394,7 +1479,10 @@ class SSHProbe:
         except BaseException:
             # A failed connect can leave a live transport thread and socket
             # behind; close before propagating so repeated failures can't
-            # accumulate threads/FDs.
+            # accumulate threads/FDs. A cancellation before the handshake can
+            # also leave a socket not yet owned by Paramiko.
+            if sock is not None:
+                sock.close()
             client.close()
             if _cancel is not None:
                 _cancel.discard(client)
@@ -1542,7 +1630,7 @@ class SSHProbe:
             if raise_channel_refusal and isinstance(effective_error, paramiko.ChannelException):
                 raise
             error_message = str(effective_error) or effective_error.__class__.__name__
-            failure = classify_ssh_exception(effective_error)
+            failure = replace(classify_ssh_exception(effective_error), during_command=True)
             _log_local_failure(
                 "SSH command execution failed for %s@%s: {detail}",
                 (self.config.user, self.config.host),

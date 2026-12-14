@@ -31,6 +31,8 @@ app:
   startup_warm_cache_enabled: false
   # Also read SMART detail for every disk at startup (slower start, faster first page).
   startup_warm_smart_enabled: false
+  # New inventory SSH connections per host in a rolling two-minute window (1 to 120).
+  ssh_connect_limit_per_120s: 4
   # Upper bound on SMART reads running at the same time. Over SSH, reads that
   # overlap on one host share a single connection and run on up to 8 channels
   # of it, so raising this past 8 does not add SSH parallelism.

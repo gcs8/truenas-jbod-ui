@@ -152,6 +152,7 @@ class AppConfig(BaseModel):
     release_check_timeout_seconds: float = 5.0
     startup_warm_cache_enabled: bool = False
     startup_warm_smart_enabled: bool = False
+    ssh_connect_limit_per_120s: int = Field(default=4, ge=1, le=120)
     smart_batch_max_concurrency: int = 12
     smart_prefetch_delay_ms: int = 120
     smart_prefetch_strategy: Literal["auto", "single", "chunked"] = "auto"
@@ -788,6 +789,7 @@ ENV_OVERRIDES: dict[str, tuple[str, ...]] = {
     "RELEASE_CHECK_TIMEOUT_SECONDS": ("app", "release_check_timeout_seconds"),
     "APP_STARTUP_WARM_CACHE_ENABLED": ("app", "startup_warm_cache_enabled"),
     "APP_STARTUP_WARM_SMART_ENABLED": ("app", "startup_warm_smart_enabled"),
+    "APP_SSH_CONNECT_LIMIT_PER_120S": ("app", "ssh_connect_limit_per_120s"),
     "APP_SMART_BATCH_MAX_CONCURRENCY": ("app", "smart_batch_max_concurrency"),
     "APP_SMART_PREFETCH_DELAY_MS": ("app", "smart_prefetch_delay_ms"),
     "APP_SMART_PREFETCH_STRATEGY": ("app", "smart_prefetch_strategy"),

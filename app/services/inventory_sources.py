@@ -330,8 +330,8 @@ class InventorySourceCollectionMixin:
 
     What the methods read on the host instance or class and do not define here:
 
-    - collaborators: ``system``, ``truenas_client``, ``ssh_probe``, ``bmc_service``;
-    - methods: ``_collapse_quantastor_optional_ssh_backoff_warnings``,
+    - collaborators: ``system``, ``truenas_client``, ``ssh_probe``, ``_ssh_budget``, ``bmc_service``;
+    - methods: ``_collapse_quantastor_optional_ssh_backoff_warnings``, ``_record_optional_ssh_batch_failure``,
       ``_fetch_quantastor_cli_overlay``, ``_fetch_quantastor_ses_overlay``,
       ``_fetch_scale_ses_overlay``, ``_quantastor_reported_host_warnings``,
       ``_scale_expected_ses_missing_failure``, ``_should_probe_unifi_gpio_debug``,
@@ -590,6 +590,9 @@ class InventorySourceCollectionMixin:
                     ],
                     f"SSH collection error ({reason}).",
                 )
+            if reason == "connection_budget":
+                note = "SSH connection limit reached. Inventory will retry on the next refresh."
+                return [note], note
             if reason in SSH_LOGIN_FAILURE_REASONS:
                 return (
                     [
@@ -1490,6 +1493,12 @@ class InventorySourceCollectionMixin:
         skipped_sg_ses_reads = fixed_device_sg_ses_reads(self.system.truenas.platform, list(self.system.ssh.commands))
 
         async def load_ssh_payload() -> tuple[dict[str, str], bool, list[str], list[dict[str, Any]], SourceStatus]:
+            # Queue alongside optional plans to reuse the finished connection.
+            # Inventory does not consult the optional cooldown.
+            async with self._ssh_budget.read_lock(self.system.ssh.host):
+                return await run_inventory_plan()
+
+        async def run_inventory_plan() -> tuple[dict[str, str], bool, list[str], list[dict[str, Any]], SourceStatus]:
             # A collection that ended early (cancelled) leaves no plan behind.
             self._reset_smp_counter_plan()
             with perf_stage("inventory.ssh.run_commands"):
@@ -1515,6 +1524,7 @@ class InventorySourceCollectionMixin:
                     command_results = await self.ssh_probe.run_planned_commands(
                         self._ssh_inventory_enrichment_probe_commands
                     )
+                self._record_optional_ssh_batch_failure(command_results)
                 logger.info(
                     "Inventory SSH refresh completed for system=%s platform=%s profile=%s: commands=%s failures=%s duration=%.3fs",
                     self.system.id,

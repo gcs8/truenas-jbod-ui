@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import os
+import random
 import re
 import shlex
 import ssl
@@ -237,6 +238,7 @@ from app.services.ssh_probe import (
     SSH_RESULT_MISSING_MESSAGE,
     SSH_INTERNAL_ERROR_REASON,
     SSHCommandResult,
+    SSHConnectionBudget,
     SSHLocalFailure,
     SSHProbe,
     SSHSession,
@@ -531,7 +533,7 @@ SMART_SUMMARY_VALUE_FIELDS = tuple(
     if field_name not in {"available", "message", "unavailable_since", "unavailable_reason",
                           SMART_SUMMARY_UNREAD_FIELD, *SMART_SUMMARY_READ_METADATA_FIELDS}
 )
-OPTIONAL_SSH_BATCH_FAILURE_BACKOFF_SECONDS = 30
+OPTIONAL_SSH_BATCH_FAILURE_BACKOFF_SECONDS = 300
 # Loop turns a per-host SSH round waits before choosing its plans.
 SSH_PLAN_GATHER_TURNS = 3
 PARSED_SSH_BUNDLE_CACHE_MAX_ENTRIES = 64
@@ -1920,6 +1922,7 @@ class InventoryService(
         self._smart_disk_identities: dict[tuple, tuple[tuple[str, str], int]] = {}
         self._smart_cache_global_generation = 0
         self._smart_cache_enclosure_generations: dict[str, int] = {}
+        self._smart_batch_tasks: dict[tuple, asyncio.Task[list[SmartBatchItem]]] = {}
         self._smart_load_tasks: dict[SmartCacheKey, asyncio.Task[SmartSummaryView]] = {}
         self._smart_load_batches: dict[asyncio.Task[SmartSummaryView], SmartDetailBatch] = {}
         # Loaders that may answer from the persisted row instead of reading the
@@ -1976,6 +1979,8 @@ class InventoryService(
         self._snapshot_topology_generation = 0
         self._source_bundle_lock = asyncio.Lock()
         self._ssh_session_locks: dict[str, asyncio.Lock] = {}
+        budget = getattr(ssh_probe, "budget", None)
+        self._ssh_budget = budget if isinstance(budget, SSHConnectionBudget) else SSHConnectionBudget()
         # Locate-light SSH admission, per host, apart from the inventory locks.
         self._led_ssh_semaphores: dict[str, asyncio.Semaphore] = {}
         # In-flight Supermicro BMC drive-locate tasks, keyed by (controller_id, physical_index).
@@ -1991,7 +1996,7 @@ class InventoryService(
         # Injected so tests can drive the full-sync poll loop with a fake clock.
         self._disk_inventory_sync_clock = time.monotonic
         self._disk_inventory_sync_sleep = asyncio.sleep
-        self._optional_ssh_backoff_until: dict[str, datetime] = {}
+        self._optional_ssh_backoff_until = self._ssh_budget.optional_until
         # ESXi 7 runs the StorCLI binary, ESXi 8 only `esxcli storcli`. True once
         # this host answered StorCLI reads only in the form the saved commands lack.
         self._esxi_storcli_swapped = False
@@ -2081,7 +2086,8 @@ class InventoryService(
         }
         self._scale_preferred_ses_host = previous._scale_preferred_ses_host
         self._quantastor_preferred_ses_host = previous._quantastor_preferred_ses_host
-        self._optional_ssh_backoff_until = dict(previous._optional_ssh_backoff_until)
+        if self._ssh_budget is not previous._ssh_budget:
+            self._optional_ssh_backoff_until.update(previous._optional_ssh_backoff_until)
         if not keep_snapshots:
             return
         systems = [
@@ -7807,14 +7813,30 @@ class InventoryService(
                         result.summary = self._replaced_disk_smart_summary()
                 return [result for result in results if isinstance(result, SmartBatchItem)]
 
-            task = asyncio.create_task(complete_batch())
-            task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
-            results = await _await_retained(task)
-            # The public caller may resume after the retained batch completed
-            # and a replacement snapshot was observed in the intervening turn.
-            return [SmartBatchItem(slot=item.slot, summary=(item.summary if self._smart_request_is_current(
-                identities[item.slot], generations[item.slot],
-            ) else self._replaced_disk_smart_summary())) for item in results]
+            # Share the complete read and save, even when two views list the
+            # same bays in opposite orders. Never join across disk generations
+            # or let a fresh request take a persisted answer.
+            key = (allow_stale_cache, bypass_negative_cache, effective_concurrency,
+                   frozenset((identities[i], generations[i]) for i in ordered_slots))
+            task = self._smart_batch_tasks.get(key) if self.system.ssh.enabled else None
+            if task is None or task.done():
+                def finished(done):
+                    if self._smart_batch_tasks.get(key) is done:
+                        self._smart_batch_tasks.pop(key)
+                    if not done.cancelled():
+                        done.exception()
+
+                task = asyncio.create_task(complete_batch())
+                if self.system.ssh.enabled:
+                    self._smart_batch_tasks[key] = task
+                task.add_done_callback(finished)
+            else:
+                logger.debug("SMART batch joined: slots=%d", len(ordered_slots))
+            summaries = {item.slot: item.summary for item in await _await_retained(task)}
+            # Recheck after resuming in case a replacement snapshot won the race.
+            return [SmartBatchItem(slot=i, summary=(summaries[i] if self._smart_request_is_current(
+                identities[i], generations[i],
+            ) else self._replaced_disk_smart_summary())) for i in ordered_slots]
 
     async def _fetch_smart_summary_over_ssh(
         self,
@@ -16895,13 +16917,7 @@ class InventoryService(
                 return await session.run_command_owned(command, timeout_seconds=timeout_seconds)
         if isinstance(ssh_probe, SSHProbe):
             async with self._ssh_session_lock_for_host(host):
-                target_host = normalize_text(host)
-                if not target_host or target_host == normalize_text(self.system.ssh.host):
-                    if timeout_seconds is None:
-                        return await ssh_probe.run_command(command)
-                    return await ssh_probe.run_command(command, timeout_seconds=timeout_seconds)
-
-                probe = self._ssh_probe_for_host(target_host)
+                probe = self._ssh_probe_for_host(normalize_text(host))
                 if timeout_seconds is None:
                     return await probe.run_command(command)
                 return await probe.run_command(command, timeout_seconds=timeout_seconds)
@@ -16970,7 +16986,7 @@ class InventoryService(
         ]
 
     def _optional_ssh_backoff_key(self, host: str | None = None) -> str:
-        return normalize_text(host) or normalize_text(self.system.ssh.host) or UNSCOPED_KEY
+        return self._ssh_budget.host_key(normalize_text(host) or normalize_text(self.system.ssh.host) or UNSCOPED_KEY)
 
     def _ssh_probe_for_host(self, target_host: str | None) -> SSHProbe:
         """The system's probe for its own host; one kept probe for each other host."""
@@ -16981,6 +16997,8 @@ class InventoryService(
             probe = self._ssh_host_probes[target_host] = SSHProbe(
                 self.system.ssh.model_copy(update={"host": target_host}),
                 idle_seconds=getattr(self.ssh_probe, "idle_seconds", 0.0),
+                budget=getattr(self.ssh_probe, "budget", None),
+                connect_limit=self.settings.app.ssh_connect_limit_per_120s,
             )
         return probe
 
@@ -17001,6 +17019,10 @@ class InventoryService(
         backoff_until = self._optional_ssh_backoff_until.get(key)
         if backoff_until is None or utcnow() >= backoff_until:
             return None
+        return self._paused_ssh_results(commands, backoff_until)
+
+    @staticmethod
+    def _paused_ssh_results(commands: Iterable[str], backoff_until: datetime) -> list[SSHCommandResult]:
         message = (
             "Skipping optional SSH command batch after a recent connection startup failure; "
             f"retry after {backoff_until.isoformat()}."
@@ -17015,14 +17037,12 @@ class InventoryService(
         if not self._is_ssh_connection_startup_failure(results):
             return
         key = self._optional_ssh_backoff_key(host)
-        self._optional_ssh_backoff_until[key] = utcnow() + timedelta(
-            seconds=OPTIONAL_SSH_BATCH_FAILURE_BACKOFF_SECONDS
-        )
-        logger.warning(
-            "Optional SSH command batches for %s are paused for %ss after a connection startup failure.",
-            key,
-            OPTIONAL_SSH_BATCH_FAILURE_BACKOFF_SECONDS,
-        )
+        seconds = OPTIONAL_SSH_BATCH_FAILURE_BACKOFF_SECONDS + random.randint(0, 30)
+        now = utcnow()
+        for old in [k for k, until in self._optional_ssh_backoff_until.items() if until <= now]:
+            del self._optional_ssh_backoff_until[old]
+        self._optional_ssh_backoff_until[key] = now + timedelta(seconds=seconds)
+        logger.warning("Optional SSH command batches paused: reason=connection_startup retry_seconds=%d", seconds)
 
     @staticmethod
     def _collapse_quantastor_optional_ssh_backoff_warnings(warnings: Iterable[str]) -> list[str]:
@@ -17079,7 +17099,7 @@ class InventoryService(
         exit_codes = {result.exit_code for result in result_list}
         exit_code = next(iter(exit_codes)) if len(exit_codes) == 1 else None
         retry_at: str | None = None
-        if reason == "retry_backoff":
+        if reason in {"retry_backoff", "connection_budget"}:
             retry_times = {failure.retry_after for failure in failures}
             retry_after = next(iter(retry_times)) if len(retry_times) == 1 else None
             if isinstance(retry_after, datetime):
@@ -17088,11 +17108,12 @@ class InventoryService(
 
     @staticmethod
     def _is_ssh_connection_startup_failure(results: list[SSHCommandResult]) -> bool:
-        if not results:
+        if len(results) == 0:
             return False
         return all(
             not result.ok
             and isinstance(local_failure := getattr(result, "local_failure", None), SSHLocalFailure)
+            and not local_failure.during_command
             and local_failure.reason in SSH_CONNECTION_STARTUP_FAILURE_REASONS
             for result in results
         )
@@ -17115,9 +17136,7 @@ class InventoryService(
             return backoff_results
 
         if isinstance(self.ssh_probe, SSHProbe):
-            results = await self._queue_ssh_plan(planner, initial_list, host)
-            self._record_optional_ssh_batch_failure(results, host)
-            return results
+            return await self._queue_ssh_plan(planner, initial_list, host)
 
         results: list[SSHCommandResult] = []
         seen_commands: set[str] = set()
@@ -17142,12 +17161,9 @@ class InventoryService(
     ) -> list[SSHCommandResult]:
         """Run one command plan on the host's next shared SSH connection.
 
-        A SMART grid asks for one plan per bay. Plans that arrive while the
-        host's connection is busy wait for the next round, and each round opens
-        one connection (one handshake and host-key check) and runs its plans on
-        parallel channels. The per-host lock is held for each round, as it was
-        for a single plan, and released between rounds, so other SSH work on the
-        host waits at most one round.
+        A SMART grid asks for one plan per bay. Each round runs the queued plans
+        on parallel channels of one connection, reusing an idle one if possible.
+        Release both locks between rounds so inventory and operator calls get a turn.
         """
         key = self._optional_ssh_backoff_key(host)
         future: asyncio.Future[list[SSHCommandResult]] = asyncio.get_running_loop().create_future()
@@ -17170,14 +17186,16 @@ class InventoryService(
                     await asyncio.sleep(0)
                 if not queue:
                     break
-                # Each round takes the host lock on its own, so SSH work already
-                # waiting on this host (an LED action, a disk-sync poll) runs
-                # between rounds instead of after the whole grid.
-                async with self._ssh_session_lock_for_host(host):
+                # Do not hold the operator lock while waiting for inventory.
+                async with self._ssh_budget.read_lock(key), self._ssh_session_lock_for_host(host):
                     batch = list(queue)
                     queue.clear()
                     try:
-                        if len(batch) == 1:
+                        # A prior round or the refresh may have failed while we waited.
+                        until = self._optional_ssh_backoff_until.get(key)
+                        if until is not None and utcnow() < until:
+                            outcomes = [self._paused_ssh_results(commands, until) for _, commands, _ in batch]
+                        elif len(batch) == 1:
                             planner, commands, _future = batch[0]
                             outcomes = [await probe.run_planned_commands(planner, initial_commands=commands)]
                         else:
@@ -17185,6 +17203,7 @@ class InventoryService(
                                 [(planner, commands) for planner, commands, _future in batch],
                                 max_parallel_channels=min(len(batch), MAX_PARALLEL_CHANNELS_PER_CONNECTION),
                             )
+                        self._record_optional_ssh_batch_failure([r for group in outcomes for r in group], host)
                     except asyncio.CancelledError:
                         for _planner, _commands, future in batch:
                             future.cancel()
@@ -17241,20 +17260,17 @@ class InventoryService(
             return backoff_results
 
         if isinstance(self.ssh_probe, SSHProbe):
-            async with self._ssh_session_lock_for_host(host):
-                target_host = normalize_text(host)
-                if not target_host or target_host == normalize_text(self.system.ssh.host):
-                    if stdin_data is None:
-                        results = await self.ssh_probe.run_commands(command_list)
-                    else:
-                        results = await self.ssh_probe.run_commands(command_list, stdin_data=stdin_data)
+            probe = self._ssh_probe_for_host(normalize_text(host))
+            key = self._optional_ssh_backoff_key(host)
+            async with self._ssh_budget.read_lock(key), self._ssh_session_lock_for_host(host):
+                backoff_results = self._optional_ssh_backoff_failure_results(command_list, host)
+                if backoff_results is not None:
+                    return backoff_results
+                if stdin_data is None:
+                    results = await probe.run_commands(command_list)
                 else:
-                    probe = self._ssh_probe_for_host(target_host)
-                    if stdin_data is None:
-                        results = await probe.run_commands(command_list)
-                    else:
-                        results = await probe.run_commands(command_list, stdin_data=stdin_data)
-            self._record_optional_ssh_batch_failure(results, host)
+                    results = await probe.run_commands(command_list, stdin_data=stdin_data)
+                self._record_optional_ssh_batch_failure(results, host)
             if results:
                 return results
 

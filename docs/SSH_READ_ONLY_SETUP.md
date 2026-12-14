@@ -206,6 +206,37 @@ What we want:
 - each command returns output without prompting
 - no command requires sudo
 
+## SSH connection limits and IPS alerts
+
+Inventory and on-demand SMART reads take turns on the same host connection.
+Concurrent requests for the same bays and freshness share one batch, including
+its cache write. The app keeps a clean connection idle for up to 90 seconds
+and retires it after five minutes. It never shares a login across systems or
+settings generations.
+
+The main UI allows **four new TCP connection attempts per host in any rolling
+120 seconds**. Set `app.ssh_connect_limit_per_120s` in `config.yaml` (1 to 120)
+or `APP_SSH_CONNECT_LIMIT_PER_120S` in the app environment. This counts failed
+attempts, alternate addresses and separate operator sessions, not SSH channels.
+The log entry `reason=connection_budget` gives the next retry time. Existing
+connections can still serve reads. Work needing a new connection returns a
+local failure rather than holding a web request open. Refresh again later. The
+app does not replay operator actions.
+
+After a connection timeout, reset or banner failure, optional batches pause for
+300 seconds plus up to 30 seconds of jitter. Look for `retry_seconds` in the
+warning. Scheduled inventory still tries on its usual cadence, subject to the
+same connection limit. A settings reload keeps the budget. A restart resets it.
+
+Suricata and UniFi IPS can report legitimate monitoring as **ET SCAN Potential
+SSH Scan** (SID 2001219). Check the alert's source address, especially behind
+NAT. The app counts attempts per configured host and UI process. An IPS can
+count retransmissions and traffic across multiple hosts, aliases or replicas
+sharing one source address. If alerts persist, review the source and the
+signature with your network administrator. A signature-specific exception for
+a dedicated app source also reduces coverage for anything sharing that address.
+Keep other IPS protections enabled.
+
 ## If a Command Fails
 
 Do not jump straight to `root`.

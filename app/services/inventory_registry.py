@@ -10,7 +10,7 @@ from app.services.profile_registry import ProfileRegistry
 from app.services.proxmox_api import ProxmoxClient
 from app.services.quantastor_api import QuantastorRESTClient
 from app.services.sas_fabric_alias_store import SasFabricAliasStore
-from app.services.ssh_probe import SSHProbe
+from app.services.ssh_probe import SSHConnectionBudget, SSHProbe
 from app.services.slot_detail_store import SlotDetailStore
 from app.services.supermicro_bmc import SupermicroBMCService
 from app.services.truenas_ws import TrueNASWebsocketClient
@@ -51,6 +51,7 @@ class InventoryRegistry:
         """
         self.settings = settings
         self.ssh_idle_seconds = ssh_idle_seconds
+        self._ssh_budget = previous._ssh_budget if previous is not None else SSHConnectionBudget()
         reuse_stores = previous is not None and previous.settings.paths == settings.paths
         if reuse_stores:
             assert previous is not None
@@ -119,7 +120,10 @@ class InventoryRegistry:
                 settings=self.settings,
                 system=system,
                 truenas_client=api_client,
-                ssh_probe=SSHProbe(system.ssh, idle_seconds=self.ssh_idle_seconds),
+                ssh_probe=SSHProbe(
+                    system.ssh, idle_seconds=self.ssh_idle_seconds, budget=self._ssh_budget,
+                    connect_limit=self.settings.app.ssh_connect_limit_per_120s,
+                ),
                 bmc_service=SupermicroBMCService(system.bmc) if system.bmc.enabled else None,
                 mapping_store=self.mapping_store,
                 profile_registry=self.profile_registry,
