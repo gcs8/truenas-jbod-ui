@@ -1,10 +1,28 @@
 #!/usr/bin/python3
 """Minimal, fixed-account middleware for the disposable robot container."""
 import json
+import os
 import pwd
 import subprocess
 import sys
 from pathlib import Path
+
+
+def save_user(user):
+    # The fixture runs one middleware call per process. Only the state file
+    # needs root; write inside the service home as the fixture user.
+    account = pwd.getpwnam("jbodmap")
+    assert account.pw_dir == user["home"]
+    assert isinstance(user["sshpubkey"], str) and user["sshpubkey"].strip()
+    state.write_text(json.dumps(user))
+    os.setgroups([])
+    os.setgid(account.pw_gid)
+    os.setuid(account.pw_uid)
+    os.umask(0o077)
+    ssh = Path(account.pw_dir) / ".ssh"
+    ssh.mkdir(exist_ok=True)
+    (ssh / "authorized_keys").write_text(user["sshpubkey"].rstrip("\n") + "\n")
+    return user["id"]
 
 
 state = Path("/run/robot-user.json")
@@ -12,7 +30,7 @@ scale = Path("/run/robot-platform").read_text().strip() == "scale"
 user = {
     "id": 42, "username": "jbodmap", "uid": 2001, "local": True, "builtin": False,
     "immutable": False, "home": pwd.getpwnam("jbodmap").pw_dir, "group": {"id": 42}, "groups": [],
-    "sudo_commands": [], "sudo_commands_nopasswd": [],
+    "sudo_commands": [], "sudo_commands_nopasswd": [], "sshpubkey": None,
 } if scale else None
 if state.exists():
     user = json.loads(state.read_text())
@@ -37,20 +55,18 @@ elif method == "user.create":
     assert data["uid"] == 2001 and data["password_disabled"] is True and data["sshpubkey"]
     Path(data["home"]).parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(["useradd", "-u", "2001", "-m", "-d", data["home"], "-s", "/bin/sh", "jbodmap"], check=True)
-    user = {"id": 42, "username": data["username"], "home": data["home"]}
-    state.write_text(json.dumps(user))
-    result = user["id"]
+    result = save_user({"id": 42, "username": data["username"], "home": data["home"], "sshpubkey": data["sshpubkey"]})
 elif method == "user.update":
     assert user and args[0] == str(user["id"])
     policy = json.loads(args[1])
+    user["sshpubkey"] = policy.pop("sshpubkey")
     if scale:
-        assert set(policy) == {"sudo_commands_nopasswd"}
-    else:
+        assert not policy or set(policy) == {"sudo_commands_nopasswd"}
+    elif policy:
         assert set(policy) == {"sudo", "sudo_nopasswd", "sudo_commands"}
         assert policy["sudo"] is True and policy["sudo_nopasswd"] is True
     user.update(policy)
-    state.write_text(json.dumps(user))
-    result = user["id"]
+    result = save_user(user)
 elif method == "core.get_jobs":
     result = []
 else:

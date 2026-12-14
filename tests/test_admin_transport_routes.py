@@ -174,7 +174,8 @@ class AdminTransportRouteReplacementTests(unittest.TestCase):
             elif pins[new.get_name()] != new:
                 raise paramiko.BadHostKeyException(options["hostname"], new, pins[new.get_name()])
 
-        with tempfile.TemporaryDirectory() as root, patch.object(paramiko.SSHClient, "connect", handshake):
+        with (tempfile.TemporaryDirectory() as root, patch.object(paramiko.SSHClient, "connect", handshake),
+              patch.object(SSHProbe, "_connect_socket")):
             path = Path(root) / "known_hosts"
             ssh = SSHConfig(host=host, port=2222, known_hosts_path=str(path))
             settings = SimpleNamespace(config_file=str(Path(root) / "config.yaml"), ssh=SSHConfig(),

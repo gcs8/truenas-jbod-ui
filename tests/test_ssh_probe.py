@@ -65,7 +65,9 @@ class SSHProbeTests(unittest.TestCase):
             pins.add(endpoint, old.get_name(), old)
             pins.save(str(path))
             probe = SSHProbe(SSHConfig(host=host, port=port, known_hosts_path=str(path)))
-            probe.trust_host_key(new.fingerprint, old.fingerprint)
+            with patch.object(probe, "_connect_socket", wraps=probe._connect_socket) as dial:
+                probe.trust_host_key(new.fingerprint, old.fingerprint)
+            dial.assert_called_once_with(host, None)
             saved = paramiko.HostKeys(str(path))
             self.assertEqual(saved.lookup(host)[old.get_name()], old)
             self.assertEqual(saved.lookup(endpoint)[new.get_name()], new)
