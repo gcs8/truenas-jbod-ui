@@ -271,7 +271,7 @@ class FixtureBrowserLegJobTests(unittest.TestCase):
             if str(step.get("uses", "")).startswith("actions/upload-artifact@")
         ]
 
-        self.assertEqual(len(uploads), 2)
+        self.assertEqual(len(uploads), 3)
         by_name = {step["name"]: step for step in uploads}
         diagnostics = by_name["Upload browser report on failure"]
         self.assertEqual(diagnostics["if"], "failure()")
@@ -281,6 +281,10 @@ class FixtureBrowserLegJobTests(unittest.TestCase):
         self.assertEqual(screenshots["if"], "matrix.leg == '3' && success()")
         self.assertEqual(screenshots["with"]["path"], "${{ runner.temp }}/setup-captures/*.png")
         self.assertEqual(screenshots["with"]["if-no-files-found"], "error")
+        robot = by_name["Save synthetic Admin robot screenshots"]
+        self.assertEqual(robot["if"], "matrix.leg == '2' && success()")
+        self.assertEqual(robot["with"]["path"], "${{ runner.temp }}/robot-captures/*.png")
+        self.assertEqual(robot["with"]["if-no-files-found"], "error")
         for upload in uploads:
             self.assertLessEqual(int(upload["with"]["retention-days"]), 7)
         allowed = ("actions/checkout@", "actions/setup-python@", "actions/setup-node@", "actions/upload-artifact@")

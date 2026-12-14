@@ -84,6 +84,13 @@ def writable_volume_targets(service: dict[str, Any]) -> set[str]:
     return targets
 
 
+def copy_input(dockerfile: str, source: str) -> str:
+    # Only this build uses its own directory (scripts/run_admin_robot.py).
+    if dockerfile == "qa/fake-appliance/Dockerfile":
+        return str(PurePosixPath(dockerfile).parent / source)
+    return source.rstrip("/")
+
+
 def docker_context_excludes(relative_path: str, rules: str) -> bool:
     """Evaluate the bounded Docker pattern subset used here, not gitignore.
 
@@ -183,6 +190,13 @@ class DockerContextContractTests(unittest.TestCase):
             "requirements.txt", "requirements.lock",
         })
 
+    def test_fixture_copy_is_local_to_its_own_context_and_excluded_from_production(self) -> None:
+        fixture = "qa/fake-appliance/Dockerfile"
+        path = "qa/fake-appliance/appliance.sh"
+        self.assertEqual(copy_input(fixture, "appliance.sh"), path)
+        self.assertEqual(copy_input("Dockerfile", "appliance.sh"), "appliance.sh")
+        self.assertTrue(docker_context_excludes(path, self.rules))
+
     def test_every_dockerfile_copy_source_and_tracked_descendant_is_included(self) -> None:
         # Git lists names only. Never open runtime config, keys, or generated demos.
         tracked = subprocess.check_output(
@@ -207,14 +221,19 @@ class DockerContextContractTests(unittest.TestCase):
                 self.assertEqual(len(words), 3, (name, line))
                 source = words[1]
                 self.assertNotRegex(source, r"[\[\]{}*$?]|^[-/]|\.\.")
-                sources.append(source.rstrip("/"))
+                sources.append((name, copy_input(name, source)))
         self.assertTrue(sources)
-        for source in sources:
+        for dockerfile, source in sources:
             children = [name for name in tracked if name == source or name.startswith(source + "/")]
             self.assertTrue(children, f"COPY source missing: {source}")
             for name in (source, *children):
                 with self.subTest(source=source, path=name):
-                    self.assertFalse(docker_context_excludes(name, self.rules), f"COPY input excluded: {name}")
+                    if dockerfile == "qa/fake-appliance/Dockerfile":
+                        # No nested .dockerignore is permitted above. The root
+                        # ignore rules must keep fixture files OUT of production.
+                        self.assertTrue(docker_context_excludes(name, self.rules), name)
+                    else:
+                        self.assertFalse(docker_context_excludes(name, self.rules), f"COPY input excluded: {name}")
         for name in ("Dockerfile", ".dockerignore", "app/static/future.png",
                      "app/templates/future.html", "history_service/static/future.js",
                      "admin_service/static/future.css"):

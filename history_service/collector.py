@@ -302,6 +302,7 @@ class HistoryCollector:
         self.settings = settings
         self.store = store
         self._paused_in_memory_at: datetime | None = None
+        self._readiness_busy_since: float | None = None
         self._task: asyncio.Task[None] | None = None
         self._stopping = asyncio.Event()
         # Native SQLite progress runs in the retained index worker thread.
@@ -975,7 +976,16 @@ class HistoryCollector:
             return INDEX_BUILD_DEGRADED_REASON
         return self._scope_collection_degraded_reason or self._smart_metric_degraded_reason
 
-    def status(self) -> dict[str, Any]:
+    def readiness_busy_expired(self, *, busy: bool, now: float) -> bool:
+        """Called on the event loop only, once per completed probe read."""
+        if not busy:
+            self._readiness_busy_since = None
+            return False
+        if self._readiness_busy_since is None:
+            self._readiness_busy_since = now
+        return now - self._readiness_busy_since >= self.settings.readiness_busy_grace_seconds
+
+    def status(self, *, probe: bool = False) -> dict[str, Any]:
         collection_started_at = self.current_collection_started_at
         collector_running = bool(self._task and not self._task.done())
         return {
@@ -1042,7 +1052,7 @@ class HistoryCollector:
             # Quarantine recovery is durable state, not collector state: a fresh
             # database created by recovery has to keep saying so after a restart
             # instead of looking like a first installation (#417).
-            **self._quarantine_recovery_status(),
+            **self._quarantine_recovery_status(probe=probe),
             **self._collection_pause_status(),
         }
 
@@ -1089,7 +1099,7 @@ class HistoryCollector:
             type(exc).__name__,
         )
 
-    def _quarantine_recovery_status(self) -> dict[str, Any]:
+    def _quarantine_recovery_status(self, *, probe: bool) -> dict[str, Any]:
         """Durable recovery fields from the store, tolerant of a store stub.
 
         A store that does not implement the marker at all - a unit-test double,
@@ -1098,7 +1108,9 @@ class HistoryCollector:
         """
 
         reader = getattr(self.store, "quarantine_recovery_status", None)
-        status = reader() if callable(reader) else None
+        status = None
+        if callable(reader):
+            status = reader(probe=True) if probe else reader()
         if isinstance(status, Mapping):
             return dict(status)
         return {"history_recovery_required": False, "history_quarantined_at": None}

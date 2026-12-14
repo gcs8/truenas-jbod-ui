@@ -218,6 +218,14 @@
     },
     "reason": "Generated synthetic demo. Three image-data substrings match the compact-host detector, and six inlined JavaScript host-tier display labels match the YAML host detector. The dedicated artifact checker also applies."
   },
+  "qa/fake-appliance/midclt.py": {
+    "findings": {
+      "private_posix_host_path": {
+        "sha256:a0d82ceddab03088448446083144dc5d20af159bf301ab233aaced5e4053b045": 1
+      }
+    },
+    "reason": "The isolated CORE shim requires exactly the documented synthetic pool home. CORE rejects homes outside a mounted pool; this container has no host mounts."
+  },
   "qa/fixtures/admin-cleanroom-config.yaml": {
     "findings": {
       "internal_hostname": {

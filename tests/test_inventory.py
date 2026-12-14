@@ -9845,7 +9845,7 @@ class InventoryServiceSmartSummaryTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("active on Node B", slot0.topology_label or "")
             self.assertEqual(slot0.mapping_source, "api-slot")
             self.assertFalse(slot0.led_supported)
-            self.assertIn("the appliance rejected the identify command", slot0.led_reason or "")
+            self.assertIn("SSH is disabled", slot0.led_reason or "")
             slot12 = next(slot for slot in snapshot.slots if slot.slot == 12)
             self.assertEqual(slot12.device_name, "sdm")
             self.assertEqual(slot12.pool_name, "archive")

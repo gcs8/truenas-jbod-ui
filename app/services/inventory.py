@@ -22,6 +22,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar, copy_context
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
+from itertools import chain
 from typing import Any, Generic, Iterable, Literal, NoReturn, TypeVar
 from urllib.parse import urlsplit
 from urllib.request import Request as UrllibRequest
@@ -10278,6 +10279,7 @@ class InventoryService(
             return ses_data.ses_slot_candidates
 
         selected_enclosure_aliases: set[str] = set()
+        logical_ids: set[str] = set()
         for row in self._quantastor_hw_enclosure_rows(raw_data):
             owner_id = normalize_text(
                 str(row.get("storageSystemId")) if row.get("storageSystemId") is not None else None
@@ -10287,6 +10289,12 @@ class InventoryService(
             row_id = self._quantastor_hw_enclosure_id(row)
             if selected_enclosure_id and row_id != selected_enclosure_id:
                 continue
+            # The SES primary logical identifier need not be the port SAS address.
+            for key in ("logicalId", "logical_id"):
+                value = (normalize_value_text(row.get(key)) or "").lower()
+                logical_id = normalize_hex_identifier(value.replace(":", "").replace("-", ""))
+                if logical_id and logical_id != "0":
+                    logical_ids.add(logical_id)
             for key in ("id", "enclosureId", "enclosure_id", "sasAddress", "sas_address", "wwn", "wwid"):
                 value = normalize_value_text(row.get(key))
                 if not value:
@@ -10303,19 +10311,29 @@ class InventoryService(
             normalized_hex = normalize_hex_identifier(enclosure_id)
             if normalized_hex:
                 aliases.add(normalized_hex)
-            if aliases & selected_enclosure_aliases:
+            # Count each shelf once. Disagreeing aliases must never pick a winner.
+            if normalized_hex in logical_ids or aliases & selected_enclosure_aliases:
                 selected_enclosures.append(enclosure)
 
         if not selected_enclosures and selected_enclosure_id is None:
-            profile_matches = [
-                enclosure
-                for enclosure in ses_data.ses_enclosures
-                if enclosure.profile_id == selected_profile_id
-            ]
-            if len(profile_matches) == 1:
-                selected_enclosures = profile_matches
-            elif len(ses_data.ses_enclosures) == 1:
-                selected_enclosures = list(ses_data.ses_enclosures)
+            # On HA grids the last reachable shelf may belong to the peer.
+            # Scope weaker profile/single-shelf guesses to the reporting host.
+            eligible = ses_data.ses_enclosures
+            if self._quantastor_has_several_nodes(raw_data):
+                if logical_ids:
+                    return {}
+                host = self._configured_quantastor_host_for_system(selected_system_id, raw_data=raw_data)
+                # A merged shelf retains only its first host at enclosure level.
+                eligible = [
+                    e for e in eligible
+                    if self._quantastor_hosts_match(e.ssh_host, host) or any(
+                        self._quantastor_hosts_match(target.get("ssh_host"), host)
+                        for slot in chain(e.slots.values(), e.unmapped_slots)
+                        for target in slot.control_targets if isinstance(target, dict)
+                    )
+                ]
+            profile_matches = [e for e in eligible if e.profile_id == selected_profile_id]
+            selected_enclosures = profile_matches if len(profile_matches) == 1 else eligible
 
         if len(selected_enclosures) != 1:
             return {}
@@ -16180,8 +16198,8 @@ class InventoryService(
             led_supported = False
             led_backend = None
             led_reason = (
-                "Bay lights cannot be controlled on this QuantaStor cluster: the appliance rejected the "
-                "identify command and no SES enclosure was reachable over SSH."
+                "Bay lights are unavailable: no SES enclosure target was matched for this bay."
+                if self.system.ssh.enabled else "Bay lights are unavailable: SSH is disabled."
             )
         elif self.system.truenas.platform == "esxi":
             led_supported = False
