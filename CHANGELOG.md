@@ -55,6 +55,10 @@ Format (see CONTRIBUTING.md, "Changelog And Release Notes"):
   1.9.10. Setup now grants exact commands for the devices it finds. Run setup
   again after adding or replacing disks on those hosts (#1820).
 
+### Docs
+
+- Prepared the v0.24.4 version metadata, release notes, and collected changelog (#1822).
+
 ## v0.24.3 - 2026-12-14
 
 ### Highlights
