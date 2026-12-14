@@ -11,7 +11,7 @@ from cryptography.hazmat.primitives import serialization
 
 from app.config import Settings, SSHConfig, _derive_runtime_layout_paths, normalize_text
 from app.models.domain import SystemSetupBootstrapRequest, validate_posix_service_user
-from app.services.bootstrap_grants import recording_bootstrap
+from app.services.bootstrap_grants import normalize_ssh_host, recording_bootstrap
 from app.services.core_expander_counters import SMP_PHY_ERROR_LOG_SUDO_GRANT
 from app.services.ssh_key_manager import SSHKeyManager
 from app.services.ssh_probe import (
@@ -395,6 +395,10 @@ class ServiceAccountBootstrapService:
 
     def _setup(self, payload: SystemSetupBootstrapRequest, *, check_only: bool) -> dict[str, object]:
         validate_posix_service_user(payload.service_user)
+        host = normalize_ssh_host(payload.host)
+        if not host:
+            raise ValueError("Enter a valid SSH host and specify the port separately.")
+        payload = payload.model_copy(update={"host": host})
         if payload.platform == "esxi":
             raise ValueError(ESXI_BOOTSTRAP_UNSUPPORTED_DETAIL)
         if payload.platform == "ipmi":

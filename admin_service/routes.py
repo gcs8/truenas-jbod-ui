@@ -108,6 +108,7 @@ from app.models.domain import (
     TLSRemoteCertificateTrustRequest,  # noqa: F401  (kept importable here)
 )
 from app.secret_files import ReplacedDurabilityUncertainError
+from app.services.bootstrap_grants import normalize_ssh_host
 from app.services.config_change_journal import record_config_change
 from app.services.credential_authority import (
     api_credential_authority,
@@ -1240,7 +1241,7 @@ def build_router(admin_settings: Any) -> APIRouter:
             known_hosts_path=known_hosts_path_for_target(
                 settings,
                 system_id=payload.ssh_commands_source_system_id,
-                target_host=payload.host,
+                target_host=normalize_ssh_host(payload.host),
             ),
         )
         try:

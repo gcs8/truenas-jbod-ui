@@ -5857,8 +5857,9 @@
     if (!setupPayload.ssh_user) {
       throw new Error("An SSH user is required before running the one-time bootstrap.");
     }
-    const bootstrapHost =
-      normalizeConnectionHost(elements.setupBootstrapHost?.value) || setupPayload.ssh_host || suggestedConnectionHost();
+    const bootstrapHost = normalizeConnectionHost(
+      elements.setupBootstrapHost?.value?.trim() || setupPayload.ssh_host || suggestedConnectionHost()
+    ).toLowerCase();
     if (!bootstrapHost) {
       throw new Error("Enter an SSH host before running the one-time bootstrap.");
     }

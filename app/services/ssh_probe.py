@@ -296,6 +296,10 @@ class _LoginMethodDisabled(paramiko.AuthenticationException):
     pass
 
 
+def _pin_name(host: str, port: int) -> str:
+    return host if port == 22 else f"[{host}]:{port}"
+
+
 class HostKeyReview(paramiko.SSHException):
     """A refused handshake, never a source of credentials or remote text."""
 
@@ -324,7 +328,8 @@ def _updated_pins(text: str, review: HostKeyReview) -> str:
     # A replace is authorized for exactly one old pin, never a family of keys.
     retained = []
     matches = 0
-    pin_name = review.name
+    hashed = any(line.lstrip().startswith("|1|") for line in text.splitlines())
+    pin_name = paramiko.HostKeys.hash_host(review.name) if hashed else review.name
     for line in text.splitlines(keepends=True):
         fields = line.split(None, 2)
         if not fields or fields[0].startswith("#"):
@@ -342,7 +347,9 @@ def _updated_pins(text: str, review: HostKeyReview) -> str:
             retained.append(line)  # Other host key algorithms were not reviewed.
             continue
         matches += 1
-        pin_name = next(alias for alias in aliases if alias not in keep)
+        removed = next(alias for alias in aliases if alias not in keep)
+        if removed.startswith("|1|"):
+            pin_name = removed
         if (not review.previous or len(fields) != 3 or fields[1] != review.previous.get_name()
                 or fields[2].split()[0] != review.previous.get_base64()):
             raise ValueError("Pin changed")
@@ -1403,10 +1410,10 @@ class SSHProbe:
 
     def trust_host_key(self, fingerprint: str, previous: str | None) -> None:
         path = Path(self.config.known_hosts_path or "")
-        host = self.config.host
-        if normalize_ssh_host(host) != host.lower() or not self.config.strict_host_key_checking:
+        host = normalize_ssh_host(self.config.host)
+        if not host or not self.config.strict_host_key_checking:
             raise ValueError("Invalid SSH trust target")
-        name = host if self.config.port == 22 else f"[{host}]:{self.config.port}"
+        name = _pin_name(host, self.config.port)
         if path.is_symlink() or (path.exists() and not path.is_file()):
             raise ValueError("Invalid trust file")
         try:
@@ -1455,9 +1462,15 @@ class SSHProbe:
                 client.set_missing_host_key_policy(paramiko.RejectPolicy())
 
         connect_host = self.config.host
-        stripped_host = connect_host.strip()
-        if "://" in stripped_host or (stripped_host.startswith("[") and stripped_host.endswith("]")):
-            connect_host = normalize_ssh_host(stripped_host) or connect_host
+        normalized = normalize_ssh_host(connect_host)
+        if bootstrap or "://" in connect_host or connect_host.strip().startswith("["):
+            connect_host = normalized or connect_host
+        elif normalized and normalized != connect_host and self.config.known_hosts_path and Path(self.config.known_hosts_path).is_file():
+            # Keep existing case-sensitive runtime pins. New Admin pins use the
+            # canonical name and may be the only entry for a mixed-case target.
+            pins = client.get_host_keys()
+            if not pins.lookup(_pin_name(connect_host, self.config.port)) and pins.lookup(_pin_name(normalized, self.config.port)):
+                connect_host = normalized
 
         connect_kwargs = {
             "hostname": connect_host,
@@ -1483,7 +1496,9 @@ class SSHProbe:
                 client.connect(**connect_kwargs)
             except paramiko.BadHostKeyException as exc:
                 if bootstrap:
-                    raise HostKeyReview(exc.hostname, exc.key, exc.expected_key) from None
+                    # Paramiko passes a bare hostname on mismatch, unlike first use.
+                    name = _pin_name(connect_host, self.config.port)
+                    raise HostKeyReview(name, exc.key, exc.expected_key) from None
                 raise
             except paramiko.BadAuthenticationType as exc:
                 if _cancel is not None:

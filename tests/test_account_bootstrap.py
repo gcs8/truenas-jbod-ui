@@ -707,7 +707,7 @@ class BootstrapRemoteExecTests(unittest.TestCase):
             client._transport = Mock()
             expected = client.get_host_keys().lookup(host)
             if expected:
-                raise paramiko.BadHostKeyException(host, key, expected[key.get_name()])
+                raise paramiko.BadHostKeyException(options["hostname"], key, expected[key.get_name()])
             client._policy.missing_host_key(client, host, key)
 
         with patch.object(paramiko.SSHClient, "connect", handshake):
@@ -736,6 +736,14 @@ class BootstrapRemoteExecTests(unittest.TestCase):
             self.assertEqual(saved.lookup(host)[key.get_name()], key)
             self.assertEqual(saved.lookup("peer.example.test")[key.get_name()], first)
             self.assertTrue(path.read_text().startswith("# keep\n"))
+            path.write_text(paramiko.HostKeys.hash_host("peer.example.test") +
+                            f" {first.get_name()} {first.get_base64()}\n")
+            alias = request.model_copy(update={"host": "ssh://BOOTSTRAP.example.test"})
+            row, = self.service.preflight(alias)["results"]
+            self.assertEqual(row["host"], request.host)
+            self.service.trust_host_key(alias.host, 2222, key.fingerprint, None)
+            self.assertNotIn(request.host, path.read_text())
+            self.assertEqual(paramiko.HostKeys(str(path)).lookup(host)[key.get_name()], key)
 
     def test_wrong_platform_stops_before_receipt_or_mutation(self):
         root, payload, receipt = self.scale_fixture()

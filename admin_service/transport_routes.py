@@ -63,7 +63,7 @@ def add_transport_routes(router: APIRouter, routes: ModuleType) -> None:
         service = routes.ServiceAccountBootstrapService(
             settings.config_file,
             known_hosts_path=routes.known_hosts_path_for_target(
-                settings, system_id=payload.system_id, target_host=payload.target_host,
+                settings, system_id=payload.system_id, target_host=routes.normalize_ssh_host(payload.target_host),
             ),
         )
         try:

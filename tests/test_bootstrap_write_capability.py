@@ -901,6 +901,9 @@ class BootstrapWriteCapabilityTests(unittest.IsolatedAsyncioTestCase):
         captured: list[str] = []
 
         class _FakeClient:
+            def get_host_keys(self):
+                return Mock(lookup=lambda name: name == "Nas.Example.Test")
+
             def load_host_keys(self, _path):
                 return None
 

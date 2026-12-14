@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import os
+import socket
 import threading
 import weakref
 import time
@@ -33,6 +34,37 @@ def _memory_streams(output=b"ok", error=b"", status=0):
 
 
 class SSHProbeTests(unittest.TestCase):
+    def test_replace_changed_host_key_on_nondefault_port_over_loopback(self):
+        old, new = paramiko.ECDSAKey.generate(), paramiko.ECDSAKey.generate()
+        with tempfile.TemporaryDirectory() as directory, socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.settimeout(10)
+            listener.listen(1)
+            host, port = listener.getsockname()
+            endpoint = f"[{host}]:{port}"
+            path = Path(directory) / "known_hosts"
+            pins = paramiko.HostKeys()
+            pins.add(host, old.get_name(), old)
+            pins.add(endpoint, old.get_name(), old)
+            pins.save(str(path))
+
+            def serve():
+                connection, _ = listener.accept()
+                with connection, paramiko.Transport(connection) as transport:
+                    transport.add_server_key(new)
+                    # A refused client may close immediately after key exchange.
+                    transport.start_server(event=threading.Event(), server=paramiko.ServerInterface())
+                    transport.join(timeout=10)
+
+            probe = SSHProbe(SSHConfig(host=host, port=port, known_hosts_path=str(path)))
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                finished = pool.submit(serve)
+                probe.trust_host_key(new.fingerprint, old.fingerprint)
+                finished.result(timeout=15)
+            saved = paramiko.HostKeys(str(path))
+            self.assertEqual(saved.lookup(host)[old.get_name()], old)
+            self.assertEqual(saved.lookup(endpoint)[new.get_name()], new)
+
     def test_tofu_pinning_serializes_reload_add_save_for_shared_known_hosts(self) -> None:
         shared_hosts: set[str] = set()
         active_saves = 0

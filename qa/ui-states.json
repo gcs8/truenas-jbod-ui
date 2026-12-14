@@ -589,6 +589,8 @@
   ],
   "runtime_controls": [],
   "render_gaps": [
+    {"key": "#setup-trust-host-key", "reason": "Only shown after an unknown SSH key refusal. Check setup uses one-time credentials and is forbidden during the crawl."},
+    {"key": "#setup-replace-host-key", "reason": "Only shown after a changed SSH key refusal. Check setup uses one-time credentials and is forbidden during the crawl."},
     {"key": "#export-estimate-retry", "reason": "Shown after the export estimate exhausts its busy retries; the crawl fixture returns an estimate."},
     {"key": "#backup-import-file", "reason": "Hidden file input; its visible pick button #backup-import-pick-button is rendered and audited."},
     {"key": "#mapping-import-file", "reason": "Hidden file input; its visible button #import-mappings-button is rendered and audited."},
