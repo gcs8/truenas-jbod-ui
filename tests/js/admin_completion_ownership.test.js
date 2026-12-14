@@ -241,6 +241,16 @@ for (const method of ["bootstrapServiceAccount", "deleteSelectedSystem", "genera
     });
   }
 }
+test("bootstrap accepts a requested write downgrade only with explicit no-slot evidence", async () => {
+  const p = fixture("bootstrapServiceAccount", { realTransport: true });
+  const submitted = { ...p.context.collectBootstrapPayload(), allow_write_commands: true };
+  const result = valid("bootstrapServiceAccount");
+  assert.equal(p.context.validBootstrapResult(result, submitted), false);
+  result.write_unavailable_reason = "no_ses_slots";
+  assert.equal(p.context.validBootstrapResult(result, submitted), true);
+  result.write_rules_installed = true;
+  assert.equal(p.context.validBootstrapResult(result, submitted), false);
+});
 test("bootstrap real HTTP 200 preserves partial account setup with unverified sudo policy", async () => {
   const p = fixture("bootstrapServiceAccount", { realTransport: true }), body = valid("bootstrapServiceAccount");
   body.ok = false; body.sudo_rules_installed = false; body.authorized_keys_path = null;

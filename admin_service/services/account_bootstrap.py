@@ -118,7 +118,6 @@ _BOOTSTRAP_REFUSALS = {
     "sudo_root_unsupported": "Unable to verify sudo policy: the default policy root is unsupported.",
     "sudo_rule_limit": "Exact sudo policy exceeds 4096 rules. Upgrade to sudo 1.9.10 or newer and retry.",
     "sudo_no_devices": "No supported devices were found for exact sudo rules. Check device access and retry.",
-    "sudo_no_slots": "No SES slot numbers found for identify rules. Check sg_ses or retry without write access.",
     "sudo_fragment_invalid": "Unable to verify sudo policy: the requested fragment failed validation.",
     "sudo_fragment_unconfirmed": (
         "Unable to verify sudo policy: the installed file is not confirmed in the default policy; inspect it manually."
@@ -577,10 +576,13 @@ class ServiceAccountBootstrapService:
                         raise ValueError(_BOOTSTRAP_REFUSALS[code])
                 raise ValueError(f"SSH account setup failed: {ssh_failure_public_summary(result, explain_local=True)}")
             details = self._parse_output(result.stdout)
-            sudo_verified = (details.get("sudo_rules_installed") == "1"
-                             and details.get("service_user") == payload.service_user)
+            policy = details.get("sudo_rules_installed")
+            no_slots = (policy == "read_no_slots" and payload.platform in {"linux", "quantastor"}
+                        and payload.install_sudo_rules and payload.allow_write_commands)
+            sudo_verified = (policy == "1" or no_slots) and details.get("service_user") == payload.service_user
+            writes_installed = payload.install_sudo_rules and sudo_verified and payload.allow_write_commands and not no_slots
             if payload.install_sudo_rules and sudo_verified:
-                record(payload.allow_write_commands)
+                record(writes_installed)
         policy_unverified = payload.install_sudo_rules and not sudo_verified
         account_created = details.get("account_created") == "1"
         provisioned = (
@@ -597,11 +599,8 @@ class ServiceAccountBootstrapService:
             "service_home": details.get("service_home"),
             "authorized_keys_path": details.get("authorized_keys_path"),
             "sudo_rules_installed": payload.install_sudo_rules and sudo_verified,
-            "write_rules_installed": (
-                payload.install_sudo_rules
-                and payload.allow_write_commands
-                and sudo_verified
-            ),
+            "write_rules_installed": writes_installed,
+            "write_unavailable_reason": "no_ses_slots" if no_slots and sudo_verified else None,
             "account_created": account_created,
             "sudoers_path": details.get("sudoers_path"),
             "permission_target": details.get("permission_target") or details.get("sudoers_path"),
@@ -609,6 +608,7 @@ class ServiceAccountBootstrapService:
             "detail": (
                 f"{provisioned} using one-time setup credentials. "
                 "Those bootstrap credentials were used only for this action and were not written to config.yaml."
+                + (" Installed read-only permissions. Identify lights are unavailable: no SES slots found." if no_slots else "")
                 if not policy_unverified else
                 "The requested sudo policy installation could not be verified. Account setup may have completed."
             ),
@@ -1020,16 +1020,21 @@ print(f"{identifier}:{home}")
             "    fi",
             "  done",
             f"  [ -n \"$sudoers_dir\" ] || {_refusal_command('sudo_includedir_missing')}",
-            # LC_ALL=C. Only trust the first line of a successful sudo -V, not
-            # a plugin version, a diagnostic, or a prerelease we cannot classify.
+            # LC_ALL=C. Compare numeric components, including patch levels.
+            # A newer front end cannot add regex support to an older plugin.
             r"""  banner=$(timeout 3 sudo -V 2>/dev/null) || banner=
   release=$(printf '%s\n' "$banner" | awk '
-    NR == 1 && /^Sudo version [0-9]+\.[0-9]+\.[0-9]+(p[0-9]+)?$/ {
-      split($3, v, /[.p]/)
-      for (i in v) if (length(v[i]) > 4) exit
-      modern = v[1]+0 > 1 || (v[1]+0 == 1 && (v[2]+0 > 9 || (v[2]+0 == 9 && v[3]+0 >= 10)))
-      print $3 ":" (modern ? "regex" : "exact")
-    }')
+    function consider(version,    v,i,key) {
+      if (version !~ /^[0-9]+\.[0-9]+\.[0-9]+(p[0-9]+)?$/) { bad=1; return }
+      split(version, v, /[.p]/)
+      for (i in v) if (length(v[i]) > 4) { bad=1; return }
+      key=sprintf("v%04d.%04d.%04d.%04d", v[1], v[2], v[3], v[4])
+      if (!oldest || key < oldest) { oldest=key; selected=version }
+    }
+    NR == 1 { if (/^Sudo version / && NF == 3) consider($3); else bad=1 }
+    /^Sudoers policy plugin version / { if (NF == 5) consider($5); else bad=1 }
+    END { if (!bad && selected) print selected ":" (oldest >= "v0001.0009.0010.0000" ? "regex" : "exact") }
+  ')
   release=${release:-unknown:exact}
   sudo_version=${release%:*}
   sudo_mode=${release#*:}""",
@@ -1037,7 +1042,7 @@ print(f"{identifier}:{home}")
 
     @staticmethod
     def _exact_sudo_script(service_user: str, platform: str, mdadm: bool, writes: bool) -> str:
-        # Run in a subshell. Filter names *before* newline framing, then accept
+        # Filter names *before* newline framing, then accept
         # only whole devices the inventory readers use. Never emit a raw glob.
         service_user = validate_posix_service_user(service_user)
         return "\n".join([
@@ -1056,7 +1061,8 @@ grant() {
 printf 'Defaults:%s !requiretty\n' "$user"
 """,
             'grant "/usr/sbin/mdadm --detail --scan"' if mdadm else "",
-            r"""devices=$(
+            r"""base_count=$count
+devices=$(
     for name in sg* sd* hd* vd* xvd* dasd* mmcblk* boot nvme* disk/by-id/scsi-*; do
         case "$name" in *[!a-zA-Z0-9_./+-]*) continue ;; esac
         printf '%s\n' "$name"
@@ -1071,6 +1077,17 @@ for node in $devices; do
     case "$node" in
         sg*)
             [ -c "$node" ] && [ ! -L "$node" ] || continue
+            # As in inventory_sources (#1314), skip only a complete, consistent
+            # storage-device INQUIRY with EncServ clear. Ambiguity needs AES.
+            id=/sys/class/scsi_generic/$node/device
+            if type=$(cat "$id/type" 2>/dev/null) && inq=$(od -An -tu1 -v -N260 "$id/inquiry" 2>/dev/null); then
+                case "$type" in 0|1|4|5|7|14)
+                    set -f; set -- $inq; set +f
+                    if [ $# -ge 36 ] && [ $# -ge $(($5 + 5)) ] && [ "$1" = "$type" ] && [ $(($7 & 64)) -eq 0 ]; then
+                        continue
+                    fi ;;
+                esac
+            fi
             grant "/usr/bin/sg_ses -p aes $dev"
             grant "/usr/bin/sg_ses -p ec $dev"
             grant "/usr/bin/sg_ses --join --filter $dev"
@@ -1079,8 +1096,12 @@ for node in $devices; do
             [ "$writes" = 1 ] || continue
             aes=$(timeout 3 /usr/bin/sg_ses -p aes "$dev" 2>/dev/null) || continue
             slots=$(printf '%s\n' "$aes" | awk '
-                tolower($0) ~ /device slot number:[[:space:]]*[0-9]+[[:space:]]*$/ {
-                    sub(/^.*:[[:space:]]*/, "")
+                tolower($0) ~ /^[ \t]*element type:/ {
+                    slots = tolower($0) ~ /^[ \t]*element type:[ \t]*(array[ \t]+)?device slot[ \t]*(,|$)/
+                    next
+                }
+                slots && tolower($0) ~ /device slot number:[ \t]*[0-9]+[ \t]*$/ {
+                    sub(/^.*:[ \t]*/, "")
                     if ($1+0 < 256 && !seen[$1+0]++) print $1+0
                 }')
             for slot in $slots; do
@@ -1109,8 +1130,8 @@ for node in $devices; do
         grant "$binary $options $dev"
     done
 done""",
-            f'[ "$count" -gt 0 ] || {_refusal_command("sudo_no_devices")}',
-            f'[ "$writes" = 0 ] || [ "$identified" = 1 ] || {_refusal_command("sudo_no_slots")}',
+            f'[ "$count" -gt "$base_count" ] || {_refusal_command("sudo_no_devices")}',
+            'if [ "$writes" = 1 ] && [ "$identified" = 0 ]; then install_sudo=read_no_slots; fi',
         ])
 
     @classmethod
@@ -1138,12 +1159,13 @@ done""",
             "    cat > \"$temp_sudoers_path\" <<'EOF_SUDOERS'",
             cls._render_sudoers(service_user, platform, commands),
             "EOF_SUDOERS",
-            "  else (",
+            # Keep the actual grant level for the final, post-visudo receipt.
+            "  else {",
             cls._exact_sudo_script(
                 service_user, platform, mdadm="/usr/sbin/mdadm --detail --scan" in commands,
                 writes=all(command in commands for command in LINUX_SG_SES_SUDO_COMMANDS[3:]),
             ),
-            '  ) > "$temp_sudoers_path"',
+            '  } > "$temp_sudoers_path"',
             "  fi",
             '  chmod 440 "$temp_sudoers_path"',
             '  timeout 10 visudo -cf "$temp_sudoers_path" >/dev/null 2>&1 ||',
@@ -1270,7 +1292,7 @@ done""",
                 "Re-run setup after adding or replacing disks in that mode. "
                 "Bootstrap requires a directly included sudoers.d directory and checks the policy with visudo. "
                 + (
-                    "Read commands and the opted-in identify commands are included."
+                    "Identify requested. In exact mode, setup installs read-only rules if it finds no SES slots."
                     if allow_write_commands
                     else "Only read commands are included; write actions are not granted."
                 )

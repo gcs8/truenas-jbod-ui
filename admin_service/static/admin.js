@@ -6267,11 +6267,12 @@
       && (result.authorized_keys_path === null || isNonEmptyString(result.authorized_keys_path))
       && result.ok === (!submitted.install_sudo_rules || result.sudo_rules_installed)
       && (!result.sudo_rules_installed || submitted.install_sudo_rules)
-      && result.write_rules_installed === Boolean(
-        submitted.install_sudo_rules
-        && submitted.allow_write_commands
-        && result.sudo_rules_installed
-      ));
+      && (result.write_unavailable_reason === "no_ses_slots"
+        ? ["linux", "quantastor"].includes(submitted.platform) && submitted.allow_write_commands
+          && result.sudo_rules_installed && !result.write_rules_installed
+        : result.write_unavailable_reason == null && result.write_rules_installed === Boolean(
+          submitted.install_sudo_rules && submitted.allow_write_commands && result.sudo_rules_installed
+        )));
   }
 
   function validGeneratedKeyResult(result, name) {
