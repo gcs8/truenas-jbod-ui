@@ -15,4 +15,4 @@ This stable patch focuses on security hardening, container Debian package update
 2. If you use the optional `docker-compose.nonroot.yml` overlay and need ownership repair, use the verified no-follow host helper procedure in [Troubleshooting](../wiki/Troubleshooting.md#a-non-root-container-gets-permission-denied) rather than recursive `chown`. Refs #1709, #1766.
 3. Ensure configuration and backup-scheduler state files are regular files rather than symlinks or special files, and keep YAML configuration files within the 2 MiB scheduler read bound before restarting the backup scheduler. Refs #1765.
 
-For upgrades from older releases, read the [v0.24.1 notes](RELEASE_NOTES_0.24.1.md), [v0.24.0 notes](RELEASE_NOTES_0.24.0.md), and [Upgrading](https://github.com/gcs8/truenas-jbod-ui/wiki/Upgrading). See the [changelog](../CHANGELOG.md) for the full change list.
+For upgrades from older releases, read the [v0.24.1 notes](archive/RELEASE_NOTES_0.24.1.md), [v0.24.0 notes](RELEASE_NOTES_0.24.0.md), and [Upgrading](https://github.com/gcs8/truenas-jbod-ui/wiki/Upgrading). See the [changelog](../CHANGELOG.md) for the full change list.
