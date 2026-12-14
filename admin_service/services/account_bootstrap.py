@@ -9,7 +9,7 @@ from typing import Callable
 
 from cryptography.hazmat.primitives import serialization
 
-from admin_service.services.sudo_sources import SCAN, TRANSACTION, grant_notes
+from admin_service.services.sudo_sources import EFFECTIVE, SCAN, TRANSACTION, grant_notes
 from app.config import Settings, SSHConfig, _derive_runtime_layout_paths, normalize_text
 from app.models.domain import SystemSetupBootstrapRequest, validate_posix_service_user
 from app.services.bootstrap_grants import recording_bootstrap
@@ -116,6 +116,7 @@ _BOOTSTRAP_REFUSALS = {
         "Use visudo to check for an active @includedir /etc/sudoers.d or /usr/local/etc/sudoers.d in /etc/sudoers."
     ),
     "sudo_includedir_unwritable": "The active sudo includedir is missing or not writable. Check the directory and root access.",
+    "sudo_listing_failed": "Cannot verify the effective sudo permissions. Check sudo -l -U for this user before retrying.",
     "linux_admin": "This user has administrative privileges. Use a dedicated service account outside admin groups and without ALL grants.",
     "sudo_validation_failed": "Unable to verify sudo policy: default policy validation failed or exceeded its bounds.",
     "sudo_root_unsupported": "Unable to verify sudo policy: the default policy root is unsupported.",
@@ -336,8 +337,11 @@ _LEGACY = {
 }
 
 
-def _replaceable(platform: str) -> str:
-    return json.dumps(READ_SUDO_COMMANDS_BY_PLATFORM[platform] + WRITE_SUDO_COMMANDS_BY_PLATFORM[platform]
+def _replaceable(platform: str, install: bool) -> str:
+    current = READ_SUDO_COMMANDS_BY_PLATFORM[platform] + WRITE_SUDO_COMMANDS_BY_PLATFORM[platform]
+    if not install:
+        return json.dumps(current)
+    return json.dumps(current
                       + _LEGACY[platform] + SMARTCTL_SUDO_COMMANDS + tuple(
                           f"{binary} {args}" for binary in ("/usr/sbin/smartctl", "/usr/local/sbin/smartctl")
                           for args in ("-x *", "-x -j *", "-d * -x *", "-d * -x -j *")))
@@ -533,13 +537,13 @@ class ServiceAccountBootstrapService:
             lines.extend([
                 f'[ -n "$midclt_path" ] || {_refusal_command("core_midclt_missing")}',
                 f'svc_query={shlex.quote(query)}',
-                *self._core_account_query_lines(),
+                *self._core_account_query_lines(payload.install_sudo_rules),
                 'pool_root=/mnt',
                 f'if [ -z "$svc_id" ]; then {missing}',
                 f'else case "$home_dir" in "$pool_root"/?*) ;; *) {_refusal_command("core_home_outside_mnt")} ;; esac; fi',
             ])
         else:
-            lines.append('id "$svc_user" >/dev/null 2>&1 || account=create')
+            lines.append('id -u "$svc_user" >/dev/null 2>&1 || account=create')
             if payload.install_sudo_rules:
                 lines.extend(self._linux_sudo_checks())
             else:
@@ -552,6 +556,7 @@ class ServiceAccountBootstrapService:
                 'if ! command -v visudo >/dev/null && ! command -v sudo >/dev/null; then scan_grants;',
                 'elif (ulimit -f 128 && timeout 10 visudo -c > "$policy_check" 2>&1); then scan_grants;',
                 f'else {_refusal_command("sudo_validation_failed")}; fi',
+                'if [ "${account:-present}" = present ]; then echo "TNJ_EFFECTIVE=$effective"; fi',
             ])
             if payload.install_sudo_rules:
                 lines.append('echo "TNJ_SUDO=$sudo_version:$sudo_mode"')
@@ -636,10 +641,12 @@ class ServiceAccountBootstrapService:
             description = ("regex rules" if mode == "regex" else
                            "exact per-device rules; re-run setup after adding or replacing disks")
             detail += f"\nSudo {version}: {description}."
-            if notes := grant_notes(result.stdout):
-                detail += notes
-                row["status"] = "warn"
             row.update(sudo_version=version, sudo_mode=mode, guidance=detail)
+        if family == "linux" and (notes := grant_notes(result.stdout)):
+            detail += notes
+            row["guidance"] = detail
+            if "TNJ_GRANT=" in result.stdout or "TNJ_EFFECTIVE=unsafe:" in result.stdout:
+                row["status"] = "warn"
         return {"ok": True, "detail": detail, "results": [row]}
 
     def _install(
@@ -812,6 +819,7 @@ class ServiceAccountBootstrapService:
                 )
                 if service_home
                 else None,
+                install=payload.install_sudo_rules,
                 invalid_home=invalid_home,
                 service_user=service_user,
             )
@@ -819,7 +827,7 @@ class ServiceAccountBootstrapService:
             account_lines = self._scale_account_lookup_script(service_user, payload.install_sudo_rules)
         else:
             account_lines = [
-                "if id \"$svc_user\" >/dev/null 2>&1; then",
+                "if id -u \"$svc_user\" >/dev/null 2>&1; then",
                 "  :",
                 "elif command -v pw >/dev/null 2>&1; then",
                 "  pw useradd \"$svc_user\" -m -s \"$svc_shell\"",
@@ -828,6 +836,10 @@ class ServiceAccountBootstrapService:
                 "else",
                 f"  {_refusal_command('user_management_unavailable')}",
                 "fi",
+                # A newly created account can now inherit effective grants. Never
+                # install its key before sudo has evaluated the actual identity.
+                'export LC_ALL=C; sudo_mode=exact', EFFECTIVE,
+                'effective_grants; require_dedicated',
                 "home_dir=$(awk -F: -v user=\"$svc_user\" '$1 == user { print $6 }' /etc/passwd | head -n1)",
                 "if [ -z \"$home_dir\" ]; then",
                 "  home_dir=\"/home/$svc_user\"",
@@ -916,9 +928,7 @@ class ServiceAccountBootstrapService:
             "sudo_commands", "sudo_commands_nopasswd",
         ]
         # Recognize our previous write grants even when downgrading to read-only.
-        allowed = _replaceable("scale") if install else json.dumps(
-            READ_SUDO_COMMANDS_BY_PLATFORM["scale"] + WRITE_SUDO_COMMANDS_BY_PLATFORM["scale"]
-        )
+        allowed = _replaceable("scale", install)
         options = json.dumps({"select": fields}, separators=(",", ":"))
         parse_account = r"""
 import json, sys
@@ -983,7 +993,7 @@ print(f"{identifier}:{home}")
         ]
 
     @staticmethod
-    def _core_account_query_lines() -> list[str]:
+    def _core_account_query_lines(install: bool) -> list[str]:
         # CORE 13 uses sudo_nopasswd + sudo_commands instead of SCALE's two lists.
         fields = ["id", "username", "home", "uid", "builtin", "local", "group", "groups",
                   "sudo", "sudo_nopasswd", "sudo_commands"]
@@ -1000,7 +1010,7 @@ if rows == []:
 user, = rows
 gid = user["group"].get("bsdgrp_gid", user["group"].get("gid"))
 if (user["username"] != username or user["local"] is not True or user["builtin"] is not False
-    or type(user["id"]) is not int or user["id"] <= 0 or user["uid"] <= 0
+    or type(user["id"]) is not int or user["id"] <= 0 or type(user["uid"]) is not int or user["uid"] <= 0
     or type(gid) is not int or gid <= 0 or user["group"].get("bsdgrp_sudo")):
     sys.exit(1)
 if user["groups"]:
@@ -1019,7 +1029,7 @@ print(str(user["id"]) + ":" + home)
         return [
             f'svc_user_json=$(midclt call user.query "$svc_query" {shlex.quote(options)})',
             f'if ! svc_account=$(printf \'%s\\n\' "$svc_user_json" | python3 -I -c {shlex.quote(parser)} '
-            f'"$svc_user" {shlex.quote(_replaceable("core"))}); then',
+            f'"$svc_user" {shlex.quote(_replaceable("core", install))}); then',
             f'  printf \'{_BOOTSTRAP_REFUSAL_PREFIX}%s\\n\' "${{svc_account:-core_account_unsafe}}" >&2',
             '  exit 1',
             'fi',
@@ -1032,6 +1042,7 @@ print(str(user["id"]) + ":" + home)
         cls,
         create_payload: str | None = None,
         *,
+        install: bool = True,
         invalid_home: bool = False,
         service_user: str | None = None,
     ) -> list[str]:
@@ -1069,7 +1080,7 @@ print(str(user["id"]) + ":" + home)
                 f"    {_refusal_command('core_create_failed')}",
                 "  fi",
                 "  account_created=1",
-                *(f"  {line}" for line in cls._core_account_query_lines()),
+                *(f"  {line}" for line in cls._core_account_query_lines(install)),
                 "  if [ -z \"$svc_id\" ]; then",
                 f"    {_refusal_command('core_created_account_missing')}",
                 "  fi",
@@ -1095,7 +1106,7 @@ print(str(user["id"]) + ":" + home)
             "fi",
             "account_created=0",
             svc_query_line,
-            *cls._core_account_query_lines(),
+            *cls._core_account_query_lines(install),
             "if [ -z \"$svc_id\" ]; then",
             *missing_lines,
             "fi",
@@ -1297,6 +1308,8 @@ done""",
             "  check_sudo_policy",
             '  grep -Fxq "$sudoers_path: parsed OK" "$policy_check" ||',
             f"    {_refusal_command('sudo_fragment_unconfirmed')}",
+            '  effective_grants; require_dedicated',
+            '  if [ "$effective" != none ]; then echo "TNJ_EFFECTIVE=$effective"; fi',
             '  trap - EXIT HUP INT TERM',
             '  committed=1',
             '  finish_policy',

@@ -46,6 +46,7 @@ from app.services.slot_detail_store import SlotDetailStore
 from app.services.ssh_key_manager import SSHKeyManager
 from app.services.ssh_probe import SSHCommandResult, SSHProbe
 from app.services.system_setup import default_ssh_commands_for_platform
+from tests.sudo_policy_fixture import policy_stubs, review_matrix
 
 
 Platform = Literal["core", "scale", "quantastor", "linux"]
@@ -827,6 +828,12 @@ class BootstrapRemoteExecTests(unittest.TestCase):
             "sudo_commands": ["ALL"],
         }]), preflight=True)
         self.assertNotEqual(core.returncode, 0)
+        for uid, install, allowed in ((True, True, False), (3001, False, False), (3001, True, True)):
+            core, _, _ = self.run_core_script(json.dumps([{
+                "id": 54, "uid": uid, "home": SYNTHETIC_CORE_HOME, "sudo": True, "sudo_nopasswd": True,
+                "sudo_commands": ["/usr/local/sbin/smartctl"],
+            }]), preflight=True, install_sudo_rules=install)
+            self.assertEqual(core.returncode == 0, allowed)
 
     def test_scale_grants_require_matching_middleware_readback(self) -> None:
         root, payload, receipt = self.scale_fixture()
@@ -1346,7 +1353,8 @@ class BootstrapPolicyEvidenceTests(unittest.TestCase):
 
     def run_policy(self, policy, *, both=False, validator="ok", existing=True, active="etc",
                    banner="Sudo version 1.9.10", platform="linux", writes=False, devices=(), installed=None,
-                   preflight=False, symlinks=(), identities=None, aes=None, fragments=None, remove=False):
+                   preflight=False, symlinks=(), identities=None, aes=None, fragments=None, remove=False,
+                   listing="", groups="operators", state=None):
         """Execute only the real policy block, with all paths and visudo remapped.
 
         No account/key operations, real sudo, or host policy files are executed.
@@ -1374,6 +1382,15 @@ class BootstrapPolicyEvidenceTests(unittest.TestCase):
             payload = self.payload().model_copy(update={"platform": platform, "allow_write_commands": writes})
             for name, content in (fragments or {}).items():
                 (etc / name).write_text(content)
+            if state == "links":
+                (etc / "link").symlink_to(etc / "old")
+                (etc / "hard").hardlink_to(etc / "old")
+            elif state == "stale":
+                (etc / ".tnj.earlier").mkdir()
+                for name in (".jbod-policy.X", ".jbod-new.Y"):
+                    (etc / name).touch()
+            elif state == "archive":
+                (root / "archive/sudo-removed").mkdir(parents=True, mode=0o755)
             payload = payload.model_copy(update={"remove_other_sudo_grants": remove})
             script = service._build_remote_script(payload, "ssh-ed25519 synthetic")
             start = script.index("  sudoers_dir=")
@@ -1407,23 +1424,7 @@ class BootstrapPolicyEvidenceTests(unittest.TestCase):
             if aes is None:
                 aes = "Element type: Array device slot, subenclosure id: 0\nElement index: 1\n" \
                       "number of phys: 1, device slot number: 11\ndevice slot number: 2 bad"
-            # timeout invokes our shell functions directly, never host tools.
-            stub = (
-                f'sudo() {{ echo {shlex.quote(banner)}; }}\n'
-                'install_sudo=1; svc_user=jbodmap\n'
-                'id() { case "$1" in -u) echo 1234;; -Gn) echo operators;; *) echo 42;; esac; }\n'
-                f'read_aes() {{ echo "probe=$1" >> "{root}/probes"; echo {shlex.quote(aes)}; }}\n'
-                'visudo() {\n'
-                + ('return 1\n' if validator == 'fail' else
-                   'if [ "$1" = "-c" ]; then\n'
-                   f"printf '%s: parsed OK\\n' {shlex.quote(str(source))}\n"
-                   + f"for f in {shlex.quote(str(target_dir))}/*; do\n"
-                   + ('case "$f" in */truenas-jbod-ui-*) continue;; esac\n' if validator == 'omits_target' else '')
-                   + 'case "$f" in *.tmp*) continue;; esac\n'
-                      '[ ! -f "$f" ] || printf "%s: parsed OK\\n" "$f"\ndone\n'
-                   + 'fi\nreturn 0\n')
-                + '}\ntimeout() { shift; "$@"; }\n'
-            )
+            stub = policy_stubs(root, target_dir, banner, aes, validator, listing, groups)
             completed = subprocess.run(
                 ['/bin/sh', '-c', 'set -eu\n' + stub + block + '\nprintf "%s\\n" "$permission_target"'],
                 capture_output=True, text=True, timeout=5,
@@ -1437,6 +1438,10 @@ class BootstrapPolicyEvidenceTests(unittest.TestCase):
             if fragments is not None:
                 fragments.clear()
                 fragments.update({f.name: f.read_text() for f in etc.iterdir() if f.is_file()})
+            if state == "archive" or validator == "kill":
+                copies = list((root / "archive/sudo-removed").glob("*/*/old"))
+                self.assertEqual(len(copies), 1)
+                self.assertEqual(copies[0].parents[1].stat().st_mode & 0o777, 0o700)
             return completed, str(target), local.exists()
 
     def test_other_sudo_grants_require_consent_and_rollback_with_policy(self):
@@ -1457,21 +1462,7 @@ class BootstrapPolicyEvidenceTests(unittest.TestCase):
 
 
     def test_deny_and_shared_grants_stay_and_admin_accounts_stop(self):
-        files = {"deny": "jbodmap ALL=(root) !/bin/id\n",
-                 "team @+": "# comment \\\njbodmap, \\\n alice ALL=(root) SETENV: NOPASSWD: /bin/date\n",
-                 "number": "#1234 ALL=(root) /bin/ls\n"}
-        policy = "@includedir /etc/sudoers.d\n"
-        done, _, _ = self.run_policy(policy, fragments=files, remove=True)
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn("deny", files)
-        self.assertIn("team @+", files)
-        self.assertIn("team @+:unsafe:date", done.stdout)
-        self.assertIn("number:unsafe:ls", done.stdout)
-        for who in ("jbodmap", "%operators"):
-            rule = f"{who} ALL=(root) /bin/id : ALL=(ALL) NOPASSWD: ALL\n"
-            check, _, _ = self.run_policy(policy + rule, preflight=True)
-            self.assertIn("linux_admin", check.stderr)
-            self.assertIn("id,ALL", check.stdout)
+        review_matrix(self)
 
     def test_preflight_reports_version_boundary_without_echoing_untrusted_banners(self):
         service = ServiceAccountBootstrapService("unused.yaml")

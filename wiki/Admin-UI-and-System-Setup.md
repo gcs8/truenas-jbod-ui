@@ -224,13 +224,13 @@ For VMware ESXi, the Admin service now keeps the setup intentionally narrower:
 
 ### Check one-time account setup
 
-On Linux and QuantaStor with sudo enabled, **Check setup** lists other direct
-user grants by file and command name. Wildcard arguments are unsafe. Choose
-**Remove other sudo grants for this user** only for a dedicated account.
-Setup keeps other grants by default. With consent it removes simple single-user
-fragments, validates the result with `visudo -c` and restores the previous
-policy on failure. Review mixed files and `/etc/sudoers` separately. Group and
-alias grants need separate review too.
+On Linux and QuantaStor, **Check setup** summarizes `sudo -l -U` for the
+service account. Admin refuses users with effective `ALL` grants or membership
+in `sudo`, `wheel` or `admin`. Check the listed files and unsafe arguments.
+**Remove other sudo grants for this user** is off by default. It archives only
+dedicated fragments with single-command `ALL=(root) NOPASSWD:` lines and an
+optional `!requiretty` default. Admin reports the backup directory, validates
+with `visudo -c` and restores on failure. Review other files separately.
 
 On TrueNAS, Admin replaces recognized legacy passwordless commands. Check any
 other commands under **Credentials > Users > Edit > Allowed sudo commands with
