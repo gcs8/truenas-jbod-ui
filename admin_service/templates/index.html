@@ -692,8 +692,10 @@
                 These details are used once and never saved. Leave the SSH password fields above blank if the new user should use only its key.
               </p>
               <div class="button-row">
+                <button id="setup-preflight-button" class="button secondary" data-ssh-field data-bootstrap-field type="button">Check setup</button>
                 <button id="setup-bootstrap-button" class="button secondary" data-ssh-field data-bootstrap-field type="button">Set up the user</button>
               </div>
+              <div id="setup-preflight-result" class="subtle action-note" role="status" hidden></div>
               <p id="setup-bootstrap-result" class="subtle action-note">
                 Bootstrap is off by default for saved systems. Enable it only when you intend to run one-time service-account setup.
               </p>

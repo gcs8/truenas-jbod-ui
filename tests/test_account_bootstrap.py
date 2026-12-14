@@ -15,8 +15,9 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Literal, cast
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
+import paramiko
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
 
@@ -57,6 +58,14 @@ class FakeProbe:
 
     def __init__(self, config) -> None:
         type(self).last_config = config
+
+    @contextlib.contextmanager
+    def bootstrap_session(self):
+        def run(command, *, stdin_data=""):
+            if command == "sudo -n true" or "check_host </dev/null" in stdin_data:
+                return SSHCommandResult(command, True, "TNJ_ACCOUNT=present\n", exit_code=0)
+            return self.run_command_sync(command, stdin_data=stdin_data)
+        yield run
 
     def run_command_sync(
         self,
@@ -658,6 +667,42 @@ class BootstrapRemoteExecTests(unittest.TestCase):
             **updates,
         )
 
+    def test_disabled_login_never_offers_credentials_or_starts_setup(self):
+        self.service.probe_factory = SSHProbe
+        transport = Mock()
+        transport.auth_password.side_effect = paramiko.AuthenticationException("private diagnostic")
+
+        def connect(client, **options):
+            client._transport = transport
+            client._auth(options["username"], options["password"], None,
+                         [options["key_filename"]] if options["key_filename"] else [], False, False, None)
+
+        with patch.object(paramiko.SSHClient, "connect", connect), patch.object(SSHProbe, "_run_single_command") as run:
+            for platform, hint in (("scale", "Allow SSH Login with Password"), ("core", "Log in as Root with Password"),
+                                   ("linux", "PermitRootLogin"), ("quantastor", "PasswordAuthentication")):
+                transport.auth_none.side_effect = paramiko.BadAuthenticationType("private diagnostic", ["publickey"])
+                with self.assertRaisesRegex(ValueError, hint):
+                    self.service.bootstrap_service_account(self.payload(platform))
+                transport.auth_none.assert_called_with("root")
+                transport.auth_password.assert_not_called()
+            transport.auth_none.side_effect = paramiko.BadAuthenticationType("private diagnostic", ["password"])
+            with self.assertRaisesRegex(ValueError, "public key"):
+                self.service.bootstrap_service_account(self.payload("linux", bootstrap_key_path="unused"))
+            transport.auth_publickey.assert_not_called()
+            result = self.service.preflight(self.payload("scale"))
+            self.assertEqual(result["code"], "auth_failed_credentials")
+            self.assertIn("Allow SSH Login with Password", result["detail"])
+            self.assertNotIn("private diagnostic", str(result))
+            run.assert_not_called()
+
+    def test_wrong_platform_stops_before_receipt_or_mutation(self):
+        root, payload, receipt = self.scale_fixture()
+        for platform in ("core", "linux"):
+            with self.assertRaisesRegex(ValueError, "TrueNAS SCALE"):
+                self.service.bootstrap_service_account(payload.model_copy(update={"platform": platform}))
+        self.assertFalse(receipt.exists())
+        self.assertFalse((root / "calls").exists())
+
     def test_exec_string_is_one_line_without_a_login_flag_on_every_platform(self) -> None:
         for platform in self.platforms:
             for bootstrap_user, expected in (("root", "/bin/sh -s"), ("installer", "sudo -n /bin/sh -s")):
@@ -759,7 +804,9 @@ class BootstrapRemoteExecTests(unittest.TestCase):
             return SSHCommandResult(command=command, ok=completed.returncode == 0,
                                     stdout=completed.stdout, stderr=completed.stderr, exit_code=completed.returncode)
 
-        self.service.probe_factory = lambda config: SimpleNamespace(run_command_sync=execute)
+        (root / "uname").write_text("#!/bin/sh\necho Linux\n")
+        (root / "uname").chmod(0o755)
+        self.service.probe_factory = lambda config: SimpleNamespace(bootstrap_session=lambda: contextlib.nullcontext(execute))
         payload = self.payload("scale", allow_write_commands=True)
         receipt = _receipt(self.service.config_path, payload.host, payload.port, payload.service_user)
         return root, payload, receipt
@@ -771,6 +818,7 @@ class BootstrapRemoteExecTests(unittest.TestCase):
         self.assertNotIn("useradd", script)
         self.scale_user["groups"] = [18]  # builtin_readonly_administrators
         result = self.service.bootstrap_service_account(payload)
+        self.assertEqual(result["results"][0]["sudo_path"], "middleware")
         self.assertEqual(result["permission_target"], "midclt:user.update:61")
         self.assertTrue(result["write_rules_installed"])
         self.assertEqual(receipt.read_text(), "scale:write\n")
@@ -823,11 +871,11 @@ class BootstrapRemoteExecTests(unittest.TestCase):
                 (root / "installed").unlink(missing_ok=True)
                 with self.assertRaisesRegex(ValueError, reason):
                     self.service.bootstrap_service_account(payload)
-                self.assertEqual(receipt.read_text(), "scale:unverified\n")
+                self.assertFalse(receipt.exists())
                 for line in calls.read_text().splitlines():
                     self.assertIn(json.loads(line)[:2], (["call", "user.query"], ["call", "group.query"]))
         (root / "midclt").unlink()
-        with self.assertRaisesRegex(ValueError, "midclt was not found"):
+        with self.assertRaisesRegex(ValueError, "Linux"):
             self.service.bootstrap_service_account(payload)
 
     def test_core_script_never_creates_accounts_outside_the_middleware(self) -> None:
@@ -851,6 +899,7 @@ class BootstrapRemoteExecTests(unittest.TestCase):
         self,
         query_output: str,
         *,
+        preflight: bool = False,
         created_output: str = "[]",
         create_fails: bool = False,
         create_error: str = "[EINVAL] user_create.home: synthetic refusal",
@@ -918,9 +967,15 @@ class BootstrapRemoteExecTests(unittest.TestCase):
         for stub in stubs.iterdir():
             stub.chmod(0o755)
         payload = self.payload("core", "root", **updates)
-        self.service.bootstrap_service_account(payload)
-        command = FakeProbe.last_command
-        script = FakeProbe.last_stdin
+        if preflight:
+            (stubs / "uname").write_text("#!/bin/sh\necho FreeBSD\n")
+            (stubs / "uname").chmod(0o755)
+            command = "/bin/sh -s"
+            script = self.service._preflight_script(payload)
+        else:
+            self.service.bootstrap_service_account(payload)
+            command = FakeProbe.last_command
+            script = FakeProbe.last_stdin
         csh = shutil.which("csh") or shutil.which("tcsh")
         argv = [csh, "-f", "-c", command] if csh else ["/bin/sh", "-c", command]
         completed = subprocess.run(
@@ -961,6 +1016,15 @@ class BootstrapRemoteExecTests(unittest.TestCase):
         self.assertIn('"select"', logged[0])
         # Commands the script runs must not read the rest of the script from stdin.
         self.assertEqual(received, "")
+
+    def test_core_preflight_checks_home_but_never_creates_the_account(self):
+        missing, logged, received = self.run_core_script("[]", preflight=True)
+        self.assert_only_the_account_lookup_ran(missing, logged, received)
+        self.assertIn("TNJ_BOOTSTRAP_REFUSAL=core_account_missing", missing.stderr.splitlines())
+        ready, logged, _ = self.run_core_script("[]", preflight=True, service_home=SYNTHETIC_CORE_HOME)
+        self.assertEqual(ready.returncode, 0, ready.stderr)
+        self.assertIn("TNJ_ACCOUNT=create", ready.stdout.splitlines())
+        self.assertEqual(len(logged), 1)
 
     def test_core_missing_service_user_fails_closed_before_any_change(self) -> None:
         completed, logged, received = self.run_core_script("[]")

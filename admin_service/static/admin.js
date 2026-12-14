@@ -250,6 +250,8 @@
     setupBootstrapInstallSudo: document.getElementById("setup-bootstrap-install-sudo"),
     setupBootstrapAllowWrites: document.getElementById("setup-bootstrap-allow-writes"),
     setupBootstrapWriteNote: document.getElementById("setup-bootstrap-write-note"),
+    setupPreflightButton: document.getElementById("setup-preflight-button"),
+    setupPreflightResult: document.getElementById("setup-preflight-result"),
     setupBootstrapButton: document.getElementById("setup-bootstrap-button"),
     setupBootstrapResult: document.getElementById("setup-bootstrap-result"),
     setupBootstrapSudoersName: document.getElementById("setup-bootstrap-sudoers-name"),
@@ -5709,8 +5711,9 @@
         elements.setupDiscoverHaNodesButton.disabled = Boolean(state.sessionStopped)
           || currentSetupPlatform() !== "quantastor" || !elements.setupHaEnabled?.checked;
       }
-      if (elements.setupBootstrapButton) {
-        elements.setupBootstrapButton.disabled = Boolean(state.sessionStopped) || !bootstrapEnabledForSession();
+      if (elements.setupPreflightResult) elements.setupPreflightResult.hidden = true;
+      for (const control of [elements.setupBootstrapButton, elements.setupPreflightButton]) {
+        if (control) control.disabled = Boolean(state.sessionStopped) || !bootstrapEnabledForSession();
       }
       for (const control of [
         elements.setupInspectTlsButton,
@@ -6335,6 +6338,7 @@
               describeResponseFailure(describeRequestFailure(payload, response), outcome), outcome
             );
             error.status = response.status;
+            if (response.status === 400 && payload?.results?.[0]?.status === "fail") error.preflight = payload;
             error.cleanupState = payload?.state; // a decided refusal's fixed state, if the route gave one
             throw error;
           }
@@ -7919,7 +7923,24 @@
     return result;
   }
 
-  async function bootstrapServiceAccount() {
+  function showPreflight(result, host) {
+    const row = result?.results?.[0];
+    if (row?.host !== host || !isNonEmptyString(row.guidance)
+      || !(result.ok === false ? row.status === "fail" : result.ok === true && ["pass", "warn"].includes(row.status))) {
+      return false;
+    }
+    if (!elements.setupPreflightResult) return true;
+    elements.setupPreflightResult.textContent = `${host} · ${row.status}${row.code ? ` (${row.code})` : ""}`;
+    for (const text of row.guidance.split("\n")) {
+      const line = document.createElement("div");
+      line.textContent = text;
+      elements.setupPreflightResult.append(line);
+    }
+    elements.setupPreflightResult.hidden = false;
+    return true;
+  }
+
+  async function bootstrapServiceAccount(checkOnly = false) {
     let payload;
     try {
       payload = collectBootstrapPayload();
@@ -7932,18 +7953,43 @@
     }
 
     const owner = captureAdminEditorOperation("bootstrap");
-    if (elements.setupBootstrapButton) {
-      elements.setupBootstrapButton.disabled = true;
-    }
+    let blocked = false;
+    const transportFailure = (code) => [
+      "timeout", "connection_refused", "host_unreachable", "dns_failed", "ssh_transport_failed", "channel_refused", "protocol_error",
+    ].includes(code);
+    if (elements.setupBootstrapButton) elements.setupBootstrapButton.disabled = true;
+    if (elements.setupPreflightButton) elements.setupPreflightButton.disabled = true;
+    if (elements.setupPreflightResult) elements.setupPreflightResult.hidden = true;
     if (elements.setupBootstrapResult) {
-      elements.setupBootstrapResult.textContent = `Bootstrapping ${payload.service_user} on ${payload.host}...`;
+      elements.setupBootstrapResult.textContent = checkOnly ? `Checking ${payload.host}...`
+        : `Bootstrapping ${payload.service_user} on ${payload.host}...`;
     }
 
     try {
+      if (checkOnly) {
+        const report = await fetchJson("/api/admin/system-setup/preflight", {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+          acceptPartialResult: (value) => value.ok === false,
+        });
+        if (!owner.owns()) return;
+        // Standalone checks never auto-pin. Setup still applies the selected trust policy.
+        const code = report.results?.[0]?.code;
+        const firstUse = code === "host_key_rejected" && payload.bootstrap_strict_host_key_checking === false;
+        blocked = !showPreflight(report, payload.host) || (!report.ok && !firstUse && !transportFailure(code));
+        if (elements.setupBootstrapResult) {
+          let message = "Checks complete. No changes made.";
+          if (blocked) message = "Setup blocked. Correct the problem and check again.";
+          else if (firstUse) message = "Check setup requires a trusted key. Setup can pin a new key but cannot replace a changed key.";
+          else if (!report.ok) message = "Check the connection and retry.";
+          elements.setupBootstrapResult.textContent = message;
+        }
+        return;
+      }
       const result = await fetchBootstrapResult(payload);
       recordAdminEditorOutcome("bootstrap", payload.host, result.ok ? "success" : "partial");
       if (!owner.owns()) return;
       if (!result.ok) {
+        showPreflight(result, payload.host);
         if (elements.setupBootstrapResult) elements.setupBootstrapResult.textContent = result.detail;
         if (elements.setupResult) elements.setupResult.textContent = "Account setup may have completed, but permissions are unverified. Check the host before retrying.";
         setBanner(`Bootstrap partially completed on ${payload.host}. ${result.detail} Check the host before retrying.`, "error");
@@ -7975,6 +8021,7 @@
       maybeLoadRecommendedCommands();
       recordSetupDraftChange(draftBefore);
       owner.advance();
+      showPreflight(result, payload.host);
       scheduleSudoersPreviewRefresh(0);
       if (elements.setupBootstrapResult) {
         const sudoState = result.sudo_rules_installed
@@ -7990,15 +8037,19 @@
       }
       setBanner(`Bootstrap complete for ${result.service_user || payload.service_user}.`, "success");
     } catch (error) {
-      recordAdminEditorOutcome("bootstrap", payload.host, error.adminOutcome || "error");
-      const message = describeMutationFailure("Bootstrap", error);
+      if (!checkOnly) recordAdminEditorOutcome("bootstrap", payload.host, error.adminOutcome || "error");
+      if (owner.owns() && error.preflight) {
+        blocked = showPreflight(error.preflight, payload.host) && !transportFailure(error.preflight.results[0].code);
+      }
+      const message = checkOnly ? error.message : describeMutationFailure("Bootstrap", error);
       if (owner.owns() && elements.setupBootstrapResult) {
         elements.setupBootstrapResult.textContent = message;
       }
       if (owner.owns()) setBanner(message, "error");
     } finally {
-      if (owner.owns() && elements.setupBootstrapButton) {
-        elements.setupBootstrapButton.disabled = Boolean(state.sessionStopped);
+      if (owner.owns()) {
+        if (elements.setupPreflightButton) elements.setupPreflightButton.disabled = Boolean(state.sessionStopped);
+        if (elements.setupBootstrapButton) elements.setupBootstrapButton.disabled = blocked || Boolean(state.sessionStopped);
       }
     }
   }
@@ -8910,6 +8961,7 @@
     elements.setupGenerateKeyButton?.addEventListener("click", () => {
       void generateSshKey();
     });
+    elements.setupPreflightButton?.addEventListener("click", () => void bootstrapServiceAccount(true));
     elements.setupBootstrapButton?.addEventListener("click", () => {
       void bootstrapServiceAccount();
     });

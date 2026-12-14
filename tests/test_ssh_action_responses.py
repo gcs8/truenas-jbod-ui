@@ -5,6 +5,7 @@ import errno
 import json
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -26,6 +27,7 @@ from app.services.ssh_probe import (
 from app.services.truenas_ws import TrueNASRawData
 from tests.inventory_fixtures import build_inventory_service
 from tests.test_inventory import partial_locate_fixture
+from tests.test_account_bootstrap import FakeProbe as BootstrapProbe
 from tests.test_esxi_host_prep import FakeClient, FakeProbe
 
 
@@ -120,13 +122,37 @@ class SSHActionResponseTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(body["state"], "UNKNOWN")
                     self.assertEqual(body["error"], f"TrueNAS could not report disk sync job 7: {suffix}")
 
+    async def test_preflight_sudo_refusal_stops_both_routes_without_exposing_stderr(self):
+        payload = SystemSetupBootstrapRequest(
+            platform="linux", host="node.example.test", bootstrap_user="installer", bootstrap_password="synthetic",
+            service_user="reader", service_public_key="ssh-ed25519 synthetic",
+        )
+        for action, status in (("preflight_service_account", 200), ("bootstrap_service_account", 400)):
+            run = Mock(return_value=SSHCommandResult(COMMAND, False, STDOUT, STDERR, 1))
+            with patch.object(SSHProbe, "bootstrap_session", return_value=nullcontext(run)):
+                reply = await endpoint(admin_app, action)(payload)
+            self.assertEqual(reply.status_code, status)
+            row, = json.loads(reply.body)["results"]
+            self.assertEqual((row["host"], row["code"]), (payload.host, "sudo_password_required"))
+            self.assert_safe(reply.body.decode())
+            run.assert_called_once_with("sudo -n true")
+        # A channel closed without a status is not evidence of a sudo refusal.
+        run = Mock(return_value=SSHCommandResult(COMMAND, False, STDOUT, "password is required", -1))
+        with patch.object(SSHProbe, "bootstrap_session", return_value=nullcontext(run)):
+            reply = await endpoint(admin_app, "preflight_service_account")(payload)
+        self.assertEqual(json.loads(reply.body)["code"], "ssh_transport_failed")
+
     async def test_account_bootstrap_failure(self):
         payload = SystemSetupBootstrapRequest(
             platform="linux", host="node.example.test", bootstrap_user="root", bootstrap_password="synthetic",
             service_user="reader", service_public_key="ssh-ed25519 synthetic", install_sudo_rules=False,
         )
         for failed, reason, code in failures():
-            with self.subTest(reason=reason), patch.object(SSHProbe, "run_command_sync", side_effect=[failed]):
+            with (
+                self.subTest(reason=reason),
+                patch.object(SSHProbe, "bootstrap_session", BootstrapProbe.bootstrap_session),
+                patch.object(SSHProbe, "run_command_sync", side_effect=[failed]),
+            ):
                 with self.assertRaises(HTTPException) as caught:
                     await endpoint(admin_app, "bootstrap_service_account")(payload)
                 self.assertEqual(caught.exception.status_code, 400)
@@ -150,12 +176,17 @@ class SSHActionResponseTests(unittest.IsolatedAsyncioTestCase):
              f"Fill in Home directory with a folder on a pool, for example {CORE_SERVICE_HOME_EXAMPLE}. "
              "Or create the account in Accounts > Users with a home directory under /mnt, shell sh, "
              "Disable Password on and this app's SSH public key pasted in. Then run this setup again."),
-            (f"{missing} {STDERR}\n{policy}\n{EXCEPTION}", "Unable to verify sudo policy: visudo is required."),
+            (f"{missing} {STDERR}\n{policy}\n{EXCEPTION}", "Unable to verify sudo policy: visudo is required. Check the sudo package and root PATH."),
             (f"TNJ_BOOTSTRAP_REFUSAL=arbitrary-secret\n{STDERR}", generic),
+            ("TNJ_BOOTSTRAP_REFUSAL=platform_mismatch", generic),
             (f"{EXCEPTION}{missing}\n{policy} {STDERR}", generic),
         ):
             failed = SSHCommandResult(COMMAND, False, f"{STDOUT}\n{missing}", stderr, 1)
-            with self.subTest(stderr=stderr), patch.object(SSHProbe, "run_command_sync", return_value=failed):
+            with (
+                self.subTest(stderr=stderr),
+                patch.object(SSHProbe, "bootstrap_session", BootstrapProbe.bootstrap_session),
+                patch.object(SSHProbe, "run_command_sync", return_value=failed),
+            ):
                 with self.assertRaises(HTTPException) as caught:
                     await endpoint(admin_app, "bootstrap_service_account")(payload)
                 self.assertEqual(caught.exception.status_code, 400)

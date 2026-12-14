@@ -1157,6 +1157,48 @@ test("loaded selection and explicit discard establish clean generations, but new
   await expectDiscard(page); clean(p);
 });
 
+test("preflight blocks setup for the checked host until a successful recheck", async ({ page }) => {
+  const pending = await openFixture(page);
+  await page.locator("#setup-ssh-enabled").check();
+  await page.locator("#setup-ssh-key-mode").selectOption("manual");
+  await page.locator("#setup-ssh-key-path").fill("/synthetic/key");
+  await page.locator("#setup-ssh-user").fill("reader");
+  await page.locator("#setup-bootstrap-enabled").check();
+  await page.locator("#setup-bootstrap-key-path").fill("/synthetic/setup-key");
+  const check = page.locator("#setup-preflight-button");
+  const setup = page.locator("#setup-bootstrap-button");
+  const result = page.locator("#setup-preflight-result");
+  const codes = ["auth_password_disabled_scale", "auth_password_disabled_core", "auth_password_disabled_linux",
+    "auth_publickey_disabled", "auth_failed_credentials", "platform_mismatch", "core_account_missing",
+    "scale_account_required", "sudo_password_required", "sudo_includedir_missing", "preflight_failed"];
+  await page.route("**/api/admin/system-setup/preflight", (route) => {
+    const {host} = route.request().postDataJSON();
+    const code = codes.shift();
+    const guidance = code ? `Remedy for ${code}` : "Account will be created";
+    return route.fulfill({json: {ok: !code, results: [{host, status: code ? "fail" : "warn", code, guidance}]}});
+  });
+  for (const code of [...codes]) {
+    await check.click();
+    await expect(result).toContainText(`Remedy for ${code}`);
+    await expect(result).toContainText("node-a.example.test");
+    await expect(setup).toBeDisabled();
+  }
+  await check.click();
+  await expect(result).toContainText("Account will be created");
+  await expect(setup).toBeEnabled();
+  const strict = page.locator("#setup-ssh-strict-host-key");
+  for (const [code, enforce] of [["host_key_rejected", true], ["host_key_rejected", false], ["timeout", true]]) {
+    await strict.setChecked(enforce);
+    codes.push(code);
+    await check.click();
+    await expect(result).toContainText(`Remedy for ${code}`);
+    if (enforce && code === "host_key_rejected") await expect(setup).toBeDisabled();
+    else await expect(setup).toBeEnabled();
+  }
+  expect(pending.edits).toEqual([]);
+  expect(pending.errors).toEqual([]);
+});
+
 for (const operation of ["trust", "import", "HA discovery", "key refresh", "key generation", "bootstrap", "custom profile", "profile removal refresh"]) {
   test(`${operation} programmatic values after dispatch remain dirty`, async ({page}) => {
     const p = await openFixture(page);

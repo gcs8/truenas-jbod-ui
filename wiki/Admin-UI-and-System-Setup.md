@@ -201,10 +201,10 @@ preview or applying the one-time setup action.
 This is especially useful on CORE and SCALE systems where the main UI can use
 richer SSH detail, LED control, and CORE SAS fabric/topology diagnostics.
 
-For TrueNAS CORE, the permission preview is the same one-line
+For TrueNAS CORE and SCALE, the permission preview is the same one-line
 `midclt call user.update USER_ID '{...}'` payload the bootstrap action applies
-after resolving the service account's middleware user id. For Linux-like
-platforms, the preview remains the generated sudoers content.
+after resolving the service account's middleware user id. For Linux and QuantaStor,
+the preview remains the generated sudoers content.
 
 SCALE/Linux SAS transport enrichment needs no bootstrap or sudo rule. The app
 automatically runs one fixed, bounded `/usr/bin/python3 -I -c` survey of sysfs
@@ -221,6 +221,33 @@ For VMware ESXi, the Admin service now keeps the setup intentionally narrower:
 - the path stays read-only and SSH-only
 - the Linux one-time bootstrap and sudoers preview flow stay disabled because
   ESXi is not using Linux sudo
+
+### Check one-time account setup
+
+Use **Check setup** before **Set up the user**. Admin checks the host key and
+asks which login methods the server accepts before offering credentials. If
+the method is available, it logs in to check the platform, account and sudo
+policy without installing anything. Setup repeats the checks on the same SSH
+connection it uses for installation. Correct hard failures and check again.
+You can retry after a connection error. With strict host key checking off,
+setup can pin a new key even though the standalone check requires a trusted key.
+Restore any temporary SSH settings after setup.
+
+| Code | What to do |
+| --- | --- |
+| `host_key_rejected` | Verify the fingerprint and update the trusted `known_hosts` entry. |
+| `auth_password_disabled_scale` | Use key login, or in Credentials > Users edit the setup user (including root). Turn on **SSH Access**. If **Disable Password** is checked, clear it and set a password. Then select **Allow SSH Login with Password (not recommended)**. In System > Services > SSH enable **Allow Password Authentication**. |
+| `auth_password_disabled_core` | In Services > SSH > Configure enable **Allow Password Authentication** and, for root, **Log in as Root with Password**. |
+| `auth_password_disabled_linux` | On Linux or QuantaStor check `PasswordAuthentication`, `PermitRootLogin` for root and `Match` blocks in `/etc/ssh/sshd_config`. Reload sshd after changes. |
+| `auth_publickey_disabled` | Check `PubkeyAuthentication` or use another setup account. |
+| `auth_failed_credentials` | Verify the username and password or key. For root, also check the platform settings above even if SSH offered password login. |
+| `platform_mismatch` | Verify the target and switch Platform to the detected system. |
+| `scale_midclt_missing`, `core_midclt_missing` | Check Platform and the setup user's PATH for `midclt`. |
+| `scale_account_required` | Create or correct the local service account in Credentials > Users with a home under `/mnt` or `/home`. |
+| `core_account_missing`, `core_home_invalid`, `core_home_outside_mnt` | Provide a Home directory under `/mnt` on a pool for creation or correct the account in Accounts > Users. |
+| `sudo_password_required` | Use root or a setup user with passwordless sudo for `sudo -n true` and `sudo -n /bin/sh -s`. |
+| `sudo_visudo_required`, `sudo_includedir_missing`, `sudo_includedir_unwritable` | On Linux or QuantaStor check `visudo`, the active includedir in `/etc/sudoers` and root write access to that directory. CORE and SCALE use middleware instead. |
+| `preflight_failed` | Check the setup user's shell and permissions. Admin could not confirm the checks. |
 
 ### ESXi host prep / vendor tool upload
 

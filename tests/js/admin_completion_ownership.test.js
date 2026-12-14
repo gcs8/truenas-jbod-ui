@@ -22,7 +22,7 @@ function deferred() {
 }
 const helpers = ["captureAdminEditorOperation", "retireAdminEditorControls", "recordAdminEditorOutcome", "recordSetupDraftChange",
   "validBootstrapResult", "validSystemDeleteResult", "validGeneratedKeyResult", "validHaNodesResult",
-  "validProfileDeleteResult", "fetchBootstrapResult", "isNonEmptyString", "requireMutationResult",
+  "validProfileDeleteResult", "fetchBootstrapResult", "showPreflight", "isNonEmptyString", "requireMutationResult",
   "describeMutationFailure", "adminRequestError", "validProfileSaveResult", "renderProfileSetupDependencies",
   "reconcileStorageViewProfilePins"];
 const methods = ["saveCustomProfile", "bootstrapServiceAccount", "generateSshKey", "discoverQuantastorHaNodes", "deleteSelectedSystem", "deleteCustomProfile"];

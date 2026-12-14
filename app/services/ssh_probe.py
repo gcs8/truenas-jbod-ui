@@ -291,6 +291,34 @@ def _raised_in(exc: BaseException, frames: frozenset[tuple[str, str]]) -> bool:
 _BANNER_READ_FRAMES = frozenset({("paramiko.transport", "_check_banner")})
 
 
+class _LoginMethodDisabled(paramiko.AuthenticationException):
+    pass
+
+
+class _BootstrapClient(paramiko.SSHClient):
+    # SSHClient.connect checks the host key before calling _auth. Keep this
+    # check and the subsequent commands on that same verified transport.
+    def _auth(self, username, password, pkey, key_filenames, allow_agent, look_for_keys, passphrase):
+        try:
+            self.get_transport().auth_none(username)
+        except paramiko.BadAuthenticationType as exc:
+            methods = exc.allowed_types
+        else:
+            # An anonymous login cannot verify the submitted credentials.
+            raise paramiko.AuthenticationException()
+        if key_filenames:
+            if "publickey" not in methods:
+                raise _LoginMethodDisabled()
+            if "password" not in methods:
+                passphrase, password = password, None
+        elif "password" not in methods:
+            if "keyboard-interactive" in methods:
+                # Use the existing prompt handler without first offering password auth.
+                raise paramiko.BadAuthenticationType("", methods)
+            raise _LoginMethodDisabled()
+        return super()._auth(username, password, pkey, key_filenames, allow_agent, look_for_keys, passphrase)
+
+
 class _ProbeTransport(Transport):
     def _log(self, level: int, msg: str | list[str], *args: object) -> None:
         # Transport.run logs the summary and formatted traceback separately,
@@ -335,6 +363,8 @@ def classify_ssh_exception(exc: BaseException) -> SSHLocalFailure:
         isinstance(exc, paramiko.SSHException) and _raised_in(exc, _UNKNOWN_HOST_KEY_FRAMES)
     ):
         reason = "host_key_rejected"
+    elif isinstance(exc, _LoginMethodDisabled):
+        reason = "auth_method_disabled"
     elif isinstance(exc, paramiko.AuthenticationException):
         reason = "auth_failed"
     elif isinstance(exc, paramiko.ChannelException):
@@ -1304,8 +1334,14 @@ class SSHProbe:
             )
             return self._failure_result(command, error_message, failure)
 
-    def _client(self, *, _cancel: _WorkerCancellation | None = None):
-        client = paramiko.SSHClient()
+    @contextmanager
+    def bootstrap_session(self):
+        # Do not reconnect between preflight and the mutating command.
+        with self._client(bootstrap=True) as client:
+            yield functools.partial(self._run_single_command, client)
+
+    def _client(self, *, _cancel: _WorkerCancellation | None = None, bootstrap: bool = False):
+        client = _BootstrapClient() if bootstrap else paramiko.SSHClient()
         if _cancel is not None:
             _cancel.register(client)
 

@@ -130,6 +130,7 @@
     {"method":"POST","path":"/api/admin/system-setup","class":"forbidden","sites":["admin_service/static/admin.js#createSystem"]},
     {"method":"POST","path":"/api/admin/system-setup/bootstrap","class":"forbidden","sites":["admin_service/static/admin.js#fetchBootstrapResult"]},
     {"method":"POST","path":"/api/admin/system-setup/demo","class":"forbidden","sites":["admin_service/static/admin.js#createDemoSystem"]},
+    {"method":"POST","path":"/api/admin/system-setup/preflight","class":"forbidden","sites":["admin_service/static/admin.js#bootstrapServiceAccount"]},
     {"method":"POST","path":"/api/admin/system-setup/quantastor-nodes","class":"appliance-load","sites":["admin_service/static/admin.js#discoverQuantastorHaNodes"]},
     {"method":"POST","path":"/api/admin/tls/import","class":"forbidden","sites":["admin_service/static/admin.js#importTlsBundle"]},
     {"method":"POST","path":"/api/admin/tls/inspect","class":"appliance-load","sites":["admin_service/static/admin.js#inspectTlsCertificate"]},
