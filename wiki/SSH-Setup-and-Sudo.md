@@ -234,7 +234,8 @@ blocks only with sudo 1.9.10 or newer. On older or unknown versions, run
 setup to generate exact per-device rules. The preview cannot see the host's
 devices. **Re-run setup after adding or replacing disks** or changing device
 paths on each affected node. Identify grants use the slot numbers reported by
-`sg_ses -p aes`. Setup refuses more than 4096 exact rules.
+`sg_ses -p aes`. If no SES slots are found, setup installs read-only access
+instead. Exact mode refuses an empty device list or more than 4096 rules.
 
 The single write opt-in adds only identify-light and TrueNAS disk-inventory
 commands; upgrading does not change a policy already installed on a host. Do

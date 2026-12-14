@@ -748,8 +748,10 @@ SSH_SUDO_PASSWORD=your-long-random-password
 ## Linux and QuantaStor sudo versions
 
 With sudo rules enabled, **Check setup** reports `sudo_version` and `sudo_mode`
-on each successful Linux or QuantaStor result. The preview shows the regex
-policy for sudo 1.9.10 or newer. It does not query the host.
+on each successful Linux or QuantaStor result. If the sudo front end and
+sudoers policy plugin report different versions, setup uses the older one.
+The preview shows the regex policy for sudo 1.9.10 or newer. It does not
+query the host.
 
 For older or unknown versions, setup installs **exact per-device rules** for
 supported devices present on that host. **Re-run setup after adding or replacing
@@ -758,11 +760,14 @@ node. Rules follow paths, not disk identities. The permissions receipt does not
 track individual devices. Never substitute a wildcard: sudo matches arguments
 as a single string, including spaces.
 
-With identify enabled, setup reads `sg_ses -p aes` and grants set and clear only
-for the device slot numbers it finds. If it finds none, check `sg_ses` and the
-shelf connections or retry without write access. More than 4096 exact rules
-requires upgrading sudo. Both modes validate the fragment with `visudo -cf`
-before installation and check the active policy afterwards.
+Exact mode refuses to install a policy if it finds no supported devices, even
+when `mdadm` is available. With identify enabled, setup skips known storage
+nodes without enclosure services and reads `sg_ses -p aes` for possible
+shelves. It grants set and clear only for reported device slots. If it finds
+disks but no SES slots, setup installs and records read-only access and reports
+that identify lights are unavailable. More than 4096 exact rules requires
+upgrading sudo. Both modes validate the fragment with `visudo -cf` before
+installation and check the active policy afterwards.
 
 ## Generic Linux NVMe Notes
 
