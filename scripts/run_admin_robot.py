@@ -1,6 +1,7 @@
 """Disposable fake appliances only. Run with python -m scripts.run_admin_robot."""
 from __future__ import annotations
 
+import argparse
 import http.client
 import json
 import os
@@ -14,21 +15,20 @@ import sys
 import tempfile
 import time
 
-import yaml
-
-from admin_service.services.account_bootstrap import READ_SUDO_COMMANDS_BY_PLATFORM, WRITE_SUDO_COMMANDS_BY_PLATFORM
-from app.services.bootstrap_grants import _receipt
-
 ROOT = Path(__file__).resolve().parents[1]
+if __name__ == "__main__":
+    argparse.ArgumentParser(description=__doc__).parse_args()
+    sys.path.insert(0, str(ROOT))
+
 PLAN = json.loads((ROOT / "qa/admin-robot-scenarios.json").read_text())
 SYSTEM = PLAN["system"]
 HOST = "127.0.0.1"
 SETUP = "/api/admin/system-setup"
 
 
-def request(port, route, body=None, status=200):
+def request(port, route, body=None, status=200, *, timeout=25):
     # Loopback only, no redirects, proxies or response-body diagnostics.
-    conn = http.client.HTTPConnection(HOST, port, timeout=25)
+    conn = http.client.HTTPConnection(HOST, port, timeout=timeout)
     try:
         conn.request("GET" if body is None else "POST", route, None if body is None else json.dumps(body),
                      {"Content-Type": "application/json", "Origin": f"http://{HOST}:{port}"})
@@ -40,9 +40,26 @@ def request(port, route, body=None, status=200):
         conn.close()
 
 
+def wait_for_startup(proc, port, stderr):
+    deadline = time.monotonic() + 25
+    while proc.poll() is None and time.monotonic() < deadline:
+        try:
+            request(port, "/livez", timeout=0.5)
+        except OSError:
+            continue
+        if proc.poll() is None:
+            return
+    # Only startup diagnostics, before any credential-bearing POST. Read
+    # the tail without changing the child's file position or filling a pipe.
+    fd = stderr.fileno()
+    tail = os.pread(fd, 1024, max(0, os.fstat(fd).st_size - 1024)).decode(errors="replace")
+    reason = "timed out" if proc.returncode is None else f"exited {proc.returncode}"
+    raise RuntimeError(f"uvicorn startup {reason}: {tail.strip()}")
+
+
 @contextmanager
 def server(directory, module):
-    with socket.socket() as listener:
+    with socket.socket() as listener, tempfile.TemporaryFile(dir=directory) as stderr:
         listener.bind((HOST, 0))
         listener.listen()
         port = listener.getsockname()[1]
@@ -56,10 +73,11 @@ def server(directory, module):
         }
         proc = subprocess.Popen(
             [sys.executable, "-m", "uvicorn", module, "--fd", str(listener.fileno()), "--no-access-log"],
-            cwd=ROOT, env=env, pass_fds=(listener.fileno(),), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            cwd=ROOT, env=env, pass_fds=(listener.fileno(),), stdout=subprocess.DEVNULL, stderr=stderr,
         )
         try:
-            request(port, "/livez")
+            listener.close()  # Only the child should keep the port alive.
+            wait_for_startup(proc, port, stderr)
             yield port
         finally:
             proc.terminate()
@@ -71,6 +89,8 @@ def server(directory, module):
 
 
 def configure(directory):
+    import yaml
+
     config = yaml.safe_load((ROOT / "qa/fixtures/admin-cleanroom-config.yaml").read_text())
     config["truenas"]["host"] = ""  # No legacy single-system target.
     config["paths"] = {k: str(directory / Path(v).name) for k, v in config["paths"].items()}
@@ -154,6 +174,8 @@ def appliance(tag, platform):
 
 
 def verify_policy(cid, platform, writes, mode, iteration):
+    from admin_service.services.account_bootstrap import READ_SUDO_COMMANDS_BY_PLATFORM, WRITE_SUDO_COMMANDS_BY_PLATFORM
+
     expected = list(READ_SUDO_COMMANDS_BY_PLATFORM[platform])
     if writes:
         expected.extend(WRITE_SUDO_COMMANDS_BY_PLATFORM[platform])
@@ -171,8 +193,8 @@ def verify_policy(cid, platform, writes, mode, iteration):
         ]
     # List only. Verify the grant as the account, not merely the file syntax.
     user = SYSTEM["user"]
-    listing = docker("exec", "-u", user, cid, "sudo", "-n", "-l")
-    assert "(root) NOPASSWD:" in listing
+    docker("exec", "-i", "-u", user, cid, "python3", "-I", "/opt/fixture/check_policy.py", stdin=json.dumps(expected))
+    print(f"Linux {mode}: sudo -n -l matched all {len(expected)} commands", flush=True)
     docker("exec", "-u", user, cid, "sudo", "-n", "-l", "/usr/bin/sg_ses", "-p", "aes", "/dev/sg900000")
     fragment = docker("exec", cid, "cat", f"/etc/sudoers.d/truenas-jbod-ui-{user}")
     if mode == "exact":
@@ -184,6 +206,9 @@ def verify_policy(cid, platform, writes, mode, iteration):
 
 
 def exercise(profile, directory, cid, ssh_port, password, admin):
+    from admin_service.services.account_bootstrap import CORE_SERVICE_HOME_EXAMPLE
+    from app.services.bootstrap_grants import _receipt
+
     platform, mode = profile["platform"], profile.get("mode")
     add_system(admin, directory, platform, ssh_port)
     payload = {
@@ -221,7 +246,7 @@ def exercise(profile, directory, cid, ssh_port, password, admin):
     if platform == "linux":
         docker("exec", cid, "/opt/fixture/appliance.sh", "includedir")
     if platform == "core":
-        payload["service_home"] = "/mnt/tank/home/jbodmap"
+        payload["service_home"] = CORE_SERVICE_HOME_EXAMPLE
     print(f"{platform}: {unknown}, {disabled}, {wrong} verified", flush=True)
     with server(directory, "qa.admin_robot_ui:app") as ui:
         for iteration, grant in enumerate(profile["grants"], 1):

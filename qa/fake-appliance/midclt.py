@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Minimal, fixed-account middleware for the disposable robot container."""
 import json
+import pwd
 import subprocess
 import sys
 from pathlib import Path
@@ -10,7 +11,7 @@ state = Path("/run/robot-user.json")
 scale = Path("/run/robot-platform").read_text().strip() == "scale"
 user = {
     "id": 42, "username": "jbodmap", "uid": 2001, "local": True, "builtin": False,
-    "immutable": False, "home": "/home/jbodmap", "group": {"id": 42}, "groups": [],
+    "immutable": False, "home": pwd.getpwnam("jbodmap").pw_dir, "group": {"id": 42}, "groups": [],
     "sudo_commands": [], "sudo_commands_nopasswd": [],
 } if scale else None
 if state.exists():
@@ -34,6 +35,7 @@ elif method == "user.create":
     data = json.loads(args[0])
     assert data["username"] == "jbodmap" and data["home"] == "/mnt/tank/home/jbodmap"
     assert data["uid"] == 2001 and data["password_disabled"] is True and data["sshpubkey"]
+    Path(data["home"]).parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(["useradd", "-u", "2001", "-m", "-d", data["home"], "-s", "/bin/sh", "jbodmap"], check=True)
     user = {"id": 42, "username": data["username"], "home": data["home"]}
     state.write_text(json.dumps(user))

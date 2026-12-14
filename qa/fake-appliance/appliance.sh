@@ -19,7 +19,6 @@ case "$1" in
         kill -HUP "$(cat /run/robot.pid)"
         exit ;;
     core)
-        mkdir -p /mnt/tank/home
         ln -s /opt/fixture/midclt.py /usr/local/bin/midclt
         printf '#!/bin/sh\necho FreeBSD\n' > /usr/local/bin/uname
         chmod 755 /usr/local/bin/uname ;;
