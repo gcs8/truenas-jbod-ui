@@ -75,9 +75,10 @@ custom history host that does not resolve is. The Docker healthcheck for the mai
 
 The history service and Admin service provide their own `/livez` and `/healthz`
 endpoints while running. History `/healthz` answers HTTP 503 with
-`status: down` only when its database could not be opened; collection and
-cleanup failures are `degraded` with HTTP 200. Admin `/healthz` is `ok` while
-the process runs.
+`status: down` when its database could not be opened or storage stays busy
+for `HISTORY_READINESS_BUSY_GRACE_SECONDS` (default 900). Shorter lock waits,
+collection failures and cleanup failures are `degraded` with HTTP 200.
+Admin `/healthz` is `ok` while the process runs.
 
 ## Read local logs
 
