@@ -367,6 +367,22 @@ class QuantastorPoolDeviceLookupGuards(unittest.TestCase):
         disks, pools, rows = self._two_disks(row_fields=lambda n: {"physicalDiskId": "0"})
         self._assert_own_rows(disks, pools, rows)
 
+    def test_broken_stack_links_cannot_be_overruled_by_a_pool_member(self) -> None:
+        service = _service()
+        common = dict(DISK_A, scsiId="scsi-a")
+        rows = [dict(common, multipathParentDiskId="mp"),
+                dict(common, id="mp", devicePath="/dev/dm-1", multipathParentDiskId="crypt"),
+                dict(common, id="crypt", devicePath="/dev/dm-2")]
+        member = {"physicalDiskId": "crypt", "physicalDiskSerialNumber": common["serialNumber"],
+                  "physicalDiskScsiId": "scsi-a", "storageSystemId": "node-a", "slot": 0}
+        for parent in ("missing", "disk-a", "mp"):
+            rows[1]["multipathParentDiskId"] = parent
+            for order in (1, -1):
+                raw = _raw(disks=rows[::order], pool_devices=[member])
+                slots, *_ = service._correlate_quantastor(raw, [], "node-a", ParsedSSHData())
+                self.assertEqual(slots[0].state.value, "unknown")
+                self.assertIsNone(slots[0].serial)
+
     def test_member_row_cannot_unify_two_block_disks_with_copied_identifiers(self) -> None:
         disks, pools, rows = self._two_disks(disk_fields=lambda n: {"serialNumber": "SER-0", "scsiId": "scsi-0"})
         for order in (disks, list(reversed(disks))):
