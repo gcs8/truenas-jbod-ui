@@ -136,6 +136,11 @@ class SSHActionResponseTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((row["host"], row["code"]), (payload.host, "sudo_password_required"))
             self.assert_safe(reply.body.decode())
             run.assert_called_once_with("sudo -n true")
+        # A channel closed without a status is not evidence of a sudo refusal.
+        run = Mock(return_value=SSHCommandResult(COMMAND, False, STDOUT, "password is required", -1))
+        with patch.object(SSHProbe, "bootstrap_session", return_value=nullcontext(run)):
+            reply = await endpoint(admin_app, "preflight_service_account")(payload)
+        self.assertEqual(json.loads(reply.body)["code"], "ssh_transport_failed")
 
     async def test_account_bootstrap_failure(self):
         payload = SystemSetupBootstrapRequest(
@@ -173,6 +178,7 @@ class SSHActionResponseTests(unittest.IsolatedAsyncioTestCase):
              "Disable Password on and this app's SSH public key pasted in. Then run this setup again."),
             (f"{missing} {STDERR}\n{policy}\n{EXCEPTION}", "Unable to verify sudo policy: visudo is required. Check the sudo package and root PATH."),
             (f"TNJ_BOOTSTRAP_REFUSAL=arbitrary-secret\n{STDERR}", generic),
+            ("TNJ_BOOTSTRAP_REFUSAL=platform_mismatch", generic),
             (f"{EXCEPTION}{missing}\n{policy} {STDERR}", generic),
         ):
             failed = SSHCommandResult(COMMAND, False, f"{STDOUT}\n{missing}", stderr, 1)

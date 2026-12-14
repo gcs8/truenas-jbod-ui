@@ -163,13 +163,15 @@ Use **Check setup** before **Set up the user**. Admin checks the host key and
 asks which login methods the server accepts before offering credentials. If
 the method is available, it logs in to check the platform, account and sudo
 policy without installing anything. Setup repeats the checks on the same SSH
-connection it uses for installation. A failure blocks setup for that host.
-Correct the problem and check again. Restore any temporary SSH settings after setup.
+connection it uses for installation. Correct hard failures and check again.
+You can retry after a connection error. With strict host key checking off,
+setup can pin a new key even though the standalone check requires a trusted key.
+Restore any temporary SSH settings after setup.
 
 | Code | What to do |
 | --- | --- |
 | `host_key_rejected` | Verify the fingerprint and update the trusted `known_hosts` entry. |
-| `auth_password_disabled_scale` | In Credentials > Users, edit the setup user and enable **Allow SSH Login with Password**. In System > Services > SSH enable **Allow Password Authentication**. The user setting also controls root password login. |
+| `auth_password_disabled_scale` | Use key login, or in Credentials > Users edit the setup user (including root). Turn on **SSH Access**. If **Disable Password** is checked, clear it and set a password. Then select **Allow SSH Login with Password (not recommended)**. In System > Services > SSH enable **Allow Password Authentication**. |
 | `auth_password_disabled_core` | In Services > SSH > Configure enable **Allow Password Authentication** and, for root, **Log in as Root with Password**. |
 | `auth_password_disabled_linux` | On Linux or QuantaStor check `PasswordAuthentication`, `PermitRootLogin` for root and `Match` blocks in `/etc/ssh/sshd_config`. Reload sshd after changes. |
 | `auth_publickey_disabled` | Check `PubkeyAuthentication` or use another setup account. |
@@ -177,7 +179,7 @@ Correct the problem and check again. Restore any temporary SSH settings after se
 | `platform_mismatch` | Verify the target and switch Platform to the detected system. |
 | `scale_midclt_missing`, `core_midclt_missing` | Check Platform and the setup user's PATH for `midclt`. |
 | `scale_account_required` | Create or correct the local service account in Credentials > Users with a home under `/mnt` or `/home`. |
-| `core_account_missing`, `core_home_invalid`, `core_home_outside_mnt` | Provide a Home directory under `/mnt/POOL/` for creation or correct the account in Accounts > Users. |
+| `core_account_missing`, `core_home_invalid`, `core_home_outside_mnt` | Provide a Home directory under `/mnt` on a pool for creation or correct the account in Accounts > Users. |
 | `sudo_password_required` | Use root or a setup user with passwordless sudo for `sudo -n true` and `sudo -n /bin/sh -s`. |
 | `sudo_visudo_required`, `sudo_includedir_missing`, `sudo_includedir_unwritable` | On Linux or QuantaStor check `visudo`, the active includedir in `/etc/sudoers` and root write access to that directory. CORE and SCALE use middleware instead. |
 | `preflight_failed` | Check the setup user's shell and permissions. Admin could not confirm the checks. |

@@ -46,9 +46,10 @@ CORE_SERVICE_HOME_INVALID_DETAIL = (
 _BOOTSTRAP_REFUSAL_PREFIX = "TNJ_BOOTSTRAP_REFUSAL="
 _BOOTSTRAP_REFUSALS = {
     "auth_password_disabled_scale": (
-        "In Credentials > Users, edit the setup user and enable 'Allow SSH Login with Password'. "
-        "In System > Services > SSH, enable 'Allow Password Authentication'. For root, the user setting "
-        "also controls PermitRootLogin. Restore both settings after setup."
+        "Use key login, or in Credentials > Users edit the setup user (including root). Turn on 'SSH Access'. "
+        "If 'Disable Password' is checked, clear it and set a password. Then select "
+        "'Allow SSH Login with Password (not recommended)'. In System > Services > SSH, enable "
+        "'Allow Password Authentication'. Restore temporary settings after setup."
     ),
     "auth_password_disabled_core": (
         "In Services > SSH > Configure, enable 'Allow Password Authentication' and, for root, "
@@ -62,7 +63,6 @@ _BOOTSTRAP_REFUSALS = {
     "auth_failed_credentials": "SSH rejected the login. Check the setup username and password or key.",
     "host_key_rejected": "Verify the host key fingerprint and update the trusted known_hosts entry before retrying.",
     "sudo_password_required": "The setup user needs passwordless sudo. Log in as root or use an account that can run sudo -n true and sudo -n /bin/sh -s.",
-    "platform_mismatch": "This host looks like {name}. Switch Platform to {name} and retry.",
     "preflight_failed": "Could not verify this host. Check the setup user's shell and permissions, then retry.",
     "user_management_unavailable": "No supported user-management command was found on the remote host.",
     "service_user_invalid": "Service account username is invalid. Nothing was changed on the host.",
@@ -424,7 +424,7 @@ class ServiceAccountBootstrapService:
                 result = run("sudo -n true") if requires_sudo else None
                 if result is None or result.ok:
                     result = run(self._build_bootstrap_command(payload), stdin_data=self._preflight_script(payload))
-                elif result.exit_code and not result.local_failure:
+                elif result.exit_code is not None and result.exit_code > 0 and not result.local_failure:
                     return self._refused(payload, "sudo_password_required", check_only)
             except BootstrapRefused:
                 raise
@@ -469,8 +469,9 @@ class ServiceAccountBootstrapService:
                 f'[ -n "$midclt_path" ] || {_refusal_command("core_midclt_missing")}',
                 f'svc_query={shlex.quote(query)}',
                 *self._core_account_query_lines(),
+                'pool_root=/mnt',
                 f'if [ -z "$svc_id" ]; then {missing}',
-                f'else case "$home_dir" in /mnt/?*) ;; *) {_refusal_command("core_home_outside_mnt")} ;; esac; fi',
+                f'else case "$home_dir" in "$pool_root"/?*) ;; *) {_refusal_command("core_home_outside_mnt")} ;; esac; fi',
             ])
         else:
             lines.append('id "$svc_user" >/dev/null 2>&1 || account=create')
@@ -517,9 +518,13 @@ class ServiceAccountBootstrapService:
         detected = [name for name in _PLATFORM_NAMES if f"TNJ_MISMATCH={name}" in markers]
         if len(detected) == 1 and detected[0] != platform:
             name = _PLATFORM_NAMES[detected[0]]
-            return self._refused(payload, "platform_mismatch", check_only, _BOOTSTRAP_REFUSALS["platform_mismatch"].format(name=name))
+            detail = f"This host looks like {name}. Switch Platform to {name} and retry."
+            return self._refused(payload, "platform_mismatch", check_only, detail)
         if not result.ok:
-            code = _refusal_code(result.stderr) if result.exit_code and result.exit_code > 0 else None
+            if result.exit_code is None or result.exit_code <= 0:
+                detail = "SSH returned no exit status. Check the connection and retry."
+                return self._refused(payload, "ssh_transport_failed", check_only, detail)
+            code = _refusal_code(result.stderr)
             if not code and self._requires_sudo(payload.bootstrap_user) and ssh_failure_reason(result) == "sudo_password_required":
                 code = "sudo_password_required"
             return self._refused(payload, code or "preflight_failed", check_only)
