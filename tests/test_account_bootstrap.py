@@ -815,10 +815,13 @@ class BootstrapRemoteExecTests(unittest.TestCase):
     def test_middleware_preserves_restricted_and_unrelated_keys_without_duplicates(self):
         root, payload, _ = self.scale_fixture()
         identity = " ".join(SYNTHETIC_PUBLIC_KEY.split()[:2])
-        restricted = f'command="echo a b",no-pty {identity} original'
+        restricted = f'command="echo a b",no-pty {identity}'
         other = "ssh-ed25519 OtherSynthetic " + identity
-        self.scale_user["sshpubkey"] = f"{other}\n{restricted}\n{restricted}"
-        self.service.bootstrap_service_account(payload)
+        self.scale_user["sshpubkey"] = f"{other}\r\n{restricted}\r\n{restricted}\r\n"
+        result = self.service.bootstrap_service_account(payload)
+        self.assertEqual(result["key_restricted"], True)
+        self.assertEqual(result["results"][0]["status"], "warn")
+        self.assertIn("restricted", str(result["detail"]))
         update = json.loads((root / "installed").read_text())
         self.assertEqual(update.get("sshpubkey"), f"{other}\n{restricted}")
         self.service.probe_factory = FakeProbe

@@ -35,6 +35,7 @@ pattern = re.compile(r'^[ \t]*(?:(?P<options>(?:[^" \t]|"(?:[^"\\]|\\.)*")+)[ \t
                      + re.escape(kind) + r'[ \t]+' + re.escape(blob) + r'(?=[ \t]|$)')
 lines, seen = [], set()
 for line in existing.rstrip("\n").split("\n") if existing else ():
+    line = line.rstrip("\r")
     match = None if line.lstrip().startswith("#") else pattern.match(line)
     if match:
         options = match["options"]
@@ -46,24 +47,29 @@ if not seen:
     lines.append(key)
 update = json.loads(policy)
 update["sshpubkey"] = "\n".join(lines)
+if seen and None not in seen:
+    print("restricted:", end="")
 print(json.dumps(update, separators=(",", ":")))
 """
 
 _LINUX_KEYS = r"""mkdir -p "$ssh_dir"
 chmod 700 "$ssh_dir"
 touch "$authorized_keys_path"
-present=$(awk -v wanted="$pubkey" '
-    BEGIN { split(wanted, key) }
+present=$(TNJ_PUBLIC_KEY="$pubkey" awk '
+    BEGIN { split(ENVIRON["TNJ_PUBLIC_KEY"], key) }
     /^[ \t]*#/ { next }
     {
-        if ($1 == key[1] && $2 == key[2]) found=1
+        sub(/\r$/, "")
+        if ($1 == key[1] && $2 == key[2]) plain=1
         # The options field can contain quoted whitespace and escaped quotes.
         sub(/^[ \t]*/, "")
         if (sub(/^([^" \t]|"([^"\\]|\\.)*")+[ \t]+/, "") && $1 == key[1] && $2 == key[2]) found=1
     }
-    END { print found+0 }
+    END { print (plain ? 1 : found ? 2 : 0) }
 ' "$authorized_keys_path")
-if [ "$present" = 0 ]; then
+if [ "$present" = 2 ]; then
+    echo TNJ_KEY_RESTRICTED=1
+elif [ "$present" = 0 ]; then
     if [ -s "$authorized_keys_path" ] && [ -n "$(tail -c 1 "$authorized_keys_path")" ]; then
         printf '\n' >> "$authorized_keys_path"
     fi
@@ -493,6 +499,9 @@ class ServiceAccountBootstrapService:
             if key is None:
                 return report
             installed = self._install(payload, *key, run)
+            if installed.get("key_restricted"):
+                return {**installed, "results": [{"host": payload.host, "status": "warn",
+                                                "code": "key_restricted", "guidance": installed["detail"]}]}
             return {**installed, "results": report["results"]}
 
     def _preflight_script(self, payload: SystemSetupBootstrapRequest) -> str:
@@ -642,13 +651,21 @@ class ServiceAccountBootstrapService:
                 record(writes_installed)
         policy_unverified = payload.install_sudo_rules and not sudo_verified
         account_created = details.get("account_created") == "1"
+        restricted = "TNJ_KEY_RESTRICTED=1" in result.stdout.splitlines()
         provisioned = (
             f"Created {payload.service_user} on {payload.host} through the TrueNAS middleware"
             if account_created
             else f"Provisioned {payload.service_user} on {payload.host}"
         )
+        if restricted:
+            provisioned = (
+                "Warning: service login is restricted by existing SSH key options. "
+                "Verify the restrictions or choose a different service key and run setup again. "
+                "No unrestricted copy was added"
+            )
         return {
             "ok": not policy_unverified,
+            "key_restricted": restricted,
             "host": payload.host,
             "platform": payload.platform,
             "bootstrap_user": payload.bootstrap_user,
@@ -663,8 +680,8 @@ class ServiceAccountBootstrapService:
             "permission_target": details.get("permission_target") or details.get("sudoers_path"),
             "key_source": key_source,
             "detail": (
-                f"{provisioned} using one-time setup credentials. "
-                "Those bootstrap credentials were used only for this action and were not written to config.yaml."
+                (f"{provisioned}. " if restricted else f"{provisioned} using one-time setup credentials. ")
+                + "Those bootstrap credentials were used only for this action and were not written to config.yaml."
                 + (" Installed read-only permissions. Identify lights are unavailable: no SES slots found." if no_slots else "")
                 if not policy_unverified else
                 "The requested sudo policy installation could not be verified. Account setup may have completed."
@@ -821,6 +838,7 @@ class ServiceAccountBootstrapService:
                 f"midclt_payload={shlex.quote(midclt_payload or '{}')}",
                 f'midclt_payload=$(printf \'%s\\n\' "$rows" | python3 -I -c {shlex.quote(_MERGE_KEYS)} '
                 f'"$svc_id" "$svc_user" "$home_dir" "$pubkey" "$midclt_payload") || {_refusal_command("key_merge_failed")}',
+                'case "$midclt_payload" in restricted:*) echo TNJ_KEY_RESTRICTED=1; midclt_payload=${midclt_payload#restricted:} ;; esac',
                 'midclt call user.update "$svc_id" "$midclt_payload" >/dev/null 2>&1 || '
                 + _refusal_command(f"{payload.platform}_update_failed"),
             ])
