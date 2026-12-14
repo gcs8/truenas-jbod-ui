@@ -36,14 +36,14 @@ Format (see CONTRIBUTING.md, "Changelog And Release Notes"):
 ### Highlights
 
 - Fixed command-limited sudo setup on TrueNAS SCALE: Admin now installs and verifies the rules for an existing local service account through the TrueNAS middleware. Refs #1793.
-- Admin validation errors no longer return submitted passwords, API keys or other request values. Refs #1808.
-- Fixed TrueNAS CORE Storage Fabric controller reads that failed with "Device busy" when separate SSH sessions overlapped on the same host. Refs #1778.
+- Admin validation errors no longer return submitted passwords, API keys or other request values; each error now carries only its field location, type and message. Refs #1808.
+- Fixed TrueNAS CORE Storage Fabric controller reads that failed with "Device busy" when separate SSH sessions in the same service overlapped on the same host. Refs #1778.
 - Fixed History backup snapshots on setgid parent directories and the bay numbers in 60-bay Connections maps. Refs #1780, #1781.
 
 ### Upgrade notes
 
 - Record your current image digest and take a verified encrypted FULL backup before upgrading. Existing Compose files, overlays, and writer fences stay compatible.
-- On TrueNAS SCALE, create a dedicated local service account (home under `/mnt` or `/home`) before running Admin's account setup. Admin installs that account's passwordless command list through the middleware and replaces any list it already had; it refuses a missing account and immutable built-in accounts such as `truenas_admin` rather than creating or changing them. Refs #1793.
+- On TrueNAS SCALE, create a dedicated local service account (home under `/mnt` or `/home`) before running Admin's account setup. Admin refuses a missing, built-in or immutable account, the UID 950 administrator (`truenas_admin`), members of `builtin_administrators`, and accounts that already have password-required sudo commands or passwordless commands outside the app's policy. On an eligible account it replaces the passwordless command list with the previewed policy. Refs #1793.
 
 ### Security
 
