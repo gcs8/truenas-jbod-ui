@@ -5429,10 +5429,11 @@ class AdminSudoPreviewRouteTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(len(remote_commands), 1)
-        self.assertNotIn("/usr/sbin/smartctl -a /dev/sda", remote_commands[0])
-        self.assertIn("/usr/sbin/smartctl ^-x /dev/", remote_commands[0])
-        self.assertNotIn("/usr/sbin/zpool status -gP", remote_commands[0])
-        self.assertNotIn("/usr/bin/sg_ses -p aes /dev/sg*", remote_commands[0])
+        installed = remote_commands[0].split("midclt_payload=", 1)[1]
+        self.assertNotIn("/usr/sbin/smartctl -a /dev/sda", installed)
+        self.assertIn("/usr/sbin/smartctl ^-x /dev/", installed)
+        self.assertNotIn("/usr/sbin/zpool status -gP", installed)
+        self.assertNotIn("/usr/bin/sg_ses -p aes /dev/sg*", installed)
 
     def test_saved_sudo_commands_are_sanitized_like_request_supplied_commands(self) -> None:
         # An over-long saved line must go through the same request-model validator (per-item
