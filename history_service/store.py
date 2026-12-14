@@ -1653,9 +1653,7 @@ class HistoryStore:
 
     @contextmanager
     def _probe_recovery_connection(self) -> Iterator[sqlite3.Connection]:
-        # Never cross a restore or a FULL publication. Keep the intent check
-        # atomic with opening the database, but don't wait for SQLite or hold
-        # the writer fence while enumerating retained evidence.
+        # Fence the intent check and database read, not the evidence scan.
         with history_write_lock(self.file_path, blocking=False):
             self._require_no_pending_quarantine_intent()
             self._require_no_pending_lifecycle_markers()
