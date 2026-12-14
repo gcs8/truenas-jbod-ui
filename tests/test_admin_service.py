@@ -5387,10 +5387,9 @@ class AdminSudoPreviewRouteTests(unittest.TestCase):
         route = next(route for route in admin_app.routes if route.path == "/api/admin/system-setup/bootstrap")
         remote_commands: list[str] = []
 
-        class RecordingProbe:
-            def __init__(self, config: SSHConfig) -> None:
-                self.config = config
+        from tests.test_account_bootstrap import FakeProbe
 
+        class RecordingProbe(FakeProbe):
             def run_command_sync(self, command: str, *, stdin_data: str | None = None) -> SSHCommandResult:
                 remote_commands.append(f"{command}\n{stdin_data or ''}")
                 return SSHCommandResult(

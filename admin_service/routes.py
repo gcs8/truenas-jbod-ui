@@ -64,6 +64,7 @@ from admin_service.route_support import (
     validate_admin_export_policy,
 )
 from admin_service.services.account_bootstrap import (
+    BootstrapRefused,
     ServiceAccountBootstrapService,
     saved_sudo_commands_for_system,
 )
@@ -1232,8 +1233,7 @@ def build_router(admin_settings: Any) -> APIRouter:
             }
         )
 
-    @router.post("/api/admin/system-setup/bootstrap")
-    async def bootstrap_service_account(payload: SystemSetupBootstrapRequest) -> JSONResponse:
+    async def run_account_setup(payload: SystemSetupBootstrapRequest, *, check_only: bool) -> JSONResponse:
         settings = reload_app_settings()
         bootstrap_service = ServiceAccountBootstrapService(
             settings.config_file,
@@ -1256,10 +1256,21 @@ def build_router(admin_settings: Any) -> APIRouter:
                         ),
                     }
                 )
-            result = await asyncio.to_thread(bootstrap_service.bootstrap_service_account, payload)
+            action = bootstrap_service.preflight if check_only else bootstrap_service.bootstrap_service_account
+            result = await asyncio.to_thread(action, payload)
+        except BootstrapRefused as exc:
+            return JSONResponse(exc.report, status_code=400)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return JSONResponse(result)
+
+    @router.post("/api/admin/system-setup/preflight")
+    async def preflight_service_account(payload: SystemSetupBootstrapRequest) -> JSONResponse:
+        return await run_account_setup(payload, check_only=True)
+
+    @router.post("/api/admin/system-setup/bootstrap")
+    async def bootstrap_service_account(payload: SystemSetupBootstrapRequest) -> JSONResponse:
+        return await run_account_setup(payload, check_only=False)
 
     @router.post("/api/admin/system-setup/sudoers-preview")
     async def preview_sudoers_file(payload: SystemSetupSudoPreviewRequest) -> JSONResponse:
