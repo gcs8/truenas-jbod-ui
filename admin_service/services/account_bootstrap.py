@@ -116,6 +116,7 @@ _BOOTSTRAP_REFUSALS = {
         "Use visudo to check for an active @includedir /etc/sudoers.d or /usr/local/etc/sudoers.d in /etc/sudoers."
     ),
     "sudo_includedir_unwritable": "The active sudo includedir is missing or not writable. Check the directory and root access.",
+    "linux_admin": "This user has administrative privileges. Use a dedicated service account outside admin groups and without ALL grants.",
     "sudo_validation_failed": "Unable to verify sudo policy: default policy validation failed or exceeded its bounds.",
     "sudo_root_unsupported": "Unable to verify sudo policy: the default policy root is unsupported.",
     "sudo_rule_limit": "Exact sudo policy exceeds 4096 rules. Upgrade to sudo 1.9.10 or newer and retry.",
@@ -522,7 +523,7 @@ class ServiceAccountBootstrapService:
             'account=present',
         ]
         if payload.platform == "scale":
-            lines.extend(self._scale_account_lookup_script(user))
+            lines.extend(self._scale_account_lookup_script(user, payload.install_sudo_rules))
         elif payload.platform == "core":
             try:
                 missing = "account=create" if self._core_service_home(payload) else _refusal_command("core_account_missing")
@@ -541,14 +542,18 @@ class ServiceAccountBootstrapService:
             lines.append('id "$svc_user" >/dev/null 2>&1 || account=create')
             if payload.install_sudo_rules:
                 lines.extend(self._linux_sudo_checks())
-                lines.extend([
-                    f'sudoers_path="$sudoers_dir/{self._sudoers_filename(user)}"',
-                    'policy_check=$(mktemp)',
-                    "trap 'rm -f \"$policy_check\"' EXIT",
-                    'remove_other=0', SCAN,
-                    'if (ulimit -f 128 && timeout 10 visudo -c > "$policy_check" 2>&1); then scan_grants;',
-                    f'else {_refusal_command("sudo_validation_failed")}; fi',
-                ])
+            else:
+                lines.extend(['sudoers_dir=', 'sudo_mode=exact', 'export LC_ALL=C'])
+            lines.extend([
+                f'sudoers_path="$sudoers_dir/{self._sudoers_filename(user)}"',
+                'policy_check=$(mktemp)',
+                "trap 'rm -f \"$policy_check\"' EXIT",
+                'remove_other=0', SCAN,
+                'if ! command -v visudo >/dev/null && ! command -v sudo >/dev/null; then scan_grants;',
+                'elif (ulimit -f 128 && timeout 10 visudo -c > "$policy_check" 2>&1); then scan_grants;',
+                f'else {_refusal_command("sudo_validation_failed")}; fi',
+            ])
+            if payload.install_sudo_rules:
                 lines.append('echo "TNJ_SUDO=$sudo_version:$sudo_mode"')
                 lines.append(f'[ -d "$sudoers_dir" ] && [ -w "$sudoers_dir" ] || {_refusal_command("sudo_includedir_unwritable")}')
         return "\n".join([
@@ -601,7 +606,10 @@ class ServiceAccountBootstrapService:
             if not code and self._requires_sudo(payload.bootstrap_user) and ssh_failure_reason(result) == "sudo_password_required":
                 code = "sudo_password_required"
             code = code or "preflight_failed"
-            return self._refused(payload, code, check_only, _refusal_detail(platform, code, result.stderr))
+            detail = _refusal_detail(platform, code, result.stderr)
+            if code == "linux_admin":
+                detail += grant_notes(result.stdout)
+            return self._refused(payload, code, check_only, detail)
         create = "TNJ_ACCOUNT=create" in markers
         if detected or create == ("TNJ_ACCOUNT=present" in markers):
             return self._refused(payload, "preflight_failed", check_only)
@@ -808,7 +816,7 @@ class ServiceAccountBootstrapService:
                 service_user=service_user,
             )
         elif payload.platform == "scale":
-            account_lines = self._scale_account_lookup_script(service_user)
+            account_lines = self._scale_account_lookup_script(service_user, payload.install_sudo_rules)
         else:
             account_lines = [
                 "if id \"$svc_user\" >/dev/null 2>&1; then",
@@ -899,7 +907,7 @@ class ServiceAccountBootstrapService:
         )
 
     @staticmethod
-    def _scale_account_lookup_script(service_user: str) -> list[str]:
+    def _scale_account_lookup_script(service_user: str, install: bool) -> list[str]:
         # SCALE ships Python with middleware. Decode the selected fields as JSON:
         # command regexes contain punctuation and escaped quotes, not shell text.
         query = json.dumps([["username", "=", service_user], ["local", "=", True]], separators=(",", ":"))
@@ -908,7 +916,9 @@ class ServiceAccountBootstrapService:
             "sudo_commands", "sudo_commands_nopasswd",
         ]
         # Recognize our previous write grants even when downgrading to read-only.
-        allowed = _replaceable("scale")
+        allowed = _replaceable("scale") if install else json.dumps(
+            READ_SUDO_COMMANDS_BY_PLATFORM["scale"] + WRITE_SUDO_COMMANDS_BY_PLATFORM["scale"]
+        )
         options = json.dumps({"select": fields}, separators=(",", ":"))
         parse_account = r"""
 import json, sys
@@ -1113,7 +1123,7 @@ print(str(user["id"]) + ":" + home)
             "  policy=${policy%.}",
             f"  [ ${{#policy}} -le 65536 ] || {_refusal_command('sudo_root_too_large')}",
             "  included_dirs=$(printf '%s\\n' \"$policy\" | awk '",
-            r"    /\\$/ { bad=1 }",
+            r"    /\\$/ && $0 !~ /^[ \t]*#([^0-9]|$)/ { bad=1 }",
             "    $1 ~ /^[@#]include/ {",
             "      if (($1 != \"#includedir\" && $1 != \"@includedir\") ||",
             "          ($2 != \"/etc/sudoers.d\" && $2 != \"/usr/local/etc/sudoers.d\") ||",
@@ -1253,6 +1263,7 @@ done""",
             '  sudoers_path="$sudoers_dir/$sudoers_filename"',
             f"  svc_user={shlex.quote(service_user)}",
             f"  remove_other={int(remove)}",
+            '  exec 9<"$sudoers_dir"; flock -n 9 || exit 1',
             '  temp_sudoers_path=$(mktemp "$sudoers_dir/.jbod-new.XXXXXX")',
             '  policy_check=$(mktemp "$sudoers_dir/.jbod-policy.XXXXXX")',
             TRANSACTION, SCAN,
@@ -1281,7 +1292,7 @@ done""",
             f"    {_refusal_command('sudo_fragment_invalid')}",
             '  scan_grants',
             '  if [ -f "$sudoers_path" ]; then save_fragment "$sudoers_path"; fi',
-            "  trap 'rm -f \"$sudoers_path\"; finish_policy' EXIT",
+            "  trap 'set +e; rm -f \"$sudoers_path\"; finish_policy' EXIT",
             '  mv "$temp_sudoers_path" "$sudoers_path"',
             "  check_sudo_policy",
             '  grep -Fxq "$sudoers_path: parsed OK" "$policy_check" ||',

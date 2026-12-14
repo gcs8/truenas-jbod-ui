@@ -13,7 +13,9 @@ run account setup again after adding or replacing disks or changing device
 paths, on each affected node. After moving from a hand-made sudo setup, use
 **Check setup** to review other direct grants, then **Remove other sudo grants
 for this user** to remove dedicated fragments during setup. Review remaining
-mixed files and `/etc/sudoers` separately. TrueNAS setup accepts known older
+mixed files and `/etc/sudoers` separately. Check `sudo -l -U <user>` for
+additional group and alias grants the scan cannot see. Admin reports a
+root-only backup directory for recovery. TrueNAS setup accepts known older
 passwordless entries and names foreign commands to check in the user editor.
 
 For [v0.24.3](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/archive/RELEASE_NOTES_0.24.3.md),

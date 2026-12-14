@@ -816,6 +816,7 @@ class BootstrapRemoteExecTests(unittest.TestCase):
         _, payload, _ = self.scale_fixture()
         self.scale_user["sudo_commands_nopasswd"] = ["/usr/bin/sg_ses", "/usr/sbin/smartctl -x *"]
         self.assertTrue(self.service.preflight(payload)["ok"])
+        self.assertFalse(self.service.preflight(payload.model_copy(update={"install_sudo_rules": False}))["ok"])
         self.scale_user["sudo_commands_nopasswd"] = ["/opt/bin/foreign --private", "ALL"]
         refusal = self.service.preflight(payload)
         self.assertFalse(refusal["ok"])
@@ -1395,6 +1396,7 @@ class BootstrapPolicyEvidenceTests(unittest.TestCase):
                 (identity / "type").write_text(kind)
                 (identity / "inquiry").write_bytes(inquiry)
             block = remap(block).replace("cd /dev", f"cd {shlex.quote(str(dev))}")
+            block = block.replace("/var/lib/truenas-jbod-ui", str(root / 'archive'))
             block = block.replace("/sys/class/scsi_generic", str(root / "sys"))
             block = block.replace('-b "$node"', '-f "$node"').replace('-c "$node"', '-f "$node"')
             block = block.replace('timeout 3 /usr/bin/sg_ses -p aes', 'timeout 3 read_aes')
@@ -1409,6 +1411,7 @@ class BootstrapPolicyEvidenceTests(unittest.TestCase):
             stub = (
                 f'sudo() {{ echo {shlex.quote(banner)}; }}\n'
                 'install_sudo=1; svc_user=jbodmap\n'
+                'id() { case "$1" in -u) echo 1234;; -Gn) echo operators;; *) echo 42;; esac; }\n'
                 f'read_aes() {{ echo "probe=$1" >> "{root}/probes"; echo {shlex.quote(aes)}; }}\n'
                 'visudo() {\n'
                 + ('return 1\n' if validator == 'fail' else
@@ -1452,6 +1455,23 @@ class BootstrapPolicyEvidenceTests(unittest.TestCase):
             else:
                 self.assertEqual(files, source)
 
+
+    def test_deny_and_shared_grants_stay_and_admin_accounts_stop(self):
+        files = {"deny": "jbodmap ALL=(root) !/bin/id\n",
+                 "team @+": "# comment \\\njbodmap, \\\n alice ALL=(root) SETENV: NOPASSWD: /bin/date\n",
+                 "number": "#1234 ALL=(root) /bin/ls\n"}
+        policy = "@includedir /etc/sudoers.d\n"
+        done, _, _ = self.run_policy(policy, fragments=files, remove=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("deny", files)
+        self.assertIn("team @+", files)
+        self.assertIn("team @+:unsafe:date", done.stdout)
+        self.assertIn("number:unsafe:ls", done.stdout)
+        for who in ("jbodmap", "%operators"):
+            rule = f"{who} ALL=(root) /bin/id : ALL=(ALL) NOPASSWD: ALL\n"
+            check, _, _ = self.run_policy(policy + rule, preflight=True)
+            self.assertIn("linux_admin", check.stderr)
+            self.assertIn("id,ALL", check.stdout)
 
     def test_preflight_reports_version_boundary_without_echoing_untrusted_banners(self):
         service = ServiceAccountBootstrapService("unused.yaml")
