@@ -108,6 +108,7 @@ def add_system(admin, directory, platform, port):
         "ssh_commands": ["lsblk -OJ"], "ssh_commands_action": "replace",
     })
     assert saved["ok"] and saved["system"]["id"] == SYSTEM["id"]
+    return key["public_key"]
 
 
 def capability(ui):
@@ -173,7 +174,7 @@ def appliance(tag, platform):
         assert not owned()
 
 
-def verify_policy(cid, platform, writes, mode, iteration):
+def verify_policy(cid, platform, writes, mode, iteration, public_key):
     from admin_service.services.account_bootstrap import READ_SUDO_COMMANDS_BY_PLATFORM, WRITE_SUDO_COMMANDS_BY_PLATFORM
 
     expected = list(READ_SUDO_COMMANDS_BY_PLATFORM[platform])
@@ -185,6 +186,10 @@ def verify_policy(cid, platform, writes, mode, iteration):
         assert calls.count("user.create") == int(platform == "core")
         account = json.loads(docker("exec", cid, "cat", "/run/robot-user.json"))
         assert account["sudo_commands_nopasswd" if platform == "scale" else "sudo_commands"] == expected
+        # Both grants use the same generated key. A duplicate must fail even if login succeeds.
+        assert account["sshpubkey"] == public_key
+        path = f"{account['home']}/.ssh/authorized_keys"
+        assert docker("exec", "-u", SYSTEM["user"], cid, "cat", path) == public_key
         return
     docker("exec", cid, "visudo", "-c")
     if mode == "exact":
@@ -210,7 +215,7 @@ def exercise(profile, directory, cid, ssh_port, password, admin):
     from app.services.bootstrap_grants import _receipt
 
     platform, mode = profile["platform"], profile.get("mode")
-    add_system(admin, directory, platform, ssh_port)
+    public_key = add_system(admin, directory, platform, ssh_port)
     payload = {
         "host": HOST, "port": ssh_port, "platform": platform, "bootstrap_user": "root",
         "bootstrap_password": password, "bootstrap_strict_host_key_checking": True,
@@ -268,7 +273,7 @@ def exercise(profile, directory, cid, ssh_port, password, admin):
             assert installed["write_rules_installed"] == writes and installed["write_unavailable_reason"] == row.get("reason")
             expected = f"{platform}:{'write' if writes else 'read'}"
             assert receipt.read_text() == expected + "\n"
-            verify_policy(cid, platform, writes, mode, iteration)
+            verify_policy(cid, platform, writes, mode, iteration, public_key)
             status = capability(ui)
             assert status["label"] == "SSH sudo writes" and status["status"] == row["status"]
             assert row["summary"] in status["summary"]
