@@ -19,6 +19,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from types import TracebackType
+from weakref import WeakValueDictionary
 
 import paramiko
 from paramiko.transport import Transport
@@ -97,10 +98,10 @@ MAX_PARALLEL_CHANNELS_PER_CONNECTION = 8
 DEFAULT_PLANNED_PARALLEL_CHANNELS = 4
 # FreeBSD's mpr(4) and mps(4) drivers take one MPTIOCTL_PASS_THRU at a time per
 # controller and answer EBUSY to the next, and mprutil and mpsutil send every
-# read through it, so an overlapping `mprutil show ...` exits 1. A planned
-# session runs commands that name either program one at a time; every other
-# command keeps its parallel channel.
+# read through it. Serialize those reads across sessions to the same target.
 _CONTROLLER_PASSTHRU_PROGRAM_RE = re.compile(r"(?<![\w.-])(?:mprutil|mpsutil)(?![\w.-])")
+_CONTROLLER_PASSTHRU_LOCKS: WeakValueDictionary[tuple[str, int], threading.Lock] = WeakValueDictionary()
+_CONTROLLER_PASSTHRU_LOCKS_GUARD = threading.Lock()
 # How long the app keeps a finished connection open for the next SSH call to the
 # same host. A refresh makes several SSH calls, and the browser refreshes every
 # 30 s by default; outliving that interval lets them all share one login, which
@@ -929,6 +930,24 @@ class SSHProbe:
             )
         return self._run_command_sync(command, stdin_data=stdin_data, timeout_seconds=timeout_seconds)
 
+    @contextmanager
+    def _controller_passthru(self, command: str, cancellation: _WorkerCancellation | None):
+        """Take the target lock before any channel slot and hold it through channel close."""
+        if _CONTROLLER_PASSTHRU_PROGRAM_RE.search(command) is None:
+            yield
+            return
+        host = normalize_ssh_host(self.config.host) or self.config.host.strip().lower()
+        cancellation = cancellation or _WorkerCancellation()
+        cancellation.check()
+        with _CONTROLLER_PASSTHRU_LOCKS_GUARD:
+            lock = _CONTROLLER_PASSTHRU_LOCKS.setdefault((host, self.config.port), threading.Lock())
+        while not lock.acquire(timeout=0.05):
+            cancellation.check()
+        try:
+            yield
+        finally:
+            lock.release()
+
     def _run_commands_sync(
         self,
         commands: Iterable[str] | None = None,
@@ -948,7 +967,8 @@ class SSHProbe:
             with self._owned_client(_cancel) as (client, reused):
                 for command in command_list:
                     _cancel.check()
-                    results.append(self._run_single_command(client, command, stdin_data=stdin_data, _cancel=_cancel))
+                    with self._controller_passthru(command, _cancel):
+                        results.append(self._run_single_command(client, command, stdin_data=stdin_data, _cancel=_cancel))
         except Exception as exc:
             error_message = str(exc) or exc.__class__.__name__
             failure = classify_ssh_exception(exc)
@@ -1038,17 +1058,10 @@ class SSHProbe:
         logged_width = [1 if single_group else width]
         root_error: list[Exception | None] = [None]
         root_error_lock = threading.Lock()
-        controller_passthru_lock = threading.Lock()
 
         def run_one(command: str) -> SSHCommandResult:
-            if _CONTROLLER_PASSTHRU_PROGRAM_RE.search(command) is None:
+            with self._controller_passthru(command, _cancel):
                 return run_channel(command)
-            while not controller_passthru_lock.acquire(timeout=0.05):
-                _cancel.check()
-            try:
-                return run_channel(command)
-            finally:
-                controller_passthru_lock.release()
 
         def run_channel(command: str) -> SSHCommandResult:
             while True:
@@ -1272,7 +1285,7 @@ class SSHProbe:
     ) -> SSHCommandResult:
         _cancel = _cancel or _WorkerCancellation()
         try:
-            with self._owned_client(_cancel) as (client, _reused):
+            with self._owned_client(_cancel) as (client, _reused), self._controller_passthru(command, _cancel):
                 return self._run_single_command(
                     client,
                     command,
@@ -1625,9 +1638,10 @@ class SSHSession:
                 if _cancel is not None:
                     _cancel.register(client)
                     _cancel.check()
-                return self._probe._run_single_command(
-                    client, command, timeout_seconds=timeout_seconds, _cancel=_cancel,
-                )
+                with self._probe._controller_passthru(command, _cancel):
+                    return self._probe._run_single_command(
+                        client, command, timeout_seconds=timeout_seconds, _cancel=_cancel,
+                    )
             finally:
                 if _cancel is not None:
                     _cancel.discard(client)
