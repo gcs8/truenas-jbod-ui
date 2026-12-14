@@ -116,6 +116,9 @@ _BOOTSTRAP_REFUSALS = {
     "sudo_includedir_unwritable": "The active sudo includedir is missing or not writable. Check the directory and root access.",
     "sudo_validation_failed": "Unable to verify sudo policy: default policy validation failed or exceeded its bounds.",
     "sudo_root_unsupported": "Unable to verify sudo policy: the default policy root is unsupported.",
+    "sudo_rule_limit": "Exact sudo policy exceeds 4096 rules. Upgrade to sudo 1.9.10 or newer and retry.",
+    "sudo_no_devices": "No supported devices were found for exact sudo rules. Check device access and retry.",
+    "sudo_no_slots": "No SES slot numbers found for identify rules. Check sg_ses or retry without write access.",
     "sudo_fragment_invalid": "Unable to verify sudo policy: the requested fragment failed validation.",
     "sudo_fragment_unconfirmed": (
         "Unable to verify sudo policy: the installed file is not confirmed in the default policy; inspect it manually."
@@ -477,6 +480,7 @@ class ServiceAccountBootstrapService:
             lines.append('id "$svc_user" >/dev/null 2>&1 || account=create')
             if payload.install_sudo_rules:
                 lines.extend(self._linux_sudo_checks())
+                lines.append('echo "TNJ_SUDO=$sudo_version:$sudo_mode"')
                 lines.append(f'[ -d "$sudoers_dir" ] && [ -w "$sudoers_dir" ] || {_refusal_command("sudo_includedir_unwritable")}')
         return "\n".join([
             "set -eu", f"svc_user={shlex.quote(user)}", "check_host() {", *lines,
@@ -544,6 +548,17 @@ class ServiceAccountBootstrapService:
             "host": payload.host, "status": "warn" if create else "pass", "guidance": detail,
             "platform": platform, "service_user_exists": not create, "sudo_path": sudo_path,
         }
+        if sudo_path == "includedir":
+            # Admit only a bounded version token and a fixed mode, never the banner.
+            marker = next((line for line in markers if line.startswith("TNJ_SUDO=")), "")
+            match = re.fullmatch(
+                r"TNJ_SUDO=([0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}(?:p[0-9]{1,4})?):(regex|exact)", marker,
+            )
+            version, mode = match.groups() if match else ("unknown", "exact")
+            description = ("regex rules" if mode == "regex" else
+                           "exact per-device rules; re-run setup after adding or replacing disks")
+            detail += f"\nSudo {version}: {description}."
+            row.update(sudo_version=version, sudo_mode=mode, guidance=detail)
         return {"ok": True, "detail": detail, "results": [row]}
 
     def _install(
@@ -699,16 +714,6 @@ class ServiceAccountBootstrapService:
             if payload.install_sudo_rules and middleware
             else ""
         )
-        sudoers_content = (
-            self._build_sudoers_content(
-                service_user,
-                payload.platform,
-                payload.sudo_commands,
-                allow_write_commands=payload.allow_write_commands,
-            )
-            if payload.install_sudo_rules and not middleware
-            else ""
-        )
         if payload.platform == "core":
             invalid_home = False
             try:
@@ -779,12 +784,13 @@ class ServiceAccountBootstrapService:
                     f'  installed=$(scale_account "$midclt_payload") || {_refusal_command("scale_policy_unverified")}',
                     f'  [ "$installed" = "$svc_account" ] || {_refusal_command("scale_policy_unverified")}',
                 ])
-        else:
-            script_lines.extend(
-                [
-                    *self._linux_sudo_policy_script(service_user, sudoers_content).splitlines(),
-                ]
+        elif payload.install_sudo_rules:
+            commands = self._resolve_sudo_commands(
+                payload.platform, payload.sudo_commands, allow_write_commands=payload.allow_write_commands,
             )
+            script_lines.extend(self._linux_sudo_policy_script(service_user, payload.platform, commands).splitlines())
+        else:
+            script_lines.append("  :")
         script_lines.extend(
             [
             "fi",
@@ -1014,10 +1020,103 @@ print(f"{identifier}:{home}")
             "    fi",
             "  done",
             f"  [ -n \"$sudoers_dir\" ] || {_refusal_command('sudo_includedir_missing')}",
+            # LC_ALL=C. Only trust the first line of a successful sudo -V, not
+            # a plugin version, a diagnostic, or a prerelease we cannot classify.
+            r"""  banner=$(timeout 3 sudo -V 2>/dev/null) || banner=
+  release=$(printf '%s\n' "$banner" | awk '
+    NR == 1 && /^Sudo version [0-9]+\.[0-9]+\.[0-9]+(p[0-9]+)?$/ {
+      split($3, v, /[.p]/)
+      for (i in v) if (length(v[i]) > 4) exit
+      modern = v[1]+0 > 1 || (v[1]+0 == 1 && (v[2]+0 > 9 || (v[2]+0 == 9 && v[3]+0 >= 10)))
+      print $3 ":" (modern ? "regex" : "exact")
+    }')
+  release=${release:-unknown:exact}
+  sudo_version=${release%:*}
+  sudo_mode=${release#*:}""",
         ]
 
+    @staticmethod
+    def _exact_sudo_script(service_user: str, platform: str, mdadm: bool, writes: bool) -> str:
+        # Run in a subshell. Filter names *before* newline framing, then accept
+        # only whole devices the inventory readers use. Never emit a raw glob.
+        service_user = validate_posix_service_user(service_user)
+        return "\n".join([
+            f"user={shlex.quote(service_user)}",
+            f"platform={shlex.quote(platform)}",
+            f"writes={int(writes)}",
+            f"limit() {{ {_refusal_command('sudo_rule_limit')}; }}",
+            r"""cd /dev
+count=0
+identified=0
+grant() {
+    count=$((count + 1))
+    [ "$count" -le 4096 ] || limit
+    printf '%s ALL=(root) NOPASSWD: %s\n' "$user" "$1"
+}
+printf 'Defaults:%s !requiretty\n' "$user"
+""",
+            'grant "/usr/sbin/mdadm --detail --scan"' if mdadm else "",
+            r"""devices=$(
+    for name in sg* sd* hd* vd* xvd* dasd* mmcblk* boot nvme* disk/by-id/scsi-*; do
+        case "$name" in *[!a-zA-Z0-9_./+-]*) continue ;; esac
+        printf '%s\n' "$name"
+    done | awk -v platform="$platform" '
+        /^sg[0-9]+$/ || /^nvme[0-9]+(n[0-9]+)?$/ || /^sd[a-z]+$/ { print; next }
+        platform == "linux" && (/^(hd|vd|xvd|dasd)[a-z]+$/ || /^mmcblk[0-9]+$/ || $0 == "boot") { print }
+        platform == "quantastor" && /^disk\/by-id\/scsi-[a-zA-Z0-9_+.-]+$/ && !/-part[0-9]+$/ { print }
+    '
+)
+for node in $devices; do
+    dev=/dev/$node
+    case "$node" in
+        sg*)
+            [ -c "$node" ] && [ ! -L "$node" ] || continue
+            grant "/usr/bin/sg_ses -p aes $dev"
+            grant "/usr/bin/sg_ses -p ec $dev"
+            grant "/usr/bin/sg_ses --join --filter $dev"
+            # Identify uses the AES device slot number, not the element
+            # index or the position in the list. Never guess a range.
+            [ "$writes" = 1 ] || continue
+            aes=$(timeout 3 /usr/bin/sg_ses -p aes "$dev" 2>/dev/null) || continue
+            slots=$(printf '%s\n' "$aes" | awk '
+                tolower($0) ~ /device slot number:[[:space:]]*[0-9]+[[:space:]]*$/ {
+                    sub(/^.*:[[:space:]]*/, "")
+                    if ($1+0 < 256 && !seen[$1+0]++) print $1+0
+                }')
+            for slot in $slots; do
+                grant "/usr/bin/sg_ses --dev-slot-num\=$slot --set\=ident $dev"
+                grant "/usr/bin/sg_ses --dev-slot-num\=$slot --clear\=ident $dev"
+                identified=1
+            done
+            continue ;;
+        nvme*n*)
+            [ -b "$node" ] && [ ! -L "$node" ] || continue
+            if [ "$platform" = linux ]; then grant "/usr/sbin/nvme id-ns -o json $dev"; fi ;;
+        nvme*)
+            [ -c "$node" ] && [ ! -L "$node" ] || continue
+            if [ "$platform" = linux ]; then
+                grant "/usr/sbin/nvme smart-log -o json $dev"
+                grant "/usr/sbin/nvme id-ctrl -o json $dev"
+            fi ;;
+        boot|disk/by-id/*) [ -b "$node" ] || continue ;;
+        *) [ -b "$node" ] && [ ! -L "$node" ] || continue ;;
+    esac
+    # Only generic Linux boot media force a smartctl device type.
+    options=-x
+    if [ "$node" = boot ]; then options='-d scsi -x'; fi
+    for binary in /usr/sbin/smartctl /usr/local/sbin/smartctl; do
+        grant "$binary $options -j $dev"
+        grant "$binary $options $dev"
+    done
+done""",
+            f'[ "$count" -gt 0 ] || {_refusal_command("sudo_no_devices")}',
+            f'[ "$writes" = 0 ] || [ "$identified" = 1 ] || {_refusal_command("sudo_no_slots")}',
+        ])
+
     @classmethod
-    def _linux_sudo_policy_script(cls, service_user: str, sudoers_content: str) -> str:
+    def _linux_sudo_policy_script(
+        cls, service_user: str, platform: str, commands: tuple[str, ...],
+    ) -> str:
         sudoers_filename = cls._sudoers_filename(service_user)
         return "\n".join([
             *cls._linux_sudo_checks(),
@@ -1035,9 +1134,17 @@ print(f"{identifier}:{home}")
             f"      {_refusal_command('sudo_root_unsupported')}",
             "  }",
             "  check_sudo_policy",
-            "  cat > \"$temp_sudoers_path\" <<'EOF_SUDOERS'",
-            sudoers_content,
+            '  if [ "$sudo_mode" = regex ]; then',
+            "    cat > \"$temp_sudoers_path\" <<'EOF_SUDOERS'",
+            cls._render_sudoers(service_user, platform, commands),
             "EOF_SUDOERS",
+            "  else (",
+            cls._exact_sudo_script(
+                service_user, platform, mdadm="/usr/sbin/mdadm --detail --scan" in commands,
+                writes=all(command in commands for command in LINUX_SG_SES_SUDO_COMMANDS[3:]),
+            ),
+            '  ) > "$temp_sudoers_path"',
+            "  fi",
             '  chmod 440 "$temp_sudoers_path"',
             '  timeout 10 visudo -cf "$temp_sudoers_path" >/dev/null 2>&1 ||',
             f"    {_refusal_command('sudo_fragment_invalid')}",
@@ -1158,11 +1265,12 @@ print(f"{identifier}:{home}")
             "filename": filename,
             "path_candidates": path_candidates,
             "detail": (
-                "Bootstrap writes this file only to a directly included sudoers.d directory, "
-                "then requires bounded visudo validation of the default policy and installed file. "
-                "Unsupported include layouts fail verification. "
+                "This preview shows regex rules for sudo 1.9.10 or newer. Check setup reports the host's mode. "
+                "Older or unknown versions use exact per-device rules. This preview cannot see the host's devices. "
+                "Re-run setup after adding or replacing disks in that mode. "
+                "Bootstrap requires a directly included sudoers.d directory and checks the policy with visudo. "
                 + (
-                    "Read commands plus the opted-in identify and disk inventory write commands are included."
+                    "Read commands and the opted-in identify commands are included."
                     if allow_write_commands
                     else "Only read commands are included; write actions are not granted."
                 )
@@ -1194,6 +1302,10 @@ print(f"{identifier}:{home}")
             requested_commands,
             allow_write_commands=allow_write_commands,
         )
+        return cls._render_sudoers(service_user, platform, commands)
+
+    @staticmethod
+    def _render_sudoers(service_user: str, platform: str, commands: tuple[str, ...]) -> str:
         alias_name = f"JBODMAP_{re.sub(r'[^A-Z0-9]+', '_', platform.upper())}_CMDS"
         lines = [
             f"# Managed by truenas-jbod-ui admin bootstrap for {service_user}",

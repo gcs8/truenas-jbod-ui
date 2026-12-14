@@ -228,8 +228,14 @@ with ESXi added later only as optional enrichment.
 
 ## Generated bootstrap permission previews
 
-The Admin's Sudoers Preview is the canonical copy/paste source. The
-blocks below match the default read-only policy used by the one-time bootstrap.
+The blocks below match Admin's default read-only preview. On Linux and
+QuantaStor, **Check setup** reports the sudo version and mode. Use the regex
+blocks only with sudo 1.9.10 or newer. On older or unknown versions, run
+setup to generate exact per-device rules. The preview cannot see the host's
+devices. **Re-run setup after adding or replacing disks** or changing device
+paths on each affected node. Identify grants use the slot numbers reported by
+`sg_ses -p aes`. Setup refuses more than 4096 exact rules.
+
 The single write opt-in adds only identify-light and TrueNAS disk-inventory
 commands; upgrading does not change a policy already installed on a host. Do
 not split these blocks into partial SMART and SES files or add command
@@ -331,7 +337,7 @@ jbodmap ALL=(root) NOPASSWD: JBODMAP_QUANTASTOR_CMDS
 ```
 <!-- generated-bootstrap-policy:quantastor:end -->
 
-For Linux and QuantaStor, save the matching block as one file with
+For Linux and QuantaStor with sudo 1.9.10 or newer, save the matching block as one file with
 mode `0440`, then run `sudo visudo -cf /etc/sudoers.d/<file>` before moving it
 into service. The generated QuantaStor policy contains no `qs` root grant; its
 read-only `qs` commands run as the service account with local CLI credentials.

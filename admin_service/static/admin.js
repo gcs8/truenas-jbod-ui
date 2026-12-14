@@ -4428,7 +4428,7 @@
         .filter((name, index, names) => /^[A-Za-z0-9._+-]{1,64}$/.test(name) && names.indexOf(name) === index)
       : [];
     const baseDetail = detail
-      || "This is the exact command-limited permission update bootstrap would apply for the final service account.";
+      || "This preview shows the command-limited permissions requested for the service account.";
     const droppedDetail = droppedCommandNames.length
       ? ` Unrecognized custom sudo commands were omitted: ${droppedCommandNames.join(", ")}.`
       : "";
@@ -4494,7 +4494,7 @@
         filename: middleware ? "midclt user.update USER_ID" : undefined,
         detail: middleware
           ? `Enable One-Time Bootstrap when you want to preview the exact ${payload.platform.toUpperCase()} midclt permission command for a bootstrap run.`
-          : "Enable One-Time Bootstrap when you want to preview the exact sudoers file for a bootstrap run.",
+          : "Enable One-Time Bootstrap to preview sudo rules. Check setup reports whether this host needs exact per-device rules.",
         content: middleware
           ? `# One-Time Bootstrap is disabled for this edit session.\n# Enable it to preview the ${payload.platform.toUpperCase()} midclt permission command.\n`
           : "# One-Time Bootstrap is disabled for this edit session.\n# Enable it to preview the command-limited sudoers file.\n",
