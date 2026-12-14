@@ -35,15 +35,16 @@ Format (see CONTRIBUTING.md, "Changelog And Release Notes"):
 
 ### Highlights
 
-- Added **Check setup** in Admin: a per-host preflight that reports SSH login restrictions, platform mismatches, service account requirements and the sudo setup before any key, account or permission is changed. Refs #1807.
-- Fixed service account setup on Linux and QuantaStor hosts with sudo older than 1.9.10 (for example Ubuntu 22.04), which rejected the previous rules. Setup now installs exact rules for the devices it finds. Refs #1820.
+- Added **Check setup** in Admin: a preflight that reports SSH login restrictions, platform mismatches, service account requirements and the sudo setup for a host before any key, account or permission is changed. Refs #1807.
+- Account setup now repeats those checks and refuses before changing the host when one fails, returning the code and remedy in a per-host `results` section. Refs #1807.
+- Fixed service account setup on Linux and QuantaStor hosts with sudo older than 1.9.10 (for example Ubuntu 22.04), which rejected the previous rules. Setup now installs exact rules for the devices it finds; sudo 1.9.10 and newer still get the existing pattern rules. Refs #1820.
 
 ### Upgrade notes
 
 - Record your current image digest and take a verified encrypted FULL backup before upgrading. Existing Compose files, overlays, and writer fences stay compatible.
 - If a reverse proxy, identity provider or network policy in front of Admin allows only listed routes, also allow `POST /api/admin/system-setup/preflight`. Admin's **Check setup** uses it before account setup. Refs #1807.
-- On Linux and QuantaStor hosts with sudo older than 1.9.10, or when the version cannot be recognized, setup installs exact per-device rules for the disks present at setup time instead of pattern rules. Run setup again after adding or replacing disks on those hosts. **Check setup** reports the host's sudo version and rule mode. Refs #1820.
-- After moving a host from a hand-made sudo setup to Admin's account setup, run `sudo -l -U <service user>` on the host and remove leftover hand-made files in `/etc/sudoers.d`. Setup writes and checks only its own file; it does not remove other files that grant the same user. Refs #1807, #1820.
+- On Linux and QuantaStor hosts with sudo older than 1.9.10, or when the version cannot be recognized, setup installs exact per-device rules for the devices present at setup time instead of pattern rules. Run setup again after adding or replacing disks, changing shelves or renumbering devices, on each affected HA node. Setup refuses when exact mode would need more than 4096 rules; upgrade sudo on such hosts. With sudo rules selected, **Check setup** reports the host's sudo version and rule mode. Refs #1820.
+- After moving a Linux or QuantaStor host from a hand-made sudo setup to Admin's account setup, run `sudo -l -U <service user>` on the host. Remove leftover hand-made grants for that user from the active include directory (usually `/etc/sudoers.d`, or `/usr/local/etc/sudoers.d`) and from `/etc/sudoers`, and keep `truenas-jbod-ui-<service user>`, which setup manages. Setup validates the whole sudo policy but does not inspect or remove other grants. Refs #1807, #1820.
 
 ### Added
 
