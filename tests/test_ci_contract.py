@@ -511,7 +511,7 @@ class CIWorkflowContractTests(unittest.TestCase):
         # secret-scan checkout and Python setup (#1513).
         # Release fixture QA uses checkout plus the Python and Node setup actions.
         # Successful setup-builder browser QA also uploads its synthetic PNGs.
-        self.assertEqual(action_count, 61)
+        self.assertEqual(action_count, 62)
         self.assertEqual(unpinned, [])
         self.assertEqual(uncommented, [])
 
@@ -1265,9 +1265,12 @@ class CIWorkflowContractTests(unittest.TestCase):
         self.assertNotIn("permissions", job)
         self.assertNotIn("if", job)
         self.assertNotIn("continue-on-error", job)
-        step, = job["steps"]
-        self.assertNotIn("if", step)
-        self.assertNotIn("continue-on-error", step)
+        setup, step = job["steps"]
+        self.assertEqual(setup["uses"], "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0")
+        self.assertEqual(setup["with"], {"python-version": "3.12"})
+        for action in (setup, step):
+            self.assertNotIn("if", action)
+            self.assertNotIn("continue-on-error", action)
         self.assertEqual(job["name"], "Test removal admission")
         self.assertEqual(step["env"]["TRUSTED_SHA"], "${{ github.workflow_sha }}")
         self.assertEqual(step["env"]["PR_HEAD"], "${{ github.event.pull_request.head.sha }}")

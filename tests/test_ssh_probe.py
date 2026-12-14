@@ -8,6 +8,7 @@ import weakref
 import time
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import cast
 from unittest.mock import MagicMock, patch
@@ -18,6 +19,7 @@ from paramiko.client import SSHClient as RealSSHClient
 from app.config import ENV_OVERRIDES, SSHConfig, get_settings
 from app.services import ssh_probe
 from app.services.ssh_probe import AutoPinHostKeyPolicy, SSHCommandResult, SSHProbe, redact_ssh_command
+from tests.wait_bounds import HANG_TIMEOUT_SECONDS
 
 
 def _memory_streams(output=b"ok", error=b"", status=0):
@@ -981,12 +983,21 @@ class SSHProbeTests(unittest.TestCase):
                 busy_key = "controller_busy" if controller_read else "other_open"
                 state[busy_key] += 1
                 state[f"{key}_peak"] = max(state[f"{key}_peak"], state[busy_key])
-            try:
-                time.sleep(0.02)
-            finally:
+            streams = _memory_streams(f"{command} output".encode())
+            channel = streams[1].channel
+            real_close = channel.close
+
+            def close_counted() -> None:
+                if not channel.closed:
+                    time.sleep(0.02)
                 with lock:
-                    state[busy_key] -= 1
-            return _memory_streams(f"{command} output".encode())
+                    was_closed = channel.closed
+                    real_close()
+                    if not was_closed and channel.closed:
+                        state[busy_key] -= 1
+
+            channel.close = close_counted
+            return streams
 
         ssh_client = MagicMock()
         ssh_client.__enter__.return_value = ssh_client
@@ -1018,7 +1029,7 @@ class SSHProbeTests(unittest.TestCase):
             for subcommand in ("adapter", "devices", "enclosures", "expanders", "iocfacts")
         ]
         # A saved command list may mix controller reads with other reads.
-        mixed = ["sysctl dev.mpr", "sudo -n /usr/sbin/mpsutil show adapter", "pciconf -lv", "dmesg -a"]
+        mixed = ["sysctl dev.mpr", "sudo -n /usr/sbin/mpsutil show adapter", "mpsutil show devices", "dmesg -a"]
 
         def planner(results: list[SSHCommandResult]) -> list[str]:
             done = {item.command for item in results}
@@ -1070,6 +1081,28 @@ class SSHProbeTests(unittest.TestCase):
         self.assertEqual(failed, [], f"controller reads overlapped {state['ebusy']} time(s)")
         self.assertEqual(state["controller_peak"], 1)
         ssh_client.connect.assert_called_once()
+
+    @patch("app.services.ssh_probe.paramiko.SSHClient")
+    def test_planned_sessions_share_controller_passthru_by_host(self, ssh_client_cls: MagicMock) -> None:
+        first, state = self._single_passthru_controller_client()
+        second = MagicMock(exec_command=first.exec_command)
+        ssh_client_cls.side_effect = [first, second]
+        connected = threading.Barrier(2, timeout=HANG_TIMEOUT_SECONDS)
+        first.connect.side_effect = second.connect.side_effect = lambda **kwargs: connected.wait()
+        probes = [
+            SSHProbe(SSHConfig(enabled=True, host=host, user="jbodmap", known_hosts_path=None))
+            for host in ("archive-core.example.test", "ssh://ARCHIVE-CORE.example.test")
+        ]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            reads = [
+                pool.submit(probe._run_planned_commands_sync, lambda _: [], ["mpsutil show devices"])
+                for probe in probes
+            ]
+            results = [read.result()[0] for read in reads]
+
+        self.assertEqual(state["ebusy"], 0)
+        self.assertTrue(all(result.ok for result in results), results)
+        self.assertEqual(state["controller_busy"], 0)
 
 
 class MemorySSHWire:

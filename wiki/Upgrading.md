@@ -9,7 +9,7 @@ For [v0.24.2](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOT
 review the container security package updates, non-root helper procedure, and
 regular-file scheduler requirements before upgrading a v0.24.1 installation.
 
-For [v0.24.1](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.1.md),
+For [v0.24.1](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/archive/RELEASE_NOTES_0.24.1.md),
 review the FULL backup limits, SSH bootstrap requirements, and Compose profiles
 before upgrading a v0.24.0 installation.
 

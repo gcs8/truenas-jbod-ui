@@ -20,4 +20,4 @@ This stable patch removes the fixed size limits that could prevent large FULL ba
 2. If you use SSH and sudo for locate-on or TrueNAS disk inventory sync, rerun SSH setup and verify its grants for the configured account and targets. Turning off a light that was already admitted remains available during re-bootstrap. Refs #1658.
 3. Keep the existing Compose files, overlays, and writer fence. If you want optional services to start on routine updates, set `COMPOSE_PROFILES` in `.env` and verify the service list with `docker compose config --services`. Leave `admin` out if you only start it when needed. Refs #1670.
 
-For upgrades from older releases, read the [v0.24.0 notes](RELEASE_NOTES_0.24.0.md) and [Upgrading](https://github.com/gcs8/truenas-jbod-ui/wiki/Upgrading). See the [changelog](../CHANGELOG.md) for the full change list.
+For upgrades from older releases, read the [v0.24.0 notes](../RELEASE_NOTES_0.24.0.md) and [Upgrading](https://github.com/gcs8/truenas-jbod-ui/wiki/Upgrading). See the [changelog](../../CHANGELOG.md) for the full change list.
