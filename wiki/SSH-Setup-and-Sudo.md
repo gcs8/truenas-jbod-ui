@@ -233,7 +233,7 @@ blocks below match the default read-only policy used by the one-time bootstrap.
 The single write opt-in adds only identify-light and TrueNAS disk-inventory
 commands; upgrading does not change a policy already installed on a host. Do
 not split these blocks into partial SMART and SES files or add command
-wildcards. Linux-like policies must pass `visudo -cf` before installation.
+wildcards. Linux and QuantaStor policies must pass `visudo -cf` before installation.
 
 The UI checks the bootstrap result before turning on a bay light over SSH/sudo
 or running TrueNAS disk inventory sync. Older
@@ -251,7 +251,7 @@ lease and backend checks still apply. Local mappings and aliases need no sudo gr
 
 Anchored command regexes require sudo 1.9.10 or newer. On older hosts, enumerate
 exact per-device commands instead of replacing an argument regex with `*`.
-TrueNAS CORE stores its list through middleware, so inspect the generated
+TrueNAS CORE and SCALE store their lists through middleware. Inspect the
 `midclt` payload and the installed sudo version there rather than running
 `visudo` against it. TrueNAS escapes backslashes while rendering stored command
 entries, so the numeric job-poll grant deliberately uses POSIX bracket classes
@@ -267,23 +267,21 @@ midclt call user.update USER_ID '{"sudo":true,"sudo_nopasswd":true,"sudo_command
 
 ### TrueNAS SCALE
 
+Create a dedicated local user in TrueNAS first, with a home under `/mnt` or
+`/home`. Bootstrap looks up its middleware ID with `user.query`. Before it
+installs the key, it refuses immutable accounts, UID 950, full administrators,
+users with password-required sudo commands and users with passwordless commands
+outside the app's policy. Readonly Admin membership is allowed. Bootstrap
+replaces the user's **Allowed sudo commands (no password)** list and reads it
+back before reporting success.
+SCALE regenerates sudoers, so do not install a file in `sudoers.d`.
+
+For manual setup, substitute the middleware ID for `USER_ID`, not the Unix
+UID. Pass the commands as shown. TrueNAS escapes them when it renders sudoers.
+
 <!-- generated-bootstrap-policy:scale:start -->
 ```text
-# Managed by truenas-jbod-ui admin bootstrap for jbodmap
-Defaults:jbodmap !requiretty
-Cmnd_Alias JBODMAP_SCALE_CMDS = /usr/bin/sg_ses ^-p aes /dev/sg[0-9]+$, \
-  /usr/bin/sg_ses ^-p ec /dev/sg[0-9]+$, \
-  /usr/bin/sg_ses ^--join --filter /dev/sg[0-9]+$, \
-  /usr/sbin/smartctl ^-x -j /dev/[A-Za-z0-9_:+-][A-Za-z0-9_.:+-]*(/[A-Za-z0-9_:+-][A-Za-z0-9_.:+-]*){0,2}$, \
-  /usr/sbin/smartctl ^-x /dev/[A-Za-z0-9_:+-][A-Za-z0-9_.:+-]*(/[A-Za-z0-9_:+-][A-Za-z0-9_.:+-]*){0,2}$, \
-  /usr/sbin/smartctl ^-d [A-Za-z0-9][A-Za-z0-9_:+./-]*(\,[A-Za-z0-9][A-Za-z0-9_:+./-]*)* -x -j /dev/[A-Za-z0-9_:+-][A-Za-z0-9_.:+-]*(/[A-Za-z0-9_:+-][A-Za-z0-9_.:+-]*){0,2}$, \
-  /usr/sbin/smartctl ^-d [A-Za-z0-9][A-Za-z0-9_:+./-]*(\,[A-Za-z0-9][A-Za-z0-9_:+./-]*)* -x /dev/[A-Za-z0-9_:+-][A-Za-z0-9_.:+-]*(/[A-Za-z0-9_:+-][A-Za-z0-9_.:+-]*){0,2}$, \
-  /usr/local/sbin/smartctl ^-x -j /dev/[A-Za-z0-9_:+-][A-Za-z0-9_.:+-]*(/[A-Za-z0-9_:+-][A-Za-z0-9_.:+-]*){0,2}$, \
-  /usr/local/sbin/smartctl ^-x /dev/[A-Za-z0-9_:+-][A-Za-z0-9_.:+-]*(/[A-Za-z0-9_:+-][A-Za-z0-9_.:+-]*){0,2}$, \
-  /usr/local/sbin/smartctl ^-d [A-Za-z0-9][A-Za-z0-9_:+./-]*(\,[A-Za-z0-9][A-Za-z0-9_:+./-]*)* -x -j /dev/[A-Za-z0-9_:+-][A-Za-z0-9_.:+-]*(/[A-Za-z0-9_:+-][A-Za-z0-9_.:+-]*){0,2}$, \
-  /usr/local/sbin/smartctl ^-d [A-Za-z0-9][A-Za-z0-9_:+./-]*(\,[A-Za-z0-9][A-Za-z0-9_:+./-]*)* -x /dev/[A-Za-z0-9_:+-][A-Za-z0-9_.:+-]*(/[A-Za-z0-9_:+-][A-Za-z0-9_.:+-]*){0,2}$, \
-  /usr/bin/midclt ^call core[.]get_jobs [[][[]"id","=",[0-9]+[]][]]$
-jbodmap ALL=(root) NOPASSWD: JBODMAP_SCALE_CMDS
+midclt call user.update USER_ID '{"sudo_commands_nopasswd":["/usr/bin/sg_ses ^-p aes /dev/sg[0-9]+$","/usr/bin/sg_ses ^-p ec /dev/sg[0-9]+$","/usr/bin/sg_ses ^--join --filter /dev/sg[0-9]+$","/usr/sbin/smartctl ^-x -j /dev/([A-Za-z0-9_+-]|:)([A-Za-z0-9_.+-]|:)*(/([A-Za-z0-9_+-]|:)([A-Za-z0-9_.+-]|:)*)?(/([A-Za-z0-9_+-]|:)([A-Za-z0-9_.+-]|:)*)?$","/usr/sbin/smartctl ^-x /dev/([A-Za-z0-9_+-]|:)([A-Za-z0-9_.+-]|:)*(/([A-Za-z0-9_+-]|:)([A-Za-z0-9_.+-]|:)*)?(/([A-Za-z0-9_+-]|:)([A-Za-z0-9_.+-]|:)*)?$","/usr/sbin/smartctl ^-d ([A-Za-z0-9])([A-Za-z0-9_+./-]|:)*(,([A-Za-z0-9])([A-Za-z0-9_+./-]|:)*)* -x -j /dev/([A-Za-z0-9_+-]|:)([A-Za-z0-9_.+-]|:)*(/([A-Za-z0-9_+-]|:)([A-Za-z0-9_.+-]|:)*)?(/([A-Za-z0-9_+-]|:)([A-Za-z0-9_.+-]|:)*)?$","/usr/sbin/smartctl ^-d ([A-Za-z0-9])([A-Za-z0-9_+./-]|:)*(,([A-Za-z0-9])([A-Za-z0-9_+./-]|:)*)* -x /dev/([A-Za-z0-9_+-]|:)([A-Za-z0-9_.+-]|:)*(/([A-Za-z0-9_+-]|:)([A-Za-z0-9_.+-]|:)*)?(/([A-Za-z0-9_+-]|:)([A-Za-z0-9_.+-]|:)*)?$","/usr/bin/midclt ^call core[.]get_jobs [[][[]\"id\",\"=\",[0-9]+[]][]]$"]}'
 ```
 <!-- generated-bootstrap-policy:scale:end -->
 
@@ -333,7 +331,7 @@ jbodmap ALL=(root) NOPASSWD: JBODMAP_QUANTASTOR_CMDS
 ```
 <!-- generated-bootstrap-policy:quantastor:end -->
 
-For SCALE, Linux, and QuantaStor, save the matching block as one file with
+For Linux and QuantaStor, save the matching block as one file with
 mode `0440`, then run `sudo visudo -cf /etc/sudoers.d/<file>` before moving it
 into service. The generated QuantaStor policy contains no `qs` root grant; its
 read-only `qs` commands run as the service account with local CLI credentials.

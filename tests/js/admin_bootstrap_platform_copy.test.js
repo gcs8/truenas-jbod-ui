@@ -146,7 +146,7 @@ for (const platform of ["linux", "core", "scale", "quantastor"]) {
     assert.match(elements.setupBootstrapResult.textContent, /Bootstrap is off by default/);
     await context.refreshSudoersPreview();
     assert.equal(requests.length, 0);
-    assert.match(elements.setupBootstrapSudoersPreview.textContent, platform === "core" ? /CORE midclt/ : /command-limited sudoers/);
+    assert.match(elements.setupBootstrapSudoersPreview.textContent, platform === "core" ? /CORE midclt/ : platform === "scale" ? /SCALE midclt/ : /command-limited sudoers/);
     assert.throws(() => context.collectBootstrapPayload(), /Enable One-Time Bootstrap/);
   });
 }

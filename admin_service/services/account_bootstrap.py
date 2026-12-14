@@ -44,6 +44,26 @@ _BOOTSTRAP_REFUSAL_PREFIX = "TNJ_BOOTSTRAP_REFUSAL="
 _BOOTSTRAP_REFUSALS = {
     "user_management_unavailable": "No supported user-management command was found on the remote host.",
     "service_user_invalid": "Service account username is invalid. Nothing was changed on the host.",
+    "scale_midclt_missing": "TrueNAS SCALE midclt was not found. Nothing was changed on the host.",
+    "scale_immutable": "This TrueNAS SCALE account is immutable. Use a dedicated service account.",
+    "scale_admin_uid": "UID 950 is reserved for the TrueNAS SCALE administrator. Use a dedicated service account.",
+    "scale_admin_group": (
+        "This user belongs to builtin_administrators. Use a dedicated service account without full admin access."
+    ),
+    "scale_password_sudo": "This user has password-required sudo commands. Use a dedicated service account.",
+    "scale_foreign_sudo": (
+        "This user has passwordless sudo commands outside the app's policy. Use a dedicated service account."
+    ),
+    "scale_update_failed": (
+        "TrueNAS SCALE user.update failed. The SSH key may already be installed. Check the user's sudo policy."
+    ),
+    "scale_account_required": (
+        "TrueNAS SCALE requires an existing local service account with a home under /mnt or /home. "
+        "Check or create that user in TrueNAS, then run setup again. Nothing was changed on the host."
+    ),
+    "scale_policy_unverified": (
+        "Unable to verify TrueNAS SCALE sudo policy. Check the service user's passwordless sudo commands."
+    ),
     "core_midclt_missing": "TrueNAS CORE midclt was not found on the remote host. Nothing was changed on the host.",
     "core_home_invalid": f"{CORE_SERVICE_HOME_INVALID_DETAIL} Nothing was changed on the host.",
     "core_uid_unavailable": "TrueNAS CORE user.get_next_uid did not return a safe available UID. Nothing was changed on the host.",
@@ -154,6 +174,17 @@ CORE_SMARTCTL_SUDO_COMMANDS = (
     f"/usr/local/sbin/smartctl ^-x -j {CORE_SMARTCTL_DEVICE_PATTERN}$",
     f"/usr/local/sbin/smartctl ^-x {CORE_SMARTCTL_DEVICE_PATTERN}$",
 )
+# SCALE validates executable paths and escapes commas in sudoers, including
+# interval commas. Use the packaged binary, optional groups instead of {0,2},
+# and raw separators (the middleware supplies the only escaping layer).
+_SCALE_DEVICE_PART = "([A-Za-z0-9_+-]|:)([A-Za-z0-9_.+-]|:)*"
+_SCALE_DEVICE = f"/dev/{_SCALE_DEVICE_PART}(/{_SCALE_DEVICE_PART})?(/{_SCALE_DEVICE_PART})?"
+_SCALE_TYPE_PART = "([A-Za-z0-9])([A-Za-z0-9_+./-]|:)*"
+SCALE_SMARTCTL_SUDO_COMMANDS = tuple(
+    f"/usr/sbin/smartctl ^{device_type}-x {output}{_SCALE_DEVICE}$"
+    for device_type in ("", f"-d {_SCALE_TYPE_PART}(,{_SCALE_TYPE_PART})* ")
+    for output in ("-j ", "")
+)
 LINUX_NVME_SUDO_COMMANDS = (
     "/usr/sbin/nvme ^smart-log -o json /dev/nvme[0-9]+$",
     "/usr/sbin/nvme ^id-ctrl -o json /dev/nvme[0-9]+$",
@@ -198,7 +229,7 @@ READ_SUDO_COMMANDS_BY_PLATFORM: dict[str, tuple[str, ...]] = {
     ),
     "scale": (
         *LINUX_SG_SES_SUDO_COMMANDS[:3],
-        *SMARTCTL_SUDO_COMMANDS,
+        *SCALE_SMARTCTL_SUDO_COMMANDS,
         SCALE_MIDCLT_DISK_SYNC_SUDO_COMMANDS[1],
     ),
     "linux": (
@@ -237,7 +268,7 @@ SUPPLEMENTAL_READ_SUDO_COMMANDS_BY_PLATFORM: dict[str, tuple[str, ...]] = {
     ),
     "scale": (
         *LINUX_SG_SES_SUDO_COMMANDS[:3],
-        *SMARTCTL_SUDO_COMMANDS,
+        *SCALE_SMARTCTL_SUDO_COMMANDS,
         SCALE_MIDCLT_DISK_SYNC_SUDO_COMMANDS[1],
     ),
     "linux": (
@@ -483,12 +514,17 @@ class ServiceAccountBootstrapService:
         service_user = validate_posix_service_user(payload.service_user)
         service_shell = payload.service_shell
         install_sudo = "1" if payload.install_sudo_rules else "0"
-        core_midclt_payload = (
-            self._build_core_midclt_user_update_payload(
+        middleware = payload.platform in {"core", "scale"}
+        build_policy = (
+            self._build_scale_midclt_user_update_payload
+            if payload.platform == "scale" else self._build_core_midclt_user_update_payload
+        )
+        midclt_payload = (
+            build_policy(
                 payload.sudo_commands,
                 allow_write_commands=payload.allow_write_commands,
             )
-            if payload.install_sudo_rules and payload.platform == "core"
+            if payload.install_sudo_rules and middleware
             else ""
         )
         sudoers_content = (
@@ -498,7 +534,7 @@ class ServiceAccountBootstrapService:
                 payload.sudo_commands,
                 allow_write_commands=payload.allow_write_commands,
             )
-            if payload.install_sudo_rules and payload.platform != "core"
+            if payload.install_sudo_rules and not middleware
             else ""
         )
         if payload.platform == "core":
@@ -519,6 +555,8 @@ class ServiceAccountBootstrapService:
                 invalid_home=invalid_home,
                 service_user=service_user,
             )
+        elif payload.platform == "scale":
+            account_lines = self._scale_account_lookup_script(service_user)
         else:
             account_lines = [
                 "if id \"$svc_user\" >/dev/null 2>&1; then",
@@ -552,15 +590,23 @@ class ServiceAccountBootstrapService:
             "permission_target=",
             "if [ \"$install_sudo\" = \"1\" ]; then",
         ]
-        if payload.platform == "core":
+        if middleware:
+            update = '  midclt call user.update "$svc_id" "$midclt_payload" >/dev/null'
+            if payload.platform == "scale":
+                update += f" 2>/dev/null || {_refusal_command('scale_update_failed')}"
             script_lines.extend(
                 [
-                    f"  midclt_payload={shlex.quote(core_midclt_payload)}",
-                    "  midclt call user.update \"$svc_id\" \"$midclt_payload\" >/dev/null",
+                    f"  midclt_payload={shlex.quote(midclt_payload)}",
+                    update,
                     "  sudoers_path=\"midclt:user.update:$svc_id\"",
                     "  permission_target=\"$sudoers_path\"",
                 ]
             )
+            if payload.platform == "scale":
+                script_lines.extend([
+                    f'  installed=$(scale_account "$midclt_payload") || {_refusal_command("scale_policy_unverified")}',
+                    f'  [ "$installed" = "$svc_account" ] || {_refusal_command("scale_policy_unverified")}',
+                ])
         else:
             script_lines.extend(
                 [
@@ -596,6 +642,81 @@ class ServiceAccountBootstrapService:
                 "bootstrap_main </dev/null",
             ]
         )
+
+    @staticmethod
+    def _scale_account_lookup_script(service_user: str) -> list[str]:
+        # SCALE ships Python with middleware. Decode the selected fields as JSON:
+        # command regexes contain punctuation and escaped quotes, not shell text.
+        query = json.dumps([["username", "=", service_user], ["local", "=", True]], separators=(",", ":"))
+        fields = [
+            "id", "uid", "username", "local", "builtin", "immutable", "home", "group", "groups",
+            "sudo_commands", "sudo_commands_nopasswd",
+        ]
+        # Recognize our previous write grants even when downgrading to read-only.
+        allowed = json.dumps(READ_SUDO_COMMANDS_BY_PLATFORM["scale"] + WRITE_SUDO_COMMANDS_BY_PLATFORM["scale"])
+        options = json.dumps({"select": fields}, separators=(",", ":"))
+        parse_account = r"""
+import json, sys
+username, expected, admin_group, allowed = sys.argv[1:]
+
+def refuse(code):
+    print(code)
+    sys.exit(1)
+
+rows = json.load(sys.stdin)
+if not isinstance(rows, list) or len(rows) != 1:
+    sys.exit(1)
+user = rows[0]
+if user["username"] != username or user["local"] is not True or user["builtin"] is not False:
+    sys.exit(1)
+identifier, home = user["id"], user["home"]
+if type(identifier) is not int or identifier <= 0:
+    sys.exit(1)
+if not home.startswith(("/mnt/", "/home/")) or not home.isprintable() or ":" in home:
+    sys.exit(1)
+if any(part in ("", ".", "..") for part in home.split("/")[2:]):
+    sys.exit(1)
+if user["immutable"] is not False:
+    refuse("scale_immutable")
+if type(user["uid"]) is not int or user["uid"] <= 0:
+    sys.exit(1)
+if user["uid"] == 950:
+    refuse("scale_admin_uid")
+# SCALE reports middleware group IDs, not Unix GIDs. Check primary and auxiliary membership.
+admin, = json.loads(admin_group)
+groups = user["groups"] + [user["group"]["id"]]
+if not all(type(group) is int and group > 0 for group in [admin["id"], *groups]):
+    sys.exit(1)
+if admin["id"] in groups:
+    refuse("scale_admin_group")
+if user["sudo_commands"] != []:
+    refuse("scale_password_sudo")
+commands = user["sudo_commands_nopasswd"]
+if not isinstance(commands, list) or not set(commands).issubset(json.loads(allowed)):
+    refuse("scale_foreign_sudo")
+if expected and commands != json.loads(expected)["sudo_commands_nopasswd"]:
+    sys.exit(1)
+print(f"{identifier}:{home}")
+"""
+        return [
+            f"command -v midclt >/dev/null 2>&1 || {_refusal_command('scale_midclt_missing')}",
+            f"svc_query={shlex.quote(query)}",
+            f"svc_options={shlex.quote(options)}",
+            f"scale_allowed={shlex.quote(allowed)}",
+            "scale_account() {",
+            '  rows=$(midclt call user.query "$svc_query" "$svc_options") || return 1',
+            '  admin=$(midclt call group.query \'[["name","=","builtin_administrators"],["local","=",true]]\' '
+            '\'{"select":["id"]}\') || return 1',
+            f'  printf \'%s\\n\' "$rows" | python3 -I -c {shlex.quote(parse_account)} '
+            '"$svc_user" "$1" "$admin" "$scale_allowed"',
+            "}",
+            "if ! svc_account=$(scale_account ''); then",
+            f'  printf \'{_BOOTSTRAP_REFUSAL_PREFIX}%s\\n\' "${{svc_account:-scale_account_required}}" >&2',
+            "  exit 1",
+            "fi",
+            'svc_id=${svc_account%%:*}',
+            'home_dir=${svc_account#*:}',
+        ]
 
     @staticmethod
     def _core_account_query_lines() -> list[str]:
@@ -792,16 +913,16 @@ class ServiceAccountBootstrapService:
                 "dropped_command_names": [],
             }
         if not install_sudo_rules:
-            if platform == "core":
+            if platform in {"core", "scale"}:
                 return {
                     "enabled": False,
                     "filename": "midclt user.update USER_ID",
                     "path_candidates": [],
                     "detail": (
-                        "Command-limited sudo is currently off, so CORE bootstrap would skip running "
+                        f"Command-limited sudo is currently off, so {platform.upper()} bootstrap would skip running "
                         "the middleware user.update permission command."
                     ),
-                    "content": "# CORE midclt permission update disabled for this bootstrap run.\n",
+                    "content": f"# {platform.upper()} midclt permission update disabled for this bootstrap run.\n",
                     "dropped_command_names": [],
                 }
             return {
@@ -823,29 +944,37 @@ class ServiceAccountBootstrapService:
             platform,
             requested_commands,
         )
-        if platform == "core":
+        if platform in {"core", "scale"}:
+            if platform == "scale":
+                payload = cls._build_scale_midclt_user_update_payload(
+                    requested_commands, allow_write_commands=allow_write_commands,
+                )
+                command = f"midclt call user.update USER_ID {shlex.quote(payload)}"
+                detail = (
+                    f"TrueNAS SCALE requires an existing local service account. Bootstrap looks up {service_user}, "
+                    "replaces its passwordless sudo command list, then verifies the list with user.query. "
+                )
+            else:
+                command = cls._build_core_midclt_user_update_command(
+                    "USER_ID", requested_commands=requested_commands, allow_write_commands=allow_write_commands,
+                )
+                detail = (
+                    "TrueNAS CORE bootstrap runs this same one-line middleware command after resolving "
+                    f"USER_ID for {service_user} on the host. If {service_user} does not exist yet, "
+                    f"{CORE_SERVICE_HOME_FIELD_HELP} first. "
+                )
             return {
                 "enabled": True,
                 "filename": "midclt user.update USER_ID",
                 "path_candidates": [],
-                "detail": (
-                    "TrueNAS CORE bootstrap runs this same one-line middleware command after resolving "
-                    f"USER_ID for {service_user} on the host. If {service_user} does not exist yet, "
-                    f"{CORE_SERVICE_HOME_FIELD_HELP} first. "
-                    + (
-                        "Read commands plus the opted-in identify and disk inventory write commands are included."
-                        if allow_write_commands
-                        else "Only read commands are included; write actions are not granted."
-                    )
+                "detail": detail + (
+                    "Read commands plus the opted-in identify and disk inventory write commands are included."
+                    if allow_write_commands
+                    else "Only read commands are included; write actions are not granted."
                 ),
                 "write_commands_included": allow_write_commands,
                 "dropped_command_names": dropped_command_names,
-                "content": cls._build_core_midclt_user_update_command(
-                    "USER_ID",
-                    requested_commands=requested_commands,
-                    allow_write_commands=allow_write_commands,
-                )
-                + "\n",
+                "content": command + "\n",
             }
         return {
             "enabled": True,
@@ -897,6 +1026,18 @@ class ServiceAccountBootstrapService:
         lines.append(f"Cmnd_Alias {alias_name} = {wrapped_commands}")
         lines.append(f"{service_user} ALL=(root) NOPASSWD: {alias_name}")
         return "\n".join(lines) + "\n"
+
+    @classmethod
+    def _build_scale_midclt_user_update_payload(
+        cls,
+        requested_commands: list[str] | tuple[str, ...] | None = None,
+        *,
+        allow_write_commands: bool = False,
+    ) -> str:
+        commands = cls._resolve_sudo_commands(
+            "scale", requested_commands, allow_write_commands=allow_write_commands,
+        )
+        return json.dumps({"sudo_commands_nopasswd": commands}, separators=(",", ":"))
 
     @classmethod
     def _build_core_midclt_user_update_payload(

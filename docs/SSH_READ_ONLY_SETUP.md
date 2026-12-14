@@ -601,6 +601,14 @@ from a root shell on the appliance.
 
 ### Recommended SCALE Sudo Allow-List
 
+Create a dedicated local service account in TrueNAS with a home under `/mnt`
+or `/home`. Bootstrap stops before installing the key if it cannot find a
+suitable account. SCALE regenerates sudoers from middleware, so a file under
+`/etc/sudoers.d` is not a persistent grant. Admin uses `user.query` to find
+the middleware ID, then `user.update` to replace `sudo_commands_nopasswd`.
+Review the existing list first. Admin confirms the account and command list
+with a second `user.query` before recording a verified grant.
+
 Use the anchored `sg_ses` and `smartctl` grants from the generated SCALE policy
 in [SSH Setup and Sudo](../wiki/SSH-Setup-and-Sudo.md). Do not grant reads of
 specific devices such as `/dev/sg26`: `sg` numbers can change after a reboot or
@@ -638,16 +646,11 @@ sudo -n /usr/bin/sg_ses --dev-slot-num=0 --set=ident /dev/sg37
 sudo -n /usr/bin/sg_ses --dev-slot-num=0 --clear=ident /dev/sg37
 ```
 
-If your SCALE build accepts anchored regular-expression arguments in sudo
-rules, a bounded command shape would look like:
-
-```bash
-midclt call user.update USER_ID '{"sudo":true,"sudo_nopasswd":false,"sudo_commands":["/usr/bin/sg_ses ^-p aes /dev/sg[0-9]+$","/usr/bin/sg_ses ^-p ec /dev/sg[0-9]+$","/usr/bin/sg_ses ^--join --filter /dev/sg[0-9]+$","/usr/bin/sg_ses ^--dev-slot-num=[0-9]+ --set=ident /dev/sg[0-9]+$","/usr/bin/sg_ses ^--dev-slot-num=[0-9]+ --clear=ident /dev/sg[0-9]+$","/usr/bin/midclt call disk.sync_all","/usr/bin/midclt ^call core\\.get_jobs \\[\\[\\\"id\\\"\\,\\\"=\\\"\\,[0-9]+\\]\\]$"]}'
-```
-
-This is the write-enabled shape. The default read-only policy omits the two
-`sg_ses` identify entries and `disk.sync_all`, while retaining the bounded
-`core.get_jobs` poll.
+For write access, select **Allow identify lights and TrueNAS disk inventory
+sync** and review the full `midclt` command in Admin. Do not pre-escape the
+command arguments. SCALE escapes them when generating sudoers. The default
+read-only policy omits the two `sg_ses` identify entries and `disk.sync_all`
+while retaining the bounded `core.get_jobs` poll.
 
 Do not grant the bare `/usr/bin/sg_ses` executable or use a trailing `/dev/sg*`
 argument glob. Sudo globs can consume spaces and trailing options; keep the
