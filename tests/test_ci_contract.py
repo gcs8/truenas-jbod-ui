@@ -511,7 +511,7 @@ class CIWorkflowContractTests(unittest.TestCase):
         # secret-scan checkout and Python setup (#1513).
         # Release fixture QA uses checkout plus the Python and Node setup actions.
         # Successful setup-builder browser QA also uploads its synthetic PNGs.
-        self.assertEqual(action_count, 62)
+        self.assertEqual(action_count, 63)
         self.assertEqual(unpinned, [])
         self.assertEqual(uncommented, [])
 
