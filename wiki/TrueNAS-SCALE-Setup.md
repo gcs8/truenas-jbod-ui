@@ -114,11 +114,12 @@ A refused survey keeps the SES-only map and warning; unlinked, `Unknown`,
 missing or denied PHY values stay not read rather than zero. Bay identifiers
 are retained as reported, never used to guess an offset into the SES bay map.
 
-Use the complete generated SCALE policy in
-[[SSH Setup and Sudo|SSH-Setup-and-Sudo]]. It includes bounded rules for
-`sg_ses -p aes`, `sg_ses -p ec`, `sg_ses --join --filter`, identify on and off,
-both supported `smartctl` paths, and middleware disk-sync polling. Do not build
-a partial sudo file from the standing command list above.
+Create a dedicated local service account in TrueNAS with a home under `/mnt`
+or `/home` before running Admin bootstrap. Review the generated SCALE policy
+in [[SSH Setup and Sudo|SSH-Setup-and-Sudo]]. Bootstrap replaces the user's
+passwordless sudo list through middleware, not a sudoers file. The default
+covers SES reads, `/usr/sbin/smartctl` and disk-sync polling. Opt in to write
+commands only if you need identify lights or full disk sync.
 
 ## 3. Assign enclosure profiles when needed
 

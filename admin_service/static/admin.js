@@ -4284,7 +4284,9 @@
       elements.setupBootstrapCopy.textContent = bootstrapSupported
         ? platform === "core"
           ? "Log in once as root to install the app's key and give its user the TrueNAS permissions shown below. If the user doesn't exist yet, fill in Home directory with a folder on a pool under /mnt and setup creates it through TrueNAS. Root's password is not saved."
-          : "Log in once as root to create a limited user for this app, install its key and allow only the commands it needs. Root's password is not saved."
+          : platform === "scale"
+            ? "Create a local service account in TrueNAS SCALE first, with a home under /mnt or /home. Log in once as root to install its key and apply the permissions shown below. Root's password is not saved."
+            : "Log in once as root to create a limited user for this app, install its key and allow only the commands it needs. Root's password is not saved."
         : ipmiOnly
           ? "Not needed for a management-controller-only system. Add SSH later if you want SMART details or bay positions."
           : "Not available on VMware ESXi. The app logs in with the SSH user and password or key above.";
@@ -4295,7 +4297,7 @@
         : bootstrapSupported
         ? platform === "core"
           ? "One per line. Lines starting with <code>sudo</code> become the permissions given to the user created above."
-          : "One per line. Lines starting with <code>sudo</code> become the allowed commands for the user created above."
+          : "One per line. See the preview above for the allowed <code>sudo</code> commands for the service account."
         : ipmiOnly
           ? "Optional. A management-controller-only system does not need SSH commands."
           : "One per line. These run read-only on the ESXi host.";
@@ -4484,15 +4486,15 @@
       return;
     }
     if (!bootstrapEnabledForSession()) {
-      const isCore = payload.platform === "core";
+      const middleware = payload.platform === "core" || payload.platform === "scale";
       renderSudoersPreview({
         service_user: payload.service_user,
-        filename: isCore ? "midclt user.update USER_ID" : undefined,
-        detail: isCore
-          ? "Enable One-Time Bootstrap when you want to preview the exact CORE midclt permission command for a bootstrap run."
+        filename: middleware ? "midclt user.update USER_ID" : undefined,
+        detail: middleware
+          ? `Enable One-Time Bootstrap when you want to preview the exact ${payload.platform.toUpperCase()} midclt permission command for a bootstrap run.`
           : "Enable One-Time Bootstrap when you want to preview the exact sudoers file for a bootstrap run.",
-        content: isCore
-          ? "# One-Time Bootstrap is disabled for this edit session.\n# Enable it to preview the CORE midclt permission command.\n"
+        content: middleware
+          ? `# One-Time Bootstrap is disabled for this edit session.\n# Enable it to preview the ${payload.platform.toUpperCase()} midclt permission command.\n`
           : "# One-Time Bootstrap is disabled for this edit session.\n# Enable it to preview the command-limited sudoers file.\n",
       });
       return;

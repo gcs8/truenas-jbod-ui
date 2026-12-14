@@ -382,7 +382,7 @@ class ServiceAccountBootstrapServiceTests(unittest.TestCase):
             content,
         )
         self.assertIn(
-            "/usr/sbin/smartctl ^-x -j /dev/[A-Za-z0-9_:+-]",
+            "/usr/sbin/smartctl ^-x -j /dev/",
             content,
         )
         self.assertNotIn("sudo -n", content)
@@ -423,7 +423,7 @@ class ServiceAccountBootstrapServiceTests(unittest.TestCase):
             ),
             "scale": (
                 *account_bootstrap.LINUX_SG_SES_SUDO_COMMANDS[:3],
-                *account_bootstrap.SMARTCTL_SUDO_COMMANDS,
+                *account_bootstrap.SCALE_SMARTCTL_SUDO_COMMANDS,
                 account_bootstrap.SCALE_MIDCLT_DISK_SYNC_SUDO_COMMANDS[1],
             ),
             "linux": (
@@ -549,21 +549,16 @@ class ServiceAccountBootstrapServiceTests(unittest.TestCase):
         self.assertIn(account_bootstrap.LINUX_SG_SES_SUDO_COMMANDS[0], content)
 
     def test_sudoers_rendering_has_no_write_grants_until_opted_in(self) -> None:
-        read_only = ServiceAccountBootstrapService._build_sudoers_content("jbodmap", "scale")
-        opted_in = ServiceAccountBootstrapService._build_sudoers_content(
-            "jbodmap",
-            "scale",
-            allow_write_commands=True,
-        )
-
-        for read in account_bootstrap.READ_SUDO_COMMANDS_BY_PLATFORM["scale"]:
-            self.assertIn(read, read_only)
-        for write in account_bootstrap.WRITE_SUDO_COMMANDS_BY_PLATFORM["scale"]:
-            self.assertNotIn(write, read_only)
-            self.assertIn(write, opted_in)
-        for rendered in (read_only, opted_in):
-            self.assertNotIn("NOPASSWD: ALL", rendered)
-            self.assertIn("NOPASSWD: JBODMAP_SCALE_CMDS", rendered)
+        for opted_in in (False, True):
+            preview = ServiceAccountBootstrapService.build_sudoers_preview(
+                "jbodmap", "scale", allow_write_commands=opted_in,
+            )
+            argv = shlex.split(str(preview["content"]))
+            self.assertEqual(argv[:-1], ["midclt", "call", "user.update", "USER_ID"])
+            expected = list(SUDO_COMMANDS_BY_PLATFORM["scale"])
+            if opted_in:
+                expected.extend(account_bootstrap.WRITE_SUDO_COMMANDS_BY_PLATFORM["scale"])
+            self.assertEqual(json.loads(argv[-1]), {"sudo_commands_nopasswd": expected})
 
     def test_bootstrap_request_default_is_migration_neutral_read_only(self) -> None:
         payload = SystemSetupBootstrapRequest(
@@ -716,6 +711,67 @@ class BootstrapRemoteExecTests(unittest.TestCase):
             self.assertIs(probe.run_command_sync("/bin/sh -s", stdin_data="SYNTHETIC-SCRIPT\n"), result)
         self.assertEqual(run_single.call_args.args[1], "/bin/sh -s")
         self.assertEqual(run_single.call_args.kwargs["stdin_data"], "SYNTHETIC-SCRIPT\n")
+
+    def test_scale_grants_require_matching_middleware_readback(self) -> None:
+        from app.services.bootstrap_grants import _receipt
+
+        root = Path(self.temp.name)
+        calls = root / "calls"
+        account = {"id": 61, "username": "jbodmap", "home": SYNTHETIC_CORE_HOME,
+                   "local": True, "builtin": False, "sudo_commands_nopasswd": []}
+        (root / "midclt").write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "with open('calls', 'a') as log: print(json.dumps(sys.argv[1:]), file=log)\n"
+            "if sys.argv[1:3] == ['call', 'user.query']:\n"
+            "    row = json.loads(os.environ['ACCOUNT'])\n"
+            "    if row and Path('installed').exists(): row.update(json.loads(Path('installed').read_text()))\n"
+            "    print(json.dumps([row] if row else []))\n"
+            "elif sys.argv[1:4] == ['call', 'user.update', '61']:\n"
+            "    if os.environ['SAVE']: Path('installed').write_text(sys.argv[4])\n"
+            "else: sys.exit(1)\n"
+        )
+        for name in ("mkdir", "chmod", "touch", "grep", "id", "chown"):
+            (root / name).write_text('#!/bin/sh\necho "[]" >> calls\n')
+        for stub in root.iterdir():
+            stub.chmod(0o755)
+        (root / "python3").symlink_to(sys.executable)
+
+        def execute(command, *, stdin_data):
+            completed = subprocess.run(
+                shlex.split(command), text=True, capture_output=True, input=stdin_data,
+                cwd=root, timeout=10, env={"PATH": str(root), "ACCOUNT": json.dumps(row), "SAVE": save},
+            )
+            return SSHCommandResult(command=command, ok=completed.returncode == 0,
+                                    stdout=completed.stdout, stderr=completed.stderr, exit_code=completed.returncode)
+
+        self.service.probe_factory = lambda config: SimpleNamespace(run_command_sync=execute)
+        payload = self.payload("scale", allow_write_commands=True)
+        script = self.service._build_remote_script(payload, SYNTHETIC_PUBLIC_KEY)
+        self.assertNotIn("sudoers.d", script)
+        self.assertNotIn("useradd", script)
+        receipt = _receipt(self.service.config_path, payload.host, payload.port, payload.service_user)
+        row, save = account, "yes"
+        result = self.service.bootstrap_service_account(payload)
+        self.assertEqual(result["permission_target"], "midclt:user.update:61")
+        self.assertTrue(result["write_rules_installed"])
+        self.assertEqual(receipt.read_text(), "scale:write\n")
+        expected = [*SUDO_COMMANDS_BY_PLATFORM["scale"], *account_bootstrap.WRITE_SUDO_COMMANDS_BY_PLATFORM["scale"]]
+        self.assertEqual(json.loads((root / "installed").read_text()), {"sudo_commands_nopasswd": expected})
+        self.assertTrue(all("\\" not in command for command in expected))
+        self.assertNotIn("/usr/local/sbin/smartctl", " ".join(expected))
+        # A successful update exit alone must not publish a receipt.
+        (root / "installed").unlink()
+        save = ""
+        with self.assertRaisesRegex(ValueError, "verify"):
+            self.service.bootstrap_service_account(payload)
+        self.assertEqual(receipt.read_text(), "scale:unverified\n")
+        calls.unlink()
+        row = None
+        with self.assertRaisesRegex(ValueError, "TrueNAS SCALE"):
+            self.service.bootstrap_service_account(payload)
+        self.assertEqual([json.loads(line)[:2] for line in calls.read_text().splitlines()], [["call", "user.query"]])
 
     def test_core_script_never_creates_accounts_outside_the_middleware(self) -> None:
         for install_sudo_rules in (True, False):
@@ -1368,7 +1424,7 @@ def core_stored_grant_matches(grant: str, command: str) -> bool:
 
 
 def grant_covers(platform: str, grants, command: str) -> bool:
-    matcher = core_stored_grant_matches if platform == "core" else sudoers_grant_matches
+    matcher = core_stored_grant_matches if platform in {"core", "scale"} else sudoers_grant_matches
     return any(matcher(grant, command) for grant in grants)
 
 
@@ -1548,6 +1604,11 @@ class BootstrapSudoGrantContractTests(unittest.IsolatedAsyncioTestCase):
             # grant that names a missing executable.
             sudo_commands = {
                 command for command in sudo_commands if not command.startswith(CORE_ABSENT_SMARTCTL_PREFIX)
+            }
+        if platform == "scale":
+            # SCALE packages only /usr/sbin/smartctl. Middleware rejects absent paths.
+            sudo_commands = {
+                command for command in sudo_commands if not command.startswith("/usr/local/sbin/smartctl ")
             }
         return sudo_commands
 
@@ -1789,7 +1850,7 @@ class BootstrapSudoGrantContractTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(smart)
                 self.assertTrue(all(grant.startswith("/usr/local/sbin/smartctl ^-x ") for grant in smart), smart)
         # File-based platforms keep the shared form; visudo parses it there.
-        for platform in ("scale", "linux", "quantastor"):
+        for platform in ("linux", "quantastor"):
             with self.subTest(platform=platform):
                 for grant in SMARTCTL_SUDO_COMMANDS:
                     self.assertIn(grant, SUDO_COMMANDS_BY_PLATFORM[platform])
@@ -2340,7 +2401,13 @@ class BootstrapPolicyAdmissionTests(unittest.TestCase):
         self.assertEqual(result["write_rules_installed"], allow_writes)
         self.assertEqual(FakeProbe.last_command, "/bin/sh -s")
         assert isinstance(FakeProbe.last_stdin, str)
-        if platform == "core":
+        if platform == "scale":
+            policy = shlex.split(preview["content"])[-1]
+            self.assertIn("midclt_payload=" + shlex.quote(policy), FakeProbe.last_stdin)
+            self.assertEqual(json.loads(policy), {"sudo_commands_nopasswd": list(
+                self.service._resolve_sudo_commands(platform, commands, allow_write_commands=allow_writes)
+            )})
+        elif platform == "core":
             policy = shlex.split(preview["content"])[-1]
             self.assertIn("midclt_payload=" + shlex.quote(policy), FakeProbe.last_stdin)
             decoded = json.loads(policy)
