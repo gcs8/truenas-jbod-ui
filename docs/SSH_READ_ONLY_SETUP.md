@@ -157,7 +157,20 @@ into the TrueNAS user's `SSH Public Key` field.
 `POST /api/admin/system-setup/preflight` accepts the same body as bootstrap.
 The standalone check requires a trusted host key and does not add one. Inspect
 `results` for the host, status, guidance and, on success, `sudo_path` (`middleware`,
-`includedir` or `skipped`). A warning means setup would create a missing account.
+`includedir` or `skipped`). Warnings include account creation and sudo grants to review.
+
+On Linux and QuantaStor, **Check setup** summarizes `sudo -l -U` for the
+service account. Admin refuses users with effective `ALL` grants or membership
+in `sudo`, `wheel` or `admin`. Check the listed files and unsafe arguments.
+**Remove other sudo grants for this user** is off by default. It archives only
+dedicated fragments with single-command `ALL=(root) NOPASSWD:` lines and an
+optional `!requiretty` default. Admin reports the backup directory, validates
+with `visudo -c` and restores on failure. Review other files separately.
+
+On TrueNAS, Admin replaces recognized legacy passwordless commands. Check any
+other commands under **Credentials > Users > Edit > Allowed sudo commands with
+no password** on SCALE or **Accounts > Users > Edit > Sudo Commands** on CORE.
+Do not use an administrator or shared account.
 
 On TrueNAS, setup reads the user's SSH public keys with `user.query` and
 merges the selected key through `user.update`, even when sudo setup is off.

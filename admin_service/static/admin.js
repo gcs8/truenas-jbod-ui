@@ -248,6 +248,8 @@
     setupBootstrapServiceHome: document.getElementById("setup-bootstrap-service-home"),
     setupBootstrapServiceHomeField: document.getElementById("setup-bootstrap-service-home-field"),
     setupBootstrapInstallSudo: document.getElementById("setup-bootstrap-install-sudo"),
+    setupBootstrapCleanup: document.getElementById("setup-bootstrap-cleanup"),
+    setupBootstrapCleanupField: document.getElementById("setup-bootstrap-cleanup-field"),
     setupBootstrapAllowWrites: document.getElementById("setup-bootstrap-allow-writes"),
     setupBootstrapWriteNote: document.getElementById("setup-bootstrap-write-note"),
     setupTrustHostKey: document.getElementById("setup-trust-host-key"),
@@ -4800,6 +4802,12 @@
       }
       elements.setupBootstrapAllowWrites.disabled = !installReadCommands;
     }
+    if (elements.setupBootstrapCleanup) {
+      const supported = ["linux", "quantastor"].includes(currentSetupPlatform());
+      elements.setupBootstrapCleanupField.classList.toggle("hidden", !supported);
+      elements.setupBootstrapCleanup.disabled = !supported || !installReadCommands;
+      if (elements.setupBootstrapCleanup.disabled) elements.setupBootstrapCleanup.checked = false;
+    }
     const allowWriteCommands = installReadCommands && Boolean(elements.setupBootstrapAllowWrites?.checked);
     if (elements.setupBootstrapWriteNote) {
       elements.setupBootstrapWriteNote.textContent = allowWriteCommands
@@ -5253,6 +5261,7 @@
     }
     if (elements.setupBootstrapHost) {
       elements.setupBootstrapHost.value = "";
+      if (elements.setupBootstrapCleanup) elements.setupBootstrapCleanup.checked = false;
     }
     if (elements.setupBootstrapEnabled) {
       elements.setupBootstrapEnabled.checked = false;
@@ -5445,6 +5454,7 @@
     }
     if (elements.setupBootstrapHost) {
       elements.setupBootstrapHost.value = "";
+      if (elements.setupBootstrapCleanup) elements.setupBootstrapCleanup.checked = false;
     }
     if (elements.setupBootstrapEnabled) {
       elements.setupBootstrapEnabled.checked = false;
@@ -5882,6 +5892,7 @@
         elements.setupBootstrapInstallSudo?.checked
         && elements.setupBootstrapAllowWrites?.checked
       ),
+      remove_other_sudo_grants: Boolean(elements.setupBootstrapCleanup?.checked && !elements.setupBootstrapCleanup.disabled),
       ...collectBootstrapSudoCommandPayload(),
       ...resolveBootstrapServiceKey(),
     };
@@ -8028,6 +8039,7 @@
         }
         return;
       }
+      if (elements.setupBootstrapCleanup) elements.setupBootstrapCleanup.checked = false;
       const result = await fetchBootstrapResult(payload);
       recordAdminEditorOutcome("bootstrap", payload.host, result.ok ? "success" : "partial");
       if (!owner.owns()) return;
@@ -8976,6 +8988,12 @@
       syncSshFields();
       scheduleSudoersPreviewRefresh();
     });
+    for (const field of [elements.setupSshUser, elements.setupBootstrapHost, elements.setupSshHost,
+      elements.setupSshPort, elements.setupTruenasHost, elements.setupPlatform]) {
+      field?.addEventListener("input", () => {
+        if (elements.setupBootstrapCleanup) elements.setupBootstrapCleanup.checked = false;
+      });
+    }
     elements.setupSshUser?.addEventListener("input", () => {
       state.sshUserEdited = true;
       state.sshUserAutoPlatform = null;

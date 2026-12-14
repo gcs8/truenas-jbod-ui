@@ -46,6 +46,7 @@ from app.services.slot_detail_store import SlotDetailStore
 from app.services.ssh_key_manager import SSHKeyManager
 from app.services.ssh_probe import SSHCommandResult, SSHProbe
 from app.services.system_setup import default_ssh_commands_for_platform
+from tests.sudo_policy_fixture import check_effective_arguments, policy_stubs, review_matrix
 
 
 Platform = Literal["core", "scale", "quantastor", "linux"]
@@ -174,8 +175,9 @@ class ServiceAccountBootstrapServiceTests(unittest.TestCase):
             self.assertEqual(FakeProbe.last_config.password, "bootstrap-secret")
             self.assertEqual(FakeProbe.last_command, "/bin/sh -s")
             self.assertIn("midclt call user.update", str(FakeProbe.last_stdin))
-            self.assertNotIn("disk.sync_all", str(FakeProbe.last_stdin))
-            self.assertNotIn("sesutil ^locate", str(FakeProbe.last_stdin))
+            update = str(FakeProbe.last_stdin).split("midclt_payload=", 1)[1]
+            self.assertNotIn("disk.sync_all", update)
+            self.assertNotIn("sesutil ^locate", update)
             self.assertFalse(result["write_rules_installed"])
             self.assertIn("not written to config.yaml", str(result["detail"]))
             self.assertEqual(result["permission_target"], "/etc/sudoers.d/truenas-jbod-ui-jbodmap")
@@ -865,6 +867,28 @@ class BootstrapRemoteExecTests(unittest.TestCase):
         receipt = _receipt(self.service.config_path, payload.host, payload.port, payload.service_user)
         return root, payload, receipt
 
+    def test_middleware_replaces_only_reviewed_legacy_grants(self):
+        _, payload, _ = self.scale_fixture()
+        self.scale_user["sudo_commands_nopasswd"] = ["/usr/bin/sg_ses", "/usr/sbin/smartctl -x *"]
+        self.assertTrue(self.service.preflight(payload)["ok"])
+        self.assertFalse(self.service.preflight(payload.model_copy(update={"install_sudo_rules": False}))["ok"])
+        self.scale_user["sudo_commands_nopasswd"] = ["/opt/bin/foreign --private", "ALL"]
+        refusal = self.service.preflight(payload)
+        self.assertFalse(refusal["ok"])
+        self.assertIn("foreign", str(refusal["detail"]))
+        self.assertNotIn("private", str(refusal))
+        core, _, _ = self.run_core_script(json.dumps([{
+            "id": 54, "home": SYNTHETIC_CORE_HOME, "sudo": True, "sudo_nopasswd": True,
+            "sudo_commands": ["ALL"],
+        }]), preflight=True)
+        self.assertNotEqual(core.returncode, 0)
+        for uid, install, allowed in ((True, True, False), (3001, False, False), (3001, True, True)):
+            core, _, _ = self.run_core_script(json.dumps([{
+                "id": 54, "uid": uid, "home": SYNTHETIC_CORE_HOME, "sudo": True, "sudo_nopasswd": True,
+                "sudo_commands": ["/usr/local/sbin/smartctl"],
+            }]), preflight=True, install_sudo_rules=install)
+            self.assertEqual(core.returncode == 0, allowed)
+
     def test_middleware_preserves_restricted_and_unrelated_keys_without_duplicates(self):
         root, payload, _ = self.scale_fixture()
         identity = " ".join(SYNTHETIC_PUBLIC_KEY.split()[:2])
@@ -1043,10 +1067,12 @@ class BootstrapRemoteExecTests(unittest.TestCase):
             (stubs / name).write_text('#!/bin/sh\nprintf "%s %s\\n" "${0##*/}" "$*" >> "$CALL_LOG"\n')
         for stub in stubs.iterdir():
             stub.chmod(0o755)
-        def with_keys(raw):
-            return json.dumps([{"username": "jbodmap", "sshpubkey": None} | row for row in json.loads(raw)])
+        def core_rows(raw):
+            defaults = dict(username="jbodmap", uid=3001, local=True, builtin=False, group={"bsdgrp_gid": 3001},
+                            groups=[], sshpubkey=None, sudo=False, sudo_nopasswd=False, sudo_commands=[])
+            return json.dumps([defaults | row for row in json.loads(raw)])
 
-        query_output, created_output = with_keys(query_output), with_keys(created_output)
+        query_output, created_output = core_rows(query_output), core_rows(created_output)
         payload = self.payload("core", "root", **updates)
         if preflight:
             (stubs / "uname").write_text("#!/bin/sh\necho FreeBSD\n")
@@ -1403,7 +1429,8 @@ class BootstrapPolicyEvidenceTests(unittest.TestCase):
 
     def run_policy(self, policy, *, both=False, validator="ok", existing=True, active="etc",
                    banner="Sudo version 1.9.10", platform="linux", writes=False, devices=(), installed=None,
-                   preflight=False, symlinks=(), identities=None, aes=None):
+                   preflight=False, symlinks=(), identities=None, aes=None, fragments=None, remove=False,
+                   listing="", groups="operators", state=None):
         """Execute only the real policy block, with all paths and visudo remapped.
 
         No account/key operations, real sudo, or host policy files are executed.
@@ -1429,6 +1456,18 @@ class BootstrapPolicyEvidenceTests(unittest.TestCase):
                 source.write_text(remap(policy))
             service = ServiceAccountBootstrapService(str(root / "config.yaml"), probe_factory=FakeProbe)
             payload = self.payload().model_copy(update={"platform": platform, "allow_write_commands": writes})
+            for name, content in (fragments or {}).items():
+                (etc / name).write_text(content)
+            if state == "links":
+                (etc / "link").symlink_to(etc / "old")
+                (etc / "hard").hardlink_to(etc / "old")
+            elif state == "stale":
+                (etc / ".tnj.earlier").mkdir()
+                for name in (".jbod-policy.X", ".jbod-new.Y"):
+                    (etc / name).touch()
+            elif state == "archive":
+                (root / "archive/sudo-removed").mkdir(parents=True, mode=0o755)
+            payload = payload.model_copy(update={"remove_other_sudo_grants": remove})
             script = service._build_remote_script(payload, "ssh-ed25519 synthetic")
             start = script.index("  sudoers_dir=")
             end = script.index('  permission_target="$sudoers_path"', start)
@@ -1450,6 +1489,7 @@ class BootstrapPolicyEvidenceTests(unittest.TestCase):
                 (identity / "type").write_text(kind)
                 (identity / "inquiry").write_bytes(inquiry)
             block = remap(block).replace("cd /dev", f"cd {shlex.quote(str(dev))}")
+            block = block.replace("/var/lib/truenas-jbod-ui", str(root / 'archive'))
             block = block.replace("/sys/class/scsi_generic", str(root / "sys"))
             block = block.replace('-b "$node"', '-f "$node"').replace('-c "$node"', '-f "$node"')
             block = block.replace('timeout 3 /usr/bin/sg_ses -p aes', 'timeout 3 read_aes')
@@ -1460,21 +1500,7 @@ class BootstrapPolicyEvidenceTests(unittest.TestCase):
             if aes is None:
                 aes = "Element type: Array device slot, subenclosure id: 0\nElement index: 1\n" \
                       "number of phys: 1, device slot number: 11\ndevice slot number: 2 bad"
-            # timeout invokes our shell functions directly, never host tools.
-            stub = (
-                f'sudo() {{ echo {shlex.quote(banner)}; }}\n'
-                'install_sudo=1\n'
-                f'read_aes() {{ echo "probe=$1" >> "{root}/probes"; echo {shlex.quote(aes)}; }}\n'
-                'visudo() {\n'
-                + ('return 1\n' if validator == 'fail' else
-                   'if [ "$1" = "-c" ]; then\n'
-                   f"printf '%s: parsed OK\\n' {shlex.quote(str(source))}\n"
-                   + (f"for f in {shlex.quote(str(target_dir))}/truenas-jbod-ui-*; do\n"
-                      'case "$f" in *.tmp*) continue;; esac\n'
-                      '[ ! -f "$f" ] || printf "%s: parsed OK\\n" "$f"\ndone\n'
-                      if validator == 'ok' else '') + 'fi\nreturn 0\n')
-                + '}\ntimeout() { shift; "$@"; }\n'
-            )
+            stub = policy_stubs(root, target_dir, banner, aes, validator, listing, groups)
             completed = subprocess.run(
                 ['/bin/sh', '-c', 'set -eu\n' + stub + block + '\nprintf "%s\\n" "$permission_target"'],
                 capture_output=True, text=True, timeout=5,
@@ -1485,7 +1511,36 @@ class BootstrapPolicyEvidenceTests(unittest.TestCase):
                 completed.stdout += (root / "probes").read_text()
             if installed is not None and target.exists():
                 installed.extend(target.read_text().splitlines())
+            if fragments is not None:
+                fragments.clear()
+                fragments.update({f.name: f.read_text() for f in etc.iterdir() if f.is_file()})
+            if state == "archive" or validator == "kill":
+                copies = list((root / "archive/sudo-removed").glob("*/*/old"))
+                self.assertEqual(len(copies), 1)
+                self.assertEqual(copies[0].parents[1].stat().st_mode & 0o777, 0o700)
             return completed, str(target), local.exists()
+
+    def test_other_sudo_grants_require_consent_and_rollback_with_policy(self):
+        rule = "jbodmap ALL=(root) NOPASSWD: /usr/sbin/smartctl -x /dev/sd*\n"
+        source = {"old": rule, "shared": rule + "other ALL=(root) /bin/id\n"}
+        for remove, validator in ((False, "ok"), (True, "ok"), (True, "omits_target")):
+            files = source.copy()
+            done, _, _ = self.run_policy(rule + "@includedir /etc/sudoers.d\n", fragments=files,
+                                          validator=validator, remove=remove)
+            self.assertEqual(done.returncode == 0, validator == "ok", done.stderr)
+            self.assertEqual(files["shared"], source["shared"])
+            self.assertEqual("old" in files, not remove or validator != "ok")
+            if validator == "ok":
+                self.assertIn("unsafe:smartctl", done.stdout)
+                self.assertNotIn("/dev/sd", done.stdout)
+            else:
+                self.assertEqual(files, source)
+
+    def test_managed_effective_arguments_follow_sudo_version(self):
+        check_effective_arguments(self)
+
+    def test_deny_and_shared_grants_stay_and_admin_accounts_stop(self):
+        review_matrix(self)
 
     def test_preflight_reports_version_boundary_without_echoing_untrusted_banners(self):
         service = ServiceAccountBootstrapService("unused.yaml")

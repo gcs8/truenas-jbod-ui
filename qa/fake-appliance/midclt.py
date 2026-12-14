@@ -55,7 +55,12 @@ elif method == "user.create":
     assert data["uid"] == 2001 and data["password_disabled"] is True and data["sshpubkey"]
     Path(data["home"]).parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(["useradd", "-u", "2001", "-m", "-d", data["home"], "-s", "/bin/sh", "jbodmap"], check=True)
-    result = save_user({"id": 42, "username": data["username"], "home": data["home"], "sshpubkey": data["sshpubkey"]})
+    result = save_user({
+        "id": 42, "username": data["username"], "uid": data["uid"], "local": True, "builtin": False,
+        "home": data["home"], "sshpubkey": data["sshpubkey"],
+        "group": {"bsdgrp_gid": pwd.getpwnam(data["username"]).pw_gid}, "groups": [],
+        "sudo": False, "sudo_nopasswd": False, "sudo_commands": [],
+    })
 elif method == "user.update":
     assert user and args[0] == str(user["id"])
     policy = json.loads(args[1])

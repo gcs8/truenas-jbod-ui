@@ -684,6 +684,10 @@
                   <input id="setup-bootstrap-allow-writes" data-ssh-field data-bootstrap-field type="checkbox" aria-describedby="setup-bootstrap-write-note">
                   <span>Allow identify lights and TrueNAS disk inventory sync</span>
                 </label>
+                <label class="toggle" id="setup-bootstrap-cleanup-field">
+                  <input id="setup-bootstrap-cleanup" data-ssh-field data-bootstrap-field type="checkbox" autocomplete="off">
+                  <span>Remove other sudo grants for this user</span>
+                </label>
                 <p id="setup-bootstrap-write-note" class="subtle action-note field-span">
                   Off by default. Without this permission, identify-light and other write actions will be refused by the appliance. This adds only the app's command-limited LED and disk inventory actions.
                 </p>

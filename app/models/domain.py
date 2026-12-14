@@ -1514,6 +1514,7 @@ class SystemSetupBootstrapRequest(BaseModel):
     # TrueNAS CORE only: home for a service account bootstrap has to create.
     # The bootstrap service validates it before connecting (#947).
     service_home: str | None = None
+    remove_other_sudo_grants: bool = Field(default=False, strict=True)
     install_sudo_rules: bool = True
     # Off by default: identify LEDs and disk inventory actuation are separate
     # from the read commands installed by the normal bootstrap.
