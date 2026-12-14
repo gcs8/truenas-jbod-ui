@@ -130,6 +130,20 @@ class QuantastorSesProjectionTests(unittest.TestCase):
             with self.subTest(overlay="merged", side=side):
                 check(merged, side, True)
 
+        left = raw.hw_enclosures[0]
+        with self.subTest(overlay="conflicting logical and port matches"):
+            left["sasAddress"] = "5eeee2b0"
+            check(merged, "a", False)
+        left["sasAddress"] = "5eeee1a0"
+        with self.subTest(overlay="separated identifiers"):
+            left["logicalId"] = "5E:EE:E2:A0"
+            check(merged, "a", True)
+        with self.subTest(overlay="snake case"):
+            left["logical_id"] = "5E-EE-E2-A0"
+            left["logicalId"] = ""
+            check(merged, "a", True)
+        del left["logical_id"]
+
         # Older grids may only identify the expander by its reporting SSH host.
         for row in raw.hw_enclosures:
             del row["logicalId"]
@@ -137,6 +151,38 @@ class QuantastorSesProjectionTests(unittest.TestCase):
             node["sshHost"] = f"{node['id']}.example.test"
         check(merged, "b", True)
         check(overlays[1], "a", False)
+
+    def test_shared_shelf_keeps_both_reporting_hosts_after_merge(self):
+        service = self.service()
+        service.system.ssh.enabled = True
+        raw = _raw()
+        raw.systems = [{"id": side, "storageSystemClusterId": "ha", "sshHost": f"{side}.example.test"}
+                       for side in ("node-a", "node-b")]
+        raw.hw_enclosures = [{"id": f"shelf-{s['id']}", "storageSystemId": s["id"]} for s in raw.systems]
+        for shelf_id in (SHELF_ID, None):
+            overlays = []
+            for node in raw.systems:
+                bay = _bay("unknown-presence")
+                bay.sas_address, bay.attached_sas_address = "5eeee011", "5eeee012"
+                bay.control_targets = [{"ses_device": "/dev/sg2", "ses_element_id": 0, "ses_slot_number": 0}]
+                shelf = SESMapEnclosure(enclosure_id=shelf_id, ses_device="/dev/sg2", slots={0: bay})
+                data = ParsedSSHData(ses_enclosures=[shelf])
+                service._tag_ses_overlay(data, node["sshHost"])
+                overlays.append(data)
+            merged = service._augment_ses_targets_from_redundant_hosts(overlays[0], overlays)
+            self.assertEqual(len(merged.ses_enclosures), 1)
+            for node in raw.systems:
+                with self.subTest(shelf=shelf_id, node=node["id"]):
+                    slots, *_ = service._correlate_quantastor(raw, [], node["id"], merged)
+                    self.assertTrue(slots[0].led_supported)
+                    self.assertEqual({t["ssh_host"] for t in slots[0].ssh_ses_targets},
+                                     {s["sshHost"] for s in raw.systems})
+
+    def test_single_node_keeps_single_shelf_fallback_with_unmatched_logical_id(self):
+        raw = _raw()
+        raw.hw_enclosures = [{"id": "other", "logicalId": "5eeee099", "storageSystemId": "node-a"}]
+        data, _ = _overlay("unknown-presence")
+        self.assertIn(0, self.service()._select_quantastor_ses_candidates(raw, "node-a", data, 2, "other"))
 
     def test_repeated_address_uses_only_independent_sourced_presence(self):
         # The address alone cannot decide occupancy. One bay has independent
