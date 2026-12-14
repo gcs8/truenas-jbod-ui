@@ -375,6 +375,11 @@ class QuantastorPoolDeviceLookupGuards(unittest.TestCase):
                 dict(common, id="crypt", devicePath="/dev/dm-2")]
         member = {"physicalDiskId": "crypt", "physicalDiskSerialNumber": common["serialNumber"],
                   "physicalDiskScsiId": "scsi-a", "storageSystemId": "node-a", "slot": 0}
+        raw = _raw(disks=rows, pool_devices=[member])
+        slots, *_ = service._correlate_quantastor(raw, [], "node-a", ParsedSSHData())
+        self.assertEqual(slots[0].raw_status["disk_raw"]["id"], "crypt")
+        self.assertEqual(slots[0].state.value, "healthy")
+
         for parent in ("missing", "disk-a", "mp"):
             rows[1]["multipathParentDiskId"] = parent
             for order in (1, -1):
