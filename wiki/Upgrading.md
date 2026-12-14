@@ -5,6 +5,13 @@ Use this page when a new release is out. The main UI header shows
 
 ## Before you start
 
+For [v0.24.4](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.4.md),
+allow `POST /api/admin/system-setup/preflight` if anything in front of Admin
+allows only listed routes. On Linux and QuantaStor hosts with sudo older than
+1.9.10, run account setup again after adding or replacing disks. After moving
+from a hand-made sudo setup, check `sudo -l -U <service user>` and remove
+leftover files in `/etc/sudoers.d`.
+
 For [v0.24.3](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.3.md),
 review the TrueNAS SCALE account-setup requirements before upgrading a v0.24.2
 installation: create a dedicated local service account before running Admin's

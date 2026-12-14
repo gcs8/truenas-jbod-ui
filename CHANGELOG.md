@@ -31,6 +31,30 @@ Format (see CONTRIBUTING.md, "Changelog And Release Notes"):
   Highlights and Upgrade notes prepended via scripts/render_release_notes.py.
 -->
 
+## v0.24.4 - 2026-12-14
+
+### Highlights
+
+- Added **Check setup** in Admin: a per-host preflight that reports SSH login restrictions, platform mismatches, service account requirements and the sudo setup before any key, account or permission is changed. Refs #1807.
+- Fixed service account setup on Linux and QuantaStor hosts with sudo older than 1.9.10 (for example Ubuntu 22.04), which rejected the previous rules. Setup now installs exact rules for the devices it finds. Refs #1820.
+
+### Upgrade notes
+
+- Record your current image digest and take a verified encrypted FULL backup before upgrading. Existing Compose files, overlays, and writer fences stay compatible.
+- If a reverse proxy, identity provider or network policy in front of Admin allows only listed routes, also allow `POST /api/admin/system-setup/preflight`. Admin's **Check setup** uses it before account setup. Refs #1807.
+- On Linux and QuantaStor hosts with sudo older than 1.9.10, or when the version cannot be recognized, setup installs exact per-device rules for the disks present at setup time instead of pattern rules. Run setup again after adding or replacing disks on those hosts. **Check setup** reports the host's sudo version and rule mode. Refs #1820.
+- After moving a host from a hand-made sudo setup to Admin's account setup, run `sudo -l -U <service user>` on the host and remove leftover hand-made files in `/etc/sudoers.d`. Setup writes and checks only its own file; it does not remove other files that grant the same user. Refs #1807, #1820.
+
+### Added
+
+- Added a per-host check in Admin that explains SSH login restrictions, platform mismatches, service account requirements and sudo setup before installing a key or changing permissions (#1807).
+
+### Fixed
+
+- Fixed service account setup on Linux and QuantaStor with sudo older than
+  1.9.10. Setup now grants exact commands for the devices it finds. Run setup
+  again after adding or replacing disks on those hosts (#1820).
+
 ## v0.24.3 - 2026-12-14
 
 ### Highlights
