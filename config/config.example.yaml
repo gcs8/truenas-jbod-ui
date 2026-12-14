@@ -31,6 +31,10 @@ app:
   startup_warm_cache_enabled: false
   # Also read SMART detail for every disk at startup (slower start, faster first page).
   startup_warm_smart_enabled: false
+  # New SSH connections per host in two minutes (3 to 120). Reserve one each for refresh and locate.
+  ssh_connect_limit_per_120s: 4
+  # Linux TCP SYN retries before SSH negotiation (1 or 2).
+  ssh_syn_retries: 2
   # Upper bound on SMART reads running at the same time. Over SSH, reads that
   # overlap on one host share a single connection and run on up to 8 channels
   # of it, so raising this past 8 does not add SSH parallelism.

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
+from collections.abc import Callable
 from contextlib import contextmanager
 
-from app.services.ssh_probe import SSHCommandResult, ssh_exception_result, ssh_failure_public_summary
+from app.services.ssh_probe import SSHCommandResult, SSHSession, ssh_exception_result, ssh_failure_public_summary
 from app.services.truenas_ws import TrueNASAPIError, bounded_remote_reason
 
 
@@ -16,6 +18,33 @@ class InventoryLedDispatchMixin:
         exc = TrueNASAPIError(message)
         exc.not_dispatched = True
         return exc
+
+    async def _run_locate_commands(
+        self, session: SSHSession, commands: list[str],
+        then: Callable[[list[SSHCommandResult]], list[str]] | None,
+    ) -> list[tuple[SSHCommandResult, float]]:
+        results: list[tuple[SSHCommandResult, float]] = []
+        try:
+            pending = commands
+            while pending:
+                for index, command in enumerate(pending):
+                    started = time.perf_counter()
+                    result = await session.run_command_owned(command)
+                    # Before the first write only the read-only shelf check
+                    # can have run. Never label a failed readback undispatched.
+                    if (then is not None or index == 0) and (
+                        result.local_failure is not None and result.local_failure.reason == "connection_budget"
+                    ):
+                        raise self._led_command_failure(
+                            "SSH connection limit reached. Try again later.", result, not_dispatched=True,
+                        )
+                    results.append((result, max(0.0, time.perf_counter() - started)))
+                if then is None:
+                    break
+                pending, then = then([result for result, _ in results]), None
+            return results
+        finally:
+            await session.close_owned()
 
     def _bmc_led_inflight_map(self) -> dict[tuple[int, int], asyncio.Task[None]]:
         inflight = getattr(self, "_bmc_led_inflight", None)

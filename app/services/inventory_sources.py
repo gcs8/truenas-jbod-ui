@@ -75,6 +75,7 @@ from app.services.ssh_probe import (
     SSHCommandResult,
     SSHLocalFailure,
     ssh_failure_reason,
+    ssh_work,
 )
 from app.services.supermicro_bmc import BMCInventory
 from app.services.tls_context import TlsTrustConfigurationError, certificate_verification_failure_reason
@@ -330,9 +331,9 @@ class InventorySourceCollectionMixin:
 
     What the methods read on the host instance or class and do not define here:
 
-    - collaborators: ``system``, ``truenas_client``, ``ssh_probe``, ``bmc_service``;
-    - methods: ``_collapse_quantastor_optional_ssh_backoff_warnings``,
-      ``_fetch_quantastor_cli_overlay``, ``_fetch_quantastor_ses_overlay``,
+    - collaborators: ``system``, ``truenas_client``, ``ssh_probe``, ``_ssh_budget``, ``bmc_service``;
+    - methods: ``_collapse_quantastor_optional_ssh_backoff_warnings``, ``_record_optional_ssh_batch_failure``,
+      ``_optional_ssh_backoff_key``, ``_fetch_quantastor_cli_overlay``, ``_fetch_quantastor_ses_overlay``,
       ``_fetch_scale_ses_overlay``, ``_quantastor_reported_host_warnings``,
       ``_scale_expected_ses_missing_failure``, ``_should_probe_unifi_gpio_debug``,
       and on the class ``_local_failure_sentence``;
@@ -590,6 +591,9 @@ class InventorySourceCollectionMixin:
                     ],
                     f"SSH collection error ({reason}).",
                 )
+            if reason == "connection_budget":
+                note = "SSH connection limit reached. Inventory will retry on the next refresh."
+                return [note], note
             if reason in SSH_LOGIN_FAILURE_REASONS:
                 return (
                     [
@@ -1490,8 +1494,20 @@ class InventorySourceCollectionMixin:
         skipped_sg_ses_reads = fixed_device_sg_ses_reads(self.system.truenas.platform, list(self.system.ssh.commands))
 
         async def load_ssh_payload() -> tuple[dict[str, str], bool, list[str], list[dict[str, Any]], SourceStatus]:
-            # A collection that ended early (cancelled) leaves no plan behind.
-            self._reset_smp_counter_plan()
+            # Recheck after acquiring the endpoint. A queued refresh must
+            # see failures from the read ahead of it. Leave API/BMC running.
+            endpoint = self._optional_ssh_backoff_key()
+            async with self._ssh_budget.read_lock(*endpoint):
+                self._reset_smp_counter_plan()
+                pause = self._ssh_budget.refresh_pauses.get(endpoint)
+                assert _facade is not None
+                if pause is not None and _facade.utcnow() < pause[1]:
+                    note = f"SSH inventory paused after a connection failure. Retry after {pause[1].isoformat()}."
+                    return {}, False, [note], [], SourceStatus(enabled=True, ok=False, required_ok=False, message=note)
+                with ssh_work("refresh"):
+                    return await run_inventory_plan()
+
+        async def run_inventory_plan() -> tuple[dict[str, str], bool, list[str], list[dict[str, Any]], SourceStatus]:
             with perf_stage("inventory.ssh.run_commands"):
                 ssh_started = time.perf_counter()
                 if self.system.truenas.platform == "esxi":
@@ -1515,6 +1531,7 @@ class InventorySourceCollectionMixin:
                     command_results = await self.ssh_probe.run_planned_commands(
                         self._ssh_inventory_enrichment_probe_commands
                     )
+                self._record_optional_ssh_batch_failure(command_results)
                 logger.info(
                     "Inventory SSH refresh completed for system=%s platform=%s profile=%s: commands=%s failures=%s duration=%.3fs",
                     self.system.id,
