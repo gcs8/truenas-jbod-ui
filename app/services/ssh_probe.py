@@ -1469,42 +1469,41 @@ class SSHProbe:
         client = _NoLoginClient() if observe_only else _BootstrapClient() if bootstrap else paramiko.SSHClient()
         if _cancel is not None:
             _cancel.register(client)
-
-        if self.config.strict_host_key_checking:
-            if self.config.known_hosts_path:
-                known_hosts_path = Path(self.config.known_hosts_path)
-                if known_hosts_path.is_file():
-                    client.load_host_keys(str(known_hosts_path))
-            client.set_missing_host_key_policy(_ReviewUnknownKey() if bootstrap else paramiko.RejectPolicy())
-        else:
-            if self.config.known_hosts_path:
-                known_hosts_path = self._prepare_known_hosts_path(self.config.known_hosts_path)
-                client.load_host_keys(known_hosts_path)
-                client.set_missing_host_key_policy(AutoPinHostKeyPolicy(known_hosts_path, self._configured_pin_name()))
-            else:
-                client.set_missing_host_key_policy(paramiko.RejectPolicy())
-
-        connect_host = normalize_ssh_host(self.config.host) or self.config.host
-        if self.config.known_hosts_path and Path(self.config.known_hosts_path).is_file():
-            _load_endpoint_pins(client.get_host_keys(), _pin_name(connect_host, self.config.port),
-                                self._configured_pin_name())
-
-        connect_kwargs = {
-            "hostname": connect_host,
-            "port": self.config.port,
-            "username": self.config.user,
-            "key_filename": self.config.key_path or None,
-            "password": self.config.password or None,
-            "look_for_keys": False,
-            "allow_agent": False,
-            # Give Paramiko's banner reader time to report its own timeout.
-            "timeout": self.config.timeout_seconds + 1,
-            "banner_timeout": self.config.timeout_seconds,
-            "auth_timeout": self.config.timeout_seconds,
-            "transport_factory": _ProbeTransport,
-        }
-
         try:
+            if self.config.strict_host_key_checking:
+                if self.config.known_hosts_path:
+                    known_hosts_path = Path(self.config.known_hosts_path)
+                    if known_hosts_path.is_file():
+                        client.load_host_keys(str(known_hosts_path))
+                client.set_missing_host_key_policy(_ReviewUnknownKey() if bootstrap else paramiko.RejectPolicy())
+            else:
+                if self.config.known_hosts_path:
+                    known_hosts_path = self._prepare_known_hosts_path(self.config.known_hosts_path)
+                    client.load_host_keys(known_hosts_path)
+                    client.set_missing_host_key_policy(AutoPinHostKeyPolicy(known_hosts_path, self._configured_pin_name()))
+                else:
+                    client.set_missing_host_key_policy(paramiko.RejectPolicy())
+
+            connect_host = normalize_ssh_host(self.config.host) or self.config.host
+            if self.config.known_hosts_path and Path(self.config.known_hosts_path).is_file():
+                _load_endpoint_pins(client.get_host_keys(), _pin_name(connect_host, self.config.port),
+                                    self._configured_pin_name())
+
+            connect_kwargs = {
+                "hostname": connect_host,
+                "port": self.config.port,
+                "username": self.config.user,
+                "key_filename": self.config.key_path or None,
+                "password": self.config.password or None,
+                "look_for_keys": False,
+                "allow_agent": False,
+                # Give Paramiko's banner reader time to report its own timeout.
+                "timeout": self.config.timeout_seconds + 1,
+                "banner_timeout": self.config.timeout_seconds,
+                "auth_timeout": self.config.timeout_seconds,
+                "transport_factory": _ProbeTransport,
+            }
+
             try:
                 # Host-key preparation can block after registration. Refuse a
                 # new connection phase if cancellation was observed meanwhile.
