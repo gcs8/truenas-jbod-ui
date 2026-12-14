@@ -764,7 +764,7 @@ class BootstrapRemoteExecTests(unittest.TestCase):
         self.scale_user: dict[str, object] = {
             "id": 61, "uid": 3001, "username": "jbodmap", "home": SYNTHETIC_CORE_HOME,
             "local": True, "builtin": False, "immutable": False, "group": {"id": 42},
-            "groups": [], "sudo_commands": [], "sudo_commands_nopasswd": [],
+            "groups": [], "sudo_commands": [], "sudo_commands_nopasswd": [], "sshpubkey": None,
         }
         self.drift = {}
         self.save = "yes"
@@ -784,7 +784,8 @@ class BootstrapRemoteExecTests(unittest.TestCase):
             "    print(json.dumps([{'id': groups[json.loads(sys.argv[3])[0][2]]}]))\n"
             "elif sys.argv[1:4] == ['call', 'user.update', '61']:\n"
             "    if os.environ['SAVE'] == 'fail': sys.exit(1)\n"
-            "    Path('installed').write_text(sys.argv[4])\n"
+            "    saved = json.loads(Path('installed').read_text()) if Path('installed').exists() else {}\n"
+            "    Path('installed').write_text(json.dumps(saved | json.loads(sys.argv[4])))\n"
             "else: sys.exit(1)\n"
         )
         for name in ("mkdir", "chmod", "touch", "grep", "id", "chown"):
@@ -811,6 +812,24 @@ class BootstrapRemoteExecTests(unittest.TestCase):
         receipt = _receipt(self.service.config_path, payload.host, payload.port, payload.service_user)
         return root, payload, receipt
 
+    def test_middleware_preserves_restricted_and_unrelated_keys_without_duplicates(self):
+        root, payload, _ = self.scale_fixture()
+        identity = " ".join(SYNTHETIC_PUBLIC_KEY.split()[:2])
+        restricted = f'command="echo a b",no-pty {identity} original'
+        other = "ssh-ed25519 OtherSynthetic " + identity
+        self.scale_user["sshpubkey"] = f"{other}\n{restricted}\n{restricted}"
+        self.service.bootstrap_service_account(payload)
+        update = json.loads((root / "installed").read_text())
+        self.assertEqual(update.get("sshpubkey"), f"{other}\n{restricted}")
+        self.service.probe_factory = FakeProbe
+        core, calls, _ = self.run_core_script(json.dumps([{
+            "id": 54, "username": "jbodmap", "home": SYNTHETIC_CORE_HOME, "sshpubkey": other,
+        }]), install_sudo_rules=False)
+        self.assertEqual(core.returncode, 0, core.stderr)
+        update, = [line.split(" ", 4)[4] for line in calls if line.startswith("midclt call user.update ")]
+        self.assertEqual(json.loads(update), {"sshpubkey": f"{other}\n{SYNTHETIC_PUBLIC_KEY}"})
+        self.assertFalse(any(line.startswith(("mkdir ", "touch ", "chown ")) for line in calls))
+
     def test_scale_grants_require_matching_middleware_readback(self) -> None:
         root, payload, receipt = self.scale_fixture()
         script = self.service._build_remote_script(payload, SYNTHETIC_PUBLIC_KEY)
@@ -823,7 +842,9 @@ class BootstrapRemoteExecTests(unittest.TestCase):
         self.assertTrue(result["write_rules_installed"])
         self.assertEqual(receipt.read_text(), "scale:write\n")
         expected = [*SUDO_COMMANDS_BY_PLATFORM["scale"], *account_bootstrap.WRITE_SUDO_COMMANDS_BY_PLATFORM["scale"]]
-        self.assertEqual(json.loads((root / "installed").read_text()), {"sudo_commands_nopasswd": expected})
+        self.assertEqual(json.loads((root / "installed").read_text()), {
+            "sudo_commands_nopasswd": expected, "sshpubkey": SYNTHETIC_PUBLIC_KEY,
+        })
         self.assertTrue(all("\\" not in command for command in expected))
         self.assertNotIn("/usr/local/sbin/smartctl", " ".join(expected))
         with self.subTest("local filter"):
@@ -888,8 +909,8 @@ class BootstrapRemoteExecTests(unittest.TestCase):
                 self.assertNotIn("useradd", script)
                 self.assertNotRegex(script, r"(?m)^\s*pw\s")
                 lookup = script.index("midclt call user.query")
-                for change in ("mkdir ", "touch ", "chmod ", "chown ", ">>"):
-                    self.assertLess(lookup, script.index(change), change)
+                self.assertLess(lookup, script.index("midclt call user.update"))
+                self.assertNotIn('touch "$authorized_keys_path"', script)
         script = self.service._build_remote_script(self.payload("core"), SYNTHETIC_PUBLIC_KEY)
         self.assertIn('midclt call user.update "$svc_id"', script)
         linux = self.service._build_remote_script(self.payload("linux"), SYNTHETIC_PUBLIC_KEY)
@@ -966,6 +987,10 @@ class BootstrapRemoteExecTests(unittest.TestCase):
             (stubs / name).write_text('#!/bin/sh\nprintf "%s %s\\n" "${0##*/}" "$*" >> "$CALL_LOG"\n')
         for stub in stubs.iterdir():
             stub.chmod(0o755)
+        def with_keys(raw):
+            return json.dumps([{"username": "jbodmap", "sshpubkey": None} | row for row in json.loads(raw)])
+
+        query_output, created_output = with_keys(query_output), with_keys(created_output)
         payload = self.payload("core", "root", **updates)
         if preflight:
             (stubs / "uname").write_text("#!/bin/sh\necho FreeBSD\n")
@@ -1127,12 +1152,11 @@ class BootstrapRemoteExecTests(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertEqual(self.created_payload, {**self.expected_user_create(), "uid": 3001})
         midclt_calls = [line.split(" ", 3)[2] for line in logged if line.startswith("midclt ")]
-        self.assertEqual(midclt_calls, ["user.query", "user.get_next_uid", "user.create", "user.query", "user.update"])
+        self.assertEqual(midclt_calls, ["user.query", "user.get_next_uid", "user.create", "user.query", "user.query", "user.update"])
         self.assertIn("core13 filesystem.setperm uid=3001", logged)
         self.assertTrue(any(line.startswith("midclt call user.update 61 ") for line in logged), logged)
         create_index = next(i for i, line in enumerate(logged) if line.startswith("midclt call user.create "))
-        for change in ("mkdir ", "chmod ", "chown ", "touch "):
-            self.assertLess(create_index, next(i for i, line in enumerate(logged) if line.startswith(change)), change)
+        self.assertLess(create_index, next(i for i, line in enumerate(logged) if "user.update" in line))
         self.assertFalse(any(line.startswith(("pw ", "useradd ")) for line in logged), logged)
         self.assertIn(f"BOOTSTRAP_SERVICE_HOME={SYNTHETIC_CORE_HOME}\n", completed.stdout)
         self.assertIn("BOOTSTRAP_ACCOUNT_CREATED=1\n", completed.stdout)
@@ -1238,10 +1262,10 @@ class BootstrapRemoteExecTests(unittest.TestCase):
                     self.assertFalse(any("user.create" in line for line in logged), logged)
                     self.assertIn("BOOTSTRAP_SERVICE_HOME=/mnt/tank/svc/jbodmap\n", completed.stdout)
                     self.assertIn("BOOTSTRAP_ACCOUNT_CREATED=0\n", completed.stdout)
-                    for change in ("mkdir ", "touch ", "chmod ", "chown "):
-                        self.assertTrue(any(line.startswith(change) for line in logged), logged)
+                    self.assertFalse(any(line.startswith(("mkdir ", "touch ", "chmod ", "chown ")) for line in logged))
                     updates = [line for line in logged if line.startswith("midclt call user.update ")]
-                    self.assertEqual(len(updates), int(install_sudo_rules))
+                    self.assertEqual(len(updates), 1)
+                    self.assertEqual("sudo_commands" in updates[0], install_sudo_rules)
                     if updates:
                         self.assertTrue(updates[0].startswith("midclt call user.update 54 "), updates)
                     self.assertEqual(received, "")
@@ -2745,7 +2769,7 @@ class BootstrapPolicyAdmissionTests(unittest.TestCase):
                 self.assertIn("install_sudo=0", FakeProbe.last_stdin)
                 self.assertNotIn("NOPASSWD:", FakeProbe.last_stdin)
                 if platform == "core":
-                    self.assertIn("midclt_payload=''", FakeProbe.last_stdin)
+                    self.assertIn("midclt_payload='{}'", FakeProbe.last_stdin)
                     self.assertNotIn('"sudo_commands":', FakeProbe.last_stdin)
 
     def test_esxi_still_refuses_bootstrap_and_disables_preview(self):
