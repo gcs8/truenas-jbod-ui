@@ -1321,7 +1321,9 @@ class BootstrapPolicyEvidenceTests(unittest.TestCase):
             service_public_key="ssh-ed25519 synthetic",
         )
 
-    def run_policy(self, policy, *, both=False, validator="ok", existing=True, active="etc"):
+    def run_policy(self, policy, *, both=False, validator="ok", existing=True, active="etc",
+                   banner="Sudo version 1.9.10", platform="linux", writes=False, devices=(), installed=None,
+                   preflight=False, symlinks=(), identities=None, aes=None):
         """Execute only the real policy block, with all paths and visudo remapped.
 
         No account/key operations, real sudo, or host policy files are executed.
@@ -1346,15 +1348,43 @@ class BootstrapPolicyEvidenceTests(unittest.TestCase):
             if policy is not None:
                 source.write_text(remap(policy))
             service = ServiceAccountBootstrapService(str(root / "config.yaml"), probe_factory=FakeProbe)
-            script = service._build_remote_script(self.payload(), "ssh-ed25519 synthetic")
+            payload = self.payload().model_copy(update={"platform": platform, "allow_write_commands": writes})
+            script = service._build_remote_script(payload, "ssh-ed25519 synthetic")
             start = script.index("  sudoers_dir=")
             end = script.index('  permission_target="$sudoers_path"', start)
             block = script[start:end + len('  permission_target="$sudoers_path"')]
-            block = remap(block)
+            if preflight:
+                check = service._preflight_script(payload)
+                block = check[check.index("  sudoers_dir="):check.index('echo "TNJ_ACCOUNT=')]
+                block += 'echo "TNJ_ACCOUNT=present"; permission_target=\n'
+            dev = root / "dev"
+            dev.mkdir()
+            for name in devices:
+                (dev / name).parent.mkdir(parents=True, exist_ok=True)
+                (dev / name).touch()
+            for link, target in symlinks:
+                (dev / link).symlink_to(target)
+            for node, (kind, inquiry) in (identities or {}).items():
+                identity = root / "sys" / node / "device"
+                identity.mkdir(parents=True)
+                (identity / "type").write_text(kind)
+                (identity / "inquiry").write_bytes(inquiry)
+            block = remap(block).replace("cd /dev", f"cd {shlex.quote(str(dev))}")
+            block = block.replace("/sys/class/scsi_generic", str(root / "sys"))
+            block = block.replace('-b "$node"', '-f "$node"').replace('-c "$node"', '-f "$node"')
+            block = block.replace('timeout 3 /usr/bin/sg_ses -p aes', 'timeout 3 read_aes')
             self.assertNotIn('useradd', block)
             self.assertNotIn('authorized_keys', block)
-            # timeout invokes our shell function directly; it never launches real visudo.
+            if writes:
+                block += "\n" + next(line for line in script.splitlines() if "BOOTSTRAP_SUDO_RULES_INSTALLED=" in line)
+            if aes is None:
+                aes = "Element type: Array device slot, subenclosure id: 0\nElement index: 1\n" \
+                      "number of phys: 1, device slot number: 11\ndevice slot number: 2 bad"
+            # timeout invokes our shell functions directly, never host tools.
             stub = (
+                f'sudo() {{ echo {shlex.quote(banner)}; }}\n'
+                'install_sudo=1\n'
+                f'read_aes() {{ echo "probe=$1" >> "{root}/probes"; echo {shlex.quote(aes)}; }}\n'
                 'visudo() {\n'
                 + ('return 1\n' if validator == 'fail' else
                    'if [ "$1" = "-c" ]; then\n'
@@ -1370,7 +1400,112 @@ class BootstrapPolicyEvidenceTests(unittest.TestCase):
                 capture_output=True, text=True, timeout=5,
                 env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C'},
             )
-            return completed, str(target_dir / 'truenas-jbod-ui-jbodmap'), local.exists()
+            target = target_dir / 'truenas-jbod-ui-jbodmap'
+            if (root / "probes").exists():
+                completed.stdout += (root / "probes").read_text()
+            if installed is not None and target.exists():
+                installed.extend(target.read_text().splitlines())
+            return completed, str(target), local.exists()
+
+    def test_preflight_reports_version_boundary_without_echoing_untrusted_banners(self):
+        service = ServiceAccountBootstrapService("unused.yaml")
+        for banner, version, mode in (
+            ("Sudo version 1.9.9p1", "1.9.9p1", "exact"),
+            ("Sudo version 1.9.10", "1.9.10", "regex"),
+            ("Sudo version 1.10.0p2\nSudoers policy plugin version 1.9.9", "1.9.9", "exact"),
+            ("Sudo version 1.9.9\nSudoers policy plugin version 1.9.15p5", "1.9.9", "exact"),
+            ("Sudo version 1.10.0p2\nSudoers policy plugin version 1.9.10", "1.9.10", "regex"),
+            ("Sudo version 1.9.10-private\nSudo version 2.0.0", "unknown", "exact"),
+        ):
+            with self.subTest(banner=banner):
+                result, _, _ = self.run_policy("@includedir /etc/sudoers.d\n", banner=banner, preflight=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                response = SSHCommandResult("synthetic", True, result.stdout, exit_code=0)
+                report = service._preflight_report(self.payload(), response, True)
+                results = report["results"]
+                assert isinstance(results, list)
+                row = results[0]
+                self.assertEqual((row["sudo_version"], row["sudo_mode"]), (version, mode))
+                self.assertNotIn("private", str(report))
+
+    def test_legacy_policy_grants_only_present_devices_and_observed_opt_in_slots(self):
+        devices = ("sg3", "sda", "boot", "nvme2", "nvme2n1", "disk/by-id/scsi-ABC", "sda1",
+                   "sg3,ALL", "sdx:bad", "sdz\nsdy", "sdg *", "nvme2n1p1", "sg3?")
+        for platform, banner, writes in (("linux", "Sudo version 1.9.9p1", True), ("quantastor", "unknown", False)):
+            with self.subTest(platform=platform):
+                lines = []
+                result, _, _ = self.run_policy("@includedir /etc/sudoers.d\n", platform=platform, banner=banner,
+                                               writes=writes, devices=devices, installed=lines)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                prefix = "jbodmap ALL=(root) NOPASSWD: "
+                rules = [line.removeprefix(prefix) for line in lines if line.startswith(prefix)]
+                self.assertIn("/usr/bin/sg_ses -p aes /dev/sg3", rules)
+                self.assertIn("/usr/sbin/smartctl -x -j /dev/sda", rules)
+                self.assertNotRegex("\n".join(lines), r"[*?\[\]^$]|,ALL|bad|sdy|sdg|sda1|nvme2n1p1")
+                if writes:
+                    self.assertIn(r"/usr/bin/sg_ses --dev-slot-num\=11 --set\=ident /dev/sg3", rules)
+                    self.assertIn("/usr/sbin/nvme id-ns -o json /dev/nvme2n1", rules)
+                    self.assertIn("/usr/sbin/smartctl -d scsi -x /dev/boot", rules)
+                    self.assertFalse(any("by-id" in rule for rule in rules))
+                else:
+                    self.assertIn("/usr/sbin/smartctl -x /dev/disk/by-id/scsi-ABC", rules)
+                    self.assertNotRegex("\n".join(rules), "ident|/sbin/nvme|mdadm| -d ")
+
+    def test_mdadm_and_symlinks_do_not_count_as_devices(self):
+        for links in ((), (("sg3", "other"), ("sda", "other"), ("nvme2", "other"))):
+            with self.subTest(links=links):
+                installed = []
+                result, _, _ = self.run_policy("@includedir /etc/sudoers.d\n", banner="Sudo version 1.9.9",
+                                               devices=("other",) if links else (), symlinks=links, installed=installed)
+                self.assertIn("sudo_no_devices", result.stderr)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(installed, [])
+
+    def test_aes_skips_only_proven_storage_and_grants_only_device_slots(self):
+        from tests.test_ses_discovery_filter import NO_ENCSERV, WITH_ENCSERV, TRUNCATED
+
+        identities = {"sg1": ("0", NO_ENCSERV), "sg2": ("0", WITH_ENCSERV), "sg3": ("0", TRUNCATED),
+                      "sg4": ("1", NO_ENCSERV)}
+        aes = ("Element type: Device slot\nElement index: 0\ndevice slot number:\t7\n"
+               "Element type: SAS expander\nElement index: 1\ndevice slot number: 8\n")
+        lines = []
+        result, _, _ = self.run_policy("@includedir /etc/sudoers.d\n", banner="Sudo version 1.9.9",
+                                       devices=(*identities, "sg5"), identities=identities, aes=aes,
+                                       writes=True, installed=lines)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("probe=/dev/sg1", result.stdout)
+        self.assertNotIn(r"--dev-slot-num\=8", "\n".join(lines))
+        for node in ("sg2", "sg3", "sg4", "sg5"):
+            self.assertIn(rf"--dev-slot-num\=7 --set\=ident /dev/{node}", "\n".join(lines))
+
+    def test_no_ses_slots_installs_read_grants_and_records_read_receipt(self):
+        from app.services.bootstrap_grants import _receipt
+
+        for devices in (("nvme2n1",), ("sg3",)):
+            with self.subTest(devices=devices), tempfile.TemporaryDirectory() as temp:
+                lines = []
+                result, _, _ = self.run_policy("@includedir /etc/sudoers.d\n", banner="Sudo version 1.9.9",
+                                               devices=devices, writes=True, installed=lines, aes="Element type: Device slot")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("/dev/" + devices[0], "\n".join(lines))
+                self.assertNotIn("ident", "\n".join(lines))
+                config = str(Path(temp) / "config.yaml")
+                payload = self.payload().model_copy(update={"allow_write_commands": True})
+                response = SSHCommandResult("synthetic", True, "BOOTSTRAP_SERVICE_USER=jbodmap\n" + result.stdout, exit_code=0)
+                service = ServiceAccountBootstrapService(config)
+                report = service._install(payload, "synthetic", "fixture", Mock(return_value=response))
+                self.assertTrue(report["ok"] and report["sudo_rules_installed"])
+                self.assertFalse(report["write_rules_installed"])
+                self.assertIn("no SES slots", str(report["detail"]))
+                self.assertEqual(_receipt(config, payload.host, payload.port, payload.service_user).read_text(), "linux:read\n")
+
+    def test_exact_policy_limit_refuses_before_install(self):
+        installed = []
+        result, _, _ = self.run_policy("@includedir /etc/sudoers.d\n", banner="Sudo version 1.9.9",
+                                       devices=(f"mmcblk{i}" for i in range(1025)), installed=installed)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("sudo_rule_limit", result.stderr)
+        self.assertEqual(installed, [])
 
     def test_active_etc_include_wins_with_both_directories_existing(self):
         result, target, _ = self.run_policy('#includedir /etc/sudoers.d\n', both=True)
@@ -2714,14 +2849,13 @@ class ServiceUserValidationTests(unittest.TestCase):
                     )
 
     def test_service_user_enforces_posix_allowlist_in_bootstrap_service_helpers(self) -> None:
-        sample_sudoers = ServiceAccountBootstrapService._build_sudoers_content("jbodmap", "scale")
         for invalid_user in ("", *self.INVALID_USERS):
             with self.subTest(invalid_user=invalid_user):
                 with self.assertRaises(ValueError):
                     ServiceAccountBootstrapService._sudoers_filename(invalid_user)
                 with self.assertRaises(ValueError):
                     ServiceAccountBootstrapService._linux_sudo_policy_script(
-                        invalid_user, sample_sudoers
+                        invalid_user, "linux", SUDO_COMMANDS_BY_PLATFORM["linux"]
                     )
                 with self.assertRaises(ValueError):
                     ServiceAccountBootstrapService._build_sudoers_content(
@@ -2744,8 +2878,9 @@ class ServiceUserValidationTests(unittest.TestCase):
                     )
 
     def test_linux_sudo_policy_script_quotes_sudoers_filename(self) -> None:
-        sample_sudoers = ServiceAccountBootstrapService._build_sudoers_content("jbod_01", "linux")
-        script = ServiceAccountBootstrapService._linux_sudo_policy_script("jbod_01", sample_sudoers)
+        script = ServiceAccountBootstrapService._linux_sudo_policy_script(
+            "jbod_01", "linux", SUDO_COMMANDS_BY_PLATFORM["linux"]
+        )
         self.assertIn("sudoers_filename=truenas-jbod-ui-jbod_01", script)
         self.assertIn('sudoers_path="$sudoers_dir/$sudoers_filename"', script)
 

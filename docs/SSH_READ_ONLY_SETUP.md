@@ -745,16 +745,38 @@ If this SCALE build requires passworded command-limited sudo instead of
 SSH_SUDO_PASSWORD=your-long-random-password
 ```
 
+## Linux and QuantaStor sudo versions
+
+With sudo rules enabled, **Check setup** reports `sudo_version` and `sudo_mode`
+on each successful Linux or QuantaStor result. If the sudo front end and
+sudoers policy plugin report different versions, setup uses the older one.
+The preview shows the regex policy for sudo 1.9.10 or newer. It does not
+query the host.
+
+For older or unknown versions, setup installs **exact per-device rules** for
+supported devices present on that host. **Re-run setup after adding or replacing
+disks**, changing shelves or renumbering devices. Repeat on each affected HA
+node. Rules follow paths, not disk identities. The permissions receipt does not
+track individual devices. Never substitute a wildcard: sudo matches arguments
+as a single string, including spaces.
+
+Exact mode refuses to install a policy if it finds no supported devices, even
+when `mdadm` is available. With identify enabled, setup skips known storage
+nodes without enclosure services and reads `sg_ses -p aes` for possible
+shelves. It grants set and clear only for reported device slots. If it finds
+disks but no SES slots, setup installs and records read-only access and reports
+that identify lights are unavailable. More than 4096 exact rules requires
+upgrading sudo. Both modes validate the fragment with `visudo -cf` before
+installation and check the active policy afterwards.
+
 ## Generic Linux NVMe Notes
 
 For generic Linux hosts that are inventory-only and do not expose SES devices,
 the app can still build profile-driven slot views and richer NVMe slot detail
 through SSH.
 
-The `gpu-server` Ubuntu `mdadm` / NVMe test host currently uses:
-
-These anchored command regexes require sudo 1.9.10 or newer. Use exact
-per-device commands on an older host.
+This Ubuntu `mdadm` / NVMe example requires sudo 1.9.10 or newer. Use
+exact per-device commands on an older host.
 
 ```bash
 jbodmap ALL=(root) NOPASSWD: /usr/sbin/smartctl ^-x -j /dev/nvme[0-9]+n[0-9]+$
