@@ -167,7 +167,7 @@ class TrustedAdmissionTests(unittest.TestCase):
         from tests.test_changelog_fragments import ScratchRepository, _git
 
         workflow = yaml.safe_load((ROOT / ".github/workflows/test-removal.yml").read_text())
-        shell = workflow["jobs"]["compare"]["steps"][0]["run"]
+        shell = workflow["jobs"]["compare"]["steps"][-1]["run"]
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
             repo = ScratchRepository(root / "project.git")
@@ -186,7 +186,7 @@ class TrustedAdmissionTests(unittest.TestCase):
             _git(repo.root, "update-ref", "refs/pull/1/merge", repo.head())
             tools = root / "bin"
             tools.mkdir()
-            (tools / "python3.12").symlink_to(sys.executable)
+            (tools / "python").symlink_to(sys.executable)
             gh = tools / "gh"
             gh.write_text('#!/bin/sh\ncase "$2" in */pulls/1) printf "%s" "$PR";; '
                           '*/activity) printf "%s" "$ACTIVITY";; */events\\?*) printf "%s" "$EVENTS";; *) exit 2;; esac\n')

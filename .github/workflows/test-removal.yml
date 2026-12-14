@@ -19,6 +19,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
       - name: Check test removal
         env:
           GH_TOKEN: ${{ github.token }}
@@ -33,5 +37,5 @@ jobs:
           git fetch --no-tags --depth=2 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" \
             "$TRUSTED_SHA" "refs/pull/$PR_NUMBER/merge:refs/ci/merge"
           git show "$TRUSTED_SHA:.github/scripts/test_removal.py" > "$RUNNER_TEMP/test_removal.py"
-          python3.12 -I "$RUNNER_TEMP/test_removal.py" refs/ci/merge "$PR_HEAD" \
+          python -I "$RUNNER_TEMP/test_removal.py" refs/ci/merge "$PR_HEAD" \
             --repo "$GITHUB_REPOSITORY" --pr "$PR_NUMBER"
