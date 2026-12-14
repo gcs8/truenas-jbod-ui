@@ -8094,9 +8094,9 @@ class InventoryService(
             if parser is parse_nvme_id_ns_summary and primary_summary is not None:
                 # Namespace IDs are not the controller serial or the slot LUN.
                 # Compare only overlapping evidence for the same namespace key.
-                for field in ("namespace_eui64", "namespace_nguid"):
-                    expected = getattr(primary_summary, field)
-                    returned = getattr(parsed, field)
+                for namespace_key in ("namespace_eui64", "namespace_nguid"):
+                    expected = getattr(primary_summary, namespace_key)
+                    returned = getattr(parsed, namespace_key)
                     # All-zero namespace identifiers mean unassigned, not a
                     # different namespace. Preserve the existing missing-ID path.
                     expected_id = (expected or "").removeprefix("eui.").strip("0")
