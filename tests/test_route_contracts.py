@@ -97,6 +97,7 @@ ADMIN_ROUTE_MATRIX = [
     ("/api/admin/esxi-host-prep/install", ("POST",), "install_esxi_host_prep_package", "starlette.responses.JSONResponse", None, "admin-write"),
     ("/api/admin/ssh-keys", ("GET",), "list_ssh_keys", "starlette.responses.JSONResponse", None, "admin"),
     ("/api/admin/ssh-keys/generate", ("POST",), "generate_ssh_key", "starlette.responses.JSONResponse", None, "admin-write"),
+    ("/api/admin/ssh-keys/trust-host", ("POST",), "trust_ssh_host_key", "starlette.responses.JSONResponse", None, "admin-write"),
     ("/api/admin/tls/inspect", ("POST",), "inspect_tls_certificate", "starlette.responses.JSONResponse", None, "admin-write"),
     ("/api/admin/tls/import", ("POST",), "import_tls_bundle", "starlette.responses.JSONResponse", None, "admin-write"),
     ("/api/admin/tls/trust-remote", ("POST",), "trust_remote_tls_certificate", "starlette.responses.JSONResponse", None, "admin-write"),

@@ -500,7 +500,7 @@
     {
       "id": "admin.account", "page": "admin", "safety": "forbidden",
       "reason": "Bootstrap, sudo, SSH key generation and host preparation change accounts or the appliance.",
-      "covers": ["#setup-preflight-button", "#setup-bootstrap-button", "#setup-generate-key-button", "#setup-esxi-host-prep-upload-button", "#setup-esxi-host-prep-install-button"]
+      "covers": ["#setup-trust-host-key", "#setup-replace-host-key", "#setup-preflight-button", "#setup-bootstrap-button", "#setup-generate-key-button", "#setup-esxi-host-prep-upload-button", "#setup-esxi-host-prep-install-button"]
     },
     {
       "id": "admin.runtime-actions", "page": "admin", "safety": "forbidden",

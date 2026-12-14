@@ -1465,6 +1465,21 @@ class QuantastorNodeDiscoveryRequest(BaseModel):
         return self
 
 
+class SSHHostKeyTrustRequest(BaseModel, extra="forbid"):
+    target_host: str = Field(alias="host", min_length=1, max_length=255)
+    port: int = Field(strict=True, ge=1, le=65535)
+    system_id: str | None = Field(default=None, max_length=128)
+    action: Literal["trust", "replace"]
+    fingerprint: str = Field(pattern=r"^SHA256:[a-zA-Z0-9+/]{43}$")
+    previous_fingerprint: str | None = Field(default=None, pattern=r"^SHA256:[a-zA-Z0-9+/]{43}$")
+
+    @model_validator(mode="after")
+    def confirm_previous(self) -> "SSHHostKeyTrustRequest":
+        if (self.action == "replace") != bool(self.previous_fingerprint):
+            raise ValueError("Only a replacement requires the previous fingerprint.")
+        return self
+
+
 class SSHKeyGenerateRequest(BaseModel):
     name: str
 

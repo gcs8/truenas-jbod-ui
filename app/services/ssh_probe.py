@@ -26,6 +26,7 @@ from paramiko.transport import Transport
 
 from app.config import SSHConfig
 from app.log_limiter import RepeatedLogLimiter
+from app.services.atomic_write import write_atomically
 from app.services.bootstrap_grants import normalize_ssh_host
 from app.services.core_expander_counters import SMP_MAX_OUTPUT_BYTES_PER_COMMAND, mask_smp_identity, smp_output_key
 from app.services.smartctl_status import (
@@ -293,6 +294,66 @@ _BANNER_READ_FRAMES = frozenset({("paramiko.transport", "_check_banner")})
 
 class _LoginMethodDisabled(paramiko.AuthenticationException):
     pass
+
+
+class HostKeyReview(paramiko.SSHException):
+    """A refused handshake, never a source of credentials or remote text."""
+
+    def __init__(self, name: str, key: paramiko.PKey, previous: paramiko.PKey | None = None):
+        super().__init__("SSH host key needs verification")
+        self.name, self.key, self.previous = name, key, previous
+
+    def fingerprints(self) -> dict[str, str | None]:
+        return {"key_type": self.key.get_name(), "fingerprint": self.key.fingerprint,
+                "previous_fingerprint": self.previous.fingerprint if self.previous else None}
+
+
+class _ReviewUnknownKey(paramiko.RejectPolicy):
+    def missing_host_key(self, client, hostname, key):
+        raise HostKeyReview(hostname, key)
+
+
+class _NoLoginClient(paramiko.SSHClient):
+    def _auth(self, *args, **kwargs):
+        # A match means the operator's review is stale. Never try authentication.
+        raise paramiko.SSHException("Host key already trusted")
+
+
+def _updated_pins(text: str, review: HostKeyReview) -> str:
+    # Keep comments, unrelated keys and aliases on shared known_hosts lines.
+    # A replace is authorized for exactly one old pin, never a family of keys.
+    retained = []
+    matches = 0
+    pin_name = review.name
+    for line in text.splitlines(keepends=True):
+        fields = line.split(None, 2)
+        if not fields or fields[0].startswith("#"):
+            retained.append(line)
+            continue
+        aliases = fields[0].split(",")
+        keep = [alias for alias in aliases if alias != review.name and not (
+            alias.startswith("|1|") and paramiko.HostKeys.hash_host(review.name, alias) == alias
+        )]
+        if len(keep) == len(aliases):
+            retained.append(line)
+            continue
+        if (review.previous and len(fields) == 3 and fields[1] != review.previous.get_name()
+                and fields[1] != review.key.get_name()):
+            retained.append(line)  # Other host key algorithms were not reviewed.
+            continue
+        matches += 1
+        pin_name = next(alias for alias in aliases if alias not in keep)
+        if (not review.previous or len(fields) != 3 or fields[1] != review.previous.get_name()
+                or fields[2].split()[0] != review.previous.get_base64()):
+            raise ValueError("Pin changed")
+        if keep:
+            retained.append(line.replace(fields[0], ",".join(keep), 1))
+    if matches != int(review.previous is not None):
+        raise ValueError("Pin changed")
+    prefix = "".join(retained)
+    if prefix and not prefix.endswith("\n"):
+        prefix += "\n"
+    return prefix + f"{pin_name} {review.key.get_name()} {review.key.get_base64()}\n"
 
 
 class _BootstrapClient(paramiko.SSHClient):
@@ -1340,8 +1401,42 @@ class SSHProbe:
         with self._client(bootstrap=True) as client:
             yield functools.partial(self._run_single_command, client)
 
-    def _client(self, *, _cancel: _WorkerCancellation | None = None, bootstrap: bool = False):
-        client = _BootstrapClient() if bootstrap else paramiko.SSHClient()
+    def trust_host_key(self, fingerprint: str, previous: str | None) -> None:
+        path = Path(self.config.known_hosts_path or "")
+        host = self.config.host
+        if normalize_ssh_host(host) != host.lower() or not self.config.strict_host_key_checking:
+            raise ValueError("Invalid SSH trust target")
+        name = host if self.config.port == 22 else f"[{host}]:{self.config.port}"
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise ValueError("Invalid trust file")
+        try:
+            with self._client(bootstrap=True, observe_only=True):
+                raise ValueError("Expected a host key refusal")
+        except HostKeyReview as review:
+            if (review.name != name or review.key.fingerprint != fingerprint
+                    or review.fingerprints()["previous_fingerprint"] != previous):
+                raise ValueError("Host key changed during verification") from None
+            with _known_hosts_lock(str(path)):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                if path.is_symlink() or (path.exists() and not path.is_file()):
+                    raise ValueError("Invalid trust file")
+                before = path.read_bytes() if path.exists() else b""
+                updated = _updated_pins(before.decode(), review)
+
+                @contextmanager
+                def unchanged():
+                    yield not path.is_symlink() and (path.read_bytes() if path.exists() else b"") == before
+
+                if not write_atomically(path, lambda stream: stream.write(updated.encode()),
+                                        binary=True, commit_guard=unchanged):
+                    raise ValueError("Trust file changed during verification")
+                pins = paramiko.HostKeys(str(path)).lookup(name)
+                if not pins or pins.get(review.key.get_name()) != review.key:
+                    raise ValueError("Could not verify saved pin")
+
+    def _client(self, *, _cancel: _WorkerCancellation | None = None, bootstrap: bool = False,
+                observe_only: bool = False):
+        client = _NoLoginClient() if observe_only else _BootstrapClient() if bootstrap else paramiko.SSHClient()
         if _cancel is not None:
             _cancel.register(client)
 
@@ -1350,7 +1445,7 @@ class SSHProbe:
                 known_hosts_path = Path(self.config.known_hosts_path)
                 if known_hosts_path.is_file():
                     client.load_host_keys(str(known_hosts_path))
-            client.set_missing_host_key_policy(paramiko.RejectPolicy())
+            client.set_missing_host_key_policy(_ReviewUnknownKey() if bootstrap else paramiko.RejectPolicy())
         else:
             if self.config.known_hosts_path:
                 known_hosts_path = self._prepare_known_hosts_path(self.config.known_hosts_path)
@@ -1386,6 +1481,10 @@ class SSHProbe:
                 if _cancel is not None:
                     _cancel.check()
                 client.connect(**connect_kwargs)
+            except paramiko.BadHostKeyException as exc:
+                if bootstrap:
+                    raise HostKeyReview(exc.hostname, exc.key, exc.expected_key) from None
+                raise
             except paramiko.BadAuthenticationType as exc:
                 if _cancel is not None:
                     _cancel.check()

@@ -127,6 +127,7 @@
     {"method":"POST","path":"/api/admin/runtime/containers/{container_key}/start","class":"forbidden","sites":["admin_service/static/admin.js#executeRuntimeAction"]},
     {"method":"POST","path":"/api/admin/runtime/containers/{container_key}/stop","class":"forbidden","sites":["admin_service/static/admin.js#executeRuntimeAction"]},
     {"method":"POST","path":"/api/admin/ssh-keys/generate","class":"forbidden","sites":["admin_service/static/admin.js#generateSshKey"]},
+    {"method":"POST","path":"/api/admin/ssh-keys/trust-host","class":"forbidden","sites":["admin_service/static/admin.js#offerHostKeyReview"]},
     {"method":"POST","path":"/api/admin/system-setup","class":"forbidden","sites":["admin_service/static/admin.js#createSystem"]},
     {"method":"POST","path":"/api/admin/system-setup/bootstrap","class":"forbidden","sites":["admin_service/static/admin.js#fetchBootstrapResult"]},
     {"method":"POST","path":"/api/admin/system-setup/demo","class":"forbidden","sites":["admin_service/static/admin.js#createDemoSystem"]},

@@ -34,6 +34,7 @@ NEW_MODULE = "admin_service.transport_routes"
 MOVED_ENDPOINTS = (
     "list_ssh_keys",
     "generate_ssh_key",
+    "trust_ssh_host_key",
     "inspect_tls_certificate",
     "import_tls_bundle",
     "trust_remote_tls_certificate",
