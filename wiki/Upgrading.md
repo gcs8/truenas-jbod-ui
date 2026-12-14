@@ -10,7 +10,7 @@ review the TrueNAS SCALE account-setup requirements before upgrading a v0.24.2
 installation: create a dedicated local service account before running Admin's
 account setup, and review the command preview before installing rules.
 
-For [v0.24.2](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.2.md),
+For [v0.24.2](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/archive/RELEASE_NOTES_0.24.2.md),
 review the container security package updates, non-root helper procedure, and
 regular-file scheduler requirements before upgrading a v0.24.1 installation.
 
