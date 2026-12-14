@@ -1,19 +1,17 @@
 # Public screenshot exact-byte review
 
-The [release recapture](https://github.com/gcs8/truenas-jbod-ui/actions/runs/48867972379) checked out `c9bca1be64bcdc117c811a2ede7709b59e5cc53d` and captured each image twice using the pinned Playwright 1.65.2 Linux image, a 1920 × 1080 viewport, and reduced motion. The browser reported Liberation Sans and WenQuanYi Zen Hei Mono. Both PNGs matched their recorded SHA-256 sums, both captures, and all four checked-in documentation and wiki copies.
+The [release recapture](https://github.com/gcs8/truenas-jbod-ui/actions/runs/49237796027) checked out `c816d0209a7d26fb13311c5b139ef86ff6b04c77` and captured each image twice using the pinned Playwright 1.65.2 Linux image, a 1920 × 1080 viewport, and reduced motion. The browser reported Liberation Sans and WenQuanYi Zen Hei Mono. Both PNGs matched their recorded SHA-256 sums, both captures, and all four checked-in documentation and wiki copies.
 
-Source revision: `d4d0a16c0ba17e47ce4a312570d720b6afa3ecb7`
+Source revision: `c8db92a01a556a18fce4a5b4758d7341cbf61722`
 
-Source artifact SHA-256: `7947c61afb547b654e4b9ce2ffe163237b31091b44ad749b11240409836723f2`
+Source artifact SHA-256: `f6a00f3764da361a7fd3c8dd7d81362575b0df6caee4a077f1f129d1e39d8951`
 
 | Image | Dimensions | Bytes | SHA-256 | Pixel review |
 |---|---:|---:|---|---|
-| `public-demo-overview.png` | 1920 × 3722 | 1127226 | `7c9865d3af3f46abb92ef31188f802e0210778d504eba30c8976ceaf2a5a541e` | PASS |
-| `public-demo-history.png` | 1920 × 3779 | 982509 | `c70041cb777a1b37b7a39f2fa76a7311a8c4e69beee43f4360cd43037e6fe06f` | PASS |
+| `public-demo-overview.png` | 1920 × 3945 | 1135220 | `dd83626d61d76d477af7326125cfb50c8c520ceae70160a823034490a5913771` | PASS |
+| `public-demo-history.png` | 1920 × 3779 | 982689 | `c60a14412ba480df1142cc29a3ef9645ccb8e389936f3106a5ba9a9c226c587c` | PASS |
 
-Both exact images were inspected on December 11, 2026. They are byte-identical to an earlier capture of this release's demo built from `f4b51835`; the source change between the two revisions did not alter the rendered pages. The overview shows `0.24.2` and a readable "Build a new installation" link in the app's link style. Both controllers show **Not read** for expander and SES details; neither shows inferred front or rear positions. The History charts and counters render without visible errors. Both images use synthetic identifiers and telemetry. This review does not establish interactive behavior.
-
-Known pre-existing defect: in the overview's Connections card, the 60-bay mini bay map clips its right-most column and crowds adjacent chips ([#1770](https://github.com/gcs8/truenas-jbod-ui/issues/1770)). That region is pixel-identical to the v0.24.1 screenshot, so it is not a v0.24.2 regression.
+Both exact images were inspected on December 14, 2026. The overview and History pages show `0.24.3`. In the overview's Connections card, both 60-bay controller maps and the inventory map now show all 60 bay numbers inside their maps, without clipping or overlap; the third lane now wraps below the other two, so the overview is 3945 pixels tall instead of 3722 (#1781, which fixed #1770). Both controllers still show **Not read** for expander and SES details. The History charts and counters render without visible errors. Both images use synthetic identifiers and telemetry. This review does not establish interactive behavior.
 
 Final pixel verdict: `PASS`
 
