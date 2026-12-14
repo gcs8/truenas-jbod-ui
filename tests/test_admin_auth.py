@@ -38,6 +38,7 @@ async def invoke_asgi(
     *,
     authorization: str | None = None,
     method: str = "GET",
+    request_body: bytes = b"",
     origin: str | None = None,
     referer: str | None = None,
     host_header: str = "admin.example.test",
@@ -49,13 +50,15 @@ async def invoke_asgi(
         nonlocal request_sent
         if not request_sent:
             request_sent = True
-            return {"type": "http.request", "body": b"", "more_body": False}
+            return {"type": "http.request", "body": request_body, "more_body": False}
         return {"type": "http.disconnect"}
 
     async def send(message: dict[str, Any]) -> None:
         messages.append(message)
 
     headers = [(b"host", host_header.encode("latin-1"))]
+    if request_body:
+        headers.append((b"content-type", b"application/json"))
     if authorization is not None:
         headers.append((b"authorization", authorization.encode("ascii")))
     if origin is not None:
@@ -113,6 +116,39 @@ def assert_cross_origin_rejection_body(test_case, body: bytes, opened_at: str, a
 
 
 class AdminAuthenticationTests(unittest.TestCase):
+    def test_validation_errors_keep_guidance_without_credentials(self) -> None:
+        settings = AdminSettings(public_origin=ADMIN_TEST_PUBLIC_ORIGIN)
+        with patch("admin_service.main.get_admin_settings", return_value=settings):
+            app = create_app()
+
+        bootstrap = {
+            "platform": "scale", "host": "192.0.2.10", "bootstrap_user": "root",
+            "bootstrap_password": MARKER_ALPHA, "bootstrap_sudo_password": MARKER_CHARLIE,
+        }
+        cases = (
+            ("system-setup/bootstrap", bootstrap, ["body"], "Select or provide the SSH key"),
+            ("system-setup", {"api_key": [MARKER_ALPHA], "ssh_password": MARKER_CHARLIE},
+             ["body", "api_key"], "valid string"),
+            ("system-setup/quantastor-nodes", {"api_password": MARKER_ALPHA, "ssh_password": MARKER_CHARLIE},
+             ["body", "truenas_host"], "Field required"),
+            ("esxi-host-prep/install", {"password": MARKER_ALPHA, "upload_token": MARKER_CHARLIE},
+             ["body", "host"], "Field required"),
+        )
+        for route, payload, location, message in cases:
+            with self.subTest(route=route), self.assertLogs(level="DEBUG") as logs:
+                status, _, body = asyncio.run(invoke_asgi(
+                    app, f"/api/admin/{route}", method="POST", origin=ADMIN_TEST_PUBLIC_ORIGIN,
+                    request_body=json.dumps(payload).encode(),
+                ))
+                self.assertEqual(status, 422)
+                errors = json.loads(body)["detail"]
+                self.assertTrue(any(e["loc"] == location and message in e["msg"] for e in errors))
+                for marker in (MARKER_ALPHA, MARKER_CHARLIE):
+                    self.assertNotIn(marker.encode(), body)
+                    self.assertNotIn(marker, "\n".join(logs.output))
+                for error in errors:
+                    self.assertEqual(set(error), {"loc", "msg", "type"})
+
     def test_network_mode_needs_no_configured_origin_but_rejects_cross_site_browser_mutations(self) -> None:
         settings = AdminSettings()
 

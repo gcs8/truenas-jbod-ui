@@ -5,6 +5,7 @@ import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -30,6 +31,15 @@ from app.http_compression import SmartGZipMiddleware
 from app.metrics import install_metrics, metrics_path
 from app.router_inclusion import include_router_preserving_route_objects
 from app.services.inventory_registry import SystemNotConfiguredError
+
+
+async def validation_error_handler(_: Request, exc: RequestValidationError) -> JSONResponse:
+    # Pydantic's input and context can contain the entire credential-bearing body.
+    detail = [
+        {key: error[key] for key in ("type", "loc", "msg")}
+        for error in exc.errors()
+    ]
+    return JSONResponse(status_code=422, content={"detail": detail})
 
 
 def create_app() -> FastAPI:
@@ -125,11 +135,9 @@ def create_app() -> FastAPI:
     app.add_middleware(SmartGZipMiddleware, minimum_size=512, compresslevel=5)
     install_metrics(app, service_name="enclosure-admin", version=__version__)
 
-    include_router_preserving_route_objects(
-        app,
-        build_router(admin_settings),
-    )
+    include_router_preserving_route_objects(app, build_router(admin_settings))
     app.add_exception_handler(SystemNotConfiguredError, system_not_configured_exception_handler)
+    app.add_exception_handler(RequestValidationError, validation_error_handler)
 
     # Registered on Starlette's HTTPException so router-raised failures (404 for an
     # unknown admin path, 405 for a wrong method) carry a correlation id too;
