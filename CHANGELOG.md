@@ -91,6 +91,10 @@ Format (see CONTRIBUTING.md, "Changelog And Release Notes"):
   host key** in Admin. The UI reports `down` if the configured path points to
   a directory instead of a file (#1873).
 
+### Docs
+
+- Prepared the v0.24.6 version metadata, release notes, and collected changelog (#1877).
+
 ## v0.24.5 - 2026-12-15
 
 ### Highlights
