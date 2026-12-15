@@ -31,6 +31,66 @@ Format (see CONTRIBUTING.md, "Changelog And Release Notes"):
   Highlights and Upgrade notes prepended via scripts/render_release_notes.py.
 -->
 
+## v0.24.5 - 2026-12-15
+
+### Highlights
+
+- Admin's **Check setup** shows the fingerprint of an unknown or changed SSH host key and saves it only after you choose **Trust this host key** or **Replace the saved host key**, so account setup no longer pins a new key on first use. Refs #1845.
+- On Linux and QuantaStor, **Check setup** lists the service account's other sudo grants and flags unsafe arguments, setup can archive dedicated leftover files on request, and accounts with administrative privileges are refused. Refs #1831.
+- TrueNAS CORE and SCALE setup merges the service key through the middleware, so repeated setups no longer add duplicate keys. Refs #1834.
+- The main UI limits new SSH connection attempts per host and backs off after connection failures, which reduces bursts when opening SMART details. Refs #1835.
+- History stays ready during FULL backups, and QuantaStor HA systems again place linked multipath disks on both nodes and target each node's own SES enclosure for bay lights. Refs #1830, #1832, #1833.
+
+### Upgrade notes
+
+- Record your current image digest and take a verified encrypted FULL backup before upgrading. Existing Compose files, overlays, and writer fences stay compatible (see the History note below if you change `HISTORY_READINESS_BUSY_GRACE_SECONDS`).
+- If a reverse proxy, identity provider or network policy in front of Admin allows only listed routes, also allow `POST /api/admin/ssh-keys/trust-host`. **Trust this host key** and **Replace the saved host key** use it. Refs #1845.
+- Account setup no longer trusts a new SSH host key automatically, even when runtime strict host key checking is off. Before setting up a host whose key is not yet in the app's `known_hosts` file, run **Check setup** and compare the fingerprint it shows with one read through a trusted channel (for example `ssh-keygen -lf` on the host key file at the host console). Then choose **Trust this host key** and run **Check setup** again. A changed key blocks setup until you verify it and choose **Replace the saved host key**; do not replace an unexplained change. Check each extra host and HA node separately. Saved keys keep working. Refs #1845.
+- **Remove other sudo grants for this user** is new, off by default, and available only on Linux and QuantaStor when sudo rules are installed. It moves only dedicated files whose lines grant this user single commands as `ALL=(root) NOPASSWD:` (plus an optional `!requiretty` default) into a new directory under `/var/lib/truenas-jbod-ui/sudo-removed/` on the host, readable by root only, and restores them if `visudo -c` fails. Mixed files, deny rules, linked files and `/etc/sudoers` stay in place for manual review. Remove the backup directory once you no longer need it. Refs #1831.
+- On Linux and QuantaStor, **Check setup** and setup now refuse a service account that is UID 0, belongs to the `sudo`, `wheel` or `admin` group, or has an effective `ALL` grant, even when sudo rules are not selected (`linux_admin`). On TrueNAS CORE, **Check setup** and setup refuse an existing account that is built in or not local, belongs to `wheel`, has a primary group with sudo enabled, or has password-required or unrestricted sudo (`core_account_unsafe`). On CORE and SCALE, setup replaces recognized older passwordless commands when installing sudo rules; **Check setup** and setup refuse an account with any other passwordless commands (including older ones when sudo rules are not installed), naming them so you can clear them in the user editor (`scale_foreign_sudo`). Use a dedicated service account. Refs #1831.
+- The main UI now allows four new SSH connection attempts per host in any rolling 120 seconds (`app.ssh_connect_limit_per_120s` or `APP_SSH_CONNECT_LIMIT_PER_120S`, 3 to 120). Failed attempts count. Optional SMART and SES reads leave one attempt each for scheduled inventory and locate lights and pause after connection failures. A locate press that would exceed the limit is refused before dispatch, logs the next retry time under `reason=connection_budget`, and is never replayed. On Linux the UI also sets TCP SYN retries for SSH to two (`app.ssh_syn_retries` or `APP_SSH_SYN_RETRIES`, 1 or 2) and caps the TCP connect wait at 2.5 seconds (1.5 with one retry); SSH negotiation and command timeouts are unchanged. If an IPS such as Suricata or UniFi reports the app's SSH polling as **ET SCAN Potential SSH Scan**, check the alert's source address first: the app counts attempts per configured host and UI process, while an IPS can count all traffic from one source address. Refs #1835.
+- History `/healthz` no longer fails while a FULL backup briefly locks its storage; it answers HTTP 200 `degraded`. If storage stays busy for `HISTORY_READINESS_BUSY_GRACE_SECONDS` (default 900, range 1 to 86400), the next probe returns HTTP 503 with `history_storage_busy_timeout`. The default of 900 applies without any change. To change it, set the variable in `.env`; the v0.24.5 Compose file forwards it to History, but an older Compose file does not, so also add `HISTORY_READINESS_BUSY_GRACE_SECONDS: ${HISTORY_READINESS_BUSY_GRACE_SECONDS:-900}` under `enclosure-history` `environment:` if you keep yours. Refs #1830.
+
+### Added
+
+- Added SSH host key verification to Admin's Check setup. New keys require
+  explicit trust before account setup. A changed key blocks setup and shows
+  both fingerprints for independent verification before replacement (#1845).
+
+### Fixed
+
+- History stays ready during brief FULL backup locks. If storage stays busy
+  for 15 minutes, readiness fails. Set `HISTORY_READINESS_BUSY_GRACE_SECONDS`
+  to adjust that limit (#1830).
+- Added an optional cleanup of other dedicated sudo files to Admin setup on
+  Linux and QuantaStor. Check setup flagged unsafe wildcard arguments and
+  listed files left for review. TrueNAS setup recognized earlier passwordless
+  commands and named foreign commands without showing arguments (#1831).
+- Restored bay placement on both QuantaStor HA nodes when a disk has linked
+  raw, multipath and encrypted devices and only one node lists the pool.
+  Conflicting disk claims still leave the bay unknown (#1832).
+- Matched QuantaStor SES enclosures by logical ID so each HA node can target
+  its own bay lights. Bays without a matched SES target no longer report that
+  the appliance rejected an identify command (#1833).
+- Stopped Admin from appending duplicate SSH keys when comments or options
+  varied. TrueNAS CORE and SCALE now merge the selected public key through
+  middleware, preserving other keys and their restrictions (#1834).
+- Reduced SSH connection bursts when opening SMART details. The UI now reuses
+  idle connections for locate lights, reserves connection attempts for lights
+  and inventory, and backs off SSH reads after connection failures without
+  pausing API collection (#1835).
+
+### Docs
+
+- Prepared the v0.24.5 version metadata, release notes, and collected changelog (#1851).
+
+### Internal
+
+- Added browser coverage for Admin SSH key selection, setup refusals and the
+  write permissions reported by the inventory page (#1829).
+- Added a disposable SSH appliance check for Admin setup and inventory write
+  permissions on CORE, SCALE and Linux profiles (#1843).
+
 ## v0.24.4 - 2026-12-14
 
 ### Highlights
