@@ -190,7 +190,7 @@ from app.services.proxmox_api import ProxmoxClient, proxmox_request_destination
 from app.services.quantastor_api import QuantastorRESTClient, quantastor_request_destination
 from app.services.placement_index import AMBIGUOUS, AliasClaims
 from app.services.platform_pool_members import build_esxi_topology_members, build_linux_topology_members
-from app.services.quantastor_smart import canonical_lun, quantastor_lun, smart_map_lookup
+from app.services.quantastor_smart import canonical_lun, is_placeholder_lun, quantastor_lun, smart_map_lookup
 from app.services.quantastor_placement import quantastor_bay_claims
 from app.services.parsers import (
     CORE_ZPOOL_STATUS_BY_DEVICE_OPTIONAL_COMMAND,  # noqa: F401
@@ -5922,6 +5922,9 @@ class InventoryService(
                         continue
                 if field_name in UNSIGNED_SLOT_DETAIL_FIELDS and self._unsigned_block_size(cached_value) is None:
                     continue
+                if quantastor and field_name in ("logical_unit_id", "gptid") and isinstance(cached_value, str):
+                    if is_placeholder_lun(cached_value):
+                        continue  # Older entries stored placeholder WWNs in both fields.
                 if field_name in ("smart_device_names", "device_name") and quantastor:
                     # A QuantaStor path names a device on one node only, and a
                     # saved name cannot show which. Device names and SMART
@@ -10418,12 +10421,21 @@ class InventoryService(
                 else parse_size_to_bytes(disk.get("size"))
             )
             disk_id = normalize_value_text(disk.get("id"))
-            identifier, _ = resolve_persistent_id(
-                normalize_text(disk.get("wwn")),
-                normalize_text(disk.get("eui64")),
-                normalize_text(disk.get("devicePath")),
+            # The persistent ID also becomes a strong slot identity (gptid).
+            # Don't replace a placeholder with a reusable device path on a swap.
+            lunid = quantastor_lun(disk)
+            wwn, eui = disk.get("wwn"), disk.get("eui64")
+            path = normalize_text(disk.get("devicePath"))
+            identifier, label = resolve_persistent_id(
+                wwn if isinstance(wwn, str) and not is_placeholder_lun(wwn) else None,
+                eui if isinstance(eui, str) and not is_placeholder_lun(eui) else None,
+                path,
                 disk_id,
             )
+            if not lunid and not label and identifier == path and ("wwn" in disk or "scsiId" in disk):
+                identifier = disk_id
+            if identifier and is_placeholder_lun(identifier):
+                identifier = None
             health = self._quantastor_text(disk.get("healthStatus"), disk.get("status"))
             pool_id = normalize_text(
                 str(disk.get("storagePoolId") or disk.get("poolId"))
@@ -10514,7 +10526,7 @@ class InventoryService(
                     identifier=identifier,
                     health=health,
                     pool_name=pool_names.get(pool_id),
-                    lunid=quantastor_lun(disk) or normalize_text(disk.get("wwn") or disk.get("scsiId")),
+                    lunid=lunid,
                     bus=normalize_text(disk.get("transportType") or disk.get("protocol") or disk.get("mediaInterface")),
                     temperature_c=self._extract_quantastor_int(disk, "temperature", "currentTemperature", "currTemp"),
                     last_smart_test_type=None,
@@ -17651,9 +17663,8 @@ class InventoryService(
             return False
         left, right = canonical_lun(expected), canonical_lun(returned)
         if left is None:
-            # A placeholder cannot contradict a usable reading. Two opaque
-            # identifiers, however, should not match just because both failed.
-            return right is None and expected.strip().lower() != returned.strip().lower()
+            # Opaque IDs such as ESXi mpx. paths must still agree.
+            return not is_placeholder_lun(expected) and expected.strip().lower() != returned.strip().lower()
         if left == right:
             return False
         # SMART parsers remove hex padding. Preserve that comparison without
