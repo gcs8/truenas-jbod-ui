@@ -1,7 +1,7 @@
 """Select physical SMART paths on the QuantaStor node running the SSH plan."""
 import re
 import shlex
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
 from app.models.domain import SlotView
 from app.services.smart_read_failure import SmartSshFailure
@@ -70,11 +70,23 @@ for path do resolve_map "$path" || printf 'skip\n'; done
 """
 
 
+def _lun_text(value: str) -> str:
+    return value.strip().lower().removeprefix("scsi-").removeprefix("wwn-").removeprefix("naa.")
+
+
+def is_placeholder_lun(value: str) -> bool:
+    """Only known sentinels mean absence; an opaque disk ID is still evidence."""
+    text = _lun_text(value)
+    return text in {
+        "", "none", "null", "na", "n/a", "n.a.", "unknown", "unavailable", "empty", "default", "unset", "invalid",
+    } or re.fullmatch(r"(?:0x)?(?:0[0\W_]*|3(?:0{16}|0{32}))", text) is not None
+
+
 def canonical_lun(value: object) -> str | None:
     """Compare disk identities, never SAS port addresses or shifted neighbors."""
-    if not isinstance(value, str) or not value.isascii():
+    if not isinstance(value, str) or not value.isascii() or is_placeholder_lun(value):
         return None
-    text = value.strip().lower().removeprefix("scsi-").removeprefix("wwn-").removeprefix("naa.")
+    text = _lun_text(value)
     if text.startswith("0x"):
         text = text[2:]
         if not re.fullmatch(r"[0-9a-f]{1,255}", text):
@@ -86,6 +98,20 @@ def canonical_lun(value: object) -> str | None:
     if re.fullmatch(r"3(?:[0-9a-f]{16}|[0-9a-f]{32})", text):
         return text[1:]
     return text
+
+
+def reported_lun(value: object) -> str | None:
+    """Retain opaque inventory identities without admitting them for map lookup."""
+    return value.strip() if isinstance(value, str) and not is_placeholder_lun(value) else None
+
+
+def quantastor_lun(row: Mapping[str, object]) -> str | None:
+    """Preserve the saved WWN spelling unless the SCSI ID contradicts it."""
+    wwn, scsi = row.get("wwn"), row.get("scsiId")
+    wwn_id, scsi_id = canonical_lun(wwn), canonical_lun(scsi)
+    if isinstance(wwn, str) and wwn_id and (not scsi_id or wwn_id == scsi_id):
+        return wwn.strip()
+    return scsi.strip() if isinstance(scsi, str) and scsi_id else None
 
 
 class SmartMapLookup:
@@ -100,8 +126,7 @@ class SmartMapLookup:
         ))[:16]
         raw = slot.raw_status.get("disk_raw") if slot and isinstance(slot.raw_status, dict) else None
         row = raw if isinstance(raw, dict) else {}
-        self.lun = (canonical_lun(row.get("scsiId")) or canonical_lun(row.get("wwn"))
-                    or canonical_lun(slot.logical_unit_id if slot else None))
+        self.lun = canonical_lun(quantastor_lun(row) or (slot.logical_unit_id if slot else None))
         self.command = (shlex.join(["timeout", "4", "/bin/sh", "-c", _RESOLVE, "smart-maps", *self.probes])
                         if self.probes and self.lun else None)
 
