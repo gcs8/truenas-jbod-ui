@@ -286,8 +286,9 @@ Before restarting, check the two kinds of SSH files separately:
   `root:APP_GID` key. Stop on any other ownership. See [Docker host key setup](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/SSH_READ_ONLY_SETUP.md#docker-host-key-setup).
 - **Known hosts:** If SSH cannot load `data/known_hosts` (or the file named by
   `ssh.known_hosts_path` / `SSH_KNOWN_HOSTS_PATH`), verify that the UI can read
-  the file. With strict checking on every system sharing it, a read-only UI
-  mount is expected. Admin can save verified keys with **Trust this host key**
+  a regular file, not a directory. With strict checking on every enabled SSH
+  system sharing it, create the file (possibly empty) before mounting the
+  folder read-only in the UI. Admin can save verified keys with **Trust this host key**
   if it can write to the folder. Automatic pinning needs UI write access too.
 
 On any error, leave writers stopped and inspect the reported path; do not

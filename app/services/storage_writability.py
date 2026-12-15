@@ -110,24 +110,23 @@ def is_read_only_mount(path: Path | str) -> bool:
         return False
 
 
-AUTO_PIN_REMEDY = (
-    'Admin can save new host keys with "Trust this host key" if it has write access. '
-    'To pin keys automatically, give the UI write access to this file.'
-)
+AUTO_PIN_REMEDY = 'Admin can save new host keys with "Trust this host key" if it has write access.'
 
 
-def describe_read_only_known_hosts_mount(path: Path, *, file_exists: bool) -> str:
+def describe_read_only_known_hosts_mount(path: Path, *, file_exists: bool, auto_pin: bool) -> str:
     """Name a read-only mount instead of an ownership problem (#1066)."""
     target = host_repair_path(path.parent)
+    remedy = f"Mount {target} read-write to pin keys automatically."
     if file_exists:
         return (
             f"The known-hosts file {path} is on a read-only mount, so new host keys cannot be saved automatically. "
-            f"Hosts are still checked against the keys already in it. {AUTO_PIN_REMEDY}"
+            f"Hosts are still checked against the keys already in it. {AUTO_PIN_REMEDY} {remedy}"
         )
+    if not auto_pin:
+        remedy = f"Before starting the UI, create an empty {path.name} in {target} or trust a host in Admin."
     return (
-        f"The known-hosts folder {path.parent} is on a read-only mount and has no known_hosts file, "
-        f"so SSH cannot verify host keys. Put a known_hosts file in {target} on the Docker host, mount it "
-        "read-write, or remove ssh.known_hosts_path to use the data folder's known_hosts."
+        f"The known-hosts folder {path.parent} is on a read-only mount and has no {path.name} file, "
+        f"so SSH cannot verify host keys. {remedy}"
     )
 
 
@@ -244,6 +243,18 @@ class KnownHostsFile:
     auto_pin: bool
 
 
+def merge_known_hosts_files(files: Iterable[KnownHostsFile]) -> list[KnownHostsFile]:
+    """Probe each path once. Any automatic writer needs the shared file writable."""
+    merged: dict[str, KnownHostsFile] = {}
+    for file in files:
+        if not file or not file.path or not str(file.path).strip():
+            continue
+        key = os.path.normcase(os.path.abspath(file.path))
+        if key not in merged or file.auto_pin:
+            merged[key] = file
+    return list(merged.values())
+
+
 def probe_known_hosts_files(files: Iterable[KnownHostsFile]) -> list[str]:
     """Known-hosts problems the UI cannot operate through (health ``down``)."""
 
@@ -262,8 +273,8 @@ def check_known_hosts_files(
     """Check operator-chosen known-hosts files; one operator line per finding.
 
     Returns ``(problems, read_only)``. A missing folder, or an unwritable folder
-    with no file in it yet, is a problem. Existing files must be readable;
-    only automatic pinning also requires write access.
+    with no file in it yet, is a problem. Existing paths must be readable
+    regular files; only automatic pinning also requires write access.
 
     Unlike `probe_writable_directories`, a missing parent is reported rather
     than created: a configured path usually names a host bind mount, and
@@ -273,12 +284,19 @@ def check_known_hosts_files(
     """
     problems: list[str] = []
     read_only: list[str] = []
-    for file in files:
+    for file in merge_known_hosts_files(files):
         path = Path(file.path)
         parent = path.parent
         try:
             parent_is_dir = parent.is_dir()
-            file_exists = parent_is_dir and path.exists()
+            # A dangling link is an invalid pin path, not a missing file we can create.
+            file_exists = parent_is_dir and path.exists(follow_symlinks=False)
+            if file_exists and not path.is_file():
+                problems.append(
+                    f"The known-hosts path {path} is not a regular file, so SSH cannot verify host keys. "
+                    "Check the bind mount and point ssh.known_hosts_path at a file."
+                )
+                continue
         except OSError:
             # A folder the app cannot enter: SSH cannot read the file either.
             problems.append(
@@ -308,13 +326,15 @@ def check_known_hosts_files(
                 # #1066: uid 0 cannot write a file uid 0 owns on a read-only
                 # bind; the ownership text would contradict itself.
                 (read_only if file_exists else problems).append(
-                    describe_read_only_known_hosts_mount(path, file_exists=file_exists)
+                    describe_read_only_known_hosts_mount(path, file_exists=file_exists, auto_pin=file.auto_pin)
                 )
             elif target == parent:
                 problems.append(describe_unwritable_directory(parent))
             else:
                 read_only.append(
                     f"The known-hosts file {path} is not writable by the app, so new host keys "
-                    f"cannot be saved automatically. {AUTO_PIN_REMEDY} {describe_unwritable_directory(parent)}"
+                    f"cannot be saved automatically. {AUTO_PIN_REMEDY} "
+                    f"For automatic pinning, give the UI write access to {path} "
+                    f"{_ownership_and_remedy(path, access='write', recursive=False)}"
                 )
     return problems, read_only

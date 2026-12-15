@@ -4,7 +4,6 @@ import asyncio
 import http.client
 import json
 import logging
-import os
 import socket
 import threading
 import time
@@ -78,6 +77,7 @@ from app.services.snapshot_export import (
 from app.services.storage_writability import (
     KnownHostsFile,
     check_known_hosts_files,
+    merge_known_hosts_files,
     probe_known_hosts_files,
     probe_read_only_known_hosts_files,
     probe_writable_directories,
@@ -1163,21 +1163,25 @@ def split_known_hosts_paths(settings: Settings) -> tuple[list[str], list[KnownHo
     which reports a missing folder instead of creating one.
     """
     placeholders = known_hosts_placeholder_paths(settings.config_file)
+    files: list[KnownHostsFile] = []
+    for system in settings.systems:
+        ssh = system.ssh
+        if ssh.known_hosts_path:
+            auto_pin = ssh.enabled and not ssh.strict_host_key_checking
+            files.append(KnownHostsFile(ssh.known_hosts_path, auto_pin=auto_pin))
+    # The top-level setting is a fallback, not a separate SSH client. Check
+    # readability if its path isn't already covered by a system.
+    if settings.ssh.known_hosts_path:
+        files.append(KnownHostsFile(settings.ssh.known_hosts_path, auto_pin=False))
+
     derived: list[str] = []
-    configured: dict[str, KnownHostsFile] = {}
-    for ssh in (settings.ssh, *(system.ssh for system in settings.systems)):
-        candidate = ssh.known_hosts_path
-        if not candidate:
-            continue
-        if is_placeholder_known_hosts_path(candidate, placeholders):
-            if candidate not in derived:
-                derived.append(candidate)
-            continue
-        # A single auto-pinning system needs write access to a shared file.
-        key = os.path.normcase(os.path.abspath(candidate))
-        if key not in configured or not ssh.strict_host_key_checking:
-            configured[key] = KnownHostsFile(candidate, auto_pin=not ssh.strict_host_key_checking)
-    return derived, list(configured.values())
+    configured: list[KnownHostsFile] = []
+    for file in merge_known_hosts_files(files):
+        if is_placeholder_known_hosts_path(file.path, placeholders):
+            derived.append(file.path)
+        else:
+            configured.append(file)
+    return derived, configured
 
 
 def startup_storage_problems(settings: Settings) -> list[str]:
@@ -1393,12 +1397,12 @@ def build_health_payload(
 
     - ``ok``: nothing to act on. Waiting for the first inventory is not a problem.
     - ``degraded``: something the app can work around is unhealthy: the TrueNAS
-      API, SSH, the BMC, or the history sidecar, or a pinned known-hosts file on
-      a read-only mount (hosts are still verified; new keys cannot be saved).
+      API, SSH, the BMC, the history sidecar, or an unwritable known-hosts
+      file needed for automatic pinning. Strict checking only needs read access.
       The app keeps serving what it has, so the route still answers HTTP 200.
-    - ``down``: a local fault the container cannot operate through: a data,
-      log or known-hosts folder it cannot write (``startup_problems``). The
-      route answers HTTP 503.
+    - ``down``: a local fault the container cannot operate through, such as
+      unwritable data or logs or an unusable known-hosts path
+      (``startup_problems``). The route answers HTTP 503.
 
     ``summary`` is one sentence; ``problems`` lists every reason, local first.
     """

@@ -552,15 +552,17 @@ unset, blank, or at the `/app/data/known_hosts` default keeps the derived
 file. Admin preserves per-system paths when you save a system. Setup requests
 cannot choose the file.
 
-The UI checks each configured file separately. If every system using it has
-strict host-key checking enabled, the UI only needs to read it. You can mount
-the trust folder read-only in the UI and read-write in Admin. After verifying
-the fingerprint, use **Trust this host key** in Admin to save a new key.
+The UI checks each configured file separately. When all enabled SSH systems
+sharing it use strict host-key checking, the UI only needs read access.
+Before mounting the trust folder read-only in the UI, make sure the file
+exists. It can be empty. Give Admin write access to the folder and use
+**Trust this host key** after verifying the fingerprint.
 
-If any system sharing that file pins new keys automatically, a read-only file
-still lets SSH check existing keys, but the UI warns and `/healthz` reports
-`degraded` (HTTP 200). An unreadable file, a missing folder, or a missing file
-in an unwritable folder still causes `down` (HTTP 503) in either mode.
+If any enabled SSH system sharing the file pins new keys automatically, a
+read-only file still lets SSH check existing keys, but the UI warns and
+`/healthz` reports `degraded` (HTTP 200). In either mode, an unreadable file,
+a directory instead of a regular file, a missing folder, or a missing file in
+an unwritable folder causes `down` (HTTP 503).
 
 The current default already uses:
 
