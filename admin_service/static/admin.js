@@ -8043,11 +8043,12 @@
       const result = await fetchBootstrapResult(payload);
       recordAdminEditorOutcome("bootstrap", payload.host, result.ok ? "success" : "partial");
       if (!owner.owns()) return;
+      const detailShown = showPreflight(result, payload.host) && elements.setupPreflightResult
+        && result.results[0].guidance === result.detail;
       if (!result.ok) {
-        showPreflight(result, payload.host);
-        if (elements.setupBootstrapResult) elements.setupBootstrapResult.textContent = result.detail;
+        if (elements.setupBootstrapResult) elements.setupBootstrapResult.textContent = detailShown ? "" : result.detail;
         if (elements.setupResult) elements.setupResult.textContent = "Account setup may have completed, but permissions are unverified. Check the host before retrying.";
-        setBanner(`Bootstrap partially completed on ${payload.host}. ${result.detail} Check the host before retrying.`, "error");
+        setBanner(`Bootstrap partially completed on ${payload.host}. Check the host before retrying.`, "error");
         return;
       }
       const draftBefore = setupDraftSnapshot();
@@ -8076,7 +8077,6 @@
       maybeLoadRecommendedCommands();
       recordSetupDraftChange(draftBefore);
       owner.advance();
-      showPreflight(result, payload.host);
       scheduleSudoersPreviewRefresh(0);
       if (elements.setupBootstrapResult) {
         const sudoState = result.sudo_rules_installed
@@ -8085,10 +8085,11 @@
         const writeState = result.write_rules_installed
           ? "Identify-light and TrueNAS disk-inventory write actions were granted."
           : "Identify-light and other write actions were not granted and will be refused by the appliance.";
-        elements.setupBootstrapResult.textContent = `${result.detail || `Provisioned ${result.service_user || payload.service_user}.`} ${sudoState} ${writeState}`;
+        const detail = result.detail || `Provisioned ${result.service_user || payload.service_user}.`;
+        elements.setupBootstrapResult.textContent = detailShown ? `${sudoState} ${writeState}` : `${detail} ${sudoState} ${writeState}`;
       }
       if (result.key_restricted) {
-        if (elements.setupResult) elements.setupResult.textContent = result.detail;
+        if (elements.setupResult) elements.setupResult.textContent = "Review SSH key restrictions before saving.";
         setBanner("Service login is restricted. Review SSH key options before saving.", "warning");
         return;
       }

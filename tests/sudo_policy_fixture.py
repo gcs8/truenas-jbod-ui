@@ -52,11 +52,13 @@ def check_effective_arguments(case):
             listing = policy.replace("\\\n  ", "").splitlines()[2].split(" = ", 1)[1]
             for version, risk, status in (("1.9.15p5", "review", "pass"), ("1.9.9", "unsafe", "warn")):
                 with case.subTest(platform=platform, writes=writes, version=version):
-                    done, _, _ = case.run_policy("@includedir /etc/sudoers.d\n", platform=platform, preflight=True,
+                    done, target, _ = case.run_policy("@includedir /etc/sudoers.d\n", platform=platform, preflight=True,
                                                  banner=f"Sudo version {version}", fragments={MANAGED: policy},
                                                  listing="(root) NOPASSWD: " + listing)
                     case.assertEqual(done.returncode, 0, done.stderr)
                     case.assertIn(f"TNJ_EFFECTIVE={risk}:", done.stdout)
+                    if risk == "unsafe":
+                        case.assertIn(f"TNJ_GRANT=managed:{target}:unsafe:", done.stdout)
                     result = SSHCommandResult("synthetic", True, done.stdout, exit_code=0)
                     payload = case.payload().model_copy(update={"platform": platform, "allow_write_commands": writes})
                     case.assertEqual(service._preflight_report(payload, result, True)["results"][0]["status"], status)
@@ -117,9 +119,15 @@ def review_matrix(case):
         "c34": RULE + "/bin/id : web1=(ALL) ALL", "G": RULE + "/bin/id : !other=(ALL) ALL",
         "c38": "jbodmap ALL=(root:svcgrp) /bin/id, (root) /bin/whoami", "c39": "jbodmap ALL=(root) CWD=* /bin/id",
         "team @+": "# comment \\\njbodmap, \\\n alice ALL=(root) SETENV: NOPASSWD: /bin/date\n", "number": "#1001 ALL=(root) /bin/ls\n",
+        **{f"opt{i}": RULE + "/bin/id --set=" + value for i, value in enumerate(
+            ("", '"one two"', "a,b", "x:y", "a!", "(x)", "x\\y", "x=y", "x#y", "x\\=y", "x\rfoo", "x\vfoo"))},
+        "nonoption": RULE + r"/bin/id name\=value", "escape": RULE + r"/bin/id --set\\=ident",
         **{f"arg{i}": RULE + "/bin/id arg" + c + "data" for i, c in enumerate(",:=!()\\")},
     }
     remove = {"c01": GLOB, "c08": RULE + "/bin/id ^a.*$\n", "c09": "# note \\\n" + ID,
+              "led": RULE + "/usr/bin/sg_ses --dev-slot-num=3 --set=ident /dev/sg5\n",
+              "escaped": RULE + r"/usr/bin/sg_ses --dev-slot-num\=3 --clear\=ident /dev/sg5",
+              "short": RULE + r"/bin/id -o=value -s\=value",
               "c24": "Defaults:jbodmap !requiretty\n" + RULE + "/usr/bin/sg_ses ^-p aes /dev/sg[0-9]+$\n" + ID,
               "c36\tname": ID, "c36<b>x": ID, "c37": ID, "crlf": ID.replace("\n", "\r\n")}
     files = keep | remove

@@ -1283,11 +1283,14 @@ printf 'Defaults:%s !requiretty\n' "$user"
             'grant "/usr/sbin/mdadm --detail --scan"' if mdadm else "",
             r"""base_count=$count
 devices=$(
-    for name in sg* sd* hd* vd* xvd* dasd* mmcblk* boot nvme* disk/by-id/scsi-*; do
+    for name in sg* sd* hd* vd* xvd* dasd* mmcblk* boot nvme* disk/by-id/scsi-* \
+            dm-* disk/by-id/dm-name-* disk/by-id/dm-uuid-mpath-*; do
         case "$name" in *[!a-zA-Z0-9_./+-]*) continue ;; esac
         printf '%s\n' "$name"
     done | awk -v platform="$platform" '
         /^sg[0-9]+$/ || /^nvme[0-9]+(n[0-9]+)?$/ || /^sd[a-z]+$/ { print; next }
+        /^dm-[0-9]+$/ { print; next }
+        /^(dm-name-|disk\/by-id\/dm-(name-|uuid-mpath-))[a-zA-Z0-9_+.-]+$/ && !/-part[0-9]+$/ { print; next }
         platform == "linux" && (/^(hd|vd|xvd|dasd)[a-z]+$/ || /^mmcblk[0-9]+$/ || $0 == "boot") { print }
         platform == "quantastor" && /^disk\/by-id\/scsi-[a-zA-Z0-9_+.-]+$/ && !/-part[0-9]+$/ { print }
     '
@@ -1339,6 +1342,21 @@ for node in $devices; do
                 grant "/usr/sbin/nvme smart-log -o json $dev"
                 grant "/usr/sbin/nvme id-ctrl -o json $dev"
             fi ;;
+        dm-*|disk/by-id/dm-*)
+            [ -b "$node" ] || continue
+            case "$node" in
+                dm-[0-9]*) [ ! -L "$node" ] || continue; dm=$node ;;
+                *)
+                    [ -L "$node" ] || continue
+                    # Keep trailing newlines visible until the target is checked.
+                    target=$(readlink -en "$node" && printf .) || continue
+                    minor=${target#"$PWD"/dm-}; minor=${minor%.}
+                    case "$minor" in ''|*[!0-9]*) continue ;; esac
+                    dm=dm-$minor ;;
+            esac
+            [ ! -e "/sys/block/$dm/partition" ] || continue
+            uuid=$(cat "/sys/block/$dm/dm/uuid" 2>/dev/null) || continue
+            case "$uuid" in mpath-?*) ;; *) continue ;; esac ;;
         boot|disk/by-id/*) [ -b "$node" ] || continue ;;
         *) [ -b "$node" ] && [ ! -L "$node" ] || continue ;;
     esac
