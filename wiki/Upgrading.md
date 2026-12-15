@@ -5,13 +5,31 @@ Use this page when a new release is out. The main UI header shows
 
 ## Before you start
 
-Kubernetes and secret-store installs can optionally set `KEY_LIBRARY_EXTERNAL_DIR`
-(Admin's public files) and `KEY_LIBRARY_EXTERNAL_RUNTIME_DIR` (the UI's private
-key directory) on the Admin container, then restart Admin. See the
-[[Admin key setup example|Admin-UI-and-System-Setup#kubernetes-and-secret-stores]].
-Leave both unset for managed keys only. The Compose mounts stay the same.
-Admin now identifies the default SSH key path when it is absent from the
-configuration. Editing another field preserves that default.
+For [v0.24.6](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.6.md):
+
+- **QuantaStor:** After upgrading, rerun **Set up the user** on each node.
+  Allow the read-only sysfs lookup through any restricted SSH gateway. Repeat
+  setup after upgrading sudo or changing physical disk paths or `smartctl`
+  locations. Mapper renumbering alone needs no new grants. See
+  [[SSH setup and sudo|SSH-Setup-and-Sudo]].
+- QuantaStor uses the SCSI ID for the LUN when the WWN and SCSI ID conflict.
+  Expect one logged identity change if the old Persistent ID was a placeholder
+  WWN. A placeholder slot LUN no longer blocks valid SMART data on any platform.
+- On Kubernetes, set `ADMIN_AUTO_STOP_SECONDS=0` to avoid restart loops.
+  Admin checks services in the same pod by default. For separate pods, set
+  the [[health URLs|Admin-UI-and-System-Setup#runtime-control]].
+  Use `ADMIN_RUNTIME=docker` only if you intend to use a mounted Docker socket
+  for controls on Kubernetes.
+- For platform SSH keys, set `KEY_LIBRARY_EXTERNAL_DIR` (Admin's public files)
+  and `KEY_LIBRARY_EXTERNAL_RUNTIME_DIR` (the UI's private key directory) on
+  the Admin container, then restart Admin. See the
+  [[Admin key setup example|Admin-UI-and-System-Setup#kubernetes-and-secret-stores]].
+  Leave both unset for managed keys only. The Compose mounts stay the same.
+  Admin shows an inherited key path as the default and keeps it on unrelated edits.
+- To mount `known_hosts` read-only in the UI, create the file first, verify the
+  pins and use strict checking for every enabled SSH system sharing the file.
+  Automatic pinning needs UI write access. Give Admin write access to the folder
+  if you use **Trust this host key**.
 
 For [v0.24.5](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.5.md):
 

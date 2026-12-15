@@ -31,6 +31,66 @@ Format (see CONTRIBUTING.md, "Changelog And Release Notes"):
   Highlights and Upgrade notes prepended via scripts/render_release_notes.py.
 -->
 
+## v0.24.6 - 2026-12-15
+
+### Highlights
+
+- QuantaStor checks the multipath identity before reading SMART from a physical disk, and a placeholder WWN no longer hides counters when a usable SCSI ID is available. Refs #1860.
+- Admin's **Check setup** suggests which files may grant unsafe sudo commands, and opt-in cleanup now handles options such as `--set=ident`. Refs #1860.
+- On Kubernetes and installations without a working Docker socket, **Containers** checks services directly and shows **Unknown** when it cannot verify health. Refs #1858.
+- Admin can list platform-provided SSH keys without mounting private keys in Admin, and the main UI accepts read-only host keys with strict checking. Refs #1859, #1873.
+
+### Upgrade notes
+
+- Record your current image digest and take a verified encrypted FULL backup before updating. Keep your Compose files, overlays and writer fence.
+- **QuantaStor:** After upgrading to v0.24.6, rerun **Set up the user** on each node. The upgrade does not replace existing sudo rules. Allow the read-only sysfs lookup if you restrict SSH commands. Rerun setup after upgrading sudo or changing physical disk paths or `smartctl` locations. Mapper renumbering alone needs no new grants. Refs #1860.
+- QuantaStor bays with conflicting WWN and SCSI IDs now show the SCSI ID as
+  the LUN. Bays that previously showed a placeholder WWN as the Persistent ID
+  change that ID and log one identity change on upgrade. On every platform,
+  a placeholder slot LUN no longer blocks an otherwise valid SMART reading (#1860).
+- On Kubernetes, set `ADMIN_AUTO_STOP_SECONDS=0` to avoid restart loops. Admin checks services in the same pod by default. Set the `ADMIN_CONTAINER_*_LIVEZ_URL` overrides for separate pods. A mounted socket enables Docker controls on Kubernetes only with `ADMIN_RUNTIME=docker`. Refs #1858.
+- To use platform SSH keys, set `KEY_LIBRARY_EXTERNAL_DIR` and `KEY_LIBRARY_EXTERNAL_RUNTIME_DIR` on Admin and restart it. Mount regular public key files in Admin and the matching private keys only in the UI. Leave both settings unset for managed keys only. Refs #1859.
+- Before mounting the UI's `known_hosts` file read-only, create it and verify the pins. Every enabled SSH system sharing it must use strict checking. Automatic pinning needs UI write access, and **Trust this host key** needs Admin write access to the folder. Refs #1873.
+
+### Added
+
+- Admin added read-only platform SSH keys to **Use an existing key**. With
+  `KEY_LIBRARY_EXTERNAL_DIR` and `KEY_LIBRARY_EXTERNAL_RUNTIME_DIR` set, you
+  can check the fingerprint and set up a host from a public key without typing
+  a path or mounting the private key in Admin (#1859).
+
+### Changed
+
+- Admin now labels an inherited SSH key path as the default and preserves it
+  when you edit other system settings. Refreshing the picker keeps the path
+  and shows a warning if a platform key disappears (#1859).
+
+### Fixed
+
+- Admin now checks service health on Kubernetes and when the Docker socket is
+  unavailable. The Containers panel shows Unknown instead of reporting an outage
+  when it cannot verify a service, and hides controls it cannot use. On Kubernetes,
+  a mounted Docker socket no longer enables controls unless you set
+  `ADMIN_RUNTIME=docker`. On Docker, maintenance that pauses services now
+  refuses to run if none of the configured container names match (#1858).
+- Changed QuantaStor SMART reads to verify the multipath disk identity and
+  read a physical disk instead of an encrypted device or mapper alias. Exact
+  sudo rules now cover only installed `smartctl` binaries. Rerun
+  **Set up the user** on each node after upgrading sudo or changing physical
+  paths. Setup also recognized options such as `--set=ident` during sudo
+  cleanup, explained why it kept other files, and showed results once with
+  possible source files for unsafe commands (#1860).
+- Kept QuantaStor SMART counters visible when a disk reported a placeholder WWN
+  but had a usable SCSI ID, including when SSH was disabled. Bays that showed a
+  placeholder WWN now show the SCSI ID or no LUN if neither ID is usable. When
+  both IDs identify the same disk, the displayed WWN and saved history stay
+  unchanged (#1860).
+- Stopped the UI from warning or reporting degraded health for a readable,
+  read-only `known_hosts` file when every enabled SSH system using it checks
+  host keys strictly. The automatic pinning warning now points to **Trust this
+  host key** in Admin. The UI reports `down` if the configured path points to
+  a directory instead of a file (#1873).
+
 ## v0.24.5 - 2026-12-15
 
 ### Highlights
