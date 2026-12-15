@@ -235,7 +235,19 @@ setup to generate exact per-device rules. The preview cannot see the host's
 devices. **Re-run setup after adding or replacing disks** or changing device
 paths on each affected node. Identify grants use the slot numbers reported by
 `sg_ses -p aes`. If no SES slots are found, setup installs read-only access
-instead. Exact mode refuses an empty device list or more than 4096 rules.
+instead. Exact mode grants SMART only for installed `smartctl` binaries. It
+refuses an empty device list or more than 4096 base rules.
+
+On QuantaStor, rerun setup on each node after multipath maps or aliases change.
+A `dm-N` path can be reused for a different disk. Exact mode prioritizes base
+rules, then whole multipath maps, then aliases. Setup reports skipped maps and
+aliases at the limit. For encrypted disks, the SSH reader checks sysfs without
+sudo and uses the single underlying multipath map. It skips other stacks.
+
+**Remove other sudo grants for this user** accepts single-user identify-light
+commands with options such as `--set=ident` or `--set\=ident`. Setup explains
+why it left a file for manual review. Unsafe command names are matched to
+possible source files, not proven origins: `sudo -l` does not supply filenames.
 
 The single write opt-in adds only identify-light and TrueNAS disk-inventory
 commands; upgrading does not change a policy already installed on a host. Do

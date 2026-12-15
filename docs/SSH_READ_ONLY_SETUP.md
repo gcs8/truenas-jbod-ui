@@ -165,7 +165,12 @@ in `sudo`, `wheel` or `admin`. Check the listed files and unsafe arguments.
 **Remove other sudo grants for this user** is off by default. It archives only
 dedicated fragments with single-command `ALL=(root) NOPASSWD:` lines and an
 optional `!requiretty` default. Admin reports the backup directory, validates
-with `visudo -c` and restores on failure. Review other files separately.
+with `visudo -c` and restores on failure. A single option may contain `=` or
+`\=` (for example, `--set=ident` or `--set\=ident`). Empty values, other
+escapes, command lists, continued rules and shared fragments stay for manual
+review. Setup gives the reason. `sudo -l` does not identify source files, so
+Admin lists possible matches by unsafe command name in remaining files or
+reports an unknown source. Check the actual policy before editing it.
 
 On TrueNAS, Admin replaces recognized legacy passwordless commands. Check any
 other commands under **Credentials > Users > Edit > Allowed sudo commands with
@@ -822,8 +827,10 @@ query the host.
 
 For older or unknown versions, setup installs **exact per-device rules** for
 supported devices present on that host. **Re-run setup after adding or replacing
-disks**, changing shelves or renumbering devices. Repeat on each affected HA
-node. Rules follow paths, not disk identities. The permissions receipt does not
+disks**, changing shelves, changing multipath maps or aliases, renumbering
+devices or changing the installed `smartctl` paths. Repeat on each affected HA
+node. Rules follow paths, not disk identities. A reused `dm-N` can retain an
+old grant until setup replaces the policy. The permissions receipt does not
 track individual devices. Never substitute a wildcard: sudo matches arguments
 as a single string, including spaces.
 
@@ -832,9 +839,21 @@ when `mdadm` is available. With identify enabled, setup skips known storage
 nodes without enclosure services and reads `sg_ses -p aes` for possible
 shelves. It grants set and clear only for reported device slots. If it finds
 disks but no SES slots, setup installs and records read-only access and reports
-that identify lights are unavailable. More than 4096 exact rules requires
-upgrading sudo. Both modes validate the fragment with `visudo -cf` before
-installation and check the active policy afterwards.
+that identify lights are unavailable. Both modes validate the fragment with
+`visudo -cf` before installation and check the active policy afterwards.
+
+**QuantaStor multipath SMART:** the SSH reader checks the local device and
+sysfs without sudo. An encrypted map needs exactly one slave, itself a whole
+multipath map. The reader uses that map, not the encryption layer. It skips
+unverified stacks, including swap over a loop device. A restricted SSH gateway
+must allow this read-only lookup. No extra sudo grant is needed for it.
+
+Exact mode grants SMART only for installed executables. Base devices and
+identify slots must fit in 4096 rules. QuantaStor then adds whole multipath
+`dm-N` paths first, followed by validated aliases under `/dev`, `/dev/mapper`,
+`/dev/disk/by-id` and `/dev/disk/by-dmuuid`. Setup reports how many maps and
+aliases it skipped at the limit. Base permissions remain installed, but SMART
+may be incomplete. Where available, upgrade sudo and run setup again.
 
 ## Generic Linux NVMe Notes
 

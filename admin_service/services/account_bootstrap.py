@@ -14,6 +14,7 @@ from app.config import Settings, SSHConfig, _derive_runtime_layout_paths, normal
 from app.models.domain import SystemSetupBootstrapRequest, validate_posix_service_user
 from app.services.bootstrap_grants import normalize_ssh_host, recording_bootstrap
 from app.services.core_expander_counters import SMP_PHY_ERROR_LOG_SUDO_GRANT
+from app.services.quantastor_smart import DM_IDENTITY, DM_PATH
 from app.services.ssh_key_manager import SSHKeyManager
 from app.services.ssh_probe import (
     HostKeyReview, SSHCommandResult, SSHProbe, redact_ssh_command, ssh_exception_result, ssh_failure_public_summary, ssh_failure_reason,
@@ -726,7 +727,7 @@ class ServiceAccountBootstrapService:
             )
             version, mode = match.groups() if match else ("unknown", "exact")
             description = ("regex rules" if mode == "regex" else
-                           "exact per-device rules; re-run setup after adding or replacing disks")
+                           "exact per-device rules; re-run setup after adding or replacing disks or changing maps")
             detail += f"\nSudo {version}: {description}."
             row.update(sudo_version=version, sudo_mode=mode, guidance=detail)
         if family == "linux" and (notes := grant_notes(result.stdout)):
@@ -1281,16 +1282,31 @@ grant() {
 printf 'Defaults:%s !requiretty\n' "$user"
 """,
             'grant "/usr/sbin/mdadm --detail --scan"' if mdadm else "",
+            DM_IDENTITY if platform == "quantastor" else "",
+            f"dm_pattern={shlex.quote(DM_PATH)}",
             r"""base_count=$count
+smart_bins=
+smart_cost=0
+for binary in /usr/sbin/smartctl /usr/local/sbin/smartctl; do
+    if [ -f "$binary" ] && [ -x "$binary" ]; then
+        smart_bins="$smart_bins $binary"
+        smart_cost=$((smart_cost + 2))
+    fi
+done
+skipped_maps=0
+skipped_aliases=0
 devices=$(
-    for name in sg* sd* hd* vd* xvd* dasd* mmcblk* boot nvme* disk/by-id/scsi-* \
-            dm-* disk/by-id/dm-name-* disk/by-id/dm-uuid-mpath-*; do
+    set -- sg* sd* hd* vd* xvd* dasd* mmcblk* boot nvme* disk/by-id/scsi-*
+    if [ "$platform" = quantastor ] && [ "$smart_cost" -gt 0 ]; then
+        # Preserve all base grants, then prefer whole maps over any aliases.
+        set -- "$@" dm-[0-9]* dm-name-* mapper/* disk/by-dmuuid/* disk/by-id/dm-name-* disk/by-id/dm-uuid-mpath-*
+    fi
+    for name do
         case "$name" in *[!a-zA-Z0-9_./+-]*) continue ;; esac
         printf '%s\n' "$name"
-    done | awk -v platform="$platform" '
+    done | awk -v platform="$platform" -v dm_pattern="$dm_pattern" '
         /^sg[0-9]+$/ || /^nvme[0-9]+(n[0-9]+)?$/ || /^sd[a-z]+$/ { print; next }
-        /^dm-[0-9]+$/ { print; next }
-        /^(dm-name-|disk\/by-id\/dm-(name-|uuid-mpath-))[a-zA-Z0-9_+.-]+$/ && !/-part[0-9]+$/ { print; next }
+        platform == "quantastor" && $0 ~ dm_pattern && !/-part[0-9]+$/ { print; next }
         platform == "linux" && (/^(hd|vd|xvd|dasd)[a-z]+$/ || /^mmcblk[0-9]+$/ || $0 == "boot") { print }
         platform == "quantastor" && /^disk\/by-id\/scsi-[a-zA-Z0-9_+.-]+$/ && !/-part[0-9]+$/ { print }
     '
@@ -1342,28 +1358,21 @@ for node in $devices; do
                 grant "/usr/sbin/nvme smart-log -o json $dev"
                 grant "/usr/sbin/nvme id-ctrl -o json $dev"
             fi ;;
-        dm-*|disk/by-id/dm-*)
-            [ -b "$node" ] || continue
-            case "$node" in
-                dm-[0-9]*) [ ! -L "$node" ] || continue; dm=$node ;;
-                *)
-                    [ -L "$node" ] || continue
-                    # Keep trailing newlines visible until the target is checked.
-                    target=$(readlink -en "$node" && printf .) || continue
-                    minor=${target#"$PWD"/dm-}; minor=${minor%.}
-                    case "$minor" in ''|*[!0-9]*) continue ;; esac
-                    dm=dm-$minor ;;
-            esac
-            [ ! -e "/sys/block/$dm/partition" ] || continue
-            uuid=$(cat "/sys/block/$dm/dm/uuid" 2>/dev/null) || continue
-            case "$uuid" in mpath-?*) ;; *) continue ;; esac ;;
+        dm-*|mapper/*|disk/by-dmuuid/*|disk/by-id/dm-*)
+            dm_identity "$node" || continue
+            case "$uuid" in mpath-?*) ;; *) continue ;; esac
+            if [ $((count + smart_cost)) -gt 4096 ]; then
+                if [ "$node" = "$dm" ]; then skipped_maps=$((skipped_maps + 1))
+                else skipped_aliases=$((skipped_aliases + 1)); fi
+                continue
+            fi ;;
         boot|disk/by-id/*) [ -b "$node" ] || continue ;;
         *) [ -b "$node" ] && [ ! -L "$node" ] || continue ;;
     esac
     # Only generic Linux boot media force a smartctl device type.
     options=-x
     if [ "$node" = boot ]; then options='-d scsi -x'; fi
-    for binary in /usr/sbin/smartctl /usr/local/sbin/smartctl; do
+    for binary in $smart_bins; do
         grant "$binary $options -j $dev"
         grant "$binary $options $dev"
     done
@@ -1408,6 +1417,9 @@ done""",
             ),
             '  } > "$temp_sudoers_path"',
             "  fi",
+            '  if [ "${skipped_maps:-0}" != 0 ] || [ "${skipped_aliases:-0}" != 0 ]; then',
+            '    echo "TNJ_DM_SKIPPED=$skipped_maps:$skipped_aliases"',
+            '  fi',
             '  chmod 440 "$temp_sudoers_path"',
             '  timeout 10 visudo -cf "$temp_sudoers_path" >/dev/null 2>&1 ||',
             f"    {_refusal_command('sudo_fragment_invalid')}",
@@ -1536,7 +1548,7 @@ done""",
             "detail": (
                 "This preview shows regex rules for sudo 1.9.10 or newer. Check setup reports the host's mode. "
                 "Older or unknown versions use exact per-device rules. This preview cannot see the host's devices. "
-                "Re-run setup after adding or replacing disks in that mode. "
+                "Re-run setup after adding or replacing disks or changing maps in that mode. "
                 "Bootstrap requires a directly included sudoers.d directory and checks the policy with visudo. "
                 + (
                     "Identify requested. In exact mode, setup installs read-only rules if it finds no SES slots."

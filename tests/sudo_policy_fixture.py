@@ -8,7 +8,7 @@ ID = RULE + "/usr/bin/id\n"
 GLOB = RULE + "/usr/sbin/smartctl -x /dev/sd*\n"
 
 
-def policy_stubs(root, target, banner, aes, validator, listing, groups):
+def policy_stubs(root, banner, aes, validator, listing, groups):
     # Model the per-host output of LC_ALL=C sudo -l, not its source syntax.
     text = ("User jbodmap may run the following commands on host:\n    " + listing if listing
             else "User jbodmap is not allowed to run sudo on host.")
@@ -30,7 +30,7 @@ visudo() {{
         fi
         touch "{root}/checked"
         printf '%s: parsed OK\\n' "{root}/etc/sudoers"
-        for f in "{target}"/*; do
+        for f in "{root}/etc/sudoers.d"/* "{root}/usr/local/etc/sudoers.d"/*; do
             case "${{f##*/}}" in *.*|*~) continue;; {MANAGED}) [ '{validator}' != omits_target ] || continue;; esac
             [ ! -f "$f" ] || printf '%s: parsed OK\\n' "$f"
         done
@@ -121,12 +121,16 @@ def review_matrix(case):
         "team @+": "# comment \\\njbodmap, \\\n alice ALL=(root) SETENV: NOPASSWD: /bin/date\n", "number": "#1001 ALL=(root) /bin/ls\n",
         **{f"opt{i}": RULE + "/bin/id --set=" + value for i, value in enumerate(
             ("", '"one two"', "a,b", "x:y", "a!", "(x)", "x\\y", "x=y", "x#y", "x\\=y", "x\rfoo", "x\vfoo"))},
+        **{f"invalid{i}": RULE + "/bin/id " + arg for i, arg in enumerate(
+            ("=", "--=x", "-=x", "--a=b \\", r"--set\=", r"--opt\=a=b"))},
         "nonoption": RULE + r"/bin/id name\=value", "escape": RULE + r"/bin/id --set\\=ident",
         **{f"arg{i}": RULE + "/bin/id arg" + c + "data" for i, c in enumerate(",:=!()\\")},
     }
     remove = {"c01": GLOB, "c08": RULE + "/bin/id ^a.*$\n", "c09": "# note \\\n" + ID,
               "led": RULE + "/usr/bin/sg_ses --dev-slot-num=3 --set=ident /dev/sg5\n",
               "escaped": RULE + r"/usr/bin/sg_ses --dev-slot-num\=3 --clear\=ident /dev/sg5",
+              "wild": RULE + "/usr/bin/sg_ses --set=* /dev/sg5\n",
+              "tabs": RULE + "/usr/bin/sg_ses\t--dev-slot-num=3\t--clear=ident\t/dev/sg5\n",
               "short": RULE + r"/bin/id -o=value -s\=value",
               "c24": "Defaults:jbodmap !requiretty\n" + RULE + "/usr/bin/sg_ses ^-p aes /dev/sg[0-9]+$\n" + ID,
               "c36\tname": ID, "c36<b>x": ID, "c37": ID, "crlf": ID.replace("\n", "\r\n")}
@@ -138,6 +142,9 @@ def review_matrix(case):
     case.assertIn("team @+:unsafe:date", done.stdout)
     case.assertIn("number:unsafe:ls", done.stdout)
     case.assertIn("etc/sudoers:unsafe:id", done.stdout)  # c18
+    case.assertIn("wild:unsafe:sg_ses", done.stdout)
+    case.assertIn("c38:unsafe:id,whoami:id,whoami", done.stdout)
+    case.assertIn("complex_defaults:", done.stdout)
     case.assertIn("c08:unsafe:id", done.stdout)
     case.assertNotIn("private-value", done.stdout)
     case.assertIn("TNJ_EFFECTIVE=unsafe:id,date", done.stdout)

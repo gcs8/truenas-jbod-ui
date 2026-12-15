@@ -9,10 +9,12 @@ _DISPLAY = r"""
 function commands(spec,    i,n,parts,name,args,risky) {
     sub(/^[ \t]*\([^)]*\)[ \t]*/, "", spec)
     gsub(/\\,|\{[0-9]+,[0-9]*\}/, "_", spec)
-    gsub(/,\//, ", /", spec)
-    n=split(spec,parts,/,[ \t]+/)
+    # Protect commas inside later runas lists before splitting compact lists.
+    gsub(/,[ \t]*\([^)]*\)/, ", ()", spec)
+    n=split(spec,parts,/,[ \t]*/)
     for (i=1;i<=n;i++) {
         name=parts[i]; sub(/^[ \t]*/, "", name)
+        sub(/^\([^)]*\)[ \t]*/, "", name)
         while (sub(/^([A-Z_]+:|[A-Z_]+=[^ \t]+)[ \t]*/, "", name)) {}
         sub(/^![ \t]*/, "", name)
         args=name; sub(/^[^ \t]+[ \t]*/, "", args)
@@ -76,9 +78,9 @@ scan_grants() {
         [ -f "$file" ] || continue
         case "${file##*/}" in *.*|*~) continue ;; esac
         managed=0
-        if [ "${file##*/}" = "truenas-jbod-ui-$svc_user" ]; then
+        if [ "$file" = "$sudoers_path" ]; then
             # During install the selected file is about to be replaced.
-            if [ "$file" = "$sudoers_path" ] && [ -n "${temp_sudoers_path:-}" ]; then continue; fi
+            if [ -n "${temp_sudoers_path:-}" ]; then continue; fi
             managed=1
         fi
         display=$file
@@ -87,6 +89,7 @@ scan_grants() {
         summary=$(timeout 3 awk -v managed="$managed" -v user="$svc_user" -v uid="$uid" -v groups="$groups" -v gids="$gids" -v mode="$sudo_mode" '
 """ + _DISPLAY + r"""
             function rejection(spec,    n,words,i,arg) {
+                if (spec ~ /^[ \t]*Defaults/) return "defaults"
                 if (index(spec,prefix)!=1) return "prefix"
                 spec=substr(spec,length(prefix)+1)
                 if (spec !~ /^\/[A-Za-z0-9_.+\/-]+([ \t]|$)/) return "command"
@@ -101,21 +104,38 @@ scan_grants() {
                     if (arg ~ /#/) return "comment"
                     if (arg ~ /=/ && arg ~ /["\047]/) return "quoted"
                     if (arg ~ /^(--[a-zA-Z0-9][a-zA-Z0-9_-]*|-[a-zA-Z0-9])\\?=[^=\\]+$/) continue
-                    if (arg ~ /\\/) return "escape"
                     if (arg ~ /=/) return "equals"
+                    if (arg ~ /\\/) return "escape"
                 }
                 return ""
             }
             BEGIN { prefix=user " ALL=(root) NOPASSWD: " }
             { sub(/\r$/, "") }
             /^[ \t]*$/ || (/^[ \t]*#([^0-9]|$)/ && !/^[ \t]*#include/) { next }
+            {
+                # Join only for display. Every non-comment continuation makes
+                # the entire file ineligible, even when the joined rule is simple.
+                more=sub(/\\$/, "")
+                if (more && !complex) complex="continuation"
+                if (joining || more) {
+                    if (++pieces>64 || length(joined)+length($0)>16384) overflow=1
+                    if (!overflow) joined=joined $0
+                    joining=more
+                    if (more) next
+                    $0=joined; joined=""; pieces=0
+                    if (overflow) {
+                        overflow=0
+                        if (index($0,user)) mentioned=1
+                        next
+                    }
+                }
+            }
             $0 == "Defaults:" user " !requiretty" { mentioned=1; next }
             managed && index($0,prefix)==1 && substr($0,length(prefix)+1) ~ /^JBODMAP_(LINUX|QUANTASTOR)_CMDS$/ {
                 mentioned=1; next
             }
-            managed && (/^Cmnd_Alias JBODMAP_(LINUX|QUANTASTOR)_CMDS = / || wrapped) {
+            managed && /^Cmnd_Alias JBODMAP_(LINUX|QUANTASTOR)_CMDS = / {
                 sub(/^Cmnd_Alias [A-Z_]+ = /, "")
-                wrapped=sub(/, \\$/, "")
                 commands($0); next
             }
             {
@@ -124,18 +144,13 @@ scan_grants() {
                     grant=1; mentioned=1; commands(substr($0,length(prefix)+1)); next
                 }
                 if (!complex) complex=reason
-                relevant=continuation
+                relevant=0
                 if ($0 ~ ("(^|[ \t:,=!])" user "([ \t,]|$)") || (uid && $1=="#" uid) ||
                     ($1 ~ /^%#/ && index(" " gids " ", " " substr($1,3) " ")) ||
                     ($1 ~ /^%/ && index(" " groups " ", " " substr($1,2) " "))) {
                     mentioned=1; relevant=1
                 }
-                next_command=(continuation && /^[ \t]*\//)
-                continuation=(relevant && /\\$/)
-                if (relevant && (next_command || sub(/^[^=]*=[ \t]*/, ""))) {
-                    sub(/,[ \t]*\\$/, "")
-                    commands($0)
-                }
+                if (relevant && sub(/^[^=]*=[ \t]*/, "")) commands($0)
             }
             END { if (mentioned) print (grant && !complex ? "single" : "complex_" (complex ? complex : "missing")) ":" summary() }
         ' "$file") || exit 1
@@ -214,6 +229,8 @@ fi
 
 _REASONS = {
     "prefix": "expected only this user with ALL=(root) NOPASSWD:",
+    "defaults": "unsupported Defaults setting",
+    "continuation": "continued policy line",
     "missing": "no command grant",
     "command": "expected one absolute command path",
     "control": "argument contains a control character",
@@ -242,6 +259,9 @@ def grant_notes(stdout: str) -> str:
             notes.append("\nBackup directory: " + line.split("=", 1)[1])
         if re.fullmatch(r"TNJ_RECOVERED=/(?:usr/local/)?etc/sudoers\.d/\.(?:tnj|jbod-policy|jbod-new)\.[A-Za-z0-9_.-]{1,240}", line):
             notes.append("\nArchived interrupted setup: " + line.split("=", 1)[1])
+        if match := re.fullmatch(r"TNJ_DM_SKIPPED=([0-9]{1,9}):([0-9]{1,9})", line):
+            notes.append(f"\nExact sudo limit (4096): skipped {match[1]} map(s) and {match[2]} alias path(s). "
+                         "SMART may be incomplete. Upgrade sudo and rerun setup.")
         if line == "TNJ_EFFECTIVE=none":
             notes.append("\nEffective sudo commands: none")
         if match := _GRANT.fullmatch(line):

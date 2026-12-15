@@ -8043,9 +8043,10 @@
       const result = await fetchBootstrapResult(payload);
       recordAdminEditorOutcome("bootstrap", payload.host, result.ok ? "success" : "partial");
       if (!owner.owns()) return;
-      const detailShown = showPreflight(result, payload.host) && elements.setupPreflightResult
+      const showDetail = () => showPreflight(result, payload.host) && elements.setupPreflightResult
         && result.results[0].guidance === result.detail;
       if (!result.ok) {
+        const detailShown = showDetail();
         if (elements.setupBootstrapResult) elements.setupBootstrapResult.textContent = detailShown ? "" : result.detail;
         if (elements.setupResult) elements.setupResult.textContent = "Account setup may have completed, but permissions are unverified. Check the host before retrying.";
         setBanner(`Bootstrap partially completed on ${payload.host}. Check the host before retrying.`, "error");
@@ -8077,6 +8078,7 @@
       maybeLoadRecommendedCommands();
       recordSetupDraftChange(draftBefore);
       owner.advance();
+      const detailShown = showDetail();
       scheduleSudoersPreviewRefresh(0);
       if (elements.setupBootstrapResult) {
         const sudoState = result.sudo_rules_installed
@@ -8099,10 +8101,11 @@
       setBanner(`Bootstrap complete for ${result.service_user || payload.service_user}.`, "success");
     } catch (error) {
       if (!checkOnly) recordAdminEditorOutcome("bootstrap", payload.host, error.adminOutcome || "error");
-      if (owner.owns() && error.preflight) {
-        blocked = showPreflight(error.preflight, payload.host) && !transportFailure(error.preflight.results[0].code);
-      }
-      const message = checkOnly ? error.message : describeMutationFailure("Bootstrap", error);
+      const shown = owner.owns() && error.preflight && showPreflight(error.preflight, payload.host);
+      if (shown) blocked = !transportFailure(error.preflight.results[0].code);
+      const message = shown && elements.setupPreflightResult
+        ? (blocked ? "Setup blocked. Correct the problem and check again." : "Check the connection and retry.")
+        : (checkOnly ? error.message : describeMutationFailure("Bootstrap", error));
       if (owner.owns() && elements.setupBootstrapResult) {
         elements.setupBootstrapResult.textContent = message;
       }

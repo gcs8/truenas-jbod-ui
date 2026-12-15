@@ -1314,7 +1314,7 @@ class BootstrapPolicyEvidenceTests(unittest.TestCase):
     def run_policy(self, policy, *, both=False, validator="ok", existing=True, active="etc",
                    banner="Sudo version 1.9.10", platform="linux", writes=False, devices=(), installed=None,
                    preflight=False, symlinks=(), identities=None, aes=None, fragments=None, remove=False,
-                   listing="", groups="operators", state=None, dm_uuids=None):
+                   listing="", groups="operators", state=None, prepare=None, binaries=("/usr/sbin/smartctl", "/usr/local/sbin/smartctl")):
         """Execute only the real policy block, with all paths and visudo remapped.
 
         No account/key operations, real sudo, or host policy files are executed.
@@ -1368,10 +1368,13 @@ class BootstrapPolicyEvidenceTests(unittest.TestCase):
             for link, target in symlinks:
                 (dev / link).parent.mkdir(parents=True, exist_ok=True)
                 (dev / link).symlink_to(target)
-            for node, uuid in (dm_uuids or {}).items():
-                directory = root / "sys/block" / node / "dm"
-                directory.mkdir(parents=True)
-                (directory / "uuid").write_text(uuid + "\n")
+            if prepare:
+                prepare(root)
+            for binary in binaries:
+                executable = root / binary.lstrip("/")
+                executable.parent.mkdir(parents=True, exist_ok=True)
+                executable.touch(mode=0o755)
+            block = block.replace('"$binary"', f'"{root}$binary"')
             for node, (kind, inquiry) in (identities or {}).items():
                 identity = root / "sys" / node / "device"
                 identity.mkdir(parents=True)
@@ -1390,7 +1393,7 @@ class BootstrapPolicyEvidenceTests(unittest.TestCase):
             if aes is None:
                 aes = "Element type: Array device slot, subenclosure id: 0\nElement index: 1\n" \
                       "number of phys: 1, device slot number: 11\ndevice slot number: 2 bad"
-            stub = policy_stubs(root, target_dir, banner, aes, validator, listing, groups)
+            stub = policy_stubs(root, banner, aes, validator, listing, groups)
             completed = subprocess.run(
                 ['/bin/sh', '-c', 'set -eu\n' + stub + block + '\nprintf "%s\\n" "$permission_target"'],
                 capture_output=True, text=True, timeout=5,
@@ -1908,38 +1911,6 @@ class BootstrapSudoGrantContractTests(unittest.IsolatedAsyncioTestCase):
                 command for command in sudo_commands if not command.startswith("/usr/local/sbin/smartctl ")
             }
         return sudo_commands
-
-    async def test_exact_multipath_policy_matches_reader_commands(self):
-        alias = "dm-name-enc-dm-uuid-mpath-35000000000000001"
-        paths = ["dm-16", alias, "disk/by-id/" + alias, "disk/by-id/dm-uuid-mpath-35000000000000001"]
-        links = [(name, "../../dm-16" if "/" in name else "dm-16") for name in paths[1:]]
-        links.extend([("dm-name-foreign", "dm-2"), ("dm-name-missing", "dm-3"), ("dm-4", "dm-16"),
-                      (alias + "-part1", "dm-16"), ("dm-name-bad,ALL", "dm-16"), ("dm-name-bad\ndm-16", "dm-16"),
-                      ("disk/by-id/dm-name-part", "../../dm-17"), ("dm-name-not-dm", "other/dm-16")])
-        for platform in ("linux", "quantastor"):
-            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as temp:
-                lines = []
-                result, _, _ = BootstrapPolicyEvidenceTests().run_policy(
-                    "@includedir /etc/sudoers.d\n", platform=platform, banner="Sudo version 1.9.9", installed=lines,
-                    devices=["dm-16", "dm-2", "dm-17", "other/dm-16", "dm-3"], symlinks=links,
-                    dm_uuids={"dm-16": "mpath-35000000000000001", "dm-2": "LVM-test", "dm-17": "part1-mpath-test"},
-                )
-                self.assertEqual(result.returncode, 0, result.stderr)
-                service = self.build_service(temp, platform)
-                issued = []
-
-                async def record(commands, host=None, **kwargs):
-                    issued.extend(strip_sudo_prefix(c) for c in commands)
-                    return [SSHCommandResult(c, True, '{"device":{"protocol":"SCSI"},"smart_status":{"passed":true}}',
-                                             exit_code=0) for c in commands]
-
-                service._run_ssh_commands = record
-                for binary in service._smartctl_binary_candidates():
-                    with patch.object(service, "_smartctl_binary_candidates", return_value=(binary,)):
-                        for path in paths:
-                            await service._fetch_smart_summary_over_ssh([path])
-                self.assertEqual(len(set(issued)), 4 * len(paths))
-                self.assertCountEqual([line.split("NOPASSWD: ")[1] for line in lines if "smartctl" in line], issued)
 
     async def test_every_sudo_run_command_is_classified_as_read_or_write(self) -> None:
         for platform in self.platforms:

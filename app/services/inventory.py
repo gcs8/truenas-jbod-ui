@@ -190,6 +190,7 @@ from app.services.proxmox_api import ProxmoxClient, proxmox_request_destination
 from app.services.quantastor_api import QuantastorRESTClient, quantastor_request_destination
 from app.services.placement_index import AMBIGUOUS, AliasClaims
 from app.services.platform_pool_members import build_esxi_topology_members, build_linux_topology_members
+from app.services.quantastor_smart import resolve_smart_maps
 from app.services.quantastor_placement import quantastor_bay_claims
 from app.services.parsers import (
     CORE_ZPOOL_STATUS_BY_DEVICE_OPTIONAL_COMMAND,  # noqa: F401
@@ -7440,6 +7441,8 @@ class InventoryService(
                     summary = self._merge_missing_smart_fields(summary, self._merge_smart_summary(slot_view, ssh_summary))
                 elif not summary.available:
                     summary.unavailable_reason = smart_failure_reason(ssh_error)
+                    if isinstance(ssh_error, SmartSshFailure) and ssh_error.kind == "unsupported_dm":
+                        summary.message = ssh_error.public_message
             if self._admit_smart_summary_to_saved_row(
                 slot_view,
                 summary,
@@ -7840,20 +7843,7 @@ class InventoryService(
                 identities[i], generations[i],
             ) else self._replaced_disk_smart_summary())) for i in ordered_slots]
 
-    async def _fetch_smart_summary_over_ssh(
-        self,
-        candidates: list[str],
-        hosts: list[str] | None = None,
-        device_type: str | None = None,
-        slot_view: SlotView | None = None,
-    ) -> tuple[SmartSummaryView | None, str | None]:
-        if not self.system.ssh.enabled:
-            ssh_disabled = "SMART detail needs SSH on this system, and SSH is turned off."
-            return None, SmartSshFailure(ssh_disabled, kind="ssh_disabled", public_message=ssh_disabled)
-
-        host_candidates = [normalize_text(host) for host in (hosts or []) if normalize_text(host)]
-        if not host_candidates:
-            host_candidates = [None]
+    def _smart_ssh_attempts(self, candidates: list[str], device_type: str | None):
         attempts: list[
             tuple[
                 str,
@@ -7890,9 +7880,22 @@ class InventoryService(
                         self._linux_nvme_enrichment_command_parsers(device_path),
                     )
                 )
+        return attempts
 
-        if not attempts:
-            return None, None
+    async def _fetch_smart_summary_over_ssh(
+        self,
+        candidates: list[str],
+        hosts: list[str] | None = None,
+        device_type: str | None = None,
+        slot_view: SlotView | None = None,
+    ) -> tuple[SmartSummaryView | None, str | None]:
+        if not self.system.ssh.enabled:
+            ssh_disabled = "SMART detail needs SSH on this system, and SSH is turned off."
+            return None, SmartSshFailure(ssh_disabled, kind="ssh_disabled", public_message=ssh_disabled)
+
+        host_candidates = [normalize_text(host) for host in (hosts or []) if normalize_text(host)]
+        if not host_candidates:
+            host_candidates = [None]
 
         def parse_primary(result: SSHCommandResult | None) -> SmartSummaryView | None:
             if result is None or result.local_failure is not None or not result.stdout.strip():
@@ -7933,6 +7936,18 @@ class InventoryService(
             host_count=len(host_candidates),
         ):
             for target_host in host_candidates:
+                paths = candidates
+                if self.system.truenas.platform == "quantastor":
+                    paths = await resolve_smart_maps(candidates, target_host, self._run_ssh_command)
+                    if candidates and not paths:
+                        message = ("Cannot verify a whole multipath device on this node. "
+                                   "An encrypted device must have exactly one multipath slave.")
+                        last_error = SmartSshFailure(message, kind="unsupported_dm", public_message=message)
+                        continue
+                attempts = self._smart_ssh_attempts(paths, device_type)
+                if not attempts:
+                    continue
+
                 def planner(results: list[SSHCommandResult]) -> list[str]:
                     result_by_command = {result.command: result for result in results}
                     skipped_candidate: str | None = None

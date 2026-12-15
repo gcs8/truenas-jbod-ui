@@ -203,7 +203,8 @@ async function run(page, scenario, mock, platform) {
     mock.code = scenario.code;
     await install.click();
     await expect(result).toContainText(`fail (${scenario.code})`);
-    await expect(outcome).toContainText(scenario.guidance);
+    await expect(result).toContainText(scenario.guidance);
+    await expect(outcome).toContainText("Setup blocked");
     await expect(install).toBeDisabled();
     return;
   }
