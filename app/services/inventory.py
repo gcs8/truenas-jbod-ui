@@ -190,7 +190,7 @@ from app.services.proxmox_api import ProxmoxClient, proxmox_request_destination
 from app.services.quantastor_api import QuantastorRESTClient, quantastor_request_destination
 from app.services.placement_index import AMBIGUOUS, AliasClaims
 from app.services.platform_pool_members import build_esxi_topology_members, build_linux_topology_members
-from app.services.quantastor_smart import smart_map_lookup
+from app.services.quantastor_smart import canonical_lun, smart_map_lookup
 from app.services.quantastor_placement import quantastor_bay_claims
 from app.services.parsers import (
     CORE_ZPOOL_STATUS_BY_DEVICE_OPTIONAL_COMMAND,  # noqa: F401
@@ -12366,7 +12366,9 @@ class InventoryService(
                 else None
             ),
             transport_protocol=transport_protocol,
-            logical_unit_id=normalize_text(raw_disk.get("wwn") or raw_disk.get("scsiId")) or slot_view.logical_unit_id,
+            # Do not let a placeholder mask the slot LUN before SSH enrichment.
+            logical_unit_id=next((value.strip() for value in (raw_disk.get("wwn"), raw_disk.get("scsiId"))
+                                  if isinstance(value, str) and canonical_lun(value)), slot_view.logical_unit_id),
             sas_address=normalize_hex_identifier(raw_disk.get("sasAddress")) or slot_view.sas_address,
             attached_sas_address=normalize_hex_identifier(
                 raw_disk.get("attachedSasAddress")
@@ -17645,8 +17647,15 @@ class InventoryService(
         # Compare overlapping disk identifiers; absence is not contradiction.
         expected = slot_view.logical_unit_id
         returned = summary.logical_unit_id
-        return bool(expected and returned and
-                    normalize_hex_identifier(expected) != normalize_hex_identifier(returned))
+        if not expected or not returned:
+            return False
+        left, right = canonical_lun(expected), canonical_lun(returned)
+        if left == right:
+            return False
+        # SMART parsers remove hex padding. Preserve that comparison without
+        # treating two different non-hex identifiers as equal.
+        numeric = normalize_hex_identifier(left)
+        return numeric is None or numeric != normalize_hex_identifier(right)
 
     @staticmethod
     def _parse_smart_payload_for_slot(

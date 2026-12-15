@@ -1,5 +1,6 @@
 """Offline reader and exact-mode contracts for QuantaStor multipath hosts."""
 from datetime import UTC, datetime, timedelta
+import json
 from pathlib import Path
 import shlex
 import subprocess
@@ -9,6 +10,7 @@ from unittest.mock import patch
 
 from admin_service.services.sudo_sources import grant_notes
 from app.models.domain import SlotView
+from app.services.inventory import _SmartIdentityConflict
 from app.services.smart_read_failure import smart_failure_reason
 from app.services.ssh_probe import SSHCommandResult, SSHLocalFailure
 from tests import test_account_bootstrap as bootstrap
@@ -60,6 +62,7 @@ class MultipathPolicyTests(unittest.IsolatedAsyncioTestCase):
         self.row = {"scsiId": "TESTLUN0001"}
         self.lookup_failure = None
         self.refuse = False
+        self.smart_identity = {}
         self.lookups = []
         self.roots = {}
 
@@ -70,8 +73,9 @@ class MultipathPolicyTests(unittest.IsolatedAsyncioTestCase):
         self.issued.extend(bootstrap.strip_sudo_prefix(c) for c in commands)
         if self.refuse:
             return [SSHCommandResult(c, False, exit_code=1, smartctl_sudo_failure="sudo_denied") for c in commands]
-        return [SSHCommandResult(c, True, '{"device":{"protocol":"SCSI"},"smart_status":{"passed":true}}',
-                                 exit_code=0) for c in commands]
+        payload = {"device": {"protocol": "SCSI"}, "smart_status": {"passed": True}, **self.smart_identity}
+        return [SSHCommandResult(c, True, json.dumps(payload) if " -j " in c else "Read Cache is: Enabled", exit_code=0)
+                for c in commands]
 
     def resolve(self, command, host):
         self.lookups.append(host)
@@ -240,6 +244,72 @@ class MultipathPolicyTests(unittest.IsolatedAsyncioTestCase):
         bay.logical_unit_id = "0x" + wwn
         await self.service._fetch_smart_summary_over_ssh(["dm-3"], slot_view=bay)
         self.assertEqual({c.split()[-1] for c in self.issued}, {"/dev/sdab"})
+
+    async def test_scsi_designator_matches_smartctl_wwn_and_rejects_another_disk(self):
+        # NAA 5 + 24-bit OUI + 36-bit device id, with a type-3 designator on the map.
+        wwn = {"naa": 5, "oui": 0x00ABCD, "id": 0x123456780}
+        hex_id = f"5{wwn['oui']:06x}{wwn['id']:09x}"
+        row = {"scsiId": "3" + hex_id, "altDevicePath": "/dev/dm-12"}
+        (self.root / "dev").mkdir()
+        physical(self.root, "sdc")
+        device(self.root, "dm-12", "CRYPT-disk", "dm-3")
+        device(self.root, "dm-3", "mpath-" + row["scsiId"], "sdc")
+        paths = self.service._build_quantastor_smart_devices(row, {}, None, None, None)
+        bay = slot(row)
+        bay.present = True
+        bay.smart_device_names = paths
+        self.smart_identity = {"wwn": wwn}
+        loaded = await self.service._get_slot_smart_summary_for_slot_view(bay)
+        self.assertTrue(loaded.available, loaded.message)
+        self.assertEqual(loaded.smart_health_status, "PASSED")
+        for identity in ({"wwn": wwn}, {"logical_unit_id": "0x" + hex_id}):
+            with self.subTest(identity=next(iter(identity))):
+                self.smart_identity = identity
+                summary, error = await self.service._fetch_smart_summary_over_ssh(paths, slot_view=bay)
+                self.assertIsNone(error)
+                self.assertIsNotNone(summary)
+                self.assertEqual(summary.logical_unit_id, "0x" + hex_id)
+                self.assertTrue(self.service._merge_smart_summary(bay, summary).available)
+        self.assertEqual({cmd.split()[-1] for cmd in self.issued}, {"/dev/sdc"})
+        for identity in ({"wwn": wwn | {"id": wwn["id"] + 1}}, {"logical_unit_id": "0x" + hex_id[:-1] + "1"}):
+            with self.subTest(mismatch=next(iter(identity))), self.assertRaises(_SmartIdentityConflict):
+                self.smart_identity = identity
+                await self.service._fetch_smart_summary_over_ssh(paths, slot_view=bay)
+
+    def test_smart_lun_keeps_numeric_padding_equivalence_and_significant_three(self):
+        padded = "0x00" + "e" * 14
+        summary = self.service._parse_smart_payload_for_slot(
+            slot({"scsiId": padded}), json.dumps({"logical_unit_id": padded}))
+        self.assertEqual(summary.logical_unit_id, "0x" + "e" * 14)
+        for width in (16, 32):
+            with self.subTest(width=width), self.assertRaises(_SmartIdentityConflict):
+                self.service._parse_smart_payload_for_slot(
+                    slot({"scsiId": "3" + "a" * (width - 1)}), json.dumps({"logical_unit_id": "a" * (width - 1)}))
+
+    async def test_map_identity_falls_back_only_when_a_stronger_identifier_is_unusable(self):
+        (self.root / "dev").mkdir()
+        physical(self.root, "sdc")
+        for i, (wwid, scsi, wwn, lun) in enumerate((
+            ("3" + "5a" * 8, "N/A", "wwn-0x" + "5A" * 8, None),
+            ("3" + "6b" * 16, "  ", None, "naa." + "6B" * 16),
+            ("3" + "5c" * 8, "N/A", None, "0x" + "5C" * 8),
+            ("eui.AbC123", "scsi-EUI.abc123", None, None),
+        )):
+            device(self.root, f"dm-{i}", "mpath-" + wwid, "sdc")
+            bay = slot({"scsiId": scsi, "wwn": wwn, "temperature": 30})
+            bay.logical_unit_id = lun or wwn or scsi
+            api = self.service._build_quantastor_smart_summary(bay)
+            self.assertEqual(self.service._merge_smart_summary(bay, api).temperature_c, 30)
+            if wwid.startswith("3"):
+                self.smart_identity = {"logical_unit_id": "0x" + wwid[1:]}
+            else:
+                self.smart_identity = {}
+            summary, error = await self.service._fetch_smart_summary_over_ssh([f"dm-{i}"], slot_view=bay)
+            self.assertIsNone(error)
+            self.assertIsNotNone(summary)
+        bay = slot({"scsiId": "3" + "5b" * 8, "wwn": "5a" * 8})
+        _, error = await self.service._fetch_smart_summary_over_ssh(["dm-0"], slot_view=bay)
+        self.assertEqual(getattr(error, "kind", None), "unverified_dm")
 
     def test_base_rules_survive_map_overflow_and_only_installed_binaries_count(self):
         def layout(root):

@@ -70,16 +70,22 @@ for path do resolve_map "$path" || printf 'skip\n'; done
 """
 
 
-def _lun(value: object) -> str | None:
-    if not isinstance(value, str):
+def canonical_lun(value: object) -> str | None:
+    """Compare disk identities, never SAS port addresses or shifted neighbors."""
+    if not isinstance(value, str) or not value.isascii():
         return None
-    text = value.strip().removeprefix("scsi-")
-    # Linux scsi_id adds a type 3 designator to an NAA WWN. Do not use
-    # approximate matches, shifted SAS addresses, or the dm label as identity.
-    if re.fullmatch(r"(?:0[xX])?3?(?:[0-9a-fA-F]{16}|[0-9a-fA-F]{32})", text):
-        text = text.lower().removeprefix("0x")
-        return text[1:] if len(text) in (17, 33) else text
-    return text if re.fullmatch(r"[a-zA-Z0-9_+.-]{1,255}", text) else None
+    text = value.strip().lower().removeprefix("scsi-").removeprefix("wwn-").removeprefix("naa.")
+    if text.startswith("0x"):
+        text = text[2:]
+        if not re.fullmatch(r"[0-9a-f]{1,255}", text):
+            return None
+    if not re.fullmatch(r"[a-z0-9_+.-]{1,255}", text):
+        return None
+    # scsi_id prepends a type nibble to 64- and 128-bit NAA designators.
+    # A leading 3 at any other length belongs to the identifier itself.
+    if re.fullmatch(r"3(?:[0-9a-f]{16}|[0-9a-f]{32})", text):
+        return text[1:]
+    return text
 
 
 class SmartMapLookup:
@@ -93,8 +99,9 @@ class SmartMapLookup:
             and not re.search(r"-part[0-9]+$", path)
         ))[:16]
         raw = slot.raw_status.get("disk_raw") if slot and isinstance(slot.raw_status, dict) else None
-        scsi_id = raw.get("scsiId") if isinstance(raw, dict) else None
-        self.lun = _lun(scsi_id or (slot.logical_unit_id if slot else None))
+        row = raw if isinstance(raw, dict) else {}
+        self.lun = (canonical_lun(row.get("scsiId")) or canonical_lun(row.get("wwn"))
+                    or canonical_lun(slot.logical_unit_id if slot else None))
         self.command = (shlex.join(["timeout", "4", "/bin/sh", "-c", _RESOLVE, "smart-maps", *self.probes])
                         if self.probes and self.lun else None)
 
@@ -119,7 +126,7 @@ class SmartMapLookup:
         resolved = {}
         for path, line in zip(self.probes, replies, strict=True):
             wwid, _, device = line.partition(" ")
-            if device and _lun(wwid) == self.lun:
+            if device and canonical_lun(wwid) == self.lun:
                 resolved[path] = device
         if not resolved:
             return unavailable("unverified_dm", "The multipath identity on this node does not match the selected disk.")

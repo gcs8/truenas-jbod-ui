@@ -1115,6 +1115,15 @@ def parse_smartctl_summary(output: str) -> dict[str, Any]:
         device = _reported_object(payload, "device", unread, "transport_protocol")
         transport_protocol = _reported_text(device, "protocol", unread, "transport_protocol")
     logical_unit_id = _reported_sas_address(payload, "logical_unit_id", unread, "logical_unit_id")
+    if "logical_unit_id" not in payload and "wwn" in payload:
+        # smartctl also reports a 64-bit IEEE Registered WWN as three integers.
+        # Validate widths before formatting; never mask or truncate bad fields.
+        wwn = _reported_object(payload, "wwn", unread, "logical_unit_id")
+        naa, oui, device_id = (_coerce_non_negative_int(wwn.get(k)) for k in ("naa", "oui", "id"))
+        if naa == 5 and oui is not None and oui < (1 << 24) and device_id is not None and device_id < (1 << 36):
+            logical_unit_id = f"0x5{oui:06x}{device_id:09x}"
+        else:
+            unread.add("logical_unit_id")
     power_on_hours = _reported(power_on_time, "hours", _coerce_non_negative_int, unread, "power_on_hours")
     _derived_unread(unread, "power_on_days", power_on_hours, {"power_on_hours": power_on_hours})
     power_cycle_count = _extract_ata_attribute_raw_value(payload, 12, unread=unread, field="power_cycle_count")
