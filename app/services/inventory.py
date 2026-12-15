@@ -190,7 +190,7 @@ from app.services.proxmox_api import ProxmoxClient, proxmox_request_destination
 from app.services.quantastor_api import QuantastorRESTClient, quantastor_request_destination
 from app.services.placement_index import AMBIGUOUS, AliasClaims
 from app.services.platform_pool_members import build_esxi_topology_members, build_linux_topology_members
-from app.services.quantastor_smart import resolve_smart_maps
+from app.services.quantastor_smart import smart_map_lookup
 from app.services.quantastor_placement import quantastor_bay_claims
 from app.services.parsers import (
     CORE_ZPOOL_STATUS_BY_DEVICE_OPTIONAL_COMMAND,  # noqa: F401
@@ -7441,7 +7441,7 @@ class InventoryService(
                     summary = self._merge_missing_smart_fields(summary, self._merge_smart_summary(slot_view, ssh_summary))
                 elif not summary.available:
                     summary.unavailable_reason = smart_failure_reason(ssh_error)
-                    if isinstance(ssh_error, SmartSshFailure) and ssh_error.kind == "unsupported_dm":
+                    if isinstance(ssh_error, SmartSshFailure) and ssh_error.public_message:
                         summary.message = ssh_error.public_message
             if self._admit_smart_summary_to_saved_row(
                 slot_view,
@@ -7844,15 +7844,8 @@ class InventoryService(
             ) else self._replaced_disk_smart_summary())) for i in ordered_slots]
 
     def _smart_ssh_attempts(self, candidates: list[str], device_type: str | None):
-        attempts: list[
-            tuple[
-                str,
-                str,
-                str,
-                str,
-                tuple[tuple[str, Any], ...],
-            ]
-        ] = []
+        attempts: list[tuple[str, str, str, str, tuple[tuple[str, Any], ...]]] = []
+
         for candidate in candidates:
             # Remote inventory names are not trusted. Refuse oversized paths
             # before building commands or passing identifiers to log limiters.
@@ -7929,27 +7922,27 @@ class InventoryService(
                     commands.append(command_parser[0])
             return commands
 
+        lookup = smart_map_lookup(candidates, slot_view) if self.system.truenas.platform == "quantastor" else None
+        direct = self._smart_ssh_attempts(lookup.direct if lookup else candidates, device_type)
+        initial = [lookup.command] if lookup and lookup.command else [attempt[2] for attempt in direct[:1]]
+
+        def host_attempts(by_command: dict[str, SSHCommandResult]):
+            if not lookup:
+                return direct, None
+            paths, error = lookup.resolve(by_command, self._smartctl_ssh_failure)
+            return self._smart_ssh_attempts(paths, device_type), error
+
         last_error: str | None = None
+        map_error: SmartSshFailure | None = None
         with perf_stage(
             "smart.ssh.fetch",
             candidate_count=len(candidates),
             host_count=len(host_candidates),
         ):
             for target_host in host_candidates:
-                paths = candidates
-                if self.system.truenas.platform == "quantastor":
-                    paths = await resolve_smart_maps(candidates, target_host, self._run_ssh_command)
-                    if candidates and not paths:
-                        message = ("Cannot verify a whole multipath device on this node. "
-                                   "An encrypted device must have exactly one multipath slave.")
-                        last_error = SmartSshFailure(message, kind="unsupported_dm", public_message=message)
-                        continue
-                attempts = self._smart_ssh_attempts(paths, device_type)
-                if not attempts:
-                    continue
-
                 def planner(results: list[SSHCommandResult]) -> list[str]:
                     result_by_command = {result.command: result for result in results}
+                    attempts, _ = host_attempts(result_by_command)
                     skipped_candidate: str | None = None
                     for attempt in attempts:
                         candidate, _device_path, json_command, _text_command, _nvme_parsers = attempt
@@ -7972,13 +7965,17 @@ class InventoryService(
 
                 planned_results = await self._run_ssh_planned_commands(
                     planner,
-                    initial_commands=[attempts[0][2]],
+                    initial_commands=initial,
                     host=target_host,
                 )
-                result_by_command = {
-                    result.command: result
-                    for result in planned_results
-                }
+                result_by_command = {result.command: result for result in planned_results}
+                attempts, error = host_attempts(result_by_command)
+                # Backoff and connection refusals can return without invoking the
+                # planner. A standby without active maps must not hide an owner error.
+                if error and error.kind in {"unsupported_dm", "unverified_dm", "invalid_map_reply"}:
+                    map_error = map_error or error
+                elif error:
+                    last_error = last_error or error
                 skipped_candidate: str | None = None
                 for attempt in attempts:
                     candidate, device_path, json_command, text_command, nvme_parsers = attempt
@@ -8041,7 +8038,7 @@ class InventoryService(
                     )
                     skipped_candidate = candidate
 
-        return None, last_error
+        return None, last_error or map_error
 
     def _smartctl_ssh_failure(self, result: SSHCommandResult, device_path: str) -> SmartSshFailure:
         device = _public_device_path(device_path)

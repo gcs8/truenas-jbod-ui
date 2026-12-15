@@ -1313,7 +1313,7 @@ class BootstrapPolicyEvidenceTests(unittest.TestCase):
 
     def run_policy(self, policy, *, both=False, validator="ok", existing=True, active="etc",
                    banner="Sudo version 1.9.10", platform="linux", writes=False, devices=(), installed=None,
-                   preflight=False, symlinks=(), identities=None, aes=None, fragments=None, remove=False,
+                   preflight=False, install=True, symlinks=(), identities=None, aes=None, fragments=None, remove=False,
                    listing="", groups="operators", state=None, prepare=None, binaries=("/usr/sbin/smartctl", "/usr/local/sbin/smartctl")):
         """Execute only the real policy block, with all paths and visudo remapped.
 
@@ -1357,8 +1357,8 @@ class BootstrapPolicyEvidenceTests(unittest.TestCase):
             end = script.index('  permission_target="$sudoers_path"', start)
             block = script[start:end + len('  permission_target="$sudoers_path"')]
             if preflight:
-                check = service._preflight_script(payload)
-                block = check[check.index("  sudoers_dir="):check.index('echo "TNJ_ACCOUNT=')]
+                check = service._preflight_script(payload.model_copy(update={"install_sudo_rules": install}))
+                block = check[check.index("sudoers_dir="):check.index('echo "TNJ_ACCOUNT=')]
                 block += 'echo "TNJ_ACCOUNT=present"; permission_target=\n'
             dev = root / "dev"
             dev.mkdir()

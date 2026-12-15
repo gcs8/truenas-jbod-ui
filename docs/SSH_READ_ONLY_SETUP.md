@@ -827,11 +827,10 @@ query the host.
 
 For older or unknown versions, setup installs **exact per-device rules** for
 supported devices present on that host. **Re-run setup after adding or replacing
-disks**, changing shelves, changing multipath maps or aliases, renumbering
-devices or changing the installed `smartctl` paths. Repeat on each affected HA
-node. Rules follow paths, not disk identities. A reused `dm-N` can retain an
-old grant until setup replaces the policy. The permissions receipt does not
-track individual devices. Never substitute a wildcard: sudo matches arguments
+disks**, changing shelves, renumbering physical devices or changing the
+installed `smartctl` paths. Repeat on each affected HA node. Rules follow
+paths, not disk identities. The permissions receipt does not track individual
+devices. Never substitute a wildcard: sudo matches arguments
 as a single string, including spaces.
 
 Exact mode refuses to install a policy if it finds no supported devices, even
@@ -842,18 +841,19 @@ disks but no SES slots, setup installs and records read-only access and reports
 that identify lights are unavailable. Both modes validate the fragment with
 `visudo -cf` before installation and check the active policy afterwards.
 
-**QuantaStor multipath SMART:** the SSH reader checks the local device and
-sysfs without sudo. An encrypted map needs exactly one slave, itself a whole
-multipath map. The reader uses that map, not the encryption layer. It skips
-unverified stacks, including swap over a loop device. A restricted SSH gateway
-must allow this read-only lookup. No extra sudo grant is needed for it.
+**QuantaStor multipath SMART:** the SSH reader checks sysfs on the target
+node without sudo. If the disk is encrypted, the encryption layer must have
+exactly one slave, a whole multipath map. The reader checks the map WWID
+against the selected disk's SCSI ID or logical unit ID before running SMART
+on a physical `sd` disk. If several paths exist, it selects the first running
+path in name order. A reused mapper number on a partner node is not an
+identity match. A restricted SSH gateway must allow the read-only lookup.
 
-Exact mode grants SMART only for installed executables. Base devices and
-identify slots must fit in 4096 rules. QuantaStor then adds whole multipath
-`dm-N` paths first, followed by validated aliases under `/dev`, `/dev/mapper`,
-`/dev/disk/by-id` and `/dev/disk/by-dmuuid`. Setup reports how many maps and
-aliases it skipped at the limit. Base permissions remain installed, but SMART
-may be incomplete. Where available, upgrade sudo and run setup again.
+Exact mode grants SMART only for installed executables. The 4096-rule limit
+includes identify slots. Multipath maps and aliases consume no additional
+rules: the reader uses the existing physical paths. A change to mapper
+numbers alone does not require setup. If you hit the limit, upgrade sudo
+where available and rerun setup on each affected node.
 
 ## Generic Linux NVMe Notes
 

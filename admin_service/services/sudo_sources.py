@@ -78,8 +78,8 @@ scan_grants() {
         [ -f "$file" ] || continue
         case "${file##*/}" in *.*|*~) continue ;; esac
         managed=0
-        if [ "$file" = "$sudoers_path" ]; then
-            # During install the selected file is about to be replaced.
+        if [ "$file" = "$sudoers_path" ] || { [ -z "$sudoers_dir" ] && [ "${file##*/}" = "truenas-jbod-ui-$svc_user" ]; }; then
+            # Key-only preflight selects no target. During install the selected file is about to be replaced.
             if [ -n "${temp_sudoers_path:-}" ]; then continue; fi
             managed=1
         fi
@@ -104,44 +104,24 @@ scan_grants() {
                     if (arg ~ /#/) return "comment"
                     if (arg ~ /=/ && arg ~ /["\047]/) return "quoted"
                     if (arg ~ /^(--[a-zA-Z0-9][a-zA-Z0-9_-]*|-[a-zA-Z0-9])\\?=[^=\\]+$/) continue
+                    if (arg ~ /\\([^=]|$)/) return "escape"
                     if (arg ~ /=/) return "equals"
                     if (arg ~ /\\/) return "escape"
                 }
                 return ""
             }
-            BEGIN { prefix=user " ALL=(root) NOPASSWD: " }
-            { sub(/\r$/, "") }
-            /^[ \t]*$/ || (/^[ \t]*#([^0-9]|$)/ && !/^[ \t]*#include/) { next }
-            {
-                # Join only for display. Every non-comment continuation makes
-                # the entire file ineligible, even when the joined rule is simple.
-                more=sub(/\\$/, "")
-                if (more && !complex) complex="continuation"
-                if (joining || more) {
-                    if (++pieces>64 || length(joined)+length($0)>16384) overflow=1
-                    if (!overflow) joined=joined $0
-                    joining=more
-                    if (more) next
-                    $0=joined; joined=""; pieces=0
-                    if (overflow) {
-                        overflow=0
-                        if (index($0,user)) mentioned=1
-                        next
-                    }
+            function inspect(line,    reason,relevant) {
+                $0=line
+                if ($0 == "Defaults:" user " !requiretty") { mentioned=1; return }
+                if (managed && index($0,prefix)==1 && substr($0,length(prefix)+1) ~ /^JBODMAP_(LINUX|QUANTASTOR)_CMDS$/) {
+                    mentioned=1; return
                 }
-            }
-            $0 == "Defaults:" user " !requiretty" { mentioned=1; next }
-            managed && index($0,prefix)==1 && substr($0,length(prefix)+1) ~ /^JBODMAP_(LINUX|QUANTASTOR)_CMDS$/ {
-                mentioned=1; next
-            }
-            managed && /^Cmnd_Alias JBODMAP_(LINUX|QUANTASTOR)_CMDS = / {
-                sub(/^Cmnd_Alias [A-Z_]+ = /, "")
-                commands($0); next
-            }
-            {
+                if (managed && sub(/^Cmnd_Alias JBODMAP_(LINUX|QUANTASTOR)_CMDS = /, "")) {
+                    commands($0); return
+                }
                 reason=rejection($0)
                 if (!reason) {
-                    grant=1; mentioned=1; commands(substr($0,length(prefix)+1)); next
+                    grant=1; mentioned=1; commands(substr($0,length(prefix)+1)); return
                 }
                 if (!complex) complex=reason
                 relevant=0
@@ -152,7 +132,32 @@ scan_grants() {
                 }
                 if (relevant && sub(/^[^=]*=[ \t]*/, "")) commands($0)
             }
-            END { if (mentioned) print (grant && !complex ? "single" : "complex_" (complex ? complex : "missing")) ":" summary() }
+            function flush() {
+                if (overflow) mentioned=1
+                else inspect(joined)
+                joined=""; pieces=0; overflow=0; joining=0
+            }
+            BEGIN { prefix=user " ALL=(root) NOPASSWD: " }
+            { sub(/\r$/, "") }
+            /^[ \t]*$/ || (/^[ \t]*#([^0-9]|$)/ && !/^[ \t]*#include/) {
+                if (joining) flush()
+                next
+            }
+            {
+                # Join only for display. Every non-comment continuation makes
+                # the entire file ineligible, even when the joined rule is simple.
+                more=sub(/\\$/, "")
+                if (!more && !joining) { inspect($0); next }
+                if (!complex) complex="continuation"
+                if (++pieces>64 || length(joined)+length($0)>16384) overflow=1
+                if (!overflow) joined=joined $0
+                joining=more
+                if (!more) flush()
+            }
+            END {
+                if (joining) flush()
+                if (mentioned) print (grant && !complex ? "single" : "complex_" (complex ? complex : "missing")) ":" summary()
+            }
         ' "$file") || exit 1
         [ -n "$summary" ] || continue
         action=${summary%%:*}
@@ -259,9 +264,6 @@ def grant_notes(stdout: str) -> str:
             notes.append("\nBackup directory: " + line.split("=", 1)[1])
         if re.fullmatch(r"TNJ_RECOVERED=/(?:usr/local/)?etc/sudoers\.d/\.(?:tnj|jbod-policy|jbod-new)\.[A-Za-z0-9_.-]{1,240}", line):
             notes.append("\nArchived interrupted setup: " + line.split("=", 1)[1])
-        if match := re.fullmatch(r"TNJ_DM_SKIPPED=([0-9]{1,9}):([0-9]{1,9})", line):
-            notes.append(f"\nExact sudo limit (4096): skipped {match[1]} map(s) and {match[2]} alias path(s). "
-                         "SMART may be incomplete. Upgrade sudo and rerun setup.")
         if line == "TNJ_EFFECTIVE=none":
             notes.append("\nEffective sudo commands: none")
         if match := _GRANT.fullmatch(line):

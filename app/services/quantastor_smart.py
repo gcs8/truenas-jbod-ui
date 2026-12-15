@@ -1,19 +1,23 @@
-"""QuantaStor device-mapper paths shared by SSH SMART reads and exact sudo setup."""
+"""Select physical SMART paths on the QuantaStor node running the SSH plan."""
 import re
 import shlex
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 
+from app.models.domain import SlotView
+from app.services.smart_read_failure import SmartSshFailure
 from app.services.ssh_probe import SSHCommandResult
 
-# Common Python / awk ERE, applied before either consumer touches the path.
-DM_PATH = (
-    r"^(dm-[0-9]+|(dm-name-|mapper/|disk/by-dmuuid/(dm-uuid-)?mpath-|"
-    r"disk/by-id/dm-(name-|uuid-mpath-))[a-zA-Z0-9_+.-]+)$"
+
+_DM_PATH = re.compile(
+    r"dm-[0-9]+|(?:dm-name-|mapper/|disk/by-dmuuid/(?:dm-uuid-)?mpath-|"
+    r"disk/by-id/dm-(?:name-|uuid-mpath-))[a-zA-Z0-9_+.-]+"
 )
 _DM_PREFIXES = ("dm-", "mapper/", "disk/by-dmuuid/", "disk/by-id/dm-")
 
-# Call from /dev. Never infer a map from an alias or from a crypt label.
-DM_IDENTITY = r"""
+# No sudo, recursion or arbitrary commands. Shell glob order is deterministic in
+# the C locale. Each input produces one bounded WWID/path pair or a skip marker.
+_RESOLVE = r"""export LC_ALL=C
+cd /dev || exit 1
 dev_root=$(pwd -P) || exit 1
 dm_identity() {
     node=$1
@@ -31,49 +35,99 @@ dm_identity() {
     [ ! -e "/sys/block/$dm/partition" ] || return 1
     IFS= read -r uuid 2>/dev/null < "/sys/block/$dm/dm/uuid"
 }
-"""
 
-# One bounded, unprivileged lookup on the host about to run smartctl. Only
-# descend a single CRYPT -> mpath edge. Never follow arbitrary dm stacks.
-_RESOLVE = "export LC_ALL=C; cd /dev || exit 1\n" + DM_IDENTITY + r"""
 resolve_map() {
     dm_identity "$1" || return 1
     case "$uuid" in
-        mpath-?*) printf 'direct\n'; return ;;
-        CRYPT-?*) ;;
-        *) return 1 ;;
+        CRYPT-?*)
+            set -- /sys/block/"$dm"/slaves/*
+            [ "$#" = 1 ] && [ -L "$1" ] || return 1
+            slave=${1##*/}
+            case "$slave" in dm-[0-9]*) ;; *) return 1 ;; esac
+            case "${slave#dm-}" in *[!0-9]*) return 1 ;; esac
+            [ "$1" -ef "/sys/block/$slave" ] && dm_identity "$slave" || return 1 ;;
     esac
+    case "$uuid" in mpath-?*) wwid=${uuid#mpath-} ;; *) return 1 ;; esac
+    case "$wwid" in *[!a-zA-Z0-9_+.-]*) return 1 ;; esac
+    [ "${#wwid}" -le 255 ] || return 1
     set -- /sys/block/"$dm"/slaves/*
-    [ "$#" = 1 ] && [ -L "$1" ] || return 1
-    slave=${1##*/}
-    case "$slave" in dm-[0-9]*) ;; *) return 1 ;; esac
-    case "${slave#dm-}" in *[!0-9]*) return 1 ;; esac
-    dm_identity "$slave" || return 1
-    case "$uuid" in mpath-?*) printf '%s\n' "$dm" ;; *) return 1 ;; esac
+    [ "$#" -le 256 ] || return 1
+    for entry do
+        node=${entry##*/}
+        case "$node" in sd[a-z]*) ;; *) continue ;; esac
+        case "${node#sd}" in *[!a-z]*) continue ;; esac
+        [ -L "$entry" ] && [ "$entry" -ef "/sys/block/$node" ] || continue
+        [ -b "$node" ] && [ ! -L "$node" ] && [ ! -e "$entry/partition" ] || continue
+        if [ "$#" -gt 1 ] || [ -e "$entry/device/state" ]; then
+            IFS= read -r state 2>/dev/null < "$entry/device/state" && [ "$state" = running ] || continue
+        fi
+        printf '%s %s\n' "$wwid" "$node"
+        return
+    done
+    return 1
 }
 for path do resolve_map "$path" || printf 'skip\n'; done
 """
 
 
-async def resolve_smart_maps(
-    candidates: list[str], host: str | None, run: Callable[..., Awaitable[SSHCommandResult]],
-) -> list[str]:
-    """Retain ordinary candidates in order, never fall back to unverified dm paths."""
-    paths = [candidate.removeprefix("/dev/") for candidate in candidates]
-    maps = dict.fromkeys(path for path in paths if path.startswith(_DM_PREFIXES))
-    if not maps:
-        return candidates
-    probes = [path for path in maps if len(path) <= 280 and re.fullmatch(DM_PATH, path)
-              and not re.search(r"-part[0-9]+$", path)][:16]
-    resolved: dict[str, str] = {}
-    if probes:
-        command = shlex.join(["timeout", "4", "/bin/sh", "-c", _RESOLVE, "smart-maps", *probes])
-        result = await run(command, host=host, timeout_seconds=5)
-        replies = result.stdout.splitlines() if result.ok and len(result.stdout) <= 512 else []
-        if len(replies) == len(probes):
-            for path, reply in zip(probes, replies, strict=True):
-                if reply == "direct":
-                    resolved[path] = path
-                elif re.fullmatch(r"dm-[0-9]{1,10}", reply):
-                    resolved[path] = reply
-    return list(dict.fromkeys(resolved.get(path, path) for path in paths if path not in maps or path in resolved))
+def _lun(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip().removeprefix("scsi-")
+    # Linux scsi_id adds a type 3 designator to an NAA WWN. Do not use
+    # approximate matches, shifted SAS addresses, or the dm label as identity.
+    if re.fullmatch(r"(?:0[xX])?3?(?:[0-9a-fA-F]{16}|[0-9a-fA-F]{32})", text):
+        text = text.lower().removeprefix("0x")
+        return text[1:] if len(text) in (17, 33) else text
+    return text if re.fullmatch(r"[a-zA-Z0-9_+.-]{1,255}", text) else None
+
+
+class SmartMapLookup:
+    """Resolve the same inventory inputs independently on each HA host."""
+
+    def __init__(self, candidates: list[str], slot: SlotView | None):
+        self.paths = [path.removeprefix("/dev/") for path in candidates]
+        self.direct = [path for path in self.paths if not path.startswith(_DM_PREFIXES)]
+        self.probes = list(dict.fromkeys(
+            path for path in self.paths if len(path) <= 280 and _DM_PATH.fullmatch(path)
+            and not re.search(r"-part[0-9]+$", path)
+        ))[:16]
+        raw = slot.raw_status.get("disk_raw") if slot and isinstance(slot.raw_status, dict) else None
+        scsi_id = raw.get("scsiId") if isinstance(raw, dict) else None
+        self.lun = _lun(scsi_id or (slot.logical_unit_id if slot else None))
+        self.command = (shlex.join(["timeout", "4", "/bin/sh", "-c", _RESOLVE, "smart-maps", *self.probes])
+                        if self.probes and self.lun else None)
+
+    def resolve(
+        self, results: dict[str, SSHCommandResult], failure: Callable[[SSHCommandResult, str], SmartSshFailure],
+    ) -> tuple[list[str], SmartSshFailure | None]:
+        def unavailable(kind: str, message: str):
+            return self.direct, SmartSshFailure(message, kind=kind, public_message=message)
+
+        if not self.command:
+            return unavailable("unverified_dm", "Cannot verify a multipath path and logical unit for this disk.")
+        result = results.get(self.command)
+        if result is not None and (not result.ok or result.local_failure is not None):
+            return self.direct, failure(result, "/dev/" + self.probes[0])
+        replies = result.stdout.splitlines() if result and len(result.stdout) <= 4608 else []
+        if len(replies) != len(self.probes) or any(
+            line != "skip" and not re.fullmatch(r"[a-zA-Z0-9_+.-]{1,255} sd[a-z]{1,16}", line) for line in replies
+        ):
+            return unavailable("invalid_map_reply", "The SSH multipath lookup returned an incomplete or invalid response.")
+        if all(line == "skip" for line in replies):
+            return unavailable("unsupported_dm", "No active physical path through a single multipath map on this node.")
+        resolved = {}
+        for path, line in zip(self.probes, replies, strict=True):
+            wwid, _, device = line.partition(" ")
+            if device and _lun(wwid) == self.lun:
+                resolved[path] = device
+        if not resolved:
+            return unavailable("unverified_dm", "The multipath identity on this node does not match the selected disk.")
+        paths = [resolved.get(path, path) for path in self.paths if path in resolved or not path.startswith(_DM_PREFIXES)]
+        return list(dict.fromkeys(paths)), None
+
+
+def smart_map_lookup(candidates: list[str], slot: SlotView | None) -> SmartMapLookup | None:
+    if any(path.removeprefix("/dev/").startswith(_DM_PREFIXES) for path in candidates):
+        return SmartMapLookup(candidates, slot)
+    return None

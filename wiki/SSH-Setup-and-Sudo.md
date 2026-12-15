@@ -236,13 +236,15 @@ devices. **Re-run setup after adding or replacing disks** or changing device
 paths on each affected node. Identify grants use the slot numbers reported by
 `sg_ses -p aes`. If no SES slots are found, setup installs read-only access
 instead. Exact mode grants SMART only for installed `smartctl` binaries. It
-refuses an empty device list or more than 4096 base rules.
+refuses an empty device list or more than 4096 rules.
 
-On QuantaStor, rerun setup on each node after multipath maps or aliases change.
-A `dm-N` path can be reused for a different disk. Exact mode prioritizes base
-rules, then whole multipath maps, then aliases. Setup reports skipped maps and
-aliases at the limit. For encrypted disks, the SSH reader checks sysfs without
-sudo and uses the single underlying multipath map. It skips other stacks.
+On QuantaStor, the SSH reader uses sysfs without sudo to find the physical
+`sd` disk under a multipath map. It checks the map WWID against the disk's
+SCSI ID or logical unit ID, and uses the first running path in name order
+when several exist. An encrypted disk must have exactly one underlying
+multipath map. Setup adds no grants for mapper numbers or aliases, so
+renumbering a map alone does not require new rules. Rerun setup on each node
+after upgrading sudo or changing physical disk paths or `smartctl` locations.
 
 **Remove other sudo grants for this user** accepts single-user identify-light
 commands with options such as `--set=ident` or `--set\=ident`. Setup explains
