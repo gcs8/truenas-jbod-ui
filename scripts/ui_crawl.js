@@ -67,6 +67,8 @@ const FIXTURE_ORIGINS = {
   ui: "https://ui.synthetic.invalid",
   history: "https://history.synthetic.invalid",
   admin: "https://admin.synthetic.invalid",
+  "admin-kubernetes": "https://admin-kubernetes.synthetic.invalid",
+  "admin-unknown": "https://admin-unknown.synthetic.invalid",
   offline: "https://offline.synthetic.invalid",
   // build_current_source_browser_fixture renders static URLs on this host.
   assets: "https://synthetic.invalid",
@@ -245,6 +247,8 @@ function fixtureTargets() {
     { page: "fabric", ready: "fabric", scopeIndex: 0, system: "fixture", label: "fixture/fabric", url: `${FIXTURE_ORIGINS.ui}/sas-fabric` },
     { page: "history", ready: "history", scopeIndex: 0, label: "fixture/history", url: `${FIXTURE_ORIGINS.history}/` },
     { page: "admin", ready: "admin", scopeIndex: 0, label: "fixture/admin", url: `${FIXTURE_ORIGINS.admin}/` },
+    { page: "admin", ready: "admin", scopeIndex: 0, variant: "kubernetes", label: "fixture/admin-kubernetes", url: `${FIXTURE_ORIGINS["admin-kubernetes"]}/` },
+    { page: "admin", ready: "admin", scopeIndex: 0, variant: "unknown", label: "fixture/admin-unknown", url: `${FIXTURE_ORIGINS["admin-unknown"]}/` },
     { page: "offline", ready: "main", scopeIndex: 0, label: "fixture/offline", url: `${FIXTURE_ORIGINS.offline}/` },
   ];
 }

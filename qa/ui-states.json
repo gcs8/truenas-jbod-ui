@@ -433,6 +433,18 @@
       "covers": ["#refresh-state-button", "#admin-origin-link", "[data-admin-view-button=operations]", "[data-existing-system-id]", "#existing-system-select", "#existing-system-reset-button", "[data-runtime-behavior-key]", "#runtime-behavior-discard-button", "[data-admin-view-switch=builder]"]
     },
     {
+      "id": "admin.containers.kubernetes", "page": "admin", "safety": "read", "ci": true,
+      "fixture_only": true, "variant": "kubernetes",
+      "steps": [{"waitText": "#runtime-detail", "contains": "sample-0"}, {"waitText": "#runtime-cards", "contains": "1.2.3"}, {"waitFor": "#runtime-cards .is-down"}],
+      "covers": []
+    },
+    {
+      "id": "admin.containers.unknown", "page": "admin", "safety": "read", "ci": true,
+      "fixture_only": true, "variant": "unknown",
+      "steps": [{"waitText": "#runtime-cards", "contains": "Unknown"}, {"waitFor": "#runtime-cards .is-unknown"}],
+      "covers": []
+    },
+    {
       "id": "admin.system-form", "page": "admin", "safety": "read", "ci": true,
       "appliance_load": true, "selects_system": "[data-existing-system-id]",
       "read_requests": [{"method": "GET", "path": "/api/admin/storage-views/live-enclosures", "max": 8}, {"method": "GET", "path": "/api/admin/storage-views/candidates", "query": ["target_system_id"], "max": 8}, {"method": "GET", "path": "/api/admin/tls/saved-status", "query": ["system_id"], "max": 1}],

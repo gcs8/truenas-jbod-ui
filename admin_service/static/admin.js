@@ -686,13 +686,17 @@
       elements.countdown.textContent = "Stopped";
     }
     if (elements.sessionBanner) {
-      const command = document.createElement("code");
-      command.textContent = ADMIN_START_COMMAND;
-      elements.sessionBanner.replaceChildren(
-        `Admin has stopped (it stops itself after ${describeAutoStopDuration()}). To start it again run `,
-        command,
-        ", then reload this page."
-      );
+      if (state.runtime?.mode === "kubernetes") {
+        elements.sessionBanner.textContent = "Admin stopped. Kubernetes normally restarts it. Reload this page in a moment.";
+      } else {
+        const command = document.createElement("code");
+        command.textContent = ADMIN_START_COMMAND;
+        elements.sessionBanner.replaceChildren(
+          `Admin has stopped (it stops itself after ${describeAutoStopDuration()}). To start it again run `,
+          command,
+          ", then reload this page."
+        );
+      }
       elements.sessionBanner.classList.remove("hidden", "is-warning");
       elements.sessionBanner.classList.add("is-error");
     }
@@ -732,13 +736,17 @@
     if (remainingMs !== null && remainingMs <= 0) {
       // The browser clock alone cannot prove the sidecar stopped (#418): say the
       // deadline passed and keep the page usable until a request actually fails.
-      const command = document.createElement("code");
-      command.textContent = ADMIN_START_COMMAND;
-      elements.sessionBanner.replaceChildren(
-        "The auto-stop time has passed. If saving stops working, run ",
-        command,
-        ", then reload this page."
-      );
+      if (state.runtime?.mode === "kubernetes") {
+        elements.sessionBanner.textContent = "The auto-stop time has passed. Kubernetes normally restarts Admin. If saving stops working, reload in a moment.";
+      } else {
+        const command = document.createElement("code");
+        command.textContent = ADMIN_START_COMMAND;
+        elements.sessionBanner.replaceChildren(
+          "The auto-stop time has passed. If saving stops working, run ",
+          command,
+          ", then reload this page."
+        );
+      }
       elements.sessionBanner.classList.remove("hidden", "is-error");
       elements.sessionBanner.classList.add("is-warning");
       return;
@@ -1001,7 +1009,10 @@
 
   function runtimeStatusClass(container) {
     const lifecycleState = String(container.lifecycle_state || "").toLowerCase();
-    if (lifecycleState === "normal") {
+    if (lifecycleState === "unknown") {
+      return "is-unknown";
+    }
+    if (lifecycleState === "normal" || lifecycleState === "up") {
       return "is-normal";
     }
     if (lifecycleState === "needs_restart") {
@@ -1039,9 +1050,23 @@
       return;
     }
     const runtime = state.runtime || {};
-    elements.runtimeDetail.textContent = runtime.available
-      ? `Container controls are available.${runtime.version_detail ? ` ${runtime.version_detail}` : ""}`
-      : String(runtime.detail || "Container controls are unavailable (Docker socket not mounted).");
+    let detail;
+    if (runtime.mode === "kubernetes") {
+      const pod = runtime.pod || {};
+      const identity = [
+        pod.name && `Pod: ${pod.name}`,
+        pod.namespace && `Namespace: ${pod.namespace}`,
+        pod.node && `Node: ${pod.node}`,
+      ].filter(Boolean).join(" · ");
+      detail = "Managed by Kubernetes. Restart or update services through your deployment.";
+      if (identity) detail += ` ${identity}`;
+    } else if (runtime.available) {
+      detail = `Container controls are available.${runtime.version_detail ? ` ${runtime.version_detail}` : ""}`;
+    } else {
+      detail = "Start, stop and restart are unavailable here. Health checks show which services respond.";
+      if (runtime.mode === "docker" && runtime.detail) detail = `${runtime.detail} ${detail}`;
+    }
+    if (elements.runtimeDetail.textContent !== detail) elements.runtimeDetail.textContent = detail;
     const containers = Array.isArray(runtime.containers) ? runtime.containers : [];
     elements.runtimeCards.replaceChildren(...containers.map((container) => renderRuntimeCardElement(container)));
   }
@@ -1092,20 +1117,29 @@
     status.textContent = `${lifecycleLabel}${container.health ? ` / ${String(container.health)}` : ""}`;
     header.append(headingWrapper, status);
 
-    const nameLine = document.createElement("div");
-    nameLine.className = "runtime-card-copy";
-    const code = document.createElement("code");
-    code.textContent = String(container.name || container.key || "");
-    nameLine.appendChild(code);
-
     const detail = document.createElement("div");
     detail.className = "subtle";
     detail.textContent = String(container.status_text || "No additional runtime detail is available.");
 
     const versionGrid = document.createElement("div");
     versionGrid.className = "runtime-version-grid";
+    if (!state.runtime?.available || state.runtime?.mode === "kubernetes") {
+      const elapsed = Number.isFinite(container.response_ms) ? `${container.response_ms} ms` : "Unavailable";
+      versionGrid.append(
+        createRuntimeVersionRow("Version", formatRuntimeMetaValue(container.running_version)),
+        createRuntimeVersionRow("Response time", elapsed)
+      );
+      card.append(header, detail, versionGrid);
+      return card;
+    }
+
+    const nameLine = document.createElement("div");
+    nameLine.className = "runtime-card-copy";
+    const code = document.createElement("code");
+    code.textContent = String(container.name || container.key || "");
+    nameLine.appendChild(code);
     versionGrid.append(
-      createRuntimeVersionRow("Running", formatRuntimeMetaValue(container.running_version, container.running ? "Unavailable" : "Stopped")),
+      createRuntimeVersionRow("Running", formatRuntimeMetaValue(container.running_version, container.running === false ? "Stopped" : "Unavailable")),
       createRuntimeVersionRow("Latest", formatRuntimeMetaValue(container.latest_version))
     );
 
@@ -6074,6 +6108,7 @@
       return;
     }
     element.textContent = `${lead}, but ${outcome.sentence}`;
+    if (state.runtime?.available === false) return;
     outcome.startKeys.forEach((key) => {
       element.append(" ", createServiceActionButton(key, "start", `Start ${serviceName(key)}`));
     });
@@ -6094,7 +6129,7 @@
     }
     element.textContent = String(detail || "Saved.");
     const restartKeys = maintenanceKeys(payload?.restart_required);
-    if (restartKeys.includes("ui")) {
+    if (restartKeys.includes("ui") && state.runtime?.available !== false) {
       element.append(" ", createServiceActionButton("ui", "restart", "Restart main UI now"));
     }
   }
@@ -6146,6 +6181,7 @@
       .join(" > ");
     const withLogHint = (message) => {
       const text = String(message || "").trim();
+      if (typeof state !== "undefined" && state.runtime?.mode === "kubernetes") return text;
       return /see admin logs\.?$/i.test(text)
         ? `${text.replace(/\.?$/, ".")} Run \`docker compose logs enclosure-admin\` for details.`
         : String(message || "");
