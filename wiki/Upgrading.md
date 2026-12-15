@@ -12,7 +12,8 @@ For [v0.24.6](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOT
   verified the encrypted multipath SMART path with synthetic sysfs fixtures and
   list-only sudo tests. We have not yet tested it on QuantaStor hardware. If you
   restrict SSH commands, allow the read-only sysfs lookup without sudo. See
-  `SmartMapLookup` in `app/services/quantastor_smart.py` for the exact command.
+  `SmartMapLookup` in `app/services/quantastor_smart.py` for the command. Only
+  the trailing mapper paths change from disk to disk.
 - **Linux and QuantaStor:** With sudo older than 1.9.10 or an unrecognized
   version, setup installs exact per-device rules. **Check setup** shows the
   mode. Exact mode grants SMART access only for installed `smartctl` binaries.
@@ -33,8 +34,10 @@ For [v0.24.6](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOT
 - **Docker:** Maintenance that pauses services now refuses to run unless at
   least one of `ADMIN_CONTAINER_UI_NAME`, `ADMIN_CONTAINER_HISTORY_NAME` or
   `ADMIN_CONTAINER_ADMIN_NAME` matches a container in Docker's inventory.
-  Stopped containers count as matches. Only running targets are paused. Check
-  these names if you renamed containers.
+  Stopped containers count as matches. Only running targets are paused. A UI
+  or History name that doesn't match is treated as not running, so that
+  service keeps running during maintenance. Check these names if you renamed
+  containers.
 - **Kubernetes:** A mounted Docker socket no longer enables controls unless you
   set `ADMIN_RUNTIME=docker`. Set `ADMIN_AUTO_STOP_SECONDS=0` to avoid restart
   loops. Admin checks services in the same pod by default. For separate pods,
