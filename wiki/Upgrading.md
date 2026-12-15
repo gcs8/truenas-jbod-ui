@@ -5,13 +5,65 @@ Use this page when a new release is out. The main UI header shows
 
 ## Before you start
 
-Kubernetes and secret-store installs can optionally set `KEY_LIBRARY_EXTERNAL_DIR`
-(Admin's public files) and `KEY_LIBRARY_EXTERNAL_RUNTIME_DIR` (the UI's private
-key directory) on the Admin container, then restart Admin. See the
-[[Admin key setup example|Admin-UI-and-System-Setup#kubernetes-and-secret-stores]].
-Leave both unset for managed keys only. The Compose mounts stay the same.
-Admin now identifies the default SSH key path when it is absent from the
-configuration. Editing another field preserves that default.
+For [v0.24.6](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.6.md):
+
+- **QuantaStor:** After upgrading to v0.24.6, rerun **Set up the user** on each
+  node. Confirm that each node shows SMART counters for encrypted bays. We
+  verified the encrypted multipath SMART path with synthetic sysfs fixtures and
+  list-only sudo tests. We have not yet tested it on QuantaStor hardware. If you
+  restrict SSH commands, allow the read-only sysfs lookup without sudo. See
+  `SmartMapLookup` in `app/services/quantastor_smart.py` for the command. Only
+  the trailing mapper paths change from disk to disk.
+- **Linux and QuantaStor:** With sudo older than 1.9.10 or an unrecognized
+  version, setup installs exact per-device rules. **Check setup** shows the
+  mode. Exact mode grants SMART access only for installed `smartctl` binaries.
+  The 4,096-rule limit still applies. Rerun setup on each affected node after
+  adding or replacing disks, changing physical paths or `smartctl` locations, or
+  upgrading sudo. Mapper renumbering alone needs no new grants. Regex grants for
+  sudo 1.9.10 and newer are unchanged. See
+  [[SSH setup and sudo|SSH-Setup-and-Sudo]].
+- QuantaStor uses the SCSI ID for the LUN when the WWN and SCSI ID conflict.
+  Expect one logged identity change if the old Persistent ID was a placeholder
+  WWN. A placeholder slot LUN no longer blocks valid SMART data on any platform.
+- **SATA/ATA disks on every platform:** If `smartctl` JSON omits
+  `logical_unit_id`, the app now derives a LUN from a valid NAA-5 `wwn` object
+  and compares it with the bay's expected LUN. It rejects mismatched SMART
+  readings and marks the ID unread for malformed or non-NAA-5 `wwn` objects. If
+  SMART data disappears after upgrading, compare the disk's WWN with the bay's
+  LUN and report any mismatch.
+- **Docker:** Maintenance that pauses services now refuses to run unless at
+  least one of `ADMIN_CONTAINER_UI_NAME`, `ADMIN_CONTAINER_HISTORY_NAME` or
+  `ADMIN_CONTAINER_ADMIN_NAME` matches a container in Docker's inventory.
+  Stopped containers count as matches. Only running targets are paused. A UI
+  or History name that doesn't match is treated as not running, so that
+  service keeps running during maintenance. Check these names if you renamed
+  containers.
+- **Kubernetes:** A mounted Docker socket no longer enables controls unless you
+  set `ADMIN_RUNTIME=docker`. Set `ADMIN_AUTO_STOP_SECONDS=0` to avoid restart
+  loops. Admin checks services in the same pod by default. For separate pods,
+  override the `ADMIN_CONTAINER_*_LIVEZ_URL`
+  [[health URLs|Admin-UI-and-System-Setup#runtime-control]].
+- For platform SSH keys, set `KEY_LIBRARY_EXTERNAL_DIR` (public keys in Admin)
+  and `KEY_LIBRARY_EXTERNAL_RUNTIME_DIR` (private keys only in the UI) on Admin
+  and restart it. Keep the directories separate from each other and from managed
+  keys. Use regular public key files. Admin skips symlinks, including those in
+  projected Kubernetes Secret volumes. Leave both settings unset for managed
+  keys only. See the
+  [[Admin key setup example|Admin-UI-and-System-Setup#kubernetes-and-secret-stores]].
+- With the platform key picker enabled, Admin refuses typed platform paths for
+  account setup. Choose **Use an existing key** instead. For SSH from Admin
+  itself, including QuantaStor HA node discovery and ESXi host preparation, use
+  **Password only (no key)**. Switch back to the platform key before saving.
+  Admin keeps an inherited key path on unrelated edits.
+- The UI no longer reports `degraded` for a readable, read-only `known_hosts`
+  file when every enabled SSH system sharing it uses strict checking. Create the
+  file and verify the pins before mounting it read-only. Automatic pinning needs
+  UI write access. **Trust this host key** needs Admin write access to the
+  folder.
+- If the configured `known_hosts` path points to a directory, a dangling symlink
+  or another non-regular file, UI `/healthz` now reports `down` (HTTP 503) with
+  or without strict checking. Check the bind mount and point
+  `ssh.known_hosts_path` or `SSH_KNOWN_HOSTS_PATH` at a regular file.
 
 For [v0.24.5](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.5.md):
 

@@ -31,6 +31,75 @@ Format (see CONTRIBUTING.md, "Changelog And Release Notes"):
   Highlights and Upgrade notes prepended via scripts/render_release_notes.py.
 -->
 
+## v0.24.6 - 2026-12-15
+
+### Highlights
+
+- QuantaStor checks the multipath identity before reading SMART from a physical disk, and a placeholder WWN no longer hides counters when a usable SCSI ID is available. Refs #1860.
+- Admin's **Check setup** suggests which files may grant unsafe sudo commands, and opt-in cleanup now handles options such as `--set=ident`. Refs #1860.
+- On Kubernetes and installations without a working Docker socket, **Containers** checks services directly and shows **Unknown** when it cannot verify health. Refs #1858.
+- Admin lists platform SSH keys without access to their private keys, and the main UI no longer reports degraded health for a readable, read-only `known_hosts` file when every enabled SSH system using it checks host keys strictly. Refs #1859, #1873.
+
+### Upgrade notes
+
+- Record your current image digest and take a verified encrypted FULL backup before updating. Keep your Compose files, overlays and writer fence.
+- **QuantaStor:** After upgrading to v0.24.6, rerun **Set up the user** on each node. Confirm that each node shows SMART counters for encrypted bays. We verified the encrypted multipath SMART path with synthetic sysfs fixtures and list-only sudo tests. We have not yet tested it on QuantaStor hardware. The image upgrade does not replace existing sudo rules. If you restrict SSH commands, allow the read-only sysfs lookup without sudo. See `SmartMapLookup` in `app/services/quantastor_smart.py` for the command. Only the trailing mapper paths change from disk to disk. Refs #1860.
+- **Linux and QuantaStor:** With sudo older than 1.9.10 or an unrecognized version, setup installs exact per-device rules. **Check setup** shows the mode. Exact mode grants SMART access only for installed `smartctl` binaries. The 4,096-rule limit still applies. Rerun setup on each affected node after adding or replacing disks, changing physical paths or `smartctl` locations, or upgrading sudo. Mapper renumbering alone needs no new grants. Regex grants for sudo 1.9.10 and newer are unchanged. Refs #1860.
+- QuantaStor bays with conflicting WWN and SCSI IDs now show the SCSI ID as
+  the LUN. Bays that previously showed a placeholder WWN as the Persistent ID
+  change that ID and log one identity change on upgrade. On every platform,
+  a placeholder slot LUN no longer blocks an otherwise valid SMART reading (#1860).
+- **SATA/ATA disks on every platform:** If `smartctl` JSON omits `logical_unit_id`, the app now derives a LUN from a valid NAA-5 `wwn` object and compares it with the bay's expected LUN. It rejects mismatched SMART readings and marks the ID unread for malformed or non-NAA-5 `wwn` objects. If SMART data disappears after upgrading, compare the disk's WWN with the bay's LUN and report any mismatch. Refs #1860.
+- **Docker:** Maintenance that pauses services now refuses to run unless at least one of `ADMIN_CONTAINER_UI_NAME`, `ADMIN_CONTAINER_HISTORY_NAME` or `ADMIN_CONTAINER_ADMIN_NAME` matches a container in Docker's inventory. Stopped containers count as matches. Only running targets are paused. A UI or History name that doesn't match is treated as not running, so that service keeps running during maintenance. Check these names if you renamed containers. Refs #1858.
+- **Kubernetes:** A mounted Docker socket no longer enables controls unless you set `ADMIN_RUNTIME=docker`. Set `ADMIN_AUTO_STOP_SECONDS=0` to avoid restart loops. Admin checks services in the same pod by default. For separate pods, override the `ADMIN_CONTAINER_*_LIVEZ_URL` settings. Refs #1858.
+- For platform SSH keys, set `KEY_LIBRARY_EXTERNAL_DIR` (public keys in Admin) and `KEY_LIBRARY_EXTERNAL_RUNTIME_DIR` (private keys only in the UI) on Admin and restart it. Keep the directories separate from each other and from managed keys. Use regular public key files. Admin skips symlinks, including those in projected Kubernetes Secret volumes. Leave both settings unset for managed keys only. Refs #1859.
+- With the platform key picker enabled, Admin refuses typed platform paths for account setup. Choose **Use an existing key** instead. For SSH from Admin itself, including QuantaStor HA node discovery and ESXi host preparation, use **Password only (no key)**. Switch back to the platform key before saving. Refs #1859.
+- The UI no longer reports `degraded` for a readable, read-only `known_hosts` file when every enabled SSH system sharing it uses strict checking. Create the file and verify the pins before mounting it read-only. Automatic pinning needs UI write access. **Trust this host key** needs Admin write access to the folder. Refs #1873.
+- If the configured `known_hosts` path points to a directory, a dangling symlink or another non-regular file, UI `/healthz` now reports `down` (HTTP 503) with or without strict checking. Check the bind mount and point `ssh.known_hosts_path` or `SSH_KNOWN_HOSTS_PATH` at a regular file. Refs #1873.
+
+### Added
+
+- Admin added read-only platform SSH keys to **Use an existing key**. With
+  `KEY_LIBRARY_EXTERNAL_DIR` and `KEY_LIBRARY_EXTERNAL_RUNTIME_DIR` set, you
+  can check the fingerprint and set up a host from a public key without typing
+  a path or mounting the private key in Admin (#1859).
+
+### Changed
+
+- Admin now labels an inherited SSH key path as the default and preserves it
+  when you edit other system settings. Refreshing the picker keeps the path
+  and shows a warning if a platform key disappears (#1859).
+
+### Fixed
+
+- Admin now checks service health on Kubernetes and when the Docker socket is
+  unavailable. The Containers panel shows Unknown instead of reporting an outage
+  when it cannot verify a service, and hides controls it cannot use. On Kubernetes,
+  a mounted Docker socket no longer enables controls unless you set
+  `ADMIN_RUNTIME=docker`. On Docker, maintenance that pauses services now
+  refuses to run if none of the configured container names match (#1858).
+- Changed QuantaStor SMART reads to verify the multipath disk identity and
+  read a physical disk instead of an encrypted device or mapper alias. Exact
+  sudo rules now cover only installed `smartctl` binaries. Rerun
+  **Set up the user** on each node after upgrading sudo or changing physical
+  paths. Setup also recognized options such as `--set=ident` during sudo
+  cleanup, explained why it kept other files, and showed results once with
+  possible source files for unsafe commands (#1860).
+- Kept QuantaStor SMART counters visible when a disk reported a placeholder WWN
+  but had a usable SCSI ID, including when SSH was disabled. Bays that showed a
+  placeholder WWN now show the SCSI ID or no LUN if neither ID is usable. When
+  both IDs identify the same disk, the displayed WWN and saved history stay
+  unchanged (#1860).
+- Stopped the UI from warning or reporting degraded health for a readable,
+  read-only `known_hosts` file when every enabled SSH system using it checks
+  host keys strictly. The automatic pinning warning now points to **Trust this
+  host key** in Admin. The UI reports `down` if the configured path points to
+  a directory instead of a file (#1873).
+
+### Docs
+
+- Prepared the v0.24.6 version metadata, release notes, and collected changelog (#1877).
+
 ## v0.24.5 - 2026-12-15
 
 ### Highlights
