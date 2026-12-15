@@ -341,6 +341,22 @@ ADMIN_BOOTSTRAP = {
 }
 
 
+def admin_health_fixture(mode: str) -> dict:
+    runtime = {"available": False, "mode": mode, "containers": []}
+    if mode == "kubernetes":
+        runtime["pod"] = {"name": "sample-0", "namespace": "sample", "node": "node.example.test"}
+    for key, label in (("ui", "Main UI"), ("history", "History"), ("admin", "Admin")):
+        status = "unknown" if mode == "unknown" else ("down" if key == "history" else "up")
+        runtime["containers"].append({
+            "key": key, "label": label, "lifecycle_state": status, "lifecycle_label": status.title(),
+            "status_text": {"unknown": "Health check timed out.", "up": "Health check passed.",
+                            "down": "Health check failed (HTTP 503)."}[status],
+            "running_version": "1.2.3" if status == "up" else None,
+            "response_ms": None if status == "unknown" else 2,
+        })
+    return {**ADMIN_BOOTSTRAP, "runtime": runtime}
+
+
 # Codex #1108: a QuantaStor HA system whose saved storage view binds an HA
 # node (binding.target_system_id). Loading it sends the candidate read with
 # target_system_id. Synthetic names only.
@@ -464,6 +480,8 @@ async def build() -> dict:
         "ui:/api/mappings/export": {"schema_version": 1, "mappings": []},
         "history:/healthz": {"status": "ok"},
         "admin:/api/admin/state": ADMIN_BOOTSTRAP,
+        "admin-kubernetes:/api/admin/state": admin_health_fixture("kubernetes"),
+        "admin-unknown:/api/admin/state": admin_health_fixture("unknown"),
         "admin-quantastor-ha:/api/admin/state": ADMIN_BOOTSTRAP_QUANTASTOR_HA,
         "admin:/api/admin/backups": {"available": True, "classes": {}, "targets": [], "artifacts": []},
         "admin:/api/admin/backups/policy": {"policies": {}, "targets": []},
@@ -532,6 +550,8 @@ async def build() -> dict:
             "ui-ssh:/": render_main(bundle, ssh=True),
             "history:/": render_history(),
             "admin:/": render_admin(),
+            "admin-kubernetes:/": render_admin(api["admin-kubernetes:/api/admin/state"]),
+            "admin-unknown:/": render_admin(api["admin-unknown:/api/admin/state"]),
             "admin-quantastor-ha:/": render_admin(ADMIN_BOOTSTRAP_QUANTASTOR_HA),
             "offline:/": await build_public_demo_html(settings=settings),
         },
