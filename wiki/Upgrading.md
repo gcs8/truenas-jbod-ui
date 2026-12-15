@@ -5,23 +5,37 @@ Use this page when a new release is out. The main UI header shows
 
 ## Before you start
 
-Allow `POST /api/admin/ssh-keys/trust-host` on any Admin route allowlist.
-One-time setup no longer uses runtime trust-on-first-use. Run **Check setup**
-for each host and port and independently verify any new fingerprint before
-trusting or replacing a key. Do not replace an unexplained changed key.
+For [v0.24.5](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.5.md),
+allow `POST /api/admin/ssh-keys/trust-host` if anything in front of Admin
+allows only listed routes. Account setup no longer trusts a new SSH host key on
+first use: run **Check setup** for each host, port, extra host and HA node,
+verify any new fingerprint through a trusted channel, then choose **Trust this
+host key**. A changed key blocks setup until you verify it and choose **Replace
+the saved host key**; do not replace an unexplained change. On Linux and
+QuantaStor, **Check setup** lists other direct sudo grants for the service
+account, and the opt-in **Remove other sudo grants for this user** moves
+dedicated single-user files to a root-only directory under
+`/var/lib/truenas-jbod-ui/sudo-removed/` on the host. Review mixed files, deny
+rules and `/etc/sudoers` separately, and check `sudo -l -U <user>` for group
+and alias grants behind the summary. Admin refuses service accounts in the
+`sudo`, `wheel` or `admin` group or with `ALL` grants. TrueNAS setup accepts
+known older passwordless entries and names other commands to check in the user
+editor. The main UI now allows four new SSH connections per host in two
+minutes (`APP_SSH_CONNECT_LIMIT_PER_120S`) and two TCP SYN retries on Linux
+(`APP_SSH_SYN_RETRIES`); check the source address before tuning an IPS
+**ET SCAN Potential SSH Scan** alert. History reports `degraded` while a FULL
+backup holds its storage and fails readiness after
+`HISTORY_READINESS_BUSY_GRACE_SECONDS` (default 900).
 
 For [v0.24.4](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.4.md),
 allow `POST /api/admin/system-setup/preflight` if anything in front of Admin
 allows only listed routes. On Linux and QuantaStor hosts with sudo older than
 1.9.10, or a version setup cannot recognize (**Check setup** shows the mode),
 run account setup again after adding or replacing disks or changing device
-paths, on each affected node. After moving from a hand-made sudo setup, use
-**Check setup** to review other direct grants, then **Remove other sudo grants
-for this user** to remove dedicated fragments during setup. Review remaining
-mixed files and `/etc/sudoers` separately. Check `sudo -l -U <user>` for
-the full group and alias grants behind the summary. Admin reports a
-root-only backup directory for recovery. TrueNAS setup accepts known older
-passwordless entries and names foreign commands to check in the user editor.
+paths, on each affected node. After moving from a hand-made sudo setup, check
+`sudo -l -U <service user>` and remove leftover hand-made grants from the sudo
+include directory and `/etc/sudoers`; keep `truenas-jbod-ui-<service user>`,
+which setup manages.
 
 For [v0.24.3](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/archive/RELEASE_NOTES_0.24.3.md),
 review the TrueNAS SCALE account-setup requirements before upgrading a v0.24.2
