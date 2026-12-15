@@ -20,12 +20,15 @@ For [v0.24.5](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOT
   `/var/lib/truenas-jbod-ui/sudo-removed/` on the host. Review mixed files,
   deny rules and `/etc/sudoers` separately, and check
   `sudo -l -U <service user>` for group and alias grants behind the summary.
-- Setup refuses accounts that are not dedicated service accounts: on Linux and
-  QuantaStor, UID 0, members of `sudo`, `wheel` or `admin`, or accounts with
-  `ALL` grants; on TrueNAS CORE, built-in or `wheel` accounts and accounts with
-  password-required or unrestricted sudo. On TrueNAS, setup replaces known older passwordless commands when
-  it installs sudo rules and refuses an account with other passwordless
-  commands, naming them so you can clear them in the user editor.
+- **Check setup** and setup refuse accounts that are not dedicated service
+  accounts: on Linux and QuantaStor, UID 0, members of `sudo`, `wheel` or
+  `admin`, or accounts with `ALL` grants; on TrueNAS CORE, built-in, non-local
+  or `wheel` accounts, accounts whose primary group has sudo enabled, and
+  accounts with password-required or unrestricted sudo. On TrueNAS, setup
+  replaces known older passwordless commands when it installs sudo rules;
+  **Check setup** and setup refuse any other passwordless commands (including
+  older ones when sudo rules are not installed), naming them so you can clear
+  them in the user editor.
 - The main UI allows four new SSH connection attempts per host in any rolling
   two minutes (`APP_SSH_CONNECT_LIMIT_PER_120S`, 3 to 120) and, on Linux, two
   TCP SYN retries with a 2.5-second connect wait (`APP_SSH_SYN_RETRIES`, 1 or
