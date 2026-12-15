@@ -1,26 +1,26 @@
 {
   "images": {
     "public-demo-history.png": {
-      "bytes": 982500,
+      "bytes": 982680,
       "dimensions": [
         1920,
         3779
       ],
       "pixel_review": "PASS",
-      "sha256": "cd1255d351b6a9347f1bf7cee32e12a3a7bb0b731070a3aa54c973dafcccdd0d"
+      "sha256": "c0f52cb2337a6a3d9b10ab322e46cfab8a9719d00507678fb40c9e0b84b9fc36"
     },
     "public-demo-overview.png": {
-      "bytes": 1135067,
+      "bytes": 1135205,
       "dimensions": [
         1920,
         3945
       ],
       "pixel_review": "PASS",
-      "sha256": "5cefe9f8f2fc7ca258644338e88f9e991fd077b872c206159069d853c5418336"
+      "sha256": "9fa58309ac7aa0ba79b7f08e572528bc637a42a08f665592092788e13ecd0879"
     }
   },
   "provenance": "synthetic-public-demo",
   "schema_version": 1,
-  "source_artifact_sha256": "44790b959a7a770cc04552ee7b5589a6855320a18798f7d16dc856dd49637b77",
-  "source_revision": "9e052d87c55f06511c39b69d380bdba86d850010"
+  "source_artifact_sha256": "76c7ec1c9b95459d58cb0a276fa6009d10284244d12be232e250a107a297fd48",
+  "source_revision": "ea8ce58331c86bd1325c905732b2e871cc45864f"
 }
