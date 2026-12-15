@@ -16,7 +16,7 @@ are historical records, not active scope.
 
 ## Next lane
 
-Development continues on `main` after the `v0.24.4` tag. The next cycle should
+Development continues on `main` after the `v0.24.5` tag. The next cycle should
 stay practical and incremental:
 
 - keep richer platform-native Storage Fabric enrichment in small validated

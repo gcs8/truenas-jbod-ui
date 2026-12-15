@@ -5,27 +5,37 @@ Use this page when a new release is out. The main UI header shows
 
 ## Before you start
 
-For [v0.24.5](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.5.md),
-allow `POST /api/admin/ssh-keys/trust-host` if anything in front of Admin
-allows only listed routes. Account setup no longer trusts a new SSH host key on
-first use: run **Check setup** for each host, port, extra host and HA node,
-verify any new fingerprint through a trusted channel, then choose **Trust this
-host key**. A changed key blocks setup until you verify it and choose **Replace
-the saved host key**; do not replace an unexplained change. On Linux and
-QuantaStor, **Check setup** lists other direct sudo grants for the service
-account, and the opt-in **Remove other sudo grants for this user** moves
-dedicated single-user files to a root-only directory under
-`/var/lib/truenas-jbod-ui/sudo-removed/` on the host. Review mixed files, deny
-rules and `/etc/sudoers` separately, and check `sudo -l -U <user>` for group
-and alias grants behind the summary. Admin refuses service accounts in the
-`sudo`, `wheel` or `admin` group or with `ALL` grants. TrueNAS setup accepts
-known older passwordless entries and names other commands to check in the user
-editor. The main UI now allows four new SSH connections per host in two
-minutes (`APP_SSH_CONNECT_LIMIT_PER_120S`) and two TCP SYN retries on Linux
-(`APP_SSH_SYN_RETRIES`); check the source address before tuning an IPS
-**ET SCAN Potential SSH Scan** alert. History reports `degraded` while a FULL
-backup holds its storage and fails readiness after
-`HISTORY_READINESS_BUSY_GRACE_SECONDS` (default 900).
+For [v0.24.5](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.5.md):
+
+- Allow `POST /api/admin/ssh-keys/trust-host` if anything in front of Admin
+  allows only listed routes.
+- Account setup no longer trusts a new SSH host key on first use. Run
+  **Check setup** for each host, port, extra host and HA node. Verify any new
+  fingerprint through a trusted channel, then choose **Trust this host key**.
+  A changed key blocks setup until you verify it and choose **Replace the saved
+  host key**. Do not replace an unexplained change.
+- On Linux and QuantaStor, **Check setup** lists other direct sudo grants for
+  the service account. The opt-in **Remove other sudo grants for this user**
+  moves dedicated single-user files to a root-only directory under
+  `/var/lib/truenas-jbod-ui/sudo-removed/` on the host. Review mixed files,
+  deny rules and `/etc/sudoers` separately, and check
+  `sudo -l -U <service user>` for group and alias grants behind the summary.
+- Setup refuses accounts that are not dedicated service accounts: on Linux and
+  QuantaStor, UID 0, members of `sudo`, `wheel` or `admin`, or accounts with
+  `ALL` grants; on TrueNAS CORE, built-in, `wheel` or password-required sudo
+  accounts. On TrueNAS, setup replaces known older passwordless commands and
+  refuses an account with other passwordless commands, naming them so you can
+  clear them in the user editor.
+- The main UI allows four new SSH connection attempts per host in any rolling
+  two minutes (`APP_SSH_CONNECT_LIMIT_PER_120S`, 3 to 120) and, on Linux, two
+  TCP SYN retries with a 2.5-second connect wait (`APP_SSH_SYN_RETRIES`, 1 or
+  2). Check the source address before tuning an IPS
+  **ET SCAN Potential SSH Scan** alert.
+- History reports `degraded` while a FULL backup holds its storage and fails
+  readiness after `HISTORY_READINESS_BUSY_GRACE_SECONDS` (default 900). An
+  older Compose file does not forward that setting; add it under
+  `enclosure-history` `environment:` if you keep yours and need a different
+  value.
 
 For [v0.24.4](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.4.md),
 allow `POST /api/admin/system-setup/preflight` if anything in front of Admin
