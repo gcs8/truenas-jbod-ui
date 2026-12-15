@@ -535,6 +535,35 @@ test("a purge that finds admin stopped leaves Purge disabled", async () => {
   assert.equal(purgeButton.disabled, true);
 });
 
+test("runtime refresh replaces Docker controls with read-only health, then unknown without stale identity", () => {
+  const runtimeCards = new FakeElement();
+  const runtimeDetail = new FakeElement();
+  const state = { runtimeActionPromises: new Map() };
+  const { renderRuntimeCards } = loadFunctions([
+    "renderRuntimeCards", "createRuntimeActionButton", "createRuntimeVersionRow", "renderRuntimeCardElement",
+    "runtimeStatusClass", "runtimeVersionNoteClass", "formatRuntimeMetaValue",
+  ], { state, elements: { runtimeCards, runtimeDetail }, document: {
+    createElement: (tagName) => new FakeElement({ tagName, dataset: {} }),
+  } });
+  const text = (node) => [node.textContent, ...node.children.map(text)].join(" ");
+  const ui = { key: "ui", label: "Main UI", can_start: true };
+  state.runtime = { available: true, mode: "docker", containers: [{ ...ui, lifecycle_label: "Down", running: false }] };
+  renderRuntimeCards();
+  assert.match(text(runtimeCards), /Down.*Stopped.*Start/);
+  state.runtime = { available: false, mode: "kubernetes", pod: { name: "sample-0" },
+    containers: [{ ...ui, lifecycle_label: "Up", running_version: "1.2.3", response_ms: 0 }] };
+  renderRuntimeCards();
+  assert.match(runtimeDetail.textContent, /Kubernetes.*sample-0/);
+  assert.doesNotMatch(runtimeDetail.textContent, /Docker|Namespace|Node/);
+  assert.match(text(runtimeCards), /Up.*1\.2\.3.*0 ms/);
+  assert.doesNotMatch(text(runtimeCards), /Start|Stop|Restart|Update/);
+  state.runtime = { available: false, mode: "unknown", containers: [{ ...ui, lifecycle_label: "Unknown" }] };
+  renderRuntimeCards();
+  assert.match(text(runtimeCards), /Unknown/);
+  assert.doesNotMatch(text(runtimeCards), /Down|Stopped|Start/);
+  assert.doesNotMatch(runtimeDetail.textContent, /sample-0|Kubernetes/);
+});
+
 // #823: a reply that lands after the stop renders new cards and result
 // buttons; none of them may come back clickable.
 test("a timing save that resolves after admin stopped renders its cards and restart offer locked", async () => {

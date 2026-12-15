@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 import socket
 import threading
 from collections.abc import Iterable, Iterator
@@ -13,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from admin_service.config import AdminSettings
+from admin_service.services.runtime_health import health_payload
 from app.request_context import request_id_headers
 
 
@@ -93,24 +95,31 @@ class DockerRuntimeService:
         }
 
     @property
+    def mode(self) -> str:
+        if os.getenv("ADMIN_RUNTIME", "").strip().lower() == "kubernetes":
+            return "kubernetes"
+        try:
+            if Path(self.socket_path).exists():
+                return "docker"
+        except OSError:
+            pass
+        return "kubernetes" if os.getenv("KUBERNETES_SERVICE_HOST") else "unknown"
+
+    @property
     def available(self) -> bool:
-        return Path(self.socket_path).exists()
+        return self.mode == "docker"
 
     def status_payload(self) -> dict[str, Any]:
-        if not self.available:
-            return {
-                "available": False,
-                "detail": f"Docker socket {self.socket_path} is not mounted into the admin container.",
-                "containers": [self._missing_status_payload(key) for key in self.managed_containers],
-            }
+        mode = self.mode
+        if mode != "docker":
+            return health_payload(self.settings, self.managed_containers, mode)
         try:
             containers = self._request_json("GET", "/containers/json?all=1")
-        except DockerRuntimeError as exc:
-            return {
-                "available": False,
-                "detail": str(exc),
-                "containers": [self._missing_status_payload(key) for key in self.managed_containers],
-            }
+            if not isinstance(containers, list) or any(not isinstance(item, dict) for item in containers):
+                raise DockerRuntimeError("Invalid container list.")
+        except DockerRuntimeError:
+            fallback = "kubernetes" if os.getenv("KUBERNETES_SERVICE_HOST") else "unknown"
+            return health_payload(self.settings, self.managed_containers, fallback)
 
         by_name: dict[str, dict[str, Any]] = {}
         for container in containers:
@@ -125,6 +134,7 @@ class DockerRuntimeService:
         version_state, version_detail = self._summarize_version_alignment(container_payloads)
         return {
             "available": True,
+            "mode": "docker",
             "detail": None,
             "version_state": version_state,
             "version_detail": version_detail,
@@ -132,6 +142,7 @@ class DockerRuntimeService:
         }
 
     def running_container_keys(self, keys: list[str] | tuple[str, ...] | None = None) -> list[str]:
+        self._require_control()
         requested = set(keys or self.managed_containers.keys())
         payload = self.status_payload()
         if not payload.get("available"):
@@ -186,11 +197,18 @@ class DockerRuntimeService:
             raise DockerRuntimeError(f"Unknown managed container key '{key}'.")
         return urllib.parse.quote(str(meta["name"]), safe="")
 
+    def _require_control(self) -> None:
+        mode = self.mode
+        if mode == "kubernetes":
+            raise DockerRuntimeError("Kubernetes manages these services. Use your deployment to control them.")
+        if mode != "docker":
+            raise DockerRuntimeError("Container controls are unavailable because the runtime socket is not mounted.")
+
     def _request_json(self, method: str, path: str, body: bytes | None = None) -> Any:
         response_body = self._request(method, path, body=body)
         try:
             return json.loads(response_body.decode("utf-8"))
-        except json.JSONDecodeError as exc:
+        except (ValueError, RecursionError) as exc:
             raise DockerRuntimeError("Docker runtime returned invalid JSON.") from exc
 
     def _request(
@@ -201,10 +219,7 @@ class DockerRuntimeService:
         *,
         timeout: int | None = None,
     ) -> bytes:
-        if not self.available:
-            raise DockerRuntimeError(
-                f"Docker socket {self.socket_path} is not mounted into the admin container."
-            )
+        self._require_control()
         effective_timeout = (
             int(timeout) if timeout is not None else int(self.settings.container_control_timeout_seconds)
         )

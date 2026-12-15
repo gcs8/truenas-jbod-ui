@@ -8,7 +8,7 @@ Use it when you want:
 - guided system setup
 - SSH key reuse or generation
 - TLS certificate inspection and trust import
-- runtime restart control
+- service health and, with the Docker socket, restart controls
 - config/history restore bundles or frozen debug bundles
 - one-click demo builder data for enclosure or storage-view testing
 - reusable custom profile authoring through the dedicated builder workspace
@@ -321,22 +321,40 @@ material for later runtime use.
 
 ### Runtime control
 
-Use runtime control when you need to:
+Open **Containers** to check Main UI, History and Admin. With a working Docker
+socket, the cards show container state, restart needs, running versions and the
+latest stable release. You can start, stop or restart the main UI and History
+and pause them for maintenance.
 
-- restart the main UI
-- restart the history sidecar
-- coordinate backup or restore work with a cleaner maintenance window
-- confirm whether UI, history, and admin are all running the same app version
+Without the socket, Admin checks each service directly. **Up** means `/livez`
+answered HTTP 200 with `status: ok`. **Down** means the check returned a server
+error (HTTP 5xx). **Unknown** means Admin could not verify health, for example
+a timeout, a redirect or an invalid reply. It does not mean the container
+stopped. Cards show the reported version and response time when available.
+There are no service controls in this mode.
 
-The pills on the page can show whether each service is:
+On Kubernetes (including k3s), `KUBERNETES_SERVICE_HOST` selects same-pod
+checks when the socket is unavailable. Set `ADMIN_RUNTIME=kubernetes` on Admin
+to force this mode even if the socket is mounted. Restart or update through
+your deployment (GitOps or kubectl). No Kubernetes API access or service
+account token is needed. Admin displays `POD_NAME`, `POD_NAMESPACE` and
+`NODE_NAME` only if supplied, for example via the downward API fields
+`metadata.name`, `metadata.namespace` and `spec.nodeName`. It cannot see
+container restart counts.
 
-- normal
-- needs restart
-- down
+Override these URLs in Admin's environment if the services run elsewhere.
+Compose uses its internal service names, not the host's published ports.
 
-Each runtime card also shows the live running app version it probed from that
-container plus the latest tagged stable release, so you can spot a stale or
-partially updated sidecar without jumping across three separate pages.
+| Variable | Kubernetes | Compose without a socket |
+| --- | --- | --- |
+| `ADMIN_CONTAINER_UI_LIVEZ_URL` | `http://127.0.0.1:8000/livez` | `http://enclosure-ui:8000/livez` |
+| `ADMIN_CONTAINER_HISTORY_LIVEZ_URL` | `http://127.0.0.1:8001/livez` | `http://enclosure-history:8001/livez` |
+| `ADMIN_CONTAINER_ADMIN_LIVEZ_URL` | `http://127.0.0.1:8002/livez` | `http://127.0.0.1:8002/livez` |
+
+Use direct HTTP or HTTPS URLs without credentials. Read-only checks send a
+GET, never follow redirects and accept at most 16 KiB. They run together on
+refresh. `ADMIN_CONTAINER_VERSION_PROBE_TIMEOUT_SECONDS` defaults to 1.5
+seconds, limited to 0.1 through 5 seconds for these checks.
 
 ### Runtime behavior
 

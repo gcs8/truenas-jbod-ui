@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import json
+import os
 import unittest
 from types import SimpleNamespace
 from typing import Any
@@ -14,6 +16,8 @@ from pydantic import SecretStr
 from tests.admin_test_env import ADMIN_TEST_PUBLIC_ORIGIN
 from admin_service.config import AdminSettings
 from admin_service.main import create_app
+from admin_service.route_support import annotate_runtime_versions, project_runtime_observation
+from admin_service.services.runtime_control import DockerRuntimeError, DockerRuntimeService
 
 
 async def invoke_asgi(
@@ -71,6 +75,69 @@ async def invoke_asgi(
 def basic_header(username: str, password: str) -> str:
     token = base64.b64encode(f"{username}:{password}".encode()).decode("ascii")
     return f"Basic {token}"
+
+
+class RuntimeHealthTests(unittest.TestCase):
+    def _runtime(self, **settings):
+        return DockerRuntimeService(AdminSettings(docker_socket_path="/nonexistent.sock", **settings))
+
+    def test_missing_or_unreachable_socket_does_not_mean_stopped(self) -> None:
+        with patch.dict(os.environ, {}, clear=True), patch("socket.create_connection", side_effect=TimeoutError):
+            service = self._runtime()
+            for mounted in (False, True):
+                with self.subTest(mounted=mounted), patch("pathlib.Path.exists", return_value=mounted), patch.object(
+                    service, "_request_json", side_effect=DockerRuntimeError("private path")
+                ):
+                    payload = annotate_runtime_versions(service.status_payload(), {})
+                    self.assertFalse(payload["available"])
+                    self.assertEqual([c["lifecycle_label"] for c in payload["containers"]], ["Unknown"] * 3)
+                    self.assertNotIn("stopped", json.dumps(payload).lower())
+                    self.assertNotIn("private path", json.dumps(payload))
+
+    def test_kubernetes_defaults_overrides_and_control_boundary(self) -> None:
+        env = {"KUBERNETES_SERVICE_HOST": "cluster.example.test", "POD_NAME": "sample-0", "NODE_NAME": " "}
+        with patch.dict(os.environ, env, clear=True), patch("socket.create_connection", side_effect=TimeoutError) as dial:
+            service = self._runtime()
+            payload = project_runtime_observation(annotate_runtime_versions(service.status_payload(), {}))
+            self.assertEqual(payload["mode"], "kubernetes")
+            self.assertEqual(payload["pod"], {"name": "sample-0"})
+            self.assertCountEqual([c.args[0] for c in dial.call_args_list], [("127.0.0.1", p) for p in (8000, 8001, 8002)])
+            with patch("pathlib.Path.exists", return_value=True):
+                self.assertTrue(service.available)
+                os.environ["ADMIN_RUNTIME"] = "kubernetes"
+                del os.environ["KUBERNETES_SERVICE_HOST"]
+                service = self._runtime(container_history_livez_url="http://history.example.test:9001/livez")
+                self.assertFalse(service.available)
+                with self.assertRaises(DockerRuntimeError):
+                    service.restart_container("ui")
+                service.status_payload()
+                self.assertIn(("history.example.test", 9001), [c.args[0] for c in dial.call_args_list])
+
+    def test_socketless_probes_are_bounded_gets_and_do_not_follow_redirects(self) -> None:
+        valid = b'{"status":"ok","version":"1.2.3"}'
+        for status, body, expected in (
+            (200, valid, "Up"), (503, b"", "Down"), (302, b"", "Unknown"),
+            (200, b"not JSON", "Unknown"), (200, valid + b" " * 65536, "Unknown"),
+        ):
+            response = io.BytesIO(f"HTTP/1.1 {status} Test\r\nLocation: http://other.example.test/\r\n\r\n".encode() + body)
+            sock = MagicMock()
+            sock.makefile.return_value = response
+            response.read = MagicMock(wraps=response.read)
+            with self.subTest(status=status, length=len(body)), patch.dict(os.environ, {}, clear=True), patch(
+                "socket.create_connection", return_value=sock
+            ) as dial:
+                service = self._runtime()
+                service.managed_containers = {"ui": service.managed_containers["ui"]}
+                runtime = project_runtime_observation(annotate_runtime_versions(service.status_payload(), {}))
+                card, = runtime["containers"]
+                self.assertEqual(card["lifecycle_label"], expected)
+                self.assertEqual(card["running_version"], "1.2.3" if expected == "Up" else None)
+                self.assertGreaterEqual(card["response_ms"], 0)
+                self.assertFalse(card["can_restart"])
+                self.assertEqual([c.args[0] for c in dial.call_args_list], [("enclosure-ui", 8000)])
+                self.assertTrue(sock.sendall.call_args.args[0].startswith(b"GET /livez HTTP/"))
+                if status == 200:
+                    self.assertLessEqual(sum(c.args[0] for c in response.read.call_args_list), 16385)
 
 
 class AdminRuntimeRouteTests(unittest.TestCase):

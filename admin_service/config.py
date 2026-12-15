@@ -76,7 +76,8 @@ def _field_is_text(field_name: str) -> bool:
 
 @lru_cache
 def get_admin_settings() -> AdminSettings:
-    payload = AdminSettings().model_dump()
+    # Preserve model_fields_set: only explicit probe URLs override pod defaults.
+    payload: dict[str, object] = {}
     for env_name, field_name in ENV_OVERRIDES.items():
         raw_value = (
             load_secret_environment_value(env_name)

@@ -180,6 +180,7 @@ def build_offline_recovery_state(
     *,
     expires_at: datetime | None,
     now: datetime | None,
+    kubernetes: bool = False,
 ) -> dict[str, Any]:
     """What the operator should do once the sidecar's auto-stop time has passed.
 
@@ -193,7 +194,9 @@ def build_offline_recovery_state(
         "expired": True,
         "summary": "Admin's auto-stop time has passed.",
         "next_step": (
-            "It stops on its own and does not come back by itself. If this page "
+            "Check your Kubernetes deployment and reload this page."
+            if kubernetes
+            else "It stops on its own and does not come back by itself. If this page "
             "stops responding, run `docker compose up -d enclosure-admin` "
             "on the Docker host and reload it. This page cannot keep it running."
         ),
@@ -672,6 +675,7 @@ async def build_admin_state_payload(request: Request) -> dict[str, Any]:
             "auto_stop_seconds": admin_settings.auto_stop_seconds,
             "public_origin": resolve_public_origin(admin_settings, request),
             "offline_recovery": build_offline_recovery_state(
+                kubernetes=runtime_payload.get("mode") == "kubernetes",
                 expires_at=expires_at,
                 now=datetime.now(timezone.utc),
             ),
@@ -772,10 +776,20 @@ def project_runtime_observation(runtime_payload: dict[str, Any] | None) -> dict[
             if raw_container.get("version_probe_error")
             else raw_container.get("version_sync_summary")
         )
+        if "response_ms" in raw_container:
+            container["response_ms"] = raw_container["response_ms"]
         containers.append(container)
+    mode = payload.get("mode")
+    metadata = {}
+    if mode in ("docker", "kubernetes", "unknown"):
+        metadata["mode"] = mode
+    if mode == "kubernetes":
+        pod = payload.get("pod") or {}
+        metadata["pod"] = {key: pod[key] for key in ("name", "namespace", "node") if pod.get(key)}
     return {
+        **metadata,
         "available": available,
-        "detail": None if available else "Docker runtime control is unavailable.",
+        "detail": None if available or mode else "Docker runtime control is unavailable.",
         "version_state": payload.get("version_state"),
         "version_detail": payload.get("version_detail"),
         "containers": containers,
@@ -787,6 +801,9 @@ def annotate_runtime_versions(
     release_status: dict[str, Any] | None,
 ) -> dict[str, Any]:
     payload = dict(runtime_payload or {})
+    # A health observation is not a container lifecycle or release comparison.
+    if payload.get("mode") in ("kubernetes", "unknown"):
+        return payload
     containers = [dict(item) for item in payload.get("containers", [])]
     release_payload = dict(release_status or {})
     latest_tag = str(release_payload.get("latest_tag") or "").strip() or None
