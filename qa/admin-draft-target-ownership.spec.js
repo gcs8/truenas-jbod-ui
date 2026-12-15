@@ -1192,7 +1192,7 @@ test("preflight blocks setup for the checked host until a successful recheck", a
     codes.push(code);
     await check.click();
     await expect(result).toContainText(`Remedy for ${code}`);
-    if (enforce && code === "host_key_rejected") await expect(setup).toBeDisabled();
+    if (code === "host_key_rejected") await expect(setup).toBeDisabled();
     else await expect(setup).toBeEnabled();
   }
   expect(pending.edits).toEqual([]);

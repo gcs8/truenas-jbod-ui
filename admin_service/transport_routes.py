@@ -28,6 +28,7 @@ from fastapi.responses import JSONResponse
 
 from app.services.ssh_key_manager import list_keys_with_warnings
 from app.models.domain import (
+    SSHHostKeyTrustRequest,
     SSHKeyGenerateRequest,
     TLSCertificateImportRequest,
     TLSCertificateInspectRequest,
@@ -55,6 +56,21 @@ def add_transport_routes(router: APIRouter, routes: ModuleType) -> None:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         keys, warnings = await asyncio.to_thread(list_keys_with_warnings, key_manager, settings)
         return JSONResponse({"ok": True, "key": generated_key, "keys": keys, "ssh_key_warnings": warnings})
+
+    @router.post("/api/admin/ssh-keys/trust-host")
+    async def trust_ssh_host_key(payload: SSHHostKeyTrustRequest) -> JSONResponse:
+        settings = routes.reload_app_settings()
+        host, path = routes.bootstrap_ssh_target(settings, payload.target_host, payload.system_id)
+        service = routes.ServiceAccountBootstrapService(settings.config_file, known_hosts_path=path)
+        try:
+            await asyncio.to_thread(service.trust_host_key, host, payload.port,
+                                    payload.fingerprint, payload.previous_fingerprint)
+        except Exception:
+            # Transport and file errors can contain key material and private paths.
+            raise HTTPException(status_code=409, detail=(
+                "Could not confirm the SSH host key. Check the host, port and trust file, then run Check setup again."
+            )) from None
+        return JSONResponse({"ok": True, "fingerprint": payload.fingerprint, "action": payload.action})
 
     @router.post("/api/admin/tls/inspect")
     async def inspect_tls_certificate(payload: TLSCertificateInspectRequest) -> JSONResponse:

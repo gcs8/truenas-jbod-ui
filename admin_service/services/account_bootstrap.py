@@ -12,11 +12,11 @@ from cryptography.hazmat.primitives import serialization
 from admin_service.services.sudo_sources import EFFECTIVE, SCAN, TRANSACTION, grant_notes
 from app.config import Settings, SSHConfig, _derive_runtime_layout_paths, normalize_text
 from app.models.domain import SystemSetupBootstrapRequest, validate_posix_service_user
-from app.services.bootstrap_grants import recording_bootstrap
+from app.services.bootstrap_grants import normalize_ssh_host, recording_bootstrap
 from app.services.core_expander_counters import SMP_PHY_ERROR_LOG_SUDO_GRANT
 from app.services.ssh_key_manager import SSHKeyManager
 from app.services.ssh_probe import (
-    SSHCommandResult, SSHProbe, redact_ssh_command, ssh_exception_result, ssh_failure_public_summary, ssh_failure_reason,
+    HostKeyReview, SSHCommandResult, SSHProbe, redact_ssh_command, ssh_exception_result, ssh_failure_public_summary, ssh_failure_reason,
 )
 
 
@@ -502,6 +502,11 @@ class ServiceAccountBootstrapService:
         self.key_manager = SSHKeyManager(config_path)
         self.probe_factory = probe_factory
 
+    def trust_host_key(self, host: str, port: int, fingerprint: str, previous: str | None) -> None:
+        config = SSHConfig(enabled=True, host=host, port=port, key_path="", commands=[],
+                           known_hosts_path=self.known_hosts_path, strict_host_key_checking=True)
+        self.probe_factory(config).trust_host_key(fingerprint, previous)
+
     def preflight(self, payload: SystemSetupBootstrapRequest) -> dict[str, object]:
         return self._setup(payload, check_only=True)
 
@@ -510,6 +515,11 @@ class ServiceAccountBootstrapService:
 
     def _setup(self, payload: SystemSetupBootstrapRequest, *, check_only: bool) -> dict[str, object]:
         validate_posix_service_user(payload.service_user)
+        configured_host = payload.host
+        host = normalize_ssh_host(configured_host)
+        if not host:
+            raise ValueError("Enter a valid SSH host and specify the port separately.")
+        payload = payload.model_copy(update={"host": host})
         if payload.platform == "esxi":
             raise ValueError(ESXI_BOOTSTRAP_UNSUPPORTED_DETAIL)
         if payload.platform == "ipmi":
@@ -533,15 +543,15 @@ class ServiceAccountBootstrapService:
         key = None if check_only else self._resolve_public_key(payload)
         ssh_config = SSHConfig(
             enabled=True,
-            host=payload.host,
+            host=configured_host,
             port=payload.port,
             user=payload.bootstrap_user,
             key_path=payload.bootstrap_key_path or "",
             password=payload.bootstrap_password or "",
             sudo_password="",
             known_hosts_path=self.known_hosts_path,
-            # A standalone check must not auto-pin a first-use key.
-            strict_host_key_checking=check_only or payload.bootstrap_strict_host_key_checking,
+            # Runtime TOFU is not consent to send one-time setup credentials.
+            strict_host_key_checking=True,
             timeout_seconds=payload.timeout_seconds,
             commands=[],
         )
@@ -553,6 +563,17 @@ class ServiceAccountBootstrapService:
                     result = run(self._build_bootstrap_command(payload), stdin_data=self._preflight_script(payload))
                 elif result.exit_code is not None and result.exit_code > 0 and not result.local_failure:
                     return self._refused(payload, "sudo_password_required", check_only)
+            except HostKeyReview as review:
+                detail = f"Presented {review.key.get_name()}: {review.key.fingerprint}"
+                if review.previous:
+                    detail = f"Host key changed. Previous: {review.previous.fingerprint}\n" + detail
+                detail += "\nVerify the fingerprint through a trusted channel before continuing."
+                row = {"host": payload.host, "port": payload.port, "status": "fail", "code": "host_key_rejected",
+                       "guidance": detail, **review.fingerprints()}
+                refusal = {"ok": False, "code": "host_key_rejected", "detail": detail, "results": [row]}
+                if check_only:
+                    return refusal
+                raise BootstrapRefused(refusal) from None
             except BootstrapRefused:
                 raise
             except Exception as exc:

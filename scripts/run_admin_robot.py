@@ -231,10 +231,26 @@ def exercise(profile, directory, cid, ssh_port, password, admin):
         assert report["results"][0]["guidance"]
         assert not receipt.exists()
 
-    refusal(request(admin, SETUP + "/preflight", payload), unknown)
-    # Only bootstrap can pin on first use. Password login is still disabled,
-    # so this cannot reach the install. All subsequent requests are strict.
-    refusal(request(admin, SETUP + "/bootstrap", {**payload, "bootstrap_strict_host_key_checking": False}, 400), disabled)
+    def confirm_host_key(previous=None):
+        report = request(admin, SETUP + "/preflight", payload)
+        refusal(report, unknown)
+        row = report["results"][0]
+        assert (row["host"], row["port"], row["previous_fingerprint"]) == (HOST, ssh_port, previous)
+        # Verify the fingerprint independently inside this disposable container.
+        fingerprint = row["fingerprint"]
+        assert fingerprint != previous
+        assert fingerprint == docker("exec", cid, "ssh-keygen", "-lf", "/run/robot_host.pub").split()[1]
+        action = "replace" if previous else "trust"
+        saved = request(admin, "/api/admin/ssh-keys/trust-host", {
+            "host": HOST, "port": ssh_port, "system_id": SYSTEM["id"], "action": action,
+            "fingerprint": fingerprint, "previous_fingerprint": previous,
+        })
+        assert saved["ok"] and saved["action"] == action and saved["fingerprint"] == fingerprint
+        assert not receipt.exists()
+        return fingerprint
+
+    first_key = confirm_host_key()
+    refusal(request(admin, SETUP + "/bootstrap", payload, 400), disabled)
     refusal(request(admin, SETUP + "/preflight", payload), disabled)
     assert not docker("exec", cid, "cat", "/run/robot-calls")
     log = docker("exec", cid, "cat", "/run/robot.log")
@@ -246,13 +262,14 @@ def exercise(profile, directory, cid, ssh_port, password, admin):
         if time.monotonic() >= deadline:
             raise RuntimeError("sshd did not reload")
         time.sleep(0.1)
+    confirm_host_key(first_key)
     bad = {**payload, "platform": "core"} if platform == "scale" else payload
     refusal(request(admin, SETUP + "/preflight", bad), wrong)
     if platform == "linux":
         docker("exec", cid, "/opt/fixture/appliance.sh", "includedir")
     if platform == "core":
         payload["service_home"] = CORE_SERVICE_HOME_EXAMPLE
-    print(f"{platform}: {unknown}, {disabled}, {wrong} verified", flush=True)
+    print(f"{platform}: {unknown}, trust, {disabled}, changed key refusal, replace, {wrong} verified", flush=True)
     with server(directory, "qa.admin_robot_ui:app") as ui:
         for iteration, grant in enumerate(profile["grants"], 1):
             row = next(item for item in PLAN["scenarios"] if item.get("id") == grant)

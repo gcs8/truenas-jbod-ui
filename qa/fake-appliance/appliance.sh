@@ -13,7 +13,10 @@ case "$1" in
         printf '@includedir /etc/sudoers.d\n' >> /etc/sudoers
         exit ;;
     enable)
-        # Keep the same host key and port across the two profiles.
+        # Rotate the disposable host key on the existing port at reload.
+        ssh-keygen -q -t ed25519 -N '' -f /run/robot_next
+        mv /run/robot_next /run/robot_host
+        mv /run/robot_next.pub /run/robot_host.pub
         printf '\nMatch User root\n    PasswordAuthentication yes\n    PermitRootLogin yes\n' >> /run/robot.conf
         /usr/sbin/sshd -t -f /run/robot.conf
         kill -HUP "$(cat /run/robot.pid)"

@@ -248,13 +248,19 @@ asks which login methods the server accepts before offering credentials. If
 the method is available, it logs in to check the platform, account and sudo
 policy without installing anything. Setup repeats the checks on the same SSH
 connection it uses for installation. Correct hard failures and check again.
-You can retry after a connection error. With strict host key checking off,
-setup can pin a new key even though the standalone check requires a trusted key.
+You can retry after a connection error. Account setup always requires a
+verified key, even if runtime strict checking is off. Enter each SSH target
+in the bootstrap **Host** field separately, including extra hosts and HA nodes. Confirm
+the SSH port. For an unknown host, compare the presented SHA256 fingerprint
+with a trusted channel before choosing **Trust this host key**. A changed key
+blocks setup. Verify the rotation independently before choosing **Replace the
+saved host key**. The action checks the key again without logging in and
+updates only this endpoint in the app's trust file. Run **Check setup** again.
 Restore any temporary SSH settings after setup.
 
 | Code | What to do |
 | --- | --- |
-| `host_key_rejected` | Verify the fingerprint and update the trusted `known_hosts` entry. |
+| `host_key_rejected` | Verify the fingerprint independently. Use Check setup to trust a new key or confirm a replacement. |
 | `auth_password_disabled_scale` | Use key login, or in Credentials > Users edit the setup user (including root). Turn on **SSH Access**. If **Disable Password** is checked, clear it and set a password. Then select **Allow SSH Login with Password (not recommended)**. In System > Services > SSH enable **Allow Password Authentication**. |
 | `auth_password_disabled_core` | In Services > SSH > Configure enable **Allow Password Authentication** and, for root, **Log in as Root with Password**. |
 | `auth_password_disabled_linux` | On Linux or QuantaStor check `PasswordAuthentication`, `PermitRootLogin` for root and `Match` blocks in `/etc/ssh/sshd_config`. Reload sshd after changes. |

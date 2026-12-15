@@ -898,25 +898,20 @@ class BootstrapWriteCapabilityTests(unittest.IsolatedAsyncioTestCase):
                 )
 
     def test_ssh_probe_preserves_mixed_case_bare_hostname_for_host_key_pins(self):
-        captured: list[str] = []
+        import paramiko
 
-        class _FakeClient:
-            def load_host_keys(self, _path):
-                return None
-
-            def set_missing_host_key_policy(self, _policy):
-                return None
-
-            def connect(self, **kwargs):
-                captured.append(kwargs["hostname"])
-
-            def close(self):
-                return None
-
-        with patch("app.services.ssh_probe.paramiko.SSHClient", return_value=_FakeClient()):
-            probe = SSHProbe(SSHConfig(enabled=True, host="Nas.Example.Test", port=22, user="jbodmap", password="pw"))
-            probe._client()
-        self.assertEqual(captured, ["Nas.Example.Test"])
+        path = Path(self.root) / "known_hosts"
+        legacy = "Nas.Example.Test"
+        key = paramiko.ECDSAKey.generate()
+        pins = paramiko.HostKeys()
+        pins.add(legacy, key.get_name(), key)
+        pins.save(str(path))
+        before = path.read_bytes()
+        probe = SSHProbe(SSHConfig(enabled=True, host=legacy, port=22, known_hosts_path=str(path)))
+        with patch.object(paramiko.SSHClient, "connect") as connect, probe._client() as client:
+            self.assertEqual(connect.call_args.kwargs["hostname"], legacy.lower())
+            self.assertEqual(client.get_host_keys().lookup(legacy.lower())[key.get_name()], key)
+        self.assertEqual(path.read_bytes(), before)
 
     def test_quantastor_ha_without_node_hosts_allows_label_only_save_and_rejects_changes(self):
         setup = SystemSetupService(self.config)

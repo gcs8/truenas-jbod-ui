@@ -252,6 +252,8 @@
     setupBootstrapCleanupField: document.getElementById("setup-bootstrap-cleanup-field"),
     setupBootstrapAllowWrites: document.getElementById("setup-bootstrap-allow-writes"),
     setupBootstrapWriteNote: document.getElementById("setup-bootstrap-write-note"),
+    setupTrustHostKey: document.getElementById("setup-trust-host-key"),
+    setupReplaceHostKey: document.getElementById("setup-replace-host-key"),
     setupPreflightButton: document.getElementById("setup-preflight-button"),
     setupPreflightResult: document.getElementById("setup-preflight-result"),
     setupBootstrapButton: document.getElementById("setup-bootstrap-button"),
@@ -5686,7 +5688,7 @@
     const target = () => JSON.stringify([
       state.loadedSystemId, elements.setupSystemId?.value, elements.setupPlatform?.value,
       elements.setupTruenasHost?.value, elements.setupSshHost?.value, elements.setupSshUser?.value,
-      elements.setupBootstrapHost?.value, elements.setupProfile?.value,
+      elements.setupBootstrapHost?.value, elements.setupSshPort?.value, elements.setupProfile?.value,
       ...(selection ? [state.selectedExistingSystemId, elements.existingSystemSelect?.value,
         elements.existingSystemDeleteHistoryToggle?.checked] : []),
     ]);
@@ -5722,6 +5724,9 @@
           || currentSetupPlatform() !== "quantastor" || !elements.setupHaEnabled?.checked;
       }
       if (elements.setupPreflightResult) elements.setupPreflightResult.hidden = true;
+      for (const button of [elements.setupTrustHostKey, elements.setupReplaceHostKey]) {
+        if (button) { button.classList.add("hidden"); button.onclick = null; }
+      }
       for (const control of [elements.setupBootstrapButton, elements.setupPreflightButton]) {
         if (control) control.disabled = Boolean(state.sessionStopped) || !bootstrapEnabledForSession();
       }
@@ -5862,8 +5867,9 @@
     if (!setupPayload.ssh_user) {
       throw new Error("An SSH user is required before running the one-time bootstrap.");
     }
-    const bootstrapHost =
-      normalizeConnectionHost(elements.setupBootstrapHost?.value) || setupPayload.ssh_host || suggestedConnectionHost();
+    const bootstrapHost = normalizeConnectionHost(
+      elements.setupBootstrapHost?.value?.trim() || setupPayload.ssh_host || suggestedConnectionHost()
+    ).toLowerCase();
     if (!bootstrapHost) {
       throw new Error("Enter an SSH host before running the one-time bootstrap.");
     }
@@ -7952,6 +7958,38 @@
     return true;
   }
 
+  function offerHostKeyReview(owner, row, port, systemId) {
+    const {host, fingerprint, previous_fingerprint: previous} = row;
+    const valid = (value) => typeof value === "string" && /^SHA256:[A-Za-z0-9+/]{43}$/.test(value);
+    if (row.port !== port || !valid(fingerprint) || (previous !== null && !valid(previous))) return;
+    const button = previous ? elements.setupReplaceHostKey : elements.setupTrustHostKey;
+    const action = previous ? "replace" : "trust";
+    button.classList.remove("hidden");
+    button.onclick = async () => {
+      if (!owner.owns() || state.sessionStopped) return;
+      const prompt = previous ? `Replace the saved host key ${previous} for ${host}:${port}?`
+        : `Trust this host key for ${host}:${port}?`;
+      if (!window.confirm(`${prompt}\n\n${fingerprint}\n\nContinue only if you independently verified this fingerprint.`)) return;
+      button.classList.add("hidden");
+      button.onclick = null;
+      elements.setupPreflightButton.disabled = true;
+      try {
+        const saved = await fetchJson("/api/admin/ssh-keys/trust-host", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ host, port, system_id: systemId, action, fingerprint, previous_fingerprint: previous }),
+          validateResult: (value) => value?.ok === true && value.action === action && value.fingerprint === fingerprint,
+        });
+        if (!owner.owns()) return;
+        elements.setupPreflightResult.textContent = `Saved ${saved.fingerprint} for ${host}:${port}.`;
+        elements.setupBootstrapResult.textContent = "Run Check setup again before setting up the user.";
+      } catch (error) {
+        if (owner.owns()) elements.setupBootstrapResult.textContent = describeMutationFailure("SSH host key trust", error);
+      } finally {
+        if (owner.owns()) elements.setupPreflightButton.disabled = Boolean(state.sessionStopped);
+      }
+    };
+  }
+
   async function bootstrapServiceAccount(checkOnly = false) {
     let payload;
     try {
@@ -7965,6 +8003,9 @@
     }
 
     const owner = captureAdminEditorOperation("bootstrap");
+    for (const button of [elements.setupTrustHostKey, elements.setupReplaceHostKey]) {
+      if (button) { button.classList.add("hidden"); button.onclick = null; }
+    }
     let blocked = false;
     const transportFailure = (code) => [
       "timeout", "connection_refused", "host_unreachable", "dns_failed", "ssh_transport_failed", "channel_refused", "protocol_error",
@@ -7984,14 +8025,15 @@
           acceptPartialResult: (value) => value.ok === false,
         });
         if (!owner.owns()) return;
-        // Standalone checks never auto-pin. Setup still applies the selected trust policy.
-        const code = report.results?.[0]?.code;
-        const firstUse = code === "host_key_rejected" && payload.bootstrap_strict_host_key_checking === false;
-        blocked = !showPreflight(report, payload.host) || (!report.ok && !firstUse && !transportFailure(code));
+        const row = report.results?.[0];
+        const shown = showPreflight(report, payload.host);
+        blocked = !shown || (!report.ok && !transportFailure(row?.code));
+        if (shown && report.ok === false && row.code === "host_key_rejected") {
+          offerHostKeyReview(owner, row, payload.port, payload.ssh_commands_source_system_id);
+        }
         if (elements.setupBootstrapResult) {
           let message = "Checks complete. No changes made.";
           if (blocked) message = "Setup blocked. Correct the problem and check again.";
-          else if (firstUse) message = "Check setup requires a trusted key. Setup can pin a new key but cannot replace a changed key.";
           else if (!report.ok) message = "Check the connection and retry.";
           elements.setupBootstrapResult.textContent = message;
         }

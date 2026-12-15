@@ -86,6 +86,7 @@ from admin_service.services.tls_trust import TLSTrustStoreService  # noqa: F401 
 from admin_service.transport_routes import add_transport_routes
 from app import __version__
 from app.config import (
+    Settings,
     TrueNASConfig,
     known_hosts_path_for_target,
     restart_only_changes,
@@ -108,6 +109,7 @@ from app.models.domain import (
     TLSRemoteCertificateTrustRequest,  # noqa: F401  (kept importable here)
 )
 from app.secret_files import ReplacedDurabilityUncertainError
+from app.services.bootstrap_grants import normalize_ssh_host
 from app.services.config_change_journal import record_config_change
 from app.services.credential_authority import (
     api_credential_authority,
@@ -210,6 +212,20 @@ class HistorySummaryScans:
         if entry.task.exception() is not None and self._current is entry:
             self._current = None  # report a deferred failure once, then allow retry
         return entry.task.result(), 0
+
+
+def bootstrap_ssh_target(settings: Settings, host: str, system_id: str | None) -> tuple[str, str | None]:
+    """Recover the saved spelling for legacy hashes even when Admin sends lowercase."""
+    name = normalize_ssh_host(host)
+    path = known_hosts_path_for_target(settings, system_id=system_id, target_host=name)
+    targets = [system.ssh for system in settings.systems if not system_id or system.id == system_id]
+    for ssh in (*targets, settings.ssh):
+        if ssh.known_hosts_path != path:
+            continue
+        for saved in (ssh.host, *ssh.extra_hosts, *(node.host for node in ssh.ha_nodes)):
+            if name and saved and normalize_ssh_host(saved) == name:
+                return saved, path
+    return host, path
 
 
 def build_router(admin_settings: Any) -> APIRouter:
@@ -1235,14 +1251,9 @@ def build_router(admin_settings: Any) -> APIRouter:
 
     async def run_account_setup(payload: SystemSetupBootstrapRequest, *, check_only: bool) -> JSONResponse:
         settings = reload_app_settings()
-        bootstrap_service = ServiceAccountBootstrapService(
-            settings.config_file,
-            known_hosts_path=known_hosts_path_for_target(
-                settings,
-                system_id=payload.ssh_commands_source_system_id,
-                target_host=payload.host,
-            ),
-        )
+        host, path = bootstrap_ssh_target(settings, payload.host, payload.ssh_commands_source_system_id)
+        payload = payload.model_copy(update={"host": host})
+        bootstrap_service = ServiceAccountBootstrapService(settings.config_file, known_hosts_path=path)
         try:
             if not payload.sudo_commands and payload.ssh_commands_source_system_id:
                 # Re-validate so saved commands pass the same request-model sanitizer
