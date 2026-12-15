@@ -810,6 +810,24 @@ class LegacySystemAddServiceTests(_LegacyConfigMixin, unittest.TestCase):
         else:
             self.assertEqual(self.config_path.read_bytes(), before_bytes)
 
+    def test_label_edit_preserves_implicit_ssh_key_in_legacy_and_list_configs(self) -> None:
+        system = {"truenas": {"platform": "linux"},
+                  "ssh": {"enabled": True, "host": "linux.example.test", "user": "jbodmap"}}
+        for document in (system, {"systems": [dict(system, id="default")]}):
+            with self.subTest(legacy="systems" not in document):
+                self._write(document)
+                loaded = serialize_systems(load_settings(create_directories=False))[0]
+                payload = _loaded_form_payload(loaded, label="Renamed")
+                service = SystemSetupService(str(self.config_path))
+                for path in (payload["ssh_key_path"], ""):
+                    saved, _ = service.save_system(SystemSetupRequest(**dict(payload, ssh_key_path=path)))
+                    self.assertNotIn("key_path", self._raw_entry()["ssh"])
+                    self.assertEqual(saved.ssh.key_path, "/run/ssh/id_truenas")
+                    reloaded = serialize_systems(load_settings(create_directories=False))[0]
+                    self.assertEqual(reloaded["ssh_key_path"], saved.ssh.key_path)
+                    self.assertFalse(reloaded["ssh_key_path_explicit"])
+                self.assertEqual(payload["ssh_key_path"], "/run/ssh/id_truenas")
+
     def test_ssh_only_legacy_system_is_refused(self) -> None:
         before = self._write(
             {

@@ -59,7 +59,8 @@ def list_keys_with_warnings(manager: SSHKeyManager, settings: Settings) -> tuple
     for key in keys:
         if key.get("source") == "external":
             key["used_by"] = [system.id for system in settings.systems
-                              if system.ssh.key_path == key["runtime_private_path"]]
+                              if "key_path" in system.ssh.model_fields_set
+                              and system.ssh.key_path == key["runtime_private_path"]]
     return keys, warnings
 
 
@@ -68,7 +69,7 @@ class SSHKeyManager:
         self.config_path = Path(config_path)
         self.key_dir = self.config_path.parent / "ssh"
         self.runtime_dir = PurePosixPath(runtime_dir)
-        self.external = ExternalSSHKeys()
+        self.external = ExternalSSHKeys(self.key_dir, self.runtime_dir)
 
     def list_keys(self, *, warnings: list[str] | None = None) -> list[dict[str, Any]]:
         keys: list[dict[str, Any]] = []
@@ -94,10 +95,10 @@ class SSHKeyManager:
 
     def generate_keypair(self, name: str) -> dict[str, Any]:
         normalized_name = self._normalize_key_name(name)
-        if any(key["name"].lower() == normalized_name for key in self.external.entries([])):
-            raise ValueError("Platform-provided SSH keys are read-only. Choose another name or update the platform.")
         if not normalized_name:
             raise ValueError("A key name is required.")
+        if any(key["name"].lower() == normalized_name for key in self.external.entries([])):
+            raise ValueError("Platform-provided SSH keys are read-only. Choose another name or update the platform.")
 
         self.key_dir.mkdir(parents=True, exist_ok=True)
         private_path = self.key_dir / normalized_name

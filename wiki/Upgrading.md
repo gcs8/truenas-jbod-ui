@@ -8,9 +8,10 @@ Use this page when a new release is out. The main UI header shows
 Kubernetes and secret-store installs can optionally set `KEY_LIBRARY_EXTERNAL_DIR`
 (Admin's public files) and `KEY_LIBRARY_EXTERNAL_RUNTIME_DIR` (the UI's private
 key directory) on the Admin container, then restart Admin. See the
-[[Admin key setup example|Admin-UI-and-System-Setup]].
-Leave both unset to keep the current picker. No Compose or config migration is
-required.
+[[Admin key setup example|Admin-UI-and-System-Setup#kubernetes-and-secret-stores]].
+Leave both unset for managed keys only. The Compose mounts stay the same.
+Admin now identifies the default SSH key path when it is absent from the
+configuration. Editing another field preserves that default.
 
 For [v0.24.5](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.5.md):
 

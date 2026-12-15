@@ -24,6 +24,7 @@ class SSHKeyPermissionTests(unittest.TestCase):
         self.root = Path(temp.name)
         self.key = self.root / "configured-key"
         self.key.write_text("synthetic contents, not a key")
+        self.key.chmod(0o600)
         self.ssh = SSHConfig(key_path=str(self.key))
         self.settings = Settings(config_file=str(self.root / "config.yaml"), ssh=self.ssh,
                                  systems=[SystemConfig(ssh=self.ssh)])
@@ -46,13 +47,12 @@ class SSHKeyPermissionTests(unittest.TestCase):
         line = managed["public_key"]
         (public / "reader").write_text(line + " old")
         (public / "reader.pub").write_text(line + " main reader\n")
-        (public / "bare").write_text(line)
+        (public / "bare").write_text(line + " " + "x" * 257)
         (public / "alias").symlink_to(public / "bare")
         (public / "large.pub").write_text(line + " " + "a" * 65536)
         (public / "broken").write_text("ssh-ed25519 ABCD")
         (public / "multiple").write_text(line + "\n" + line)
         (public / "mixed.pub").write_text(line + " BEGIN OPENSSH PRIVATE KEY")
-        self.key.chmod(0o600)
         self.settings.systems = [SystemConfig(id="one", ssh=SSHConfig(key_path="/runtime/reader")),
                                  SystemConfig(id="two", ssh=SSHConfig(enabled=True))]
         with patch.dict(os.environ, KEY_LIBRARY_EXTERNAL_DIR=str(public), KEY_LIBRARY_EXTERNAL_RUNTIME_DIR="/runtime"):
@@ -60,13 +60,60 @@ class SSHKeyPermissionTests(unittest.TestCase):
             self.assertEqual([k["name"] for k in listed["keys"]], ["local", "bare", "reader"])
             row = listed["keys"][-1]
             self.assertEqual(row["comment"], "main reader")
+            self.assertEqual(listed["keys"][1]["comment"], "")
             self.assertEqual(row["algorithm"], "ssh-ed25519")
             self.assertEqual(row["fingerprint"], managed["fingerprint"])
             self.assertEqual(row["used_by"], ["one"])
             self.assertEqual(len(listed["ssh_key_warnings"]), 5)
-            self.assertFalse(serialize_systems(self.settings)[1]["ssh_key_path"])
+            self.assertFalse(serialize_systems(self.settings)[1]["ssh_key_path_explicit"])
             with self.assertRaisesRegex(ValueError, "read-only"):
                 SSHKeyManager(self.settings.config_file).generate_keypair("reader")
+
+    def test_platform_fingerprints_match_ssh_keygen(self):
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ec, rsa
+
+        # Public-only test vectors: a 4096-bit modulus and the P-256 generator.
+        public = self.root / "public"
+        public.mkdir()
+        keys = {"rsa": rsa.RSAPublicNumbers(65537, (1 << 4096) - 159).public_key(),
+                "ecdsa": ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), bytes.fromhex(
+                    "036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"))}
+        for name, key in keys.items():
+            (public / name).write_bytes(key.public_bytes(serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH))
+        with patch.dict(os.environ, KEY_LIBRARY_EXTERNAL_DIR=str(public), KEY_LIBRARY_EXTERNAL_RUNTIME_DIR="/runtime"):
+            self.assertEqual({k["name"]: k["fingerprint"] for k in self.admin_list()["keys"]}, {
+                "rsa": "SHA256:xL3205wlA8WudDbrp/I5Df4Y3ujtWnnE5uS+prxW9uw",
+                "ecdsa": "SHA256:SFMVDOrhOSBssOVH9hIcK/Z2XVf1oSVMjNCL8u2aICY",
+            })
+            alias = self.root / "alias"
+            alias.symlink_to(self.root)
+            for directory, runtime in ((alias / "public", "/runtime"), (self.root, "/runtime"), (public, "/run/ssh")):
+                with patch.dict(os.environ, KEY_LIBRARY_EXTERNAL_DIR=str(directory), KEY_LIBRARY_EXTERNAL_RUNTIME_DIR=runtime):
+                    listed = self.admin_list()
+                    self.assertEqual(listed["keys"], [])
+                    self.assertTrue(listed["ssh_key_warnings"])
+                    with self.assertRaises(ValueError):
+                        SSHKeyManager(self.settings.config_file).external.resolve("rsa", None)
+
+    def test_platform_pairs_reject_unsafe_or_different_bare_siblings(self):
+        manager = SSHKeyManager(self.settings.config_file)
+        one = manager.generate_keypair("one")
+        two = manager.generate_keypair("two")
+        public = self.root / "public"
+        public.mkdir()
+        for name in ("private", "different", "fifo", "denied", "link"):
+            (public / f"{name}.pub").write_text(one["public_key"])
+        (public / "private").write_bytes(Path(one["private_path"]).read_bytes())
+        (public / "different").write_text(two["public_key"])
+        os.mkfifo(public / "fifo")
+        (public / "denied").write_text(one["public_key"])
+        (public / "denied").chmod(0)
+        (public / "link").symlink_to(public / "link.pub")
+        with patch.dict(os.environ, KEY_LIBRARY_EXTERNAL_DIR=str(public), KEY_LIBRARY_EXTERNAL_RUNTIME_DIR="/runtime"):
+            listed = self.admin_list()
+            self.assertEqual([k["name"] for k in listed["keys"]], ["one", "two"])
+            self.assertEqual(len(listed["ssh_key_warnings"]), 5)
 
     def test_admin_http_installs_only_validated_external_public_keys(self):
         from tests.test_admin_auth import ADMIN_TEST_PUBLIC_ORIGIN, create_app, invoke_asgi
@@ -102,17 +149,37 @@ class SSHKeyPermissionTests(unittest.TestCase):
             self.assertTrue(result["ssh_key_warnings"])
             refusal = request("ssh-keys/generate", {"name": "reader"}, 400)
             self.assertIn("read-only", refusal["detail"])
+            for route, data in (
+                ("esxi-host-prep/install", dict(host="example.test", user="reader", key_path="/runtime/reader",
+                                                upload_token="a" * 32)),
+                ("system-setup/quantastor-nodes", dict(truenas_host="example.test", api_user="user",
+                                                       api_password="fixture", ssh_enabled=True,
+                                                       ssh_key_path="/runtime/reader")),
+            ):
+                self.assertIn("password", request(route, data, 400)["detail"])
+            save = dict(label="Fixture", truenas_host="example.test", ssh_key_path=str(public / "reader"))
+            self.assertIn("public key path", request("system-setup", save, 400)["detail"])
+            alias = self.root / "alias"
+            alias.symlink_to(public, target_is_directory=True)
+            login = dict(platform="linux", host="example.test", bootstrap_user="root", bootstrap_password="fixture",
+                         install_sudo_rules=False)
+            for path in (alias / "wrong", f"{public}/./reader", f"{public}/../outside", "/runtime/reader"):
+                for action in ("preflight", "bootstrap"):
+                    request("system-setup/" + action, dict(login, service_key_path=str(path)), 400)
             for key in result["keys"]:
                 self.assertTrue(key["read_only"])
                 self.assertEqual(key["source"], "external")
                 self.assertEqual(key["runtime_private_path"], "/runtime/" + key["name"])
-                payload = dict(platform="linux", host="example.test", bootstrap_user="root", bootstrap_password="fixture",
-                               service_key_path=key["admin_key_path"], service_public_key=key["public_key"],
-                               install_sudo_rules=False)
+                payload = dict(login, service_key_source="external", service_key_name=key["name"],
+                               service_key_path=key["admin_key_path"], service_public_key=key["public_key"])
                 self.assertTrue(request("system-setup/preflight", payload)["ok"])
                 FakeProbe.last_stdin = None
                 self.assertTrue(request("system-setup/bootstrap", payload)["ok"])
                 self.assertIn(source["public_key"], FakeProbe.last_stdin or "")
+            # Selection is by server-side name, not a client-supplied file.
+            self.assertTrue(request("system-setup/bootstrap", dict(payload, service_key_path="/absent"))["ok"])
+            request("system-setup/bootstrap", dict(payload, service_key_name="../reader"), 400)
+            request("system-setup/bootstrap", dict(payload, service_public_key="stale"), 400)
             (public / "reader.pub").write_bytes(private)  # Replaced after selection.
             request("system-setup/preflight", payload, 400)
             request("system-setup/bootstrap", payload, 400)

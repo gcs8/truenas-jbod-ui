@@ -21,7 +21,7 @@ def _directory(path: Path) -> Iterator[int]:
     # Open each component relative to its pinned parent, including the mount itself.
     if not hasattr(os, "O_NOFOLLOW") or os.open not in os.supports_dir_fd:
         raise ValueError(_INVALID)
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
     fd = os.open(path.anchor, flags)
     try:
         for part in path.parts[1:]:
@@ -35,10 +35,10 @@ def _directory(path: Path) -> Iterator[int]:
 
 def _public_line(directory: int, filename: str) -> tuple[str, str]:
     info = os.stat(filename, dir_fd=directory, follow_symlinks=False)
-    if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_BYTES:
+    if not stat.S_ISREG(info.st_mode) or not info.st_mode & 0o444 or info.st_size > _MAX_BYTES:
         raise ValueError(_INVALID)
-    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
-    with os.fdopen(os.open(filename, flags, dir_fd=directory), "rb", buffering=0) as stream:
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    with os.fdopen(os.open(filename, flags, dir_fd=directory), "rb", buffering=4) as stream:
         opened = os.fstat(stream.fileno())
         if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(info, opened) or opened.st_size > _MAX_BYTES:
             raise ValueError(_INVALID)
@@ -46,7 +46,10 @@ def _public_line(directory: int, filename: str) -> tuple[str, str]:
         prefix = stream.read(4)
         if prefix not in (b"ssh-", b"ecds"):
             raise ValueError(_INVALID)
+        # A buffered read retries short reads. Require a complete snapshot.
         raw = prefix + stream.read(_MAX_BYTES + 1 - len(prefix))
+        if len(raw) != opened.st_size:
+            raise ValueError(_INVALID)
     line = raw.decode("utf-8").removesuffix("\n").removesuffix("\r")
     if len(raw) > _MAX_BYTES or not line.replace("\t", " ").isprintable() or re.search(
         r"private[\s_-]*key|-----BEGIN|openssh-key-v1|b3BlbnNzaC1rZXktdjE", line, re.I
@@ -58,11 +61,21 @@ def _public_line(directory: int, filename: str) -> tuple[str, str]:
     # Reject padding junk, certificates and extra data accepted by permissive decoders.
     if key.public_bytes(serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH) != public.encode("ascii"):
         raise ValueError(_INVALID)
-    return public, comment[0] if comment else ""
+    label = comment[0] if comment else ""
+    return public, label if len(label) <= 256 and label.isascii() and label.isprintable() else ""
+
+
+def _paths(path: str | PurePosixPath) -> set[Path]:
+    # Check both the submitted spelling and symlink aliases. Normalize doubled
+    # leading slashes, which Linux treats as a single root.
+    return {Path("/" + value.lstrip("/")) for value in (
+        str(Path(path).absolute()), os.path.abspath(path), os.path.realpath(path),
+    )}
 
 
 class ExternalSSHKeys:
-    def __init__(self) -> None:
+    def __init__(self, key_dir: Path, runtime_dir: PurePosixPath) -> None:
+        self.managed = (key_dir, runtime_dir)
         public = os.getenv("KEY_LIBRARY_EXTERNAL_DIR", "").strip()
         runtime = os.getenv("KEY_LIBRARY_EXTERNAL_RUNTIME_DIR", "").strip()
         self.public = Path(public) if public else None
@@ -76,6 +89,12 @@ class ExternalSSHKeys:
         ):
             warnings.append("Set both KEY_LIBRARY_EXTERNAL_DIR and KEY_LIBRARY_EXTERNAL_RUNTIME_DIR to absolute directories.")
             return []
+        mounts = [self.public, self.runtime, *self.managed]
+        for i in range(2):
+            for other in mounts[i + 1:]:
+                if any(a.is_relative_to(b) or b.is_relative_to(a) for a in _paths(mounts[i]) for b in _paths(other)):
+                    warnings.append("Platform and managed SSH key directories must not overlap.")
+                    return []
         keys = []
         try:
             with _directory(self.public) as fd:
@@ -86,6 +105,8 @@ class ExternalSSHKeys:
                         if not _NAME.fullmatch(name) or name.endswith(".pub"):
                             raise ValueError(_INVALID)
                         public, comment = _public_line(fd, filename)
+                        if filename != name and name in files and _public_line(fd, name)[0] != public:
+                            raise ValueError(_INVALID)
                     except (OSError, ValueError, UnsupportedAlgorithm):
                         warnings.append("Skipped an unsafe or invalid platform SSH public key. Check the public directory.")
                         continue
@@ -99,14 +120,26 @@ class ExternalSSHKeys:
             warnings.append("Cannot read the platform SSH public key directory. Check KEY_LIBRARY_EXTERNAL_DIR.")
         return keys
 
-    def resolve(self, path: str, expected: str | None) -> tuple[str, str] | None:
-        # Never fall through to the legacy private-key reader for this mount,
-        # even after a key has disappeared or been replaced since selection.
-        if not self.public or not Path(os.path.abspath(path)).is_relative_to(self.public):
-            return None
-        for key in self.entries([]):
-            if path in (key["admin_key_path"], key["public_path"]):
-                if expected and expected != key["public_key"]:
-                    raise ValueError("The platform key changed. Refresh the key list and verify its fingerprint.")
-                return key["public_key"], f"platform key {key['name']}"
+    def check_path(self, path: str | None, *, saving: bool = False) -> None:
+        """Reserve both mounts from Admin login and the legacy private reader."""
+        if not path or not (self.public or self.runtime):
+            return
+        roots = (self.public,) if saving else (self.public, self.runtime)
+        candidates = _paths(path)
+        if any(p.is_relative_to(root) for directory in roots if directory
+               for root in _paths(directory) for p in candidates):
+            if saving:
+                raise ValueError("This is an Admin public key path. Select the platform key to save its UI path instead.")
+            raise ValueError("Platform keys work only in the UI for SSH login. Use a password here. "
+                             "For account setup, select the platform key from the list.")
+
+    def resolve(self, name: str | None, expected: str | None) -> tuple[str, str]:
+        # Resolve only a validated name in the current directory snapshot. A
+        # missing or changed selection must never fall through to a path read.
+        if name and _NAME.fullmatch(name):
+            for key in self.entries([]):
+                if key["name"] == name:
+                    if expected and expected != key["public_key"]:
+                        raise ValueError("The platform key changed. Refresh the key list and verify its fingerprint.")
+                    return key["public_key"], f"platform key {name}"
         raise ValueError(_INVALID)

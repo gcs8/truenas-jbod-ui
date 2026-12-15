@@ -152,6 +152,48 @@ async function candidateResponse(request, device = "sda") {
   await request.respond({ system_id: request.system, target_system_id: request.target, candidates: [candidate(request.target, device)] });
 }
 
+test("editing a label preserves an implicit SSH path through the real config writer", async ({ page }, testInfo) => {
+  const config = testInfo.outputPath("system.yaml");
+  const configStep = (body) => JSON.parse(execFileSync(process.env.PYTHON || "python", ["-c", `
+import json, os, sys, yaml
+from pathlib import Path
+from admin_service.route_support import serialize_systems
+from app.config import load_settings
+from app.models.domain import SystemSetupRequest
+from app.services.system_setup import SystemSetupService
+config = Path(sys.argv[1])
+os.environ.clear()
+os.environ["APP_CONFIG_PATH"] = str(config)
+body = json.load(sys.stdin)
+if body is None:
+    config.write_text(yaml.safe_dump({"systems": [{"id": "box", "truenas": {"platform": "linux", "host": "box.example.test"},
+        "ssh": {"enabled": True, "host": "box.example.test", "user": "reader"}}]}))
+else:
+    SystemSetupService(str(config)).save_system(SystemSetupRequest.model_validate(body))
+print(json.dumps(serialize_systems(load_settings(create_directories=False))[0]))
+`, config], { cwd: root, input: JSON.stringify(body), encoding: "utf8" }));
+  const state = { systems: [configStep(null)], default_system_id: "box", ssh_keys: [] };
+  const reads = require("./ui-crawl/transport").fixtureHandler({ pages: { "admin:/": renderFixture(state) }, api: {
+    "admin:/api/admin/state": state, "admin:/api/admin/ssh-keys": { keys: [] },
+    "admin:/api/admin/history/orphaned": { orphaned_systems: [] }, "admin:/api/admin/backups": { artifacts: [] },
+    "admin:/api/admin/storage-views/live-enclosures": { enclosures: [] }, "admin:/api/admin/storage-views/candidates": { candidates: [] },
+  } });
+  await page.route("**/*", route => {
+    const url = new URL(route.request().url());
+    if (url.origin !== "https://admin.example.test") return route.abort();
+    return reads(route, { method: route.request().method(), url, service: "admin" });
+  });
+  await page.goto("https://admin.example.test/");
+  await page.locator('[data-existing-system-id="box"]').click();
+  await expect(page.locator("#setup-ssh-key-help")).toHaveText("Default: /run/ssh/id_truenas (not set in config)");
+  await page.locator("#setup-system-label").fill("Renamed");
+  const posted = page.waitForRequest(r => r.method() === "POST" && r.url().endsWith("/api/admin/system-setup"));
+  await page.locator("#setup-create-button").click();
+  const body = (await posted).postDataJSON();
+  expect(body.ssh_key_path).toBe("/run/ssh/id_truenas");
+  expect(configStep(body)).toMatchObject({ label: "Renamed", ssh_key_path: body.ssh_key_path, ssh_key_path_explicit: false });
+});
+
 test("save acknowledgement retains later typing and its discard guard", async ({ page }) => {
   const pending = await openFixture(page);
   await page.locator("#setup-system-label").fill("Submitted A");

@@ -987,6 +987,12 @@ class SystemSetupService:
             system = _apply_form_fields(base, system_updates)
 
             raw_system = system.model_dump(mode="python", exclude_none=True)
+            # Older editors can send a blank path for an inherited default.
+            # Keep omission distinct from a stored, explicitly empty key path.
+            if (existing_system is not None and "key_path" not in existing_system.ssh.model_fields_set
+                    and (not payload.ssh_key_path or payload.ssh_key_path == existing_system.ssh.key_path)):
+                raw_system["ssh"].pop("key_path", None)
+                system = SystemConfig.model_validate(raw_system)
             if system.auto_storage_views:
                 # Only the non-default value is written to config.yaml.
                 raw_system.pop("auto_storage_views", None)

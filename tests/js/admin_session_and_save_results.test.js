@@ -813,11 +813,6 @@ test("with no SSH keys the form defaults to creating a key and leaves the path b
   });
   applySelectedKey();
   assert.equal(keyPath.value, "");
-
-  const resetSource = functionSource("resetSetupForm");
-  assert.match(resetSource, /elements\.setupSshKeyMode\.value = defaultKeyMode\(\)/);
-  assert.match(resetSource, /elements\.setupSshKeyPath\.value = state\.sshKeys\.length \? "\/run\/ssh\/id_truenas" : ""/);
-  assert.equal((SOURCE.match(/setupSshKeyMode\.value = defaultKeyMode\(\)/g) || []).length, 2);
 });
 
 test("saving with SSH enabled, reuse mode, and no key is refused before any request", async () => {
