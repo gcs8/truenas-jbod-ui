@@ -30,7 +30,7 @@ from paramiko.transport import Transport
 
 from app.config import SSHConfig
 from app.log_limiter import RepeatedLogLimiter
-from app.services.atomic_write import write_atomically
+from app.services.atomic_write import temporary_path_for
 from app.services.bootstrap_grants import normalize_ssh_host
 from app.services.core_expander_counters import SMP_MAX_OUTPUT_BYTES_PER_COMMAND, mask_smp_identity, smp_output_key
 from app.services.smartctl_status import (
@@ -346,6 +346,118 @@ class _NoLoginClient(paramiko.SSHClient):
     def _auth(self, *args, **kwargs):
         # A match means the operator's review is stale. Never try authentication.
         raise paramiko.SSHException("Host key already trusted")
+
+
+# os.replace shares rename's dir_fd support but is not itself in supports_dir_fd.
+_TRUST_DIR_FD = (os.name == "posix" and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW")
+                 and {os.open, os.rename, os.unlink, os.stat} <= os.supports_dir_fd)
+_TRUST_FLAGS = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0)
+
+
+@contextmanager
+def _trust_directory(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not _TRUST_DIR_FD:
+        yield None, path
+        return
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | _TRUST_FLAGS)
+    try:
+        yield directory, Path(path.name)
+    finally:
+        os.close(directory)
+
+
+@contextmanager
+def _trust_snapshot(directory, target):
+    # Keep the first inode open through commit, so its number cannot be reused.
+    if directory is None and target.is_symlink():
+        raise ValueError("Invalid trust file")
+    try:
+        fd = os.open(target, os.O_RDONLY | _TRUST_FLAGS | getattr(os, "O_NONBLOCK", 0), dir_fd=directory)
+    except FileNotFoundError:
+        yield None, b""
+        return
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("Invalid trust file")
+        with open(fd, "rb", closefd=False) as stream:
+            data = stream.read()
+        if directory is not None:
+            yield info, data
+            return
+    finally:
+        os.close(fd)
+    # Windows cannot replace a file with an ordinary open handle.
+    yield info, data
+
+
+def _snapshot_pins(data: bytes, pins: paramiko.HostKeys) -> None:
+    # HostKeys.load reopens a pathname. Parse the admitted bytes instead,
+    # retaining Paramiko's first match for each alias and key algorithm.
+    seen = set()
+    for number, line in enumerate(data.decode().splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        try:
+            entry = paramiko.hostkeys.HostKeyEntry.from_line(line, number)
+        except paramiko.SSHException:
+            continue
+        if entry is not None:
+            for alias in entry.hostnames:
+                pair = (alias, entry.key.get_name())
+                if pair not in seen:
+                    pins.add(*pair, entry.key)
+                    seen.add(pair)
+
+
+def _publish_pins(directory, target, existing, before, updated):
+    stage = temporary_path_for(target)
+    create = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _TRUST_FLAGS
+    fd = os.open(stage, create, 0o600, dir_fd=directory)
+    staged = None
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            staged = os.fstat(fd)
+            stream.write(updated)
+            stream.flush()
+            os.fsync(fd)
+            with _trust_snapshot(directory, target) as (current, data):
+                if ((existing is None) != (current is None) or data != before
+                        or (existing is not None and not os.path.samestat(existing, current))):
+                    raise ValueError("Trust file changed during verification")
+            if os.name == "posix" and existing is not None:
+                owner = existing.st_uid, existing.st_gid
+                if (staged.st_uid, staged.st_gid) != owner:
+                    os.fchown(fd, *owner)
+                os.fchmod(fd, stat.S_IMODE(existing.st_mode))
+            elif os.name == "posix":
+                # An empty file gives us the ordinary creation mode under this
+                # umask and directory ACL without changing the process umask.
+                empty = temporary_path_for(target)
+                mode_fd = os.open(empty, create, 0o666, dir_fd=directory)
+                try:
+                    os.unlink(empty, dir_fd=directory)
+                    os.fchmod(fd, stat.S_IMODE(os.fstat(mode_fd).st_mode))
+                finally:
+                    os.close(mode_fd)
+        if not os.path.samestat(staged, os.lstat(stage, dir_fd=directory)):
+            raise ValueError("Trust staging file changed")
+        os.replace(stage, target, src_dir_fd=directory, dst_dir_fd=directory)
+    except BaseException:
+        try:
+            if staged is None or os.path.samestat(staged, os.lstat(stage, dir_fd=directory)):
+                os.unlink(stage, dir_fd=directory)
+        except FileNotFoundError:
+            pass
+        raise
+    if directory is not None:
+        os.fsync(directory)
+    with _trust_snapshot(directory, target) as (saved, data):
+        if saved is None or not os.path.samestat(staged, saved) or data != updated:
+            raise ValueError("Could not verify saved pin")
+        return data
 
 
 def _updated_pins(text: str, review: HostKeyReview, spelling: str) -> str:
@@ -1554,51 +1666,26 @@ class SSHProbe:
     def trust_host_key(self, fingerprint: str, previous: str | None) -> None:
         path = Path(self.config.known_hosts_path or "")
         host = normalize_ssh_host(self.config.host)
-        if not host or not self.config.strict_host_key_checking:
+        if not host or not path.name or not self.config.strict_host_key_checking:
             raise ValueError("Invalid SSH trust target")
         name = _pin_name(host, self.config.port)
-        if path.is_symlink() or (path.exists() and not path.is_file()):
-            raise ValueError("Invalid trust file")
-        # Removing duplicate spellings requires a stable snapshot across the
-        # fresh handshake, not only while staging the atomic file replacement.
-        before = path.read_bytes() if path.exists() else b""
-        try:
-            with self._client(bootstrap=True, observe_only=True):
-                raise ValueError("Expected a host key refusal")
-        except HostKeyReview as review:
-            if (review.name != name or review.key.fingerprint != fingerprint
-                    or review.fingerprints()["previous_fingerprint"] != previous):
-                raise ValueError("Host key changed during verification") from None
-            with _known_hosts_lock(str(path)):
-                path.parent.mkdir(parents=True, exist_ok=True)
-                if path.is_symlink() or (path.exists() and not path.is_file()):
-                    raise ValueError("Invalid trust file")
-                updated = _updated_pins(before.decode(), review, self._configured_pin_name())
-
-                @contextmanager
-                def unchanged():
-                    yield not path.is_symlink() and (path.read_bytes() if path.exists() else b"") == before
-
-                # Admin can run as root while the UI reads a user-owned file.
-                existing = path.stat() if os.name == "posix" and path.exists() else None
-
-                def write_pins(stream):
-                    stream.write(updated.encode())
-                    if existing is not None:
-                        stream.flush()
-                        fd = stream.fileno()
-                        staged = os.fstat(fd)
-                        owner = existing.st_uid, existing.st_gid
-                        if (staged.st_uid, staged.st_gid) != owner:
-                            os.fchown(fd, *owner)
-                        os.fchmod(fd, stat.S_IMODE(existing.st_mode))
-
-                if not write_atomically(path, write_pins, binary=True, commit_guard=unchanged,
-                                        mode=0o600 if existing is not None else None):
-                    raise ValueError("Trust file changed during verification")
-                pins = paramiko.HostKeys(str(path)).lookup(name)
-                if not pins or pins.get(review.key.get_name()) != review.key:
-                    raise ValueError("Could not verify saved pin")
+        lock = _known_hosts_lock(str(path))
+        with (_trust_directory(path) as (directory, target),
+              _trust_snapshot(directory, target) as (existing, before)):
+            try:
+                with self._client(bootstrap=True, observe_only=True, trust_snapshot=before):
+                    raise ValueError("Expected a host key refusal")
+            except HostKeyReview as review:
+                if (review.name != name or review.key.fingerprint != fingerprint
+                        or review.fingerprints()["previous_fingerprint"] != previous):
+                    raise ValueError("Host key changed during verification") from None
+                with lock:
+                    updated = _updated_pins(before.decode(), review, self._configured_pin_name()).encode()
+                    saved = _publish_pins(directory, target, existing, before, updated)
+                    pins = paramiko.HostKeys()
+                    _snapshot_pins(saved, pins)
+                    if not pins.check(name, review.key):
+                        raise ValueError("Could not verify saved pin")
 
     def _configured_pin_name(self) -> str:
         # Only a spelling of the same endpoint may participate in hash matching.
@@ -1607,14 +1694,16 @@ class SSHProbe:
         return _pin_name(raw if raw.lower() == host else host or self.config.host, self.config.port)
 
     def _client(self, *, _cancel: _WorkerCancellation | None = None, bootstrap: bool = False,
-                observe_only: bool = False):
+                observe_only: bool = False, trust_snapshot: bytes | None = None):
         client = _NoLoginClient() if observe_only else _BootstrapClient() if bootstrap else paramiko.SSHClient()
         sock = None
         if _cancel is not None:
             _cancel.register(client)
         try:
             if self.config.strict_host_key_checking:
-                if self.config.known_hosts_path:
+                if trust_snapshot is not None:
+                    _snapshot_pins(trust_snapshot, client.get_host_keys())
+                elif self.config.known_hosts_path:
                     known_hosts_path = Path(self.config.known_hosts_path)
                     if known_hosts_path.is_file():
                         client.load_host_keys(str(known_hosts_path))
@@ -1628,7 +1717,7 @@ class SSHProbe:
                     client.set_missing_host_key_policy(paramiko.RejectPolicy())
 
             connect_host = normalize_ssh_host(self.config.host) or self.config.host
-            if self.config.known_hosts_path and Path(self.config.known_hosts_path).is_file():
+            if trust_snapshot is not None or (self.config.known_hosts_path and Path(self.config.known_hosts_path).is_file()):
                 _load_endpoint_pins(client.get_host_keys(), _pin_name(connect_host, self.config.port),
                                     self._configured_pin_name())
 
