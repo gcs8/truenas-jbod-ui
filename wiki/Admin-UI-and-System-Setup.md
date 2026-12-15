@@ -354,8 +354,11 @@ container restart counts.
 Override these URLs in Admin's environment if the services run elsewhere.
 Compose uses its internal service names, not the host's published ports.
 On Kubernetes, missing, blank or unchanged Compose defaults copied from an
-older `.env.example` select loopback. The Admin check uses `ADMIN_PORT`
-(default `8002`). A different URL overrides the corresponding check.
+older `.env.example` select loopback. Admin checks port `8002`, not the host
+port published by `ADMIN_PORT`. If Admin listens on a different port, set
+`ADMIN_CONTAINER_ADMIN_LIVEZ_URL`. For separate pods, use the fully qualified
+Service name, for example `http://enclosure-ui.storage.svc.example.test:8000/livez`.
+Replace `storage` and `example.test` with your namespace and cluster domain.
 
 | Variable | Kubernetes | Compose without a socket |
 | --- | --- | --- |

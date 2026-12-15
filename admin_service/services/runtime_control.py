@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import logging
 import os
 import socket
 import threading
@@ -18,14 +19,19 @@ from admin_service.services.runtime_health import health_payload
 from app.request_context import request_id_headers
 
 
+logger = logging.getLogger(__name__)
+
 DOCKER_UNAVAILABLE = "Docker did not respond. Check the socket and its permissions."
+DOCKER_ERROR = "Docker returned an error."
 DOCKER_DENIED = "Docker denied access to the socket. Check its permissions."
 DOCKER_NOT_FOUND = "Docker did not find any of the configured containers. Check their names."
-DOCKER_FAILURES = (DOCKER_UNAVAILABLE, DOCKER_DENIED, DOCKER_NOT_FOUND)
+DOCKER_FAILURES = (DOCKER_UNAVAILABLE, DOCKER_DENIED, DOCKER_NOT_FOUND, DOCKER_ERROR)
 
 
 class DockerRuntimeError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 class RuntimeBusyError(DockerRuntimeError):
@@ -122,18 +128,29 @@ class DockerRuntimeService:
         try:
             containers = self._request_json("GET", "/containers/json?all=1")
         except DockerRuntimeError as exc:
-            reason = DOCKER_DENIED if isinstance(exc.__cause__, PermissionError) else DOCKER_UNAVAILABLE
-            raise DockerRuntimeError(reason) from exc
+            # Record the cause without copying socket paths or daemon response bodies.
+            cause = f"HTTP {exc.status}" if exc.status is not None else type(exc.__cause__ or exc).__name__
+            logger.warning("Docker inventory failed: %s", cause)
+            if exc.status in (401, 403) or isinstance(exc.__cause__, PermissionError):
+                reason = DOCKER_DENIED
+            elif exc.status is not None:
+                reason = DOCKER_ERROR
+            else:
+                reason = DOCKER_UNAVAILABLE
+            raise DockerRuntimeError(reason, status=exc.status) from exc
         if not isinstance(containers, list) or any(not isinstance(item, dict) for item in containers):
-            raise DockerRuntimeError(DOCKER_UNAVAILABLE)
+            logger.warning("Docker inventory failed: invalid container list")
+            raise DockerRuntimeError(DOCKER_ERROR)
         by_name = {}
         for container in containers:
             names = container.get("Names") or []
             if not isinstance(names, list):
-                raise DockerRuntimeError(DOCKER_UNAVAILABLE)
+                logger.warning("Docker inventory failed: invalid container names")
+                raise DockerRuntimeError(DOCKER_ERROR)
             for name in names:
                 by_name[str(name).lstrip("/")] = container
         if not any(meta["name"] in by_name for meta in self.managed_containers.values()):
+            logger.warning("Docker inventory failed: %s", DOCKER_NOT_FOUND)
             raise DockerRuntimeError(DOCKER_NOT_FOUND)
         return by_name
 
@@ -251,7 +268,7 @@ class DockerRuntimeService:
 
         if response.status >= 300:
             detail = payload.decode("utf-8", errors="replace")
-            raise DockerRuntimeError(f"Docker runtime returned HTTP {response.status}: {detail}")
+            raise DockerRuntimeError(f"Docker runtime returned HTTP {response.status}: {detail}", status=response.status)
         return payload
 
     def _build_status_payload(self, key: str, container: dict[str, Any] | None) -> dict[str, Any]:

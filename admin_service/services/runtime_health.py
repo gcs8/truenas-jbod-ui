@@ -129,7 +129,8 @@ def _run_probe(key: str, url: str, deadline: float, result: dict) -> None:
 def health_payload(settings: AdminSettings, services: dict, mode: str) -> dict[str, Any]:
     timeout = min(5.0, max(0.1, settings.container_version_probe_timeout_seconds))
     deadline = time.monotonic() + timeout
-    ports = {"ui": 8000, "history": 8001, "admin": settings.port}
+    # ADMIN_PORT publishes a host port, not the listener inside the pod.
+    ports = {"ui": 8000, "history": 8001, "admin": 8002}
     probes = {}
     observations: dict[str, dict] = {}
     for key, meta in services.items():

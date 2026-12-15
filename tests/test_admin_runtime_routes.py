@@ -118,7 +118,7 @@ class RuntimeHealthTests(unittest.TestCase):
             sock.assert_not_called()
 
     def test_real_settings_resolve_shipped_blank_and_custom_urls(self) -> None:
-        env = {"KUBERNETES_SERVICE_HOST": "cluster.example.test", "ADMIN_DOCKER_SOCKET_PATH": " ", "ADMIN_PORT": "9002"}
+        env = {"KUBERNETES_SERVICE_HOST": "cluster.example.test", "ADMIN_DOCKER_SOCKET_PATH": " ", "ADMIN_PORT": "8082"}
         shipped = {
             "ADMIN_CONTAINER_UI_LIVEZ_URL": "http://enclosure-ui:8000/livez",
             "ADMIN_CONTAINER_HISTORY_LIVEZ_URL": " ",
@@ -139,7 +139,7 @@ class RuntimeHealthTests(unittest.TestCase):
                     dial.reset_mock()
                     self.assertEqual(service.status_payload()["mode"], "kubernetes")
                     self.assertCountEqual([c.args[0] for c in dial.call_args_list],
-                                          [ui, ("127.0.0.1", 8001), ("127.0.0.1", 9002)])
+                                          [ui, ("127.0.0.1", 8001), ("127.0.0.1", 8002)])
             os.environ["KUBERNETES_SERVICE_HOST"] = " "
             self.assertEqual(service.mode, "unknown")
             self.assertEqual(self._runtime().mode, "unknown")
@@ -171,8 +171,33 @@ class RuntimeHealthTests(unittest.TestCase):
             with patch.object(service, "_probe_running_version", side_effect=AssertionError):
                 self.assertEqual(service.running_container_keys(), ["ui"])
 
+    def test_docker_inventory_reports_denials_and_http_errors_without_echoing_the_response(self) -> None:
+        service = self._runtime()
+        for status in (None, 401, 403, 500):
+            with (
+                self.subTest(status=status), patch.dict(os.environ, {}, clear=True),
+                patch("pathlib.Path.exists", return_value=True),
+                patch("admin_service.services.runtime_control.UnixSocketHTTPConnection") as connection,
+                patch("socket.create_connection", side_effect=TimeoutError),
+            ):
+                if status is None:
+                    connection.return_value.request.side_effect = PermissionError("private marker")
+                else:
+                    response = connection.return_value.getresponse.return_value
+                    response.status = status
+                    response.read.return_value = b"private marker"
+                with self.assertLogs("admin_service.services.runtime_control", level="WARNING") as logs:
+                    payload = project_runtime_observation(service.status_payload())
+                if status == 500:
+                    self.assertEqual(payload["detail"], "Docker returned an error.")
+                else:
+                    self.assertIn("denied access", payload["detail"])
+                self.assertNotIn("private marker", json.dumps(payload))
+                self.assertIn(str(status or "PermissionError"), logs.output[0])
+                self.assertNotIn("private marker", "".join(logs.output))
+
     def test_busy_workers_are_isolated_and_do_not_delay_refresh_or_shutdown(self) -> None:
-        service = self._runtime(container_version_probe_timeout_seconds=0.1)
+        service = self._runtime(container_version_probe_timeout_seconds=0.5)
         release = threading.Event()
         workers = []
 
