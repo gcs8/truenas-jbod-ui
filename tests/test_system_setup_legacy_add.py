@@ -819,14 +819,20 @@ class LegacySystemAddServiceTests(_LegacyConfigMixin, unittest.TestCase):
                 loaded = serialize_systems(load_settings(create_directories=False))[0]
                 payload = _loaded_form_payload(loaded, label="Renamed")
                 service = SystemSetupService(str(self.config_path))
-                for path in (payload["ssh_key_path"], ""):
-                    saved, _ = service.save_system(SystemSetupRequest(**dict(payload, ssh_key_path=path)))
+                self.assertEqual(payload["ssh_key_path"], "/run/ssh/id_truenas")
+                omitted = {k: v for k, v in payload.items() if k != "ssh_key_path"}
+                for unchanged in (payload, omitted):
+                    saved, _ = service.save_system(SystemSetupRequest(**unchanged))
                     self.assertNotIn("key_path", self._raw_entry()["ssh"])
                     self.assertEqual(saved.ssh.key_path, "/run/ssh/id_truenas")
                     reloaded = serialize_systems(load_settings(create_directories=False))[0]
                     self.assertEqual(reloaded["ssh_key_path"], saved.ssh.key_path)
                     self.assertFalse(reloaded["ssh_key_path_explicit"])
-                self.assertEqual(payload["ssh_key_path"], "/run/ssh/id_truenas")
+                service.save_system(SystemSetupRequest.model_validate(dict(payload, ssh_key_path="")))
+                self.assertEqual(self._raw_entry()["ssh"]["key_path"], "")
+                reloaded = serialize_systems(load_settings(create_directories=False))[0]
+                self.assertEqual(reloaded["ssh_key_path"], "")
+                self.assertTrue(reloaded["ssh_key_path_explicit"])
 
     def test_ssh_only_legacy_system_is_refused(self) -> None:
         before = self._write(

@@ -88,8 +88,13 @@ class SSHKeyPermissionTests(unittest.TestCase):
             })
             alias = self.root / "alias"
             alias.symlink_to(self.root)
-            for directory, runtime in ((alias / "public", "/runtime"), (self.root, "/runtime"), (public, "/run/ssh")):
-                with patch.dict(os.environ, KEY_LIBRARY_EXTERNAL_DIR=str(directory), KEY_LIBRARY_EXTERNAL_RUNTIME_DIR=runtime):
+            (self.root / "ssh").mkdir()  # alias/ssh now resolves to the managed directory.
+            (self.root / "rsa").write_bytes((public / "rsa").read_bytes())
+            for directory, runtime in ((alias / "public", "/runtime"), (self.root, "/runtime"),
+                                       (public, "/run/ssh"), (public, alias / "ssh")):
+                with self.subTest(directory=directory, runtime=runtime), patch.dict(
+                    os.environ, KEY_LIBRARY_EXTERNAL_DIR=str(directory), KEY_LIBRARY_EXTERNAL_RUNTIME_DIR=str(runtime)
+                ):
                     listed = self.admin_list()
                     self.assertEqual(listed["keys"], [])
                     self.assertTrue(listed["ssh_key_warnings"])
@@ -163,9 +168,22 @@ class SSHKeyPermissionTests(unittest.TestCase):
             alias.symlink_to(public, target_is_directory=True)
             login = dict(platform="linux", host="example.test", bootstrap_user="root", bootstrap_password="fixture",
                          install_sudo_rules=False)
-            for path in (alias / "wrong", f"{public}/./reader", f"{public}/../outside", "/runtime/reader"):
+            # Even after the pathname check, the opened file must be outside both mounts.
+            external = SSHKeyManager(self.settings.config_file).external
+            external.check_path(str(self.key))
+            self.key.unlink()
+            self.key.symlink_to(public / "bare")
+            with self.assertRaisesRegex(ValueError, "Platform keys"):
+                external.read_manual(self.key)
+            sidecar = self.root / "manual"
+            sidecar.mkdir()
+            sidecar.with_suffix(".pub").symlink_to(public / "bare")
+            for path in (alias / "wrong", f"{public}/./reader", f"{public}/../outside", "/runtime/reader",
+                         f"{sidecar}/", f"{sidecar}/."):
                 for action in ("preflight", "bootstrap"):
-                    request("system-setup/" + action, dict(login, service_key_path=str(path)), 400)
+                    with self.subTest(path=path, action=action):
+                        request("system-setup/" + action, dict(login, service_key_path=str(path)), 400)
+            request("system-setup/preflight", dict(login, service_key_name="managed", service_key_path="/runtime/key"), 400)
             for key in result["keys"]:
                 self.assertTrue(key["read_only"])
                 self.assertEqual(key["source"], "external")

@@ -133,6 +133,25 @@ class ExternalSSHKeys:
             raise ValueError("Platform keys work only in the UI for SSH login. Use a password here. "
                              "For account setup, select the platform key from the list.")
 
+    def read_manual(self, path: Path) -> bytes:
+        """Recheck the actual open file before the legacy reader consumes it."""
+        if not (self.public or self.runtime):
+            return path.read_bytes()
+        try:
+            flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+            with os.fdopen(os.open(path, flags), "rb") as stream:
+                fd = stream.fileno()
+                opened = os.fstat(fd)
+                target = os.readlink(f"/proc/self/fd/{fd}")
+                if not stat.S_ISREG(opened.st_mode) or not os.path.isabs(target):
+                    raise ValueError(_INVALID)
+                self.check_path(target)
+                if not os.path.samestat(opened, os.stat(target)):
+                    raise ValueError(_INVALID)
+                return stream.read()
+        except OSError:
+            raise ValueError("Cannot verify the selected SSH key file in Admin.") from None
+
     def resolve(self, name: str | None, expected: str | None) -> tuple[str, str]:
         # Resolve only a validated name in the current directory snapshot. A
         # missing or changed selection must never fall through to a path read.

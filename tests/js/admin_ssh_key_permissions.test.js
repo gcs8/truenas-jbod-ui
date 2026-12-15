@@ -25,7 +25,7 @@ test("the key-list refresh shows configured warnings even without a selectable k
   assert.equal(note.textContent, "");
 });
 
-test("edit, refresh, manual setup and New system preserve key ownership", () => {
+test("edit, refresh, manual setup and New system preserve key ownership", async (t) => {
   const elements = { setupSshExistingKey: {}, setupSshKeyMode: {}, setupSshEnabled: { checked: true },
     setupSshKeyPath: {}, setupSshKeyHelp: {} };
   const managed = { name: "reader", runtime_private_path: "/run/ssh/reader" };
@@ -64,4 +64,9 @@ test("edit, refresh, manual setup and New system preserve key ownership", () => 
   elements.setupSshExistingKey.value = "";
   ctx.syncKeyMode();
   assert.equal(elements.setupSshKeyPath.value, "");
+  await t.test("Start Fresh preselects a managed key after the Compose picker has been drawn", () => {
+    edit(null);
+    assert.equal(elements.setupSshExistingKey.value, managed.name);
+    assert.equal(elements.setupSshKeyPath.value, managed.runtime_private_path);
+  });
 });

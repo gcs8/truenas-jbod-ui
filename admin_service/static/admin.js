@@ -4638,6 +4638,10 @@
     if (!elements.setupSshKeyMode) return;
     if (!system) {
       elements.setupSshKeyMode.value = defaultKeyMode();
+      if (state.sshKeys.length && !state.sshKeys.some((key) => key.source === "external")) {
+        renderSshKeyOptions(state.sshKeys[0].name);
+        applySelectedKey();
+      }
     } else if (matching) {
       elements.setupSshKeyMode.value = "reuse";
       renderSshKeyOptions(sshKeyOption(matching));

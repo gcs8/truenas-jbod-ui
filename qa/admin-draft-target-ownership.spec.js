@@ -152,7 +152,7 @@ async function candidateResponse(request, device = "sda") {
   await request.respond({ system_id: request.system, target_system_id: request.target, candidates: [candidate(request.target, device)] });
 }
 
-test("editing a label preserves an implicit SSH path through the real config writer", async ({ page }, testInfo) => {
+test("the real config writer preserves an implicit SSH path until Password only is selected", async ({ page }, testInfo) => {
   const config = testInfo.outputPath("system.yaml");
   const configStep = (body) => JSON.parse(execFileSync(process.env.PYTHON || "python", ["-c", `
 import json, os, sys, yaml
@@ -187,11 +187,17 @@ print(json.dumps(serialize_systems(load_settings(create_directories=False))[0]))
   await page.locator('[data-existing-system-id="box"]').click();
   await expect(page.locator("#setup-ssh-key-help")).toHaveText("Default: /run/ssh/id_truenas (not set in config)");
   await page.locator("#setup-system-label").fill("Renamed");
-  const posted = page.waitForRequest(r => r.method() === "POST" && r.url().endsWith("/api/admin/system-setup"));
-  await page.locator("#setup-create-button").click();
-  const body = (await posted).postDataJSON();
-  expect(body.ssh_key_path).toBe("/run/ssh/id_truenas");
-  expect(configStep(body)).toMatchObject({ label: "Renamed", ssh_key_path: body.ssh_key_path, ssh_key_path_explicit: false });
+  for (const passwordOnly of [false, true]) {
+    if (passwordOnly) {
+      await page.locator("#setup-ssh-key-mode").selectOption("none");
+      await page.locator("#setup-ssh-password").fill("synthetic-login");
+    }
+    const posted = page.waitForRequest(r => r.method() === "POST" && r.url().endsWith("/api/admin/system-setup"));
+    await page.locator("#setup-create-button").click();
+    const body = (await posted).postDataJSON();
+    expect(body.ssh_key_path).toBe(passwordOnly ? "" : "/run/ssh/id_truenas");
+    expect(configStep(body)).toMatchObject({ label: "Renamed", ssh_key_path: body.ssh_key_path, ssh_key_path_explicit: passwordOnly });
+  }
 });
 
 test("save acknowledgement retains later typing and its discard guard", async ({ page }) => {
