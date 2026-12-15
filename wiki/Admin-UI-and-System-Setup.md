@@ -326,24 +326,36 @@ socket, the cards show container state, restart needs, running versions and the
 latest stable release. You can start, stop or restart the main UI and History
 and pause them for maintenance.
 
-Without the socket, Admin checks each service directly. **Up** means `/livez`
+If Docker cannot answer or none of the configured names match, Admin explains
+why controls are unavailable and checks the services directly. If only some
+names match, Docker controls remain available for those containers and missing
+ones show **Unknown**.
+
+Without the socket, Admin also checks each service directly. **Up** means `/livez`
 answered HTTP 200 with `status: ok`. **Down** means the check returned a server
 error (HTTP 5xx). **Unknown** means Admin could not verify health, for example
 a timeout, a redirect or an invalid reply. It does not mean the container
 stopped. Cards show the reported version and response time when available.
 There are no service controls in this mode.
 
-On Kubernetes (including k3s), `KUBERNETES_SERVICE_HOST` selects same-pod
-checks when the socket is unavailable. Set `ADMIN_RUNTIME=kubernetes` on Admin
-to force this mode even if the socket is mounted. Restart or update through
-your deployment (GitOps or kubectl). No Kubernetes API access or service
-account token is needed. Admin displays `POD_NAME`, `POD_NAMESPACE` and
+On Kubernetes (including k3s), a nonblank `KUBERNETES_SERVICE_HOST` selects
+same-pod checks even with a mounted socket. Set `ADMIN_RUNTIME=kubernetes` to
+force this mode or `ADMIN_RUNTIME=docker` to use a mounted Docker socket instead.
+Restart or update services through your deployment (GitOps or kubectl).
+Set `ADMIN_AUTO_STOP_SECONDS=0` on Kubernetes. Otherwise the timer stops Admin
+and Kubernetes normally starts it again, repeating the cycle.
+
+No Kubernetes API access or service account token is needed. Admin displays
+`POD_NAME`, `POD_NAMESPACE` and
 `NODE_NAME` only if supplied, for example via the downward API fields
 `metadata.name`, `metadata.namespace` and `spec.nodeName`. It cannot see
 container restart counts.
 
 Override these URLs in Admin's environment if the services run elsewhere.
 Compose uses its internal service names, not the host's published ports.
+On Kubernetes, missing, blank or unchanged Compose defaults copied from an
+older `.env.example` select loopback. The Admin check uses `ADMIN_PORT`
+(default `8002`). A different URL overrides the corresponding check.
 
 | Variable | Kubernetes | Compose without a socket |
 | --- | --- | --- |
@@ -351,9 +363,11 @@ Compose uses its internal service names, not the host's published ports.
 | `ADMIN_CONTAINER_HISTORY_LIVEZ_URL` | `http://127.0.0.1:8001/livez` | `http://enclosure-history:8001/livez` |
 | `ADMIN_CONTAINER_ADMIN_LIVEZ_URL` | `http://127.0.0.1:8002/livez` | `http://127.0.0.1:8002/livez` |
 
-Use direct HTTP or HTTPS URLs without credentials. Read-only checks send a
-GET, never follow redirects and accept at most 16 KiB. They run together on
-refresh. `ADMIN_CONTAINER_VERSION_PROBE_TIMEOUT_SECONDS` defaults to 1.5
+Use direct HTTP or HTTPS URLs without credentials. Only the read-only health
+checks described here use these limits, not the version lookup when Docker
+controls work. Health checks send a GET, never follow redirects and accept
+at most 16 KiB. They run together on refresh.
+`ADMIN_CONTAINER_VERSION_PROBE_TIMEOUT_SECONDS` defaults to 1.5
 seconds, limited to 0.1 through 5 seconds for these checks.
 
 ### Runtime behavior

@@ -349,7 +349,7 @@ def admin_health_fixture(mode: str) -> dict:
         status = "unknown" if mode == "unknown" else ("down" if key == "history" else "up")
         runtime["containers"].append({
             "key": key, "label": label, "lifecycle_state": status, "lifecycle_label": status.title(),
-            "status_text": {"unknown": "Could not verify service health.", "up": "Health check passed.",
+            "status_text": {"unknown": "Health check timed out.", "up": "Health check passed.",
                             "down": "Health check failed (HTTP 503)."}[status],
             "running_version": "1.2.3" if status == "up" else None,
             "response_ms": None if status == "unknown" else 2,

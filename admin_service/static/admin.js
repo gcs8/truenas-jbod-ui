@@ -686,7 +686,7 @@
     }
     if (elements.sessionBanner) {
       if (state.runtime?.mode === "kubernetes") {
-        elements.sessionBanner.textContent = "Admin stopped. Restart it through your Kubernetes deployment, then reload this page.";
+        elements.sessionBanner.textContent = "Admin stopped. Kubernetes normally restarts it. Reload this page in a moment.";
       } else {
         const command = document.createElement("code");
         command.textContent = ADMIN_START_COMMAND;
@@ -736,7 +736,7 @@
       // The browser clock alone cannot prove the sidecar stopped (#418): say the
       // deadline passed and keep the page usable until a request actually fails.
       if (state.runtime?.mode === "kubernetes") {
-        elements.sessionBanner.textContent = "The auto-stop time has passed. If saving stops working, check your Kubernetes deployment.";
+        elements.sessionBanner.textContent = "The auto-stop time has passed. Kubernetes normally restarts Admin. If saving stops working, reload in a moment.";
       } else {
         const command = document.createElement("code");
         command.textContent = ADMIN_START_COMMAND;
@@ -1049,19 +1049,23 @@
       return;
     }
     const runtime = state.runtime || {};
+    let detail;
     if (runtime.mode === "kubernetes") {
       const pod = runtime.pod || {};
-      elements.runtimeDetail.textContent = [
-        "Managed by Kubernetes — restart or update through your deployment (GitOps/kubectl).",
+      const identity = [
         pod.name && `Pod: ${pod.name}`,
         pod.namespace && `Namespace: ${pod.namespace}`,
         pod.node && `Node: ${pod.node}`,
-      ].filter(Boolean).join(" ");
+      ].filter(Boolean).join(" · ");
+      detail = "Managed by Kubernetes. Restart or update services through your deployment.";
+      if (identity) detail += ` ${identity}`;
+    } else if (runtime.available) {
+      detail = `Container controls are available.${runtime.version_detail ? ` ${runtime.version_detail}` : ""}`;
     } else {
-      elements.runtimeDetail.textContent = runtime.available
-        ? `Container controls are available.${runtime.version_detail ? ` ${runtime.version_detail}` : ""}`
-        : "Start, stop and restart are unavailable here. Health checks show which services respond.";
+      detail = "Start, stop and restart are unavailable here. Health checks show which services respond.";
+      if (runtime.mode === "docker" && runtime.detail) detail = `${runtime.detail} ${detail}`;
     }
+    if (elements.runtimeDetail.textContent !== detail) elements.runtimeDetail.textContent = detail;
     const containers = Array.isArray(runtime.containers) ? runtime.containers : [];
     elements.runtimeCards.replaceChildren(...containers.map((container) => renderRuntimeCardElement(container)));
   }
@@ -1118,7 +1122,7 @@
 
     const versionGrid = document.createElement("div");
     versionGrid.className = "runtime-version-grid";
-    if (!state.runtime.available || state.runtime.mode === "kubernetes") {
+    if (!state.runtime?.available || state.runtime?.mode === "kubernetes") {
       const elapsed = Number.isFinite(container.response_ms) ? `${container.response_ms} ms` : "Unavailable";
       versionGrid.append(
         createRuntimeVersionRow("Version", formatRuntimeMetaValue(container.running_version)),
@@ -1134,7 +1138,7 @@
     code.textContent = String(container.name || container.key || "");
     nameLine.appendChild(code);
     versionGrid.append(
-      createRuntimeVersionRow("Running", formatRuntimeMetaValue(container.running_version, container.running ? "Unavailable" : "Stopped")),
+      createRuntimeVersionRow("Running", formatRuntimeMetaValue(container.running_version, container.running === false ? "Stopped" : "Unavailable")),
       createRuntimeVersionRow("Latest", formatRuntimeMetaValue(container.latest_version))
     );
 

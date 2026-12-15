@@ -18,6 +18,12 @@ from admin_service.services.runtime_health import health_payload
 from app.request_context import request_id_headers
 
 
+DOCKER_UNAVAILABLE = "Docker did not respond. Check the socket and its permissions."
+DOCKER_DENIED = "Docker denied access to the socket. Check its permissions."
+DOCKER_NOT_FOUND = "Docker did not find any of the configured containers. Check their names."
+DOCKER_FAILURES = (DOCKER_UNAVAILABLE, DOCKER_DENIED, DOCKER_NOT_FOUND)
+
+
 class DockerRuntimeError(RuntimeError):
     pass
 
@@ -71,7 +77,7 @@ class UnixSocketHTTPConnection(http.client.HTTPConnection):
 class DockerRuntimeService:
     def __init__(self, settings: AdminSettings) -> None:
         self.settings = settings
-        self.socket_path = settings.docker_socket_path
+        self.socket_path = settings.docker_socket_path.strip()
         self.pending_restart_keys: set[str] = set()
         self.managed_containers = {
             "ui": {
@@ -96,35 +102,49 @@ class DockerRuntimeService:
 
     @property
     def mode(self) -> str:
-        if os.getenv("ADMIN_RUNTIME", "").strip().lower() == "kubernetes":
+        override = os.getenv("ADMIN_RUNTIME", "").strip().lower()
+        in_cluster = bool(os.getenv("KUBERNETES_SERVICE_HOST", "").strip())
+        if override == "kubernetes" or (in_cluster and override != "docker"):
             return "kubernetes"
         try:
-            if Path(self.socket_path).exists():
+            if self.socket_path and Path(self.socket_path).exists():
                 return "docker"
         except OSError:
             pass
-        return "kubernetes" if os.getenv("KUBERNETES_SERVICE_HOST") else "unknown"
+        return "unknown"
 
     @property
     def available(self) -> bool:
         return self.mode == "docker"
+
+    def _docker_inventory(self) -> dict[str, dict[str, Any]]:
+        self._require_control()
+        try:
+            containers = self._request_json("GET", "/containers/json?all=1")
+        except DockerRuntimeError as exc:
+            reason = DOCKER_DENIED if isinstance(exc.__cause__, PermissionError) else DOCKER_UNAVAILABLE
+            raise DockerRuntimeError(reason) from exc
+        if not isinstance(containers, list) or any(not isinstance(item, dict) for item in containers):
+            raise DockerRuntimeError(DOCKER_UNAVAILABLE)
+        by_name = {}
+        for container in containers:
+            names = container.get("Names") or []
+            if not isinstance(names, list):
+                raise DockerRuntimeError(DOCKER_UNAVAILABLE)
+            for name in names:
+                by_name[str(name).lstrip("/")] = container
+        if not any(meta["name"] in by_name for meta in self.managed_containers.values()):
+            raise DockerRuntimeError(DOCKER_NOT_FOUND)
+        return by_name
 
     def status_payload(self) -> dict[str, Any]:
         mode = self.mode
         if mode != "docker":
             return health_payload(self.settings, self.managed_containers, mode)
         try:
-            containers = self._request_json("GET", "/containers/json?all=1")
-            if not isinstance(containers, list) or any(not isinstance(item, dict) for item in containers):
-                raise DockerRuntimeError("Invalid container list.")
-        except DockerRuntimeError:
-            fallback = "kubernetes" if os.getenv("KUBERNETES_SERVICE_HOST") else "unknown"
-            return health_payload(self.settings, self.managed_containers, fallback)
-
-        by_name: dict[str, dict[str, Any]] = {}
-        for container in containers:
-            for name in container.get("Names") or []:
-                by_name[str(name).lstrip("/")] = container
+            by_name = self._docker_inventory()
+        except DockerRuntimeError as exc:
+            return {**health_payload(self.settings, self.managed_containers, mode), "detail": str(exc)}
 
         container_payloads = [
             self._build_status_payload(key, by_name.get(meta["name"]))
@@ -142,17 +162,13 @@ class DockerRuntimeService:
         }
 
     def running_container_keys(self, keys: list[str] | tuple[str, ...] | None = None) -> list[str]:
-        self._require_control()
-        requested = set(keys or self.managed_containers.keys())
-        payload = self.status_payload()
-        if not payload.get("available"):
-            raise DockerRuntimeError(
-                str(payload.get("detail") or "Docker runtime status is unavailable.")
-            )
+        # Maintenance must only use Docker's inventory, never infer a safe stop
+        # from a liveness check or wait for version probes.
+        by_name = self._docker_inventory()
+        requested = set(keys or self.managed_containers)
         return [
-            item["key"]
-            for item in payload.get("containers", [])
-            if item.get("key") in requested and item.get("running")
+            key for key, meta in self.managed_containers.items()
+            if key in requested and str(by_name.get(meta["name"], {}).get("State")).lower() == "running"
         ]
 
     @property
@@ -281,12 +297,12 @@ class DockerRuntimeService:
             "label": meta["label"],
             "description": meta["description"],
             "status": "unavailable",
-            "status_text": "Docker control unavailable",
-            "running": False,
+            "status_text": "Docker did not find this container.",
+            "running": None,
             "health": None,
             "restart_required": key in self.pending_restart_keys,
-            "lifecycle_state": "down",
-            "lifecycle_label": "Down",
+            "lifecycle_state": "unknown",
+            "lifecycle_label": "Unknown",
             "can_stop": False,
             "can_start": False,
             "can_restart": False,

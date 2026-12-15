@@ -22,7 +22,7 @@ from admin_service.services.esxi_host_prep import (
     ESXiHostPrepService,
 )
 from admin_service.services.maintenance import AdminMaintenanceService
-from admin_service.services.runtime_control import DockerRuntimeService
+from admin_service.services.runtime_control import DOCKER_FAILURES, DockerRuntimeService
 from app import __version__
 from app.config import (
     SSHConfig,
@@ -194,7 +194,7 @@ def build_offline_recovery_state(
         "expired": True,
         "summary": "Admin's auto-stop time has passed.",
         "next_step": (
-            "Check your Kubernetes deployment and reload this page."
+            "Kubernetes normally restarts Admin. Reload this page in a moment."
             if kubernetes
             else "It stops on its own and does not come back by itself. If this page "
             "stops responding, run `docker compose up -d enclosure-admin` "
@@ -786,10 +786,16 @@ def project_runtime_observation(runtime_payload: dict[str, Any] | None) -> dict[
     if mode == "kubernetes":
         pod = payload.get("pod") or {}
         metadata["pod"] = {key: pod[key] for key in ("name", "namespace", "node") if pod.get(key)}
+    detail = None
+    if not available:
+        if "mode" not in metadata:
+            detail = "Docker runtime control is unavailable."
+        elif mode == "docker" and payload.get("detail") in DOCKER_FAILURES:
+            detail = payload["detail"]
     return {
         **metadata,
         "available": available,
-        "detail": None if available or mode else "Docker runtime control is unavailable.",
+        "detail": detail,
         "version_state": payload.get("version_state"),
         "version_detail": payload.get("version_detail"),
         "containers": containers,
@@ -802,7 +808,7 @@ def annotate_runtime_versions(
 ) -> dict[str, Any]:
     payload = dict(runtime_payload or {})
     # A health observation is not a container lifecycle or release comparison.
-    if payload.get("mode") in ("kubernetes", "unknown"):
+    if not payload.get("available"):
         return payload
     containers = [dict(item) for item in payload.get("containers", [])]
     release_payload = dict(release_status or {})
@@ -825,7 +831,9 @@ def annotate_runtime_versions(
             release_state = str(release_payload.get("status") or "unknown")
             release_summary = str(release_payload.get("summary") or "Checking for updates...")
 
-        if not item.get("running"):
+        if item.get("running") is None:
+            sync_state, sync_summary = "unknown", ""
+        elif not item["running"]:
             sync_state = "stopped"
             sync_summary = "Container is not running."
         elif item.get("version_probe_error"):
