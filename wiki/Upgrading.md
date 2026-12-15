@@ -40,7 +40,7 @@ For [v0.24.5](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOT
   `enclosure-history` `environment:` if you keep yours and need a different
   value.
 
-For [v0.24.4](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.4.md),
+For [v0.24.4](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/archive/RELEASE_NOTES_0.24.4.md),
 allow `POST /api/admin/system-setup/preflight` if anything in front of Admin
 allows only listed routes. On Linux and QuantaStor hosts with sudo older than
 1.9.10, or a version setup cannot recognize (**Check setup** shows the mode),

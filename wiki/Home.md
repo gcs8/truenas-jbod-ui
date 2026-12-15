@@ -26,8 +26,8 @@ and the
 [release wrap](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_WRAP_0.24.5.md).
 See [[Upgrading]] before changing an existing deployment. For upgrades from
 v0.24.3, read the
-[v0.24.4 release notes](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.4.md)
-and [release wrap](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_WRAP_0.24.4.md).
+[v0.24.4 release notes](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/archive/RELEASE_NOTES_0.24.4.md)
+and [release wrap](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/archive/RELEASE_WRAP_0.24.4.md).
 For upgrades from v0.24.2, read the
 [v0.24.3 release notes](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/archive/RELEASE_NOTES_0.24.3.md)
 and [release wrap](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/archive/RELEASE_WRAP_0.24.3.md).

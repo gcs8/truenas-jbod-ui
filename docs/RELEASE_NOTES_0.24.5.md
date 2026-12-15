@@ -25,4 +25,4 @@ This stable patch makes Admin's account setup verify SSH host keys, review and o
 
 Existing hosts keep their current keys and sudo rules until setup runs again.
 
-For upgrades from older releases, read the [v0.24.4 notes](RELEASE_NOTES_0.24.4.md), [v0.24.3 notes](archive/RELEASE_NOTES_0.24.3.md), [v0.24.2 notes](archive/RELEASE_NOTES_0.24.2.md), [v0.24.1 notes](archive/RELEASE_NOTES_0.24.1.md), [v0.24.0 notes](RELEASE_NOTES_0.24.0.md), and [Upgrading](https://github.com/gcs8/truenas-jbod-ui/wiki/Upgrading). See the [changelog](../CHANGELOG.md) for the full change list.
+For upgrades from older releases, read the [v0.24.4 notes](archive/RELEASE_NOTES_0.24.4.md), [v0.24.3 notes](archive/RELEASE_NOTES_0.24.3.md), [v0.24.2 notes](archive/RELEASE_NOTES_0.24.2.md), [v0.24.1 notes](archive/RELEASE_NOTES_0.24.1.md), [v0.24.0 notes](RELEASE_NOTES_0.24.0.md), and [Upgrading](https://github.com/gcs8/truenas-jbod-ui/wiki/Upgrading). See the [changelog](../CHANGELOG.md) for the full change list.
