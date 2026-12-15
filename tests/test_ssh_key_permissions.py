@@ -36,6 +36,88 @@ class SSHKeyPermissionTests(unittest.TestCase):
         route = next(route for route in router.routes if route.path == "/api/admin/ssh-keys")
         return json.loads(asyncio.run(route.endpoint()).body)
 
+    def test_public_directory_filters_unsafe_entries_and_matches_runtime_paths(self):
+        from admin_service.route_support import serialize_systems
+
+        manager = SSHKeyManager(self.settings.config_file)
+        managed = manager.generate_keypair("local")
+        public = self.root / "public"
+        public.mkdir()
+        line = managed["public_key"]
+        (public / "reader").write_text(line + " old")
+        (public / "reader.pub").write_text(line + " main reader\n")
+        (public / "bare").write_text(line)
+        (public / "alias").symlink_to(public / "bare")
+        (public / "large.pub").write_text(line + " " + "a" * 65536)
+        (public / "broken").write_text("ssh-ed25519 ABCD")
+        (public / "multiple").write_text(line + "\n" + line)
+        (public / "mixed.pub").write_text(line + " BEGIN OPENSSH PRIVATE KEY")
+        self.key.chmod(0o600)
+        self.settings.systems = [SystemConfig(id="one", ssh=SSHConfig(key_path="/runtime/reader")),
+                                 SystemConfig(id="two", ssh=SSHConfig(enabled=True))]
+        with patch.dict(os.environ, KEY_LIBRARY_EXTERNAL_DIR=str(public), KEY_LIBRARY_EXTERNAL_RUNTIME_DIR="/runtime"):
+            listed = self.admin_list()
+            self.assertEqual([k["name"] for k in listed["keys"]], ["local", "bare", "reader"])
+            row = listed["keys"][-1]
+            self.assertEqual(row["comment"], "main reader")
+            self.assertEqual(row["algorithm"], "ssh-ed25519")
+            self.assertEqual(row["fingerprint"], managed["fingerprint"])
+            self.assertEqual(row["used_by"], ["one"])
+            self.assertEqual(len(listed["ssh_key_warnings"]), 5)
+            self.assertFalse(serialize_systems(self.settings)[1]["ssh_key_path"])
+            with self.assertRaisesRegex(ValueError, "read-only"):
+                SSHKeyManager(self.settings.config_file).generate_keypair("reader")
+
+    def test_admin_http_installs_only_validated_external_public_keys(self):
+        from tests.test_admin_auth import ADMIN_TEST_PUBLIC_ORIGIN, create_app, invoke_asgi
+        from tests.account_bootstrap_fixture import FakeProbe
+        from admin_service.services.account_bootstrap import ServiceAccountBootstrapService
+        from functools import partial
+
+        source = SSHKeyManager(str(self.root / "fixture" / "config.yaml")).generate_keypair("fixture")
+        public = self.root / "public"
+        public.mkdir()
+        (public / "reader.pub").write_text(source["public_key"] + " fixture")
+        (public / "bare").write_text(source["public_key"])
+        private = Path(source["private_path"]).read_bytes()
+        (public / "wrong").write_bytes(private)
+        app = create_app()
+
+        def request(path, payload=None, expected=200):
+            status, _, body = asyncio.run(invoke_asgi(
+                app, "/api/admin/" + path, method="POST" if payload else "GET", origin=ADMIN_TEST_PUBLIC_ORIGIN,
+                request_body=json.dumps(payload).encode() if payload else b"",
+            ))
+            self.assertFalse(any(part in body for part in private.splitlines()))
+            self.assertEqual(status, expected)
+            return json.loads(body)
+
+        with (patch.dict(os.environ, KEY_LIBRARY_EXTERNAL_DIR=str(public), KEY_LIBRARY_EXTERNAL_RUNTIME_DIR="/runtime"),
+              patch("admin_service.routes.reload_app_settings", return_value=self.settings),
+              patch("admin_service.routes.ServiceAccountBootstrapService",
+                    partial(ServiceAccountBootstrapService, probe_factory=FakeProbe)),
+              self.assertLogs(level="DEBUG") as logs):
+            result = request("ssh-keys")
+            self.assertEqual([k["name"] for k in result["keys"]], ["bare", "reader"])
+            self.assertTrue(result["ssh_key_warnings"])
+            refusal = request("ssh-keys/generate", {"name": "reader"}, 400)
+            self.assertIn("read-only", refusal["detail"])
+            for key in result["keys"]:
+                self.assertTrue(key["read_only"])
+                self.assertEqual(key["source"], "external")
+                self.assertEqual(key["runtime_private_path"], "/runtime/" + key["name"])
+                payload = dict(platform="linux", host="example.test", bootstrap_user="root", bootstrap_password="fixture",
+                               service_key_path=key["admin_key_path"], service_public_key=key["public_key"],
+                               install_sudo_rules=False)
+                self.assertTrue(request("system-setup/preflight", payload)["ok"])
+                FakeProbe.last_stdin = None
+                self.assertTrue(request("system-setup/bootstrap", payload)["ok"])
+                self.assertIn(source["public_key"], FakeProbe.last_stdin or "")
+            (public / "reader.pub").write_bytes(private)  # Replaced after selection.
+            request("system-setup/preflight", payload, 400)
+            request("system-setup/bootstrap", payload, 400)
+        self.assertFalse(any(part.decode() in "\n".join(logs.output) for part in private.splitlines()))
+
     def test_admin_list_uses_application_owner_and_group_not_reader_identity(self):
         with patch.dict(os.environ, APP_UID="21001", APP_GID="21002"):
             for uid, gid, mode, warns in (

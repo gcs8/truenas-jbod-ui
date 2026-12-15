@@ -540,6 +540,9 @@ class ServiceAccountBootstrapService:
         if requires_sudo and payload.bootstrap_sudo_password:
             # The script travels on stdin, which a piped sudo password would share.
             raise ValueError(BOOTSTRAP_SUDO_PASSWORD_UNSUPPORTED_DETAIL)
+        if check_only and payload.service_key_path:
+            # Preflight can validate the platform public half without a private key.
+            self.key_manager.external.resolve(payload.service_key_path, payload.service_public_key)
         key = None if check_only else self._resolve_public_key(payload)
         ssh_config = SSHConfig(
             enabled=True,
@@ -800,8 +803,14 @@ class ServiceAccountBootstrapService:
         }
 
     def _resolve_public_key(self, payload: SystemSetupBootstrapRequest) -> tuple[str, str]:
+        if payload.service_key_path:
+            external = self.key_manager.external.resolve(payload.service_key_path, payload.service_public_key)
+            if external:
+                return external
         if payload.service_key_name:
             for key in self.key_manager.list_keys():
+                if key.get("source") == "external":
+                    continue
                 if key.get("name") == payload.service_key_name and key.get("public_key"):
                     return str(key["public_key"]).strip(), f"managed key {payload.service_key_name}"
 

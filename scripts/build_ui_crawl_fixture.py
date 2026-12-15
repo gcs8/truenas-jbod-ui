@@ -297,6 +297,12 @@ def _script_json_env(directory: Path) -> Environment:
 
 
 ADMIN_BOOTSTRAP = {
+    "ssh_keys": [{
+        "name": "fixture-reader", "source": "external", "read_only": True,
+        "algorithm": "ssh-ed25519", "fingerprint": "SHA256:syntheticPublicFingerprint",
+        "admin_key_path": "/run/fixture-public/fixture-reader",
+        "runtime_private_path": "/run/fixture-private/fixture-reader",
+    }],
     "systems": [
         {
             "id": "synthetic-system",
@@ -312,6 +318,7 @@ ADMIN_BOOTSTRAP = {
             "api_password_configured": True,
             "ssh_enabled": True,
             "ssh_host": "nas.example.test",
+            "ssh_key_path": "/run/fixture-private/fixture-reader",
             "storage_views": [
                 {
                     "id": "synthetic-view",
@@ -467,7 +474,7 @@ async def build() -> dict:
         "admin-quantastor-ha:/api/admin/state": ADMIN_BOOTSTRAP_QUANTASTOR_HA,
         "admin:/api/admin/backups": {"available": True, "classes": {}, "targets": [], "artifacts": []},
         "admin:/api/admin/backups/policy": {"policies": {}, "targets": []},
-        "admin:/api/admin/ssh-keys": {"keys": []},
+        "admin:/api/admin/ssh-keys": {"keys": ADMIN_BOOTSTRAP["ssh_keys"]},
         "admin:/api/admin/history/orphaned": {"orphaned_systems": []},
         "admin:/api/admin/storage-views/live-enclosures": {"enclosures": []},
         "admin:/api/admin/storage-views/candidates": {"candidates": []},

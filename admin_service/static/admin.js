@@ -227,6 +227,7 @@
     setupSshKeyMode: document.getElementById("setup-ssh-key-mode"),
     setupSshKeyPath: document.getElementById("setup-ssh-key-path"),
     setupSshExistingKey: document.getElementById("setup-ssh-existing-key"),
+    setupPlatformKeyBadge: document.getElementById("setup-platform-key-badge"),
     setupRefreshKeysButton: document.getElementById("setup-refresh-keys-button"),
     setupGenerateKeyName: document.getElementById("setup-generate-key-name"),
     setupGenerateKeyButton: document.getElementById("setup-generate-key-button"),
@@ -4618,8 +4619,12 @@
     return "id_truenas";
   }
 
+  function sshKeyOption(key) {
+    return key.source === "external" ? `external:${key.name}` : key.name;
+  }
+
   function getSshKeyByName(name) {
-    return state.sshKeys.find((key) => key.name === name) || null;
+    return state.sshKeys.find((key) => sshKeyOption(key) === name) || null;
   }
 
   function renderSshKeyOptions(preferredName = "") {
@@ -4627,17 +4632,20 @@
       return;
     }
     if (!state.sshKeys.length) {
-      elements.setupSshExistingKey.innerHTML = '<option value="">No SSH keys found under config/ssh</option>';
+      elements.setupSshExistingKey.innerHTML = '<option value="">No SSH keys found</option>';
       elements.setupSshExistingKey.value = "";
       return;
     }
     const options = state.sshKeys.map((key) => {
-      const label = `${key.name} (${key.algorithm || "ssh"})`;
-      return `<option value="${escapeHtml(key.name)}">${escapeHtml(label)}</option>`;
+      const source = key.source === "external" ? " · Provided by the platform" : "";
+      const label = `${key.name} (${key.algorithm || "ssh"})${source}`;
+      return `<option value="${escapeHtml(sshKeyOption(key))}">${escapeHtml(label)}</option>`;
     });
-    elements.setupSshExistingKey.innerHTML = options.join("");
-    const selectedName = preferredName && getSshKeyByName(preferredName) ? preferredName : state.sshKeys[0].name;
-    elements.setupSshExistingKey.value = selectedName;
+    elements.setupSshExistingKey.innerHTML = '<option value="">No key selected</option>' + options.join("");
+    // Never silently substitute a different key for a removed platform key.
+    const managedOnly = !state.sshKeys.some((key) => key.source === "external");
+    const fallback = managedOnly && !preferredName.startsWith("external:") ? state.sshKeys[0].name : "";
+    elements.setupSshExistingKey.value = getSshKeyByName(preferredName) ? preferredName : fallback;
   }
 
   function applySelectedKey() {
@@ -4653,6 +4661,8 @@
   }
 
   function syncKeyHelp() {
+    const badge = elements.setupPlatformKeyBadge;
+    badge?.classList.add("hidden");
     if (elements.setupSshKeyWarnings) {
       elements.setupSshKeyWarnings.textContent = (state.sshKeyWarnings || []).join(" ");
     }
@@ -4671,9 +4681,10 @@
     if (mode === "reuse") {
       const selectedKey = getSshKeyByName(elements.setupSshExistingKey?.value);
       if (!selectedKey) {
-        elements.setupSshKeyHelp.textContent = "No keys yet. Create one, or type a path.";
+        elements.setupSshKeyHelp.textContent = state.sshKeys.length ? "No key selected" : "No keys yet. Create one, or type a path.";
         return;
       }
+      if (selectedKey.source === "external") badge?.classList.remove("hidden");
       elements.setupSshKeyHelp.textContent = `Using ${selectedKey.runtime_private_path || selectedKey.private_path} (${selectedKey.fingerprint}).`;
       return;
     }
@@ -4683,10 +4694,11 @@
       return;
     }
     if (mode === "none") {
-      elements.setupSshKeyHelp.textContent = "The app will log in with the SSH password only.";
+      elements.setupSshKeyHelp.textContent = "No key selected";
       return;
     }
-    elements.setupSshKeyHelp.textContent = `Key path: ${elements.setupSshKeyPath?.value || "/run/ssh/id_truenas"}.`;
+    const path = elements.setupSshKeyPath?.value.trim();
+    elements.setupSshKeyHelp.textContent = path ? `Key path: ${path}.` : "No key selected";
   }
 
   function syncKeyMode() {
@@ -5507,12 +5519,13 @@
     );
     if (matchingKey && elements.setupSshKeyMode && elements.setupSshExistingKey) {
       elements.setupSshKeyMode.value = "reuse";
-      renderSshKeyOptions(matchingKey.name);
-      elements.setupSshExistingKey.value = matchingKey.name;
+      renderSshKeyOptions(sshKeyOption(matchingKey));
       applySelectedKey();
     } else {
       if (elements.setupSshKeyMode) {
-        elements.setupSshKeyMode.value = system.ssh_key_path ? "manual" : "none";
+        const offerPlatformKeys = !system.ssh_password_configured && state.sshKeys.some((key) => key.source === "external");
+        elements.setupSshKeyMode.value = system.ssh_key_path ? "manual" : (offerPlatformKeys ? "reuse" : "none");
+        if (elements.setupSshExistingKey) elements.setupSshExistingKey.value = "";
       }
       if (elements.setupSshKeyPath) {
         elements.setupSshKeyPath.value = system.ssh_key_path || "";
@@ -5831,6 +5844,13 @@
       const selectedKey = getSshKeyByName(elements.setupSshExistingKey?.value);
       if (!selectedKey?.name) {
         throw new Error("Choose an existing SSH key pair before running the bootstrap.");
+      }
+      if (selectedKey.source === "external") {
+        return {
+          service_key_name: null,
+          service_key_path: selectedKey.admin_key_path,
+          service_public_key: selectedKey.public_key,
+        };
       }
       return {
         service_key_name: selectedKey.name,

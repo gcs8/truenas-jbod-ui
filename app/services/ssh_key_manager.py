@@ -13,6 +13,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
 from app.config import Settings
 from app.services.atomic_write import write_atomically
+from app.services.external_ssh_keys import ExternalSSHKeys
 
 
 def configured_key_paths(settings: Settings) -> tuple[str, ...]:
@@ -53,7 +54,13 @@ def private_key_warnings(paths: tuple[str, ...]) -> list[str]:
 
 def list_keys_with_warnings(manager: SSHKeyManager, settings: Settings) -> tuple[list[dict[str, Any]], list[str]]:
     # A configured key need not be in the picker directory or parseable.
-    return manager.list_keys(), private_key_warnings(configured_key_paths(settings))
+    warnings = private_key_warnings(configured_key_paths(settings))
+    keys = manager.list_keys(warnings=warnings)
+    for key in keys:
+        if key.get("source") == "external":
+            key["used_by"] = [system.id for system in settings.systems
+                              if system.ssh.key_path == key["runtime_private_path"]]
+    return keys, warnings
 
 
 class SSHKeyManager:
@@ -61,11 +68,16 @@ class SSHKeyManager:
         self.config_path = Path(config_path)
         self.key_dir = self.config_path.parent / "ssh"
         self.runtime_dir = PurePosixPath(runtime_dir)
+        self.external = ExternalSSHKeys()
 
-    def list_keys(self) -> list[dict[str, Any]]:
-        self.key_dir.mkdir(parents=True, exist_ok=True)
+    def list_keys(self, *, warnings: list[str] | None = None) -> list[dict[str, Any]]:
         keys: list[dict[str, Any]] = []
-        for path in sorted(self.key_dir.iterdir(), key=lambda item: item.name.lower()):
+        # Listing also runs on read-only installs with no managed directory.
+        try:
+            paths = sorted(self.key_dir.iterdir(), key=lambda item: item.name.lower())
+        except FileNotFoundError:
+            paths = []
+        for path in paths:
             if not self._is_private_key_candidate(path):
                 continue
             try:
@@ -75,10 +87,15 @@ class SSHKeyManager:
             except OSError as exc:
                 if exc.errno != errno.ELOOP:  # Replaced by a symlink during listing.
                     raise
+        for key in self.external.entries(warnings if warnings is not None else []):
+            key["fingerprint"] = self._build_fingerprint(key["public_key"])
+            keys.append(key)
         return keys
 
     def generate_keypair(self, name: str) -> dict[str, Any]:
         normalized_name = self._normalize_key_name(name)
+        if any(key["name"].lower() == normalized_name for key in self.external.entries([])):
+            raise ValueError("Platform-provided SSH keys are read-only. Choose another name or update the platform.")
         if not normalized_name:
             raise ValueError("A key name is required.")
 

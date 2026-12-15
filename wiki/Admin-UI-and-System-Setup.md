@@ -193,6 +193,43 @@ Use the SSH section when you want to:
 - generate a fresh Ed25519 keypair
 - inspect the recommended runtime command list for the target host
 
+For a key marked **Provided by the platform**, choose **Use an existing key**
+then check the SHA256 fingerprint against your secret store. **Check setup**
+and **Set up the user** use the public key in Admin, not the UI's private file.
+You still need a separate login for one-time setup. **Save** writes the UI path
+only where configuration is writable. With Git-managed config, put the runtime
+path in `ssh.key_path` in Git. Admin selects the matching key when you reopen
+that system. **No key selected** means Admin has no selection for this form.
+**Type a path** is still available.
+
+#### Kubernetes and secret stores
+
+Set both environment variables on the **Admin container**. For example:
+
+```yaml
+env:
+  - name: KEY_LIBRARY_EXTERNAL_DIR
+    value: /run/reader-public
+  - name: KEY_LIBRARY_EXTERNAL_RUNTIME_DIR
+    value: /run/reader-private
+```
+
+Have an init container copy only public keys to regular files in a dedicated
+volume mounted read-only at `/run/reader-public` in Admin. Mount the matching
+private keys only in the UI at `/run/reader-private`. The second variable tells
+Admin how to build the saved path, not where to look for a key to open.
+For example, `reader.pub` or `reader` in Admin maps to `/run/reader-private/reader`
+in the UI. Use one OpenSSH public line per file (16 KiB maximum). A `.pub` file
+takes precedence over the bare name. Admin skips malformed entries, private
+keys and symlinks, including symlinks in projected Secret volumes. Use regular
+files, not a direct symlinked projection. Rotate or remove these keys through
+the platform, then refresh the list and check the fingerprint again.
+
+Compose needs no changes. Leave both variables unset to use only `config/ssh`
+with the existing `/run/ssh` runtime mount.
+
+#### Saved commands
+
 Saved SSH commands are hidden when an existing system is loaded. The editor
 shows placeholders rather than returning the command text to the browser. The
 server resolves the saved list only when generating the bootstrap permission

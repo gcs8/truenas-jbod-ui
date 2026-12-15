@@ -24,3 +24,24 @@ test("the key-list refresh shows configured warnings even without a selectable k
   await context.loadSshKeys();
   assert.equal(note.textContent, "");
 });
+test("platform keys save the UI path but setup uses only the Admin public mount", () => {
+  const elements = { setupSshExistingKey: {}, setupSshKeyMode: { value: "reuse" }, setupSshEnabled: {checked:true},
+    setupSshKeyPath: {}, setupSshKeyHelp: {} };
+  const state = { sshKeys: [{name: "reader", runtime_private_path: "/run/ssh/reader"},
+    {name: "reader", source: "external", fingerprint: "SHA256:fixture", admin_key_path: "/public/reader",
+      runtime_private_path: "/runtime/reader"}] };
+  const ctx = vm.createContext({ state, elements, escapeHtml: String });
+  vm.runInContext(["sshKeyOption", "renderSshKeyOptions", "getSshKeyByName", "normalizeKeyMode", "applySelectedKey", "syncKeyHelp",
+    "resolveBootstrapServiceKey"].map(fn).join("\n"), ctx);
+  ctx.renderSshKeyOptions("external:reader");
+  ctx.applySelectedKey();
+  ctx.syncKeyHelp();
+  assert.equal(elements.setupSshKeyPath.value, "/runtime/reader");
+  assert.match(elements.setupSshKeyHelp.textContent, /SHA256:fixture/);
+  assert.equal(ctx.resolveBootstrapServiceKey().service_key_path, "/public/reader");
+  state.sshKeys.pop();
+  ctx.renderSshKeyOptions(elements.setupSshExistingKey.value);
+  ctx.applySelectedKey();
+  assert.equal(elements.setupSshKeyPath.value, "");
+  assert.throws(() => ctx.resolveBootstrapServiceKey());
+});

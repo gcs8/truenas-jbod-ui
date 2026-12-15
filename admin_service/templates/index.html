@@ -610,8 +610,8 @@
               <div id="setup-reuse-key-panel" class="key-mode-panel">
                 <div class="inline-grid">
                   <label class="field">
-                    <span>Key</span>
-                    <select id="setup-ssh-existing-key" data-ssh-field></select>
+                    <span>Key <span id="setup-platform-key-badge" class="badge hidden" aria-hidden="true">Provided by the platform</span></span>
+                    <select id="setup-ssh-existing-key" data-ssh-field aria-describedby="setup-ssh-key-help"></select>
                   </label>
                   <button id="setup-refresh-keys-button" class="button secondary small" data-ssh-field type="button">Refresh</button>
                 </div>
