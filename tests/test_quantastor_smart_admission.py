@@ -43,7 +43,7 @@ from app.config import (
     TrueNASConfig,
 )
 from app.models.domain import ManualMapping, SlotView, SmartSummaryView, StorageViewRuntimeView
-from app.services.inventory import InventoryService, _ManualOnlyStorageViewSlots
+from app.services.inventory import InventoryService, _ManualOnlyStorageViewSlots, _SmartIdentityConflict
 from app.services.parsers import ParsedSSHData
 from app.services.profile_registry import ProfileRegistry
 from app.services.slot_detail_store import SlotDetailStore
@@ -129,6 +129,87 @@ UNSIGNED_FIELDS = {
     "bytesRead": "bytes_read",
     "bytesWritten": "bytes_written",
 }
+
+
+class QuantastorSmartIdentityTests(unittest.TestCase):
+    def test_inventory_and_smart_use_the_same_disk_identity(self) -> None:
+        wwn = "5a" * 8
+        scsi = "3" + wwn
+        for ids, expected in (
+            ({"scsiId": scsi, "wwn": "N/A"}, scsi),
+            ({"scsiId": scsi}, scsi),
+            ({"scsiId": scsi, "wwn": wwn}, wwn),
+            ({"scsiId": "none", "wwn": wwn}, wwn),
+            ({"scsiId": "NA", "wwn": wwn}, wwn),
+            ({"scsiId": scsi, "wwn": "5b" * 8}, scsi),
+            ({"scsiId": "unknown", "wwn": wwn}, wwn),
+            ({"scsiId": "0", "wwn": wwn}, wwn),
+        ):
+            with self.subTest(ids=ids), tempfile.TemporaryDirectory() as tmp:
+                service = _service()
+                service.system.ssh.enabled = False
+                service.slot_detail_store = SlotDetailStore(str(Path(tmp) / "details.json"))
+                raw = _raw(disks=[{**DISK_A, **READABLE, **ids}])
+                slots, *_ = service._correlate_quantastor(raw, [], "node-a", ParsedSSHData())
+                bay = slots[0]
+                api = asyncio.run(service._get_slot_smart_summary_for_slot_view(bay))
+                self.assertEqual(api.power_on_hours, 100)
+                self.assertEqual(bay.logical_unit_id, expected)
+                self.assertEqual(api.logical_unit_id, expected)
+                service._parse_smart_payload_for_slot(bay, json.dumps({"logical_unit_id": "0x" + wwn}))
+                with self.assertRaises(_SmartIdentityConflict):
+                    service._parse_smart_payload_for_slot(bay, json.dumps({"logical_unit_id": "0x" + "5b" * 8}))
+
+    def test_unusable_slot_lun_does_not_contradict_a_valid_reading(self) -> None:
+        service = _service()
+        for value in ("N/A", "unknown", "none", "NA", "0", "0-0", "0" * 16):
+            with self.subTest(expected=value):
+                bay = SlotView(slot=0, slot_label="00", row_index=0, column_index=0, logical_unit_id=value)
+                service._merge_smart_summary(bay, SmartSummaryView(logical_unit_id="5a" * 8))
+                service._merge_smart_summary(bay, SmartSummaryView(logical_unit_id="0x0"))
+
+    def test_opaque_lun_still_guards_against_another_disk(self) -> None:
+        service = _service("esxi")
+        for value in ("mpx.vmhba0:C0:T0:L0", "t10.ATA   SYNTHETIC", "50:00:ab:cd:12:34:56:78", "xyz"):
+            with self.subTest(expected=value):
+                bay = SlotView(slot=0, slot_label="00", row_index=0, column_index=0, logical_unit_id=value)
+                service._merge_smart_summary(bay, SmartSummaryView(logical_unit_id=f" {value.upper()} "))
+                with self.assertRaises(_SmartIdentityConflict):
+                    service._parse_smart_payload_for_slot(bay, json.dumps({"logical_unit_id": "0x" + "5a" * 8}))
+                with self.assertRaises(_SmartIdentityConflict):
+                    service._merge_smart_summary(bay, SmartSummaryView(logical_unit_id="mpx.vmhba0:C0:T1:L0"))
+
+    def test_persistent_id_replaces_only_nonempty_placeholders(self) -> None:
+        service = _service()
+        scsi = "3" + "5a" * 8
+        opaque = "50:00:ab:cd:12:34:56:78"
+        for fields, persistent_id, lun in (
+            ({"wwn": "", "scsiId": ""}, "/dev/sda", None),
+            ({"wwn": None, "scsiId": None}, "/dev/sda", None),
+            ({"wwn": "N/A", "scsiId": scsi}, scsi, scsi),
+            ({"wwn": "N/A", "scsiId": scsi, "devicePath": "/dev/sdb"}, scsi, scsi),
+            ({"eui64": "unknown", "scsiId": scsi}, scsi, scsi),
+            ({"wwn": f" {opaque} ", "scsiId": "t10.ATA   SYNTHETIC"}, opaque, opaque),
+            ({"wwn": "N/A", "scsiId": "x" * 256}, "x" * 256, "x" * 256),
+        ):
+            with self.subTest(fields=fields):
+                raw = _raw(disks=[{**DISK_A, **fields}])
+                bays, *_ = service._correlate_quantastor(raw, [], "node-a", ParsedSSHData())
+                self.assertEqual((bays[0].gptid, bays[0].logical_unit_id), (persistent_id, lun))
+
+    def test_serialless_disks_do_not_share_a_placeholder_identity(self) -> None:
+        service = _service()
+        identities = set()
+        # Different occupants can reuse both the bay and the device path.
+        for disk_id in ("disk-a", "disk-b"):
+            disk = dict(DISK_A, id=disk_id, serialNumber=None, wwn="N/A", scsiId="0-0")
+            bays, *_ = service._correlate_quantastor(_raw(disks=[disk]), [], "node-a", ParsedSSHData())
+            bay = bays[0]
+            self.assertTrue(bay.present)
+            self.assertIsNone(bay.logical_unit_id)
+            self.assertIsNone(service._build_quantastor_smart_summary(bay).logical_unit_id)
+            identities.add(service._smart_disk_identity(bay))
+        self.assertEqual(len(identities), 2)
 
 
 class QuantastorNegativeUnsignedReadingTests(unittest.TestCase):
@@ -579,6 +660,30 @@ class QuantastorSavedSlotDetailTests(unittest.TestCase):
         self.assertIsNone(persisted.rotation_rate_rpm)
         self.assertEqual(persisted.unread_fields, ["logical_block_size", "physical_block_size", "rotation_rate_rpm"])
         self.assertEqual(persisted.power_on_hours, 100)
+
+    def test_saved_placeholder_ids_are_not_restored_by_a_serial_match(self) -> None:
+        raw = _raw(disks=[dict(DISK_A, id=None, devicePath=None)])
+        record = _service()._build_quantastor_disk_records(raw, "node-a")[0]
+        old = _slot_from_record(record, logical_unit_id="N/A", gptid="N/A", model="SAVED-MODEL")
+        self._save(old, None, legacy=True)
+        _, bay = self._reload(raw)
+        self.assertEqual(bay.model, "SAVED-MODEL")  # The serial admitted the saved row.
+        self.assertIsNone(bay.logical_unit_id)
+        self.assertIsNone(bay.gptid)
+
+    def test_saved_wwn_matches_after_upgrade_with_equivalent_scsi_id(self) -> None:
+        wwn = "0x" + "5A" * 8
+        raw = _raw(disks=[{**DISK_A, "wwn": wwn, "scsiId": "3" + "5a" * 8}])
+        service = _service()
+        bays, *_ = service._correlate_quantastor(raw, [], "node-a", ParsedSSHData())
+        # Earlier releases saved the WWN spelling even when scsiId was present.
+        before = bays[0].model_copy(update={"logical_unit_id": wwn})
+        self._save(before, SmartSummaryView(available=True, logical_unit_id=wwn, power_on_hours=123), legacy=True)
+        service.slot_detail_store = SlotDetailStore(self.path)
+        persisted = service._build_persisted_smart_summary(bays[0])
+        if persisted is None:
+            self.fail("the saved WWN no longer matches the same disk")
+        self.assertEqual(persisted.power_on_hours, 123)
 
     def test_saved_non_negative_block_sizes_are_still_shown_after_reload(self) -> None:
         # Control: a real cached reading fills a poll that omits it.

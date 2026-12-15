@@ -190,6 +190,7 @@ from app.services.proxmox_api import ProxmoxClient, proxmox_request_destination
 from app.services.quantastor_api import QuantastorRESTClient, quantastor_request_destination
 from app.services.placement_index import AMBIGUOUS, AliasClaims
 from app.services.platform_pool_members import build_esxi_topology_members, build_linux_topology_members
+from app.services.quantastor_smart import canonical_lun, is_placeholder_lun, quantastor_lun, reported_lun, smart_map_lookup
 from app.services.quantastor_placement import quantastor_bay_claims
 from app.services.parsers import (
     CORE_ZPOOL_STATUS_BY_DEVICE_OPTIONAL_COMMAND,  # noqa: F401
@@ -5921,6 +5922,9 @@ class InventoryService(
                         continue
                 if field_name in UNSIGNED_SLOT_DETAIL_FIELDS and self._unsigned_block_size(cached_value) is None:
                     continue
+                if quantastor and field_name in ("logical_unit_id", "gptid") and isinstance(cached_value, str):
+                    if is_placeholder_lun(cached_value):
+                        continue  # Older entries stored placeholder WWNs in both fields.
                 if field_name in ("smart_device_names", "device_name") and quantastor:
                     # A QuantaStor path names a device on one node only, and a
                     # saved name cannot show which. Device names and SMART
@@ -7440,6 +7444,8 @@ class InventoryService(
                     summary = self._merge_missing_smart_fields(summary, self._merge_smart_summary(slot_view, ssh_summary))
                 elif not summary.available:
                     summary.unavailable_reason = smart_failure_reason(ssh_error)
+                    if isinstance(ssh_error, SmartSshFailure) and ssh_error.public_message:
+                        summary.message = ssh_error.public_message
             if self._admit_smart_summary_to_saved_row(
                 slot_view,
                 summary,
@@ -7840,29 +7846,9 @@ class InventoryService(
                 identities[i], generations[i],
             ) else self._replaced_disk_smart_summary())) for i in ordered_slots]
 
-    async def _fetch_smart_summary_over_ssh(
-        self,
-        candidates: list[str],
-        hosts: list[str] | None = None,
-        device_type: str | None = None,
-        slot_view: SlotView | None = None,
-    ) -> tuple[SmartSummaryView | None, str | None]:
-        if not self.system.ssh.enabled:
-            ssh_disabled = "SMART detail needs SSH on this system, and SSH is turned off."
-            return None, SmartSshFailure(ssh_disabled, kind="ssh_disabled", public_message=ssh_disabled)
+    def _smart_ssh_attempts(self, candidates: list[str], device_type: str | None):
+        attempts: list[tuple[str, str, str, str, tuple[tuple[str, Any], ...]]] = []
 
-        host_candidates = [normalize_text(host) for host in (hosts or []) if normalize_text(host)]
-        if not host_candidates:
-            host_candidates = [None]
-        attempts: list[
-            tuple[
-                str,
-                str,
-                str,
-                str,
-                tuple[tuple[str, Any], ...],
-            ]
-        ] = []
         for candidate in candidates:
             # Remote inventory names are not trusted. Refuse oversized paths
             # before building commands or passing identifiers to log limiters.
@@ -7890,9 +7876,22 @@ class InventoryService(
                         self._linux_nvme_enrichment_command_parsers(device_path),
                     )
                 )
+        return attempts
 
-        if not attempts:
-            return None, None
+    async def _fetch_smart_summary_over_ssh(
+        self,
+        candidates: list[str],
+        hosts: list[str] | None = None,
+        device_type: str | None = None,
+        slot_view: SlotView | None = None,
+    ) -> tuple[SmartSummaryView | None, str | None]:
+        if not self.system.ssh.enabled:
+            ssh_disabled = "SMART detail needs SSH on this system, and SSH is turned off."
+            return None, SmartSshFailure(ssh_disabled, kind="ssh_disabled", public_message=ssh_disabled)
+
+        host_candidates = [normalize_text(host) for host in (hosts or []) if normalize_text(host)]
+        if not host_candidates:
+            host_candidates = [None]
 
         def parse_primary(result: SSHCommandResult | None) -> SmartSummaryView | None:
             if result is None or result.local_failure is not None or not result.stdout.strip():
@@ -7926,7 +7925,20 @@ class InventoryService(
                     commands.append(command_parser[0])
             return commands
 
+        lookup = smart_map_lookup(candidates, slot_view) if self.system.truenas.platform == "quantastor" else None
+        direct = self._smart_ssh_attempts(lookup.direct if lookup else candidates, device_type)
+        initial = [lookup.command] if lookup and lookup.command else [attempt[2] for attempt in direct[:1]]
+        if not initial:
+            return None, lookup.resolve({}, self._smartctl_ssh_failure)[1] if lookup else None
+
+        def host_attempts(by_command: dict[str, SSHCommandResult]):
+            if not lookup:
+                return direct, None
+            paths, error = lookup.resolve(by_command, self._smartctl_ssh_failure)
+            return self._smart_ssh_attempts(paths, device_type), error
+
         last_error: str | None = None
+        map_error: SmartSshFailure | None = None
         with perf_stage(
             "smart.ssh.fetch",
             candidate_count=len(candidates),
@@ -7935,6 +7947,7 @@ class InventoryService(
             for target_host in host_candidates:
                 def planner(results: list[SSHCommandResult]) -> list[str]:
                     result_by_command = {result.command: result for result in results}
+                    attempts, _ = host_attempts(result_by_command)
                     skipped_candidate: str | None = None
                     for attempt in attempts:
                         candidate, _device_path, json_command, _text_command, _nvme_parsers = attempt
@@ -7957,13 +7970,17 @@ class InventoryService(
 
                 planned_results = await self._run_ssh_planned_commands(
                     planner,
-                    initial_commands=[attempts[0][2]],
+                    initial_commands=initial,
                     host=target_host,
                 )
-                result_by_command = {
-                    result.command: result
-                    for result in planned_results
-                }
+                result_by_command = {result.command: result for result in planned_results}
+                attempts, error = host_attempts(result_by_command)
+                # Backoff and connection refusals can return without invoking the
+                # planner. A standby without active maps must not hide an owner error.
+                if error and error.kind in {"unsupported_dm", "unverified_dm", "invalid_map_reply"}:
+                    map_error = map_error or error
+                elif error:
+                    last_error = last_error or error
                 skipped_candidate: str | None = None
                 for attempt in attempts:
                     candidate, device_path, json_command, text_command, nvme_parsers = attempt
@@ -8026,7 +8043,7 @@ class InventoryService(
                     )
                     skipped_candidate = candidate
 
-        return None, last_error
+        return None, last_error or map_error
 
     def _smartctl_ssh_failure(self, result: SSHCommandResult, device_path: str) -> SmartSshFailure:
         device = _public_device_path(device_path)
@@ -10404,12 +10421,18 @@ class InventoryService(
                 else parse_size_to_bytes(disk.get("size"))
             )
             disk_id = normalize_value_text(disk.get("id"))
-            identifier, _ = resolve_persistent_id(
-                normalize_text(disk.get("wwn")),
-                normalize_text(disk.get("eui64")),
-                normalize_text(disk.get("devicePath")),
-                disk_id,
-            )
+            wwn, eui = disk.get("wwn"), disk.get("eui64")
+            lunid = quantastor_lun(disk) or reported_lun(wwn) or reported_lun(disk.get("scsiId"))
+            path = normalize_text(disk.get("devicePath"))
+            identifier, label = resolve_persistent_id(reported_lun(wwn), reported_lun(eui), path, disk_id)
+            # Empty fields never supplied an ID. Only replace a discarded
+            # placeholder, not an existing path-based identity, on upgrade.
+            if not label and identifier == path and any(
+                isinstance(value, str) and value.strip() and is_placeholder_lun(value) for value in (wwn, eui)
+            ):
+                identifier = lunid or disk_id
+            if identifier and is_placeholder_lun(identifier):
+                identifier = None
             health = self._quantastor_text(disk.get("healthStatus"), disk.get("status"))
             pool_id = normalize_text(
                 str(disk.get("storagePoolId") or disk.get("poolId"))
@@ -10500,7 +10523,7 @@ class InventoryService(
                     identifier=identifier,
                     health=health,
                     pool_name=pool_names.get(pool_id),
-                    lunid=normalize_text(disk.get("wwn") or disk.get("scsiId")),
+                    lunid=lunid,
                     bus=normalize_text(disk.get("transportType") or disk.get("protocol") or disk.get("mediaInterface")),
                     temperature_c=self._extract_quantastor_int(disk, "temperature", "currentTemperature", "currTemp"),
                     last_smart_test_type=None,
@@ -12354,7 +12377,7 @@ class InventoryService(
                 else None
             ),
             transport_protocol=transport_protocol,
-            logical_unit_id=normalize_text(raw_disk.get("wwn") or raw_disk.get("scsiId")) or slot_view.logical_unit_id,
+            logical_unit_id=quantastor_lun(raw_disk) or slot_view.logical_unit_id,
             sas_address=normalize_hex_identifier(raw_disk.get("sasAddress")) or slot_view.sas_address,
             attached_sas_address=normalize_hex_identifier(
                 raw_disk.get("attachedSasAddress")
@@ -17633,8 +17656,18 @@ class InventoryService(
         # Compare overlapping disk identifiers; absence is not contradiction.
         expected = slot_view.logical_unit_id
         returned = summary.logical_unit_id
-        return bool(expected and returned and
-                    normalize_hex_identifier(expected) != normalize_hex_identifier(returned))
+        if not expected or not returned:
+            return False
+        left, right = canonical_lun(expected), canonical_lun(returned)
+        if left is None:
+            # Opaque IDs such as ESXi mpx. paths must still agree.
+            return not is_placeholder_lun(expected) and expected.strip().lower() != returned.strip().lower()
+        if left == right:
+            return False
+        # SMART parsers remove hex padding. Preserve that comparison without
+        # treating two different non-hex identifiers as equal.
+        numeric = normalize_hex_identifier(left)
+        return numeric is None or numeric != normalize_hex_identifier(right)
 
     @staticmethod
     def _parse_smart_payload_for_slot(

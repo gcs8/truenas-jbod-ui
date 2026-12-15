@@ -1313,8 +1313,8 @@ class BootstrapPolicyEvidenceTests(unittest.TestCase):
 
     def run_policy(self, policy, *, both=False, validator="ok", existing=True, active="etc",
                    banner="Sudo version 1.9.10", platform="linux", writes=False, devices=(), installed=None,
-                   preflight=False, symlinks=(), identities=None, aes=None, fragments=None, remove=False,
-                   listing="", groups="operators", state=None):
+                   preflight=False, install=True, symlinks=(), identities=None, aes=None, fragments=None, remove=False,
+                   listing="", groups="operators", state=None, prepare=None, binaries=("/usr/sbin/smartctl", "/usr/local/sbin/smartctl")):
         """Execute only the real policy block, with all paths and visudo remapped.
 
         No account/key operations, real sudo, or host policy files are executed.
@@ -1357,8 +1357,8 @@ class BootstrapPolicyEvidenceTests(unittest.TestCase):
             end = script.index('  permission_target="$sudoers_path"', start)
             block = script[start:end + len('  permission_target="$sudoers_path"')]
             if preflight:
-                check = service._preflight_script(payload)
-                block = check[check.index("  sudoers_dir="):check.index('echo "TNJ_ACCOUNT=')]
+                check = service._preflight_script(payload.model_copy(update={"install_sudo_rules": install}))
+                block = check[check.index("sudoers_dir="):check.index('echo "TNJ_ACCOUNT=')]
                 block += 'echo "TNJ_ACCOUNT=present"; permission_target=\n'
             dev = root / "dev"
             dev.mkdir()
@@ -1366,7 +1366,15 @@ class BootstrapPolicyEvidenceTests(unittest.TestCase):
                 (dev / name).parent.mkdir(parents=True, exist_ok=True)
                 (dev / name).touch()
             for link, target in symlinks:
+                (dev / link).parent.mkdir(parents=True, exist_ok=True)
                 (dev / link).symlink_to(target)
+            if prepare:
+                prepare(root)
+            for binary in binaries:
+                executable = root / binary.lstrip("/")
+                executable.parent.mkdir(parents=True, exist_ok=True)
+                executable.touch(mode=0o755)
+            block = block.replace('"$binary"', f'"{root}$binary"')
             for node, (kind, inquiry) in (identities or {}).items():
                 identity = root / "sys" / node / "device"
                 identity.mkdir(parents=True)
@@ -1374,6 +1382,7 @@ class BootstrapPolicyEvidenceTests(unittest.TestCase):
                 (identity / "inquiry").write_bytes(inquiry)
             block = remap(block).replace("cd /dev", f"cd {shlex.quote(str(dev))}")
             block = block.replace("/var/lib/truenas-jbod-ui", str(root / 'archive'))
+            block = block.replace("/sys/block", str(root / "sys/block"))
             block = block.replace("/sys/class/scsi_generic", str(root / "sys"))
             block = block.replace('-b "$node"', '-f "$node"').replace('-c "$node"', '-f "$node"')
             block = block.replace('timeout 3 /usr/bin/sg_ses -p aes', 'timeout 3 read_aes')
@@ -1384,7 +1393,7 @@ class BootstrapPolicyEvidenceTests(unittest.TestCase):
             if aes is None:
                 aes = "Element type: Array device slot, subenclosure id: 0\nElement index: 1\n" \
                       "number of phys: 1, device slot number: 11\ndevice slot number: 2 bad"
-            stub = policy_stubs(root, target_dir, banner, aes, validator, listing, groups)
+            stub = policy_stubs(root, banner, aes, validator, listing, groups)
             completed = subprocess.run(
                 ['/bin/sh', '-c', 'set -eu\n' + stub + block + '\nprintf "%s\\n" "$permission_target"'],
                 capture_output=True, text=True, timeout=5,
@@ -1419,6 +1428,22 @@ class BootstrapPolicyEvidenceTests(unittest.TestCase):
                 self.assertNotIn("/dev/sd", done.stdout)
             else:
                 self.assertEqual(files, source)
+
+    def test_unsafe_effective_commands_name_only_matching_remaining_sources(self):
+        from admin_service.services.sudo_sources import grant_notes
+
+        rule = "jbodmap ALL=(root) NOPASSWD: "
+        files = {"old": rule + "/usr/bin/date *", "shared": rule + "/usr/bin/id --opt=x,y",
+                 "mixed": rule + "/usr/bin/id -u, /usr/bin/date *"}
+        done, target, _ = self.run_policy("@includedir /etc/sudoers.d\n", fragments=files, remove=True,
+                                         listing="(root) /usr/bin/id -u, /usr/bin/date *, /bin/ls *")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        notes = grant_notes(done.stdout.replace(str(Path(target).parents[2]), ""))
+        self.assertIn("argument contains ,", notes)
+        self.assertIn("date: /etc/sudoers.d/mixed", notes)
+        self.assertIn("ls: source unknown", notes)
+        self.assertNotIn("id: /etc", notes)
+        self.assertEqual(notes.count("/etc/sudoers.d/old"), 1)
 
     def test_managed_effective_arguments_follow_sudo_version(self):
         check_effective_arguments(self)

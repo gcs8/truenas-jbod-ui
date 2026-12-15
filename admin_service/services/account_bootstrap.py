@@ -183,7 +183,7 @@ _BOOTSTRAP_REFUSALS = {
     "linux_admin": "This user has administrative privileges. Use a dedicated service account outside admin groups and without ALL grants.",
     "sudo_validation_failed": "Unable to verify sudo policy: default policy validation failed or exceeded its bounds.",
     "sudo_root_unsupported": "Unable to verify sudo policy: the default policy root is unsupported.",
-    "sudo_rule_limit": "Exact sudo policy exceeds 4096 rules. Upgrade to sudo 1.9.10 or newer and retry.",
+    "sudo_rule_limit": "Exact sudo policy exceeds 4096 rules. Upgrade sudo where available (1.9.10 or newer) and rerun setup.",
     "sudo_no_devices": "No supported devices were found for exact sudo rules. Check device access and retry.",
     "sudo_fragment_invalid": "Unable to verify sudo policy: the requested fragment failed validation.",
     "sudo_fragment_unconfirmed": (
@@ -732,7 +732,7 @@ class ServiceAccountBootstrapService:
             )
             version, mode = match.groups() if match else ("unknown", "exact")
             description = ("regex rules" if mode == "regex" else
-                           "exact per-device rules; re-run setup after adding or replacing disks")
+                           "exact per-device rules; re-run setup after adding or replacing disks or changing physical paths")
             detail += f"\nSudo {version}: {description}."
             row.update(sudo_version=version, sudo_mode=mode, guidance=detail)
         if family == "linux" and (notes := grant_notes(result.stdout)):
@@ -1301,6 +1301,14 @@ printf 'Defaults:%s !requiretty\n' "$user"
 """,
             'grant "/usr/sbin/mdadm --detail --scan"' if mdadm else "",
             r"""base_count=$count
+smart_bins=
+smart_cost=0
+for binary in /usr/sbin/smartctl /usr/local/sbin/smartctl; do
+    if [ -f "$binary" ] && [ -x "$binary" ]; then
+        smart_bins="$smart_bins $binary"
+        smart_cost=$((smart_cost + 2))
+    fi
+done
 devices=$(
     for name in sg* sd* hd* vd* xvd* dasd* mmcblk* boot nvme* disk/by-id/scsi-*; do
         case "$name" in *[!a-zA-Z0-9_./+-]*) continue ;; esac
@@ -1364,7 +1372,9 @@ for node in $devices; do
     # Only generic Linux boot media force a smartctl device type.
     options=-x
     if [ "$node" = boot ]; then options='-d scsi -x'; fi
-    for binary in /usr/sbin/smartctl /usr/local/sbin/smartctl; do
+    # Reserve both reader forms per installed binary, never a partial set.
+    [ $((count + smart_cost)) -le 4096 ] || limit
+    for binary in $smart_bins; do
         grant "$binary $options -j $dev"
         grant "$binary $options $dev"
     done
@@ -1537,7 +1547,7 @@ done""",
             "detail": (
                 "This preview shows regex rules for sudo 1.9.10 or newer. Check setup reports the host's mode. "
                 "Older or unknown versions use exact per-device rules. This preview cannot see the host's devices. "
-                "Re-run setup after adding or replacing disks in that mode. "
+                "Re-run setup after adding or replacing disks or changing physical paths in that mode. "
                 "Bootstrap requires a directly included sudoers.d directory and checks the policy with visudo. "
                 + (
                     "Identify requested. In exact mode, setup installs read-only rules if it finds no SES slots."
