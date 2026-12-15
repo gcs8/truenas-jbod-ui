@@ -190,7 +190,7 @@ from app.services.proxmox_api import ProxmoxClient, proxmox_request_destination
 from app.services.quantastor_api import QuantastorRESTClient, quantastor_request_destination
 from app.services.placement_index import AMBIGUOUS, AliasClaims
 from app.services.platform_pool_members import build_esxi_topology_members, build_linux_topology_members
-from app.services.quantastor_smart import canonical_lun, is_placeholder_lun, quantastor_lun, smart_map_lookup
+from app.services.quantastor_smart import canonical_lun, is_placeholder_lun, quantastor_lun, reported_lun, smart_map_lookup
 from app.services.quantastor_placement import quantastor_bay_claims
 from app.services.parsers import (
     CORE_ZPOOL_STATUS_BY_DEVICE_OPTIONAL_COMMAND,  # noqa: F401
@@ -10421,19 +10421,16 @@ class InventoryService(
                 else parse_size_to_bytes(disk.get("size"))
             )
             disk_id = normalize_value_text(disk.get("id"))
-            # The persistent ID also becomes a strong slot identity (gptid).
-            # Don't replace a placeholder with a reusable device path on a swap.
-            lunid = quantastor_lun(disk)
             wwn, eui = disk.get("wwn"), disk.get("eui64")
+            lunid = quantastor_lun(disk) or reported_lun(wwn) or reported_lun(disk.get("scsiId"))
             path = normalize_text(disk.get("devicePath"))
-            identifier, label = resolve_persistent_id(
-                wwn if isinstance(wwn, str) and not is_placeholder_lun(wwn) else None,
-                eui if isinstance(eui, str) and not is_placeholder_lun(eui) else None,
-                path,
-                disk_id,
-            )
-            if not lunid and not label and identifier == path and ("wwn" in disk or "scsiId" in disk):
-                identifier = disk_id
+            identifier, label = resolve_persistent_id(reported_lun(wwn), reported_lun(eui), path, disk_id)
+            # Empty fields never supplied an ID. Only replace a discarded
+            # placeholder, not an existing path-based identity, on upgrade.
+            if not label and identifier == path and any(
+                isinstance(value, str) and value.strip() and is_placeholder_lun(value) for value in (wwn, eui)
+            ):
+                identifier = lunid or disk_id
             if identifier and is_placeholder_lun(identifier):
                 identifier = None
             health = self._quantastor_text(disk.get("healthStatus"), disk.get("status"))

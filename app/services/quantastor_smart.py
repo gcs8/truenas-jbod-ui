@@ -100,6 +100,11 @@ def canonical_lun(value: object) -> str | None:
     return text
 
 
+def reported_lun(value: object) -> str | None:
+    """Retain opaque inventory identities without admitting them for map lookup."""
+    return value.strip() if isinstance(value, str) and not is_placeholder_lun(value) else None
+
+
 def quantastor_lun(row: Mapping[str, object]) -> str | None:
     """Preserve the saved WWN spelling unless the SCSI ID contradicts it."""
     wwn, scsi = row.get("wwn"), row.get("scsiId")

@@ -162,7 +162,7 @@ class QuantastorSmartIdentityTests(unittest.TestCase):
 
     def test_unusable_slot_lun_does_not_contradict_a_valid_reading(self) -> None:
         service = _service()
-        for value in ("N/A", "unknown", "none", "NA", "0", "0-0", "0000000000000000"):
+        for value in ("N/A", "unknown", "none", "NA", "0", "0-0", "0" * 16):
             with self.subTest(expected=value):
                 bay = SlotView(slot=0, slot_label="00", row_index=0, column_index=0, logical_unit_id=value)
                 service._merge_smart_summary(bay, SmartSummaryView(logical_unit_id="5a" * 8))
@@ -178,6 +178,24 @@ class QuantastorSmartIdentityTests(unittest.TestCase):
                     service._parse_smart_payload_for_slot(bay, json.dumps({"logical_unit_id": "0x" + "5a" * 8}))
                 with self.assertRaises(_SmartIdentityConflict):
                     service._merge_smart_summary(bay, SmartSummaryView(logical_unit_id="mpx.vmhba0:C0:T1:L0"))
+
+    def test_persistent_id_replaces_only_nonempty_placeholders(self) -> None:
+        service = _service()
+        scsi = "3" + "5a" * 8
+        opaque = "50:00:ab:cd:12:34:56:78"
+        for fields, persistent_id, lun in (
+            ({"wwn": "", "scsiId": ""}, "/dev/sda", None),
+            ({"wwn": None, "scsiId": None}, "/dev/sda", None),
+            ({"wwn": "N/A", "scsiId": scsi}, scsi, scsi),
+            ({"wwn": "N/A", "scsiId": scsi, "devicePath": "/dev/sdb"}, scsi, scsi),
+            ({"eui64": "unknown", "scsiId": scsi}, scsi, scsi),
+            ({"wwn": f" {opaque} ", "scsiId": "t10.ATA   SYNTHETIC"}, opaque, opaque),
+            ({"wwn": "N/A", "scsiId": "x" * 256}, "x" * 256, "x" * 256),
+        ):
+            with self.subTest(fields=fields):
+                raw = _raw(disks=[{**DISK_A, **fields}])
+                bays, *_ = service._correlate_quantastor(raw, [], "node-a", ParsedSSHData())
+                self.assertEqual((bays[0].gptid, bays[0].logical_unit_id), (persistent_id, lun))
 
     def test_serialless_disks_do_not_share_a_placeholder_identity(self) -> None:
         service = _service()
@@ -642,6 +660,16 @@ class QuantastorSavedSlotDetailTests(unittest.TestCase):
         self.assertIsNone(persisted.rotation_rate_rpm)
         self.assertEqual(persisted.unread_fields, ["logical_block_size", "physical_block_size", "rotation_rate_rpm"])
         self.assertEqual(persisted.power_on_hours, 100)
+
+    def test_saved_placeholder_ids_are_not_restored_by_a_serial_match(self) -> None:
+        raw = _raw(disks=[dict(DISK_A, id=None, devicePath=None)])
+        record = _service()._build_quantastor_disk_records(raw, "node-a")[0]
+        old = _slot_from_record(record, logical_unit_id="N/A", gptid="N/A", model="SAVED-MODEL")
+        self._save(old, None, legacy=True)
+        _, bay = self._reload(raw)
+        self.assertEqual(bay.model, "SAVED-MODEL")  # The serial admitted the saved row.
+        self.assertIsNone(bay.logical_unit_id)
+        self.assertIsNone(bay.gptid)
 
     def test_saved_wwn_matches_after_upgrade_with_equivalent_scsi_id(self) -> None:
         wwn = "0x" + "5A" * 8
