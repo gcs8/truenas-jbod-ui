@@ -1858,6 +1858,9 @@ def load_settings(
     Secret-file environment overrides retain their own bounded reader.
     """
     defaults = Settings().model_dump()
+    # Let SSHConfig supply its runtime fallback on legacy single-system installs.
+    # Admin needs model_fields_set to distinguish it from an explicit choice.
+    defaults["ssh"].pop("key_path")
     config_path = Path(os.getenv("APP_CONFIG_PATH", defaults["config_file"]))
     yaml_config = _load_yaml_config(config_path, read_yaml_file, captured_files)
     merged = _deep_merge(defaults, yaml_config)

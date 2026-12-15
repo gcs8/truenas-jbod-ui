@@ -297,6 +297,12 @@ def _script_json_env(directory: Path) -> Environment:
 
 
 ADMIN_BOOTSTRAP = {
+    "ssh_keys": [{
+        "name": "fixture-reader", "source": "external", "read_only": True,
+        "algorithm": "ssh-ed25519", "fingerprint": "SHA256:syntheticPublicFingerprint",
+        "admin_key_path": "/run/fixture-public/fixture-reader",
+        "runtime_private_path": "/run/fixture-private/fixture-reader",
+    }],
     "systems": [
         {
             "id": "synthetic-system",
@@ -312,6 +318,7 @@ ADMIN_BOOTSTRAP = {
             "api_password_configured": True,
             "ssh_enabled": True,
             "ssh_host": "nas.example.test",
+            "ssh_key_path": "/run/fixture-private/fixture-reader",
             "storage_views": [
                 {
                     "id": "synthetic-view",
@@ -339,6 +346,22 @@ ADMIN_BOOTSTRAP = {
         {"id": "synthetic-manual", "label": "Synthetic manual", "kind": "manual", "slot_count": 2, "rows": 1, "columns": 2},
     ],
 }
+
+
+def admin_health_fixture(mode: str) -> dict:
+    runtime = {"available": False, "mode": mode, "containers": []}
+    if mode == "kubernetes":
+        runtime["pod"] = {"name": "sample-0", "namespace": "sample", "node": "node.example.test"}
+    for key, label in (("ui", "Main UI"), ("history", "History"), ("admin", "Admin")):
+        status = "unknown" if mode == "unknown" else ("down" if key == "history" else "up")
+        runtime["containers"].append({
+            "key": key, "label": label, "lifecycle_state": status, "lifecycle_label": status.title(),
+            "status_text": {"unknown": "Health check timed out.", "up": "Health check passed.",
+                            "down": "Health check failed (HTTP 503)."}[status],
+            "running_version": "1.2.3" if status == "up" else None,
+            "response_ms": None if status == "unknown" else 2,
+        })
+    return {**ADMIN_BOOTSTRAP, "runtime": runtime}
 
 
 # Codex #1108: a QuantaStor HA system whose saved storage view binds an HA
@@ -464,10 +487,12 @@ async def build() -> dict:
         "ui:/api/mappings/export": {"schema_version": 1, "mappings": []},
         "history:/healthz": {"status": "ok"},
         "admin:/api/admin/state": ADMIN_BOOTSTRAP,
+        "admin-kubernetes:/api/admin/state": admin_health_fixture("kubernetes"),
+        "admin-unknown:/api/admin/state": admin_health_fixture("unknown"),
         "admin-quantastor-ha:/api/admin/state": ADMIN_BOOTSTRAP_QUANTASTOR_HA,
         "admin:/api/admin/backups": {"available": True, "classes": {}, "targets": [], "artifacts": []},
         "admin:/api/admin/backups/policy": {"policies": {}, "targets": []},
-        "admin:/api/admin/ssh-keys": {"keys": []},
+        "admin:/api/admin/ssh-keys": {"keys": ADMIN_BOOTSTRAP["ssh_keys"]},
         "admin:/api/admin/history/orphaned": {"orphaned_systems": []},
         "admin:/api/admin/storage-views/live-enclosures": {"enclosures": []},
         "admin:/api/admin/storage-views/candidates": {"candidates": []},
@@ -532,6 +557,8 @@ async def build() -> dict:
             "ui-ssh:/": render_main(bundle, ssh=True),
             "history:/": render_history(),
             "admin:/": render_admin(),
+            "admin-kubernetes:/": render_admin(api["admin-kubernetes:/api/admin/state"]),
+            "admin-unknown:/": render_admin(api["admin-unknown:/api/admin/state"]),
             "admin-quantastor-ha:/": render_admin(ADMIN_BOOTSTRAP_QUANTASTOR_HA),
             "offline:/": await build_public_demo_html(settings=settings),
         },

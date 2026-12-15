@@ -193,6 +193,9 @@ test("a save response that needs a restart renders a Restart main UI button and 
   assert.equal(runtimeRenders, 1);
   result.children[0].click();
   assert.deepEqual(runtimeActions, [["ui", "restart"]]);
+  const readOnly = new FakeElement();
+  renderSaveResult(readOnly, "Saved.", { runtime: { mode: "kubernetes", available: false }, restart_required: ["ui"] });
+  assert.equal(readOnly.children.length, 0);
 });
 
 test("a save response without restart_required renders plain text and leaves runtime state alone", () => {
@@ -535,6 +538,59 @@ test("a purge that finds admin stopped leaves Purge disabled", async () => {
   assert.equal(purgeButton.disabled, true);
 });
 
+test("Kubernetes auto-stop banners distinguish the deadline from an observed stop", () => {
+  const sessionBanner = new FakeElement();
+  const state = { admin: { expires_at: new Date(0).toISOString() }, runtime: { mode: "kubernetes" } };
+  const { syncSessionBanner, markAdminStopped } = loadFunctions(SESSION_FUNCTIONS, {
+    state, elements: sparseElements({ sessionBanner }), document: fakeDocument(),
+  }, SESSION_CONSTANTS);
+  syncSessionBanner();
+  assert.match(sessionBanner.textContent, /time has passed.*Kubernetes normally restarts/);
+  assert.ok(!state.sessionStopped);
+  markAdminStopped();
+  assert.match(sessionBanner.textContent, /stopped.*Kubernetes normally restarts.*reload/i);
+  assert.doesNotMatch(sessionBanner.textContent, /docker/i);
+});
+
+test("runtime refresh replaces Docker controls with read-only health, then unknown without stale identity", () => {
+  const runtimeCards = new FakeElement();
+  let updates = 0;
+  const runtimeDetail = { get textContent() { return this.value; }, set textContent(v) { this.value = v; updates++; } };
+  const state = { runtimeActionPromises: new Map() };
+  const { renderRuntimeCards } = loadFunctions([
+    "renderRuntimeCards", "createRuntimeActionButton", "createRuntimeVersionRow", "renderRuntimeCardElement",
+    "runtimeStatusClass", "runtimeVersionNoteClass", "formatRuntimeMetaValue",
+  ], { state, elements: { runtimeCards, runtimeDetail }, document: {
+    createElement: (tagName) => new FakeElement({ tagName, dataset: {} }),
+  } });
+  const text = (node) => [node.textContent, ...node.children.map(text)].join(" ");
+  const ui = { key: "ui", label: "Main UI", can_start: true };
+  state.runtime = { available: true, mode: "docker", containers: [{ ...ui, lifecycle_label: "Down", running: false }] };
+  renderRuntimeCards();
+  assert.match(text(runtimeCards), /Down.*Stopped.*Start/);
+  state.runtime.containers = [{ key: "history", running: null, lifecycle_label: "Unknown" }];
+  renderRuntimeCards();
+  assert.doesNotMatch(text(runtimeCards), /Stopped|Down/);
+  state.runtime = { mode: "docker", available: false, detail: "Docker did not respond.", containers: [] };
+  renderRuntimeCards();
+  assert.match(runtimeDetail.textContent, /Docker did not respond/);
+  state.runtime = { available: false, mode: "kubernetes", pod: { name: "sample-0" },
+    containers: [{ ...ui, lifecycle_label: "Up", running_version: "1.2.3", response_ms: 0 }] };
+  renderRuntimeCards();
+  const beforePoll = updates;
+  renderRuntimeCards();
+  assert.equal(updates, beforePoll);
+  assert.match(runtimeDetail.textContent, /Kubernetes.*sample-0/);
+  assert.doesNotMatch(runtimeDetail.textContent, /Docker|Namespace|Node/);
+  assert.match(text(runtimeCards), /Up.*1\.2\.3.*0 ms/);
+  assert.doesNotMatch(text(runtimeCards), /Start|Stop|Restart|Update/);
+  state.runtime = { available: false, mode: "unknown", containers: [{ ...ui, lifecycle_label: "Unknown" }] };
+  renderRuntimeCards();
+  assert.match(text(runtimeCards), /Unknown/);
+  assert.doesNotMatch(text(runtimeCards), /Down|Stopped|Start/);
+  assert.doesNotMatch(runtimeDetail.textContent, /sample-0|Kubernetes/);
+});
+
 // #823: a reply that lands after the stop renders new cards and result
 // buttons; none of them may come back clickable.
 test("a timing save that resolves after admin stopped renders its cards and restart offer locked", async () => {
@@ -815,8 +871,8 @@ test("with no SSH keys the form defaults to creating a key and leaves the path b
   assert.equal(keyPath.value, "");
 
   const resetSource = functionSource("resetSetupForm");
-  assert.match(resetSource, /elements\.setupSshKeyMode\.value = defaultKeyMode\(\)/);
-  assert.match(resetSource, /elements\.setupSshKeyPath\.value = state\.sshKeys\.length \? "\/run\/ssh\/id_truenas" : ""/);
+  assert.match(resetSource, /loadSetupSshKey\(null\)/);
+  assert.match(functionSource("loadSetupSshKey"), /elements\.setupSshKeyMode\.value = defaultKeyMode\(\)/);
   assert.equal((SOURCE.match(/setupSshKeyMode\.value = defaultKeyMode\(\)/g) || []).length, 2);
 });
 

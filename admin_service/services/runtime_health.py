@@ -1,0 +1,176 @@
+"""Read-only service observations. Health never grants container control."""
+
+from __future__ import annotations
+
+import http.client
+import io
+import json
+import os
+import re
+import threading
+import time
+from contextlib import closing
+from functools import partial
+from typing import Any
+from urllib.parse import urlsplit
+
+from admin_service.config import AdminSettings
+
+
+_MAX_BODY = 16 * 1024
+_TIMEOUT = "Health check timed out."
+# A slow DNS lookup can outlive the socket timeout. Limit each service
+# separately and never queue work behind a previous refresh.
+_slots = {key: threading.BoundedSemaphore(2) for key in ("ui", "history", "admin")}
+
+
+def _remaining(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError
+    return remaining
+
+
+class _DeadlineReader(io.RawIOBase):
+    """Rearm before each receive, including headers and chunk framing."""
+
+    def __init__(self, stream, sock, deadline: float):
+        self.stream, self.sock, self.deadline = stream, sock, deadline
+
+    def readable(self):
+        return True
+
+    def readinto(self, buf):
+        self.sock.settimeout(_remaining(self.deadline))
+        return self.stream.readinto1(buf)
+
+    def close(self):
+        try:
+            self.stream.close()
+        finally:
+            super().close()
+
+
+class _DeadlineResponse(http.client.HTTPResponse):
+    def __init__(self, sock, *args, deadline, **kwargs):
+        super().__init__(sock, *args, **kwargs)
+        self.fp = io.BufferedReader(_DeadlineReader(self.fp, sock, deadline))
+
+
+def _probe(url: str, timeout: float) -> dict[str, Any]:
+    started = time.monotonic()
+    deadline = started + timeout
+    try:
+        endpoint = urlsplit(url)
+        if (
+            endpoint.scheme not in {"http", "https"}
+            or not endpoint.hostname
+            or endpoint.username is not None
+            or endpoint.fragment
+        ):
+            return {"status_text": "Check the configured health URL."}
+        client = http.client.HTTPSConnection if endpoint.scheme == "https" else http.client.HTTPConnection
+        path = endpoint.path or "/"
+        if endpoint.query:
+            path += "?" + endpoint.query
+        # Direct connection: no environment proxies, credentials or redirect handler.
+        with closing(client(endpoint.hostname, endpoint.port, timeout=_remaining(deadline))) as connection:
+            connection.response_class = partial(_DeadlineResponse, deadline=deadline)
+            connection.connect()
+            connection.sock.settimeout(_remaining(deadline))
+            connection.request("GET", path, headers={"Accept": "application/json"})
+            with connection.getresponse() as response:
+                status = response.status
+                if status == 200 and (response.length or 0) > _MAX_BODY:
+                    return {"status_text": "Health response was too large."}
+                body = response.read(_MAX_BODY + 1) if status == 200 else b""
+                _remaining(deadline)
+                if status == 200 and response.length:
+                    return {"status_text": "Health response was incomplete."}
+    except TimeoutError:
+        return {"status_text": _TIMEOUT}
+    except (ValueError, OverflowError):
+        return {"status_text": "Check the configured health URL."}
+    except (http.client.HTTPException, OSError):
+        return {"status_text": "Could not reach the health endpoint or read its response."}
+
+    result: dict[str, Any] = {"response_ms": round((time.monotonic() - started) * 1000)}
+    if 500 <= status < 600:
+        result.update(status="down", status_text=f"Health check failed (HTTP {status}).")
+    elif 300 <= status < 400:
+        result["status_text"] = "Health check redirected. Configure a direct URL."
+    elif status != 200:
+        result["status_text"] = f"Unexpected health response (HTTP {status})."
+    elif len(body) > _MAX_BODY:
+        result["status_text"] = "Health response was too large."
+    else:
+        result["status_text"] = "Health response did not confirm the service is up."
+        try:
+            payload = json.loads(body)
+        except (ValueError, RecursionError):
+            return result
+        if isinstance(payload, dict) and payload.get("status") == "ok":
+            result.update(status="up", status_text="Health check passed.")
+            version = payload.get("version")
+            if isinstance(version, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.+_-]{0,79}", version):
+                result["running_version"] = version
+    return result
+
+
+def _run_probe(key: str, url: str, deadline: float, result: dict) -> None:
+    try:
+        result.update(_probe(url, _remaining(deadline)))
+    except TimeoutError:
+        result["status_text"] = _TIMEOUT
+    finally:
+        _slots[key].release()
+
+
+def health_payload(settings: AdminSettings, services: dict, mode: str) -> dict[str, Any]:
+    timeout = min(5.0, max(0.1, settings.container_version_probe_timeout_seconds))
+    deadline = time.monotonic() + timeout
+    # ADMIN_PORT publishes a host port, not the listener inside the pod.
+    ports = {"ui": 8000, "history": 8001, "admin": 8002}
+    probes = {}
+    observations: dict[str, dict] = {}
+    for key, meta in services.items():
+        url = meta["livez_url"].strip()
+        default = AdminSettings.model_fields[f"container_{key}_livez_url"].default
+        if mode == "kubernetes" and (not url or url == default):
+            url = f"http://127.0.0.1:{ports[key]}/livez"
+        observations[key] = result = {}
+        if not url:
+            result["status_text"] = "No health URL is configured."
+        elif not _slots[key].acquire(blocking=False):
+            result["status_text"] = "Health checks are already in progress."
+        else:
+            worker = threading.Thread(target=_run_probe, args=(key, url, deadline, result), daemon=True)
+            try:
+                worker.start()
+                probes[key] = worker
+            except RuntimeError:
+                _slots[key].release()
+                result["status_text"] = "Could not start the health check."
+    cards = []
+    for key, meta in services.items():
+        observation = observations[key]
+        if worker := probes.get(key):
+            worker.join(max(0, deadline - time.monotonic()))
+            if worker.is_alive():
+                observation = {"status_text": _TIMEOUT}
+        status = observation.get("status", "unknown")
+        cards.append({
+            "key": key, "label": meta["label"], "description": meta["description"],
+            "status": status, "lifecycle_state": status, "lifecycle_label": status.title(),
+            "status_text": observation.get("status_text", "Could not verify service health."),
+            "running": None, "running_version": observation.get("running_version"),
+            "response_ms": observation.get("response_ms"),
+            "can_start": False, "can_stop": False, "can_restart": False,
+        })
+    payload: dict[str, Any] = {"available": False, "mode": mode, "containers": cards}
+    if mode == "kubernetes":
+        payload["pod"] = {
+            key: value for key, env in (("name", "POD_NAME"), ("namespace", "POD_NAMESPACE"), ("node", "NODE_NAME"))
+            if (value := os.getenv(env, "").strip())
+        }
+    return payload

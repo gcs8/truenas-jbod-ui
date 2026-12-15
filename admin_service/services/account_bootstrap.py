@@ -540,6 +540,12 @@ class ServiceAccountBootstrapService:
         if requires_sudo and payload.bootstrap_sudo_password:
             # The script travels on stdin, which a piped sudo password would share.
             raise ValueError(BOOTSTRAP_SUDO_PASSWORD_UNSUPPORTED_DETAIL)
+        external = self.key_manager.external
+        external.check_path(payload.bootstrap_key_path)
+        if check_only and payload.service_key_source == "external":
+            external.resolve(payload.service_key_name, payload.service_public_key)
+        elif check_only:
+            self._check_manual_key_path(payload.service_key_path)
         key = None if check_only else self._resolve_public_key(payload)
         ssh_config = SSHConfig(
             enabled=True,
@@ -799,20 +805,33 @@ class ServiceAccountBootstrapService:
             ),
         }
 
+    def _check_manual_key_path(self, path: str | None) -> None:
+        if path:
+            key_path = Path(path)
+            self.key_manager.external.check_path(str(key_path))
+            self.key_manager.external.check_path(f"{key_path}.pub")
+
     def _resolve_public_key(self, payload: SystemSetupBootstrapRequest) -> tuple[str, str]:
+        if payload.service_key_source == "external":
+            return self.key_manager.external.resolve(payload.service_key_name, payload.service_public_key)
         if payload.service_key_name:
             for key in self.key_manager.list_keys():
+                if key.get("source") == "external":
+                    continue
                 if key.get("name") == payload.service_key_name and key.get("public_key"):
                     return str(key["public_key"]).strip(), f"managed key {payload.service_key_name}"
 
         if payload.service_key_path:
+            self._check_manual_key_path(payload.service_key_path)
             key_path = Path(payload.service_key_path)
             if not key_path.exists():
                 raise ValueError(f"SSH key file '{payload.service_key_path}' was not found in the admin container.")
             public_path = Path(f"{key_path}.pub")
             if public_path.exists():
-                return self._load_public_key_text(public_path.read_text(encoding="utf-8")), str(public_path)
-            return self._derive_public_key_from_private_key(key_path.read_bytes()), str(key_path)
+                content = self.key_manager.external.read_manual(public_path)
+                return self._load_public_key_text(content.decode("utf-8")), str(public_path)
+            content = self.key_manager.external.read_manual(key_path)
+            return self._derive_public_key_from_private_key(content), str(key_path)
 
         if payload.service_public_key:
             return self._load_public_key_text(payload.service_public_key), "inline public key"

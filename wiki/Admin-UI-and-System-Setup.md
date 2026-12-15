@@ -8,7 +8,7 @@ Use it when you want:
 - guided system setup
 - SSH key reuse or generation
 - TLS certificate inspection and trust import
-- runtime restart control
+- service health and, with the Docker socket, restart controls
 - config/history restore bundles or frozen debug bundles
 - one-click demo builder data for enclosure or storage-view testing
 - reusable custom profile authoring through the dedicated builder workspace
@@ -193,6 +193,51 @@ Use the SSH section when you want to:
 - generate a fresh Ed25519 keypair
 - inspect the recommended runtime command list for the target host
 
+For a key marked **Provided by the platform**, choose **Use an existing key**
+then check the SHA256 fingerprint against your secret store. **Check setup**
+and **Set up the user** use the public key in Admin, not the UI's private file.
+You still need a separate login for one-time setup. **Save** writes the UI path
+only where configuration is writable. With Git-managed config, put the runtime
+path in `ssh.key_path` in Git. Admin preselects a key only if it can see the
+matching saved path. When the path is omitted, Admin shows the effective
+default and keeps it on unrelated edits. If a platform key disappears on
+refresh, **Type a path** keeps its runtime path and warns you to check it.
+Do not save the Admin public path as the UI login key.
+
+Only the UI can log in with a platform key. For QuantaStor HA node discovery
+or ESXi host preparation from Admin, choose **Password only (no key)** and
+provide a password. Switch back to the platform key before saving.
+
+#### Kubernetes and secret stores
+
+Set both environment variables on the **Admin container**. For example:
+
+```yaml
+env:
+  - name: KEY_LIBRARY_EXTERNAL_DIR
+    value: /run/reader-public
+  - name: KEY_LIBRARY_EXTERNAL_RUNTIME_DIR
+    value: /run/reader-private
+```
+
+Have an init container copy only public keys to regular files in a dedicated
+volume mounted read-only at `/run/reader-public` in Admin. Mount the matching
+private keys only in the UI at `/run/reader-private`. The second variable tells
+Admin how to build the saved path, not where to look for a key to open.
+For example, `reader.pub` or `reader` in Admin maps to `/run/reader-private/reader`
+in the UI. Keep both directories separate from each other and from the managed
+key mounts. Use one OpenSSH public line per file (16 KiB maximum). If both
+files exist, both must contain the same public key. Admin skips malformed or
+unreadable entries and symlinks, including projected Secret symlinks. Use regular
+files, not a direct symlinked projection. Rotate or remove these keys through
+the platform, then refresh the list and check the fingerprint again.
+
+Compose keeps the `config/ssh` and `/run/ssh` mounts. With both variables
+unset, only managed keys appear. Listing no longer creates `config/ssh`;
+generating a key creates it if needed.
+
+#### Saved commands
+
 Saved SSH commands are hidden when an existing system is loaded. The editor
 shows placeholders rather than returning the command text to the browser. The
 server resolves the saved list only when generating the bootstrap permission
@@ -321,22 +366,57 @@ material for later runtime use.
 
 ### Runtime control
 
-Use runtime control when you need to:
+Open **Containers** to check Main UI, History and Admin. With a working Docker
+socket, the cards show container state, restart needs, running versions and the
+latest stable release. You can start, stop or restart the main UI and History
+and pause them for maintenance.
 
-- restart the main UI
-- restart the history sidecar
-- coordinate backup or restore work with a cleaner maintenance window
-- confirm whether UI, history, and admin are all running the same app version
+If Docker cannot answer or none of the configured names match, Admin explains
+why controls are unavailable and checks the services directly. If only some
+names match, Docker controls remain available for those containers and missing
+ones show **Unknown**.
 
-The pills on the page can show whether each service is:
+Without the socket, Admin also checks each service directly. **Up** means `/livez`
+answered HTTP 200 with `status: ok`. **Down** means the check returned a server
+error (HTTP 5xx). **Unknown** means Admin could not verify health, for example
+a timeout, a redirect or an invalid reply. It does not mean the container
+stopped. Cards show the reported version and response time when available.
+There are no service controls in this mode.
 
-- normal
-- needs restart
-- down
+On Kubernetes (including k3s), a nonblank `KUBERNETES_SERVICE_HOST` selects
+same-pod checks even with a mounted socket. Set `ADMIN_RUNTIME=kubernetes` to
+force this mode or `ADMIN_RUNTIME=docker` to use a mounted Docker socket instead.
+Restart or update services through your deployment (GitOps or kubectl).
+Set `ADMIN_AUTO_STOP_SECONDS=0` on Kubernetes. Otherwise the timer stops Admin
+and Kubernetes normally starts it again, repeating the cycle.
 
-Each runtime card also shows the live running app version it probed from that
-container plus the latest tagged stable release, so you can spot a stale or
-partially updated sidecar without jumping across three separate pages.
+No Kubernetes API access or service account token is needed. Admin displays
+`POD_NAME`, `POD_NAMESPACE` and
+`NODE_NAME` only if supplied, for example via the downward API fields
+`metadata.name`, `metadata.namespace` and `spec.nodeName`. It cannot see
+container restart counts.
+
+Override these URLs in Admin's environment if the services run elsewhere.
+Compose uses its internal service names, not the host's published ports.
+On Kubernetes, missing, blank or unchanged Compose defaults copied from an
+older `.env.example` select loopback. Admin checks port `8002`, not the host
+port published by `ADMIN_PORT`. If Admin listens on a different port, set
+`ADMIN_CONTAINER_ADMIN_LIVEZ_URL`. For separate pods, use the fully qualified
+Service name, for example `http://enclosure-ui.storage.svc.example.test:8000/livez`.
+Replace `storage` and `example.test` with your namespace and cluster domain.
+
+| Variable | Kubernetes | Compose without a socket |
+| --- | --- | --- |
+| `ADMIN_CONTAINER_UI_LIVEZ_URL` | `http://127.0.0.1:8000/livez` | `http://enclosure-ui:8000/livez` |
+| `ADMIN_CONTAINER_HISTORY_LIVEZ_URL` | `http://127.0.0.1:8001/livez` | `http://enclosure-history:8001/livez` |
+| `ADMIN_CONTAINER_ADMIN_LIVEZ_URL` | `http://127.0.0.1:8002/livez` | `http://127.0.0.1:8002/livez` |
+
+Use direct HTTP or HTTPS URLs without credentials. Only the read-only health
+checks described here use these limits, not the version lookup when Docker
+controls work. Health checks send a GET, never follow redirects and accept
+at most 16 KiB. They run together on refresh.
+`ADMIN_CONTAINER_VERSION_PROBE_TIMEOUT_SECONDS` defaults to 1.5
+seconds, limited to 0.1 through 5 seconds for these checks.
 
 ### Runtime behavior
 

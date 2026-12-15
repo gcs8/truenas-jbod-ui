@@ -228,6 +228,14 @@ def bootstrap_ssh_target(settings: Settings, host: str, system_id: str | None) -
     return host, path
 
 
+async def _check_admin_key(settings: Settings, path: str | None, *, saving: bool = False) -> None:
+    if path:
+        try:
+            await asyncio.to_thread(SSHKeyManager(settings.config_file).external.check_path, path, saving=saving)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 def build_router(admin_settings: Any) -> APIRouter:
     router = APIRouter()
     # Bounded, short-lived, one-use proof of the exact preview shown to the operator.
@@ -727,6 +735,7 @@ def build_router(admin_settings: Any) -> APIRouter:
     @router.post("/api/admin/esxi-host-prep/install")
     async def install_esxi_host_prep_package(payload: ESXiHostPrepInstallRequest) -> JSONResponse:
         settings = reload_app_settings()
+        await _check_admin_key(settings, payload.key_path)
         try:
             payload = payload.model_copy(
                 update={
@@ -785,6 +794,8 @@ def build_router(admin_settings: Any) -> APIRouter:
     @router.post("/api/admin/system-setup/quantastor-nodes")
     async def discover_quantastor_nodes(payload: QuantastorNodeDiscoveryRequest) -> JSONResponse:
         settings = reload_app_settings()
+        if payload.ssh_enabled:
+            await _check_admin_key(settings, payload.ssh_key_path)
 
         def matches_saved_api_credential_authority(system: Any) -> bool:
             if not same_credential_authority(
@@ -921,6 +932,7 @@ def build_router(admin_settings: Any) -> APIRouter:
     @router.post("/api/admin/system-setup")
     async def create_system(payload: SystemSetupRequest) -> JSONResponse:
         settings = reload_app_settings()
+        await _check_admin_key(settings, payload.ssh_key_path, saving=True)
         setup_service = SystemSetupService(settings.config_file)
         try:
             saved_system, updated_existing = await asyncio.to_thread(setup_service.save_system, payload)

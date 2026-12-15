@@ -6,8 +6,8 @@
     <div class="hero-copy">
       <h1>Admin</h1>
       <p class="hero-summary">
-        Setup, backups and runtime control for your local stack.
-        For trusted LAN use only, not public Internet exposure. Starts explicitly; with the published Compose files it auto-stops after one hour.
+        Set up systems, manage backups and check service health.
+        For trusted LAN use only, not public Internet exposure. If a timer is set, save your work before Admin auto-stops.
       </p>
       <div class="hero-actions">
         <button id="refresh-state-button" class="button secondary" type="button">Refresh</button>
@@ -69,11 +69,11 @@
           <p class="eyebrow">Services</p>
           <h2>Containers</h2>
           <p class="panel-copy">
-            Start, stop or restart the app's containers.
+            Check service health and versions, and manage containers where supported.
           </p>
         </div>
       </div>
-      <p id="runtime-detail" class="subtle"></p>
+      <p id="runtime-detail" class="subtle" role="status"></p>
       <div id="runtime-cards" class="runtime-cards"></div>
     </section>
 
@@ -610,8 +610,8 @@
               <div id="setup-reuse-key-panel" class="key-mode-panel">
                 <div class="inline-grid">
                   <label class="field">
-                    <span>Key</span>
-                    <select id="setup-ssh-existing-key" data-ssh-field></select>
+                    <span>Key <span id="setup-platform-key-badge" class="badge hidden" aria-hidden="true">Provided by the platform</span></span>
+                    <select id="setup-ssh-existing-key" data-ssh-field aria-describedby="setup-ssh-key-help"></select>
                   </label>
                   <button id="setup-refresh-keys-button" class="button secondary small" data-ssh-field type="button">Refresh</button>
                 </div>
