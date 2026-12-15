@@ -42,9 +42,14 @@ host; the app does not change it.
 By default the known-hosts location is derived from the runtime layout. Inside
 the default container layout the derived file is `/app/data/known_hosts`. To
 keep pinned keys in a host bind mount instead, set `ssh.known_hosts_path` (top
-level or per system) or `SSH_KNOWN_HOSTS_PATH`; the folder must exist and be
-writable by the app user, or the UI reports it at startup. The examples below
-use the default `data/known_hosts`; substitute your host path if you set one.
+level or per system) or `SSH_KNOWN_HOSTS_PATH`. The folder must exist. The
+examples below use `data/known_hosts`; substitute your host path if you set one.
+
+If every system using the file checks host keys strictly, the UI can mount it
+read-only. Give Admin write access to the trust folder to save verified keys
+with **Trust this host key**. If any system using that file automatically pins
+new keys, the UI needs write access too. Otherwise it warns and `/healthz`
+reports `degraded` even though existing keys can still be checked.
 
 Strict checking rejects an unknown key, so preload and verify every SSH target
 before enabling the system. Get each fingerprint through a trusted channel, then

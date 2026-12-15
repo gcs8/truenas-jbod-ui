@@ -58,14 +58,16 @@ curl http://your-docker-host:8080/healthz
 `status`, with a one-line `summary` and a `problems` list:
 
 - `ok` (HTTP 200): nothing to act on.
-- `degraded` (HTTP 200): a system outside the container is unhealthy: the
-  TrueNAS API is unreachable or partial, SSH or BMC collection failed, or the
-  history service is unavailable or degraded. An uptime monitor that only
+- `degraded` (HTTP 200): the TrueNAS API is unreachable or partial, SSH or BMC
+  collection failed, the history service is unavailable or degraded, or the UI
+  cannot update a file used for automatic host-key pinning. Strict checking
+  only needs read access to existing pins. An uptime monitor that only
   checks the HTTP code stays green; alert on `status` if you want to hear about
   these.
 - `down` (HTTP 503): a local fault the container cannot operate through: its
-  data, logs or known-hosts folder is not writable. `curl -f` and uptime checks
-  trip on this.
+  data or logs folder is not writable, or the UI cannot read a configured
+  known-hosts file or create a missing one. `curl -f` and uptime checks trip
+  on this.
 
 The history probe is cached for 30 seconds after success and 10 seconds after a
 failure. An unset `HISTORY_BACKEND_URL` is not probed, and the default

@@ -4,6 +4,7 @@ import asyncio
 import http.client
 import json
 import logging
+import os
 import socket
 import threading
 import time
@@ -75,6 +76,7 @@ from app.services.snapshot_export import (
     SnapshotExportService,
 )
 from app.services.storage_writability import (
+    KnownHostsFile,
     check_known_hosts_files,
     probe_known_hosts_files,
     probe_read_only_known_hosts_files,
@@ -1153,7 +1155,7 @@ def ui_writable_directories(settings: Settings) -> list[str]:
     return [str(Path(candidate).parent) for candidate in candidates if candidate]
 
 
-def split_known_hosts_paths(settings: Settings) -> tuple[list[str], list[str]]:
+def split_known_hosts_paths(settings: Settings) -> tuple[list[str], list[KnownHostsFile]]:
     """Known-hosts files in use, split into (derived default, operator-configured).
 
     The derived ``<data>/known_hosts`` lives in the data folder and is probed
@@ -1162,14 +1164,20 @@ def split_known_hosts_paths(settings: Settings) -> tuple[list[str], list[str]]:
     """
     placeholders = known_hosts_placeholder_paths(settings.config_file)
     derived: list[str] = []
-    configured: list[str] = []
-    for candidate in (settings.ssh.known_hosts_path, *(system.ssh.known_hosts_path for system in settings.systems)):
+    configured: dict[str, KnownHostsFile] = {}
+    for ssh in (settings.ssh, *(system.ssh for system in settings.systems)):
+        candidate = ssh.known_hosts_path
         if not candidate:
             continue
-        bucket = derived if is_placeholder_known_hosts_path(candidate, placeholders) else configured
-        if candidate not in bucket:
-            bucket.append(candidate)
-    return derived, configured
+        if is_placeholder_known_hosts_path(candidate, placeholders):
+            if candidate not in derived:
+                derived.append(candidate)
+            continue
+        # A single auto-pinning system needs write access to a shared file.
+        key = os.path.normcase(os.path.abspath(candidate))
+        if key not in configured or not ssh.strict_host_key_checking:
+            configured[key] = KnownHostsFile(candidate, auto_pin=not ssh.strict_host_key_checking)
+    return derived, list(configured.values())
 
 
 def startup_storage_problems(settings: Settings) -> list[str]:

@@ -11,6 +11,7 @@ import os
 import sqlite3
 import uuid
 from collections.abc import Iterable
+from dataclasses import dataclass
 from pathlib import Path
 
 UNWRITABLE_ERRNOS = frozenset(
@@ -109,14 +110,19 @@ def is_read_only_mount(path: Path | str) -> bool:
         return False
 
 
+AUTO_PIN_REMEDY = (
+    'Admin can save new host keys with "Trust this host key" if it has write access. '
+    'To pin keys automatically, give the UI write access to this file.'
+)
+
+
 def describe_read_only_known_hosts_mount(path: Path, *, file_exists: bool) -> str:
     """Name a read-only mount instead of an ownership problem (#1066)."""
     target = host_repair_path(path.parent)
     if file_exists:
         return (
-            f"The known-hosts file {path} is on a read-only mount, so new host keys cannot be saved. "
-            "Hosts are still checked against the keys already in it. To let the app save new keys, "
-            f"mount {target} read-write, or remove ssh.known_hosts_path to use the data folder's known_hosts."
+            f"The known-hosts file {path} is on a read-only mount, so new host keys cannot be saved automatically. "
+            f"Hosts are still checked against the keys already in it. {AUTO_PIN_REMEDY}"
         )
     return (
         f"The known-hosts folder {path.parent} is on a read-only mount and has no known_hosts file, "
@@ -232,31 +238,32 @@ def probe_writable_directories(directories: Iterable[Path | str | None]) -> list
     return problems
 
 
-def probe_known_hosts_files(paths: Iterable[Path | str | None]) -> list[str]:
+@dataclass(frozen=True)
+class KnownHostsFile:
+    path: str
+    auto_pin: bool
+
+
+def probe_known_hosts_files(files: Iterable[KnownHostsFile]) -> list[str]:
     """Known-hosts problems the UI cannot operate through (health ``down``)."""
 
-    return check_known_hosts_files(paths)[0]
+    return check_known_hosts_files(files)[0]
 
 
-def probe_read_only_known_hosts_files(paths: Iterable[Path | str | None]) -> list[str]:
-    """Pinned known-hosts files the app can read but not update (health ``degraded``).
+def probe_read_only_known_hosts_files(files: Iterable[KnownHostsFile]) -> list[str]:
+    """Read-only files needed for automatic pinning (health ``degraded``)."""
 
-    Compose mounts ``/run/ssh`` read-only, so a file pinned there is a normal
-    layout: SSH still checks hosts against the keys already in it, but a new
-    host key cannot be saved.
-    """
-
-    return check_known_hosts_files(paths)[1]
+    return check_known_hosts_files(files)[1]
 
 
 def check_known_hosts_files(
-    paths: Iterable[Path | str | None],
+    files: Iterable[KnownHostsFile],
 ) -> tuple[list[str], list[str]]:
     """Check operator-chosen known-hosts files; one operator line per finding.
 
     Returns ``(problems, read_only)``. A missing folder, or an unwritable folder
-    with no file in it yet, is a problem. An existing file the app cannot write
-    is read-only.
+    with no file in it yet, is a problem. Existing files must be readable;
+    only automatic pinning also requires write access.
 
     Unlike `probe_writable_directories`, a missing parent is reported rather
     than created: a configured path usually names a host bind mount, and
@@ -266,15 +273,8 @@ def check_known_hosts_files(
     """
     problems: list[str] = []
     read_only: list[str] = []
-    seen: set[str] = set()
-    for raw in paths:
-        if not raw:
-            continue
-        path = Path(raw)
-        key = os.path.normcase(os.path.abspath(path))
-        if key in seen:
-            continue
-        seen.add(key)
+    for file in files:
+        path = Path(file.path)
         parent = path.parent
         try:
             parent_is_dir = parent.is_dir()
@@ -300,6 +300,8 @@ def check_known_hosts_files(
                 f"host keys {_ownership_and_remedy(path, access='read', recursive=False)}"
             )
             continue
+        if file_exists and not file.auto_pin:
+            continue
         target = path if file_exists else parent
         if not os.access(target, os.W_OK):
             if is_read_only_mount(target):
@@ -313,6 +315,6 @@ def check_known_hosts_files(
             else:
                 read_only.append(
                     f"The known-hosts file {path} is not writable by the app, so new host keys "
-                    f"cannot be saved. {describe_unwritable_directory(parent)}"
+                    f"cannot be saved automatically. {AUTO_PIN_REMEDY} {describe_unwritable_directory(parent)}"
                 )
     return problems, read_only

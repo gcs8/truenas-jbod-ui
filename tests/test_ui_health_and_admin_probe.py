@@ -253,6 +253,57 @@ class ConfiguredKnownHostsStartupTests(unittest.TestCase):
             self.assertEqual(len(problems), 1)
             self.assertIn(f"Cannot write to {root / 'host-trust'}", problems[0])
 
+    def test_strict_read_only_pins_stay_healthy_until_a_system_needs_to_auto_pin(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            shared = root / "shared"
+            separate = root / "separate"
+            shared.touch()
+            separate.touch()
+            settings = self.settings_with_known_hosts(root, str(shared))
+            settings.ssh.enabled = True
+            settings.ssh.key_path = ""
+            settings.systems = [
+                SystemConfig(id="primary", ssh=settings.ssh),
+                SystemConfig(id="secondary", ssh=settings.ssh.model_copy(update={"known_hosts_path": str(separate)})),
+            ]
+            service = _service()
+            service.peek_cached_snapshot.return_value = _snapshot()
+            with (
+                patch.object(app_main, "get_settings", return_value=settings),
+                patch.object(app_main, "configure_logging"),
+                patch.object(app_routes, "get_inventory_registry", return_value=_registry(service)),
+                patch("app.services.storage_writability.os.access", side_effect=lambda p, mode: mode != os.W_OK),
+                patch("app.services.storage_writability.is_read_only_mount", return_value=True),
+            ):
+                application = app_main.create_app()
+                request = _request("/healthz")
+                request.scope["app"] = application
+
+                def health() -> dict:
+                    response = asyncio.run(_route("/healthz").endpoint(request))
+                    self.assertEqual(response.status_code, 200)
+                    return json.loads(response.body)
+
+                self.assertEqual(health()["status"], "ok")
+                self.assertEqual(app_route_support.runtime_warnings_for(request), [])
+                mixed = settings.model_copy(deep=True)
+                mixed.systems[1].ssh.strict_host_key_checking = False
+                for path in (separate, shared):
+                    with self.subTest(path=path):
+                        mixed.systems[1].ssh.known_hosts_path = str(path)  # Secondary may share the primary file.
+                        app_route_support.after_config_reload(application, settings, mixed)
+                        warnings = app_route_support.known_hosts_warnings_for(request)
+                        self.assertEqual(len(warnings), 1)
+                        self.assertIn(str(path), warnings[0])
+                        self.assertIn("Trust this host key", warnings[0])
+                        body = health()  # Re-probe after reload.
+                        self.assertEqual(body["status"], "degraded")
+                        self.assertEqual(body["problems"], warnings)
+                app_route_support.after_config_reload(application, mixed, settings)
+                self.assertEqual(health()["status"], "ok")
+                self.assertEqual(app_route_support.runtime_warnings_for(request), [])
+
     def test_read_only_configured_file_is_a_warning_not_a_down_problem(self) -> None:
         # Compose mounts /run/ssh read-only; a file pinned there still verifies hosts.
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -261,6 +312,7 @@ class ConfiguredKnownHostsStartupTests(unittest.TestCase):
             known_hosts = root / "host-trust" / "known_hosts"
             known_hosts.write_text("", encoding="utf-8")
             settings = self.settings_with_known_hosts(root, str(known_hosts))
+            settings.ssh.strict_host_key_checking = False
             with patch("app.services.storage_writability.os.access", side_effect=lambda p, mode: mode != os.W_OK):
                 problems = app_route_support.startup_storage_problems(settings)
                 warnings = app_route_support.startup_known_hosts_warnings(settings)
@@ -277,6 +329,7 @@ class ConfiguredKnownHostsStartupTests(unittest.TestCase):
             known_hosts = root / "host-trust" / "known_hosts"
             known_hosts.write_text("", encoding="utf-8")
             settings = self.settings_with_known_hosts(root, str(known_hosts))
+            settings.ssh.strict_host_key_checking = False
             read_only = SimpleNamespace(f_flag=os.ST_RDONLY)
             with (
                 patch("app.services.storage_writability.os.access", side_effect=lambda p, mode: mode != os.W_OK),
@@ -299,6 +352,7 @@ class ConfiguredKnownHostsStartupTests(unittest.TestCase):
             known_hosts = root / "host-trust" / "known_hosts"
             known_hosts.write_text("", encoding="utf-8")
             settings = self.settings_with_known_hosts(root, str(known_hosts))
+            settings.ssh.strict_host_key_checking = False
             with (
                 patch("app.services.storage_writability.os.access", side_effect=lambda p, mode: mode != os.W_OK),
                 patch("app.services.storage_writability.os.statvfs", return_value=SimpleNamespace(f_flag=0)),
@@ -329,6 +383,7 @@ class ConfiguredKnownHostsStartupTests(unittest.TestCase):
             known_hosts = root / "host-trust" / "known_hosts"
             known_hosts.write_text("", encoding="utf-8")
             settings = self.settings_with_known_hosts(root, str(known_hosts))
+            settings.ssh.strict_host_key_checking = False
             with (
                 patch("app.services.storage_writability.os.access", side_effect=lambda p, mode: mode != os.W_OK),
                 patch("app.services.storage_writability.os.statvfs", side_effect=OSError(5, "I/O error")),
