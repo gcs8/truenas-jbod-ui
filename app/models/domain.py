@@ -1508,6 +1508,7 @@ class SystemSetupBootstrapRequest(BaseModel):
     timeout_seconds: int = 15
     service_user: str = "jbodmap"
     service_shell: str = "/bin/sh"
+    service_key_source: Literal["external", "managed"] | None = None
     service_key_name: str | None = None
     service_key_path: str | None = None
     service_public_key: str | None = None

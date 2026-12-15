@@ -871,8 +871,8 @@ test("with no SSH keys the form defaults to creating a key and leaves the path b
   assert.equal(keyPath.value, "");
 
   const resetSource = functionSource("resetSetupForm");
-  assert.match(resetSource, /elements\.setupSshKeyMode\.value = defaultKeyMode\(\)/);
-  assert.match(resetSource, /elements\.setupSshKeyPath\.value = state\.sshKeys\.length \? "\/run\/ssh\/id_truenas" : ""/);
+  assert.match(resetSource, /loadSetupSshKey\(null\)/);
+  assert.match(functionSource("loadSetupSshKey"), /elements\.setupSshKeyMode\.value = defaultKeyMode\(\)/);
   assert.equal((SOURCE.match(/setupSshKeyMode\.value = defaultKeyMode\(\)/g) || []).length, 2);
 });
 

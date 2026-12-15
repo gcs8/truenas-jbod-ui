@@ -193,6 +193,51 @@ Use the SSH section when you want to:
 - generate a fresh Ed25519 keypair
 - inspect the recommended runtime command list for the target host
 
+For a key marked **Provided by the platform**, choose **Use an existing key**
+then check the SHA256 fingerprint against your secret store. **Check setup**
+and **Set up the user** use the public key in Admin, not the UI's private file.
+You still need a separate login for one-time setup. **Save** writes the UI path
+only where configuration is writable. With Git-managed config, put the runtime
+path in `ssh.key_path` in Git. Admin preselects a key only if it can see the
+matching saved path. When the path is omitted, Admin shows the effective
+default and keeps it on unrelated edits. If a platform key disappears on
+refresh, **Type a path** keeps its runtime path and warns you to check it.
+Do not save the Admin public path as the UI login key.
+
+Only the UI can log in with a platform key. For QuantaStor HA node discovery
+or ESXi host preparation from Admin, choose **Password only (no key)** and
+provide a password. Switch back to the platform key before saving.
+
+#### Kubernetes and secret stores
+
+Set both environment variables on the **Admin container**. For example:
+
+```yaml
+env:
+  - name: KEY_LIBRARY_EXTERNAL_DIR
+    value: /run/reader-public
+  - name: KEY_LIBRARY_EXTERNAL_RUNTIME_DIR
+    value: /run/reader-private
+```
+
+Have an init container copy only public keys to regular files in a dedicated
+volume mounted read-only at `/run/reader-public` in Admin. Mount the matching
+private keys only in the UI at `/run/reader-private`. The second variable tells
+Admin how to build the saved path, not where to look for a key to open.
+For example, `reader.pub` or `reader` in Admin maps to `/run/reader-private/reader`
+in the UI. Keep both directories separate from each other and from the managed
+key mounts. Use one OpenSSH public line per file (16 KiB maximum). If both
+files exist, both must contain the same public key. Admin skips malformed or
+unreadable entries and symlinks, including projected Secret symlinks. Use regular
+files, not a direct symlinked projection. Rotate or remove these keys through
+the platform, then refresh the list and check the fingerprint again.
+
+Compose keeps the `config/ssh` and `/run/ssh` mounts. With both variables
+unset, only managed keys appear. Listing no longer creates `config/ssh`;
+generating a key creates it if needed.
+
+#### Saved commands
+
 Saved SSH commands are hidden when an existing system is loaded. The editor
 shows placeholders rather than returning the command text to the browser. The
 server resolves the saved list only when generating the bootstrap permission
