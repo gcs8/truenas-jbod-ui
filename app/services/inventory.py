@@ -7925,6 +7925,8 @@ class InventoryService(
         lookup = smart_map_lookup(candidates, slot_view) if self.system.truenas.platform == "quantastor" else None
         direct = self._smart_ssh_attempts(lookup.direct if lookup else candidates, device_type)
         initial = [lookup.command] if lookup and lookup.command else [attempt[2] for attempt in direct[:1]]
+        if not initial:
+            return None, lookup.resolve({}, self._smartctl_ssh_failure)[1] if lookup else None
 
         def host_attempts(by_command: dict[str, SSHCommandResult]):
             if not lookup:
