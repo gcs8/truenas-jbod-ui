@@ -80,6 +80,10 @@ Format (see CONTRIBUTING.md, "Changelog And Release Notes"):
   and inventory, and backs off SSH reads after connection failures without
   pausing API collection (#1835).
 
+### Docs
+
+- Prepared the v0.24.5 version metadata, release notes, and collected changelog (#1851).
+
 ### Internal
 
 - Added browser coverage for Admin SSH key selection, setup refusals and the
