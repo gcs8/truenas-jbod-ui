@@ -1,7 +1,7 @@
 """Select physical SMART paths on the QuantaStor node running the SSH plan."""
 import re
 import shlex
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
 from app.models.domain import SlotView
 from app.services.smart_read_failure import SmartSshFailure
@@ -84,8 +84,19 @@ def canonical_lun(value: object) -> str | None:
     # scsi_id prepends a type nibble to 64- and 128-bit NAA designators.
     # A leading 3 at any other length belongs to the identifier itself.
     if re.fullmatch(r"3(?:[0-9a-f]{16}|[0-9a-f]{32})", text):
-        return text[1:]
+        text = text[1:]
+    if not text.strip("0") or not re.search(r"[0-9a-f]", text):
+        return None
     return text
+
+
+def quantastor_lun(row: Mapping[str, object]) -> str | None:
+    """Keep the reported spelling of the first usable disk identifier."""
+    for key in ("scsiId", "wwn"):
+        value = row.get(key)
+        if isinstance(value, str) and canonical_lun(value):
+            return value.strip()
+    return None
 
 
 class SmartMapLookup:
@@ -100,8 +111,7 @@ class SmartMapLookup:
         ))[:16]
         raw = slot.raw_status.get("disk_raw") if slot and isinstance(slot.raw_status, dict) else None
         row = raw if isinstance(raw, dict) else {}
-        self.lun = (canonical_lun(row.get("scsiId")) or canonical_lun(row.get("wwn"))
-                    or canonical_lun(slot.logical_unit_id if slot else None))
+        self.lun = canonical_lun(quantastor_lun(row) or (slot.logical_unit_id if slot else None))
         self.command = (shlex.join(["timeout", "4", "/bin/sh", "-c", _RESOLVE, "smart-maps", *self.probes])
                         if self.probes and self.lun else None)
 

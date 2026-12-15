@@ -190,7 +190,7 @@ from app.services.proxmox_api import ProxmoxClient, proxmox_request_destination
 from app.services.quantastor_api import QuantastorRESTClient, quantastor_request_destination
 from app.services.placement_index import AMBIGUOUS, AliasClaims
 from app.services.platform_pool_members import build_esxi_topology_members, build_linux_topology_members
-from app.services.quantastor_smart import canonical_lun, smart_map_lookup
+from app.services.quantastor_smart import canonical_lun, quantastor_lun, smart_map_lookup
 from app.services.quantastor_placement import quantastor_bay_claims
 from app.services.parsers import (
     CORE_ZPOOL_STATUS_BY_DEVICE_OPTIONAL_COMMAND,  # noqa: F401
@@ -10514,7 +10514,7 @@ class InventoryService(
                     identifier=identifier,
                     health=health,
                     pool_name=pool_names.get(pool_id),
-                    lunid=normalize_text(disk.get("wwn") or disk.get("scsiId")),
+                    lunid=quantastor_lun(disk) or normalize_text(disk.get("wwn") or disk.get("scsiId")),
                     bus=normalize_text(disk.get("transportType") or disk.get("protocol") or disk.get("mediaInterface")),
                     temperature_c=self._extract_quantastor_int(disk, "temperature", "currentTemperature", "currTemp"),
                     last_smart_test_type=None,
@@ -12368,9 +12368,7 @@ class InventoryService(
                 else None
             ),
             transport_protocol=transport_protocol,
-            # Do not let a placeholder mask the slot LUN before SSH enrichment.
-            logical_unit_id=next((value.strip() for value in (raw_disk.get("wwn"), raw_disk.get("scsiId"))
-                                  if isinstance(value, str) and canonical_lun(value)), slot_view.logical_unit_id),
+            logical_unit_id=quantastor_lun(raw_disk) or slot_view.logical_unit_id,
             sas_address=normalize_hex_identifier(raw_disk.get("sasAddress")) or slot_view.sas_address,
             attached_sas_address=normalize_hex_identifier(
                 raw_disk.get("attachedSasAddress")
@@ -17652,6 +17650,10 @@ class InventoryService(
         if not expected or not returned:
             return False
         left, right = canonical_lun(expected), canonical_lun(returned)
+        if left is None:
+            # A placeholder cannot contradict a usable reading. Two opaque
+            # identifiers, however, should not match just because both failed.
+            return right is None and expected.strip().lower() != returned.strip().lower()
         if left == right:
             return False
         # SMART parsers remove hex padding. Preserve that comparison without

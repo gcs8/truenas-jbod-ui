@@ -43,7 +43,7 @@ from app.config import (
     TrueNASConfig,
 )
 from app.models.domain import ManualMapping, SlotView, SmartSummaryView, StorageViewRuntimeView
-from app.services.inventory import InventoryService, _ManualOnlyStorageViewSlots
+from app.services.inventory import InventoryService, _ManualOnlyStorageViewSlots, _SmartIdentityConflict
 from app.services.parsers import ParsedSSHData
 from app.services.profile_registry import ProfileRegistry
 from app.services.slot_detail_store import SlotDetailStore
@@ -129,6 +129,43 @@ UNSIGNED_FIELDS = {
     "bytesRead": "bytes_read",
     "bytesWritten": "bytes_written",
 }
+
+
+class QuantastorSmartIdentityTests(unittest.TestCase):
+    def test_inventory_and_smart_use_the_same_disk_identity(self) -> None:
+        wwn = "5a" * 8
+        scsi = "3" + wwn
+        for ids, expected in (
+            ({"scsiId": scsi, "wwn": "N/A"}, scsi),
+            ({"scsiId": scsi}, scsi),
+            ({"scsiId": scsi, "wwn": "5b" * 8}, scsi),
+            ({"scsiId": "unknown", "wwn": wwn}, wwn),
+            ({"scsiId": "0", "wwn": wwn}, wwn),
+        ):
+            with self.subTest(ids=ids), tempfile.TemporaryDirectory() as tmp:
+                service = _service()
+                service.system.ssh.enabled = False
+                service.slot_detail_store = SlotDetailStore(str(Path(tmp) / "details.json"))
+                raw = _raw(disks=[{**DISK_A, **READABLE, **ids}])
+                slots, *_ = service._correlate_quantastor(raw, [], "node-a", ParsedSSHData())
+                bay = slots[0]
+                api = asyncio.run(service._get_slot_smart_summary_for_slot_view(bay))
+                self.assertEqual(api.power_on_hours, 100)
+                self.assertEqual(bay.logical_unit_id, expected)
+                self.assertEqual(api.logical_unit_id, expected)
+                service._parse_smart_payload_for_slot(bay, json.dumps({"logical_unit_id": "0x" + wwn}))
+                with self.assertRaises(_SmartIdentityConflict):
+                    service._parse_smart_payload_for_slot(bay, json.dumps({"logical_unit_id": "0x" + "5b" * 8}))
+
+    def test_unusable_slot_lun_does_not_contradict_a_valid_reading(self) -> None:
+        service = _service()
+        for value in ("N/A", "unknown", "0", "xyz"):
+            with self.subTest(expected=value):
+                bay = SlotView(slot=0, slot_label="00", row_index=0, column_index=0, logical_unit_id=value)
+                service._merge_smart_summary(bay, SmartSummaryView(logical_unit_id="5a" * 8))
+                service._merge_smart_summary(bay, SmartSummaryView(logical_unit_id=f" {value.upper()} "))
+                with self.assertRaises(_SmartIdentityConflict):
+                    service._merge_smart_summary(bay, SmartSummaryView(logical_unit_id="?"))
 
 
 class QuantastorNegativeUnsignedReadingTests(unittest.TestCase):
