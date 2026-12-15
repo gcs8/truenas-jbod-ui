@@ -75,7 +75,9 @@ from app.services.snapshot_export import (
     SnapshotExportService,
 )
 from app.services.storage_writability import (
+    KnownHostsFile,
     check_known_hosts_files,
+    merge_known_hosts_files,
     probe_known_hosts_files,
     probe_read_only_known_hosts_files,
     probe_writable_directories,
@@ -1153,7 +1155,7 @@ def ui_writable_directories(settings: Settings) -> list[str]:
     return [str(Path(candidate).parent) for candidate in candidates if candidate]
 
 
-def split_known_hosts_paths(settings: Settings) -> tuple[list[str], list[str]]:
+def split_known_hosts_paths(settings: Settings) -> tuple[list[str], list[KnownHostsFile]]:
     """Known-hosts files in use, split into (derived default, operator-configured).
 
     The derived ``<data>/known_hosts`` lives in the data folder and is probed
@@ -1161,14 +1163,24 @@ def split_known_hosts_paths(settings: Settings) -> tuple[list[str], list[str]]:
     which reports a missing folder instead of creating one.
     """
     placeholders = known_hosts_placeholder_paths(settings.config_file)
+    files: list[KnownHostsFile] = []
+    for system in settings.systems:
+        ssh = system.ssh
+        if ssh.known_hosts_path:
+            auto_pin = ssh.enabled and not ssh.strict_host_key_checking
+            files.append(KnownHostsFile(ssh.known_hosts_path, auto_pin=auto_pin))
+    # The top-level setting is a fallback, not a separate SSH client. Check
+    # readability if its path isn't already covered by a system.
+    if settings.ssh.known_hosts_path:
+        files.append(KnownHostsFile(settings.ssh.known_hosts_path, auto_pin=False))
+
     derived: list[str] = []
-    configured: list[str] = []
-    for candidate in (settings.ssh.known_hosts_path, *(system.ssh.known_hosts_path for system in settings.systems)):
-        if not candidate:
-            continue
-        bucket = derived if is_placeholder_known_hosts_path(candidate, placeholders) else configured
-        if candidate not in bucket:
-            bucket.append(candidate)
+    configured: list[KnownHostsFile] = []
+    for file in merge_known_hosts_files(files):
+        if is_placeholder_known_hosts_path(file.path, placeholders):
+            derived.append(file.path)
+        else:
+            configured.append(file)
     return derived, configured
 
 
@@ -1385,12 +1397,12 @@ def build_health_payload(
 
     - ``ok``: nothing to act on. Waiting for the first inventory is not a problem.
     - ``degraded``: something the app can work around is unhealthy: the TrueNAS
-      API, SSH, the BMC, or the history sidecar, or a pinned known-hosts file on
-      a read-only mount (hosts are still verified; new keys cannot be saved).
+      API, SSH, the BMC, the history sidecar, or an unwritable known-hosts
+      file needed for automatic pinning. Strict checking only needs read access.
       The app keeps serving what it has, so the route still answers HTTP 200.
-    - ``down``: a local fault the container cannot operate through: a data,
-      log or known-hosts folder it cannot write (``startup_problems``). The
-      route answers HTTP 503.
+    - ``down``: a local fault the container cannot operate through, such as
+      unwritable data or logs or an unusable known-hosts path
+      (``startup_problems``). The route answers HTTP 503.
 
     ``summary`` is one sentence; ``problems`` lists every reason, local first.
     """

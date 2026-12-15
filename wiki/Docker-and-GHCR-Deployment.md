@@ -331,8 +331,9 @@ curl http://your-docker-host:8080/healthz
 healthcheck probes it. `/healthz` is the better operator view when the UI is up
 but a backend, host, cache, or sidecar looks suspicious. It answers HTTP 200
 with `status: ok` or `status: degraded` (a remote TrueNAS API, SSH, BMC, or the
-history service is unhealthy), and HTTP 503 with `status: down` only for a local
-fault such as an unwritable data, logs or known-hosts folder. See
+history service is unhealthy, or the UI cannot save host keys automatically).
+Strict checking allows read-only pins. HTTP 503 with `status: down` indicates
+a local fault such as an unwritable data folder or unreadable pins. See
 [[Troubleshooting]] for the full table.
 
 With several saved systems, `status` and the HTTP code cover only the default

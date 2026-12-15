@@ -549,15 +549,20 @@ SSH_KNOWN_HOSTS_PATH=/app/ssh-trust/known_hosts
 
 A system without its own value uses the top-level path. Leaving the setting
 unset, blank, or at the `/app/data/known_hosts` default keeps the derived
-file. The folder holding a configured file must already exist and be writable
-by the app user; if it is not, the UI reports it at startup (in the log, on
-`/healthz`, and as a page warning) and keeps running. An existing file on a
-read-only mount, such as the `/run/ssh` mount Compose provides, is a supported
-layout: SSH still checks hosts against the keys already in it, but it cannot
-save new ones, so `/healthz` reports `degraded` (HTTP 200) with that warning
-rather than `down`. Setup requests from the
-admin UI never choose the file; a per-system path set in `config.yaml` is kept
-when that system is saved again.
+file. Admin preserves per-system paths when you save a system. Setup requests
+cannot choose the file.
+
+The UI checks each configured file separately. When all enabled SSH systems
+sharing it use strict host-key checking, the UI only needs read access.
+Before mounting the trust folder read-only in the UI, make sure the file
+exists. It can be empty. Give Admin write access to the folder and use
+**Trust this host key** after verifying the fingerprint.
+
+If any enabled SSH system sharing the file pins new keys automatically, a
+read-only file still lets SSH check existing keys, but the UI warns and
+`/healthz` reports `degraded` (HTTP 200). In either mode, an unreadable file,
+a directory instead of a regular file, a missing folder, or a missing file in
+an unwritable folder causes `down` (HTTP 503).
 
 The current default already uses:
 
