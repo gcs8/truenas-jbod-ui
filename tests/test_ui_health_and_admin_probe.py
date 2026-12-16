@@ -518,6 +518,49 @@ class HealthzTests(unittest.TestCase):
         registry.get_service.assert_called_once_with(None)
         return response.status_code, json.loads(response.body)
 
+    def test_missing_backup_status_degrades_only_when_expected(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = str(Path(temp) / "missing.json")
+            for config in (
+                {"BACKUP_SCHEDULER_SOCKET": "scheduler.sock"},
+                {"SCHEDULED_BACKUP_STATUS_FILE": path},
+                {"BACKUP_ARCHIVE_STATUS_FILE": path},
+                {"BACKUP_CONFIG_ENABLED": "true"},
+            ):
+                with (
+                    self.subTest(config=config),
+                    patch.dict(os.environ, config, clear=True),
+                    patch("app.services.backup_health.DEFAULT_STATUS_FILE", str(Path(temp) / "default.json")),
+                ):
+                    status, body = self.call_healthz(None)
+                    self.assertEqual(status, 200)
+                    self.assertEqual(body["status"], "degraded")
+                    self.assertEqual(body["problems"], ["Backup status unavailable"])
+
+    def test_default_archive_path_alone_does_not_enable_backups(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = str(Path(temp) / "archive.json")
+            config = {"BACKUP_ARCHIVE_STATUS_FILE": path, "SCHEDULED_BACKUP_STATUS_FILE": " "}
+            with (
+                patch.dict(os.environ, config, clear=True),
+                patch("app.services.backup_health.DEFAULT_STATUS_FILE", path),
+            ):
+                self.assertEqual(self.call_healthz(None)[1]["status"], "ok")
+
+    def test_missing_full_status_preserves_archive_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            archive = Path(temp) / "archive.json"
+            archive.write_text(json.dumps({"schema_version": 1, "classes": {"full": {"ok": False}}}))
+            archive.chmod(0o600)
+            config = {
+                "BACKUP_ARCHIVE_STATUS_FILE": str(archive),
+                "SCHEDULED_BACKUP_STATUS_FILE": str(Path(temp) / "missing.json"),
+            }
+            with patch.dict(os.environ, config, clear=True):
+                status, body = self.call_healthz(None)
+                self.assertEqual(status, 200)
+                self.assertEqual(body["problems"], ["Backup status unavailable", "Full backup failed: no details recorded"])
+
     def test_empty_cache_is_waiting_not_a_problem(self) -> None:
         status, body = self.call_healthz(None)
         self.assertEqual(status, 200)
