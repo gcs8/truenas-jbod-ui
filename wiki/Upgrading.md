@@ -43,6 +43,12 @@ For [v0.24.6](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOT
   loops. Admin checks services in the same pod by default. For separate pods,
   override the `ADMIN_CONTAINER_*_LIVEZ_URL`
   [[health URLs|Admin-UI-and-System-Setup#runtime-control]].
+- **Maintenance targets:** Don't set `ADMIN_CLEAN_BACKUP_TARGETS_JSON` to an
+  empty list (`[]`). Admin treats an empty list as every managed container,
+  including Admin itself, so a backup or restore that stops services could
+  stop Admin during the operation. This predates v0.24.6 (#1878). Leave the
+  setting unset for the default `["ui","history"]`, or list the services to
+  pause.
 - For platform SSH keys, set `KEY_LIBRARY_EXTERNAL_DIR` (public keys in Admin)
   and `KEY_LIBRARY_EXTERNAL_RUNTIME_DIR` (private keys only in the UI) on Admin
   and restart it. Keep the directories separate from each other and from managed

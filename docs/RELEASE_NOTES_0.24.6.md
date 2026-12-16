@@ -35,6 +35,8 @@ QuantaStor bays with conflicting WWN and SCSI IDs now show the SCSI ID as the LU
 
 Without Docker controls, **Containers** shows versions and response times when available. **Unknown** means Admin could not verify health, not that a service stopped.
 
+**Maintenance targets:** Don't set `ADMIN_CLEAN_BACKUP_TARGETS_JSON` to an empty list (`[]`). Admin treats an empty list as every managed container, including Admin itself, so a backup or restore that stops services could stop Admin during the operation. This behavior predates v0.24.6 and is tracked in #1878. Leave the setting unset for the default `["ui","history"]`, or list the services to pause.
+
 ### SSH keys and host verification
 
 - For platform SSH keys, set `KEY_LIBRARY_EXTERNAL_DIR` (public keys in Admin) and `KEY_LIBRARY_EXTERNAL_RUNTIME_DIR` (private keys only in the UI) on Admin and restart it. Keep the directories separate from each other and from managed keys. Use regular public key files. Admin skips symlinks, including those in projected Kubernetes Secret volumes. Leave both settings unset for managed keys only. See the [key setup example](https://github.com/gcs8/truenas-jbod-ui/wiki/Admin-UI-and-System-Setup#kubernetes-and-secret-stores). Refs #1859.
