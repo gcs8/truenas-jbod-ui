@@ -5,10 +5,13 @@ import logging
 import os
 import platform
 import time
+from collections.abc import Callable
 from datetime import datetime, timezone
 
 from fastapi import FastAPI, Request
-from prometheus_client import CONTENT_TYPE_LATEST, REGISTRY, Counter, Gauge, Histogram, Info, generate_latest
+from prometheus_client import (
+    CONTENT_TYPE_LATEST, REGISTRY, CollectorRegistry, Counter, Gauge, Histogram, Info, generate_latest,
+)
 from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily
 from starlette.responses import JSONResponse, Response
 
@@ -19,6 +22,7 @@ from app.request_context import (
     request_context,
     validate_request_id,
 )
+
 METRICS_NAMESPACE = "truenas_jbod_ui"
 DEFAULT_METRICS_PATH = "/metrics"
 HTTP_DURATION_BUCKETS = (
@@ -353,7 +357,12 @@ def metrics_path() -> str:
     return raw_path.rstrip("/") or DEFAULT_METRICS_PATH
 
 
-def install_metrics(app: FastAPI, *, service_name: str, version: str) -> None:
+BackupAvailability = Callable[[dict[str, object] | None], bool | None]
+
+
+def install_metrics(
+    app: FastAPI, *, service_name: str, version: str, backup_availability: BackupAvailability | None = None,
+) -> None:
     if getattr(app, "_metrics_installed", False):
         return
     setattr(app, "_metrics_installed", True)
@@ -362,9 +371,15 @@ def install_metrics(app: FastAPI, *, service_name: str, version: str) -> None:
     metrics_mount_path = metrics_path()
 
     if enabled:
+        # Only the UI expects the status mount. Admin has the scheduler
+        # socket for control calls even when it cannot read the files.
+        registry = CollectorRegistry()
+        registry.register(REGISTRY)
+        registry.register(ScheduledBackupStatusCollector(backup_availability))
+
         @app.get(metrics_mount_path, include_in_schema=False)
         async def prometheus_metrics_endpoint() -> Response:
-            content = await asyncio.to_thread(generate_latest)
+            content = await asyncio.to_thread(generate_latest, registry)
             return Response(
                 content=content,
                 headers={"Content-Type": CONTENT_TYPE_LATEST},
@@ -611,20 +626,33 @@ def observe_history_retention_run(
         ).inc(max(0, int(count)))
 
 
-class ScheduledBackupStatusCollector:
-    @classmethod
-    def _read_status(cls) -> dict[str, object] | None:
-        raw_path = str(os.getenv("SCHEDULED_BACKUP_STATUS_FILE", "")).strip()
-        if not raw_path:
-            return None
-        # Source-only fixture tooling is supported on Windows even though the
-        # configured scheduled-backup runtime still requires POSIX flock.
+def scheduled_backup_status() -> dict[str, object] | None:
+    raw_path = os.getenv("SCHEDULED_BACKUP_STATUS_FILE", "").strip()
+    if not raw_path:
+        return None
+    try:
+        # Keep the POSIX backup runtime out of source-only tooling.
         from history_service.scheduled_backup import read_scheduled_backup_status
 
         return read_scheduled_backup_status(raw_path)
+    except Exception:  # noqa: BLE001 - advisory data must not break health or metrics
+        return None
+
+
+class ScheduledBackupStatusCollector:
+    def __init__(self, availability: BackupAvailability | None = None) -> None:
+        self.availability = availability
 
     def collect(self):
-        status = self._read_status()
+        status = scheduled_backup_status()
+        if self.availability is not None:
+            available = self.availability(status)
+            if available is not None:
+                yield GaugeMetricFamily(
+                    f"{METRICS_NAMESPACE}_backup_status_available",
+                    "Whether the UI can read all configured backup status files.",
+                    value=int(available),
+                )
         if status is None:
             return
         service_name = "enclosure-backup"
@@ -934,7 +962,3 @@ def _method_label(request: Request) -> str:
     if isinstance(method, str) and method in KNOWN_HTTP_METHODS:
         return method
     return OTHER_HTTP_METHOD_LABEL
-
-
-SCHEDULED_BACKUP_STATUS_COLLECTOR = ScheduledBackupStatusCollector()
-REGISTRY.register(SCHEDULED_BACKUP_STATUS_COLLECTOR)

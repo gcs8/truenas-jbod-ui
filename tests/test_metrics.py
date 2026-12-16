@@ -31,6 +31,7 @@ from app.metrics import (
     set_history_collection_schedule_overrun,
     set_history_collector_running,
 )
+from app.services.backup_health import backup_status_available
 from app.request_context import (
     current_parent_request_id,
     current_request_id,
@@ -685,6 +686,39 @@ class HistoryMetricsTests(unittest.TestCase):
 
 
 class ScheduledBackupMetricsTests(unittest.TestCase):
+    def test_ui_backup_availability_tracks_status_files_without_exposing_paths(self) -> None:
+        gauge = "truenas_jbod_ui_backup_status_available"
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch.dict(os.environ, {}, clear=True),
+            patch("app.services.backup_health.DEFAULT_STATUS_FILE", str(Path(temp) / "default.json")),
+        ):
+            ui, admin = FastAPI(), FastAPI()
+            install_metrics(
+                ui, service_name="enclosure-ui", version="test", backup_availability=backup_status_available,
+            )
+            install_metrics(admin, service_name="enclosure-admin", version="test")
+
+            def scrape(app):
+                return response_body(asyncio.run(invoke_asgi(app, "/metrics")))
+
+            with patch("history_service.backup_scheduler.service.read_archive_status") as reader:
+                self.assertNotIn(gauge, scrape(ui))
+                reader.assert_not_called()
+            os.environ["BACKUP_SCHEDULER_SOCKET"] = "scheduler.sock"
+            self.assertNotIn(gauge, scrape(admin))
+            self.assertIn(f"{gauge} 0.0", scrape(ui))
+            archive = Path(temp) / "archive.json"
+            os.environ["BACKUP_ARCHIVE_STATUS_FILE"] = str(archive)
+            archive.write_text(json.dumps({"schema_version": 1, "classes": {"full": {"ok": False}}}))
+            archive.chmod(0o600)
+            self.assertIn(f"{gauge} 1.0", scrape(ui))
+            os.environ["SCHEDULED_BACKUP_STATUS_FILE"] = str(Path(temp) / "missing.json")
+            text = scrape(ui)
+            self.assertIn(f"{gauge} 0.0", text)
+            self.assertNotIn(temp, text)
+            self.assertNotIn("scheduled_backup_runs_total", text)
+
     def test_metrics_module_imports_with_valid_scheduled_backup_status(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             status_file = Path(temp_dir) / "scheduled-backup.json"
@@ -739,7 +773,13 @@ class ScheduledBackupMetricsTests(unittest.TestCase):
                 {"SCHEDULED_BACKUP_STATUS_FILE": str(status_file)},
                 clear=False,
             ):
-                self.assertIsNone(ScheduledBackupStatusCollector._read_status())
+                self.assertEqual(list(ScheduledBackupStatusCollector().collect()), [])
+                app = FastAPI()
+                install_metrics(
+                    app, service_name="enclosure-ui", version="test", backup_availability=backup_status_available,
+                )
+                text = response_body(asyncio.run(invoke_asgi(app, "/metrics")))
+                self.assertIn("truenas_jbod_ui_backup_status_available 0.0", text)
 
     def test_scheduled_backup_metrics_read_durable_status_without_private_labels(self) -> None:
         app = FastAPI()
@@ -780,9 +820,18 @@ class ScheduledBackupMetricsTests(unittest.TestCase):
                 },
                 clear=False,
             ):
-                install_metrics(app, service_name="test-scheduled-scrape", version="0.0.0-test")
+                install_metrics(
+                    app, service_name="enclosure-ui", version="0.0.0-test", backup_availability=backup_status_available,
+                )
                 metrics_text = response_body(asyncio.run(invoke_asgi(app, "/metrics")))
+                history = FastAPI()
+                install_metrics(history, service_name="enclosure-history", version="test")
+                history_text = response_body(asyncio.run(invoke_asgi(history, "/metrics")))
 
+        self.assertNotIn("truenas_jbod_ui_backup_status_available", history_text)
+        self.assertIn("truenas_jbod_ui_scheduled_backup_runs_total", history_text)
+
+        self.assertIn("truenas_jbod_ui_backup_status_available 1.0", metrics_text)
         self.assertIn("truenas_jbod_ui_scheduled_backup_runs_total", metrics_text)
         self.assertIn(
             'truenas_jbod_ui_scheduled_backup_runs_total{result="success",service="enclosure-backup"} 4.0',
