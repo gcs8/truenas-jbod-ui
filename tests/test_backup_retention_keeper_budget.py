@@ -18,7 +18,7 @@ import threading
 import unittest
 from datetime import timedelta
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from history_service.backup_archive.catalog import ArtifactRecord
 from history_service.backup_archive.lifecycle import (
@@ -1112,6 +1112,110 @@ class AdminCleanupNoAnswerTests(SchedulerTestBase):
         self.assertEqual(answer["grooming"], before)
         # One moment: the clean-up was still running when its result was read.
         self.assertEqual((answer["running"] or {}).get("backup_class"), "lifecycle", answer["running"])
+
+
+class SchedulerClientUnreadableLengthTests(unittest.TestCase):
+    """An answer whose Content-Length ``int()`` refuses is unusable; any other ValueError still escapes."""
+
+    def setUp(self) -> None:
+        from admin_service.services import backup_scheduler_client as client_module
+
+        self.client_module = client_module
+        self.client = client_module.BackupSchedulerClient()
+        self.length_error = ValueError("Exceeds the limit (4300 digits) for integer string conversion")
+        self.connection = Mock()
+        self.connection.getresponse.side_effect = self.length_error
+        connect = patch.object(self.client, "_connection", return_value=self.connection)
+        connect.start()
+        self.addCleanup(connect.stop)
+        self.refused = client_module.SchedulerResponse(
+            status=502,
+            payload={"detail": "The backup scheduler returned an invalid Content-Length."},
+        )
+
+    def outcome(self, method, *args, **kwargs):
+        """What the call returns, or the exact class of the error it raises."""
+
+        try:
+            return method(*args, **kwargs)
+        except (self.client_module.SchedulerUnavailableError, ValueError) as exc:
+            return type(exc)
+
+    def test_download_to_refuses_the_answer_before_anything_local_runs(self) -> None:
+        destination, preflight = Mock(), Mock()
+
+        outcome = self.outcome(self.client.download_to, "abc123", destination, preflight=preflight)
+
+        self.assertEqual(outcome, self.refused)
+        preflight.assert_not_called()
+        destination.write.assert_not_called()
+        self.connection.close.assert_called_once_with()
+
+    def test_stream_refuses_the_answer_without_an_iterator(self) -> None:
+        self.assertEqual(self.outcome(self.client.stream, "abc123"), (self.refused, None))
+        self.connection.close.assert_called_once_with()
+
+    def test_request_reports_no_usable_answer(self) -> None:
+        # Not the plain SchedulerUnavailableError: the clean-up route reads that as "never sent".
+        outcome = self.outcome(self.client.request, "GET", "/internal/backups")
+
+        self.assertEqual(outcome, self.client_module.SchedulerNoAnswerError)
+        self.connection.close.assert_called_once_with()
+
+    def test_request_past_its_deadline_reports_a_timeout(self) -> None:
+        with patch.object(self.client_module.threading, "Timer") as timer:
+
+            def answer_after_the_deadline():
+                _seconds, expire = timer.call_args.args
+                expire()
+                raise self.length_error
+
+            self.connection.getresponse.side_effect = answer_after_the_deadline
+            outcome = self.outcome(self.client.request, "GET", "/internal/backups", deadline=float("inf"))
+
+        self.assertEqual(outcome, self.client_module.SchedulerTimeoutError)
+        self.connection.close.assert_called_once_with()
+
+    def test_a_value_error_while_sending_escapes(self) -> None:
+        self.connection.request.side_effect = ValueError("bad header")
+        calls = {
+            "download_to": (self.client.download_to, "abc123", Mock()),
+            "stream": (self.client.stream, "abc123"),
+            "request": (self.client.request, "GET", "/internal/backups"),
+        }
+        for name, (method, *args) in calls.items():
+            with self.subTest(name):
+                self.assertEqual(self.outcome(method, *args), ValueError)
+        self.connection.getresponse.assert_not_called()
+
+    def saving_with(self, destination, before_write):
+        """Download one chunk of a good answer into ``destination``."""
+
+        response = Mock(status=200)
+        response.getheader.return_value = None
+        response.read.side_effect = [b"data", b""]
+        self.connection.getresponse.side_effect = None
+        self.connection.getresponse.return_value = response
+        return self.outcome(self.client.download_to, "abc123", destination, before_write=before_write)
+
+    def test_a_value_error_from_before_write_escapes(self) -> None:
+        destination = Mock()
+
+        outcome = self.saving_with(destination, Mock(side_effect=ValueError("no space budget")))
+
+        self.assertEqual(outcome, ValueError)
+        destination.write.assert_not_called()
+        self.connection.close.assert_called_once_with()
+
+    def test_a_value_error_from_the_destination_escapes(self) -> None:
+        destination = Mock()
+        destination.write.side_effect = ValueError("I/O operation on closed file")
+
+        outcome = self.saving_with(destination, None)
+
+        self.assertEqual(outcome, ValueError)
+        destination.write.assert_called_once_with(b"data")
+        self.connection.close.assert_called_once_with()
 
 
 if __name__ == "__main__":
