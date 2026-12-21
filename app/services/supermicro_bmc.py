@@ -9,11 +9,11 @@ import ssl
 import xml.etree.ElementTree as ET
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from http.client import HTTPException
+from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
-from urllib.request import HTTPCookieProcessor, HTTPSHandler, Request, build_opener
+from urllib.request import HTTPCookieProcessor, HTTPHandler, HTTPSHandler, Request, build_opener
 
 from app.config import BMCConfig, normalize_text, normalize_value_text
 from app.services.tls_context import SameOriginRedirectHandler
@@ -256,6 +256,38 @@ def _bmc_warning(exc: TrueNASAPIError, operation: str, fixed_text: str) -> str:
     if classify_remote_failure(exc)[0] == INTERNAL_FAILURE_CATEGORY:
         return f"{operation} stopped on an internal error; see the service log."
     return fixed_text
+
+
+class _InvalidContentLengthError(HTTPException):
+    """The BMC reply's Content-Length is a decimal too long for ``int()``."""
+
+
+class _BMCConnectionMixin:
+    def getresponse(self):
+        try:
+            return super().getresponse()
+        except ValueError as exc:
+            # Since python/cpython#150751 (3.14.11), int()'s digit-limit error
+            # leaves getresponse() on an oversized Content-Length.
+            raise _InvalidContentLengthError(str(exc)) from exc
+
+
+class _BMCHTTPConnection(_BMCConnectionMixin, HTTPConnection):
+    pass
+
+
+class _BMCHTTPSConnection(_BMCConnectionMixin, HTTPSConnection):
+    pass
+
+
+class _BMCHTTPHandler(HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_BMCHTTPConnection, req)
+
+
+class _BMCHTTPSHandler(HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_BMCHTTPSConnection, req, context=self._context)
 
 
 class SupermicroBMCService:
@@ -635,7 +667,7 @@ class SupermicroBMCService:
                 category="response_invalid",
                 method=path,
             ) from exc
-        except (URLError, OSError) as exc:
+        except (URLError, OSError, HTTPException) as exc:
             category, _code = classify_remote_failure(exc)
             raise TrueNASAPIError(
                 "Redfish request failed.",
@@ -666,7 +698,7 @@ class SupermicroBMCService:
         try:
             with opener.open(request, timeout=self.config.timeout_seconds) as response:
                 body = _read_reply(response, SUPER_MICRO_LOGIN_PATH).decode("utf-8", "replace")
-        except (HTTPError, URLError, OSError) as exc:
+        except (HTTPError, URLError, OSError, HTTPException) as exc:
             category, code = classify_remote_failure(exc)
             raise TrueNASAPIError(
                 "Supermicro BMC web login failed.",
@@ -726,7 +758,7 @@ class SupermicroBMCService:
         try:
             with opener.open(request, timeout=self.config.timeout_seconds) as response:
                 return _read_reply(response, path).decode("utf-8", "replace")
-        except (HTTPError, URLError, OSError) as exc:
+        except (HTTPError, URLError, OSError, HTTPException) as exc:
             category, code = classify_remote_failure(exc)
             raise TrueNASAPIError(
                 "Supermicro BMC request failed.",
@@ -740,7 +772,7 @@ class SupermicroBMCService:
         try:
             with opener.open(url, timeout=self.config.timeout_seconds) as response:
                 return _read_reply(response, urlsplit(url).path).decode("utf-8", "replace")
-        except (HTTPError, URLError, OSError) as exc:
+        except (HTTPError, URLError, OSError, HTTPException) as exc:
             category, code = classify_remote_failure(exc)
             raise TrueNASAPIError(
                 "Supermicro BMC request failed.",
@@ -754,7 +786,7 @@ class SupermicroBMCService:
         context = ssl.create_default_context() if self.config.verify_ssl else ssl._create_unverified_context()
         # Basic auth, the session cookie and the CSRF token follow same-origin
         # redirects only (#737).
-        handlers: list[Any] = [HTTPSHandler(context=context), SameOriginRedirectHandler()]
+        handlers: list[Any] = [_BMCHTTPHandler(), _BMCHTTPSHandler(context=context), SameOriginRedirectHandler()]
         if cookie_jar is not None:
             handlers.insert(0, HTTPCookieProcessor(cookie_jar))
         return build_opener(*handlers)

@@ -7,6 +7,7 @@ BMC warning, never as an internal error. Synthetic in-memory replies only.
 
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import unittest
@@ -212,6 +213,131 @@ class RedfishHTTPErrorMessageTypeTests(unittest.TestCase):
         ):
             inventory = service.fetch_inventory()
         self.assertEqual(inventory.warnings, [REDFISH_UNAVAILABLE])
+
+
+class _FailingOpener:
+    def __init__(self, exc: BaseException) -> None:
+        self._exc = exc
+
+    def open(self, *_args: Any, **_kwargs: Any) -> Any:
+        raise self._exc
+
+
+class BMCProtocolFailureTests(unittest.TestCase):
+    """Malformed HTTP replies and unreadable Content-Length classify as response_invalid (#1953)."""
+
+    PROTOCOL_ERRORS = (
+        ("incomplete_read", http.client.IncompleteRead(b'{"Model":')),
+        ("bad_status_line", http.client.BadStatusLine("garbage")),
+    )
+    LENGTH_ERROR = ValueError("Exceeds the limit (4300 digits) for integer string conversion")
+
+    def _service(self, host: str = "bmc.example.test") -> SupermicroBMCService:
+        return SupermicroBMCService(
+            BMCConfig(enabled=True, host=host, username="synthetic-user", password="synthetic-password")
+        )
+
+    def test_redfish_protocol_errors_fall_back_to_web_inventory(self) -> None:
+        for label, exc in self.PROTOCOL_ERRORS:
+            with self.subTest(case=label):
+                service = self._service()
+                web_called: list[bool] = []
+                with (
+                    patch.object(service, "_build_https_opener", return_value=_FailingOpener(exc)),
+                    patch.object(
+                        service, "_populate_web_inventory", side_effect=lambda _inv: web_called.append(True)
+                    ),
+                    self.assertLogs("app.services.supermicro_bmc", level="WARNING") as logs,
+                ):
+                    inventory = service.fetch_inventory()
+                self.assertEqual(web_called, [True])
+                self.assertEqual(inventory.warnings, [REDFISH_UNAVAILABLE])
+                self.assertIs(inventory.source_details["redfish_ok"], False)
+                self.assertTrue(any("category=response_invalid" in line for line in logs.output), logs.output)
+
+    def test_web_protocol_errors_are_classified_and_trigger_simple_storage_fallback(self) -> None:
+        for label, exc in self.PROTOCOL_ERRORS:
+            opener = _FailingOpener(exc)
+            service = self._service()
+            calls = (
+                ("login", lambda: service._open_web_session()),
+                ("post", lambda: service._post_web_text(opener, "/cgi/op.cgi", {"op": "misc_uid"}, csrf="tok", referer="https://bmc.example.test/")),
+                ("fetch", lambda: service._fetch_web_text(opener, "https://bmc.example.test/cgi/url_redirect.cgi")),
+                ("identify", lambda: service.set_drive_identify(0, 1, True)),
+            )
+            with patch.object(service, "_build_https_opener", return_value=opener):
+                for name, call in calls:
+                    with self.subTest(case=label, call=name):
+                        with self.assertRaises(TrueNASAPIError) as caught:
+                            call()
+                        self.assertEqual(caught.exception.category, "response_invalid")
+            fallback_called: list[bool] = []
+            with (
+                patch.object(service, "_populate_redfish_inventory"),
+                patch.object(service, "_build_https_opener", return_value=opener),
+                patch.object(
+                    service,
+                    "_populate_redfish_simple_storage_fallback",
+                    side_effect=lambda _inv: fallback_called.append(True),
+                ),
+                self.assertLogs("app.services.supermicro_bmc", level="WARNING"),
+            ):
+                inventory = service.fetch_inventory()
+            self.assertEqual(fallback_called, [True])
+            self.assertIs(inventory.source_details["web_xml_ok"], False)
+
+    def _stub_getresponse(self, exc: BaseException):
+        return (
+            patch.object(http.client.HTTPSConnection, "connect", lambda _self: None),
+            patch.object(http.client.HTTPConnection, "connect", lambda _self: None),
+            patch.object(http.client.HTTPConnection, "request", lambda _self, *_a, **_k: None),
+            patch.object(http.client.HTTPConnection, "getresponse", side_effect=exc),
+        )
+
+    def test_unreadable_content_length_falls_back_on_https_and_http(self) -> None:
+        for host in ("bmc.example.test", "http://bmc.example.test"):
+            with self.subTest(host=host):
+                service = self._service(host)
+                web_called: list[bool] = []
+                p1, p2, p3, p4 = self._stub_getresponse(self.LENGTH_ERROR)
+                with (
+                    p1,
+                    p2,
+                    p3,
+                    p4,
+                    patch.object(
+                        service, "_populate_web_inventory", side_effect=lambda _inv: web_called.append(True)
+                    ),
+                    self.assertLogs("app.services.supermicro_bmc", level="WARNING") as logs,
+                ):
+                    inventory = service.fetch_inventory()
+                self.assertEqual(web_called, [True])
+                self.assertEqual(inventory.warnings, [REDFISH_UNAVAILABLE])
+                self.assertIs(inventory.source_details["redfish_ok"], False)
+                self.assertTrue(any("category=response_invalid" in line for line in logs.output), logs.output)
+
+                opener = service._build_https_opener()
+                scheme = "http" if host.startswith("http://") else "https"
+                p1, p2, p3, p4 = self._stub_getresponse(self.LENGTH_ERROR)
+                with p1, p2, p3, p4:
+                    for name, call in (
+                        ("login", lambda: service._open_web_session()),
+                        ("post", lambda: service._post_web_text(opener, "/cgi/op.cgi", {"op": "misc_uid"}, csrf="tok", referer=f"{scheme}://bmc.example.test/")),
+                        ("fetch", lambda: service._fetch_web_text(opener, f"{scheme}://bmc.example.test/cgi/url_redirect.cgi")),
+                    ):
+                        with self.subTest(host=host, call=name):
+                            with self.assertRaises(TrueNASAPIError) as caught:
+                                call()
+                            self.assertEqual(caught.exception.category, "response_invalid")
+
+    def test_value_error_while_sending_still_escapes(self) -> None:
+        service = self._service()
+        with (
+            patch.object(http.client.HTTPSConnection, "connect", lambda _self: None),
+            patch.object(http.client.HTTPConnection, "request", side_effect=ValueError("bad header")),
+        ):
+            with self.assertRaises(ValueError):
+                service._redfish_get_json(SYSTEM_PATH)
 
 
 if __name__ == "__main__":
