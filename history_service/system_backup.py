@@ -25,7 +25,7 @@ import zlib
 from collections.abc import Collection, Mapping
 from contextlib import closing, contextmanager, nullcontext
 from copy import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import MappingProxyType
@@ -489,7 +489,7 @@ class _ImportRestoreDestination:
 
 
 def _known_hosts_sources(
-    settings: Settings, selected_groups: Collection[str] = (),
+    settings: Settings, selected_groups: Collection[str] = (), *, recovery: bool = False,
 ) -> tuple[dict[str, Path], list[str]]:
     layout = _derive_runtime_layout_paths(settings.config_file)
     config_root = Path(settings.config_file).parent
@@ -501,7 +501,7 @@ def _known_hosts_sources(
             (config_root / folder).absolute()
             for key, folder in ((SSH_KEYS_KEY, "ssh"), (TLS_TRUST_KEY, "tls")) if key in selected_groups
         ),
-        limit=MAX_ARCHIVE_MEMBER_COUNT,
+        limit=MAX_ARCHIVE_MEMBER_COUNT, recovery=recovery,
     )
 
 
@@ -547,10 +547,11 @@ def restore_configuration_folders(settings: Settings | None = None) -> tuple[Pat
     )
     candidates: list[Path] = []
     if settings is not None:
-        sources, _ = _known_hosts_sources(settings)
+        sources, _ = _known_hosts_sources(settings, recovery=True)
         for path in sources.values():
-            _ImportActivationTransaction._reject_symlinked_hierarchy(path.parent)
-            candidates.append(path)
+            # Activation never writes a seal beneath a symlink.
+            if not any(parent.is_symlink() for parent in reversed(path.absolute().parents)):
+                candidates.append(path)
         candidates.extend(
             destination.target_path
             for destination in _configuration_restore_destinations(settings).values()
@@ -595,6 +596,7 @@ class _ExportSourceSnapshot:
     member_count: int = 1  # Reserve the manifest before discovering any sources.
     total_bytes: int = 0
     file_backed_full: bool = False
+    pin_warnings: list[str] = field(default_factory=list)
 
     def admit_entry(self) -> None:
         self.member_count += 1
@@ -645,6 +647,10 @@ class _ExportSourceSnapshot:
                     source_path,
                     os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0),
                 )
+        except backup_known_hosts.UnsafeSource as exc:
+            self.pin_warnings.append(f"Skipped ssh.known_hosts_path {source_path}: {exc}.")
+            yield None
+            return
         except FileNotFoundError:
             yield None
             return
@@ -3649,17 +3655,9 @@ class SystemBackupService:
         # Recovery derives its configuration folders from the same targets
         # (restore_configuration_folders), so the two cannot drift (#1196).
         destinations = _configuration_restore_destinations(trusted_settings)
-        destinations[HISTORY_DB_KEY] = _ImportRestoreDestination(
-            HISTORY_DB_KEY,
-            self.store.file_path,
-            "file",
-        )
-        self._validate_imported_restore_path_settings(
-            manifest,
-            group_entries,
-            extracted,
-            trusted_settings=trusted_settings,
-            layout_paths=layout_paths,
+        destinations[HISTORY_DB_KEY] = _ImportRestoreDestination(HISTORY_DB_KEY, self.store.file_path, "file")
+        documents = self._validate_imported_restore_path_settings(
+            manifest, group_entries, extracted, trusted_settings=trusted_settings, layout_paths=layout_paths,
         )
 
         active_destinations = [
@@ -3669,24 +3667,29 @@ class SystemBackupService:
             and bool(self._group_members(manifest, group_key))
         ]
         if self._manifest_group_selected(group_entries.get(KNOWN_HOSTS_KEY)):
+            names = [entry["archive_path"] for entry in self._group_members(manifest, KNOWN_HOSTS_KEY)]
             sources, _ = _known_hosts_sources(trusted_settings)
+            restored = sources
+            if names and Path(trusted_settings.config_file).absolute() in documents:
+                # Use normal defaults, override filtering and environment precedence,
+                # but never read a path supplied by an uploaded document.
+                candidate = load_settings(
+                    create_directories=False, captured_files=documents, read_yaml_file=lambda _: None,
+                )
+                restored, _ = _known_hosts_sources(candidate)
+            backup_known_hosts.validate_restore_paths(names, sources, restored, manifest.get("files", []))
             reserved = {
                 dest.target_path.absolute() for dest in destinations.values()
                 if dest.expected_kind == "file" and dest.group_key != KNOWN_HOSTS_KEY
             }
-            for entry in self._group_members(manifest, KNOWN_HOSTS_KEY):
-                name = entry["archive_path"]
-                if name not in sources:
-                    raise ValueError("Known Hosts member is not configured here. Configure its path before restoring.")
+            for name in names:
                 target = sources[name]
                 if target.absolute() in reserved:
                     raise ValueError("Known Hosts target overlaps another application file.")
                 destination = _ImportRestoreDestination(KNOWN_HOSTS_KEY, target, "file")
                 destinations[name] = destination
                 active_destinations.append(destination)
-        restores_history = any(
-            destination.group_key == HISTORY_DB_KEY for destination in active_destinations
-        )
+        restores_history = any(dest.group_key == HISTORY_DB_KEY for dest in active_destinations)
         if (
             restores_history
             and manifest.get("schema_version") != SEGMENTED_BACKUP_SCHEMA_VERSION
@@ -3733,7 +3736,8 @@ class SystemBackupService:
         *,
         trusted_settings: Settings,
         layout_paths: dict[str, str],
-    ) -> None:
+    ) -> dict[Path, bytes]:
+        documents: dict[Path, bytes] = {}
         default_settings = Settings()
         legacy_paths = _derive_runtime_layout_paths(Path("/app/config/config.yaml"))
         trusted_values = {
@@ -3747,17 +3751,18 @@ class SystemBackupService:
                 "slot_detail_cache_file",
             )
         }
-        for group_key in (CONFIG_FILE_KEY, RUNTIME_OVERRIDES_FILE_KEY):
-            group_entry = group_entries.get(group_key)
-            if not self._manifest_group_selected(group_entry):
+        for group_key, target in (
+            (CONFIG_FILE_KEY, trusted_settings.config_file),
+            (RUNTIME_OVERRIDES_FILE_KEY, trusted_values["runtime_overrides_file"]),
+        ):
+            if not self._manifest_group_selected(group_entries.get(group_key)):
                 continue
             member_entry = self._first_group_member(manifest, group_key)
             if member_entry is None or member_entry["key"] not in extracted:
                 continue
-            payload = self._load_yaml_mapping(
-                self._extracted_member_bytes(extracted[member_entry["key"]])
-            )
-            imported_paths = payload.get("paths")
+            content = self._extracted_member_bytes(extracted[member_entry["key"]])
+            documents[Path(target).absolute()] = content
+            imported_paths = self._load_yaml_mapping(content).get("paths")
             if imported_paths is None:
                 continue
             if not isinstance(imported_paths, dict):
@@ -3784,6 +3789,7 @@ class SystemBackupService:
                     raise ValueError(
                         f"Backup bundle selected {group_key} restore path is redirected."
                     )
+        return documents
 
     @staticmethod
     def _path_identity(path: str | Path) -> str:
@@ -4521,7 +4527,7 @@ class SystemBackupService:
                     with os.fdopen(backup_known_hosts.open_source(path), "rb") as source:
                         admit_entry()
                         total += os.fstat(source.fileno()).st_size
-                except FileNotFoundError:
+                except (FileNotFoundError, backup_known_hosts.UnsafeSource):
                     continue
         for group_key, source_path in file_sources.items():
             if group_key not in selected_groups:
@@ -5167,7 +5173,6 @@ class SystemBackupService:
         )
         if selected:
             sources, warnings = _known_hosts_sources(settings, selected_groups)
-            group.warnings = tuple(warnings)
             for name, path in sources.items():
                 if name == group.archive_root:
                     continue
@@ -5178,6 +5183,7 @@ class SystemBackupService:
                         source_path=str(path), present=True, content=None, file_path=snapshot,
                     ))
             group.present = bool(members)
+            group.warnings = (*warnings, *source_snapshot.pin_warnings)
         return group, members
 
     def _collect_file_group(

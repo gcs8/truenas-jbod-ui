@@ -7012,8 +7012,9 @@ sys.stdout.flush()
             custom.unlink()
             custom.parent.rmdir()
             custom.parent.symlink_to(config.parent, target_is_directory=True)
-            with self.assertRaisesRegex(ValueError, "symlink"):
-                self.backup_service.export_bundle(**options)
+            manifest = self.backup_service.export_bundle(**options).manifest
+            self.assertTrue(any(str(custom) in warning and "symlink" in warning for warning in manifest["warnings"]))
+            self.assertCountEqual([f["source_path"] for f in manifest["files"]], [str(default), str(other), str(covered)])
 
     def test_encrypted_backup_round_trip_restores_locked_secret_paths(self) -> None:
         with patch.dict(os.environ, {"APP_CONFIG_PATH": str(self.config_path)}, clear=False):
