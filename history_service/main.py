@@ -25,6 +25,7 @@ from app.http_compression import SmartGZipMiddleware
 from app.logging_config import configure_service_logging
 from app.metrics import install_metrics
 from app.script_json import register_script_json_filters
+from app.writer_claim import WriterClaimError, claim_writer
 from app.services.history_status import project_public_collector_status
 from app.services.release_status import ReleaseStatusService
 from history_service.collector import (
@@ -123,6 +124,10 @@ def open_history_runtime(
 
     def factory() -> tuple[HistorySettings, HistoryStore]:
         loaded = get_history_settings()
+        try:
+            claim_writer(Path(loaded.sqlite_path).parent, "history")
+        except WriterClaimError as exc:
+            raise HistoryStartupError(str(exc)) from exc
         # SQLite's sort and VACUUM spill goes to the history volume whatever
         # TMPDIR the Compose file sets (#1094). This runs before the store
         # opens the database and before the collector starts any thread.

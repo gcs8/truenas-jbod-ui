@@ -41,6 +41,35 @@ status returns to `ok` without a restart. The history service `/healthz` uses
 the same words: `down` (HTTP 503) when its database could not be opened,
 `degraded` (HTTP 200) for collection or cleanup failures.
 
+## Another instance owns this data directory
+
+Run one UI process per mapping directory (`data` by default) and one History
+process per database directory (`history` by default). Each holds an exclusive
+kernel lock for its lifetime. The files `.tnj-ui.lock` and `.tnj-history.lock`
+contain a random instance ID while in use. Their modification times are
+heartbeats, updated every five seconds. Never remove or replace these files
+while a service might be running. This is separate from the shared
+`writer-fence` used by the ownership helper.
+
+A second process stays live (`/livez` returns 200) but not ready (`/healthz`
+returns 503 with the reason). It does not start serving application requests.
+Stop the duplicate. To transfer ownership, stop the old writer, confirm it has
+exited and restart the intended service. A normal exit clears the ID. After a
+crash the new process must acquire the kernel lock and wait until the last
+heartbeat is at least 15 seconds old. An old heartbeat never overrides a live
+lock. If the claim cannot be opened or locked, check directory permissions,
+the service user and filesystem locking before restarting.
+
+- **Compose:** Check for a second project sharing the same bind mounts. Stop
+  it before restarting `enclosure-ui` or `enclosure-history` in the intended
+  project. Stop older versions without this guard before upgrading.
+- **Kubernetes:** Use one replica, non-overlapping replacements and a volume
+  with reliable POSIX locks shared by all writers. Use `/livez` for liveness
+  and `/healthz` for readiness. Allow for the crash wait in the startup probe.
+  Confirm the old pod is gone and its volume detached before rescheduling.
+  Local-only locks on shared storage cannot fence another node. Keep storage
+  fencing in place. This guard is not a distributed failover protocol.
+
 ## A container keeps restarting
 
 `docker compose up -d` reports success even when a container fails as soon as

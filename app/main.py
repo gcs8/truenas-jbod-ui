@@ -4,6 +4,7 @@ import asyncio
 import threading
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -47,6 +48,21 @@ from app.services.storage_writability import (
     check_known_hosts_files,
     probe_writable_directories,
 )
+from app.writer_claim import WriterClaimError, claim_writer
+
+
+def _refused_ui(reason: str) -> FastAPI:
+    """Keep liveness up without installing the UI, its tasks or its write routes."""
+    logger.error("%s", reason)
+    refused = FastAPI(openapi_url=None)
+
+    @refused.middleware("http")
+    async def unavailable(request: Request, call_next):
+        if request.url.path == "/livez" and request.method == "GET":
+            return JSONResponse({"status": "ok", "version": __version__})
+        return JSONResponse({"status": "down", "reason": reason}, status_code=503)
+
+    return refused
 
 
 def create_app() -> FastAPI:
@@ -61,6 +77,10 @@ def create_app() -> FastAPI:
         raise ValueError(
             "APP_PUBLIC_ORIGIN must be an absolute HTTP(S) origin when ADMIN_AUTH_MODE=basic."
         )
+    try:
+        claim_writer(Path(startup_settings.paths.mapping_file).parent, "ui")
+    except WriterClaimError as exc:
+        return _refused_ui(str(exc))
     configure_logging(startup_settings)
     for warning in build_profile_reference_warnings(startup_settings):
         logger.warning("Configuration warning: %s", warning["message"])

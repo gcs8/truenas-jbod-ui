@@ -369,6 +369,58 @@ class HostRepairInstructionTests(unittest.TestCase):
         self.assertIn(raw, message.split("On the Docker host", 1)[1])
 
 
+class WriterAdmissionTests(unittest.TestCase):
+    def test_ui_and_history_refuse_live_peers_then_recover_after_crash_and_clean_exit(self) -> None:
+        import select
+        import subprocess
+        import sys
+
+        # Both roles can use one directory, but neither can start twice.
+        owner_code = """
+from app.main import app
+from history_service import main
+assert hasattr(app.state, 'writable_directories') and main.store is not None
+print('ready', flush=True)
+input()
+"""
+        peer_code = """
+import asyncio, importlib, sys
+from tests.test_metrics import invoke_asgi, response_body
+module = importlib.import_module(sys.argv[1])
+app = module.app
+assert asyncio.run(invoke_asgi(app, '/livez'))[0]['status'] == 200
+assert asyncio.run(invoke_asgi(app, '/not-a-route', method='POST'))[0]['status'] == 503, 'peer served requests'
+health = asyncio.run(invoke_asgi(app, '/healthz'))
+assert health[0]['status'] == 503 and 'another instance owns this data directory' in response_body(health).lower()
+if hasattr(module, 'store'):
+    assert module.store is None and module.collector is None
+"""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            environment = dict(os.environ, APP_CONFIG_PATH=str(root / "config.yaml"),
+                               PATH_MAPPING_FILE=str(root / "mapping.json"), HISTORY_SQLITE_PATH=str(root / "history.db"))
+            command = [sys.executable, "-c", owner_code]
+            with subprocess.Popen(command, env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as owner:
+                try:
+                    assert owner.stdout is not None
+                    self.assertTrue(select.select([owner.stdout], [], [], 30)[0])
+                    self.assertEqual(owner.stdout.readline().strip(), b"ready")
+                    for module in ("app.main", "history_service.main"):
+                        with self.subTest(module=module):
+                            subprocess.run([sys.executable, "-c", peer_code, module], env=environment, timeout=30, check=True)
+                finally:
+                    owner.kill()
+                    owner.wait(timeout=10)
+            for role in ("ui", "history"):
+                marker = root / f".tnj-{role}.lock"
+                self.assertTrue(marker.read_bytes())
+                os.utime(marker, (1, 1))  # Simulate the crash grace period elapsing.
+            subprocess.run(command, env=environment, input=b"\n", timeout=30, check=True)
+            for role in ("ui", "history"):
+                self.assertEqual((root / f".tnj-{role}.lock").read_bytes(), b"")
+            subprocess.run(command, env=environment, input=b"\n", timeout=30, check=True)
+
+
 class HistoryRuntimeStartupTests(unittest.TestCase):
     """Settings-time directory creation is part of the guarded startup."""
 
