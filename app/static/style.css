@@ -2629,6 +2629,7 @@ button.disk-path-card:hover,
   display: grid;
   gap: 2px;
   min-width: 0;
+  overflow-wrap: anywhere;
   padding: 7px 8px;
   border: 1px solid rgba(177, 190, 205, 0.13);
   border-left: 3px solid rgba(85, 214, 235, 0.58);
@@ -6248,6 +6249,14 @@ button.fabric-trace-crumb:hover {
   line-height: 1.2;
   overflow-wrap: anywhere;
   margin-top: 1px;
+}
+
+.slot-tile:is(.heatmap-active, .heatmap-missing) .storage-view-runtime-card--nvme .storage-view-runtime-card-summary {
+  z-index: 6;
+  width: fit-content;
+  border-radius: 3px;
+  background: rgb(var(--heatmap-surface-rgb));
+  color: rgb(var(--heatmap-text-rgb));
 }
 
 .storage-view-runtime-card-summary {

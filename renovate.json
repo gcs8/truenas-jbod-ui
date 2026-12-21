@@ -24,6 +24,14 @@
       "dependencyDashboardApproval": true
     },
     {
+      "description": "The Admin robot needs Jammy's exact sudo rules and Noble's regex rules. Keep both suite tags and refresh their digests.",
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["ubuntu"],
+      "matchFileNames": ["qa/fake-appliance/Dockerfile"],
+      "matchUpdateTypes": ["major", "minor", "patch"],
+      "enabled": false
+    },
+    {
       "description": "Screenshot capture toolchain. The capture image tag must equal the locked @playwright/test version, its digest is mirrored in CONTAINER_IMAGE and docs/SCREENSHOT_CAPTURE.md, and a new image needs a qualification capture run (docs/SCREENSHOT_CAPTURE.md). Renovate only edits container.image, so these wait for dashboard approval and a human finishes the PR.",
       "matchPackageNames": ["mcr.microsoft.com/playwright", "@playwright/test"],
       "groupName": "playwright capture toolchain",
