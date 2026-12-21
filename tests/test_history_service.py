@@ -11248,6 +11248,24 @@ class HistorySkippedScopeVisibilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.collector.degraded_reason())
         self.assertIsNotNone(self._recorded("esx"))
 
+    async def test_missing_storcli_skips_capture_without_masking_other_failures(self):
+        self.ssh["esx"].update(ok=True, required_ok=True)
+        await self._pass()
+        previous = self._recorded("esx")
+        self.slot_overrides["esx"] = [{"slot": 0, "present": False, "state": "unknown"}]
+        self.ssh["esx"].update(ok=False, required_ok=False, unavailable_reason="storcli_missing")
+        self.now += timedelta(minutes=5)
+        status = await self._pass()
+        self.assertEqual(self._recorded("esx"), previous)
+        self.assertIsNone(self.collector.degraded_reason())
+        self.assertEqual(status["last_skipped_scopes"][0]["reason"], "storcli_missing")
+
+        self.extra_enclosures["nvr"] = "nvr-rear"
+        self.unreachable.add(("nvr", "nvr-rear"))
+        self.now += timedelta(minutes=5)
+        await self._pass()
+        self.assertEqual(self.collector.degraded_reason(), self.PARTIAL)
+
     async def test_failed_bay_map_never_persists_removal_and_recovers(self):
         # AES can retain bays without device names when join/sysfs/lsscsi fails.
         self.ssh["esx"].update(ok=True, required_ok=True)

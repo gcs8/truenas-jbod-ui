@@ -24,7 +24,7 @@ from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from types import ModuleType
-from typing import Any, Iterable
+from typing import Any, Iterable, Literal
 
 from app.models.domain import SourceStatus
 from app.perf import perf_stage
@@ -554,6 +554,25 @@ class InventorySourceCollectionMixin:
         )
         return merged
 
+    @staticmethod
+    def _storcli_absence(
+        command_results: list[SSHCommandResult], outputs: dict[str, str],
+    ) -> Literal["confirmed", "unconfirmed"] | None:
+        """Exit 127 alone cannot distinguish a missing package from a failed invocation."""
+        failures = [item for item in command_results if not item.ok]
+        if not failures or not all(
+            item.exit_code == 127 and item.local_failure is None and esxi_storcli_fallback_command(item.command)
+            for item in failures
+        ):
+            return None
+        normalized = {canonicalize_ssh_command(command): output for command, output in outputs.items()}
+        packages = (normalized.get("esxcli software vib list") or "").lower()
+        if "storcli" in packages or "perccli" in packages or any(key.startswith("storcli ") for key in normalized):
+            return None
+        if any(driver in packages for driver in ("lsi-mr3", "megaraid", "lsuv2-lsiv2-drivers-plugin")):
+            return "confirmed"
+        return "unconfirmed"
+
     @classmethod
     def _summarize_ssh_failures(
         cls,
@@ -574,7 +593,6 @@ class InventorySourceCollectionMixin:
             local_failure.reason if isinstance(local_failure, SSHLocalFailure) else None
             for local_failure in local_failures
         }
-        unique_exit_codes = {failure.exit_code for failure in failures}
         transport_level_failure = (
             not outputs
             and len(failures) == len(command_results)
@@ -603,34 +621,9 @@ class InventorySourceCollectionMixin:
                     f"SSH login failed ({reason}).",
                 )
 
-        normalized_outputs = {
-            canonicalize_ssh_command(command): output
-            for command, output in outputs.items()
-        }
-        failed_canonical_commands = [canonicalize_ssh_command(failure.command) for failure in failures]
-        storcli_command_failures = [
-            command
-            for command in failed_canonical_commands
-            if command.startswith("storcli ")
-        ]
-        storcli_commands_missing = (
-            storcli_command_failures
-            and len(storcli_command_failures) == len(failures)
-            and unique_exit_codes == {127}
-        )
-        if storcli_commands_missing:
-            vib_output = (normalized_outputs.get("esxcli software vib list") or "").lower()
-            broadcom_stack_detected = any(
-                token in vib_output
-                for token in (
-                    "lsi-mr3",
-                    "megaraid",
-                    "lsuv2-lsiv2-drivers-plugin",
-                    "avago_bootbank_lsi-mr3",
-                    "bcm_bootbank_vmware-storcli64",
-                )
-            )
-            if broadcom_stack_detected:
+        absence = cls._storcli_absence(command_results, outputs)
+        if absence:
+            if absence == "confirmed":
                 warning = (
                     "StorCLI is not installed on this ESXi host, so drive details behind the RAID "
                     "controller are missing. The Broadcom driver packages alone (lsi-mr3, "
@@ -641,7 +634,8 @@ class InventorySourceCollectionMixin:
                     "StorCLI is not available on this ESXi host, so drive details behind the RAID "
                     "controller are missing for this refresh."
                 )
-            esxi_major = re.search(r"\bESXi (\d+)\.", normalized_outputs.get("vmware -v") or "")
+            version = next((text for cmd, text in outputs.items() if canonicalize_ssh_command(cmd) == "vmware -v"), "")
+            esxi_major = re.search(r"\bESXi (\d+)\.", version or "")
             if esxi_major and int(esxi_major.group(1)) >= 8:
                 warning = (
                     f"{warning} ESXi 8 needs Broadcom's ESXi 8 StorCLI package and a host reboot "
@@ -1560,6 +1554,12 @@ class InventorySourceCollectionMixin:
                     ok=not failure_messages,
                     message=status_message,
                     required_ok=required_ok,
+                    unavailable_reason=(
+                        "storcli_missing"
+                        if self.system.truenas.platform == "esxi"
+                        and self._storcli_absence(command_results, outputs) == "confirmed"
+                        else None
+                    ),
                 ),
             )
 

@@ -110,6 +110,8 @@ MASS_TOPOLOGY_DEGRADATION_RATIO = 0.25
 SCOPE_SKIP_REASONS: dict[str, str] = {
     "api_untrusted": "The platform API was unreachable or returned degraded data.",
     "ssh_required_failed": "SSH commands needed for the bay map failed.",
+    "storcli_missing": ("Bay map unavailable: StorCLI is not installed on ESXi. Install the Broadcom StorCLI VIB; "
+                        "on ESXi 8, reboot the host after installation."),
     "bmc_untrusted": "The BMC could not be read.",
     "topology_incomplete": "The storage topology was incomplete.",
     "inventory_unavailable": "The inventory could not be read.",
@@ -553,6 +555,10 @@ class HistoryCollector:
         )
         for scope in untrusted_scopes:
             self._clear_pending_topology_changes_for_scope(scope.system_id, scope.enclosure_id)
+        # A missing tool blocks capture and SMART evidence, not service health.
+        enumeration_failed = any(reason not in (None, "storcli_missing") for reason in skip_reasons) or (
+            not self._scope_enumeration_complete and not enumerate_kwargs.get("cached_root_only")
+        )
         if untrusted_scopes:
             self._scope_enumeration_complete = False
         smart_scope_unavailable = not self._scope_enumeration_complete
@@ -564,10 +570,6 @@ class HistoryCollector:
             scope_count=len(scopes),
         )
         self.last_scope_count = len(scopes)
-        # A deliberately selected cached root is not a failed fleet census.
-        enumeration_failed = bool(untrusted_scopes) or (
-            not self._scope_enumeration_complete and not enumerate_kwargs.get("cached_root_only")
-        )
         if enumeration_failed:
             if len(untrusted_scopes) == len(scopes):
                 self._scope_collection_degraded_reason = "No trusted history inventory scopes were available."
@@ -585,8 +587,9 @@ class HistoryCollector:
             skip_reason = skip_reasons[scope_index - 1]
             if skip_reason is not None:
                 smart_scope_unavailable = True
-                logger.warning(
-                    "Skipping history capture for %s%s because the inventory snapshot is degraded or untrusted: %s",
+                logger.log(
+                    logging.INFO if skip_reason == "storcli_missing" else logging.WARNING,
+                    "Skipping history capture for %s%s: %s",
                     scope.system_id,
                     f" enclosure {scope.enclosure_id}" if scope.enclosure_id else "",
                     SCOPE_SKIP_REASONS[skip_reason],
@@ -773,7 +776,7 @@ class HistoryCollector:
                 },
             )
 
-        if not enumeration_failed and not enumerate_kwargs.get("cached_root_only"):
+        if self._scope_enumeration_complete and not enumerate_kwargs.get("cached_root_only"):
             # A complete census is authoritative: a scope that left it owes nothing.
             census_keys = {(scope.system_id, scope.enclosure_id) for scope in scopes}
             for pending_key in list(self._pending_smart_metric_bays):
@@ -2539,6 +2542,8 @@ class HistoryCollector:
 
         system_label = normalize_text(system_snapshot.get("selected_system_label"))
         primary_skip_reason = self._scope_skip_reason(system_snapshot)
+        if primary_skip_reason == "storcli_missing":  # Assess sibling views on their own evidence.
+            primary_skip_reason = None
         enclosures = system_snapshot.get("enclosures") or []
         if not enclosures:
             seen.add((system_id, None))

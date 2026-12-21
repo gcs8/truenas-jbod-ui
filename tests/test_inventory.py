@@ -1588,6 +1588,20 @@ class InventorySSHRequiredCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(bundle.sources["ssh"].required_ok, False)
         self.assertEqual(bundle.sources["ssh"].message, "StorCLI commands unavailable.")
 
+    async def test_esxi_storcli_gap_requires_package_evidence(self):
+        missing = SSHCommandResult(command="storcli /c0/eall/sall show all J", ok=False,
+                                   stderr=self.STORCLI_MISSING, exit_code=127)
+        drivers = "lsi-mr3 BCM VMwareCertified"
+        for packages, expected in ((drivers, "storcli_missing"), (drivers + "\nvmware-storcli64 BCM", None)):
+            with self.subTest(packages=packages):
+                bundle = await self._bundle("esxi", [
+                    SSHCommandResult(command="esxcli software vib list", ok=True, stdout=packages, exit_code=0),
+                    missing,
+                ])
+                ssh = bundle.sources["ssh"].model_dump(mode="json")
+                self.assertIs(ssh["required_ok"], False)
+                self.assertEqual(ssh.get("unavailable_reason"), expected)
+
     async def test_clean_ssh_pass_reports_required_commands_ok(self):
         bundle = await self._bundle("linux", [
             SSHCommandResult(command="/usr/bin/lsblk -OJ", ok=True, stdout='{"blockdevices": []}', exit_code=0),

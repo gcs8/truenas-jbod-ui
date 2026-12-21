@@ -7227,6 +7227,8 @@ class InventoryService(
             return self._replaced_disk_smart_summary()
         if self.system.truenas.platform == "proxmox":
             return proxmox_inventory.smart_summary(slot_view)
+        if self.system.truenas.platform == "esxi" and slot_view.raw_status.get("storcli_missing"):
+            return SmartSummaryView(available=False, message="SMART unavailable: StorCLI is not installed on ESXi.")
         candidates = list(cache_key[4])
         self._evict_expired_smart_cache_entries()
         cache_until = self._smart_cache_until.get(cache_key, datetime.min.replace(tzinfo=timezone.utc))
@@ -8582,6 +8584,10 @@ class InventoryService(
         elif self.system.truenas.platform == "esxi":
             with perf_stage("inventory.esxi.build_platform_context"):
                 platform_context = self._build_esxi_platform_context(ssh_data)
+                if "ssh" in sources and sources["ssh"].unavailable_reason == "storcli_missing":
+                    for slot in slots:
+                        if not slot.presence_known:
+                            slot.raw_status["storcli_missing"] = True
         elif self.system.truenas.platform == "scale" and selected_meta.get("unmapped_ses_elements"):
             platform_context = {
                 "unmapped_ses_elements": selected_meta["unmapped_ses_elements"],

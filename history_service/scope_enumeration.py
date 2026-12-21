@@ -84,6 +84,9 @@ def scope_skip_reason(snapshot: dict[str, Any]) -> str | None:
             and not ssh_source.get("ok")
             and ssh_source.get("required_ok") is not True
         ):
+            if (platform == "esxi" and ssh_source.get("required_ok") is False
+                    and ssh_source.get("unavailable_reason") == "storcli_missing"):
+                return "storcli_missing"
             return "ssh_required_failed"
     if platform == "ipmi":
         bmc_source = sources.get("bmc")
