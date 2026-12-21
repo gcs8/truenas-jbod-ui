@@ -217,7 +217,9 @@ class ComposeRuntimeOccupancyTests(unittest.TestCase):
         self.assertEqual(mapping["notes"], "Matrix ui-only")
         self.assertEqual(mapping["slot"], 0)
         self.assertEqual(result["store"]["slot_mappings"], {})
-        self.assertGreaterEqual(result["producer_calls"].count("enclosure.query"), 3)
+        # One inventory read per UI lifetime. Saving and clearing the local
+        # assignment must not repeat either read.
+        self.assertEqual(result["producer_calls"].count("enclosure.query"), 2)
         self.assertIn("disk.query", result["producer_calls"])
 
 
