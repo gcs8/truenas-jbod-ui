@@ -35,6 +35,8 @@ function commands(spec,    i,n,parts,name,args,risky,negative) {
         args=name; sub(/^[^ \t]+[ \t]*/, "", args)
         risky=(!length(args) || (args ~ /^\^.*\$$/ ? (mode != "regex" || !(name in known)) : args ~ /[*?\[]/))
         sub(/[ \t].*/, "", name)
+        # A space or comma in a displayed CWD/CHROOT can split the option before ALL.
+        if (!negative && name !~ /^\// && args ~ /(^|[ \t])ALL([ \t]|$)/) name="ALL"
         if (!negative && (name == "ALL" || name ~ /^\^/ || (name ~ /^\// && name ~ /\/$|[*?\[]/))) admin=1
         if (name !~ /^\// && name != "ALL") name="other"
         sub(/^.*\//, "", name)
