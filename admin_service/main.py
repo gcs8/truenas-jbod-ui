@@ -11,7 +11,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.routing import Match
 
-from admin_service.config import get_admin_settings
+from admin_service.config import AdminSettings, get_admin_settings
 from admin_service.route_support import (
     BASE_DIR,
     _basic_auth_matches,
@@ -52,6 +52,17 @@ def requires_local_control(request: Request) -> bool:
                 return request.query_params.get("stop_services", "false").lower() not in {"false", "0", "no", "off", "n", "f"}
             return route.name in MANAGED_ACTIONS
     return False
+
+
+def managed_config_refusal(request: Request, settings: AdminSettings) -> JSONResponse | None:
+    if request.method not in {"POST", "PUT", "PATCH", "DELETE"}:
+        return None
+    if not requires_local_control(request) or not config_managed(settings):
+        return None
+    return admin_error_response(
+        "Configuration is managed outside Admin.", 409, code="config_managed",
+        how_to_apply="Ask the deployment operator to apply the change at the configuration source.",
+    )
 
 
 async def validation_error_handler(_: Request, exc: RequestValidationError) -> JSONResponse:
@@ -130,11 +141,7 @@ def create_app() -> FastAPI:
 
     @app.middleware("http")
     async def enforce_admin_authentication(request: Request, call_next):
-        public_paths = {
-            "/livez",
-            "/healthz",
-            admin_metrics_path,
-        }
+        public_paths = {"/livez", "/healthz", admin_metrics_path}
         if (
             request.method.upper() in {"POST", "PUT", "PATCH", "DELETE"}
             and not _request_origin_allowed(request, admin_settings)
@@ -145,15 +152,8 @@ def create_app() -> FastAPI:
             or request.url.path in public_paths
             or _basic_auth_matches(request.headers.get("authorization"), admin_settings)
         ):
-            if (
-                request.method in {"POST", "PUT", "PATCH", "DELETE"}
-                and requires_local_control(request)
-                and config_managed(admin_settings)
-            ):
-                return admin_error_response(
-                    "Configuration is managed outside Admin.", 409, code="config_managed",
-                    how_to_apply="Ask the deployment operator to apply the change at the configuration source.",
-                )
+            if refusal := managed_config_refusal(request, admin_settings):
+                return refusal
             return await call_next(request)
         return admin_error_response(
             "Admin authentication required.",

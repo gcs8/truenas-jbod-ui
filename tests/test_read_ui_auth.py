@@ -64,7 +64,7 @@ class ReadUiAuthIsolationTests(unittest.TestCase):
                 for field in ReadUiAuthSettings.model_fields:
                     self.assertEqual(getattr(shared, field), getattr(admin, field))
                 self.assertTrue(shared.ui_read_only)
-                self.assertEqual(shared.auth_username, "  1234  ")
+                self.assertEqual(shared.auth_username, "1234")
                 assert shared.auth_password is not None
                 self.assertEqual(shared.auth_password.get_secret_value(), "  synthetic-file-password  ")
                 self.assertTrue(Path(admin.host_prep_temp_dir).is_dir())

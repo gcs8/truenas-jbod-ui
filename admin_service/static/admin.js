@@ -726,6 +726,7 @@
     document.getElementById("managed-config-notice").classList.remove("hidden");
     for (const toggle of [elements.backupExportStopToggle, elements.debugExportStopToggle]) {
       toggle.checked = false;
+      toggle.disabled = true;
     }
     const lockWriters = () => {
       document.querySelectorAll(
@@ -6135,12 +6136,11 @@
     button.className = "button secondary small";
     button.type = "button";
     button.textContent = label;
-    button.dataset.configWrite = "";
-    button.disabled = Boolean(state.sessionStopped);
+    button.disabled = Boolean(state.sessionStopped || state.managedConfigLocked);
     button.addEventListener("click", () => {
       button.disabled = true;
       void runRuntimeAction(containerKey, action).finally(() => {
-        button.disabled = Boolean(state.sessionStopped);
+        button.disabled = Boolean(state.sessionStopped || state.managedConfigLocked);
       });
     });
     return button;

@@ -4547,7 +4547,6 @@
   function renderInteractionGuards() {
     const disabled = state.offline || state.loading;
     elements.refreshButton.disabled = disabled;
-    if (state.writePolicy?.mode === "read_only") elements.refreshButton.classList.add("hidden");
     elements.systemSelect.disabled = disabled || list(state.snapshot.systems).length <= 1;
     elements.enclosureSelect.disabled = disabled || list(state.snapshot.enclosures).length <= 1;
     const inert = !fabricScopeIsCurrent();
