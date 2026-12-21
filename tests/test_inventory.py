@@ -19398,11 +19398,12 @@ class MappingCorrelationCostTests(unittest.TestCase):
             store.clear_mapping(service.system.id, "synthetic-shelf", 1,
                                 expected_revision=first.slots[1].mapping_clear_revision,
                                 revision_binding=service._slot_disk_binding(first.slots[1]))
+            after_clear = self.snapshot(service)
             store.save_mapping(ManualMapping(system_id=service.system.id,
                                              enclosure_id="synthetic-shelf", slot=0,
                                              serial="SYNTHETIC-1"),
-                               expected_revision=first.slots[0].mapping_revision,
-                               revision_binding=service._slot_disk_binding(first.slots[0]))
+                               expected_revision=after_clear.slots[0].mapping_revision,
+                               revision_binding=service._slot_disk_binding(after_clear.slots[0]))
             second = self.snapshot(service)
             self.assertEqual(first.slots[0].serial, "SYNTHETIC-0")
             self.assertEqual(second.slots[0].serial, "SYNTHETIC-1")

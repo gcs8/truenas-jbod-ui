@@ -2602,7 +2602,7 @@ class SavedMappingDisputeTests(unittest.TestCase):
             label=f"{platform.upper()} Dispute",
             default_profile_id=default_profile_id,
             truenas=TrueNASConfig(platform=platform),
-            ssh=SSHConfig(enabled=True, host="10.0.0.1", user="svc"),
+            ssh=SSHConfig(enabled=True),
         )
         return build_inventory_service(Settings(systems=[system]), system, MagicMock(), MagicMock(), temp_dir)
 
@@ -2716,6 +2716,8 @@ class SavedMappingDisputeTests(unittest.TestCase):
 
         # SCALE
         with tempfile.TemporaryDirectory() as temp_dir:
+            from app.services.parsers import SESMapEnclosure, SESMapSlot
+
             service = self._make_service("scale", temp_dir)
             service.mapping_store.save_mapping(
                 ManualMapping(system_id=service.system.id, enclosure_id="enc-1", slot=0, serial="SER-B", device_name="sdb")
@@ -2726,14 +2728,19 @@ class SavedMappingDisputeTests(unittest.TestCase):
                     {"name": "sdb", "devname": "sdb", "serial": "SER-B", "identifier": "{serial}SER-B", "status": "FAULTED"},
                 ],
                 pools=[],
-                enclosures=[{"id": "enc-1", "name": "Shelf", "label": "Shelf", "elements": []}],
+                enclosures=[],
                 disk_temperatures={},
                 smart_test_results={},
             )
-            ssh_data = ParsedSSHData(ses_slot_candidates={
-                0: {"present": True, "presence_source": "sg_ses_aes", "device_names": ["sda"], "ses_device": "/dev/sg0", "ses_element_id": 0},
-                1: {"present": True, "presence_source": "sg_ses_aes", "device_names": ["sdb"], "ses_device": "/dev/sg0", "ses_element_id": 1},
-            })
+            ssh_data = ParsedSSHData(ses_enclosures=[SESMapEnclosure(
+                ses_device="/dev/sg0",
+                enclosure_id="enc-1",
+                enclosure_label="Shelf",
+                slots={
+                    0: SESMapSlot(slot_number=0, element_id=0, ses_device="/dev/sg0", device_names=["sda"], status="OK", present=True, control_targets=[{"ses_device": "/dev/sg0", "ses_element_id": 0, "ses_slot_number": 0}]),
+                    1: SESMapSlot(slot_number=1, element_id=1, ses_device="/dev/sg0", device_names=["sdb"], status="OK", present=True, control_targets=[{"ses_device": "/dev/sg0", "ses_element_id": 1, "ses_slot_number": 1}]),
+                },
+            )])
             warnings = []
             slots, *_ = service._correlate_scale_linux(raw_data, ssh_data, warnings, "enc-1")
             assert_disputed_and_locate_refused(service, slots[0], slots[1], warnings)
@@ -2743,7 +2750,7 @@ class SavedMappingDisputeTests(unittest.TestCase):
             from app.services.profile_registry import UNIFI_UNVR_FRONT_4_PROFILE_ID
 
             service = self._make_service("linux", temp_dir, default_profile_id=UNIFI_UNVR_FRONT_4_PROFILE_ID)
-            enclosure_id = f"linux-layout:{service.system.id}:{UNIFI_UNVR_FRONT_4_PROFILE_ID}"
+            enclosure_id = UNIFI_UNVR_FRONT_4_PROFILE_ID
             service.mapping_store.save_mapping(
                 ManualMapping(system_id=service.system.id, enclosure_id=enclosure_id, slot=0, serial="SER-B", device_name="sdb")
             )
@@ -2770,15 +2777,18 @@ class SavedMappingDisputeTests(unittest.TestCase):
             raw_data = TrueNASRawData(
                 enclosures=[],
                 systems=[{"id": "node-a", "name": "Node A"}],
-                disks=[],
+                disks=[
+                    {"id": "d-a", "devicePath": "/dev/sda", "serialNumber": "SER-A", "slot": 0, "enclosureId": "enc-q", "storageSystemId": "node-a", "healthState": "OK"},
+                    {"id": "d-b", "devicePath": "/dev/sdb", "serialNumber": "SER-B", "slot": 1, "enclosureId": "enc-q", "storageSystemId": "node-a", "healthState": "FAILED"},
+                ],
                 pools=[],
                 pool_devices=[],
                 ha_groups=[],
-                hw_disks=[
-                    {"id": "d-a", "name": "sda", "devName": "/dev/sda", "serial": "SER-A", "slot": 1, "enclosureId": "enc-q", "storageSystemId": "node-a", "healthState": "OK"},
-                    {"id": "d-b", "name": "sdb", "devName": "/dev/sdb", "serial": "SER-B", "slot": 2, "enclosureId": "enc-q", "storageSystemId": "node-a", "healthState": "FAILED"},
+                hw_disks=[],
+                hw_enclosures=[
+                    {"id": "enc-q", "name": "Shelf Q", "storageSystemId": "node-a"},
+                    {"id": "enc-other", "name": "Shelf Other", "storageSystemId": "node-a"},
                 ],
-                hw_enclosures=[{"id": "enc-q", "name": "Shelf Q", "storageSystemId": "node-a"}],
                 disk_temperatures={},
                 smart_test_results=[],
             )
