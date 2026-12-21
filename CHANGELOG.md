@@ -31,6 +31,74 @@ Format (see CONTRIBUTING.md, "Changelog And Release Notes"):
   Highlights and Upgrade notes prepended via scripts/render_release_notes.py.
 -->
 
+## v0.24.7 - 2026-12-21
+
+### Highlights
+
+- Admin refuses to start with `ADMIN_CLEAN_BACKUP_TARGETS_JSON=[]` instead of risking a stop of Admin itself. Refs #1900.
+- Admin preselects the system's platform SSH key and shows its SHA256 fingerprint in **Check setup**. Refs #1906.
+- **Known Hosts** backups include custom SSH pin files under the config and data directories. Refs #1897.
+- History explains why segmented cleanup is waiting for a FULL backup and reports overdue cleanup in `/healthz`. Refs #1901.
+- Admin shows the scheduler's last reported backup policy separately from the settings you can edit. Refs #1895.
+
+### Upgrade notes
+
+- Record the current image digest and verify an encrypted FULL backup before updating. Keep the old configuration and a separate copy of custom SSH pins that the old backup may omit.
+- `ADMIN_CLEAN_BACKUP_TARGETS_JSON` no longer accepts `[]`, which could stop
+  Admin itself during backup or restore. Unset it for the default UI and history
+  services, or specify a nonempty list of services to stop (#1900).
+- **Platform SSH keys:** Set `KEY_LIBRARY_EXTERNAL_RUNTIME_DIR` on both Admin and the UI. Mount private keys only in the UI and public keys only in Admin (`KEY_LIBRARY_EXTERNAL_DIR`). Use regular files, not symlinks. Set `ssh.key_id` to the key name. It overrides `key_path` and `SSH_KEY_PATH` without fallback to another key. A legacy `/run/ssh/NAME` maps only if the platform provides that name and no managed entry conflicts. Check the selected fingerprint before setup. Refs #1906.
+- **Known Hosts:** Review manifest warnings for skipped files. Before restoring custom pins, configure the corresponding `ssh.known_hosts_path` locally under the same root and relative path. Import refuses a missing or mismatched destination before applying files, even if the archive includes configuration. Check that the UI can read `data/known_hosts` and write it when using automatic pinning. Refs #1897, #1902.
+- **Segmented History:** Share `SCHEDULED_BACKUP_STATUS_FILE` between the scheduler and History. Schedule FULL backups including `history_db`. After two retention intervals from the first skipped cleanup, History can report `degraded` (HTTP 200). The deadline never permits pruning without a recent, unused FULL backup. Refs #1901.
+- **Admin credentials:** “Not visible to Admin” does not mean the main UI lacks credentials. Enter the QuantaStor API password for HA discovery if Admin has none saved. Refs #1894.
+- **Backup settings:** Saving changes Admin's `config.yaml`, not scheduler environment overrides. After restarting the scheduler, choose **Reload list** and check the FULL schedule, active targets and passphrase file setting. Refs #1895.
+
+### Security
+
+- Requested Debian's `login.defs` and `passwd` updates during the image build and set the container smoke test minimum to `1:4.17.5-0+deb13u1` for both packages. Refs #1883, #1884.
+
+### Fixed
+
+- Kept the admin backup routes from answering 500 on Python 3.14.11 when the
+  backup scheduler sends a `Content-Length` of more than 4300 digits: downloads
+  now answer 502, and the other routes answer as they do for any unusable
+  scheduler answer (#1891).
+- Returned 404 instead of a server error when a saved view or slot no longer
+  exists in slot history (#1893).
+- Clarified which saved credentials Admin can see when the platform supplies
+  credentials separately to the main UI. QuantaStor node discovery now asks
+  for the API password before sending a request if Admin has none saved (#1894).
+- Separated the scheduler's last reported full backup schedule, active targets
+  and passphrase configuration from Admin's editable backup settings. The
+  editor now explains which environment controls its fields and how to check
+  the scheduler after a restart (#1895).
+- Included configured SSH pin files under the data and config folders when
+  selecting Known Hosts for backup or debug export. Restore now checks that each
+  custom path is configured locally. The manifest lists skipped external paths (#1897).
+- Updated the password-only bootstrap error to point to the current SSH Key
+  Source options, `Use an existing key` and `Type a path` (#1900).
+- Reported when segmented history cleanup was waiting for a recent FULL
+  backup and marked History health as degraded after two retention intervals.
+  Cleanup still requires a backup (#1901).
+- UI health now reports degraded when automatic SSH pinning cannot write an
+  existing `data/known_hosts` file, even if the folder is writable. It reports
+  down for an unreadable file, a directory or another non-file at the pin path (#1902).
+- Improved the contrast of disk and pool labels on NVMe heat-map tiles (#1903).
+- Wrapped long Storage Fabric diagnostic events within their cards (#1904).
+- Admin selected the system's platform SSH key by `ssh.key_id` instead of
+  offering a missing default path. Check setup verified the service key and
+  showed its SHA256 fingerprint before installation. It also identified other
+  sudo grants the operator could remove (#1906).
+
+### Internal
+
+- Moved test removal to Ubuntu 26.04, checked that it uses the configured
+  Python interpreter and kept the two Admin test images on their distinct
+  Ubuntu releases (#1898).
+- Allowed the small variation in Python line events seen across CPython builds
+  when metering StorCLI virtual drives. Kept exact checks on regex work and
+  parser results (#1899).
+
 ## v0.24.6 - 2026-12-15
 
 ### Highlights
