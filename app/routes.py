@@ -1347,7 +1347,9 @@ def build_router() -> APIRouter:
         # The view before this change, in case the readback cannot finish (#1125).
         before_change = service.peek_cached_snapshot(selected_enclosure_id=enclosure_id, exact=True)
         led_warning = None
-        led_changed = False
+        # A local assignment needs a new snapshot, not a second appliance
+        # read after the pre-write refresh. A dispatched clear can change both.
+        refresh_sources = payload.clear_identify_after_save
         if payload.clear_identify_after_save:
             try:
                 led_result = await service.set_slot_led(
@@ -1356,25 +1358,26 @@ def build_router() -> APIRouter:
                     selected_enclosure_id=enclosure_id,
                     invalidate_snapshot=False,
                 )
-                led_changed = True
                 if led_result.get("partial"):
                     led_warning = (
                         "Saved mapping, but the identify LED clear was only partially confirmed; "
                         "another path failed and may still be lit."
                     )
             except Exception as exc:  # noqa: BLE001 - surface as non-fatal warning.
+                refresh_sources = getattr(exc, "not_dispatched", False) is not True
                 log_failure(logger, "Mapping identify-light clear", exc, identifiers={"bay": str(slot)})
                 led_warning = "Saved mapping, but failed to clear the identify LED; see application logs."
 
         service.invalidate_physical_enclosure_snapshot_cache(
             reason="route.save_mapping",
             enclosure_id=mapping.enclosure_id,
-            invalidate_source_bundle=led_changed,
+            invalidate_source_bundle=refresh_sources,
         )
         snapshot, readback_warning = await readback_after_write(
             service,
             enclosure_id=enclosure_id,
             force_refresh=True,
+            force_source_refresh=refresh_sources,
             fallback=before_change,
             change="Saved the bay assignment.",
         )
@@ -1426,6 +1429,7 @@ def build_router() -> APIRouter:
             service,
             enclosure_id=enclosure_id,
             force_refresh=cleared,
+            force_source_refresh=False,
             fallback=before_change,
             change="Cleared the bay assignment." if cleared else "The bay assignment was already clear.",
         )
