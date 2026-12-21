@@ -142,13 +142,9 @@ from app.services.profile_registry import (
 )
 from app.services.storage_view_templates import get_storage_view_template
 from app.services.storage_views import (
-    build_storage_view_rows,
-    ordered_storage_view_slot_indices,
-    resolve_storage_view_profile,
-    resolve_system_storage_views,
-    storage_view_profile_is_pinned,
-    storage_view_slot_label,
-    storage_view_slot_size,
+    SavedDriveSlotSpec, build_storage_view_rows, ordered_storage_view_slot_indices,
+    placeholder_runtime_slot_kwargs, plan_candidate_storage_view_slots, resolve_storage_view_profile,
+    resolve_system_storage_views, storage_view_profile_is_pinned, storage_view_slot_label, storage_view_slot_size,
 )
 from app.services.sas_fabric import (
     CORE_DMIDECODE_SLOT_OPTIONAL_COMMAND,  # noqa: F401
@@ -4764,11 +4760,21 @@ class InventoryService(
             selected_profile=snapshot.selected_profile,
         )
         layout_rows = build_storage_view_rows(storage_view, selected_profile=storage_view_profile)
-        ordered_candidates = self._ordered_storage_view_candidates(storage_view, candidate_payloads, claimed_candidate_ids)
         visible_slots = ordered_storage_view_slot_indices(storage_view, selected_profile=storage_view_profile)
+        available_candidates = [
+            candidate for candidate in candidate_payloads
+            if not ((key := self._candidate_identity_key(candidate)) and key in claimed_candidate_ids)
+            and self._candidate_matches_storage_view(storage_view, candidate)
+        ]
+        placements = plan_candidate_storage_view_slots(
+            storage_view, available_candidates, len(visible_slots),
+            candidate_matches_token=self._candidate_matches_binding_token,
+            candidate_sort_key=self._candidate_sort_key,
+        )
         runtime_slots: list[StorageViewRuntimeSlot] = []
-        for assignment_rank, slot_value in enumerate(visible_slots, start=1):
-            candidate = ordered_candidates[assignment_rank - 1] if assignment_rank - 1 < len(ordered_candidates) else None
+        view_warnings: list[str] = []
+        for assignment_rank, (slot_value, placement) in enumerate(zip(visible_slots, placements), start=1):
+            candidate = placement.candidate
             if candidate is not None:
                 # Record the claim under the key later views check (#1210): the
                 # source candidate's node-qualified identity, not a key rebuilt
@@ -4777,22 +4783,19 @@ class InventoryService(
                 if candidate_key:
                     claimed_candidate_ids.add(candidate_key)
             label = storage_view_slot_label(storage_view, slot_value, selected_profile=storage_view_profile)
+            if placement.missing is not None:
+                view_warnings.append(f"{storage_view.label} ({label}): saved drive {placement.missing.identity_label} not found.")
             runtime_slots.append(
                 self._build_candidate_runtime_slot(
-                    storage_view,
-                    slot_value,
-                    label,
-                    assignment_rank,
-                    candidate,
+                    storage_view, slot_value, label, assignment_rank, candidate,
                     target_system_id=target_system_id,
                     target_system_label=snapshot.selected_enclosure_label,
+                    missing_saved=placement.missing,
                 )
             )
 
         template = get_storage_view_template(storage_view.template_id)
-        notes = [
-            "Drives are placed in the order you saved; any others follow the inventory order.",
-        ]
+        notes = ["Each saved drive keeps its slot; pool-matched drives fill any spare slots."]
         if target_system_id and self.system.truenas.platform == "quantastor":
             notes.append(
                 f"Drives are matched from the QuantaStor node {snapshot.selected_enclosure_label or target_system_id} only."
@@ -4825,6 +4828,7 @@ class InventoryService(
             backing_enclosure_id=snapshot.selected_enclosure_id,
             backing_enclosure_label=snapshot.selected_enclosure_label,
             notes=notes,
+            warnings=view_warnings,
             matched_count=sum(1 for slot in runtime_slots if slot_occupancy(slot) == "present"),
             slot_count=len(visible_slots),
             slots=runtime_slots,
@@ -4840,19 +4844,14 @@ class InventoryService(
         *,
         target_system_id: str | None = None,
         target_system_label: str | None = None,
+        missing_saved: SavedDriveSlotSpec | None = None,
     ) -> StorageViewRuntimeSlot:
         if not candidate:
             return StorageViewRuntimeSlot(
-                slot_index=slot_value,
-                slot_label=slot_label,
-                target_system_id=target_system_id,
-                target_system_label=target_system_label,
-                occupied=False,
-                state="empty",
-                source="placeholder",
-                assignment_rank=assignment_rank,
-                placement_key=f"layout slot {assignment_rank}",
+                slot_index=slot_value, slot_label=slot_label,
+                target_system_id=target_system_id, target_system_label=target_system_label,
                 slot_size=storage_view_slot_size(storage_view, slot_value),
+                **placeholder_runtime_slot_kwargs(assignment_rank, missing_saved),
             )
 
         match_reasons = self._candidate_match_reasons(storage_view, candidate)

@@ -283,3 +283,47 @@ test("Storage Fabric renders an unread bay as unknown, not no", () => {
   assert.match(sandbox.metricRows({ present: "unknown" }), /<span>present<\/span>\s*<strong>unknown<\/strong>/);
   assert.match(sandbox.metricRows({ present: false }), /<span>present<\/span>\s*<strong>no<\/strong>/);
 });
+
+test("missing saved-view drives show their saved identity and warning", () => {
+  const missing = {
+    slot_index: 1, slot_label: "M2-2", occupied: false, presence_known: false, state: "unknown",
+    serial: "SER-B", description: "Saved drive SER-B not found.",
+  };
+  const fns = load([
+    "storageViewRuntimeTileSummary", "storageViewRuntimeSecondaryLabel",
+    "buildStorageViewTooltipLines", "buildEmbeddedBootMediaRuntimeTileMarkup",
+  ], `
+    function escapeHtml(value) { return String(value); }
+    function stateLabel() { return "Unknown"; }
+    function persistentIdLabel() { return "Persistent ID"; }
+    function formatSlotHealth(value) { return value; }
+    function getLiveBackedStorageViewSlot() { return null; }
+    function appendSmartTooltipMetrics() {}
+    function formatLogicalUnitIdValue() { return "n/a"; }
+    function appendHeatmapTooltipLines(lines) { return lines; }
+  `);
+  assert.equal(fns.storageViewRuntimeTileSummary(missing, { kind: "nvme_carrier" }), "Saved drive SER-B not found.");
+  assert.equal(fns.storageViewRuntimeSecondaryLabel(missing), "Saved drive SER-B not found.");
+  assert.equal(fns.buildStorageViewTooltipLines(missing, { label: "NVMe Card" }, null)[1], "Saved drive SER-B not found.");
+  assert.match(fns.buildEmbeddedBootMediaRuntimeTileMarkup(missing), /Saved drive SER-B not found\./);
+
+  const sandbox = {};
+  vm.createContext(sandbox);
+  vm.runInContext(`
+    function escapeHtml(value) { return String(value); }
+    const state = { snapshot: { warnings: ["Pool fast is DEGRADED", "NVMe Card (M2-2): saved drive SER-B not found."] } };
+    const warningList = { innerHTML: "" };
+    function getSelectedStorageViewRuntime() {
+      return { warnings: ["NVMe Card (M2-2): saved drive SER-B not found.", "NVMe Card (M2-3): saved drive SER-C not found."] };
+    }
+    ${functionSource(APP_SOURCE, "renderWarnings")}
+    renderWarnings();
+    this.html = warningList.innerHTML;
+  `, sandbox);
+  assert.equal(
+    sandbox.html,
+    '<div class="warning-item">Pool fast is DEGRADED</div>'
+    + '<div class="warning-item">NVMe Card (M2-2): saved drive SER-B not found.</div>'
+    + '<div class="warning-item">NVMe Card (M2-3): saved drive SER-C not found.</div>',
+  );
+});

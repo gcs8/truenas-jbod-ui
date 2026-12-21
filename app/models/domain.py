@@ -1137,6 +1137,7 @@ class StorageViewRuntimeView(BaseModel):
     backing_enclosure_id: str | None = None
     backing_enclosure_label: str | None = None
     notes: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list, exclude_if=lambda value: not value)
     matched_count: int = 0
     slot_count: int = 0
     slots: list[StorageViewRuntimeSlot] = Field(default_factory=list)
