@@ -935,17 +935,19 @@ class DamagedHistoryRestoreTests(_ImportRootCleanup):
         with closing(sqlite3.connect(db_path)) as conn:
             conn.executemany(
                 "INSERT INTO metric_samples "
-                "(system_id, enclosure_key, slot, device_name, serial, observed_at, temperature_c) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "(observed_at, system_id, enclosure_key, slot, slot_label, metric_name, value_integer, device_name, serial) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 [
                     (
+                        "2026-01-01T00:00:00+00:00",
                         system_id,
                         f"enc-{index}",
                         index,
+                        f"Slot {index}",
+                        "temperature_c",
+                        30 + (index % 15),
                         f"da{index}",
                         f"SER-{system_id}-{index:04d}",
-                        "2026-01-01T00:00:00+00:00",
-                        30 + (index % 15),
                     )
                     for index in range(count)
                 ],
@@ -1166,10 +1168,12 @@ class DamagedHistoryRestoreTests(_ImportRootCleanup):
                     shm_path.write_bytes(b"new-restored-shm")
                     published.append(True)
 
+                real_load = service._load_app_settings
+
                 def fail_after_publish():
                     if published:
                         raise RuntimeError("injected post-publish failure")
-                    return service.app_settings
+                    return real_load()
 
                 with patch.dict(os.environ, {"APP_CONFIG_PATH": str(config_path)}), patch.object(
                     HistoryStore, "restore_validated_member", publish_then_create_sidecars
