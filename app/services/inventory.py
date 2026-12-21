@@ -141,9 +141,11 @@ from app.services.profile_registry import (
     UNIFI_UNVR_PRO_FRONT_7_PROFILE_ID,
 )
 from app.services.storage_view_templates import get_storage_view_template
+from app.services.storage_view_placement import (
+    SavedDriveSlotSpec, placeholder_runtime_slot_kwargs, plan_candidate_storage_view_slots,
+)
 from app.services.storage_views import (
-    SavedDriveSlotSpec, build_storage_view_rows, ordered_storage_view_slot_indices,
-    placeholder_runtime_slot_kwargs, plan_candidate_storage_view_slots, resolve_storage_view_profile,
+    build_storage_view_rows, ordered_storage_view_slot_indices, resolve_storage_view_profile,
     resolve_system_storage_views, storage_view_profile_is_pinned, storage_view_slot_label, storage_view_slot_size,
 )
 from app.services.sas_fabric import (

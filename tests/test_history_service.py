@@ -10118,7 +10118,7 @@ class HistoryCollectorContractTests(unittest.IsolatedAsyncioTestCase):
             storage_views=[{
                 "id": "synthetic-boot", "label": "Synthetic boot", "kind": "boot_devices",
                 "template_id": "embedded-boot-media-1", "enabled": True,
-                "binding": {"mode": "auto", "device_names": ["boot"]},
+                "binding": {"mode": "pool", "pool_names": ["boot-pool"]},
             }],
         )
         api, ssh = AsyncMock(), AsyncMock()
