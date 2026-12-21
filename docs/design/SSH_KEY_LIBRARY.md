@@ -1,18 +1,17 @@
 # Admin SSH key library design
 
-Status: Design proposal (Revision 1) for epic #1794 and children #1799 through #1804.
+Status: Design proposal (Revision 2) for epic #1794 and children #1799 through #1804.
 Baseline commit: `ba107b86` (`main` after v0.24.7).
 
-> **Revision 1 changes (from cross-family review of draft PR #1931):**
-> - Fixed all six blocking defects: exact-inode legacy `id_truenas` default matching including password-bearing systems (B1); two-tier key-id charset for new vs adopted/external keys (B2); key-only install mode and saved-policy carryover so push and rotation never demote `write_capability()` (B3); immutable key IDs as a standing invariant, removing same-id external rotation (B4); gating step 5 old-key removal on the UI's reported effective binding and session rather than Admin's config view alone (B5); honest Bitwarden Secrets Manager permission model (`"Can read, write"` only), two-project ESO discovery layout avoiding per-key Git edits, and `bitwarden-sdk` hashed-lock requirement (B6).
-> - Fixed all eight non-blocking findings: monotonic tombstones and `stale_after_restore` on backup restore (N1); `#1906` upgrade collision precedence with warning/rename (N2); honest Python memory-reference drop wording (N3); stat-keyed UI manifest/key cache (N4); ESO `refreshInterval` wait and force-sync guidance (N5); routing `debug/state.json` `key_library` through `scrub_payload` (N6); nonroot Kubernetes Secret `defaultMode: 0440` + `fsGroup: APP_GID` (N7); and `sshd -T` `AuthorizedKeysFile` check on Linux removal (N8).
-> - Settled Q4 (push/install/rotation fail closed on fingerprint mismatch for all keys), Q6 (kubelet `..data` bounded single-hop reader without a copy sidecar), and Q7 (one-release aliases; reject client path fields in PR 3 `#1801`, not PR 1 `#1799`) inside the design, and updated §10 with Reviewer recommendations and missing owner questions (BWS read-capable token custody, platform coverage, and Kubernetes Admin PVC).
+> **Revision history (cross-family reviews of draft PR #1931):**
+> - **Revision 1:** Fixed B1-B6 (exact-inode legacy `id_truenas` matching including password-bearing systems; two-tier key-id charset; key-only push + saved-policy carryover preserving `write_capability()`; immutable key IDs removing same-id rotation; UI effective-binding gate before step 5; honest BWS `"Can read, write"` permission model, two-project ESO discovery layout, and `bitwarden-sdk` hashed lock) and N1-N8 (monotonic tombstones + `stale_after_restore`; `#1906` collision precedence; honest Python memory-reference drop; stat-keyed cache; ESO sync wait/force-sync; `debug/state.json` scrubbing; `0440` + `fsGroup: APP_GID`; `AuthorizedKeysFile` check). Settled fingerprint policy (§2), kubelet `..data` reader (§4), and one-release aliases + PR 3 path-field rejection (§1, §3).
+> - **Revision 2:** Fixed R1/N2 (local+external name collisions mark systems `collision`, never `migratable`; dropped "Rename local key" for **Import as new id** copying and rebinding atomically), R2/N8 (Linux step 5 requires `sshd -T -C user=<svc>,host=,addr=`, refuses if unavailable or multi-file outside `.ssh/authorized_keys`, confirms absence across all effective files, and verifies old-key login fails when testable), R3 (`external_records[id].state = "retired"` enforced across bind, push, pickers, and `used_by`), N6 (`ssh_user` field matching `DebugScrubber.USER_FIELD_NAMES` and list-based rotation hosts with zero host/user map keys), R5 (`key_only` push acquires the account's stable-sibling `.lock` without publishing), R6 (Kubernetes verify endpoint on a dedicated internal listener with ESO Secret token, constant-time compare, and `NetworkPolicy`), and R4 (added §10 Q8 on Git-managed production config vs Admin-owned key switching, plus updated §10 Q1/Q3/Q4/Q6 recommendations).
 
 This document defines the shared SSH key library, key-id binding and migration, Admin UI pickers and Keys card, platform-provisioned and secret-store-backed keys, multi-host key push, and guided key rotation and retirement. It builds on shipped slices without rewriting working security boundaries.
 
 ## Goals and operator rules
 
-1. **No hand-fixing appliances.** Every step in the key lifecycle (create or import, bind to systems, verify host keys, push to all hosts, verify a successor key, remove an old key, and retire) runs through Admin and the UI. Where a deployment keeps `config.yaml` read-only in Git (or chooses explicit per-key `ExternalSecret` manifests in §10 Q2), Admin states that plainly, outputs copy-ready YAML, and verifies reload or sync rather than failing opaquely.
+1. **No hand-fixing appliances.** Every step in the key lifecycle (create or import, bind to systems, verify host keys, push to all hosts, verify a successor key, remove an old key, and retire) runs through Admin and the UI. How production Git-managed `config.yaml` handles key-binding switches is an explicit owner choice (§10 Q8); wherever a deployment chooses read-only config or per-key `ExternalSecret` manifests (§10 Q2), Admin states that plainly, outputs copy-ready YAML, and verifies reload or sync rather than failing opaquely.
 2. **No container paths in normal workflows.** Operators select keys by label and id, verified by SHA256 fingerprint. Typed file paths remain only inside a collapsed advanced override.
 3. **One store, strict custody.** Admin and the UI read from one shared library contract. In Kubernetes and secret-store deployments, Admin never writes private key material to its own disk and only the UI mounts private halves (see §4 and §10 Q3 for the Bitwarden Secrets Manager token permission boundary).
 4. **Immutable key IDs and fail-closed verification.** A key ID identifies one key pair for its lifetime; every rotation mints a new ID so old and new keys coexist until old-key removal completes. Key reads use descriptor-pinned `O_NOFOLLOW` opens, regular-file checks, and fingerprint verification. Missing or changed keys produce explicit per-system errors and never fall back to another key.
@@ -79,8 +78,8 @@ External Kubernetes Secret mounts use the bounded kubelet `..data` reader rule d
   - **Unaccepted filenames:** Any candidate key file in `KEY_LIBRARY_DIR` that fails both charsets is never silently dropped. It is surfaced in `KeyLibrarySnapshot.warnings` and the Keys card with an **Import as new id** action.
 - **Reserved names** rejected on generate and import: `library.json`, `library.lock`, `external.json`, `authorized_keys`, `known_hosts`, and any name ending in `.pub`, `.tmp`, `.bak`, or `.old`.
 - **Immutable key IDs (design invariant, B4):** A key ID binds to one key pair for its lifetime across both local and external sources. Every rotation mints a new key ID so old and new keys coexist in the library, in Kubernetes Secrets, and on appliances until step 5 completes. In-place external key overwrites are treated as an incident (§4), never as a rotation mode.
-- **Tombstones:** Retiring a key deletes only the private key file `<id>`. Its `<id>.pub` file and its manifest entry remain with `state: "retired"`, `retired_at`, `fingerprint`, and `rotated_to`. Generate and import refuse any tombstoned id (`key_already_exists`) so historical audit trails and stale configs can never silently resolve to a new key under an old name.
-- **External name collisions (N2):** Generate and import refuse any id currently exposed by `KEY_LIBRARY_EXTERNAL_DIR`. If an upgrade finds an existing local file in `KEY_LIBRARY_DIR` that shares a name with an external key, preserve `#1906` resolution semantics (`external_ssh_keys.py::_legacy_platform_key` / `platform_key_binding`: an explicit `ssh.key_id` resolves to the external key, while a `/run/ssh/<name>` path resolves to the managed file) so working installs do not break on upgrade. Surface both entries with a clear configuration warning and a **Rename local key** action on the Keys card.
+- **Tombstones (R3):** Retiring a local key deletes only the private key file `<id>` while keeping `<id>.pub` and the manifest tombstone (`state: "retired"`, `retired_at`, `fingerprint`, `rotated_to`). Retiring an external key sets `external_records[id].state = "retired"` (with `retired_at` and `rotated_to`) in `library.json`, overriding live presence in `KEY_LIBRARY_EXTERNAL_DIR` even while ESO still syncs the old secret. For **both** local and external retired IDs, `KeyLibrary` enforces `key_retired`: generate, import, bind (`save_system`, `migrate-bindings`), push, and rotation all refuse them, active pickers omit them, and `used_by` flags any system still bound to a retired ID.
+- **External name collisions (R1, N2):** Generate and import refuse any id exposed by `KEY_LIBRARY_EXTERNAL_DIR`. If an upgrade finds an existing local file in `KEY_LIBRARY_DIR` sharing a name with an external key, preserve `#1906` resolution semantics (`external_ssh_keys.py::_legacy_platform_key` / `platform_key_binding`: explicit `ssh.key_id` -> external; `/run/ssh/<name>` -> managed) so working installs do not break on upgrade. Never rename the local file in place (which violates immutable IDs and breaks `/run/ssh/<name>` systems). Instead, mark systems pointing to the colliding local path as `collision` (never `migratable` in §2), surface both entries with a collision warning, and offer **Import as new id** to copy the local key under a fresh non-colliding ID and atomically rebind affected systems in one `_CONFIG_WRITE_LOCK` save.
 
 ### Manifest schema (`tnj-key-library-v1`)
 
@@ -109,7 +108,7 @@ External Kubernetes Secret mounts use the bounded kubelet `..data` reader rule d
         {
           "host": "core-a.example.test",
           "port": 22,
-          "user": "jbodmap",
+          "ssh_user": "jbodmap",
           "platform": "core",
           "fingerprint": "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU",
           "status": "installed",
@@ -126,7 +125,7 @@ External Kubernetes Secret mounts use the bounded kubelet `..data` reader rule d
 }
 ```
 
-External keys (`source: "external"`) are merged dynamically from `KEY_LIBRARY_EXTERNAL_DIR` at read time. Their `deployments`, `label` overrides, and (when created by Admin in `secret-store` mode) secret-store UUIDs (`store_secret_ids`) are stored in `library.json` under `external_records[id]`, so Admin tracks where externally managed keys were pushed without taking ownership of their key material.
+External keys (`source: "external"`) are merged dynamically from `KEY_LIBRARY_EXTERNAL_DIR` at read time. Their `state` (`"active"` | `"retired"`), `retired_at`, `rotated_to`, `deployments`, `label` overrides, and (in `secret-store` mode) secret-store UUIDs (`store_secret_ids`) live under `external_records[id]` in `library.json`. Setting `external_records[id].state = "retired"` immediately blocks binding, pushing, and active pickers even before the upstream secret is deleted (R3).
 
 ### Adoption of existing files on first load
 
@@ -151,14 +150,14 @@ Core methods:
 - `generate(name: str, *, label: str | None = None) -> KeyRecord`: acquires `library.lock`, validates writability and storage mode, creates an Ed25519 pair (`0640`/`0644`), writes `library.json`, and returns the record (or delegates to the secret-store writer when `KEY_LIBRARY_MODE=secret-store`).
 - `import_key(name: str, private_key_pem: bytes, *, label: str | None = None, comment: str | None = None) -> KeyRecord`: validates size <= 64 KiB, parses Ed25519, RSA (PEM and OpenSSH), or ECDSA private key with `password=None`. Detects encrypted/passphrase-protected headers or `TypeError`/`ValueError` from cryptography loaders and raises `key_passphrase_unsupported` with clear guidance. Writes `0640` private key, `0644` derived `.pub`, and manifest entry under `library.lock`. Never logs or echoes `private_key_pem`. Keep the `POST /api/admin/keys/import` request model behind `admin_service/main.py::validation_error_handler` (which strips `input` from HTTP 422 responses) so malformed requests never echo PEM bytes.
 - `rename_label(key_id: str, label: str) -> KeyRecord`: updates `label` (max 120 printable chars).
-- `record_deployment(key_id: str, deployment: KeyDeploymentRecord) -> None`: upserts the `(host, port, user)` row under `library.lock`.
+- `record_deployment(key_id: str, deployment: KeyDeploymentRecord) -> None`: upserts the `(host, port, ssh_user)` row under `library.lock`.
 
 Typed exception hierarchy (`KeyLibraryError(code, detail)`):
 
 | Error code | HTTP status | Meaning |
 | --- | --- | --- |
 | `key_not_found` | `404` | Key id does not exist in local or external library. |
-| `key_retired` | `409` | Key id is tombstoned; private file is deleted and cannot be bound or pushed. |
+| `key_retired` | `409` | Local or external key id is tombstoned (`state: "retired"`) and cannot be bound, pushed, or rotated. |
 | `key_private_unavailable_here` | `409` | Key is `external` and this service (Admin) holds only the public half. |
 | `key_fingerprint_changed` | `409` | On-disk key bytes no longer match the recorded manifest, bound, or confirmed fingerprint. |
 | `key_already_exists` | `409` | Active or tombstoned key with that id already exists, or collides with an external key. |
@@ -170,18 +169,18 @@ Typed exception hierarchy (`KeyLibraryError(code, detail)`):
 
 `SSHKeyManager` in `app/services/ssh_key_manager.py` becomes a thin compatibility wrapper delegating to `KeyLibrary` until all callers and legacy tests migrate.
 
-### Admin API surface and deprecation window (decided)
+### Admin API surface and deprecation window
 
-Added in `admin_service/transport_routes.py` (and classified in `tests/test_route_contracts.py` and `qa/ui-routes.json`):
+Added in `admin_service/transport_routes.py` (classified in `tests/test_route_contracts.py` and `qa/ui-routes.json`):
 
 | Method and path | Purpose |
 | --- | --- |
 | `GET /api/admin/keys` | List all keys (local, external, pending), `used_by`, `deployments`, `storage_mode`, `store_writable`, and `ssh_key_warnings`. |
 | `POST /api/admin/keys/generate` | Generate a new Ed25519 key locally or in the configured secret store. |
-| `POST /api/admin/keys/import` | Import an unencrypted private key (Ed25519, RSA, ECDSA); response returns metadata only, never private bytes. |
+| `POST /api/admin/keys/import` | Import an unencrypted private key (Ed25519, RSA, ECDSA); returns metadata only, never private bytes. |
 | `PATCH /api/admin/keys/{id}` | Rename a key's display `label`. |
 | `GET /api/admin/keys/{id}/public` | Return `{ id, algorithm, fingerprint, comment, public_key }` for copy/inspect. |
-| `POST /api/admin/keys/migrate-bindings` | Bind systems whose `key_path` matches a library key to `ssh.key_id` (or return copyable YAML if config is read-only). |
+| `POST /api/admin/keys/migrate-bindings` | Bind `migratable` systems to `ssh.key_id` (or return copyable YAML if config is read-only). |
 | `POST /api/admin/systems/{system_id}/keys/push` | Push a library key to all required hosts of a saved system (#1803). |
 | `POST /api/admin/system-setup/keys/push` | Draft-system multi-host push before save (#1803). |
 | `POST /api/admin/keys/{id}/rotate` | Start or resume a key rotation workflow (#1804). |
@@ -189,25 +188,18 @@ Added in `admin_service/transport_routes.py` (and classified in `tests/test_rout
 | `POST /api/admin/keys/{id}/rotation/{step}` | Execute or retry a rotation step (`install`, `verify`, `switch`, `remove-old`, `retire`) (#1804). |
 | `POST /api/admin/keys/{id}/retire` | Standalone retire when unbound and unmounted from appliances (#1804). |
 
-**Legacy route and payload deprecation (decided, formerly Q7):** Per `#1799` acceptance criteria, `/api/admin/ssh-keys`, `/api/admin/ssh-keys/generate`, and `SystemSetupBootstrapRequest.service_key_name` remain as deprecated aliases for one minor release (0.25.x, removed in 0.26.0) and return the same library entries plus legacy fields. Rejection of client-supplied `service_key_path` and `bootstrap_key_path` (unless `allow_path_override: true` is set) lands in **PR 3 (`#1801`)**, not PR 1 (`#1799`), because `admin_service/static/admin.js` currently sends those fields from its "Type a path" mode until the new pickers and collapsed override ship.
+**Legacy deprecation:** `/api/admin/ssh-keys`, `/api/admin/ssh-keys/generate`, and `SystemSetupBootstrapRequest.service_key_name` remain deprecated aliases for one minor release (0.25.x, removed in 0.26.0). Server rejection of client-supplied `service_key_path`/`bootstrap_key_path` (unless `allow_path_override: true`) lands in **PR 3 (`#1801`)**, not PR 1 (`#1799`), because `admin_service/static/admin.js` still sends them until the new pickers ship.
 
 ### Backup, restore, and debug bundles
 
 - **Encrypted backups (`SSH_KEYS_KEY` in `history_service/system_backup.py`):**
-  - Continues using the `ssh_keys` directory group (`sensitive: True`, encrypted backup required).
-  - Resolves source and restore directory from `KEY_LIBRARY_DIR` (default `<config dir>/ssh`). If `KEY_LIBRARY_DIR` is set outside `<config dir>`, restore validates that the local deployment configures the same destination (matching `backup_known_hosts.py::validate_restore_paths` so an archive never picks a filesystem target).
-  - Collection includes `library.json`, private keys, and `.pub` files, and skips `library.lock` and `*.tmp` staging files.
-  - Overlap boundary with `#1897`: `backup_known_hosts.sources()` keeps `SSH_KEYS_KEY`'s directory in `covered` so a custom `known_hosts` file inside `KEY_LIBRARY_DIR` is owned solely by `ssh_keys` when selected.
-  - Restoring an older backup without `library.json` succeeds cleanly: first load adopts the restored files automatically with unchanged IDs and fingerprints.
-  - **Restore tombstone and rotation safety (N1):** Restoring an older `library.json` into an existing store must never drop newer tombstones, resurrect retired private key files, or replay stale rotations:
-    - Merge tombstones monotonically (union of pre-restore local `retired` entries and backup `retired` entries) so retired IDs can never be reused.
-    - If the backup contains a private key file whose id is already tombstoned locally, do not restore that private file into active use; skip/quarantine it and emit a clear restore warning.
-    - Mark any restored in-progress `rotations` entry as `phase: "stale_after_restore"` so the operator must re-run step 3 verification before step 4 or step 5 can proceed.
-    - Verify schema version, refuse symlinks and hardlinks, preserve `0640`/`0644` modes, and flag any manifest/file fingerprint mismatch instead of silently trusting drifted bytes.
+  - Uses the `ssh_keys` directory group (`sensitive: True`, encrypted backup required), resolving `KEY_LIBRARY_DIR` (default `<config dir>/ssh`). External destinations must match local config (`backup_known_hosts.py::validate_restore_paths`), and `backup_known_hosts.sources()` keeps `KEY_LIBRARY_DIR` in `covered`.
+  - Collects `library.json`, private keys, and `.pub` files (skipping `library.lock` and `*.tmp`). Pre-library backups without `library.json` re-adopt automatically on first load with unchanged IDs and fingerprints.
+  - **Restore tombstone and rotation safety (N1):** Merge tombstones monotonically (union of local and backup `retired` entries); skip/quarantine any backup private key whose ID is already locally tombstoned with a warning; mark restored in-progress `rotations` as `phase: "stale_after_restore"` (requiring fresh step-3 verification); verify schema, refuse symlinks/hardlinks, preserve `0640`/`0644` modes, and flag fingerprint mismatches.
 - **Debug bundles (`_collect_debug_bundle`):**
-  - Remove `SSH_KEYS_KEY` from `bundle_types: ("debug",)` unconditionally so debug archives can never carry SSH private key bytes even if secret scrubbing is turned off.
-  - Include a non-secret `key_library` summary inside `debug/state.json` (key ids, algorithms, fingerprints, sources, states, usage counts, deployment statuses; zero private bytes and zero raw container paths), routed through `history_service/system_backup.py::scrub_payload` (N6) so host and user aliases apply consistently.
-  - Enforce this with a planted-key test that generates a distinctive marker key, exports a debug bundle, inspects logs and API payloads, and asserts the private key bytes appear nowhere.
+  - Remove `SSH_KEYS_KEY` from `bundle_types: ("debug",)` unconditionally so debug archives never carry private keys even if scrubbing is disabled.
+  - Emit a non-secret `key_library` summary in `debug/state.json` (ids, algorithms, fingerprints, sources, states, usage counts, deployment statuses; zero private bytes or raw container paths) routed through `history_service/system_backup.py::scrub_payload` (N6). Deployment and rotation host rows use `ssh_user` (matching `DebugScrubber.USER_FIELD_NAMES`) and `host` (`HOST_FIELD_NAMES`), and the summary uses lists or key IDs (never hostnames or usernames as dict keys) so every host and user is aliased.
+  - Enforce with a planted-key test asserting private key bytes, raw hostnames, and raw `ssh_user` values appear nowhere in logs, API payloads, or `debug/state.json` (values or dict keys).
 
 ## 2. System key-ID binding and reversible migration (#1800)
 
@@ -238,16 +230,16 @@ Rules:
 3. **Default change for `SSHConfig.key_path`:** Change the default in `app/config.py` from `"/run/ssh/id_truenas"` to `""`.
 4. **Legacy implicit default compatibility (B1):** `app/config.py::load_settings` pops `defaults["ssh"]["key_path"]` so `"key_path" in ssh.model_fields_set` distinguishes an explicit setting from the legacy implicit default. On load, whenever a system has `ssh.enabled: true`, no `key_id`, and no explicit `key_path` (`"key_path" not in ssh.model_fields_set`), compute today's exact effective legacy path (`SSH_KEY_PATH` if set, otherwise `/run/ssh/id_truenas`), **even when `ssh.password` is also set** (matching `SSHProbe._client`, which passes `key_filename` and `password` together so systems with password SSH disabled still authenticate with the default key):
    - Inspect that exact file via `O_NOFOLLOW` regular-file check.
-   - Bind an in-memory `key_id` (and mark the system `migratable`) **only** when that exact file resolves to the **same inode** (`os.path.samestat`) as a **local** (`managed` or `imported`) library key in `KEY_LIBRARY_DIR`.
+   - Bind an in-memory `key_id` (and mark the system `migratable`) **only** when that exact file resolves to the **same inode** (`os.path.samestat`) as a **local** (`managed` or `imported`) library key in `KEY_LIBRARY_DIR` **whose name does not collide with an external key** (if it collides, mark the system `collision` and keep the implicit legacy path per R1).
    - Otherwise (for example, `/run/ssh/id_truenas` exists on a mount distinct from `KEY_LIBRARY_DIR`), keep that path as an in-memory implicit legacy override so `SSHProbe` continues dialing it without triggering a missing-library error.
    - **Never** map the implicit default to an `external` key (preserving the `#1906` guard in `app/config.py::_normalize_systems`).
 
-### Bound fingerprint policy (decided, formerly Q4)
+### Bound fingerprint policy
 
-When `ssh.key_fingerprint` (or an operator-confirmed `expected_fingerprint`) differs from the key on disk:
+When `ssh.key_fingerprint` or `expected_fingerprint` differs from the key on disk:
 
-- **Runtime SSH connects (`SSHProbe`):** Fail closed (`key_fingerprint_changed`) for `managed` and `imported` keys, because local key files should never change behind `library.json`. For `external` keys, log/display a visible warning and still attempt the connect (matching `#1799` AC and `#1800`: on a client connect, a wrong private key simply fails SSH auth rather than granting unauthorized access).
-- **Push, install, and rotation (`KeyPushService`, `KeyRotationService`):** Fail closed (`key_fingerprint_changed`) for **all** keys, including `external`, unless the resolved key's fingerprint matches the `expected_fingerprint` the operator confirmed in Admin. Key substitution at install time is the dangerous path because Admin would authorize an unexpected public key on every appliance.
+- **Runtime SSH connects (`SSHProbe`):** Fail closed (`key_fingerprint_changed`) for `managed` and `imported` keys. For `external` keys, warn and attempt the connect (a mismatched client key fails SSH auth rather than granting access).
+- **Push, install, and rotation (`KeyPushService`, `KeyRotationService`):** Fail closed (`key_fingerprint_changed`) for **all** keys, including `external`, unless the resolved fingerprint matches the operator-confirmed `expected_fingerprint`.
 
 ### Resolving keys across every SSH caller
 
@@ -267,13 +259,13 @@ Every SSH caller stops reading raw paths whenever `key_id` is present and resolv
 
 1. **In-memory detection on load:** `_normalize_systems` in `app/config.py` generalizes `platform_key_binding` into `KeyLibrary.match_legacy_path(key_path, settings)`:
    - Matches explicit paths under `KEY_LIBRARY_DIR`, legacy `/run/ssh/<name>`, `KEY_LIBRARY_EXTERNAL_RUNTIME_DIR`, or `KEY_LIBRARY_EXTERNAL_DIR` (stripping `.pub`).
-   - Preserves `#1906` precedence: `/run/ssh/<name>` maps to a managed key first, and only maps to an external key if no managed key with that name exists; implicit defaults follow B1's exact-inode local-only rule above.
-   - Records an in-memory migration state per system (`bound` | `migratable` | `override_unmatched` | `password_only`) without mutating `config.yaml`.
-2. **One-click Admin migration (`POST /api/admin/keys/migrate-bindings`):**
-   - When one or more systems are `migratable`, Admin displays a banner on System Setup and the Keys card: `"N systems use key file paths that match library keys"` with a **Bind to library keys** button.
-   - Clicking it updates each migratable system under `_CONFIG_WRITE_LOCK` using the same field-preserving save mechanics as `SystemSetupService.save_system`: sets `ssh.key_id` and `ssh.key_fingerprint`, removes the redundant `ssh.key_path`, leaves every unrelated field intact, and records a `system.save` entry in the config-change journal (triggering automatic config backup when enabled).
-   - **Reversibility:** Operators can revert any system to a typed `key_path` via the collapsed advanced override or restore the pre-migration config backup.
-   - **Read-only config (`config.yaml` managed in Git):** When `config.yaml` is not writable by Admin, updating bindings requires a Git/ConfigMap edit; `POST /api/admin/keys/migrate-bindings` returns `{ ok: true, config_writable: false, yaml_snippet: "..." }` and Admin displays the exact YAML snippet to commit.
+   - Preserves `#1906` precedence at runtime: `/run/ssh/<name>` resolves to the local file first, and maps to an external key only if no local key with that name exists; implicit defaults follow B1's exact-inode local-only rule above.
+   - **Collision guard (R1, N2):** Whenever a local key and an external key share `<name>`, mark any system referencing that local path as **`collision` (never `migratable`)**. Because writing `ssh.key_id: <name>` would resolve to the *external* key under `#1906` precedence, **Bind to library keys** must never silently switch a colliding system.
+   - Records an in-memory migration state per system (`bound` | `migratable` | `collision` | `override_unmatched` | `password_only`) without mutating `config.yaml`.
+2. **One-click Admin migration (`POST /api/admin/keys/migrate-bindings`) and collision resolution:**
+   - For `migratable` systems, Admin displays a banner: `"N systems use key file paths that match library keys"` with **Bind to library keys**, updating each `migratable` system under `_CONFIG_WRITE_LOCK` via `SystemSetupService.save_system` field-preserving mechanics (`ssh.key_id`, `ssh.key_fingerprint`, removing redundant `ssh.key_path`, recording `system.save`).
+   - For `collision` systems, Admin skips them during **Bind to library keys** and shows **Import as new id**, which copies the local key to a fresh non-colliding ID and atomically rebinds the affected systems in one `_CONFIG_WRITE_LOCK` save (leaving the original local file untouched until unbound).
+   - **Reversibility and read-only config:** Operators can revert via the collapsed advanced override or a pre-migration backup. When `config.yaml` is read-only (see §10 Q8), Admin returns `{ ok: true, config_writable: false, yaml_snippet: "..." }` with copy-ready YAML unless Admin owns the key binding via a Q8 overlay/`key_ref`.
 3. **Unmatched `key_path` overrides:**
    - A `key_path` outside library directories stays an advanced override and displays a warning card: *"System `<id>` uses a key path outside the library"* with two actions: **Import this key** (reads the file in Admin if it is a regular non-external file, imports it into the library, and binds the system) or **Pick a library key**.
 
@@ -295,7 +287,7 @@ Each row in the Keys table shows:
 - **Source badge:** `Created here` (`managed`), `Imported` (`imported`), or `Managed externally` (`external`, with the provider `source_label` when supplied by `external.json`).
 - **State badge:** `Active`, `Rotating` (links to active rotation drawer), `Pending sync` (secret-store creation waiting for ExternalSecret), `Changed in place` (incident warning when an external key's fingerprint changed under the same id), or `Retired` (hidden behind a `Show retired keys` toggle by default).
 - **Where used:** system badges derived from `settings.systems` bindings; clicking selects that system in System Setup.
-- **Where installed:** host count summary (e.g. `Installed on 3 hosts`, expandable to show each `host:port`, `user`, last status, and timestamp from `deployments`).
+- **Where installed:** host count summary (e.g. `Installed on 3 hosts`, expandable to show each `host:port`, `ssh_user`, last status, and timestamp from `deployments`).
 - **Row actions:**
   - `Copy public key` (always enabled for active/rotating/retired keys).
   - `Rename` (enabled when store is writable).
@@ -315,7 +307,7 @@ Card header actions adapt to `storage_mode` and `store_writable`:
 Replace the current 4-option `SSH Key Source` select (`setup-ssh-key-mode`), always-visible `SSH Key Path` input (`setup-ssh-key-path`), and free-text `setup-bootstrap-key-path` with library pickers:
 
 1. **System SSH login key:** One `<select id="setup-ssh-key-id">` labeled **SSH key** containing:
-   - Library keys (`<label> (<id>, <algorithm>) · <source badge text>`)
+   - Active library keys (`<label> (<id>, <algorithm>) · <source badge text>`, omitting both local and external `retired` keys per R3)
    - `None (password only)`
    - `Create a new key...` (when creation is allowed in the active storage mode; opens an inline name/label form, creates the key, and selects it immediately).
 2. **Bootstrap service key:** `<select id="setup-bootstrap-service-key-id">` labeled **Install this key for the service account**, defaulting to the system's selected key. Shows the key's `SHA256:` fingerprint right beneath the select and sends it as `expected_fingerprint` so push/install fails closed on any drift.
@@ -420,15 +412,13 @@ Default mounts in `docker-compose.yml` and `docker-compose.nonroot.yml` require 
 
 Document two supported Kubernetes profiles and ship verified sample manifests under `deploy/kubernetes/`:
 
-1. **Kubernetes Secret projection and live refresh (decided, formerly Q6):**
-   Kubernetes Secret volumes update atomically via a `..data` symlink pointing to a sibling timestamped directory (`..YYYY_MM_DD_...`), which plain `O_NOFOLLOW` rejects. Rather than adding privileged init containers and copy sidecars to every pod (extra moving parts that can silently stall rotation), extend the external key reader (`app/services/external_ssh_keys.py`) to understand kubelet's `atomic-writer` layout:
-   - Walk to the configured external directory (`KEY_LIBRARY_EXTERNAL_DIR` or `KEY_LIBRARY_EXTERNAL_RUNTIME_DIR`) with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` to obtain a pinned directory fd `dir_fd`.
-   - If `<leaf>` inside `dir_fd` is a regular file, open it directly with `O_NOFOLLOW`.
-   - If `<leaf>` is a symlink whose target starts with `..data/`, validate that `..data` in `dir_fd` resolves to a direct child name (`os.readlink` has no `/` or `..` traversal and starts with `..`), open that child directory from `dir_fd` with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, then open the leaf inside that child directory with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, requiring `S_ISREG`, `st_nlink == 1`, and `samestat`.
-   - Reject all other symlinks (multi-hop, relative `..`, absolute targets, or symlinks outside the timestamped child).
-   - This lets Admin and UI pods pick up ESO Secret updates automatically with zero sidecars. A small copy sidecar into a memory-backed `emptyDir` (`medium: Memory`) remains documented only as an optional fallback for non-kubelet mount layouts.
+1. **Kubernetes Secret projection and live refresh:**
+   Kubernetes Secret volumes update atomically via a `..data` symlink to a sibling timestamped directory (`..YYYY_MM_DD_...`), which plain `O_NOFOLLOW` rejects. Rather than adding init containers and copy sidecars, extend `app/services/external_ssh_keys.py` to support kubelet's `atomic-writer` layout:
+   - Open `KEY_LIBRARY_EXTERNAL_DIR` / `KEY_LIBRARY_EXTERNAL_RUNTIME_DIR` with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` (`dir_fd`).
+   - Open regular leaves directly with `O_NOFOLLOW`; if `<leaf>` is a symlink starting with `..data/`, validate `..data` resolves to a direct child name (`..*`, no `/` or `..`), open that child directory with `O_DIRECTORY | O_NOFOLLOW`, then open the leaf with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` requiring `S_ISREG`, `st_nlink == 1`, and `samestat`. Reject all other symlinks.
+   - Admin and UI pick up ESO Secret updates automatically with zero sidecars (a memory-backed `emptyDir` copy sidecar remains only as an optional fallback for non-kubelet mounts).
 2. **Secret-store / GitOps profile (recommended for production):**
-   - `config.yaml` mounted read-only from a ConfigMap **directory** volume (not `subPath`, because Kubernetes `subPath` mounts never observe live ConfigMap updates and would force a UI rollout restart before rotation step 5 can pass). Systems bind keys via `ssh.key_id`.
+   - `config.yaml` mounted from a ConfigMap **directory** volume (never `subPath`, which cannot observe live updates) or a writable PVC; how rotation step 4 updates system key bindings without manual Git commits is decided in §10 Q8.
    - ESO syncs the two BWS projects into two Kubernetes Secrets: Admin mounts the public Secret (`defaultMode: 0444`) at `KEY_LIBRARY_EXTERNAL_DIR=/run/reader-public`; UI mounts the private Secret (`defaultMode: 0440` with pod `securityContext.fsGroup: APP_GID` for nonroot containers, N7) at `KEY_LIBRARY_EXTERNAL_RUNTIME_DIR=/run/reader-private`.
    - Admin runs with `KEY_LIBRARY_MODE=secret-store` (or `external-only`) and a small ReadWriteOnce **PVC** at `KEY_LIBRARY_DIR` so `library.json` (tombstones, deployment history, `pending_external`, and resumable rotation state) survives restarts and auto-stops (see §10 Q7).
    - UI runs with `KEY_LIBRARY_EXTERNAL_RUNTIME_DIR=/run/reader-private` and never mounts Admin's BWS token or public dir.
@@ -458,7 +448,7 @@ Promote `_required_hosts(system)` in `app/services/bootstrap_grants.py` to a pub
 
 `KeyPushService` solves this with two explicit modes:
 
-1. **Key-only install mode (`mode: "key_only"`, default for key re-push and `#1804` step 2):** Installs/merges the public key on the host without modifying sudoers and **without** entering `recording_bootstrap`, leaving the existing `bootstrap-grants` receipt (`write` or `read`) untouched.
+1. **Key-only install mode (`mode: "key_only"`, default for key re-push and `#1804` step 2):** Acquires the same per-account stable-sibling `.lock` file used by `app/services/bootstrap_grants.py::recording_bootstrap` (R5, serializing against concurrent System Setup bootstraps so `user.query` -> `user.update` cannot race and drop a key) **without** publishing `"unverified"` or modifying the receipt file (`write` or `read` stays intact), and installs/merges the public key without touching sudoers.
 2. **Full account/policy push mode (`mode: "account_and_policy"`):** Used when installing or updating sudo rules on a system. Carries forward the saved system's policy via `admin_service/services/account_bootstrap.py::saved_sudo_commands_for_system` and inspects the existing receipt (`app/services/bootstrap_grants.py::_read`) so `allow_write_commands` stays `True` whenever the prior receipt is `write` (unless the operator explicitly disables writes).
 
 ### API and execution flow
@@ -485,7 +475,7 @@ Execution in a new service module `admin_service/services/key_push.py` (`KeyPush
 4. For each host:
    - Resolve its `known_hosts_path` via `bootstrap_ssh_target`.
    - Run `ServiceAccountBootstrapService.preflight` and then either the key-only installer (preserving receipts) or `bootstrap_service_account` with carried-forward saved policy.
-   - Record the per-host outcome in `library.json` `deployments` under `library.lock` (`host`, `port`, `user`, `platform`, `fingerprint`, `status`, `code`, `installed_at`, `last_checked_at`).
+   - Record the per-host outcome in `library.json` `deployments` under `library.lock` (`host`, `port`, `ssh_user`, `platform`, `fingerprint`, `status`, `code`, `installed_at`, `last_checked_at`).
 5. Drop references to one-time credentials before returning. Credentials are never written to `config.yaml`, `library.json`, receipts, or logs.
 
 ### Response shape and UI table
@@ -521,11 +511,11 @@ Rotation record shape:
   "mode": "local",
   "phase": "verifying_successor",
   "target_system_ids": ["core-a", "core-b"],
-  "hosts": {
-    "core-a.example.test:22:jbodmap": {
+  "hosts": [
+    {
       "host": "core-a.example.test",
       "port": 22,
-      "user": "jbodmap",
+      "ssh_user": "jbodmap",
       "platform": "core",
       "system_ids": ["core-a"],
       "installed": true,
@@ -535,7 +525,7 @@ Rotation record shape:
       "last_detail": null,
       "updated_at": "2026-12-21T18:10:00Z"
     }
-  },
+  ],
   "created_at": "2026-12-21T18:05:00Z",
   "updated_at": "2026-12-21T18:10:00Z"
 }
@@ -555,30 +545,31 @@ Rotation record shape:
      - On Linux and QuantaStor, when `old_key_id`'s private half is available locally in Admin and the operator only needs to append a key to `jbodmap`'s own `$HOME/.ssh/authorized_keys`, Admin can optionally connect as `jbodmap` using `old_key_id` with zero password prompt; if that fails (for example, root-owned `authorized_keys` or Admin has no private key in Kubernetes), Admin falls back cleanly to one-time credentials.
 
 3. **Verify successor (`verifying_successor`):**
-   - Because the UI (`enclosure-ui`) is the real SSH consumer (and Admin holds no private keys in Kubernetes, while even in Compose Admin verifying with its own copy does not prove UI mounts, `0640` group access, or nonroot permissions), step 3 delegates verification to a narrow, authenticated internal endpoint on `enclosure-ui` (`POST /internal/ssh/verify-key`, matching the existing Admin-to-scheduler internal-API pattern in `history_service/backup_scheduler/main.py` and `admin_service/services/backup_scheduler_client.py`: Unix socket in Compose, authenticated token over internal TCP in Kubernetes; see §10 Q1).
-   - **Endpoint guardrails:** The UI verifies caller auth, checks that `(host, port, user)` belongs to the UI's own `required_ssh_hosts(system)` for `system_id` and that `key_id` exists in the UI's own library, enforces rate limiting, opens `key_id` via `KeyLibrary.resolve_private`, connects with `allow_agent=False`, `look_for_keys=False`, and strict `known_hosts`, and runs only the fixed harmless read (`sudo -n -l` when sudo rules are configured, otherwise `true`).
-   - **Response includes effective UI binding (B5):** Returns `{ ok, code, verified_fingerprint, effective_binding: { key_id, fingerprint, last_session_fingerprint, last_session_ok } }` so Admin knows both that the successor key works from the UI container and which key the UI is currently configured to dial for that system.
-   - **Hard stop gate:** If verification fails on a host, that host is marked `verified = false` with its failure code and remediation text, and step 5 (old key removal) is refused for that host. Other verified hosts are not blocked.
+   - Because `enclosure-ui` is the real SSH consumer (Admin holds no private keys in Kubernetes, and even in Compose Admin verifying locally does not prove UI mounts, `0640` group access, or config reload), step 3 delegates verification to an authenticated internal endpoint on `enclosure-ui` (`POST /internal/ssh/verify-key`; see §10 Q1).
+   - **Transport isolation (R6):** In Compose, bind over a shared Unix socket (matching `history_service/backup_scheduler/main.py` and `admin_service/services/backup_scheduler_client.py`). In Kubernetes, serve `/internal/ssh/verify-key` on a **dedicated internal-only listener/port** (separate app instance that no public Service or Ingress routes to), authenticated with a bearer token from an ESO-synced Kubernetes Secret compared via `hmac.compare_digest`, plus a `NetworkPolicy` allowing only the Admin pod.
+   - **Endpoint guardrails:** The UI validates caller auth, checks `(host, port, ssh_user)` against its own `required_ssh_hosts(system)` for `system_id` and `key_id` against its own library, rate-limits calls, opens `key_id` via `KeyLibrary.resolve_private`, connects with `allow_agent=False`, `look_for_keys=False`, and strict `known_hosts`, and runs only a fixed harmless read (`sudo -n -l` when sudo rules are configured, else `true`).
+   - **Response includes effective UI binding (B5):** Returns `{ ok, code, verified_fingerprint, effective_binding: { key_id, fingerprint, last_session_fingerprint, last_session_ok } }` so Admin confirms both successor login from the UI container and which key the UI is currently bound to dial.
+   - **Hard stop gate:** Any verification failure marks that host `verified = false` and blocks step 5 on that host without blocking other verified hosts.
 
 4. **Switch systems (`switching_systems`):**
    - A system is eligible to switch only when **every** host in `required_ssh_hosts(system)` has `verified == true`.
-   - Writable `config.yaml`: Admin atomically updates `ssh.key_id = new_key_id` and `ssh.key_fingerprint = new_fingerprint` for each eligible system under `_CONFIG_WRITE_LOCK`. The main UI picks up the config change on its next request without restart (#432).
-   - Read-only / Git-managed `config.yaml`: Switching requires a Git commit / ConfigMap update (and a UI rollout restart if `config.yaml` is mounted via `subPath`). Admin renders the exact YAML patch per system and provides a **Check config now** button that reloads Admin's config and queries the UI's effective binding via the Q1 endpoint.
+   - Writable `config.yaml`: Admin atomically updates `ssh.key_id = new_key_id` and `ssh.key_fingerprint = new_fingerprint` under `_CONFIG_WRITE_LOCK`; the UI reloads without restart (#432).
+   - Production Git-managed `config.yaml` (R4): switching behavior follows §10 Q8 (recommended Option A: Admin updates an Admin-owned binding overlay or ESO-synced `ssh.key_ref` binding record without a Git commit; if the owner picks manual Git commits, Admin renders the copy-ready YAML patch and provides **Check config now** to query the UI's effective binding).
 
 5. **Remove old key (`removing_old_key`):**
    - Server-side preconditions enforced per host before any remote command runs:
      1. `host.verified == true` for `new_key_id` (`new_fingerprint`), and rotation phase is not `stale_after_restore`.
-     2. **UI-verified binding gate (B5):** Query the UI (via the Q1 endpoint) and require that for **every** system targeting `(host, port, user)`, the UI reports `effective_binding.key_id == new_key_id` and `effective_binding.fingerprint == new_fingerprint` (not `old_key_id`) **and** a successful UI session with `new_fingerprint`. Admin's own view of `settings.systems` alone is never sufficient, preventing lockouts from Kubernetes ConfigMap propagation lag or `subPath` mounts.
+     2. **UI-verified binding gate (B5):** Query the UI (via the Q1 endpoint) and require that for **every** system targeting `(host, port, ssh_user)`, the UI reports `effective_binding.key_id == new_key_id` and `effective_binding.fingerprint == new_fingerprint` **and** a successful UI session with `new_fingerprint`. Admin's own view of `settings.systems` alone is never sufficient.
    - **Platform-specific removal scripts (`admin_service/services/key_rotation.py`):**
-     - **TrueNAS CORE and SCALE:** Exclusively through `midclt call user.query` + an isolated `python3 -I` filter (mirroring `_MERGE_KEYS` in `account_bootstrap.py`) + `midclt call user.update "$svc_id" '{"sshpubkey": ...}'`. The filter removes only lines matching `(old_algorithm, old_blob)` (preserving all other keys and options), refuses to commit if `(new_algorithm, new_blob)` is not present in the resulting `sshpubkey`, and re-queries `user.query` afterwards to verify the old key is absent. Direct edits to `authorized_keys` on CORE or SCALE are forbidden and tested negatively.
-     - **Linux and QuantaStor (N8):** Before editing, inspect `sshd -T` (when available) for `authorizedkeysfile`; if the host configures a non-default `AuthorizedKeysFile` that does not include `.ssh/authorized_keys`, refuse removal with clear guidance rather than editing the wrong file. Otherwise resolve `$home_dir/.ssh/authorized_keys`, verify the successor key blob is present before changing anything, write a timestamped mode `0600` backup copy (`authorized_keys.bak.<epoch>`) in the same `.ssh` directory, write the filtered lines to a temp file (`0600`, owned by `svc_user`), and atomically rename it over `authorized_keys`.
-     - **ESXi (Q5):** Out of scope for removal alone because `account_bootstrap.py::_setup` refuses ESXi (`ESXI_BOOTSTRAP_UNSUPPORTED_DETAIL`) and unpersisted edits to `/etc/ssh/keys-<user>/authorized_keys` can revert on reboot without `auto-backup.sh`. Until a paired ESXi install + `auto-backup.sh` persistence + removal slice lands, Admin refuses rotation on ESXi systems with a clear message and zero manual instructions.
+     - **TrueNAS CORE and SCALE:** Exclusively through `midclt call user.query` + isolated `python3 -I` filter (mirroring `_MERGE_KEYS` in `account_bootstrap.py`) + `midclt call user.update "$svc_id" '{"sshpubkey": ...}'`. Removes only lines matching `(old_algorithm, old_blob)`, refuses to commit if `(new_algorithm, new_blob)` is missing, and re-queries `user.query` to confirm absence. Direct `authorized_keys` edits on CORE/SCALE are forbidden and tested negatively.
+     - **Linux and QuantaStor (R2, N8):** With the one-time privileged login, run `sshd -T -C user=<svc>,host=,addr=` so `Match` blocks and every `AuthorizedKeysFile` entry are evaluated accurately. **Refuse with guidance** if `sshd -T -C` is unavailable or returns unsupported tokens. Expand every effective `AuthorizedKeysFile` path (`%h`, `%u`, `%%`); if the old key blob appears in any file outside `$home_dir/.ssh/authorized_keys`, refuse with guidance naming the file(s) rather than editing only the default file. Otherwise verify the successor blob is present, write a timestamped `0600` backup (`authorized_keys.bak.<epoch>`), atomically replace `authorized_keys` (`0600`, owned by `svc_user`), confirm the old key blob is absent from **every** effective file, and (when the UI still holds `old_key_id`'s private half) confirm via the Q1 verify endpoint that a login attempt with `old_key_id` fails authentication (`auth_failed`) before setting `old_removed = true`; refuse with guidance whenever removal cannot be proven.
+     - **ESXi (Q5):** Refused with a clear message and zero manual instructions until a paired ESXi install + `auto-backup.sh` persistence + removal slice lands.
    - Updates `library.json` `deployments`: removes the host from `old_key_id`'s active deployments and confirms `new_key_id`'s deployment.
 
 6. **Retire old key (`retiring` -> `retired`):**
    - Precondition: zero systems bind `old_key_id` (confirmed in both Admin and UI effective bindings), and every host in the rotation either has `old_removed == true` or was explicitly acknowledged as decommissioned/unreachable by the operator in the UI.
-   - Local key: unlinks `<old_id>` private file, keeps `<old_id>.pub` and manifest tombstone (`state: "retired"`, `retired_at`), marks rotation complete.
-   - External / secret-store key: marks rotation complete and either displays the exact Bitwarden secret name/UUID for operator cleanup or (if §10 Q4 Option B is selected and BWS delete permission is verified) soft-deletes Admin-created secrets by recorded UUID after explicit operator confirmation.
+   - Local key: unlinks `<old_id>` private file, keeps `<old_id>.pub` and manifest tombstone (`state: "retired"`, `retired_at`, `rotated_to`), marks rotation complete.
+   - External / secret-store key (R3): sets `external_records[old_id].state = "retired"` (`retired_at`, `rotated_to`) immediately so bind, push, rotation, and active pickers reject it even while ESO still syncs the upstream secret, then displays the Bitwarden secret name/UUID or soft-deletes Admin-created secrets by recorded UUID per §10 Q4.
    - Standalone `POST /api/admin/keys/{id}/retire` enforces the same binding check and returns `409 key_in_use` naming every bound system when still referenced.
 
 ## 7. Failure modes and Admin-only recovery
@@ -593,18 +584,18 @@ Every failure leaves the system in a safe, inspectable state and gives the opera
 | Older `library.json` restored over newer store (N1) | Restore merges tombstones and compares backup files against local tombstones. | Tombstones never shrink; retired private files are skipped/quarantined; restored rotations become `stale_after_restore`. | Review restore warnings; re-verify any `stale_after_restore` rotation before resuming. |
 | `library.json` corrupt JSON or invalid schema | Strict schema validation on load raises a structured warning. | Mutations fail closed (`library_manifest_corrupt`) instead of overwriting unknown state. | Restore from backup via Admin Backup/Restore, or trigger **Rebuild manifest from key files** (preserving tombstones from backup if available). |
 | Local key filename fails legacy charset (B2) | Adoption scan checks `_NAME` regex. | File is never silently dropped or renamed. | Keys card lists the warning with an **Import as new id** action. |
-| Local and external key share a name on upgrade (N2) | Library load detects name overlap. | Preserves `#1906` resolution (explicit `key_id` -> external; `/run/ssh/<name>` -> managed). | Keys card shows collision warning with **Rename local key** action. |
+| Local and external key share a name on upgrade (R1, N2) | Library load detects name overlap. | Preserves `#1906` resolution; marks local-path systems `collision` (never `migratable`). | Keys card shows collision warning with **Import as new id** (copies local key and rebinds atomically). |
 | Private key replaced on disk (fingerprint drift) | `resolve_private` / `resolve_public` re-hashes key and compares to manifest. | Local connects and all pushes/installs/rotations fail closed (`key_fingerprint_changed`). | Keys card flags the key; generate/import replacement or run rotation. |
 | External key overwritten in place under same id (B4) | External fingerprint differs from recorded deployments / `ssh.key_fingerprint`. | Treated as an incident, not rotation; pushes require explicit confirmation of new fingerprint. | Click **Install new public key on hosts** on the flagged key to push via `#1803` with one-time setup credentials. |
-| Unknown or retired `key_id` in `config.yaml` | Config resolution and `private_key_warnings`. | Per-system error names the missing/retired id; never falls back to another key. | Edit system in Admin System Setup and pick an active library key (or update Git YAML). |
-| Read-only `config.yaml` (GitOps) or `subPath` ConfigMap lag (B5) | Writability probe and UI effective-binding check on Q1 endpoint. | Step 5 old-key removal stays hard-blocked until UI reports the successor binding. | Apply copy-ready YAML in Git (and roll UI pod if using `subPath`), then click **Check config now**. |
+| Retired local or external `key_id` (R3) | `keys[id].state` or `external_records[id].state == "retired"`. | Refused by bind, push, and rotation (`key_retired`), omitted from active pickers, and never falls back. | Edit bound system in System Setup to pick an active library key (and delete old BWS secret per §10 Q4). |
+| Read-only `config.yaml` (GitOps) or `subPath` ConfigMap lag (B5, R4) | Writability probe and UI effective-binding check on Q1 endpoint. | Step 5 old-key removal stays hard-blocked until UI reports the successor binding. | Resolved via §10 Q8 (Admin-owned binding overlay/`key_ref`, or apply copy-ready YAML and click **Check config now**). |
 | Secret-store sync lag or ExternalSecret error (N5) | `pending_external` entry remains unmatched after expected `refreshInterval`. | Private key was never stored on Admin; old keys keep working. | Keys card shows wait window, fingerprint, copy-ready `kubectl annotate ... force-sync`, and **Refresh**. |
 | Multi-host push fails on 1 of 3 hosts | Per-host preflight/bootstrap result. | Succeeding hosts keep installed key and write receipts; UI `write_capability` stays `partial` naming missing host. | Fix remediation shown in row (or click inline **Trust this host key**), then click **Retry this host**. |
 | Successor verify fails on 1 host during rotation | Step 3 UI-delegated SSH connect with successor key fails. | Step 5 removal is hard-blocked for that host; old key stays working on that host. | Re-run step 2/3 for that host from the rotation table once fixed; other hosts can continue. |
-| Non-default Linux `AuthorizedKeysFile` (N8) | `sshd -T` reports `authorizedkeysfile` without `.ssh/authorized_keys`. | Step 5 refuses removal rather than editing the wrong file. | Admin displays the detected `AuthorizedKeysFile` path and remediation guidance. |
+| Non-default Linux `AuthorizedKeysFile` or unprovable removal (R2, N8) | `sshd -T -C user=<svc>,host=,addr=` unavailable, old blob in extra file, or old key still authenticates. | Step 5 refuses removal and never sets `old_removed = true` when removal cannot be proven. | Admin displays the detected file(s) or probe failure and remediation guidance. |
 | Existing restricted SSH key options on appliance (`key_restricted`) | `_MERGE_KEYS` / `_LINUX_KEYS` emits `TNJ_KEY_RESTRICTED=1`. | No duplicate unrestricted copy is added. | Admin warns operator to pick another key or clear restrictions intentionally. |
 | Bad symlink, hardlink, or private key in `KEY_LIBRARY_EXTERNAL_DIR` | Bounded reader + `_public_line` checks. | Bad entry skipped with explicit warning; managed keys keep operating. | Fix external mount/Secret and click **Refresh** on Keys card. |
-| Debug bundle requested with secrets (N6) | `SSH_KEYS_KEY` excluded unconditionally; `key_library` summary scrubbed via `scrub_payload`. | Zero private key bytes and zero unscrubbed host/user names enter a debug archive. | Operators get safe, scrubbed `key_library` summary in `debug/state.json`. |
+| Debug bundle requested with secrets (N6) | `SSH_KEYS_KEY` excluded; summary emits `ssh_user` + list hosts and runs `scrub_payload`. | Zero private bytes and zero raw host/user values or map keys enter a debug archive. | Operators get safe, scrubbed `key_library` summary in `debug/state.json`. |
 
 ## 8. Alignment with MCP full-control tools (#1836)
 
@@ -622,12 +613,12 @@ All new Python test modules must be classified in `scripts/dev_check.py` (`WINDO
 
 | Child | Tier 1 (Unit, contract, JS, fixture Playwright) | Tier 2 (Fake appliance / Compose) | Tier 3 (Live disposable appliances) |
 | --- | --- | --- | --- |
-| #1799 Store | `tests/test_key_library.py`: first-load adoption without rename, two-tier charset (B2: uppercase/leading `_` accepted on adopt/external, strict on new, bad filename warning), generate, import (Ed25519, RSA PEM/OpenSSH, ECDSA, passphrase refused, oversize refused, 422 never echoes PEM), `library.lock` concurrency, creation-time `0640`/`0644` modes, symlink/hardlink refusal, fingerprint drift, tombstones, `#1906` collision precedence + warning (N2), read-only refusal, route tests, planted-key negative test across API/logs/debug bundle plus `scrub_payload` check on `debug/state.json` (N6). `tests/test_system_backup.py`: `ssh_keys` round-trip with `library.json`, legacy re-adoption, monotonic tombstones + quarantined retired key + `stale_after_restore` (N1). | Compose nonroot + backup worker test proving `APP_GID` reads `0640` private keys and `library.json`. | Backup/restore round-trip on release candidate. |
-| #1800 Binding and migration | `tests/test_config*.py` and `tests/test_admin_service.py`: load matrix (`key_id` only, `key_path` library vs external vs override, both, implicit default with and without `ssh.password` + distinct `/run/ssh` mount + external `id_truenas` non-adoption per B1, `SSH_KEY_PATH` env-only), unknown/retired `key_id` refusal, fingerprint policy (runtime local fail-closed vs external warn+connect; push/install fail-closed for all), stat-keyed cache invalidation on atomic replace (N4), bind-to-library save preserving unrelated fields, read-only config YAML snippet, `private_key_warnings`, setup package + backup restore acceptance. | Image-only upgrade smoke verifying existing `key_path` and implicit-default configs keep working unchanged on startup. | Upgrade check against existing multi-system config. |
-| #1801 Pickers and Keys card | `tests/js/admin_keys.test.js` (picker state, override auto-expand, create-then-select, external read-only & incident badges); `qa/admin-robot.spec.js` (asserts no visible path input in default flow); `qa/admin-draft-target-ownership.spec.js`; `qa/ui-states.json` + `qa/ui-coverage.spec.js` (empty, one key, external read-only, override expanded); server rejects `service_key_path`/`bootstrap_key_path` without `allow_path_override: true`; `tests/test_route_contracts.py` + `qa/ui-routes.json` + `qa/ui-read-reach.json`. | Fixture browser legs + Admin clean-room browser QA. | Manual visual sanity check at 1600/1920 px. |
-| #1802 External keys and secret store | `tests/test_key_library.py`: `external.json` merge, mismatch/malformed/private-material refusals, kubelet `..data` bounded single-hop reader accepting valid timestamped child and rejecting traversal/multi-hop symlinks, in-place external change incident notice (B4), `external-only` refusal, `secret-store` Bitwarden SM two-project writer stub (verifying zero private files written to Admin disk and `pending_external` -> synced transition). `tests/test_container_contract.py` & `tests/test_ci_contract.py` for Compose mounts, K8s `deploy/kubernetes/` ESO `SecretStore`/`ExternalSecret` manifests (`0440` + `fsGroup`), and `bitwarden-sdk` hashed lock (`requirements.lock`, `no-build = true`). | Compose secrets overlay smoke; ESO `dataFrom.find` + `templateFrom` prototype render check against pinned ESO version. | K8s staging sync test with External Secrets Operator + Bitwarden SM. |
-| #1803 Multi-host push | `tests/test_bootstrap_write_capability.py` (parity between `required_ssh_hosts` and `write_capability`, QuantaStor VIP exclusion, missing-host summary); `tests/test_key_push.py` (multi-host fan-out, concurrency cap, partial failure isolation, single-host retry, `expected_fingerprint` fail-closed for external keys, key-only mode preserving `write_capability().status == "available"` and policy mode carrying forward `saved_sudo_commands_for_system` per B3, unsupported-platform refusal, zero credential persistence). | `qa/fake-appliance/` two-container HA pair where one node has password login disabled and the second succeeds, then single-host retry clears it; verify write capability stays `available`. | Multi-host / HA push against disposable appliances. |
-| #1804 Rotation and retirement | `tests/test_key_rotation.py`: 6-step state machine, immutable key IDs (B4), Admin restart resume at every step, write-enabled system stays `available` before and after rotation (B3), UI verify endpoint auth/host/key/rate-limit checks, verify failure blocks step 5 on failed host only, step 5 refused while UI still reports old effective binding (B5), CORE/SCALE removal asserts `midclt` `user.update` and zero direct `authorized_keys` edits, Linux exact-line removal with `0600` backup + `sshd -T` non-default `AuthorizedKeysFile` refusal (N8), ESXi refusal until Q5 slice lands, retire-while-bound refusal. | `qa/fake-appliance/` full rotation E2E + injected verify failure + stale UI binding gate test; verify old key fails `auth_failed` after step 5. | Live rotation on disposable CORE and SCALE test appliances (`#1798`), confirming old key fails `auth_failed` and UI refresh continues uninterrupted. |
+| #1799 Store | `tests/test_key_library.py`: first-load adoption, two-tier charset (B2), generate, import (Ed25519, RSA PEM/OpenSSH, ECDSA, passphrase/oversize refused, 422 never echoes PEM), `library.lock` concurrency, creation-time `0640`/`0644` modes, symlink/hardlink refusal, fingerprint drift, local + external `retired` enforcement (R3), `#1906` collision precedence (`collision` never `migratable` + **Import as new id**, R1/N2), read-only refusal, route tests, planted-key negative test + `debug/state.json` `scrub_payload` test proving raw hosts and `ssh_user` never leak as values or dict keys (N6). `tests/test_system_backup.py`: `ssh_keys` round-trip, monotonic tombstones + quarantined retired key + `stale_after_restore` (N1). | Compose nonroot + backup worker test proving `APP_GID` reads `0640` private keys and `library.json`. | Backup/restore round-trip on release candidate. |
+| #1800 Binding and migration | `tests/test_config*.py` and `tests/test_admin_service.py`: load matrix (`key_id` only, `key_path` library vs external vs override, both, implicit default with and without `ssh.password` + distinct `/run/ssh` mount + external `id_truenas` non-adoption per B1, `SSH_KEY_PATH` env-only), unknown/retired local & external `key_id` refusal (R3), colliding local/external path marked `collision` and skipped by `migrate-bindings` + atomic **Import as new id** rebind (R1), fingerprint policy, stat-keyed cache invalidation (N4), bind-to-library save, read-only config YAML snippet, `private_key_warnings`, setup package + backup restore acceptance. | Image-only upgrade smoke verifying existing `key_path` and implicit-default configs keep working unchanged on startup. | Upgrade check against existing multi-system config. |
+| #1801 Pickers and Keys card | `tests/js/admin_keys.test.js` (picker state omitting retired local & external keys per R3, override auto-expand, create-then-select, external read-only & incident badges); `qa/admin-robot.spec.js` (asserts no visible path input in default flow); `qa/admin-draft-target-ownership.spec.js`; `qa/ui-states.json` + `qa/ui-coverage.spec.js`; server rejects `service_key_path`/`bootstrap_key_path` without `allow_path_override: true`; `tests/test_route_contracts.py` + `qa/ui-routes.json` + `qa/ui-read-reach.json`. | Fixture browser legs + Admin clean-room browser QA. | Manual visual sanity check at 1600/1920 px. |
+| #1802 External keys and secret store | `tests/test_key_library.py`: `external.json` merge, mismatch/malformed/private-material refusals, kubelet `..data` bounded single-hop reader accepting timestamped child and rejecting traversal/multi-hop symlinks, in-place external change incident notice (B4), `external-only` refusal, `secret-store` Bitwarden SM two-project writer stub (verifying zero private files on Admin disk, only create/delete API calls per Q3, and `pending_external` -> synced transition). `tests/test_container_contract.py` & `tests/test_ci_contract.py` for Compose mounts, K8s `deploy/kubernetes/` ESO manifests (`0440` + `fsGroup`), and `bitwarden-sdk` hashed lock (`no-build = true`). | Compose secrets overlay smoke; ESO `dataFrom.find` + `templateFrom` prototype render check against pinned ESO version. | K8s staging sync test with External Secrets Operator + Bitwarden SM. |
+| #1803 Multi-host push | `tests/test_bootstrap_write_capability.py` (parity between `required_ssh_hosts` and `write_capability`, QuantaStor VIP exclusion, missing-host summary); `tests/test_key_push.py` (multi-host fan-out, concurrency cap, partial failure isolation, single-host retry, `expected_fingerprint` fail-closed for external keys, retired external key refused per R3, `key_only` mode acquires account `.lock` without publishing `"unverified"` so `write_capability` stays `available` per B3/R5, policy mode carries forward `saved_sudo_commands_for_system`, unsupported-platform refusal, zero credential persistence). | `qa/fake-appliance/` two-container HA pair where one node has password login disabled and the second succeeds, then single-host retry clears it; verify write capability stays `available`. | Multi-host / HA push against disposable appliances. |
+| #1804 Rotation and retirement | `tests/test_key_rotation.py`: 6-step state machine, immutable key IDs (B4), Admin restart resume, write-enabled system stays `available` (B3), UI verify dedicated internal listener + constant-time token + allowlist/rate-limit checks (R6), verify failure blocks step 5 on failed host only, step 5 refused while UI reports old effective binding (B5), CORE/SCALE removal asserts `midclt` `user.update` and zero direct `authorized_keys` edits, Linux removal requires `sshd -T -C user=<svc>,host=,addr=` (refusing when unavailable or multi-file outside `.ssh/authorized_keys`), verifies old blob absent from every effective file and old-key login fails `auth_failed` (R2/N8), external retirement sets `external_records[id].state="retired"` blocking bind/push/pickers (R3), ESXi refusal until Q5, retire-while-bound refusal. | `qa/fake-appliance/` full rotation E2E + injected verify failure + stale UI binding gate test; verify old key fails `auth_failed` after step 5. | Live rotation on disposable CORE and SCALE test appliances (`#1798`), confirming old key fails `auth_failed` and UI refresh continues uninterrupted. |
 
 ### Repository contracts that move together
 
@@ -649,57 +640,65 @@ Each child ships as its own bounded PR on top of the previous one:
 3. **PR 3 (#1801): Admin Keys card and pickers everywhere.** Adds `admin_service/static/admin_keys.js`, Keys card, pickers across System Setup/Bootstrap/ESXi/QuantaStor, collapsed advanced path override, removes `/run/ssh/id_truenas` prefills, turns on server rejection of client-supplied `service_key_path`/`bootstrap_key_path` unless `allow_path_override: true`, and updates `qa/admin-robot.spec.js` and `qa/ui-states.json`.
 4. **PR 4 (#1802): External manifest, secret-store creation, and K8s contract.** Adds `external.json`, kubelet `..data` bounded single-hop reader, `KEY_LIBRARY_MODE` (`local` / `external-only` / `secret-store`), Bitwarden SM two-project writer (`app/services/key_secret_store.py`, `bitwarden-sdk` hashed lock), `pending_external` sync UI with force-sync instructions, in-place change incident notices, verified `deploy/kubernetes/` ESO manifests, and docs.
 5. **PR 5 (#1803): Multi-host key push.** Promotes `required_ssh_hosts`, adds `KeyPushService` (key-only and policy-preserving modes, `expected_fingerprint` fail-closed) and push routes, per-host table with inline trust and single-host retry, and missing-host summaries in `write_capability()`.
-6. **PR 6 (#1804): Guided key rotation and retirement.** Adds `KeyRotationService`, resumable 6-step workflow in `library.json` with immutable key IDs, authenticated UI verify + effective-binding endpoint (`POST /internal/ssh/verify-key`), UI-binding gate before step 5, platform-specific old-key removal (CORE/SCALE middleware, Linux/QuantaStor atomic exact-line with `sshd -T` check), standalone retire, and fake-appliance + live rotation tests.
+6. **PR 6 (#1804): Guided key rotation and retirement.** Adds `KeyRotationService`, resumable 6-step workflow in `library.json` with immutable key IDs, authenticated UI verify + effective-binding endpoint on a dedicated internal listener (`POST /internal/ssh/verify-key`), UI-binding gate before step 5, platform-specific old-key removal (CORE/SCALE middleware, Linux/QuantaStor `sshd -T -C` + atomic exact-line + failed old-key login proof), local & external retirement, and fake-appliance + live rotation tests.
 7. **Follow-up (0.26.0, after one minor release deprecation window):** Remove deprecated `/api/admin/ssh-keys*` and legacy `service_key_name` aliases.
 
 ## 10. Open questions for the owner
 
 1. **Verifying a new key before removing the old one (#1804 step 3 and step 5 gate).**
-   In Kubernetes, Admin holds no private keys, and Admin's view of `config.yaml` can be ahead of the UI's. How should Admin prove the UI can connect with the new key before removing the old one?
-   - **Option A:** Add a narrow internal `POST /internal/ssh/verify-key` endpoint on `enclosure-ui` for Kubernetes/secret-store mode only; in Compose, Admin verifies directly.
-   - **Option B:** Use the authenticated `enclosure-ui` verify endpoint in **every** mode (Compose via Unix socket matching `backup_scheduler`, Kubernetes via shared token over internal TCP). The UI validates the host against its own `required_ssh_hosts(system)` and the key against its own library, runs only the fixed harmless command with strict `known_hosts` and rate limiting, and also returns the UI's *effective binding* for the system (closing B5).
-   - **Option C:** Skip automated verification when Admin lacks private keys and have the operator confirm after checking the UI manually.
-   - **Author (Neon) recommendation:** Option B (originally Option A; updated after review because verifying from Admin in Compose does not prove UI mount/group permissions or UI config reload).
-   - **Reviewer (Opus) recommendation:** Option B.
+   In Kubernetes, Admin holds no private keys, and Admin's view of `config.yaml` can be ahead of the UI's. How should Admin prove the UI can connect with the new key and is bound to it before removing the old one?
+   - **Option A:** Add `POST /internal/ssh/verify-key` on `enclosure-ui` for Kubernetes/secret-store mode only; in Compose, Admin verifies directly.
+   - **Option B:** Use the authenticated `enclosure-ui` verify endpoint in **every** mode: Unix socket in Compose (matching `backup_scheduler`), and in Kubernetes a **dedicated internal-only listener** (no public Service or Ingress) guarded by an ESO Secret bearer token (`hmac.compare_digest`) and `NetworkPolicy`. Validates host/key allowlists, runs only the fixed harmless read with strict `known_hosts` and rate limiting, and returns the UI's *effective binding* (closing B5).
+   - **Option C:** Skip automated verification when Admin lacks private keys and have the operator confirm manually.
+   - **Author (Neon):** Option B (proves UI mount/group access and config reload in every mode).
+   - **Reviewer (Opus):** Option B, on a dedicated internal listener (R6; Options A and C reopen B5).
 
 2. **Bitwarden Secrets Manager layout and External Secrets sync (#1799 / #1802).**
-   ESO's Bitwarden provider cannot filter `dataFrom.find` by name regex or tags (results are keyed by UUID). How should Admin store new keys so Kubernetes pods receive them?
-   - **Option A (Zero Git/ExternalSecret edits per key):** Use two dedicated BWS projects (public and private) with separate ESO machine accounts (`SecretStore` per project). Admin writes one self-describing JSON secret per key half (`id`, `kind`, key material) into each project; ESO `dataFrom.find` + `templateFrom` renders `<id>.pub` for Admin and `<id>` for the UI automatically. Prototype against a pinned ESO version first.
-   - **Option B (Requires a Git/ExternalSecret edit for every new key):** Store explicit `<prefix><id>.public` and `<prefix><id>.private` secrets in one project; whenever a key is generated or rotated, Admin prints the copy-ready `ExternalSecret` YAML diff for the operator to commit in Git and waits in `Pending sync`.
-   - **Author (Neon) recommendation:** Option A (originally two secrets in one project; revised after B6 showed Option B requires a Git/ExternalSecret edit per key; keep Option B only as a fallback if the ESO `templateFrom` prototype fails).
-   - **Reviewer (Opus) recommendation:** Option A.
+   ESO's Bitwarden provider cannot filter `dataFrom.find` by name regex or tags. How should Admin store new keys so Kubernetes picks them up with no Git edit per key?
+   - **Option A:** Two dedicated BWS projects (public and private) with separate ESO `SecretStore` machine accounts; one self-describing JSON secret per key half; ESO `dataFrom.find` + `templateFrom` renders `<id>.pub` for Admin and `<id>` for UI automatically. Prototype against pinned ESO first.
+   - **Option B:** Explicit `<prefix><id>.public` and `<prefix><id>.private` in one project; Admin outputs copy-ready `ExternalSecret` YAML for a Git edit per key and waits in `Pending sync`.
+   - **Author (Neon):** Option A (keep Option B only as fallback if the ESO prototype fails).
+   - **Reviewer (Opus):** Option A, gated on the pinned-ESO prototype (Option B breaks foolproof setup).
 
 3. **Bitwarden token read capability vs Admin-side key generation (#1794 / #1802).**
-   Bitwarden Secrets Manager has no write-only or create-only machine-account permission; `"Can read, write"` allows reading, decrypting, and overwriting every secret in that project. So "Admin does not read private material back" can only be kept by code discipline, not by token ACLs.
-   - **Option A:** Accept code-enforced non-read using dedicated BWS projects that hold only TNJ SSH keys (nothing else), keeping Admin's **Generate in secret store** button.
-   - **Option B:** Keep Admin out of BWS entirely (no BWS token in Admin). Let the platform generate keys (for example via ESO's `SSHKey` generator + `PushSecret`, or an external/Git workflow) while Admin only observes public halves and runs push/rotation. (Creating a new key then requires a platform/Git trigger rather than a button in Admin.)
-   - **Author (Neon) recommendation:** Option A (preserves the single-pane Admin generation flow from #1794 while limiting token scope to TNJ-only projects).
-   - **Reviewer (Opus) recommendation:** Raised for owner custody decision (no single preference between A and B).
+   Bitwarden Secrets Manager has no create-only token; `"Can read, write"` also lets the token read every secret in that project. Accept code-enforced non-read, or keep Admin out of Bitwarden?
+   - **Option A:** Accept `"Can read, write"` tokens scoped to dedicated TNJ-only BWS projects, mounted only in Admin, with a test ensuring the writer calls only create/delete APIs, keeping Admin's **Generate in secret store** flow.
+   - **Option B:** Keep Admin out of BWS entirely; platform/Git generates keys and Admin only observes public halves and runs push/rotation.
+   - **Author (Neon):** Option A.
+   - **Reviewer (Opus):** Option A (Option B moves key creation to Git and out of Admin; test create/delete-only calls and mount the token only into Admin).
 
 4. **Removing old secrets from Bitwarden Secrets Manager after rotation (#1804 step 6).**
-   Once Admin removes the old public key from every appliance and confirms the UI switched to the new key, what should happen to the old secret in Bitwarden SM?
-   - **Option A:** Admin retires its local tracking record and displays the exact Bitwarden secret name/UUID for the operator to delete in Bitwarden SM.
-   - **Option B:** After the step-6 gate and an explicit operator confirmation, Admin soft-deletes only secrets it created (by the UUIDs recorded in `library.json`), and keeps Option A for secrets Admin did not create. Requires Q2 Option A (so deleting a secret does not break an explicit-name `ExternalSecret`) and confirming delete permission against the BWS API.
-   - **Author (Neon) recommendation:** Option A (avoids Admin issuing delete calls to BWS even on a bug; Option B is acceptable once Q2 Option A and BWS delete scope are verified).
-   - **Reviewer (Opus) recommendation:** Option B (since BWS `"Can read, write"` already permits overwrites, Option A adds no real token boundary and leaves a manual step outside Admin).
+   After Admin removes the old public key from every appliance and confirms the UI switched to the new key, should Admin delete the old BWS secret itself?
+   - **Option A:** Admin sets `external_records[id].state = "retired"` and displays the Bitwarden secret name/UUID for the operator to delete in BWS.
+   - **Option B:** After the step-6 gate and explicit operator confirmation, Admin soft-deletes only Admin-created secrets by recorded UUID (keeps Option A for non-Admin secrets). Requires Q2 Option A and verifying BWS delete permission.
+   - **Author (Neon):** Option A (avoids Admin issuing BWS delete calls; Option B acceptable once Q2-A and BWS delete scope are verified).
+   - **Reviewer (Opus):** Option B (soft-delete only Admin-created secrets by recorded UUID after confirmation; also closes R3 cleanly).
 
 5. **ESXi successor install and old-key removal (#1803 / #1804).**
-   `account_bootstrap.py::_setup` currently refuses ESXi (`ESXI_BOOTSTRAP_UNSUPPORTED_DETAIL`), so #1803/#1804 cannot install a successor key on ESXi today, and editing `/etc/ssh/keys-<user>/authorized_keys` without running `auto-backup.sh` can revert on reboot.
-   - **Option A:** Ship ESXi successor install, `auto-backup.sh` persistence, and exact-line removal together as a paired slice (either in #1804 or a dedicated follow-up issue); until it ships, refuse rotation on ESXi with a clear message and zero manual instructions.
-   - **Option B:** Ship only ESXi exact-line removal in #1804 and leave successor install for later.
-   - **Author (Neon) recommendation:** Option A (originally suggested removal in #1804; revised after review showed removal alone is moot while bootstrap refuses ESXi and unpersisted edits can revert on reboot).
-   - **Reviewer (Opus) recommendation:** Option A.
+   `account_bootstrap.py::_setup` refuses ESXi (`ESXI_BOOTSTRAP_UNSUPPORTED_DETAIL`), and edits to `/etc/ssh/keys-<user>/authorized_keys` revert on reboot without `auto-backup.sh`.
+   - **Option A:** Ship ESXi successor install, `auto-backup.sh` persistence, and exact-line removal together as a paired slice; until then, refuse ESXi rotation with a clear message and zero manual instructions.
+   - **Option B:** Ship only ESXi exact-line removal in #1804.
+   - **Author (Neon):** Option A.
+   - **Reviewer (Opus):** Option A.
 
 6. **Platform coverage for push and rotation (`proxmox`, `esxi`, `ipmi`) (#1803 / #1804).**
-   `SystemConfig.truenas.platform` includes `proxmox`, `esxi`, and `ipmi`, while `SystemSetupBootstrapRequest.platform` omits `proxmox` and bootstrap refuses `esxi` and `ipmi`. Which platforms are in scope, and what should Admin show for the rest?
-   - **Option A:** Scope #1803/#1804 to `core`, `scale`, `linux`, and `quantastor`. Show `Unsupported on this platform` with a reason for `proxmox` (API-only per `docs/PROXMOX_VE.md`) and `ipmi` (no SSH service account); gate `esxi` on Q5.
-   - **Option B:** Add `proxmox` SSH bootstrap/push/rotation in the same wave using the Linux SSH path.
-   - **Author (Neon) recommendation:** Option A (matches the current API-only Proxmox contract and avoids unvalidated Proxmox SSH support).
-   - **Reviewer (Opus) recommendation:** Raised for owner scope decision (define explicit scope and Admin UI behavior for `proxmox`, `esxi`, and `ipmi`).
+   Which platforms get push and rotation, and what should Admin show for the rest?
+   - **Option A:** Scope #1803/#1804 to `core`, `scale`, `linux`, and `quantastor`; show `Unsupported on this platform` with a reason for `proxmox` (API-only per `docs/PROXMOX_VE.md`) and `ipmi`; gate `esxi` on Q5.
+   - **Option B:** Add `proxmox` SSH bootstrap/push/rotation in the same wave via the Linux SSH path.
+   - **Author (Neon):** Option A.
+   - **Reviewer (Opus):** Option A.
 
 7. **Persistent storage (PVC) for Admin's `KEY_LIBRARY_DIR` in Kubernetes (#1802 / #1804).**
-   Even when private keys live in Bitwarden SM, Admin stores `library.json` (tombstones, deployment history, `pending_external`, and in-progress rotation checkpoints) in `KEY_LIBRARY_DIR`. Using an `emptyDir` loses rotation state and tombstones on pod restart, breaking #1804's "Interrupting at any step resumes".
-   - **Option A:** Require a small ReadWriteOnce PVC for Admin's `KEY_LIBRARY_DIR` in Kubernetes so rotation resume, tombstones, and deployment history survive restarts and auto-stops.
-   - **Option B:** Allow `emptyDir` for stateless Admin pods, with a prominent warning that interrupted rotations cannot resume and tombstones reset on restart.
-   - **Author (Neon) recommendation:** Option A (preserves #1804's resume contract and N1's tombstone monotonicity invariant).
-   - **Reviewer (Opus) recommendation:** Option A (flagged `emptyDir` as breaking #1804's resume acceptance criterion).
+   Must Admin's `KEY_LIBRARY_DIR` in Kubernetes be persistent storage so rotation checkpoints, tombstones, and deployment history survive restarts?
+   - **Option A:** Require a small ReadWriteOnce PVC at `KEY_LIBRARY_DIR` in Admin.
+   - **Option B:** Allow `emptyDir` with a warning that rotations cannot resume and tombstones reset on restart.
+   - **Author (Neon):** Option A.
+   - **Reviewer (Opus):** Option A.
+
+8. **Switching systems to a new key when production `config.yaml` is Git-managed (R4, #1800 / #1804 step 4).**
+   With immutable key IDs, every rotation mints a new `key_id`. If production `config.yaml` is mounted read-only from Git, every rotation step 4 needs a Git commit outside Admin, conflicting with the owner rule that every rotation step runs through Admin.
+   - **Option A (Admin owns the key binding outside Git):** Keep `config.yaml` read-only in Git, and let Admin own the active `(key_id, key_fingerprint)` binding in a separate state record that Git config does not override (either an Admin-owned writable binding overlay/state file or a stable `ssh.key_ref` mapped through a binding record Admin writes to BWS and ESO syncs to the UI). Rotation step 4 completes inside Admin with zero Git commits.
+   - **Option B (Admin writes `config.yaml` or opens the Git change):** Either mount production `config.yaml` read-write on a PVC (matching Compose), or keep `config.yaml` in Git and give Admin a scoped token to open the Git PR/commit itself on step 4.
+   - **Option C (Accept a manual Git commit per rotation):** Keep `config.yaml` read-only in GitOps; Admin renders copy-ready YAML for step 4 and blocks step 5 until the operator commits and the UI reports the new binding.
+   - **Author (Neon):** Option A (keeps GitOps ownership of systems/hosts/policies while keeping every rotation step inside Admin with no Git credentials in Admin).
+   - **Reviewer (Opus):** Admin owns the switch (Option A `key_ref` binding or a writable config).
