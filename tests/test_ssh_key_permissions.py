@@ -102,8 +102,11 @@ class SSHKeyPermissionTests(unittest.TestCase):
                 warnings = private_key_warnings(configured_key_paths(self.settings), configured_platform_keys(self.settings))
                 self.assertTrue(any("s4" in message and "absent" in message for message in warnings))
                 ssh = self.settings.systems[0].ssh.model_copy(update={"enabled": True})
+                connect.side_effect = lambda **options: self.assertTrue(
+                    (runtime / "reader").samefile(options["key_filename"])
+                )
                 SSHProbe(ssh).open_client().close()
-                self.assertEqual(connect.call_args.kwargs["key_filename"], str(runtime / "reader"))
+                connect.assert_called_once()
                 connect.reset_mock()
                 with self.assertRaisesRegex(FileNotFoundError, "absent"):
                     SSHProbe(self.settings.systems[4].ssh).open_client()
@@ -114,6 +117,61 @@ class SSHKeyPermissionTests(unittest.TestCase):
                 self.assertEqual(missing.key_path, "")
                 with self.assertRaisesRegex(FileNotFoundError, "absent"):
                     SSHProbe(missing).open_client()
+
+    def test_legacy_platform_lookup_preserves_managed_and_unmatched_paths(self):
+        from app.config import load_settings
+
+        config = Path(self.settings.config_file)
+        managed = SSHKeyManager(str(config)).generate_keypair("shared")
+        public, runtime = self.root / "public", self.root / "runtime"
+        public.mkdir()
+        runtime.mkdir()
+        for name in ("shared", "reader"):
+            (public / f"{name}.pub").write_text(managed["public_key"])
+            (runtime / name).touch(mode=0o600)
+        names = ("reader", "shared", "missing", "nas@site")
+        config.write_text(yaml.safe_dump({"systems": [
+            {"id": f"s{i}", "ssh": {"key_path": f"/run/ssh/{name}"}} for i, name in enumerate(names)
+        ]}))
+        for mount in (str(public), ""):
+            with patch.dict(os.environ, APP_CONFIG_PATH=str(config), KEY_LIBRARY_EXTERNAL_DIR=mount,
+                            KEY_LIBRARY_EXTERNAL_RUNTIME_DIR=str(runtime)):
+                systems = load_settings(create_directories=False).systems
+                self.assertEqual(systems[0].ssh.key_id, "reader")
+                for name, system in zip(names[1:], systems[1:]):
+                    with self.subTest(public=bool(mount), name=name):
+                        self.assertEqual((system.ssh.key_id, system.ssh.key_path), (None, f"/run/ssh/{name}"))
+
+    def test_platform_private_key_is_pinned_and_never_follows_links(self):
+        from app.services.ssh_probe import SSHProbe
+
+        runtime = self.root / "runtime"
+        runtime.mkdir()
+        path = runtime / "reader"
+        probe = SSHProbe(SSHConfig(enabled=True, key_id="reader"))
+        with (patch.dict(os.environ, KEY_LIBRARY_EXTERNAL_RUNTIME_DIR=str(runtime)),
+              patch("paramiko.SSHClient.connect") as connect):
+            path.symlink_to(self.key)
+            with self.assertRaisesRegex(FileNotFoundError, "reader"):
+                probe.open_client()
+            connect.assert_not_called()
+            path.unlink()
+            os.mkfifo(path)
+            with self.assertRaisesRegex(FileNotFoundError, "reader"):
+                probe.open_client()
+            connect.assert_not_called()
+            path.unlink()
+            path.write_text("selected")
+
+            def swap(**options):
+                path.unlink()
+                path.symlink_to(self.key)
+                self.assertEqual(Path(options["key_filename"]).read_text(), "selected")
+
+            connect.side_effect = swap
+            probe.open_client().close()
+            connect.assert_called_once()
+            self.assertFalse(Path(connect.call_args.kwargs["key_filename"]).exists())
 
     def test_platform_fingerprints_match_ssh_keygen(self):
         from cryptography.hazmat.primitives import serialization

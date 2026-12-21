@@ -226,8 +226,10 @@ Set `KEY_LIBRARY_EXTERNAL_RUNTIME_DIR` on the UI too, pointing to its own
 private key directory. The UI does not need Admin's public mount.
 Have an init container copy only public keys to regular files in a dedicated
 volume mounted read-only at `/run/reader-public` in Admin. Mount the matching
-private keys only in the UI at `/run/reader-private`. The second variable tells
-Admin how to build the saved path, not where to look for a key to open.
+private keys as regular files only in the UI at `/run/reader-private`.
+The UI rejects symlinks, including projected Secret links. The second variable
+tells Admin which picker paths correspond to platform names, not where to
+open a key. Saving a new platform selection records `ssh.key_id`.
 For example, `reader.pub` or `reader` in Admin maps to `/run/reader-private/reader`
 in the UI. Keep both directories separate from each other and from the managed
 key mounts. Use one OpenSSH public line per file (16 KiB maximum). If both

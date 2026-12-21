@@ -1651,6 +1651,7 @@ def _normalize_systems(settings: Settings) -> Settings:
         # path or guess a platform key from SSHConfig's implicit default.
         key_id, path = platform_key_binding(
             system.ssh.key_id, system.ssh.key_path if "key_path" in system.ssh.model_fields_set else "",
+            managed=Path(settings.config_file).parent / "ssh",
         )
         normalized_systems.append(
             system.model_copy(

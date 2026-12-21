@@ -199,11 +199,15 @@ for the mount settings. `key_id` wins over `key_path`, including `SSH_KEY_PATH`.
 If the named key is missing, correct that system's name or mount. There is no
 fallback to another key.
 
-With platform directories configured, a direct key path in either directory
-or a legacy `/run/ssh/NAME` selects that name in memory. Loading does not
-rewrite the file. For an advanced path override outside those directories,
-omit `key_id` and use `key_path`. With no platform directories, existing
-Compose key paths continue to work.
+Use regular files for platform keys. The UI rejects symlinks in the key
+path, including the mount directory. Copy projected secrets to a private
+directory before starting the UI if the secret store uses symlinks.
+
+Loading a direct path in either platform directory selects that name in
+memory. A legacy `/run/ssh/NAME` maps only when the platform supplies that
+name and no managed key has it. Loading does not rewrite the file. Choosing
+a platform key and saving a new binding stores `key_id`. For an advanced
+path override outside those directories, omit `key_id` and use `key_path`.
 
 ## Moving a single system into systems
 

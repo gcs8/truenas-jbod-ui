@@ -16,15 +16,45 @@ _NAME = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}")
 _INVALID = "External SSH key unavailable or invalid. Refresh the key list and check the platform public keys."
 
 
-def platform_key_binding(key_id: str | None, path: str) -> tuple[str | None, str]:
-    """Translate configured names without inspecting either service's mount."""
+def _legacy_platform_key(name: str, managed: Path, public: str, runtime: str) -> bool:
+    # Managed keys live beside config.yaml in Admin and under /run/ssh in
+    # the UI. An existing entry or an inconclusive lookup must win over a guess.
+    if not _NAME.fullmatch(name) or name.endswith(".pub"):
+        return False
+    for path in (managed / name, Path("/run/ssh") / name):
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+        return False
+    # Admin only knows the public mount. The UI need not mount it.
+    if public:
+        keys = ExternalSSHKeys(managed, PurePosixPath("/run/ssh"))
+        return any(key["name"] == name for key in keys.entries([]))
+    root = Path(runtime)
+    if not root.is_absolute() or ".." in root.parts or not root.name:
+        return False
+    try:
+        with _directory(root) as directory:
+            return stat.S_ISREG(os.stat(name, dir_fd=directory, follow_symlinks=False).st_mode)
+    except (ValueError, OSError):
+        return False
+
+
+def platform_key_binding(key_id: str | None, path: str, *, managed: Path | None = None) -> tuple[str | None, str]:
+    """Map explicit paths; only infer legacy bindings for known, unambiguous keys."""
     runtime = os.getenv("KEY_LIBRARY_EXTERNAL_RUNTIME_DIR", "").strip()
     public = os.getenv("KEY_LIBRARY_EXTERNAL_DIR", "").strip()
     if not key_id and path and (runtime or public):
         candidate = PurePosixPath(path)
         if public and candidate.parent == PurePosixPath(public):
             key_id = candidate.name.removesuffix(".pub")
-        elif candidate.parent == PurePosixPath("/run/ssh") or (runtime and candidate.parent == PurePosixPath(runtime)):
+        elif runtime and candidate.parent == PurePosixPath(runtime):
+            key_id = candidate.name
+        elif (managed is not None and candidate.parent == PurePosixPath("/run/ssh")
+              and _legacy_platform_key(candidate.name, managed, public, runtime)):
             key_id = candidate.name
     if not key_id:
         return None, path
@@ -50,6 +80,26 @@ def _directory(path: Path) -> Iterator[int]:
         yield fd
     finally:
         os.close(fd)
+
+
+def open_platform_key(name: str) -> int:
+    """Open the UI's private key relative to its pinned mount. Caller closes the fd."""
+    _, path = platform_key_binding(name, "")
+    if not path:
+        raise ValueError(_INVALID)
+    with _directory(Path(path).parent) as directory:
+        info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(_INVALID)
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        try:
+            opened = os.fstat(fd)
+            if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(info, opened):
+                raise ValueError(_INVALID)
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
 
 
 def _public_line(directory: int, filename: str) -> tuple[str, str]:

@@ -4734,6 +4734,10 @@
       return;
     }
     if (!elements.setupSshEnabled?.checked) {
+      if (elements.setupBootstrapKeyProblem) {
+        elements.setupBootstrapKeyProblem.textContent = "";
+        elements.setupBootstrapKeyProblem.hidden = true;
+      }
       elements.setupSshKeyHelp.textContent = "Turn on SSH to choose a key.";
       return;
     }
@@ -4743,14 +4747,18 @@
     }
     const mode = normalizeKeyMode(elements.setupSshKeyMode?.value);
     const selectedKey = mode === "reuse" && getSshKeyByName(elements.setupSshExistingKey?.value);
-    if (selectedKey) state.missingSshKeyId = "";
+    if (selectedKey || (state.missingSshKeyId && getSshKeyByName(`external:${state.missingSshKeyId}`))) {
+      state.missingSshKeyId = "";
+    }
     const missing = state.missingSshKeyId ? ` Platform key '${state.missingSshKeyId}' is unavailable.` : "";
     const problem = mode === "generate" ? "Create the SSH key pair before setting up the user."
-      : selectedKey || (mode === "manual" && elements.setupSshKeyPath?.value.trim()) ? ""
-        : `No key selected.${missing} Choose the system's key under SSH Key Source.`;
+      : mode === "none" ? "Saving Password only clears this system's key. Choose a key to set up the user."
+        : selectedKey || (mode === "manual" && elements.setupSshKeyPath?.value.trim()) ? ""
+          : `No key selected.${missing} Choose the system's key under SSH Key Source.`;
     if (elements.setupBootstrapKeyProblem) {
       elements.setupBootstrapKeyProblem.textContent = problem;
-      elements.setupBootstrapKeyProblem.hidden = !problem;
+      // The picker already shows the reason in reuse and manual modes.
+      elements.setupBootstrapKeyProblem.hidden = !problem || mode === "reuse" || mode === "manual";
       if (problem) elements.setupBootstrapButton.disabled = true;
     }
     if (mode === "reuse") {
