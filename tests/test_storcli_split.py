@@ -189,7 +189,7 @@ class StorcliWorkIsStillMeteredTests(unittest.TestCase):
     """The bounded-work meters and the regex sweep still reach the moved code."""
 
     # (call through a name kept on parsers, result, regex calls, regex work,
-    # Python lines), as measured before the StorCLI readers moved to parsers_storcli,
+    # Python line-event bounds), as measured before the StorCLI readers moved,
     # then remeasured when the drive parser also read per-drive entries beside a
     # table (#1305), the detail reader admitted only an entry's own row (#1306),
     # and the census checked coverage before declaring absence (#1304).
@@ -200,24 +200,27 @@ class StorcliWorkIsStillMeteredTests(unittest.TestCase):
         physical = _response({"PD LIST": [{"EID:Slt": "252:1"}], "Drive /c0/e252/s1": {"SN": "a"}})
         virtual = _response({"VD LIST": [{"DG/VD": "0/1"}], "PDs for VD 1": [{"EID:Slt": "252:3"}], "/c0/v1": {}})
         return (
-            ("parse_storcli_physical_drives", lambda: len(parsers.parse_storcli_physical_drives(physical)), 1, 8, 1256, 510),
+            ("parse_storcli_physical_drives",
+             lambda: len(parsers.parse_storcli_physical_drives(physical)), 1, 8, 1256, (510, 510)),
             ("storcli_physical_drive_list_complete",
-             lambda: parsers.storcli_physical_drive_list_complete(physical), True, 9, 1017, 156),
-            ("parse_storcli_virtual_drives", lambda: len(parsers.parse_storcli_virtual_drives(virtual)), 1, 13, 882, 214),
-            ("_coerce_int_like", lambda: parsers._coerce_int_like("12 C"), 12, 1, 16, 10),
+             lambda: parsers.storcli_physical_drive_list_complete(physical), True, 9, 1017, (156, 156)),
+            # CPython 3.12 builds report 214 or 216 events for the same virtual drive (#1679).
+            ("parse_storcli_virtual_drives",
+             lambda: len(parsers.parse_storcli_virtual_drives(virtual)), 1, 13, 882, (214, 216)),
+            ("_coerce_int_like", lambda: parsers._coerce_int_like("12 C"), 12, 1, 16, (10, 10)),
         )
 
     def test_calls_through_parsers_meter_the_moved_code(self) -> None:
         from app.services import parsers
         from tests.test_bounded_parser_work import measure
 
-        for name, call, expected, regex_calls, regex_work, python_lines in self._cases():
+        for name, call, expected, regex_calls, regex_work, (min_lines, max_lines) in self._cases():
             with self.subTest(name=name):
                 result, meter = measure(parsers, call)
                 self.assertEqual(result, expected)
-                self.assertEqual(
-                    (meter.regex_calls, meter.regex_work, meter.python_lines), (regex_calls, regex_work, python_lines)
-                )
+                self.assertEqual((meter.regex_calls, meter.regex_work), (regex_calls, regex_work))
+                self.assertGreaterEqual(meter.python_lines, min_lines)
+                self.assertLessEqual(meter.python_lines, max_lines)
 
     def test_the_pattern_sweep_visits_the_moved_regex_sites(self) -> None:
         from app.services import parsers_storcli

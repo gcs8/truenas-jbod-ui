@@ -57,6 +57,7 @@ from app.services.inventory import (
     SnapshotStateBusyError,
     SystemRetentionBusyError,
     SplitEnclosureError,
+    StorageViewHistoryTargetNotFound,
     SystemRetentionTooLargeError,
     UnknownEnclosureError,
     public_smart_failure_message,
@@ -140,6 +141,7 @@ ENCLOSURE_LAYOUT_UNAVAILABLE_DETAIL = "Unable to resolve selected enclosure layo
 
 EXCEPTION_RESPONSES: dict[type[Exception], ErrorResponseSpec] = {
     SystemNotConfiguredError: ErrorResponseSpec(status_code=404),
+    StorageViewHistoryTargetNotFound: ErrorResponseSpec(status_code=404),
     UnknownEnclosureError: ErrorResponseSpec(status_code=404, detail=UNKNOWN_ENCLOSURE_DETAIL),
     # A pre-#1000 combined shelf id: still 404, but the detail names the
     # separate shelves instead of calling the id unknown (#1006).
