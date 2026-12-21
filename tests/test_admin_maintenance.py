@@ -46,7 +46,7 @@ class FakeRuntimeService:
         self.status_calls = 0
 
     def running_container_keys(self, keys=None) -> list[str]:
-        requested = set(keys or self.running)
+        requested = set(self.running if keys is None else keys)
         return [key for key in self.running if key in requested]
 
     def stop_container(self, key: str) -> None:
@@ -654,6 +654,13 @@ class DockerControlTimeoutTests(unittest.TestCase):
 
                 self.assertIn("Unable to talk to the Docker runtime", str(raised.exception))
                 self.assertIs(raised.exception.__cause__, error)
+
+    def test_empty_maintenance_targets_do_not_select_running_containers(self) -> None:
+        service = self._service(30)
+        inventory = {meta["name"]: {"State": "running"} for meta in service.managed_containers.values()}
+        with patch.object(service, "_docker_inventory", return_value=inventory):
+            self.assertIn("admin", service.running_container_keys())
+            self.assertEqual(service.running_container_keys(()), [])
 
     def test_running_container_keys_fails_when_runtime_status_is_unavailable(self) -> None:
         service = self._service(30)
