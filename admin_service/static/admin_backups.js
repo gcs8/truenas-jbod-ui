@@ -225,6 +225,7 @@
             artifacts: Array.isArray(payload.artifacts) ? payload.artifacts : [],
             storage: payload.storage && typeof payload.storage === "object" ? payload.storage : {},
             available: payload.available !== false,
+            passphraseConfigured: typeof payload.passphrase_configured === "boolean" ? payload.passphrase_configured : null,
             detail: typeof payload.detail === "string" ? payload.detail : "",
             running: payload.running && CLASSES.includes(payload.running.backup_class) ? payload.running : null,
             // A manual clean-up runs as "lifecycle" (#1188).
@@ -297,11 +298,11 @@
       if (!els.policies) return;
       const classes = state.data?.classes || {};
       const cards = CLASSES.map((backupClass) => {
-        const policy = classes[backupClass];
+        const policy = available() ? classes[backupClass] : null;
         const rows = describePolicy(policy, targets(), fmtTime);
         const list = rows.length
           ? el("dl", { className: "backup-policy-list" }, rows.map(([term, value]) => [el("dt", { text: term }), el("dd", { text: value })]))
-          : el("p", { className: "subtle", text: policy ? "No settings." : "Not set up." });
+          : el("p", { className: "subtle", text: policy ? "No settings." : "Scheduler settings unavailable." });
         const runKey = `run:${backupClass}`;
         const running = isPending(runKey) || state.data?.running?.backup_class === backupClass;
         return el("section", { className: "preview-card backup-policy-card", "aria-labelledby": `backup-policy-${backupClass}` },
@@ -322,7 +323,7 @@
     function renderTargets() {
       if (!els.targets) return;
       const list = targets();
-      if (!state.data) {
+      if (!available()) {
         els.targets.replaceChildren();
         return;
       }
@@ -615,9 +616,24 @@
         locked ? null : button("Remove this target", { action: "policy-remove-target", id: String(index), cls: "ghost small" }));
     }
 
+    function schedulerSummary() {
+      const full = state.data?.classes?.full;
+      if (!available() || state.loadError || typeof full?.enabled !== "boolean") {
+        return "Scheduler settings unavailable. Reload the backup list to check them.";
+      }
+      const schedule = full.enabled ? `on (${scrubText(full.schedule) || "schedule unknown"})` : "off";
+      const names = targets()
+        .filter((target) => target.enabled !== false)
+        .map((target) => scrubText(target.label || target.id));
+      const configured = state.data.passphraseConfigured;
+      const passphrase = configured === true ? "configured" : configured === false ? "not configured" : "unknown";
+      return `Last scheduler report: Full backups ${schedule}. Active targets: ${names.join(", ") || "none"}. Archive passphrase file: ${passphrase}.`;
+    }
+
     function renderEditor(view) {
       const body = [
-        el("p", { className: "subtle", text: "Changes are checked, then written to config.yaml. The backup scheduler reads them when it starts." }),
+        el("p", { className: "action-note", text: schedulerSummary() }),
+        el("p", { className: "subtle", text: "These fields show Admin's config.yaml and environment. The scheduler may have different overrides. Saving changes config.yaml, not those overrides." }),
         view.problems?.length ? el("ul", { className: "backup-edit-problems" }, view.problems.map((problem) => el("li", { text: scrubText(problem) }))) : null,
         classFieldset(view, "config"),
         classFieldset(view, "full"),
@@ -667,7 +683,7 @@
     }
 
     async function openPolicyEditor(trigger) {
-      openDialog("Backup settings", [el("p", { className: "subtle", text: "Loading..." })], [cancelButton("Close")], trigger);
+      openDialog("Backup settings in Admin", [el("p", { className: "subtle", text: "Loading..." })], [cancelButton("Close")], trigger);
       const scope = dialogScope();
       try {
         adoptPolicyView(scope, await deps.fetchJson(POLICY_URL));
@@ -744,7 +760,7 @@
             body: JSON.stringify(payload),
           });
           adoptPolicyView(scope, saved);
-          scope.result(`Saved. Restart the backup scheduler to use the new settings: ${saved.restart_command || "restart enclosure-backup-scheduler"}`);
+          scope.result("Saved. Restart the backup scheduler through your deployment, then reload the list to check its settings.");
           setBanner("Backup settings saved. Restart the backup scheduler to apply them.", "success");
         } catch (error) {
           scope.result(error?.status === 409
