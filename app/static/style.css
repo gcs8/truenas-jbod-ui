@@ -6251,12 +6251,45 @@ button.fabric-trace-crumb:hover {
   margin-top: 1px;
 }
 
-.slot-tile:is(.heatmap-active, .heatmap-missing) .storage-view-runtime-card--nvme .storage-view-runtime-card-summary {
+.slot-tile:is(.heatmap-active, .heatmap-missing) :is(.storage-view-runtime-card--boot-media, .storage-view-runtime-card--satadom) {
+  z-index: auto;
+}
+
+.slot-tile:is(.heatmap-active, .heatmap-missing) .storage-view-runtime-card-overlay {
+  z-index: 5;
+}
+
+.slot-tile:is(.heatmap-active, .heatmap-missing) .storage-view-runtime-card :is(
+  .storage-view-runtime-card-slot,
+  .storage-view-runtime-card-size-chip,
+  .storage-view-runtime-card-device,
+  .storage-view-runtime-card-summary,
+  .storage-view-runtime-card-tertiary
+) {
+  position: relative;
   z-index: 6;
   width: fit-content;
+  max-width: 100%;
+  padding: 0 3px;
   border-radius: 3px;
   background: rgb(var(--heatmap-surface-rgb));
   color: rgb(var(--heatmap-text-rgb));
+}
+
+.slot-tile:is(.heatmap-active, .heatmap-missing) .storage-view-runtime-card :is(
+  .storage-view-runtime-card-size-chip,
+  .storage-view-runtime-card-tertiary
+) {
+  border-radius: 999px;
+  border-color: rgba(var(--heatmap-text-rgb), 0.32);
+}
+
+.slot-tile:is(.heatmap-active, .heatmap-missing) .storage-view-runtime-card .storage-view-runtime-card-size-chip {
+  padding: 0 7px;
+}
+
+.slot-tile:is(.heatmap-active, .heatmap-missing) .storage-view-runtime-card .storage-view-runtime-card-tertiary {
+  padding: 4px 8px;
 }
 
 .storage-view-runtime-card-summary {

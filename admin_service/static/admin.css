@@ -1,5 +1,6 @@
 #admin-section-systems:not(:has(#setup-platform option[value="proxmox"]:checked)) .proxmox-only,
-#admin-section-systems:has(#setup-platform option[value="proxmox"]:checked) .proxmox-hide {
+#admin-section-systems:has(#setup-platform option[value="proxmox"]:checked) .proxmox-hide,
+#admin-section-systems:not(:has(#setup-platform option[value="quantastor"]:checked)) .quantastor-only {
   display: none;
 }
 
@@ -688,6 +689,11 @@ h3 {
   resize: vertical;
 }
 
+.field input::placeholder,
+.field textarea::placeholder {
+  text-overflow: ellipsis;
+}
+
 .field input:focus,
 .field select:focus,
 .field textarea:focus {
@@ -840,6 +846,10 @@ h3 {
   border: 1px solid var(--line);
   background: rgba(255, 255, 255, 0.03);
   padding: 14px;
+}
+
+.setup-step > .key-mode-panel {
+  margin-top: 14px;
 }
 
 .sudoers-preview-panel {
@@ -1882,6 +1892,16 @@ h3 {
   .field-span {
     grid-column: auto;
   }
+
+  .field input,
+  .field select,
+  .field textarea {
+    padding: 10px 12px;
+  }
+
+  .field input::placeholder {
+    font-size: 0.86rem;
+  }
 }
 
 /* Backups library (#398) */
@@ -1910,6 +1930,39 @@ h3 {
 .backup-policy-list dd {
   margin: 0;
   overflow-wrap: anywhere;
+}
+
+.backup-table-scroll {
+  overflow-x: auto;
+  max-width: 100%;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background:
+    linear-gradient(90deg, rgba(13, 24, 38, 0.96) 30%, rgba(13, 24, 38, 0)) left center / 28px 100% no-repeat local,
+    linear-gradient(270deg, rgba(13, 24, 38, 0.96) 30%, rgba(13, 24, 38, 0)) right center / 28px 100% no-repeat local,
+    linear-gradient(90deg, rgba(0, 0, 0, 0.45), rgba(0, 0, 0, 0)) left center / 18px 100% no-repeat scroll,
+    linear-gradient(270deg, rgba(0, 0, 0, 0.45), rgba(0, 0, 0, 0)) right center / 18px 100% no-repeat scroll,
+    rgba(10, 18, 28, 0.36);
+  scrollbar-width: thin;
+  scrollbar-color: rgba(120, 159, 196, 0.55) rgba(7, 15, 24, 0.5);
+}
+
+.backup-table-scroll::-webkit-scrollbar {
+  height: 8px;
+}
+
+.backup-table-scroll::-webkit-scrollbar-track {
+  background: rgba(7, 15, 24, 0.5);
+}
+
+.backup-table-scroll::-webkit-scrollbar-thumb {
+  background: rgba(120, 159, 196, 0.55);
+  border-radius: 999px;
+}
+
+.backup-table-scroll .backup-table tr:last-child td,
+.backup-table-scroll .backup-table tr:last-child th {
+  border-bottom: 0;
 }
 
 .backup-table {
@@ -2020,6 +2073,24 @@ h3 {
 
 .backup-dialog h2 {
   margin-top: 0;
+}
+
+.backup-edit-class,
+.backup-edit-target {
+  display: grid;
+  gap: 10px;
+  margin: 12px 0 0;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.backup-edit-class legend,
+.backup-edit-target legend {
+  padding: 0 6px;
+  font-weight: 600;
+  color: var(--text);
 }
 
 .backup-restore-confirmation {
