@@ -2412,7 +2412,7 @@ class MainAppBoundaryTests(unittest.TestCase):
         self.assertIn('setupSshSudoPasswordField.classList.toggle("hidden", !savedSudoSupported)', script_text)
         self.assertIn("VMware ESXi does not use the one-time Linux service-account bootstrap.", script_text)
         self.assertIn("VMware ESXi does not use the Linux sudoers/bootstrap path.", script_text)
-        self.assertIn("Password-only mode does not provide a service key for bootstrap.", script_text)
+        self.assertIn("Password only (no key) does not provide a service key for bootstrap.", script_text)
         self.assertIn("midclt user.update", script_text)
         self.assertIn("platformSupportsEsxiHostPrep", script_text)
         self.assertIn("/api/admin/esxi-host-prep/upload", script_text)
@@ -5387,7 +5387,7 @@ class AdminSudoPreviewRouteTests(unittest.TestCase):
         route = next(route for route in admin_app.routes if route.path == "/api/admin/system-setup/bootstrap")
         remote_commands: list[str] = []
 
-        from tests.test_account_bootstrap import FakeProbe
+        from tests.account_bootstrap_fixture import FakeProbe, SYNTHETIC_PUBLIC_KEY
 
         class RecordingProbe(FakeProbe):
             def run_command_sync(self, command: str, *, stdin_data: str | None = None) -> SSHCommandResult:
@@ -5419,7 +5419,7 @@ class AdminSudoPreviewRouteTests(unittest.TestCase):
                             bootstrap_user="root",
                             bootstrap_password="one-time-secret",
                             service_user="jbodmap",
-                            service_public_key="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyOnly saved-test",
+                            service_public_key=SYNTHETIC_PUBLIC_KEY,
                             install_sudo_rules=True,
                             sudo_commands=[],
                             ssh_commands_source_system_id="saved-scale",

@@ -900,6 +900,7 @@ def serialize_systems(settings: Settings) -> list[dict[str, Any]]:
             "ha_nodes": serialize_system_ha_nodes(system),
             "ssh_port": system.ssh.port,
             "ssh_user": system.ssh.user,
+            "ssh_key_id": system.ssh.key_id,
             "ssh_key_path": system.ssh.key_path,
             "ssh_key_path_explicit": "key_path" in system.ssh.model_fields_set,
             "ssh_password": "",

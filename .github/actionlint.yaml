@@ -3,3 +3,5 @@
 self-hosted-runner:
   labels:
     - jbod-native-trial
+    # GitHub-hosted. Remove this label once actionlint knows Ubuntu 26.04.
+    - ubuntu-26.04

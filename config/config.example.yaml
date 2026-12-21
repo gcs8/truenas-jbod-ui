@@ -126,6 +126,9 @@ ssh:
   ha_nodes: []
   port: 22
   user: jbodmap
+  # For a platform key set key_id to its name (for example reader).
+  # It takes precedence over key_path. Leave null for a Compose key.
+  key_id: null
   # Mount your SSH key into ./config/ssh on the Docker host.
   key_path: /run/ssh/id_truenas
   # Optional: use this for password-only appliances when key auth is not available.
