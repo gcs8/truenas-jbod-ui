@@ -5,7 +5,7 @@ Prepared: December 15, 2026
 Release mode: full
 Previous release tag: `v0.24.5`
 
-Checklist: [`docs/RELEASE_CHECKLIST.md`](RELEASE_CHECKLIST.md)
+Checklist: [`docs/RELEASE_CHECKLIST.md`](../RELEASE_CHECKLIST.md)
 
 **Do not tag** without separate owner approval. The private Linux restores, restored browser, performance and export checks and live-read-only platform checks below passed on locally built candidate images. The release UI crawl ran on synthetic fixtures; its cross-family tile review passed with nits tracked in [#1882](https://github.com/gcs8/truenas-jbod-ui/issues/1882). Physical encrypted multipath SMART remains unverified.
 
@@ -57,7 +57,7 @@ On a clean checkout of `f21e32f3` (tree `dc226e58accf9f41c1e25bd931b9525d7e36141
 The review against v0.24.5 covered every changed documentation path listed in the Docs/wiki/public-demo gate row. `README.md` and the synthetic fixture did not change. Wiki drift against the observed external tip `120f4bcac4f3aa3b635a4250411dcffe05e256d7` on `fe554907` found those seven changed pages and the two PNGs among 28 files. Publication is separate.
 
 - `tests/fixtures/public_demo/public_demo.json` SHA-256: `32016864b4a744c6513cad413b67e196b51ca9954c947cd7a531457a9a92ac2b`. Of the 47 declared inputs, `app/__init__.py`, `app/config.py` and `app/models/domain.py` changed since the prior demo. Outside the parity manifest, only version and build identity changed in the HTML.
-- `public-demo/index.html` from `f21e32f3` SHA-256: `25d89a086de0903d220577b942acd8a2759ee12c481b82a84e2549ce2201fb0b`. The [pinned workflow](https://github.com/gcs8/truenas-jbod-ui/actions/runs/49653398044) captured `0a0bccf0d1e57c5bbcefc1dc14c8279249e3fd6a` twice. The PNG pairs were identical. The [pixel review](PUBLIC_SCREENSHOT_REVIEW.md) covers both exact images and the copies in `wiki/images/`. At the head of #1880, `public-demo/index.html` is byte-identical to `0a0bccf0`.
+- `public-demo/index.html` from `f21e32f3` SHA-256: `25d89a086de0903d220577b942acd8a2759ee12c481b82a84e2549ce2201fb0b`. The [pinned workflow](https://github.com/gcs8/truenas-jbod-ui/actions/runs/49653398044) captured `0a0bccf0d1e57c5bbcefc1dc14c8279249e3fd6a` twice. The PNG pairs were identical. The [pixel review](../PUBLIC_SCREENSHOT_REVIEW.md) covers both exact images and the copies in `wiki/images/`. At the head of #1880, `public-demo/index.html` is byte-identical to `0a0bccf0`.
 - On `fe554907`, 63 demo fixture and deterministic tests ran, OK, including rejection of every declared-input mutation. `build_public_demo.py --check`, `check_public_demo_artifact.py public-demo --require-current`, `check_public_screenshots.py` and `validate_release_wrap.py 0.24.6 --public-demo-only` passed. `qa/public-demo.spec.js` passed with the tracked HTML and a separate current-source slot-focus fixture.
 
 ### Known issues and rollout checks
