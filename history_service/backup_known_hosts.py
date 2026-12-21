@@ -17,6 +17,7 @@ def sources(
     configured: Iterable[str | None],
     *,
     limit: int,
+    covered: tuple[Path, ...],
 ) -> tuple[dict[str, Path], list[str]]:
     """Only local settings supply destinations, even when restoring config.yaml."""
     roots = (("data", default.absolute().parent), ("config", config_root.absolute()))
@@ -34,6 +35,10 @@ def sources(
         seen.add(path)
         for label, root in roots:
             if path != root and path.is_relative_to(root) and ".." not in path.parts:
+                # Selected directory groups already own these files. A second
+                # member would overlap the directory during activation.
+                if any(path.is_relative_to(folder) for folder in covered):
+                    break
                 # Keep arbitrary filenames out of archive paths. The root label
                 # distinguishes identical relative names on separate mounts.
                 name = f"{label}/{path.relative_to(root).as_posix()}"

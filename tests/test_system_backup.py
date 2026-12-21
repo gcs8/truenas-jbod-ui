@@ -6976,17 +6976,20 @@ sys.stdout.flush()
         default = self.temp_dir / "data" / "known_hosts"
         custom = default.parent / "pins" / "first"
         other = config.parent / "first"
-        config.parent.mkdir()
+        covered = config.parent / "ssh" / "known_hosts"
+        covered.parent.mkdir(parents=True)
         custom.parent.mkdir(parents=True)
-        paths = (default, custom, other)
+        paths = (default, custom, other, covered)
         for index, path in enumerate(paths):
             path.write_text(str(index))
         systems = [
             {"id": f"node-{i}", "ssh": {"known_hosts_path": str(path)}}
-            for i, path in enumerate((custom, other, custom, self.known_hosts_path))
+            for i, path in enumerate((custom, other, custom, covered, self.known_hosts_path))
         ]
         write_yaml(config, {"systems": systems})
-        options: dict[str, Any] = dict(encrypt=True, passphrase="synthetic", included_paths=[KNOWN_HOSTS_KEY])
+        options: dict[str, Any] = dict(
+            encrypt=True, passphrase="synthetic", included_paths=[KNOWN_HOSTS_KEY, SSH_KEYS_KEY],
+        )
         with (
             patch.dict(os.environ, {"APP_CONFIG_PATH": str(config)}),
             patch.object(self.backup_service, "_run_7z_command", side_effect=self._fake_7z_command),
@@ -7005,7 +7008,7 @@ sys.stdout.flush()
             self.assertFalse(any(path.exists() for path in paths))
             write_yaml(config, {"systems": systems})
             self.backup_service.import_bundle(artifact.content, passphrase="synthetic")
-            self.assertEqual([path.read_text() for path in paths], ["0", "1", "2"])
+            self.assertEqual([path.read_text() for path in paths], ["0", "1", "2", "3"])
             custom.unlink()
             custom.parent.rmdir()
             custom.parent.symlink_to(config.parent, target_is_directory=True)

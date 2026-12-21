@@ -22,7 +22,7 @@ import time  # noqa: F401 - kept on this module; backup_7z uses the same module
 import uuid
 import zipfile
 import zlib
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from contextlib import closing, contextmanager, nullcontext
 from copy import copy
 from dataclasses import dataclass
@@ -488,12 +488,19 @@ class _ImportRestoreDestination:
     expected_kind: Literal["file", "directory"]
 
 
-def _known_hosts_sources(settings: Settings) -> tuple[dict[str, Path], list[str]]:
+def _known_hosts_sources(
+    settings: Settings, selected_groups: Collection[str] = (),
+) -> tuple[dict[str, Path], list[str]]:
     layout = _derive_runtime_layout_paths(settings.config_file)
+    config_root = Path(settings.config_file).parent
     return backup_known_hosts.sources(
-        Path(settings.config_file).parent,
-        Path(layout["known_hosts_path"]),
-        (system.ssh.known_hosts_path for system in (settings, *settings.systems)),
+        config_root,
+        default=Path(layout["known_hosts_path"]),
+        configured=(system.ssh.known_hosts_path for system in (settings, *settings.systems)),
+        covered=tuple(
+            (config_root / folder).absolute()
+            for key, folder in ((SSH_KEYS_KEY, "ssh"), (TLS_TRUST_KEY, "tls")) if key in selected_groups
+        ),
         limit=MAX_ARCHIVE_MEMBER_COUNT,
     )
 
@@ -4508,7 +4515,7 @@ class SystemBackupService:
                 raise ValueError("Backup bundle archive contains too many members.")
 
         if KNOWN_HOSTS_KEY in selected_groups:
-            sources, _ = _known_hosts_sources(app_settings)
+            sources, _ = _known_hosts_sources(app_settings, selected_groups)
             for path in sources.values():
                 try:
                     with os.fdopen(backup_known_hosts.open_source(path), "rb") as source:
@@ -4965,7 +4972,7 @@ class SystemBackupService:
                     source_snapshot=source_snapshot,
                 )
             elif group_key == KNOWN_HOSTS_KEY:
-                group, members = self._collect_known_hosts(app_settings, selected, source_snapshot)
+                group, members = self._collect_known_hosts(app_settings, selected_groups, source_snapshot)
             else:
                 continue
             bundle_groups.append(group)
@@ -5112,7 +5119,7 @@ class SystemBackupService:
                     source_snapshot=source_snapshot,
                 )
             elif group_key == KNOWN_HOSTS_KEY:
-                group, members = self._collect_known_hosts(app_settings, selected, source_snapshot)
+                group, members = self._collect_known_hosts(app_settings, selected_groups, source_snapshot)
             elif group_key == DEBUG_STATE_KEY:
                 content_bytes = (
                     self._build_debug_state_bytes(
@@ -5151,14 +5158,15 @@ class SystemBackupService:
         return bundle_groups, bundle_members
 
     def _collect_known_hosts(
-        self, settings: Settings, selected: bool, source_snapshot: _ExportSourceSnapshot,
+        self, settings: Settings, selected_groups: list[str], source_snapshot: _ExportSourceSnapshot,
     ) -> tuple[BundleGroup, list[BundleMember]]:
+        selected = KNOWN_HOSTS_KEY in selected_groups
         default = Path(_derive_runtime_layout_paths(settings.config_file)["known_hosts_path"])
         group, members = self._collect_file_group(
             KNOWN_HOSTS_KEY, default, selected=selected, source_snapshot=source_snapshot,
         )
         if selected:
-            sources, warnings = _known_hosts_sources(settings)
+            sources, warnings = _known_hosts_sources(settings, selected_groups)
             group.warnings = tuple(warnings)
             for name, path in sources.items():
                 if name == group.archive_root:
