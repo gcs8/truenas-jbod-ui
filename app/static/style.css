@@ -6250,6 +6250,14 @@ button.fabric-trace-crumb:hover {
   margin-top: 1px;
 }
 
+.slot-tile:is(.heatmap-active, .heatmap-missing) .storage-view-runtime-card--nvme .storage-view-runtime-card-summary {
+  z-index: 6;
+  width: fit-content;
+  border-radius: 3px;
+  background: rgb(var(--heatmap-surface-rgb));
+  color: rgb(var(--heatmap-text-rgb));
+}
+
 .storage-view-runtime-card-summary {
   color: var(--muted);
   font-size: 0.8rem;
