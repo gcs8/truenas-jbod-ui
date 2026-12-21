@@ -1659,6 +1659,31 @@ def _parse_sg_ses_common_field(line: str) -> tuple[str, str | None] | None:
     return None
 
 
+def _apply_sg_ses_common_slot_field(slot: SESMapSlot, attribute: str, value: str | None) -> None:
+    if attribute == "transport_protocol":
+        slot.transport_protocol = value
+    elif attribute == "attached_sas_address":
+        if not slot.attached_sas_address or (slot.attached_sas_address == "0" and value not in (None, "0")):
+            slot.attached_sas_address = value
+    elif attribute == "target_port_protocol":
+        slot.target_port_protocol = slot.target_port_protocol or value
+    elif attribute == "phy_identifier":
+        slot.phy_identifier = slot.phy_identifier or value
+
+
+def _apply_sg_ses_sas_device_type(
+    slot: SESMapSlot, raw_value: str, descriptor_presence_evidence: DescriptorPresence
+) -> None:
+    sas_device_type = normalize_text(raw_value)
+    if not sas_device_type:
+        return
+    incoming_present = "no sas device attached" not in sas_device_type.lower()
+    current_absent = bool(slot.sas_device_type and "no sas device attached" in slot.sas_device_type.lower())
+    if not slot.sas_device_type or (current_absent and incoming_present):
+        slot.sas_device_type = sas_device_type
+    descriptor_presence_evidence.append(incoming_present)
+
+
 def parse_sg_ses_aes(output: str, command: str | None = None) -> SESMapEnclosure | SESPageRefusal | None:
     """
     Parse `sg_ses -p aes /dev/sgN` output into an enclosure/slot record.
@@ -1764,18 +1789,7 @@ def parse_sg_ses_aes(output: str, command: str | None = None) -> SESMapEnclosure
             continue
 
         if common_field is not None:
-            attribute, value = common_field
-            if attribute == "transport_protocol":
-                current_slot.transport_protocol = value
-            elif attribute == "attached_sas_address":
-                if not current_slot.attached_sas_address or (
-                    current_slot.attached_sas_address == "0" and value not in (None, "0")
-                ):
-                    current_slot.attached_sas_address = value
-            elif attribute == "target_port_protocol":
-                current_slot.target_port_protocol = current_slot.target_port_protocol or value
-            elif attribute == "phy_identifier":
-                current_slot.phy_identifier = current_slot.phy_identifier or value
+            _apply_sg_ses_common_slot_field(current_slot, *common_field)
             continue
 
         slot_match = re.search(r"device slot number:\s*(?P<slot>\d+)", stripped, re.IGNORECASE)
@@ -1791,16 +1805,7 @@ def parse_sg_ses_aes(output: str, command: str | None = None) -> SESMapEnclosure
             continue
 
         if stripped.startswith("SAS device type:"):
-            sas_device_type = normalize_text(stripped.split(":", 1)[1])
-            if sas_device_type:
-                incoming_present = "no sas device attached" not in sas_device_type.lower()
-                current_type_is_absent = bool(
-                    current_slot.sas_device_type
-                    and "no sas device attached" in current_slot.sas_device_type.lower()
-                )
-                if not current_slot.sas_device_type or (current_type_is_absent and incoming_present):
-                    current_slot.sas_device_type = sas_device_type
-                descriptor_presence_evidence.append(incoming_present)
+            _apply_sg_ses_sas_device_type(current_slot, stripped.split(":", 1)[1], descriptor_presence_evidence)
             continue
 
         if stripped.startswith("SAS address:"):
@@ -2096,7 +2101,7 @@ def parse_sg_ses_join_filter(output: str, command: str | None = None) -> SESMapE
             continue
 
         if common_field is not None:
-            setattr(current_slot, common_field[0], common_field[1])
+            _apply_sg_ses_common_slot_field(current_slot, *common_field)
             continue
 
         slot_number_match = re.search(r"device slot number:\s*(?P<slot>\d+)", stripped, re.IGNORECASE)
@@ -2113,11 +2118,7 @@ def parse_sg_ses_join_filter(output: str, command: str | None = None) -> SESMapE
             continue
 
         if stripped.startswith("SAS device type:"):
-            current_slot.sas_device_type = normalize_text(stripped.split(":", 1)[1])
-            if current_slot.sas_device_type:
-                descriptor_presence_evidence.append(
-                    "no sas device attached" not in current_slot.sas_device_type.lower(),
-                )
+            _apply_sg_ses_sas_device_type(current_slot, stripped.split(":", 1)[1], descriptor_presence_evidence)
             continue
 
         if stripped.startswith("SAS address:"):

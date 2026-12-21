@@ -4913,7 +4913,10 @@ Background scan results log
     def test_aes_and_join_use_common_field_parser_but_keep_assignment_policies(self) -> None:
         for parser in (parsers.parse_sg_ses_aes, parsers.parse_sg_ses_join_filter):
             with self.subTest(parser=parser.__name__):
-                self.assertIn("_parse_sg_ses_common_field(", inspect.getsource(parser))
+                source = inspect.getsource(parser)
+                self.assertIn("_parse_sg_ses_common_field(", source)
+                self.assertIn("_apply_sg_ses_common_slot_field(", source)
+                self.assertIn("_apply_sg_ses_sas_device_type(", source)
 
         aes = parsers.parse_sg_ses_aes(
             """ExampleCo Shelf 0001
@@ -4948,14 +4951,21 @@ phy identifier: 0x1""",
         self.assertIsNotNone(aes)
         self.assertIsNotNone(joined)
         assert aes is not None and joined is not None
-        self.assertEqual(aes.slots[0].transport_protocol, "ATA")
-        self.assertEqual(aes.slots[0].target_port_protocol, "SSP")
-        self.assertEqual(aes.slots[0].attached_sas_address, "5000000000000001")
-        self.assertEqual(aes.slots[0].phy_identifier, "0x0")
-        self.assertEqual(joined.slots[0].transport_protocol, "ATA")
-        self.assertEqual(joined.slots[0].target_port_protocol, "SATA_device")
-        self.assertEqual(joined.slots[0].attached_sas_address, "5000000000000002")
-        self.assertEqual(joined.slots[0].phy_identifier, "0x1")
+        for parsed in (aes, joined):
+            self.assertEqual(parsed.slots[0].transport_protocol, "ATA")
+            self.assertEqual(parsed.slots[0].target_port_protocol, "SSP")
+            self.assertEqual(parsed.slots[0].attached_sas_address, "5000000000000001")
+            self.assertEqual(parsed.slots[0].phy_identifier, "0x0")
+
+    def test_parse_sg_ses_join_filter_keeps_first_good_connection_across_two_phys(self) -> None:
+        active = "SAS device type: end device\ntarget port for: SSP\nattached SAS address: 0x5000000000000001\nSAS address: 0x5000000000000011\n"
+        unused = "SAS device type: no SAS device attached\nattached SAS address: 0x0\nSAS address: 0x0\n"
+        for first, second, expected_phy in ((active + "phy identifier: 0x0", unused + "phy identifier: 0x1", "0x0"), (unused + "phy identifier: 0x0", active + "phy identifier: 0x1", "0x0")):
+            with self.subTest(expected_first_active=(first.startswith("SAS device type: end"))):
+                parsed = parsers.parse_sg_ses_join_filter(f"ExampleCo Shelf 0001\nSlot00 [0,0] Element type: Array device slot\nnumber of phys: 2, device slot number: 0\n{first}\n{second}", "sg_ses join /dev/sg7")
+                assert parsed is not None
+                slot = parsed.slots[0]
+                self.assertEqual((slot.sas_device_type, slot.attached_sas_address, slot.target_port_protocol, slot.phy_identifier, slot.sas_address, slot.present), ("end device", "5000000000000001", "SSP", expected_phy, "5000000000000011", True))
 
     def test_simple_ssh_command_tables_cover_all_pure_prefix_rows(self) -> None:
         self.assertEqual(
