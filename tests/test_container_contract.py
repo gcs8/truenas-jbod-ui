@@ -498,7 +498,7 @@ class ContainerResourceContractTests(unittest.TestCase):
         restore_steps = " ".join(restore.split())
         ordered_markers = (
             "Supply the original passphrase",
-            "Select `Import Backup`",
+            "Select `Restore from backup`",
             "inspects the exact bytes",
             "Confirm that inspection",
             "short-lived, single-use receipt",
