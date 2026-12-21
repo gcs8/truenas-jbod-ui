@@ -14,6 +14,8 @@ import errno
 import json
 import re
 
+from history_service.backup_capacity import DiskBudgetExceeded
+
 MAX_DIAGNOSTIC_SUMMARY_CHARS = 160
 
 UNEXPECTED_COLLECTION_SUMMARY = "Unexpected collector error; see the service logs."
@@ -231,6 +233,8 @@ def classify_retention_failure(exc: BaseException) -> tuple[str, str]:
 def classify_backup_failure(exc: BaseException) -> tuple[str, str]:
     """Return the fixed (kind, sentence) pair for a backup snapshot failure."""
 
+    if isinstance(exc, DiskBudgetExceeded):
+        return "disk_budget", str(exc)[:MAX_DIAGNOSTIC_SUMMARY_CHARS]
     return _classify_storage_failure(
         exc,
         BACKUP_FAILURE_SENTENCES,

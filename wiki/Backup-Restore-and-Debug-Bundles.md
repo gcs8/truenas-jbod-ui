@@ -385,6 +385,30 @@ backups:
 | `BACKUP_TARGETS_JSON` | the whole `targets` list, as a JSON array |
 | `BACKUP_ARCHIVE_PASSPHRASE_FILE` | passphrase file (falls back to `SCHEDULED_BACKUP_PASSPHRASE_FILE`) |
 
+`BACKUP_DISK_LIMIT_PERCENT` is an environment setting, not a `backups:` key.
+It defaults to `85` (whole percentages from `1` to `99`). Admin > Backups
+shows measured local file sizes and volume use separately from catalog
+sizes. `/healthz` reports the scheduler's last sample as `backup_disk_budget`.
+An enabled scheduler refreshes it on jobs and about every five minutes when
+idle. A missing sample does not mean the disk is empty.
+
+Before a scheduled backup, the runner estimates space for staging, verification
+and the destination on each filesystem. Under pressure the scheduler may go
+below the configured local counts. It starts with the oldest eligible archive
+in the class with the most candidates and checks actual space after each
+removal. It rechecks the newest keeper's size and SHA-256, never removes a
+preserved copy and skips the write if it still cannot fit. History snapshots,
+one-shot jobs and mounted copy targets check their own volume but cannot
+prune the scheduler's catalog. Standalone snapshots have no catalog checksum,
+so disk pressure alone never authorizes deleting them. Normal rotation and
+verified FULL replacement still apply. History collection and its existing
+retention safeguards continue after a skipped snapshot.
+
+This is an admission check, not a filesystem quota. Concurrent writes, archive
+overhead and changes to the source can affect the peak. Move backups or free
+space if the skip warning persists. Manual exports, mandatory restore rollback
+copies and external update backups are outside this automatic policy.
+
 A scheduled FULL includes the history database and keeps `14` local copies by
 default (one daily copy for two weeks). Local FULLs that still match their
 catalogued size and SHA-256 when the scheduler re-reads them gradually replace

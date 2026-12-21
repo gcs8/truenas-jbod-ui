@@ -291,6 +291,7 @@ class ScheduledBackupRunnerTests(unittest.TestCase):
         self.artifact_path = self.workspace / "source.tar.zst.enc"
         self.artifact_path.write_bytes(b"authenticated-encrypted-archive")
         self.backup_service = MagicMock()
+        self.backup_service.scheduled_source_bytes.return_value = 0
         self.backup_service.export_scheduled_bundle_to_file.return_value = FileBackupArtifact(
             filename="source.tar.zst.enc",
             path=self.artifact_path,

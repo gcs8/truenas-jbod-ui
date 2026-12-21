@@ -2502,11 +2502,12 @@ class SystemBackupService:
         return captured
 
     def validate_scheduled_backup_scope(self, included_paths: list[str]) -> None:
-        selected_groups = self._resolve_selected_groups(
-            included_paths,
-            bundle_type="backup",
-        )
+        selected_groups = self._resolve_selected_groups(included_paths, bundle_type="backup")
         self._validate_encrypted_scope(selected_groups, encrypt=True)
+
+    def scheduled_source_bytes(self, groups: tuple[str, ...]) -> int:
+        history = self._history_source_bytes() if HISTORY_DB_KEY in groups else 0
+        return history + self._non_history_source_bytes(self._load_app_settings(), groups)
 
     def export_bundle(
         self,
@@ -2746,10 +2747,7 @@ class SystemBackupService:
             raise ValueError(EXPORT_PASSPHRASE_REQUIRED_MESSAGE)
         if archive_format not in FULL_ARCHIVE_FORMATS:
             raise ValueError("The backup archive format must be 7z or tar.zst.")
-        selected_groups = self._resolve_selected_groups(
-            included_paths,
-            bundle_type="backup",
-        )
+        selected_groups = self._resolve_selected_groups(included_paths, bundle_type="backup")
         uses_file_backed_history = HISTORY_DB_KEY in selected_groups
         stream_encrypted = uses_file_backed_history and archive_format == "tar.zst"
         artifact = self._export_bundle_to_file(

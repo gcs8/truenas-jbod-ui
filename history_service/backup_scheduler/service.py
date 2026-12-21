@@ -36,6 +36,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -70,6 +71,7 @@ from history_service.backup_archive.lifecycle import (
     LifecycleManager,
     LocalBackupDirectory,
     PayloadDigest,
+    PlanItem,
     RetentionRule,
     local_payload_digest,
     local_target_resolver,
@@ -89,6 +91,7 @@ from history_service.backup_archive.transport import (
     open_target,
     transport_encrypted,
 )
+from history_service.backup_capacity import DiskBudgetExceeded, disk_limit_percent
 from history_service.rename_noreplace import rename_noreplace_in as _rename_noreplace_in
 from history_service.scheduled_backup import ScheduledBackupRunner
 
@@ -271,6 +274,7 @@ class BackupScheduler:
             self.catalog.close()
             raise
         self._load_status()
+        self._next_budget_sample = 0.0
         self.journal: ChangeJournal | None = None
         self.coalescer: ConfigBackupCoalescer | None = None
         self._coalescer_error: str | None = None
@@ -650,6 +654,7 @@ class BackupScheduler:
             else:
                 self._status.pop("verified_full", None)
         try:
+            payload["disk_budget"] = self.disk_budget()
             write_shared_status(path, payload, app_gid=self.app_gid)
         except Exception as exc:  # noqa: BLE001 - status is advisory; never fail a backup on it
             logger.warning("Backup archive status could not be written (%s).", type(exc).__name__)
@@ -685,6 +690,15 @@ class BackupScheduler:
 
     def tick(self) -> None:
         """One scheduler step: config coalescer, then a due full backup."""
+
+        if self.policy.any_enabled and self._monotonic() >= self._next_budget_sample:
+            # Don't race a job's publication of a newer verified FULL receipt.
+            if self._job_lock.acquire(blocking=False):
+                try:
+                    self._next_budget_sample = self._monotonic() + 300
+                    self._write_status()
+                finally:
+                    self._job_lock.release()
 
         if self.coalescer is not None:
             try:
@@ -861,6 +875,7 @@ class BackupScheduler:
             clock=self._clock,
             apply_retention=False,
             before_publish=before_publish,
+            prune=self._prune_for_budget,
             archive_format=self.policy.full.archive_format if backup_class == "full" else "7z",
         )
 
@@ -909,7 +924,8 @@ class BackupScheduler:
                         "included_groups": list(self.groups[backup_class]),
                     }
         except Exception as exc:
-            self._record_class(backup_class, RunRecord(at=_iso(started) or "", ok=False, detail=describe_error(exc)))
+            detail = str(exc) if isinstance(exc, DiskBudgetExceeded) else describe_error(exc)
+            self._record_class(backup_class, RunRecord(at=_iso(started) or "", ok=False, detail=detail))
             raise
         ship_failures = self._ship(record)
         detail = None if not ship_failures else f"{len(ship_failures)} remote copy failure(s)"
@@ -1420,6 +1436,38 @@ class BackupScheduler:
 
             yield local_target_resolver(self.paths.local_dir, remote)
 
+    def _prune_for_budget(self, device: int, fits: Callable[[], bool]) -> None:
+        """Only the scheduler owns local deletion claims. Never groom remote copies for space."""
+        rules = [RetentionRule(kind, LOCAL_LOCATION, keep_count=1) for kind in BACKUP_CLASSES]
+        manager = LifecycleManager(self.catalog, rules)
+        plan = manager.plan(self._clock())
+        queues: dict[str, deque[PlanItem]] = {}
+        with self._state_lock:
+            history_keeper = (self._status.get("verified_full") or {}).get("artifact_id")
+        for item in plan.retention_items:
+            if item.record.artifact_id == history_keeper:
+                continue
+            try:
+                metadata = self._local_path(item.record).lstat()
+            except FileNotFoundError:
+                continue
+            if metadata.st_dev == device and stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1:
+                queues.setdefault(item.record.backup_class, deque()).append(item)
+        # Each queue is oldest first. Re-rank after every removal, with age
+        # breaking ties. A missing or corrupt keeper shrinks this plan in apply.
+        ordered = []
+        while queues:
+            kind = min(queues, key=lambda k: (-len(queues[k]), queues[k][0].record.created_at))
+            ordered.append(queues[kind].popleft())
+            if not queues[kind]:
+                del queues[kind]
+        if ordered:
+            result = manager.apply(
+                GroomingPlan(plan.generated_at, tuple(ordered)), local_target_resolver(self.paths.local_dir),
+                actor="disk-budget", now=self._clock, stop_when=fits,
+            )
+            self._record_grooming_result(result)
+
     def _groom_locked(self, local_digests: _LocalReads | None = None) -> Any:
         manager = self._manager(local_digests)
         plan = manager.plan(self._clock())
@@ -1612,6 +1660,59 @@ class BackupScheduler:
         payload["last_verify"] = _detail_last_verify(record, meta)
         return payload
 
+    def disk_budget(self) -> dict[str, Any]:
+        """Measured local bytes, distinct from the library's catalogued sizes."""
+        folders = {kind: self.paths.local_dir / kind for kind in BACKUP_CLASSES}
+        folders["workspace"] = Path(tempfile.gettempdir())
+        store = getattr(self.backup_service, "store", None)
+        if store is not None:
+            folders["history"] = store.file_path.parent
+            if store.segment_catalog_path is not None:
+                folders["segments"] = store.segment_catalog_path.parent
+        snapshots = dict(zip(("snapshots", "weekly", "monthly"), self._history_snapshot_specs()))
+        folders.update({key: path for key, (path, _) in snapshots.items()})
+        volumes: dict[int, dict[str, Any]] = {}
+        sizes = dict.fromkeys((*BACKUP_CLASSES, *snapshots), 0)
+        try:
+            limit = disk_limit_percent()
+            for role, folder in folders.items():
+                # An unused class may not yet have its own directory.
+                while True:
+                    try:
+                        device = folder.stat().st_dev
+                        break
+                    except FileNotFoundError:
+                        if folder == folder.parent:
+                            raise
+                        folder = folder.parent
+                if device not in volumes:
+                    usage = shutil.disk_usage(folder)
+                    volumes[device] = {
+                        "roles": [], "used_bytes": usage.used, "total_bytes": usage.total, "free_bytes": usage.free,
+                    }
+                volumes[device]["roles"].append(role)
+            for record in self.catalog.list(location=LOCAL_LOCATION):
+                try:
+                    metadata = self._local_path(record).lstat()
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISREG(metadata.st_mode):
+                    sizes[record.backup_class] += metadata.st_size
+            for kind, (root, pattern) in snapshots.items():
+                descriptor = self._open_snapshot_directory(root)
+                if descriptor is None:
+                    continue
+                try:
+                    with os.scandir(descriptor) as entries:
+                        for entry in entries:
+                            if pattern.fullmatch(entry.name) and entry.is_file(follow_symlinks=False):
+                                sizes[kind] += entry.stat(follow_symlinks=False).st_size
+                finally:
+                    os.close(descriptor)
+        except (OSError, ValueError, sqlite3.Error):
+            return {"available": False}
+        return {"available": True, "threshold_percent": limit, "volumes": list(volumes.values()), "class_bytes": sizes}
+
     def library(self) -> dict[str, Any]:
         # Prevent intent clearing between the catalog read and metadata copy.
         # Lock order is state -> catalog; catalog methods never acquire state.
@@ -1694,6 +1795,7 @@ class BackupScheduler:
                 for record in reversed(records)
             ],
             "storage": storage,
+            "disk_budget": self.disk_budget(),
             "grooming": grooming,
         }
 

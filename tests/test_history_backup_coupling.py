@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
 import sqlite3
 import tempfile
 import unittest
@@ -164,7 +165,7 @@ class SchedulerReplacementTests(unittest.TestCase):
         )
         self.archive_status_path.chmod(0o640)
 
-    def _collector(self, store: MagicMock) -> HistoryCollector:
+    def _collector(self, store: MagicMock | HistoryStore) -> HistoryCollector:
         settings = HistorySettings(
             sqlite_path=str(self.root / "history.sqlite3"),
             backup_dir=str(self.root / "history-backups"),
@@ -177,6 +178,27 @@ class SchedulerReplacementTests(unittest.TestCase):
         collector.last_slow_metrics_at = collector.started_at
         collector._enumerate_scopes = AsyncMock(return_value=[])  # type: ignore[method-assign]
         return collector
+
+    def test_disk_budget_skips_snapshot_not_history_writes_or_due_retention(self):
+        self.archive_status_path.unlink()
+        store = HistoryStore(str(self.root / "history.sqlite3"))
+        collector = self._collector(store)
+        collector.settings.retention_backup_skip_max_seconds = 0
+        volume = shutil.disk_usage(self.root)._replace(total=100_000_000, used=86_000_000, free=14_000_000)
+        with patch("history_service.collector.utcnow", return_value=NOW), patch.object(
+            shutil, "disk_usage", return_value=volume
+        ):
+            asyncio.run(collector.run_once(force_slow=True))
+            from history_service.domain import MetricSample
+            store.insert_metric_samples([MetricSample(
+                NOW.isoformat(), "demo", None, "", None, None, 1, "1", "temperature_c",
+                32, None, None, None, None, None,
+            )])
+            self.assertEqual(len(store.list_metric_samples("demo", None, 1)), 1)
+        self.assertEqual(collector.last_backup_error_kind, "disk_budget")
+        self.assertTrue(collector.last_retention_ran_without_backup)
+        self.assertEqual(collector.last_success_at, NOW.isoformat())
+        self.assertFalse(list((self.root / "history-backups").glob("*.sqlite3")))
 
     def test_verified_scheduler_full_suppresses_the_duplicate_sidecar_copy(self) -> None:
         store = _store()

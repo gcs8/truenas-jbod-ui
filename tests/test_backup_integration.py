@@ -541,7 +541,8 @@ class SchedulerPreservationTests(SchedulerTestBase):
 
         self._paths.passphrase_file.write_text("synthetic-test-passphrase\n")
         self._paths.passphrase_file.chmod(0o600)
-        producer = Mock()
+        producer = Mock(store=None)
+        producer.scheduled_source_bytes.return_value = len(b"synthetic archive payload")
 
         def export(**kwargs):
             workspace = Path(tempfile.mkdtemp(dir=self.root))

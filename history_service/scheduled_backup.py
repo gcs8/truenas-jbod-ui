@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import stat
+import tempfile
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -17,7 +18,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field, model_validator
 
-from history_service.backup_capacity import require_space
+from history_service.backup_capacity import Prune, require_budget, require_space
 
 _ARCHIVE_PREFIX = "jbod-scheduled-backup-"
 _ARCHIVE_SUFFIX = ".tar.zst.enc"
@@ -263,6 +264,7 @@ class ScheduledBackupRunner:
         apply_retention: bool = True,
         archive_format: str = DEFAULT_FULL_ARCHIVE_FORMAT,
         before_publish: Callable[[Path, Path], None] | None = None,
+        prune: Prune | None = None,
     ) -> None:
         self.backup_service = backup_service
         self.destination_dir = Path(destination_dir)
@@ -278,6 +280,7 @@ class ScheduledBackupRunner:
         self.archive_format = archive_format
         self.last_manifest: dict[str, Any] | None = None
         self.before_publish = before_publish
+        self.prune = prune
 
     def _now(self) -> datetime:
         value = self._clock()
@@ -552,7 +555,9 @@ class ScheduledBackupRunner:
         *,
         passphrase: str,
     ) -> tuple[int, str, list[str]]:
-        require_space(target.parent, source.stat().st_size, "Scheduled backup")
+        size = source.stat().st_size
+        require_space(target.parent, size, "Scheduled backup")
+        require_budget((target.parent, size), prune=self.prune)
         temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
         descriptor: int | None = None
         identity_mismatch = False
@@ -674,6 +679,13 @@ class ScheduledBackupRunner:
                 if scope_changed:
                     self._write_status(status)
                 passphrase = self._read_passphrase()
+                # Allow for the archive, decrypted staging and extraction during
+                # verification, plus the destination copy. Recheck its exact size
+                # before copying: source sizes do not include archive metadata.
+                size = self.backup_service.scheduled_source_bytes(self.included_groups)
+                require_budget(
+                    (Path(tempfile.gettempdir()), 3 * size), (self.destination_dir, size), prune=self.prune
+                )
                 artifact = self.backup_service.export_scheduled_bundle_to_file(
                     passphrase=passphrase,
                     included_paths=list(self.included_groups),

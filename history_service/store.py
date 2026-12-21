@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
 from app.services.storage_writability import host_repair_path  # noqa: F401 - store_schema reads it here
+from history_service.backup_capacity import require_budget
 from history_service.domain import MetricSample, SlotEvent, SlotStateRecord, history_utc_instant
 from history_service.hot_summary_counts import (
     SUMMARY_TABLE_KEYS,
@@ -2691,6 +2692,8 @@ class HistoryStore:
         backup_root = Path(backup_dir)
         self._ensure_backup_directory(backup_root)
         self._normalize_shared_path_permissions(backup_root, is_dir=True)
+        if snapshot_label is not None:  # Collector copy, not export staging or mandatory rollback.
+            require_budget((backup_root, self.database_size_bytes()))
         backup_name = f"{self.file_path.stem}-{self._backup_stamp(snapshot_label)}.sqlite3"
         final_path = backup_root / backup_name
         temp_fd, temp_path = self._create_private_replacement_file(
@@ -3176,15 +3179,10 @@ class HistoryStore:
         return datetime.now(timezone.utc)
 
     def _prune_backup_snapshots(self, backup_root: Path, retention_count: int) -> None:
-        if retention_count < 1:
-            return
-        snapshots = sorted(
-            backup_root.glob(f"{self.file_path.stem}-*.sqlite3"),
-            key=lambda candidate: candidate.name,
-            reverse=True,
-        )
-        for stale_path in snapshots[retention_count:]:
-            stale_path.unlink(missing_ok=True)
+        if retention_count > 0:
+            snapshots = sorted(backup_root.glob(f"{self.file_path.stem}-*.sqlite3"), reverse=True)
+            for stale_path in snapshots[retention_count:]:
+                stale_path.unlink(missing_ok=True)
 
     def _promote_long_term_backups(
         self,
@@ -3225,6 +3223,7 @@ class HistoryStore:
     def _refresh_backup_copy(self, source_backup_path: Path, target_path: Path) -> None:
         self._ensure_backup_directory(target_path.parent)
         self._normalize_shared_path_permissions(target_path.parent, is_dir=True)
+        require_budget((target_path.parent, source_backup_path.stat().st_size))
         temp_fd, temp_path = self._create_private_replacement_file(
             target_path.parent,
             prefix=f".{target_path.name}.",
