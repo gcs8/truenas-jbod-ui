@@ -123,5 +123,109 @@ class DuplicateBmcBayTests(unittest.TestCase):
                 self.assert_ambiguous_bay(bays[0], warnings)
 
 
+class StableBmcBayNumberingTests(unittest.TestCase):
+    """BMC-only hosts keep bay positions stable when disks disappear (#1959)."""
+
+    @staticmethod
+    def _make_service(temp_dir: str, profile: EnclosureProfileConfig) -> InventoryService:
+        system = SystemConfig(id="bmc-stable", truenas=TrueNASConfig(platform="ipmi"), default_profile_id=profile.id)
+        settings = Settings(systems=[system], profiles=[profile])
+        store = MappingStore(str(Path(temp_dir) / "slot_mappings.json"))
+        return InventoryService(
+            settings, system, MagicMock(), MagicMock(), MagicMock(), store,
+            ProfileRegistry(settings), SlotDetailStore(str(Path(temp_dir) / "slot_detail_cache.json")),
+        )
+
+    @staticmethod
+    def _drives(numbers: list[int]) -> BMCInventory:
+        return BMCInventory(drives=[
+            BMCDriveRecord(controller_id=0, physical_index=n, slot_number=n, enclosure_id="252",
+                           serial=f"SER-{n}", health="ONLINE")
+            for n in numbers
+        ])
+
+    def test_direct_fit_bmc_numbers_never_shift_when_one_or_two_disks_disappear(self):
+        profile = EnclosureProfileConfig(id="bmc-12", label="Generic 12", rows=3, columns=4,
+                                         slot_layout=[list(range(0, 4)), list(range(4, 8)), list(range(8, 12))])
+        with tempfile.TemporaryDirectory() as temp_dir:
+            service = self._make_service(temp_dir, profile)
+            w_before, w_one, w_two = [], [], []
+            before = {s.slot: s for s in service._correlate_bmc_host(w_before, None, self._drives([0, 1, 2, 3]))[0]}
+            one = {s.slot: s for s in service._correlate_bmc_host(w_one, None, self._drives([0, 2, 3]))[0]}
+            two = {s.slot: s for s in service._correlate_bmc_host(w_two, None, self._drives([0, 3]))[0]}
+            self.assertEqual([before[i].serial for i in range(4)], ["SER-0", "SER-1", "SER-2", "SER-3"])
+            self.assertEqual([one[i].serial for i in range(4)], ["SER-0", None, "SER-2", "SER-3"])
+            self.assertEqual(one[1].state, SlotState.empty)
+            self.assertEqual([two[i].serial for i in range(4)], ["SER-0", None, None, "SER-3"])
+            self.assertTrue(any("directly" in w for w in w_one))
+
+    def test_non_fitting_bmc_numbers_keep_first_order_across_restarts_until_reset(self):
+        profile = EnclosureProfileConfig(id="bmc-4", label="Generic 4", rows=1, columns=4, slot_layout=[[0, 1, 2, 3]])
+        with tempfile.TemporaryDirectory() as temp_dir:
+            first = self._make_service(temp_dir, profile)
+            w1: list[str] = []
+            # 1-based [1,2,3,4] does not fit [0,1,2,3]; removing 4 leaves [1,2,3] which would fit!
+            before = {s.slot: s for s in first._correlate_bmc_host(w1, None, self._drives([1, 2, 3, 4]))[0]}
+            self.assertEqual([before[i].serial for i in range(4)], ["SER-1", "SER-2", "SER-3", "SER-4"])
+            self.assertTrue(any("do not fit this layout" in w for w in w1))
+
+            # New service instance reads the persisted numbering and does not re-shift [1,2,3] to bays 1..3.
+            restarted = self._make_service(temp_dir, profile)
+            w2: list[str] = []
+            after = {s.slot: s for s in restarted._correlate_bmc_host(w2, None, self._drives([1, 2, 3]))[0]}
+            self.assertEqual([after[i].serial for i in range(4)], ["SER-1", "SER-2", "SER-3", None])
+            self.assertTrue(any("do not fit this layout" in w for w in w2))
+
+            # Reset clears the saved order so a fresh direct-fit subset uses BMC numbers directly.
+            self.assertTrue(restarted.reset_bmc_bay_numbering())
+            w3: list[str] = []
+            reset_slots = {s.slot: s for s in restarted._correlate_bmc_host(w3, None, self._drives([1, 2, 3]))[0]}
+            self.assertEqual([reset_slots[i].serial for i in range(4)], [None, "SER-1", "SER-2", "SER-3"])
+            self.assertTrue(any("directly" in w for w in w3))
+
+    def test_history_records_removal_only_on_pulled_bmc_bay(self):
+        import asyncio
+        from datetime import datetime, timezone
+        from unittest.mock import AsyncMock, patch
+        from history_service.collector import HistoryCollector, ScopeSnapshot
+        from history_service.config import HistorySettings
+        from history_service.store import HistoryStore
+
+        profile = EnclosureProfileConfig(id="bmc-4h", label="Generic 4", rows=1, columns=4, slot_layout=[[0, 1, 2, 3]])
+        with tempfile.TemporaryDirectory() as temp_dir:
+            service = self._make_service(temp_dir, profile)
+            before = service._correlate_bmc_host([], None, self._drives([0, 1, 2, 3]))[0]
+            after = service._correlate_bmc_host([], None, self._drives([0, 2, 3]))[0]
+            store = HistoryStore(str(Path(temp_dir) / "history.db"))
+            store.create_backup = MagicMock(return_value=None)  # type: ignore[method-assign]
+            collector = HistoryCollector(
+                HistorySettings(
+                    sqlite_path=str(Path(temp_dir) / "history.db"),
+                    backup_dir=str(Path(temp_dir) / "backups"),
+                    poll_interval_seconds=300,
+                    failure_backoff_max_seconds=900,
+                    startup_grace_seconds=0,
+                ),
+                store,
+            )
+            for minute, slots in ((0, before), (5, after)):
+                scope = ScopeSnapshot(
+                    system_id="bmc-stable", system_label="BMC", enclosure_id=profile.id, enclosure_label=profile.label,
+                    snapshot={
+                        "selected_system_id": "bmc-stable", "selected_system_platform": "ipmi",
+                        "selected_enclosure_id": profile.id, "selected_enclosure_label": profile.label,
+                        "sources": {"bmc": {"enabled": True, "ok": True}},
+                        "slots": [s.model_dump(mode="json") for s in slots],
+                    },
+                )
+                collector._enumerate_scopes = AsyncMock(return_value=[scope])  # type: ignore[method-assign]
+                collector._fetch_smart_summaries = AsyncMock(return_value={})  # type: ignore[method-assign]
+                with patch("history_service.collector.utcnow", return_value=datetime(2026, 12, 21, 12, minute, tzinfo=timezone.utc)):
+                    asyncio.run(collector.run_once(force_fast=True, force_slow=True, include_due_intervals=False))
+            for slot_index in (0, 2, 3):
+                self.assertEqual(store.list_slot_events("bmc-stable", profile.id, slot_index), [])
+            self.assertTrue(store.list_slot_events("bmc-stable", profile.id, 1))
+
+
 if __name__ == "__main__":
     unittest.main()

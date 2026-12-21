@@ -157,6 +157,7 @@ from app.services.sas_fabric import (
     populate_core_observed_paths,
     storage_node_legacy_alias_ids,
 )
+from app.services.bmc_bay_order import BmcBayNumberingStore, resolve_bmc_bay_numbering
 from app.services.disk_placement import index_disks_by_sas
 from app.services.core_expander_counters import (
     CAPABILITY_DENIED,  # noqa: F401
@@ -1890,6 +1891,7 @@ class InventoryService(
         self.ssh_probe = ssh_probe
         self.bmc_service = bmc_service
         self.mapping_store = mapping_store
+        self._bmc_bay_numbering_store = BmcBayNumberingStore.from_mapping_store(mapping_store)
         self.sas_fabric_alias_store = sas_fabric_alias_store
         self.profile_registry = profile_registry
         self.slot_detail_store = slot_detail_store
@@ -5055,6 +5057,12 @@ class InventoryService(
         if field_name == "pool":
             return normalize_text(candidate.get("pool_name")) == token
         return False
+
+    def reset_bmc_bay_numbering(self, enclosure_id: str | None = None) -> bool:
+        removed = self._bmc_bay_numbering_store.reset(self.system.id, enclosure_id)
+        if removed:
+            self.invalidate_snapshot_cache(reason="reset_bmc_bay_numbering")
+        return removed
 
     def invalidate_snapshot_cache(
         self,
@@ -9726,23 +9734,24 @@ class InventoryService(
 
         bmc_slot_hints = self._profile_bmc_slot_numbers(selected_profile)
         discovered_slot_numbers = sorted({*disks_by_slot, *ambiguous_bmc_slots})
-        if not bmc_slot_hints and discovered_slot_numbers:
-            warnings.append(
-                "Bays are numbered in the order the BMC reported them; verify against the chassis."
-            )
-
+        actual_slots = frame.actual_slot_ids()
+        numbering_store = getattr(self, "_bmc_bay_numbering_store", None) or BmcBayNumberingStore(None)
+        slot_to_bmc, numbering_warnings = resolve_bmc_bay_numbering(
+            system_id=self.system.id, enclosure_id=selected_option.id, actual_slots=actual_slots,
+            bmc_slot_hints=bmc_slot_hints, discovered_slot_numbers=discovered_slot_numbers,
+            manual_only=_profile_is_manual_only(selected_profile), store=numbering_store,
+        )
+        warnings.extend(numbering_warnings)
         empty_ssh = ParsedSSHData()
         loaded_mappings = frame.loaded_mappings
         slot_views: list[SlotView] = []
-        for ordinal, slot in enumerate(frame.actual_slot_ids()):
+        for slot in actual_slots:
             row_index, column_index = _slot_grid_position(
                 slot,
                 frame.slot_positions,
                 frame.layout_columns,
             )
-            mapped_bmc_slot = bmc_slot_hints.get(slot)
-            if mapped_bmc_slot is None and ordinal < len(discovered_slot_numbers):
-                mapped_bmc_slot = discovered_slot_numbers[ordinal]
+            mapped_bmc_slot = slot_to_bmc.get(slot)
             slot_hint = f"bmc-slot:{mapped_bmc_slot}" if isinstance(mapped_bmc_slot, int) else None
             ambiguous_rows = ambiguous_bmc_slots.get(mapped_bmc_slot) if isinstance(mapped_bmc_slot, int) else None
             raw_slot_status: dict[str, Any] = {
