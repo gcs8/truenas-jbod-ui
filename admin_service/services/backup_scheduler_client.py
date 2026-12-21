@@ -56,6 +56,26 @@ class SchedulerResponse:
     payload: Any
 
 
+class _InvalidContentLengthError(http.client.HTTPException):
+    """The answer's Content-Length is a decimal too long for ``int()``."""
+
+
+def _getresponse(connection: http.client.HTTPConnection) -> http.client.HTTPResponse:
+    try:
+        return connection.getresponse()
+    except ValueError as exc:
+        # Since python/cpython#150751 (3.14.11, 3.15.3) int()'s digit-limit error
+        # leaves getresponse(); releases without it leave the length unset.
+        raise _InvalidContentLengthError(str(exc)) from exc
+
+
+def _invalid_content_length_response() -> SchedulerResponse:
+    return SchedulerResponse(
+        status=502,
+        payload={"detail": "The backup scheduler returned an invalid Content-Length."},
+    )
+
+
 class _UnixConnection(http.client.HTTPConnection):
     def __init__(self, path: str, timeout: float) -> None:
         super().__init__("backup-scheduler", timeout=timeout)
@@ -151,7 +171,7 @@ class BackupSchedulerClient:
                 if expired.is_set():  # the watchdog fired before it had the socket; nothing was sent
                     raise SchedulerUnavailableError("The deadline passed before the request was sent.")
                 connection.request(method, path, body=data, headers=headers)
-                response = connection.getresponse()
+                response = _getresponse(connection)
                 raw = response.read(MAX_JSON_BYTES + 1)
             except TimeoutError as exc:
                 raise SchedulerTimeoutError("The backup scheduler did not answer in time.") from exc
@@ -186,7 +206,9 @@ class BackupSchedulerClient:
         try:
             try:
                 connection.request("GET", f"/internal/backups/{artifact_id}/download")
-                response = connection.getresponse()
+                response = _getresponse(connection)
+            except _InvalidContentLengthError:
+                return _invalid_content_length_response()
             except (OSError, http.client.HTTPException) as exc:
                 raise SchedulerUnavailableError("The backup scheduler service did not answer.") from exc
             if response.status != 200:
@@ -209,10 +231,7 @@ class BackupSchedulerClient:
                     except ValueError:
                         expected_length = None
                 if expected_length is None:
-                    return SchedulerResponse(
-                        status=502,
-                        payload={"detail": "The backup scheduler returned an invalid Content-Length."},
-                    )
+                    return _invalid_content_length_response()
             if preflight is not None:
                 preflight(expected_length)
             if max_bytes is not None and expected_length is not None and expected_length > max_bytes:
@@ -271,7 +290,10 @@ class BackupSchedulerClient:
         connection = self._connection(DOWNLOAD_TIMEOUT_SECONDS)
         try:
             connection.request("GET", f"/internal/backups/{artifact_id}/download")
-            response = connection.getresponse()
+            response = _getresponse(connection)
+        except _InvalidContentLengthError:
+            connection.close()
+            return _invalid_content_length_response(), None
         except (OSError, http.client.HTTPException) as exc:
             connection.close()
             raise SchedulerUnavailableError("The backup scheduler service did not answer.") from exc
