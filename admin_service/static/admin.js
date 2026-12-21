@@ -1326,7 +1326,8 @@
       return;
     }
     field.value = "";
-    field.placeholder = configured ? "Saved value retained unless replaced" : "";
+    field.placeholder = configured ? "Saved value retained unless replaced"
+      : state.loadedSystemId ? "Not visible to Admin" : "";
   }
 
   // #954: compare hosts the way the server's credential authority does: scheme
@@ -4754,12 +4755,12 @@
       return;
     }
     if (mode === "none") {
-      elements.setupSshKeyHelp.textContent = "The app will log in with the SSH password only.";
+      elements.setupSshKeyHelp.textContent = "Password only in Admin. The main UI may use a platform-provided key.";
       return;
     }
     const path = elements.setupSshKeyPath?.value.trim();
     if (path && path === state.implicitSshKeyPath) {
-      elements.setupSshKeyHelp.textContent = `Default: ${path} (not set in config)`;
+      elements.setupSshKeyHelp.textContent = `Admin default: ${path} (not set in config here)`;
     } else if (path && path === state.missingSshKeyPath) {
       elements.setupSshKeyHelp.textContent = `Platform key no longer available. Kept ${path}. Verify it before saving.`;
     } else {
@@ -5826,9 +5827,14 @@
       setBanner("Turn on the QuantaStor HA option first.", "error");
       return;
     }
-    state.haNodesLoading = true;
     syncHaNodesFromInputs();
     const setupPayload = collectSetupPayload({ preserveRedactedSecrets: true });
+    if (!setupPayload.api_password) {
+      setBanner("Enter the QuantaStor API password to load nodes. Admin can't use credentials supplied only to the main UI.", "error");
+      elements.setupApiPassword?.focus();
+      return;
+    }
+    state.haNodesLoading = true;
     renderQuantastorHaSection();
     const owner = captureAdminEditorOperation("ha-discovery");
     renderStorageViews();
