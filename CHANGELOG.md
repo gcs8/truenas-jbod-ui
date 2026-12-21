@@ -83,7 +83,7 @@ Format (see CONTRIBUTING.md, "Changelog And Release Notes"):
 - UI health now reports degraded when automatic SSH pinning cannot write an
   existing `data/known_hosts` file, even if the folder is writable. It reports
   down for an unreadable file, a directory or another non-file at the pin path (#1902).
-- Improved the contrast of disk and pool labels on NVMe heat-map tiles (#1903).
+- Improved contrast only on the serial number and pool line of NVMe heat-map tiles (#1903).
 - Wrapped long Storage Fabric diagnostic events within their cards (#1904).
 - Admin selected the system's platform SSH key by `ssh.key_id` instead of
   offering a missing default path. Check setup verified the service key and
