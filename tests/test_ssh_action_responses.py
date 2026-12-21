@@ -27,7 +27,7 @@ from app.services.ssh_probe import (
 from app.services.truenas_ws import TrueNASRawData
 from tests.inventory_fixtures import build_inventory_service
 from tests.test_inventory import partial_locate_fixture
-from tests.test_account_bootstrap import FakeProbe as BootstrapProbe
+from tests.account_bootstrap_fixture import FakeProbe as BootstrapProbe, SYNTHETIC_PUBLIC_KEY
 from tests.test_esxi_host_prep import FakeClient, FakeProbe
 
 
@@ -125,7 +125,7 @@ class SSHActionResponseTests(unittest.IsolatedAsyncioTestCase):
     async def test_preflight_sudo_refusal_stops_both_routes_without_exposing_stderr(self):
         payload = SystemSetupBootstrapRequest(
             platform="linux", host="node.example.test", bootstrap_user="installer", bootstrap_password="synthetic",
-            service_user="reader", service_public_key="ssh-ed25519 synthetic",
+            service_user="reader", service_public_key=SYNTHETIC_PUBLIC_KEY,
         )
         for action, status in (("preflight_service_account", 200), ("bootstrap_service_account", 400)):
             run = Mock(return_value=SSHCommandResult(COMMAND, False, STDOUT, STDERR, 1))
@@ -145,7 +145,7 @@ class SSHActionResponseTests(unittest.IsolatedAsyncioTestCase):
     async def test_account_bootstrap_failure(self):
         payload = SystemSetupBootstrapRequest(
             platform="linux", host="node.example.test", bootstrap_user="root", bootstrap_password="synthetic",
-            service_user="reader", service_public_key="ssh-ed25519 synthetic", install_sudo_rules=False,
+            service_user="reader", service_public_key=SYNTHETIC_PUBLIC_KEY, install_sudo_rules=False,
         )
         for failed, reason, code in failures():
             with (
@@ -165,7 +165,7 @@ class SSHActionResponseTests(unittest.IsolatedAsyncioTestCase):
     async def test_bootstrap_refusal_codes_only_select_fixed_local_guidance(self):
         payload = SystemSetupBootstrapRequest(
             platform="core", host="node.example.test", bootstrap_user="root", bootstrap_password="synthetic",
-            service_user="reader", service_public_key="ssh-ed25519 synthetic",
+            service_user="reader", service_public_key=SYNTHETIC_PUBLIC_KEY,
         )
         missing = "TNJ_BOOTSTRAP_REFUSAL=core_account_missing"
         policy = "TNJ_BOOTSTRAP_REFUSAL=sudo_visudo_required"
@@ -206,7 +206,7 @@ class SSHActionResponseTests(unittest.IsolatedAsyncioTestCase):
 
         payload = SystemSetupBootstrapRequest(
             platform="linux", host="node.example.test", bootstrap_user="installer", bootstrap_password="synthetic",
-            bootstrap_sudo_password=EXCEPTION, service_user="reader", service_public_key="ssh-ed25519 synthetic",
+            bootstrap_sudo_password=EXCEPTION, service_user="reader", service_public_key=SYNTHETIC_PUBLIC_KEY,
         )
         with patch.object(SSHProbe, "run_command_sync") as run, self.assertRaises(HTTPException) as refused:
             await endpoint(admin_app, "bootstrap_service_account")(payload)

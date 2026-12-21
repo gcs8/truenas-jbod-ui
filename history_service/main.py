@@ -1251,6 +1251,7 @@ def build_dashboard_context(
         "last_background_overrun_label": collection_duration_label(
             status.get("last_background_overrun_seconds")
         ),
+        "segmented_history": settings.segment_catalog_path is not None,
         "last_retention_duration_label": collection_duration_label(
             status.get("last_retention_duration_seconds")
         ),

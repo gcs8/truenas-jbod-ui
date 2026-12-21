@@ -22,10 +22,10 @@ import time  # noqa: F401 - kept on this module; backup_7z uses the same module
 import uuid
 import zipfile
 import zlib
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from contextlib import closing, contextmanager, nullcontext
 from copy import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import MappingProxyType
@@ -37,7 +37,7 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
-from history_service import backup_7z, backup_capacity, backup_tar
+from history_service import backup_7z, backup_capacity, backup_known_hosts, backup_tar
 from history_service.backup_archive import stream_envelope
 from history_service.backup_archive.documents import MAX_STRUCTURED_YAML_MEMBER_BYTES
 # The six JSON limits are re-exported so existing imports keep working. The
@@ -235,7 +235,7 @@ BACKUP_GROUP_METADATA: dict[str, dict[str, Any]] = {
     },
     KNOWN_HOSTS_KEY: {
         "label": "Known Hosts",
-        "archive_root": "data/known_hosts",
+        "archive_root": backup_known_hosts.DEFAULT_MEMBER,
         "sensitive": True,
         "bundle_types": ("backup", "debug"),
         "default_backup": False,
@@ -350,6 +350,8 @@ def legacy_packed_limit(prefix: bytes) -> int | None:
 
 
 def _check_full_metadata_size(group_key: str, size: int) -> None:
+    if group_key == KNOWN_HOSTS_KEY and size > MAX_ARCHIVE_MEMBER_BYTES:
+        raise ValueError("Known Hosts member exceeds its expanded byte limit.")
     if group_key in STRUCTURED_YAML_GROUP_KEYS and size > MAX_STRUCTURED_YAML_MEMBER_BYTES:
         raise ValueError("Structured YAML member exceeds its size limit.")
     # These JSON state stores read the entire document after activation.
@@ -433,6 +435,7 @@ class BundleGroup:
     present: bool
     sensitive: bool
     restore_mode: str
+    warnings: tuple[str, ...] = ()
 
 
 @dataclass(slots=True)
@@ -485,6 +488,23 @@ class _ImportRestoreDestination:
     expected_kind: Literal["file", "directory"]
 
 
+def _known_hosts_sources(
+    settings: Settings, selected_groups: Collection[str] = (), *, recovery: bool = False,
+) -> tuple[dict[str, Path], list[str]]:
+    layout = _derive_runtime_layout_paths(settings.config_file)
+    config_root = Path(settings.config_file).parent
+    return backup_known_hosts.sources(
+        config_root,
+        default=Path(layout["known_hosts_path"]),
+        configured=(system.ssh.known_hosts_path for system in (settings, *settings.systems)),
+        covered=tuple(
+            (config_root / folder).absolute()
+            for key, folder in ((SSH_KEYS_KEY, "ssh"), (TLS_TRUST_KEY, "tls")) if key in selected_groups
+        ),
+        limit=MAX_ARCHIVE_MEMBER_COUNT, recovery=recovery,
+    )
+
+
 def _configuration_restore_destinations(settings: Settings) -> dict[str, _ImportRestoreDestination]:
     """Every configuration restore target the import derives from ``settings``."""
     config_path = Path(settings.config_file)
@@ -527,6 +547,11 @@ def restore_configuration_folders(settings: Settings | None = None) -> tuple[Pat
     )
     candidates: list[Path] = []
     if settings is not None:
+        sources, _ = _known_hosts_sources(settings, recovery=True)
+        for path in sources.values():
+            # Activation never writes a seal beneath a symlink.
+            if not any(parent.is_symlink() for parent in reversed(path.absolute().parents)):
+                candidates.append(path)
         candidates.extend(
             destination.target_path
             for destination in _configuration_restore_destinations(settings).values()
@@ -571,6 +596,7 @@ class _ExportSourceSnapshot:
     member_count: int = 1  # Reserve the manifest before discovering any sources.
     total_bytes: int = 0
     file_backed_full: bool = False
+    pin_warnings: list[str] = field(default_factory=list)
 
     def admit_entry(self) -> None:
         self.member_count += 1
@@ -614,10 +640,17 @@ class _ExportSourceSnapshot:
         entry_admitted: bool = False,
     ) -> Iterator[tuple[int, int] | None]:
         try:
-            descriptor = os.open(
-                source_path,
-                os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0),
-            )
+            if group_key == KNOWN_HOSTS_KEY:
+                descriptor = backup_known_hosts.open_source(source_path)
+            else:
+                descriptor = os.open(
+                    source_path,
+                    os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0),
+                )
+        except backup_known_hosts.UnsafeSource as exc:
+            self.pin_warnings.append(f"Skipped ssh.known_hosts_path {source_path}: {exc}.")
+            yield None
+            return
         except FileNotFoundError:
             yield None
             return
@@ -3622,28 +3655,41 @@ class SystemBackupService:
         # Recovery derives its configuration folders from the same targets
         # (restore_configuration_folders), so the two cannot drift (#1196).
         destinations = _configuration_restore_destinations(trusted_settings)
-        destinations[HISTORY_DB_KEY] = _ImportRestoreDestination(
-            HISTORY_DB_KEY,
-            self.store.file_path,
-            "file",
-        )
-        self._validate_imported_restore_path_settings(
-            manifest,
-            group_entries,
-            extracted,
-            trusted_settings=trusted_settings,
-            layout_paths=layout_paths,
+        destinations[HISTORY_DB_KEY] = _ImportRestoreDestination(HISTORY_DB_KEY, self.store.file_path, "file")
+        documents = self._validate_imported_restore_path_settings(
+            manifest, group_entries, extracted, trusted_settings=trusted_settings, layout_paths=layout_paths,
         )
 
         active_destinations = [
             destination
             for group_key, destination in destinations.items()
-            if self._manifest_group_selected(group_entries.get(group_key))
+            if group_key != KNOWN_HOSTS_KEY and self._manifest_group_selected(group_entries.get(group_key))
             and bool(self._group_members(manifest, group_key))
         ]
-        restores_history = any(
-            destination.group_key == HISTORY_DB_KEY for destination in active_destinations
-        )
+        if self._manifest_group_selected(group_entries.get(KNOWN_HOSTS_KEY)):
+            names = [entry["archive_path"] for entry in self._group_members(manifest, KNOWN_HOSTS_KEY)]
+            sources, _ = _known_hosts_sources(trusted_settings)
+            restored = sources
+            if names and Path(trusted_settings.config_file).absolute() in documents:
+                # Use normal defaults, override filtering and environment precedence,
+                # but never read a path supplied by an uploaded document.
+                candidate = load_settings(
+                    create_directories=False, captured_files=documents, read_yaml_file=lambda _: None,
+                )
+                restored, _ = _known_hosts_sources(candidate)
+            backup_known_hosts.validate_restore_paths(names, sources, restored, manifest.get("files", []))
+            reserved = {
+                dest.target_path.absolute() for dest in destinations.values()
+                if dest.expected_kind == "file" and dest.group_key != KNOWN_HOSTS_KEY
+            }
+            for name in names:
+                target = sources[name]
+                if target.absolute() in reserved:
+                    raise ValueError("Known Hosts target overlaps another application file.")
+                destination = _ImportRestoreDestination(KNOWN_HOSTS_KEY, target, "file")
+                destinations[name] = destination
+                active_destinations.append(destination)
+        restores_history = any(dest.group_key == HISTORY_DB_KEY for dest in active_destinations)
         if (
             restores_history
             and manifest.get("schema_version") != SEGMENTED_BACKUP_SCHEMA_VERSION
@@ -3690,7 +3736,8 @@ class SystemBackupService:
         *,
         trusted_settings: Settings,
         layout_paths: dict[str, str],
-    ) -> None:
+    ) -> dict[Path, bytes]:
+        documents: dict[Path, bytes] = {}
         default_settings = Settings()
         legacy_paths = _derive_runtime_layout_paths(Path("/app/config/config.yaml"))
         trusted_values = {
@@ -3704,17 +3751,18 @@ class SystemBackupService:
                 "slot_detail_cache_file",
             )
         }
-        for group_key in (CONFIG_FILE_KEY, RUNTIME_OVERRIDES_FILE_KEY):
-            group_entry = group_entries.get(group_key)
-            if not self._manifest_group_selected(group_entry):
+        for group_key, target in (
+            (CONFIG_FILE_KEY, trusted_settings.config_file),
+            (RUNTIME_OVERRIDES_FILE_KEY, trusted_values["runtime_overrides_file"]),
+        ):
+            if not self._manifest_group_selected(group_entries.get(group_key)):
                 continue
             member_entry = self._first_group_member(manifest, group_key)
             if member_entry is None or member_entry["key"] not in extracted:
                 continue
-            payload = self._load_yaml_mapping(
-                self._extracted_member_bytes(extracted[member_entry["key"]])
-            )
-            imported_paths = payload.get("paths")
+            content = self._extracted_member_bytes(extracted[member_entry["key"]])
+            documents[Path(target).absolute()] = content
+            imported_paths = self._load_yaml_mapping(content).get("paths")
             if imported_paths is None:
                 continue
             if not isinstance(imported_paths, dict):
@@ -3741,6 +3789,7 @@ class SystemBackupService:
                     raise ValueError(
                         f"Backup bundle selected {group_key} restore path is redirected."
                     )
+        return documents
 
     @staticmethod
     def _path_identity(path: str | Path) -> str:
@@ -3960,15 +4009,11 @@ class SystemBackupService:
             restored_paths,
             transaction,
         )
-        self._restore_file_group(
-            KNOWN_HOSTS_KEY,
-            manifest,
-            group_entries,
-            extracted,
-            restore_destinations[KNOWN_HOSTS_KEY].target_path,
-            restored_paths,
-            transaction,
-        )
+        if self._manifest_group_selected(group_entries.get(KNOWN_HOSTS_KEY)):
+            for entry in self._group_members(manifest, KNOWN_HOSTS_KEY):
+                target = restore_destinations[entry["archive_path"]].target_path
+                transaction.activate_file(target, entry["key"])
+                restored_paths.append(str(target))
 
         history_restored = False
         history_group = group_entries.get(HISTORY_DB_KEY)
@@ -3999,6 +4044,12 @@ class SystemBackupService:
 
         get_settings.cache_clear()
         imported_settings = self._load_app_settings()
+        if self._manifest_group_selected(group_entries.get(KNOWN_HOSTS_KEY)):
+            configured, _ = _known_hosts_sources(imported_settings)
+            for entry in self._group_members(manifest, KNOWN_HOSTS_KEY):
+                name = entry["archive_path"]
+                if configured.get(name) != restore_destinations[name].target_path:
+                    raise ValueError("Known Hosts member is not configured by the restored settings.")
         return {
             "ok": True,
             "schema_version": manifest.get("schema_version"),
@@ -4184,7 +4235,7 @@ class SystemBackupService:
             if not present:
                 continue
             restore_mode = str(metadata.get("restore_mode") or "")
-            if restore_mode in {"file", "history_db"} and len(member_entries) != 1:
+            if group_key != KNOWN_HOSTS_KEY and restore_mode in {"file", "history_db"} and len(member_entries) != 1:
                 raise ValueError(
                     f"Backup bundle selected {group_key} must contain exactly one member."
                 )
@@ -4447,7 +4498,6 @@ class SystemBackupService:
         app_settings: Settings,
         selected_groups: Any,
     ) -> int:
-        layout_paths = _derive_runtime_layout_paths(app_settings.config_file)
         config_root = Path(app_settings.config_file).parent
         file_sources = {
             CONFIG_FILE_KEY: Path(app_settings.config_file),
@@ -4456,7 +4506,6 @@ class SystemBackupService:
             MAPPING_FILE_KEY: Path(app_settings.paths.mapping_file),
             SAS_FABRIC_ALIAS_FILE_KEY: Path(app_settings.paths.sas_fabric_alias_file),
             SLOT_DETAIL_FILE_KEY: Path(app_settings.paths.slot_detail_cache_file),
-            KNOWN_HOSTS_KEY: Path(layout_paths["known_hosts_path"]),
         }
         directory_sources = {
             SSH_KEYS_KEY: config_root / "ssh",
@@ -4471,6 +4520,15 @@ class SystemBackupService:
             if member_count > MAX_ARCHIVE_MEMBER_COUNT:
                 raise ValueError("Backup bundle archive contains too many members.")
 
+        if KNOWN_HOSTS_KEY in selected_groups:
+            sources, _ = _known_hosts_sources(app_settings, selected_groups)
+            for path in sources.values():
+                try:
+                    with os.fdopen(backup_known_hosts.open_source(path), "rb") as source:
+                        admit_entry()
+                        total += os.fstat(source.fileno()).st_size
+                except (FileNotFoundError, backup_known_hosts.UnsafeSource):
+                    continue
         for group_key, source_path in file_sources.items():
             if group_key not in selected_groups:
                 continue
@@ -4847,7 +4905,6 @@ class SystemBackupService:
         selected_groups: list[str],
         source_snapshot: _ExportSourceSnapshot,
     ) -> tuple[list[BundleGroup], list[BundleMember]]:
-        layout_paths = _derive_runtime_layout_paths(app_settings.config_file)
         config_root = Path(app_settings.config_file).parent
         bundle_groups: list[BundleGroup] = []
         bundle_members: list[BundleMember] = []
@@ -4921,12 +4978,7 @@ class SystemBackupService:
                     source_snapshot=source_snapshot,
                 )
             elif group_key == KNOWN_HOSTS_KEY:
-                group, members = self._collect_file_group(
-                    group_key,
-                    Path(layout_paths["known_hosts_path"]),
-                    selected=selected,
-                    source_snapshot=source_snapshot,
-                )
+                group, members = self._collect_known_hosts(app_settings, selected_groups, source_snapshot)
             else:
                 continue
             bundle_groups.append(group)
@@ -4946,7 +4998,6 @@ class SystemBackupService:
         exported_at: datetime,
         source_snapshot: _ExportSourceSnapshot,
     ) -> tuple[list[BundleGroup], list[BundleMember]]:
-        layout_paths = _derive_runtime_layout_paths(app_settings.config_file)
         config_root = Path(app_settings.config_file).parent
         bundle_groups: list[BundleGroup] = []
         bundle_members: list[BundleMember] = []
@@ -5074,12 +5125,7 @@ class SystemBackupService:
                     source_snapshot=source_snapshot,
                 )
             elif group_key == KNOWN_HOSTS_KEY:
-                group, members = self._collect_file_group(
-                    group_key,
-                    Path(layout_paths["known_hosts_path"]),
-                    selected=selected,
-                    source_snapshot=source_snapshot,
-                )
+                group, members = self._collect_known_hosts(app_settings, selected_groups, source_snapshot)
             elif group_key == DEBUG_STATE_KEY:
                 content_bytes = (
                     self._build_debug_state_bytes(
@@ -5117,6 +5163,29 @@ class SystemBackupService:
 
         return bundle_groups, bundle_members
 
+    def _collect_known_hosts(
+        self, settings: Settings, selected_groups: list[str], source_snapshot: _ExportSourceSnapshot,
+    ) -> tuple[BundleGroup, list[BundleMember]]:
+        selected = KNOWN_HOSTS_KEY in selected_groups
+        default = Path(_derive_runtime_layout_paths(settings.config_file)["known_hosts_path"])
+        group, members = self._collect_file_group(
+            KNOWN_HOSTS_KEY, default, selected=selected, source_snapshot=source_snapshot,
+        )
+        if selected:
+            sources, warnings = _known_hosts_sources(settings, selected_groups)
+            for name, path in sources.items():
+                if name == group.archive_root:
+                    continue
+                snapshot = source_snapshot.copy(path, KNOWN_HOSTS_KEY, name)
+                if snapshot is not None:
+                    members.append(BundleMember(
+                        key=f"{KNOWN_HOSTS_KEY}:{name}", group_key=KNOWN_HOSTS_KEY, archive_path=name,
+                        source_path=str(path), present=True, content=None, file_path=snapshot,
+                    ))
+            group.present = bool(members)
+            group.warnings = (*warnings, *source_snapshot.pin_warnings)
+        return group, members
+
     def _collect_file_group(
         self,
         group_key: str,
@@ -5126,68 +5195,42 @@ class SystemBackupService:
         source_snapshot: _ExportSourceSnapshot,
     ) -> tuple[BundleGroup, list[BundleMember]]:
         metadata = BACKUP_GROUP_METADATA[group_key]
+        group = BundleGroup(
+            key=group_key,
+            label=metadata["label"],
+            archive_root=metadata["archive_root"],
+            source_path=str(source_path),
+            selected=selected,
+            present=False,
+            sensitive=bool(metadata["sensitive"]),
+            restore_mode=metadata["restore_mode"],
+        )
         if not selected:
-            return (
-                BundleGroup(
-                    key=group_key,
-                    label=metadata["label"],
-                    archive_root=metadata["archive_root"],
-                    source_path=str(source_path),
-                    selected=False,
-                    present=False,
-                    sensitive=bool(metadata["sensitive"]),
-                    restore_mode=metadata["restore_mode"],
-                ),
-                [],
-            )
+            return group, []
 
         captured_path = source_path.absolute()
         if captured_path in self._captured_config_files:
             content = self._captured_config_files[captured_path]
             snapshot_path = (
-                source_snapshot.copy_bytes(content, group_key, metadata["archive_root"])
+                source_snapshot.copy_bytes(content, group_key, group.archive_root)
                 if content is not None
                 else None
             )
         else:
-            snapshot_path = source_snapshot.copy(source_path, group_key, metadata["archive_root"])
-        if snapshot_path is not None:
-            member = BundleMember(
-                key=group_key,
-                group_key=group_key,
-                archive_path=metadata["archive_root"],
-                source_path=str(source_path),
-                present=True,
-                content=None,
-                file_path=snapshot_path,
-            )
-            return (
-                BundleGroup(
-                    key=group_key,
-                    label=metadata["label"],
-                    archive_root=metadata["archive_root"],
-                    source_path=str(source_path),
-                    selected=True,
-                    present=True,
-                    sensitive=bool(metadata["sensitive"]),
-                    restore_mode=metadata["restore_mode"],
-                ),
-                [member],
-            )
-
-        return (
-            BundleGroup(
-                key=group_key,
-                label=metadata["label"],
-                archive_root=metadata["archive_root"],
-                source_path=str(source_path),
-                selected=True,
-                present=False,
-                sensitive=bool(metadata["sensitive"]),
-                restore_mode=metadata["restore_mode"],
-            ),
-            [],
+            snapshot_path = source_snapshot.copy(source_path, group_key, group.archive_root)
+        if snapshot_path is None:
+            return group, []
+        group.present = True
+        member = BundleMember(
+            key=group_key,
+            group_key=group_key,
+            archive_path=group.archive_root,
+            source_path=str(source_path),
+            present=True,
+            content=None,
+            file_path=snapshot_path,
         )
+        return group, [member]
 
     def _collect_generated_file_group(
         self,
@@ -5404,6 +5447,9 @@ class SystemBackupService:
                 large_member_group_keys=large_member_group_keys,
             ),
         }
+        warnings = [warning for group in bundle_groups for warning in group.warnings]
+        if warnings:
+            manifest["warnings"] = warnings
         if extra_fields:
             manifest.update(extra_fields)
         return manifest

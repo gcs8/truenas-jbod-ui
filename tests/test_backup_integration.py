@@ -3039,12 +3039,16 @@ class SchedulerTests(SchedulerTestBase):
         with patch.dict(os.environ, {"APP_CONFIG_PATH": str(config), "APP_GID": str(os.getegid()),
                                      "BACKUP_ARCHIVE_PASSPHRASE_FILE": "", "SCHEDULED_BACKUP_PASSPHRASE_FILE": "",
                                      "BACKUP_ARCHIVE_DIR": str(self.root / "a"),
+                                     "BACKUP_ARCHIVE_STATUS_FILE": str(self._paths.status_file),
                                      "BACKUP_ARCHIVE_STATE_DIR": str(self.root / "s")}):
             policy = load_backup_policy(config, {})
             with patch("history_service.system_backup.SystemBackupService"), patch("history_service.store.HistoryStore"):
                 scheduler = scheduler_main.build_scheduler(policy)
             self.addCleanup(scheduler.close)
             self.assertFalse(scheduler.library()["classes"]["full"]["enabled"])
+            self.assertIs(scheduler.library()["passphrase_configured"], False)
+            with self.assertRaisesRegex(ValueError, "passphrase file"):
+                scheduler.run_now("full")
             enabled = load_backup_policy(config, {"BACKUP_FULL_ENABLED": "true"})
             with self.assertRaises(ConfigurationError):
                 scheduler_main.build_scheduler(enabled)
@@ -3054,6 +3058,7 @@ class SchedulerTests(SchedulerTestBase):
         scheduler.run_now("full")
         library = scheduler.library()
         self.assertTrue(library["available"])
+        self.assertIs(library["passphrase_configured"], True)
         self.assertEqual(set(library["classes"]["config"]), {
             "enabled", "debounce_seconds", "max_delay_seconds", "local_keep", "remote_keep",
             "remote_max_age_days", "pending_changes", "last_run"})

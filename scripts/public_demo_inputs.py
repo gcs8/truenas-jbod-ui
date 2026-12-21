@@ -23,6 +23,7 @@ PUBLIC_DEMO_INPUT_PATHS: tuple[Path, ...] = tuple(
             Path("app/secret_files.py"),
             Path("app/slot_layout.py"),
             Path("app/compose_profiles.py"),
+            Path("app/services/external_ssh_keys.py"),
             Path("app/services/history_backend.py"),
             Path("app/services/history_status.py"),
             Path("app/services/profile_registry.py"),

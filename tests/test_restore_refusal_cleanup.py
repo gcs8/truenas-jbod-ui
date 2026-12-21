@@ -17,13 +17,16 @@ from typing import Any, Callable
 from unittest.mock import patch
 
 import history_service.store as store_module
+from history_service.config import HistorySettings
 from history_service.segment_catalog import activation_pending_path
 from history_service.segment_rotation import recover_pending_rotation
 from history_service.segmented_restore import record_file as record_restore_file
 from history_service.segmented_restore import record_tree as record_restore_tree
 from history_service.store import SCHEMA, HistoryStore
 from history_service.system_backup import (
+    CONFIG_FILE_KEY,
     HISTORY_DB_KEY,
+    KNOWN_HOSTS_KEY,
     MAPPING_FILE_KEY,
     RUNTIME_OVERRIDES_FILE_KEY,
     TLS_TRUST_KEY,
@@ -71,6 +74,55 @@ class _ImportRootCleanup(unittest.TestCase):
     def tearDown(self) -> None:
         for import_root in _import_workspaces() - self._import_roots_before:
             shutil.rmtree(import_root, ignore_errors=True)
+
+
+class KnownHostsAdmissionTests(unittest.TestCase):
+    def test_symlinked_pin_folder_does_not_block_rotation_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            hot, segments = _create_history(root / "history", "prior")
+            orphan = segments / f".{_catalog_generation(segments)}.catalog.rollback.json"
+            shutil.copyfile(segments / "catalog.json", orphan)
+            config = root / "config.yaml"
+            (root / "pins").symlink_to(root, target_is_directory=True)
+            config.write_text(json.dumps({"ssh": {"known_hosts_path": str(root / "pins" / "trust")}}))
+            with patch.dict(os.environ, APP_CONFIG_PATH=str(config)):
+                receipt = recover_pending_rotation(source=hot, segments_directory=segments, apply=False)
+            self.assertEqual(receipt["recovery_state"], "orphan-rollbacks-ready-to-remove")
+            self.assertTrue(orphan.exists())
+
+    def test_check_local_and_restored_pin_paths_before_issuing_identity_or_activating(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            source = root / "source"
+            source.mkdir()
+            config = source / "config.yaml"
+            pins = source / "pins"
+            pins.write_bytes(b"synthetic")
+            config.write_text(json.dumps({"ssh": {"known_hosts_path": str(pins)}}))
+            settings = HistorySettings(sqlite_path=str(root / "history.db"), backup_dir=str(root / "backups"))
+            service = SystemBackupService(settings, HistoryStore(settings.sqlite_path))
+            with patch.dict(os.environ, APP_CONFIG_PATH=str(config)):
+                artifact = service.export_scheduled_bundle_to_file(
+                    included_paths=[CONFIG_FILE_KEY, KNOWN_HOSTS_KEY], passphrase=PASSPHRASE,
+                )
+                self.addCleanup(artifact.cleanup)
+                self.assertTrue(service.inspect_bundle_file(artifact.path, passphrase=PASSPHRASE)["ok"])
+            target = root / "config.yaml"
+            with (
+                patch.dict(os.environ, APP_CONFIG_PATH=str(target)),
+                patch.object(service, "_activate_import_bundle") as activate,
+            ):
+                with self.assertRaisesRegex(ValueError, r"ssh\.known_hosts_path.*pins"):
+                    service.inspect_bundle_file(artifact.path, passphrase=PASSPHRASE)
+                target.write_text(json.dumps({"ssh": {"known_hosts_path": str(root / "pins")}}))
+                for check in (
+                    service.inspect_bundle_file, service.preflight_import_bundle_file, service.import_bundle_from_file,
+                ):
+                    with self.subTest(check=check.__name__):
+                        with self.assertRaisesRegex(ValueError, r"ssh\.known_hosts_path.*pins"):
+                            check(artifact.path, passphrase=PASSPHRASE)
+                activate.assert_not_called()
 
 
 class InterruptedStagedTreeCleanupTests(_ImportRootCleanup):

@@ -21,13 +21,22 @@ def configured_key_paths(settings: Settings) -> tuple[str, ...]:
     return tuple(dict.fromkeys(path for path in paths if path))
 
 
-def private_key_warnings(paths: tuple[str, ...]) -> list[str]:
-    """Inspect only existing configured entries. Never open a key or follow its final symlink."""
+def configured_platform_keys(settings: Settings) -> tuple[tuple[str, str, str], ...]:
+    return tuple((system.id, system.ssh.key_id, system.ssh.key_path)
+                 for system in settings.systems if system.ssh.key_id)
+
+
+def private_key_warnings(
+    paths: tuple[str, ...], platform_keys: tuple[tuple[str, str, str], ...] = (),
+) -> list[str]:
+    """Never open a key or follow its final symlink. Only the UI checks platform mounts."""
     warnings = []
+    present = set()
     for path in paths:
         label = f"SSH private key {path!r}"
         try:
             info = Path(path).lstat()
+            present.add(path)
         except FileNotFoundError:
             # The default key path can be unused (SSH off or password-only).
             continue
@@ -49,18 +58,23 @@ def private_key_warnings(paths: tuple[str, ...]) -> list[str]:
         if (info.st_uid not in (0, uid) or info.st_mode & (stat.S_IRWXO | stat.S_IWGRP)
                 or (info.st_mode & stat.S_IRGRP and info.st_gid != gid)):
             warnings.append(f"{label} has unsafe ownership or permissions. Set the owner to root or APP_UID. {remedy}")
+    for system, name, path in platform_keys:
+        if path not in present:
+            warnings.append(f"System {system}: platform SSH key {name!r} is unavailable. Check ssh.key_id and the UI mount.")
     return warnings
 
 
 def list_keys_with_warnings(manager: SSHKeyManager, settings: Settings) -> tuple[list[dict[str, Any]], list[str]]:
     # A configured key need not be in the picker directory or parseable.
-    warnings = private_key_warnings(configured_key_paths(settings))
+    platform_paths = {path for _, _, path in configured_platform_keys(settings)}
+    warnings = private_key_warnings(tuple(p for p in configured_key_paths(settings) if p not in platform_paths))
     keys = manager.list_keys(warnings=warnings)
     for key in keys:
         if key.get("source") == "external":
             key["used_by"] = [system.id for system in settings.systems
-                              if "key_path" in system.ssh.model_fields_set
-                              and system.ssh.key_path == key["runtime_private_path"]]
+                              if system.ssh.key_id == key["name"] or (
+                                  not system.ssh.key_id and "key_path" in system.ssh.model_fields_set
+                                  and system.ssh.key_path == key["runtime_private_path"])]
     return keys, warnings
 
 
@@ -89,7 +103,7 @@ class SSHKeyManager:
                 if exc.errno != errno.ELOOP:  # Replaced by a symlink during listing.
                     raise
         for key in self.external.entries(warnings if warnings is not None else []):
-            key["fingerprint"] = self._build_fingerprint(key["public_key"])
+            key["fingerprint"] = self.fingerprint(key["public_key"])
             keys.append(key)
         return keys
 
@@ -169,7 +183,7 @@ class SSHKeyManager:
             "runtime_private_path": str(self.runtime_dir / path.name),
             "runtime_public_path": str(runtime_public_path) if public_path.exists() else None,
             "public_key": public_text,
-            "fingerprint": self._build_fingerprint(public_text),
+            "fingerprint": self.fingerprint(public_text),
         }
 
     @staticmethod
@@ -185,7 +199,7 @@ class SSHKeyManager:
         raise ValueError("File is not a supported private key.")
 
     @staticmethod
-    def _build_fingerprint(public_text: str) -> str:
+    def fingerprint(public_text: str) -> str:
         parts = public_text.strip().split()
         if len(parts) < 2:
             raise ValueError("SSH public key payload is malformed.")
