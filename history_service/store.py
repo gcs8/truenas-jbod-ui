@@ -177,14 +177,14 @@ def is_database_corruption_error(exc: BaseException | None) -> bool:
     Only SQLite's own corruption results count. A locked, read-only or full
     database is an ordinary failure and never pauses collection.
     """
-
-    seen: set[int] = set()
-    current = exc
+    seen, current = set(), exc
     while current is not None and id(current) not in seen:
         seen.add(id(current))
         if isinstance(current, sqlite3.DatabaseError):
-            message = str(current).lower()
-            if any(fragment in message for fragment in DATABASE_CORRUPTION_FRAGMENTS):
+            code = (getattr(current, "sqlite_errorcode", None) or 0) & 0xFF
+            if code in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+                return True
+            if any(fragment in str(current).lower() for fragment in DATABASE_CORRUPTION_FRAGMENTS):
                 return True
         current = current.__cause__ or current.__context__
     return False
@@ -2708,18 +2708,19 @@ class HistoryStore:
             # hot file meanwhile, so the source identity is recorded first and
             # re-checked under the publication lock; a copy of a replaced file is
             # discarded instead of published as a current backup.
+            if count_oversized_timestamps:
+                with history_write_lock(self.file_path, blocking=True):
+                    self._require_no_pending_quarantine_intent()
+                    self._require_no_pending_lifecycle_markers()
+                source_ctx = self._readonly_connection()
+            else:
+                source_ctx = closing(self._connect())
             source_identity = self._database_file_identity()
-            with closing(self._connect()) as source_connection, closing(
-                sqlite3.connect(f"/proc/self/fd/{temp_fd}")
-            ) as backup_connection:
+            with source_ctx as source_connection, closing(sqlite3.connect(f"/proc/self/fd/{temp_fd}")) as backup_connection:
                 backup_connection.execute("PRAGMA journal_mode=MEMORY")
                 source_connection.backup(backup_connection)
                 backup_connection.commit()
-                oversized_timestamps = (
-                    count_oversized_restored_timestamps(backup_connection)
-                    if count_oversized_timestamps
-                    else None
-                )
+                oversized_timestamps = count_oversized_restored_timestamps(backup_connection) if count_oversized_timestamps else None
             with history_write_lock(self.file_path, blocking=True):
                 with self._lock:
                     if source_identity is None or self._database_file_identity() != source_identity:
@@ -2727,13 +2728,8 @@ class HistoryStore:
                             "The history database was replaced while the backup copy ran; "
                             "the copy was discarded and the next backup pass will retry."
                         )
-                    publish_descriptor = temp_fd
-                    temp_fd = None
-                    self._publish_replacement(
-                        temp_path,
-                        final_path,
-                        temp_descriptor=publish_descriptor,
-                    )
+                    publish_descriptor, temp_fd = temp_fd, None
+                    self._publish_replacement(temp_path, final_path, temp_descriptor=publish_descriptor)
                     self._prune_backup_snapshots(backup_root, retention_count)
                     try:
                         self._promote_long_term_backups(

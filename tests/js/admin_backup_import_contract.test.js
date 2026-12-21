@@ -226,6 +226,25 @@ test("an empty restored configuration clears the previous default system", async
   assert.equal(fixture.state.defaultSystemId, null);
 });
 
+test("restore reports set-aside damaged history files in result and banner", async () => {
+  const fixture = uploadFixture({
+    imported: () => jsonResponse(200, restoreResult({
+      restored_history_database: true,
+      set_aside_history_files: ["/synthetic/history.db.damaged-before-restore-20261221T000000.000000Z"],
+    })),
+  });
+  await fixture.api.runImportBackup();
+  assert.match(
+    fixture.elements.backupImportResult.textContent,
+    /Set aside damaged history files: \/synthetic\/history\.db\.damaged-before-restore-/,
+  );
+  assert.match(
+    fixture.banners.at(-1).message,
+    /Set aside damaged history files: \/synthetic\/history\.db\.damaged-before-restore-/,
+  );
+  assert.equal(fixture.banners.at(-1).tone, "info");
+});
+
 test("a failed follow-up refresh cannot turn a decided restore into a failed apply", async () => {
   const fixture = uploadFixture({ refreshError: true });
   await fixture.api.runImportBackup();

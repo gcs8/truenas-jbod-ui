@@ -7642,14 +7642,21 @@
       const preservedAbsentDetail = preservedAbsentGroups.length
         ? ` Preserved live data for source-absent groups: ${preservedAbsentGroups.join(", ")}.`
         : "";
+      const setAsideHistoryFiles = Array.isArray(payload.set_aside_history_files)
+        ? payload.set_aside_history_files.filter(Boolean)
+        : [];
+      const setAsideDetail = setAsideHistoryFiles.length
+        ? ` Set aside damaged history files: ${setAsideHistoryFiles.join(", ")}.`
+        : "";
+      const extraDetail = `${preservedAbsentDetail}${setAsideDetail}`;
       renderMaintenanceResult(elements.backupImportResult, `Imported ${file.name}`, outcome);
-      if (elements.backupImportResult && preservedAbsentDetail) {
-        elements.backupImportResult.append(preservedAbsentDetail);
+      if (elements.backupImportResult && extraDetail) {
+        elements.backupImportResult.append(extraDetail);
       }
       if (!outcome.ok) {
-        setBanner(`Full backup imported from ${file.name}, but ${outcome.sentence} Use the Start button in the import result.${preservedAbsentDetail}`, "error");
-      } else if (preservedAbsentGroups.length) {
-        setBanner(`Full backup imported from ${file.name}.${preservedAbsentDetail}`, "info");
+        setBanner(`Full backup imported from ${file.name}, but ${outcome.sentence} Use the Start button in the import result.${extraDetail}`, "error");
+      } else if (extraDetail) {
+        setBanner(`Full backup imported from ${file.name}.${extraDetail}`, "info");
       } else {
         setBanner(`Full backup imported from ${file.name}.`, "success");
       }

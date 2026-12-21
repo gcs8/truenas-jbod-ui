@@ -116,15 +116,12 @@ from history_service.segmented_restore import (
     tree_matches as restore_tree_matches,
     write_restore_journal,
 )
+from history_service.restore_damaged_history import restore_damaged_history, set_aside_damaged_history
 from history_service.startup import HistorySchemaVersionError
 from history_service.store import (
-    SQLITE_CONNECT_TIMEOUT_SECONDS,
-    VALIDATED_MEMBER_CHANGED_MESSAGE,
-    HistoryStore,
-    ImportCountError,
-    require_bounded_restored_timestamps,
-    require_restorable_schema_version,
-    validated_import_counts,
+    SQLITE_CONNECT_TIMEOUT_SECONDS, VALIDATED_MEMBER_CHANGED_MESSAGE, HistoryStore,
+    ImportCountError, is_database_corruption_error, require_bounded_restored_timestamps,
+    require_restorable_schema_version, validated_import_counts,
 )
 
 
@@ -479,6 +476,7 @@ class _ImportRollbackEntry:
     # a displaced candidate after process loss (#1196).
     journal_staged_path: Path | None = None
     journal_candidate_record: dict[str, Any] | None = None
+    damaged_history_files: tuple[tuple[Path, Path], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -758,6 +756,7 @@ class _ImportActivationTransaction:
         self._journal_order: list[str] = []
         self._created_parents: list[Path] = []
         self._sibling_artifacts: dict[Path, Literal["file", "directory"]] = {}
+        self.set_aside_history_files: list[str] = []
         self._protected_history_keys = (
             self._history_artifact_keys(history_store) if history_store is not None else frozenset()
         )
@@ -1820,32 +1819,30 @@ class _ImportActivationTransaction:
         journal_key = self._journal_key(target_path)
         for existing_key in self._journal:
             if self._journal_paths_overlap(journal_key, existing_key):
-                raise ValueError(
-                    f"Live restore target {target_path} collides with the history database."
-                )
+                raise ValueError(f"Live restore target {target_path} collides with the history database.")
+        backup_path: Path | None = None
+        damaged_files: tuple[tuple[Path, Path], ...] = ()
         if target_kind == "file":
             backup_dir = self.rollback_root / f"history-{len(self._journal_order):04d}"
-            backup_path = store._create_rollback_snapshot(backup_dir)
-            if backup_path is None:
-                raise ValueError("Unable to create rollback snapshot for the live history database.")
-            backup_path = Path(backup_path)
-            self._fsync_file(backup_path)
-            self._fsync_directory(backup_path.parent)
-            self._fsync_directory(self.rollback_root)
-            entry = _ImportRollbackEntry(
-                target_path=target_path,
-                kind="history",
-                expected_kind="file",
-                backup_path=backup_path,
-                history_store=store,
-            )
-        else:
-            entry = _ImportRollbackEntry(
-                target_path=target_path,
-                kind="history",
-                expected_kind="file",
-                history_store=store,
-            )
+            try:
+                raw_backup = store._create_rollback_snapshot(backup_dir)
+            except Exception as snapshot_error:
+                if not is_database_corruption_error(snapshot_error):
+                    raise
+                damaged_files = set_aside_damaged_history(store)
+                self.set_aside_history_files.extend(str(aside) for _, aside in damaged_files)
+            else:
+                if raw_backup is None:
+                    raise ValueError("Unable to create rollback snapshot for the live history database.")
+                backup_path = Path(raw_backup)
+                self._fsync_file(backup_path)
+                self._fsync_directory(backup_path.parent)
+                self._fsync_directory(self.rollback_root)
+        entry = _ImportRollbackEntry(
+            target_path=target_path, kind="history", expected_kind="file",
+            backup_path=backup_path, history_store=store,
+            mutated=bool(damaged_files), damaged_history_files=damaged_files,
+        )
         self._journal[journal_key] = entry
         self._journal_order.append(journal_key)
         return entry
@@ -1917,7 +1914,9 @@ class _ImportActivationTransaction:
             return
         if entry.history_store is None:
             raise RuntimeError("Rollback history store is missing.")
-        if entry.backup_path is None:
+        if entry.damaged_history_files:
+            restore_damaged_history(entry.history_store, entry.damaged_history_files)
+        elif entry.backup_path is None:
             failures: list[tuple[str, Exception]] = []
             for suffix in ("", "-shm", "-wal"):
                 sidecar_path = Path(f"{entry.target_path}{suffix}")
@@ -4075,6 +4074,7 @@ class SystemBackupService:
             "restored_history_database": history_restored,
             "restored_paths": restored_paths,
             "preserved_absent_groups": preserved_absent_groups,
+            "set_aside_history_files": list(transaction.set_aside_history_files),
         }
 
     def _load_app_settings(self) -> Settings:

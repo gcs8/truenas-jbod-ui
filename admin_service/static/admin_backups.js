@@ -1053,9 +1053,27 @@
                 ? Object.keys(payload.restart_failures).join(",")
                 : "",
             });
+            const setAsideHistoryFiles = Array.isArray(payload.set_aside_history_files)
+              ? payload.set_aside_history_files.filter(Boolean)
+              : [];
+            const setAsideDetail = setAsideHistoryFiles.length
+              ? ` Set aside damaged history files: ${setAsideHistoryFiles.join(", ")}.`
+              : "";
             const node = scope.result("");
-            if (node) deps.renderMaintenanceResult(node, "Restored", outcome);
-            setBanner(outcome.ok ? "Backup restored." : `Backup restored, but ${outcome.sentence}`, outcome.ok ? "success" : "error");
+            if (node) {
+              deps.renderMaintenanceResult(node, "Restored", outcome);
+              if (setAsideDetail) {
+                if (typeof node.append === "function") node.append(setAsideDetail);
+                else node.textContent = `${node.textContent || ""}${setAsideDetail}`;
+              }
+            }
+            if (!outcome.ok) {
+              setBanner(`Backup restored, but ${outcome.sentence}${setAsideDetail}`, "error");
+            } else if (setAsideDetail) {
+              setBanner(`Backup restored.${setAsideDetail}`, "info");
+            } else {
+              setBanner("Backup restored.", "success");
+            }
             const passphrase = els.dialog?.querySelector("#backup-restore-passphrase");
             if (passphrase) passphrase.value = "";
           }

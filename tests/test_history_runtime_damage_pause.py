@@ -61,6 +61,9 @@ class CorruptionClassifierTests(unittest.TestCase):
     def test_only_sqlite_damage_counts(self) -> None:
         self.assertTrue(is_database_corruption_error(MALFORMED))
         self.assertTrue(is_database_corruption_error(NOT_A_DATABASE))
+        schema_corrupt = sqlite3.DatabaseError("malformed database schema (bad)")
+        schema_corrupt.sqlite_errorcode = sqlite3.SQLITE_CORRUPT
+        self.assertTrue(is_database_corruption_error(schema_corrupt))
         try:
             try:
                 raise MALFORMED
