@@ -257,8 +257,9 @@ class UserActionsDuringBackgroundRefreshTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200, content)
         bay = next(slot for slot in json.loads(content)["snapshot"]["slots"] if slot["slot"] == 0)
         self.assertEqual(bay["serial"], "SYNTH-SN-0002")
-        # Rebuild after the invalidation without repeating the background read.
-        self.assert_budget_respected(reads=2)
+        # The background read finished before the save began. Only the view
+        # was still building, so the save must read the enclosure again.
+        self.assert_budget_respected(reads=3)
 
     async def test_page_reload_after_a_rename_while_the_readback_still_runs(self) -> None:
         release = asyncio.Event()

@@ -1418,7 +1418,7 @@ class RouteContractTests(unittest.TestCase):
         )
         self.assertEqual(
             [call.kwargs for call in service.get_snapshot.await_args_list if call.kwargs.get("force_refresh")],
-            [{"force_refresh": True, "force_source_refresh": led_changed, "selected_enclosure_id": "shelf-a"}],
+            [{"force_refresh": True, "selected_enclosure_id": "shelf-a"}],
         )
 
     def mapping_save_http_result(self, *, origin="http://127.0.0.1", **options):

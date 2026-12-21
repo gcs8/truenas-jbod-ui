@@ -948,7 +948,7 @@ async def readback_after_write(
     *,
     enclosure_id: str | None,
     force_refresh: bool | None,
-    force_source_refresh: bool | None = None,
+    reuse_sources: bool = False,
     fallback: Any | None,
     change: str,
 ) -> tuple[Any, str | None]:
@@ -960,8 +960,8 @@ async def readback_after_write(
     failed. Without such a view, answer a retryable 503 that says it was stored.
     """
     options: dict[str, Any] = {} if force_refresh is None else {"force_refresh": force_refresh}
-    if force_source_refresh is not None:
-        options["force_source_refresh"] = force_source_refresh
+    if reuse_sources:
+        options["force_source_refresh"] = False
     try:
         snapshot = await service.get_snapshot(**options, selected_enclosure_id=enclosure_id)
     except (SnapshotRefreshWaitTimeout, SnapshotRefreshResultUnavailable) as exc:
