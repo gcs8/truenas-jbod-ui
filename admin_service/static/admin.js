@@ -5888,7 +5888,7 @@
       throw new Error("Generate the SSH key pair first, then run the one-time bootstrap.");
     }
     if (mode === "none") {
-      throw new Error("Password-only mode does not provide a service key for bootstrap. Switch SSH Key Source to Reuse Existing Key Pair or Manual Path first.");
+      throw new Error("Password only (no key) does not provide a service key for bootstrap. Under SSH Key Source, choose “Use an existing key” or “Type a path”.");
     }
     const manualPath = elements.setupSshKeyPath?.value?.trim() || "";
     const selectedKey = mode === "reuse" ? getSshKeyByName(elements.setupSshExistingKey?.value)

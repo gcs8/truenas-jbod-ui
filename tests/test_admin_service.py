@@ -2412,7 +2412,7 @@ class MainAppBoundaryTests(unittest.TestCase):
         self.assertIn('setupSshSudoPasswordField.classList.toggle("hidden", !savedSudoSupported)', script_text)
         self.assertIn("VMware ESXi does not use the one-time Linux service-account bootstrap.", script_text)
         self.assertIn("VMware ESXi does not use the Linux sudoers/bootstrap path.", script_text)
-        self.assertIn("Password-only mode does not provide a service key for bootstrap.", script_text)
+        self.assertIn("Password only (no key) does not provide a service key for bootstrap.", script_text)
         self.assertIn("midclt user.update", script_text)
         self.assertIn("platformSupportsEsxiHostPrep", script_text)
         self.assertIn("/api/admin/esxi-host-prep/upload", script_text)
