@@ -54,7 +54,7 @@ async function openFixture(page, { platformBindings = false, beforeCandidate = n
       return route.abort();
     }
     if (url.pathname === "/") return route.fulfill({ contentType: "text/html", body: fixtureHtml });
-    if (["admin.js", "admin_backup_model.js", "admin_backups.js", "admin_profile_model.js", "admin.css"].some((name) => url.pathname === `/static/${name}`)) {
+    if (["admin.js", "admin_backup_model.js", "admin_backups.js", "admin_profile_model.js", "admin.css", "logo.svg"].some((name) => url.pathname === `/static/${name}`)) {
       // Optional exact predecessor bytes allow semantic RED replay without editing the candidate.
       const source = url.pathname === "/static/admin.js" && process.env.ADMIN_DRAFT_SCRIPT
         ? path.resolve(process.env.ADMIN_DRAFT_SCRIPT) : path.join(root, "admin_service", url.pathname);
@@ -185,7 +185,8 @@ print(json.dumps(serialize_systems(load_settings(create_directories=False))[0]))
   });
   await page.goto("https://admin.example.test/");
   await page.locator('[data-existing-system-id="box"]').click();
-  await expect(page.locator("#setup-ssh-key-help")).toHaveText("Default: /run/ssh/id_truenas (not set in config)");
+  await expect(page.locator("#setup-ssh-key-help")).toContainText("No key selected");
+  await expect(page.locator("#setup-ssh-key-path")).toHaveValue("");
   await page.locator("#setup-system-label").fill("Renamed");
   for (const passwordOnly of [false, true]) {
     if (passwordOnly) {
@@ -195,8 +196,9 @@ print(json.dumps(serialize_systems(load_settings(create_directories=False))[0]))
     const posted = page.waitForRequest(r => r.method() === "POST" && r.url().endsWith("/api/admin/system-setup"));
     await page.locator("#setup-create-button").click();
     const body = (await posted).postDataJSON();
-    expect(body.ssh_key_path).toBe(passwordOnly ? "" : "/run/ssh/id_truenas");
-    expect(configStep(body)).toMatchObject({ label: "Renamed", ssh_key_path: body.ssh_key_path, ssh_key_path_explicit: passwordOnly });
+    expect(body.ssh_key_path).toBe(passwordOnly ? "" : undefined);
+    expect(configStep(body)).toMatchObject({ label: "Renamed", ssh_key_path: passwordOnly ? "" : "/run/ssh/id_truenas",
+      ssh_key_path_explicit: passwordOnly });
   }
 });
 
@@ -1259,7 +1261,7 @@ for (const operation of ["trust", "import", "HA discovery", "key refresh", "key 
         await page.locator("#setup-ssh-key-mode").selectOption("reuse");
         await page.locator("#setup-refresh-keys-button").click();
         await expect(page.locator("#admin-status-banner")).toContainText("SSH key list refreshed");
-        await page.locator("#setup-ssh-key-mode").selectOption("reuse");
+        await page.locator("#setup-ssh-existing-key").selectOption("synthetic-old");
       }
       if (operation === "key generation") await page.locator("#setup-ssh-key-mode").selectOption("generate");
       if (operation === "bootstrap") {
@@ -1276,7 +1278,8 @@ for (const operation of ["trust", "import", "HA discovery", "key refresh", "key 
     if (operation === "key refresh") {
       p.state.ssh_keys = [{ name: "synthetic-new", runtime_private_path: "/synthetic/new-key" }];
       await page.locator("#setup-refresh-keys-button").click();
-      field = page.locator("#setup-ssh-key-path"); expected = "/synthetic/new-key";
+      // The selected key disappeared. Do not silently install its replacement.
+      field = page.locator("#setup-ssh-key-path"); expected = "";
     } else if (operation === "profile removal refresh") {
       p.state.profiles = [];
       await page.locator("#refresh-state-button").click();
@@ -1364,6 +1367,7 @@ for (const operation of ["TLS trust", "HA discovery", "key refresh", "custom pro
       await page.locator("#setup-ssh-enabled").check();
       await page.locator("#setup-ssh-key-mode").selectOption("reuse");
       await page.locator("#setup-refresh-keys-button").click();
+      await page.locator("#setup-ssh-existing-key").selectOption("synthetic-key");
       await expect(page.locator("#setup-ssh-key-path")).toHaveValue("/synthetic/key");
     } else if (operation === "custom profile") {
       await page.locator("#setup-profile").selectOption("synthetic-profile");

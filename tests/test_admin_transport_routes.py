@@ -154,6 +154,7 @@ class AdminTransportRouteReplacementTests(unittest.TestCase):
         from app.config import SSHConfig
         from app.models.domain import SSHHostKeyTrustRequest, SystemSetupBootstrapRequest
         from app.services.ssh_probe import SSHProbe
+        from tests.account_bootstrap_fixture import SYNTHETIC_PUBLIC_KEY
 
         check = _app_endpoint("preflight_service_account")
         trust = self._endpoint("trust_ssh_host_key")
@@ -163,7 +164,7 @@ class AdminTransportRouteReplacementTests(unittest.TestCase):
         target = name.lower()
         params = dict(host=host.lower(), port=2222)
         request = SystemSetupBootstrapRequest(**params, bootstrap_user="root", bootstrap_key_path="unused",
-                                              service_key_path="unused", platform="linux")
+                                              service_public_key=SYNTHETIC_PUBLIC_KEY, platform="linux")
 
         def handshake(client, **options):
             client._transport = MagicMock()

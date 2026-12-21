@@ -866,6 +866,17 @@ h3 {
   overflow-wrap: anywhere;
 }
 
+#setup-ssh-key-help,
+#setup-bootstrap-key-problem,
+#setup-preflight-result {
+  overflow-wrap: anywhere;
+}
+
+#setup-reuse-key-panel .field,
+#setup-ssh-existing-key {
+  min-width: 0;
+}
+
 #setup-bootstrap-fields.is-disabled {
   opacity: 0.7;
 }

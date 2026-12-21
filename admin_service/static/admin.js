@@ -4692,7 +4692,8 @@
       return;
     }
     if (!state.sshKeys.length) {
-      elements.setupSshExistingKey.innerHTML = '<option value="">No key selected</option>';
+      elements.setupSshExistingKey.innerHTML = state.loadedSystemId
+        ? '<option value="">No key selected</option>' : '<option value="">No SSH keys found</option>';
       elements.setupSshExistingKey.value = "";
       return;
     }
@@ -5651,8 +5652,9 @@
         : [],
       ssh_port: Number(elements.setupSshPort?.value) || 22,
       ssh_user: sshUser,
-      // A disabled SSH section must not clear a binding Admin cannot see.
-      ssh_key_path: !sshEnabled && !sshKeyPath && loadedSystem?.ssh_key_id ? undefined : sshKeyPath,
+      // Omission preserves an unbound or unavailable selection on unrelated
+      // edits. Password only still sends an explicit empty string.
+      ssh_key_path: loadedSystem && sshKeyMode === "reuse" && !sshKeyPath ? undefined : sshKeyPath,
       ssh_password: collectSecretField(elements.setupSshPassword, loadedSystem, "ssh_password_configured", "ssh_password", {
         preserve: preserveRedactedSecrets,
       }),
@@ -8212,6 +8214,7 @@
     }
     if (
       payload.ssh_enabled
+      && !(payload.replace_existing && payload.ssh_key_path === undefined)
       && normalizeKeyMode(elements.setupSshKeyMode?.value) === "reuse"
       && !getSshKeyByName(elements.setupSshExistingKey?.value)
     ) {
