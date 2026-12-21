@@ -26,7 +26,7 @@ For [v0.24.7](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOT
   including `history_db`. Two intervals after cleanup first waits for a usable
   backup, History can report `degraded` without authorizing cleanup.
 
-For [v0.24.6](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.6.md):
+For [v0.24.6](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/archive/RELEASE_NOTES_0.24.6.md):
 
 - **QuantaStor:** After upgrading to v0.24.6, rerun **Set up the user** on each
   node. Confirm that each node shows SMART counters for encrypted bays. We
