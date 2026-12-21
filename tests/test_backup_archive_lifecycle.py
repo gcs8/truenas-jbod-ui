@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import hashlib
 import os
 import sqlite3
@@ -11,6 +12,7 @@ import unittest
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 from history_service.backup_archive.catalog import (
     CATALOG_SCHEMA_VERSION,
@@ -1083,6 +1085,7 @@ class OutageAndAgeFloorTests(CatalogCase):
         self.remote_empty.mkdir()
         self.scratch = base / "scratch"
         self.scratch.mkdir()
+        self._run_seq = 0
 
     def _digest(self, record: ArtifactRecord, target) -> tuple[int, str]:
         readback = self.scratch / "readback"
@@ -1091,24 +1094,28 @@ class OutageAndAgeFloorTests(CatalogCase):
             return int(size), str(sha)
         except ArchiveDownloadTooLargeError:
             return record.size + 1, ""
-        except FileNotFoundError:
-            raise
         except Exception as exc:
+            for candidate in (exc, exc.__cause__):
+                if isinstance(candidate, FileNotFoundError) or (
+                    isinstance(candidate, OSError) and candidate.errno == errno.ENOENT
+                ):
+                    raise FileNotFoundError(record.name) from exc
             raise KeeperCheckUnavailable("keeper-readback-failed") from exc
         finally:
             readback.unlink(missing_ok=True)
 
     def _seed_remote(self, count: int, *, anchor: datetime = NOW) -> list[ArtifactRecord]:
         records: list[ArtifactRecord] = []
+        prefix = f"r{self._run_seq}"
         for i in range(count):
             created_at = anchor - timedelta(days=count - 1 - i)
-            data = f"full-copy-{i:04d}".encode()
-            name = f"full/copy-{i:04d}.tar.zst"
+            data = f"full-{prefix}-copy-{i:04d}".encode()
+            name = f"full/{prefix}-copy-{i:04d}.tar.zst"
             (self.remote_real / name).write_bytes(data)
             records.append(
                 self.catalog.add(
                     ArtifactRecord(
-                        artifact_id=f"full-{i:04d}",
+                        artifact_id=f"full-{prefix}-{i:04d}",
                         backup_class="full",
                         location="nas",
                         name=name,
@@ -1123,6 +1130,7 @@ class OutageAndAgeFloorTests(CatalogCase):
         return records
 
     def _clear_remote_and_catalog(self) -> None:
+        self._run_seq += 1
         for path in (self.remote_real / "full").glob("*"):
             path.unlink()
         for record in self.catalog.list(backup_class="full", location="nas"):
@@ -1162,11 +1170,11 @@ class OutageAndAgeFloorTests(CatalogCase):
                         self.local_dir, remote=lambda _loc: LocalDirectoryTarget(self.remote_real)
                     )
                     new_data = b"full-copy-return"
-                    new_name = "full/copy-return.tar.zst"
+                    new_name = f"full/r{self._run_seq}-return.tar.zst"
                     (self.remote_real / new_name).write_bytes(new_data)
                     self.catalog.add(
                         ArtifactRecord(
-                            artifact_id="full-return",
+                            artifact_id=f"full-r{self._run_seq}-return",
                             backup_class="full",
                             location="nas",
                             name=new_name,
@@ -1238,8 +1246,7 @@ class OutageAndAgeFloorTests(CatalogCase):
                 if item.record.artifact_id != unreadable.artifact_id
             ),
         )
-        with contextlib.ExitStack():
-            target.delete = recording_delete  # type: ignore[method-assign]
+        with patch.object(target, "delete", side_effect=recording_delete):
             result = manager.apply(
                 single_plan, local_target_resolver(self.local_dir, remote=lambda _loc: target), now=lambda: later
             )
@@ -1302,11 +1309,11 @@ class OutageAndAgeFloorTests(CatalogCase):
 
         # 1-year clock jump with one new +1y backup: keeps 3 copies (2 pre-jump).
         jump_data = b"full-clock-jump"
-        jump_name = "full/copy-jump.tar.zst"
+        jump_name = f"full/r{self._run_seq}-jump.tar.zst"
         (self.remote_real / jump_name).write_bytes(jump_data)
         self.catalog.add(
             ArtifactRecord(
-                artifact_id="full-jump",
+                artifact_id=f"full-r{self._run_seq}-jump",
                 backup_class="full",
                 location="nas",
                 name=jump_name,
