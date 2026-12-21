@@ -34,7 +34,7 @@ The first slow collection that skips a due cleanup for lack of a usable FULL bac
 
 - The image build explicitly requests Debian's `login.defs` and `passwd` updates. The production container smoke test requires both at `1:4.17.5-0+deb13u1` or newer for CVE-2026-150246. Refs #1883, #1884.
 - Admin returns 502 for backup downloads when the scheduler sends an unparseable `Content-Length`. Slot history returns 404 for a missing saved view or slot. Refs #1891, #1893.
-- NVMe heat-map labels have better contrast, and long Storage Fabric diagnostic events wrap inside their cards. Refs #1903, #1904.
+- On NVMe heat-map tiles, only the line showing the serial number and pool has better contrast. The slot label and device name remain dim. Long Storage Fabric diagnostic events now wrap inside their cards. Refs #1903, #1904, [#1922](https://github.com/gcs8/truenas-jbod-ui/issues/1922).
 - The Python base image and runtime dependencies were refreshed, including boto3, FastAPI, Uvicorn, PyYAML and the Prometheus client. Refs #1887, #1888.
 
 For earlier upgrades, see the [v0.24.6 notes](RELEASE_NOTES_0.24.6.md) and [Upgrading](https://github.com/gcs8/truenas-jbod-ui/wiki/Upgrading). See the [changelog](../CHANGELOG.md) for the full change list.
