@@ -8586,7 +8586,7 @@ class InventoryService(
                 platform_context = self._build_esxi_platform_context(ssh_data)
                 if "ssh" in sources and sources["ssh"].unavailable_reason == "storcli_missing":
                     for slot in slots:
-                        if not slot.presence_known:
+                        if slot_occupancy(slot) == "unknown":
                             slot.raw_status["storcli_missing"] = True
         elif self.system.truenas.platform == "scale" and selected_meta.get("unmapped_ses_elements"):
             platform_context = {
