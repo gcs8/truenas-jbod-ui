@@ -4760,7 +4760,7 @@
     }
     const path = elements.setupSshKeyPath?.value.trim();
     if (path && path === state.implicitSshKeyPath) {
-      elements.setupSshKeyHelp.textContent = `Admin default: ${path} (not set in config here)`;
+      elements.setupSshKeyHelp.textContent = `Default: ${path} (not set in config)`;
     } else if (path && path === state.missingSshKeyPath) {
       elements.setupSshKeyHelp.textContent = `Platform key no longer available. Kept ${path}. Verify it before saving.`;
     } else {
