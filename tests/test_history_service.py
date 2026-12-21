@@ -7232,6 +7232,25 @@ class HistoryCollectorTests(unittest.TestCase):
 
             self.assertFalse(competing_mutation_entered)
 
+    def test_segmented_retention_defers_to_full_without_consuming_the_backup(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            now = datetime(2030, 1, 2, 12, tzinfo=timezone.utc)
+            settings = HistorySettings(
+                sqlite_path=str(Path(temp_dir) / "history.db"),
+                segment_catalog_path=str(Path(temp_dir) / "segments" / "catalog.json"),
+            )
+            store = HistoryStore(settings.sqlite_path, segment_catalog_path=settings.segment_catalog_path)
+            collector = HistoryCollector(settings, store)
+            with history_write_lock(store.file_path, blocking=False):
+                collector._run_retention_if_due(now, backup_succeeded=True, backup_at=now)
+            self.assertEqual(collector.retention_consecutive_failures, 0)
+            self.assertIn("lock", str(collector.last_retention_skip_reason))
+            self.assertIsNone(collector.last_retention_attempt_at)
+            later = now + timedelta(minutes=1)
+            collector._run_retention_if_due(later, backup_succeeded=True, backup_at=now)
+            self.assertEqual(collector.last_retention_at, later.isoformat())
+            self.assertIsNone(collector.last_retention_skip_reason)
+
     def test_segmented_retention_consumption_survives_collector_restart(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             now = datetime(2030, 1, 2, 12, 0, tzinfo=timezone.utc)
