@@ -1207,14 +1207,47 @@ test("loaded selection and explicit discard establish clean generations, but new
   await expectDiscard(page); clean(p);
 });
 
-test("preflight blocks setup for the checked host until a successful recheck", async ({ page }) => {
-  const pending = await openFixture(page);
+async function enableBootstrap(page) {
   await page.locator("#setup-ssh-enabled").check();
   await page.locator("#setup-ssh-key-mode").selectOption("manual");
   await page.locator("#setup-ssh-key-path").fill("/synthetic/key");
   await page.locator("#setup-ssh-user").fill("reader");
   await page.locator("#setup-bootstrap-enabled").check();
   await page.locator("#setup-bootstrap-key-path").fill("/synthetic/setup-key");
+}
+
+test("Trust and Replace use the checked system even without a saved command list", async ({ page }) => {
+  const pending = await openFixture(page);
+  await enableBootstrap(page);
+  const fingerprint = `SHA256:${"A".repeat(43)}`;
+  const checks = [], writes = [];
+  await page.route("**/api/admin/system-setup/preflight", (route) => {
+    const request = route.request().postDataJSON();
+    checks.push(request);
+    const previous = checks.length === 1 ? null : `SHA256:${"B".repeat(43)}`;
+    return route.fulfill({json: {ok: false, results: [{host: request.host, port: request.port,
+      status: "fail", code: "host_key_rejected", guidance: `Verify ${fingerprint}`,
+      fingerprint, previous_fingerprint: previous}]}});
+  });
+  await page.route("**/api/admin/ssh-keys/trust-host", (route) => {
+    const request = route.request().postDataJSON();
+    writes.push(request);
+    return route.fulfill({json: {ok: true, action: request.action, fingerprint}});
+  });
+  for (const action of ["trust", "replace"]) {
+    await page.locator("#setup-preflight-button").click();
+    page.once("dialog", (dialog) => dialog.accept());
+    await page.locator(`#setup-${action}-host-key`).click();
+    await expect(page.locator("#setup-preflight-result")).toContainText(`Saved ${fingerprint}`);
+  }
+  expect(writes.map((request) => request.action)).toEqual(["trust", "replace"]);
+  for (const request of [...writes, ...checks]) expect(request.system_id).toBe("system-a");
+  clean(pending);
+});
+
+test("preflight blocks setup for the checked host until a successful recheck", async ({ page }) => {
+  const pending = await openFixture(page);
+  await enableBootstrap(page);
   const check = page.locator("#setup-preflight-button");
   const setup = page.locator("#setup-bootstrap-button");
   const result = page.locator("#setup-preflight-result");

@@ -49,6 +49,53 @@ class BootstrapWriteCapabilityTests(unittest.IsolatedAsyncioTestCase):
         service.settings.config_file = self.config
         return service
 
+    async def test_admin_checks_and_pins_only_the_selected_system_on_a_shared_host(self):
+        import paramiko
+        from tests.test_admin_auth import ADMIN_TEST_PUBLIC_ORIGIN, create_app, invoke_asgi
+        from app.config import Settings
+
+        host = "shared.example.test"
+        first, second = (Path(self.root) / name for name in ("first", "second"))
+        settings = Settings(config_file=self.config, systems=[
+            SystemConfig(id=name, ssh=SSHConfig(host=host, known_hosts_path=str(path)))
+            for name, path in (("a", first), ("b", second))
+        ])
+        key = paramiko.ECDSAKey.generate()
+        changed = paramiko.ECDSAKey.generate()
+        app = create_app()
+
+        async def post(route, **payload):
+            status, _, body = await invoke_asgi(
+                app, "/api/admin/" + route, method="POST", origin=ADMIN_TEST_PUBLIC_ORIGIN,
+                request_body=json.dumps(dict(host=host, port=22, **payload)).encode(),
+            )
+            return status, json.loads(body)
+
+        def handshake(client, **kwargs):
+            pinned = client.get_host_keys().lookup(host)
+            if pinned:
+                raise paramiko.BadHostKeyException(host, changed, pinned[key.get_name()])
+            client._policy.missing_host_key(client, host, key)
+
+        with (patch("admin_service.routes.reload_app_settings", return_value=settings),
+              patch.object(SSHProbe, "_connect_socket"), patch.object(paramiko.SSHClient, "connect", handshake)):
+            trust = dict(action="trust", fingerprint=key.fingerprint)
+            self.assertEqual((await post("ssh-keys/trust-host", system_id="b", **trust))[0], 200)
+            self.assertFalse(first.exists())
+            self.assertTrue(paramiko.HostKeys(str(second)).check(host, key))
+            for route in ("preflight", "bootstrap"):
+                with self.subTest(route=route):
+                    _, report = await post("system-setup/" + route, system_id="b", platform="linux",
+                                           bootstrap_user="root", bootstrap_password="fixture",
+                                           service_public_key=SYNTHETIC_PUBLIC_KEY)
+                    self.assertEqual(report["results"][0]["previous_fingerprint"], key.fingerprint)
+            for system_id in (None, "removed"):
+                with self.subTest(system_id=system_id):
+                    status, error = await post("ssh-keys/trust-host", system_id=system_id, **trust)
+                    self.assertEqual(status, 409)
+                    self.assertIn("saved system", error["detail"])
+            self.assertFalse(first.exists())
+
     async def capability(self, service):
         snapshot = await service.get_snapshot(force_refresh=True, selected_enclosure_id=SHELF)
         capabilities = snapshot.model_dump(mode="json")["capabilities"]
