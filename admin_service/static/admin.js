@@ -1328,7 +1328,8 @@
       return;
     }
     field.value = "";
-    field.placeholder = configured ? "Saved value retained unless replaced" : "";
+    field.placeholder = configured ? "Saved value retained unless replaced"
+      : state.loadedSystemId ? "Not visible to Admin" : "";
   }
 
   // #954: compare hosts the way the server's credential authority does: scheme
@@ -4752,13 +4753,13 @@
     }
     const missing = state.missingSshKeyId ? ` Platform key '${state.missingSshKeyId}' is unavailable.` : "";
     const problem = mode === "generate" ? "Create the SSH key pair before setting up the user."
-      : mode === "none" ? "Saving Password only clears this system's key. Choose a key to set up the user."
+      : mode === "none" ? "Saving “Password only” clears this system's SSH key selection without deleting the key."
         : selectedKey || (mode === "manual" && elements.setupSshKeyPath?.value.trim()) ? ""
           : `No key selected.${missing} Choose the system's key under SSH Key Source.`;
     if (elements.setupBootstrapKeyProblem) {
       elements.setupBootstrapKeyProblem.textContent = problem;
-      // The picker already shows the reason in reuse and manual modes.
-      elements.setupBootstrapKeyProblem.hidden = !problem || mode === "reuse" || mode === "manual";
+      // Only generation needs a separate explanation below the picker.
+      elements.setupBootstrapKeyProblem.hidden = !problem || mode !== "generate";
       if (problem) elements.setupBootstrapButton.disabled = true;
     }
     if (mode === "reuse") {
@@ -4777,7 +4778,7 @@
       return;
     }
     if (mode === "none") {
-      elements.setupSshKeyHelp.textContent = "The app will log in with the SSH password only.";
+      elements.setupSshKeyHelp.textContent = problem;
       return;
     }
     const path = elements.setupSshKeyPath?.value.trim();
@@ -5847,9 +5848,14 @@
       setBanner("Turn on the QuantaStor HA option first.", "error");
       return;
     }
-    state.haNodesLoading = true;
     syncHaNodesFromInputs();
     const setupPayload = collectSetupPayload({ preserveRedactedSecrets: true });
+    if (!setupPayload.api_password) {
+      setBanner("Enter the QuantaStor API password to load nodes. Admin can't use credentials supplied only to the main UI.", "error");
+      elements.setupApiPassword?.focus();
+      return;
+    }
+    state.haNodesLoading = true;
     renderQuantastorHaSection();
     const owner = captureAdminEditorOperation("ha-discovery");
     renderStorageViews();
@@ -5909,7 +5915,7 @@
       throw new Error("Generate the SSH key pair first, then run the one-time bootstrap.");
     }
     if (mode === "none") {
-      throw new Error("Password-only mode does not provide a service key for bootstrap. Switch SSH Key Source to Reuse Existing Key Pair or Manual Path first.");
+      throw new Error("Password only (no key) does not provide a service key for bootstrap. Under SSH Key Source, choose “Use an existing key” or “Type a path”.");
     }
     const manualPath = elements.setupSshKeyPath?.value?.trim() || "";
     const selectedKey = mode === "reuse" ? getSshKeyByName(elements.setupSshExistingKey?.value)

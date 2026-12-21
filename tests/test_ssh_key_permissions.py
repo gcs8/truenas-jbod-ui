@@ -118,6 +118,29 @@ class SSHKeyPermissionTests(unittest.TestCase):
                 with self.assertRaisesRegex(FileNotFoundError, "absent"):
                     SSHProbe(missing).open_client()
 
+    def test_selecting_platform_key_named_like_implicit_default_saves_key_id(self):
+        from app.config import load_settings
+        from app.models.domain import SystemSetupRequest
+        from app.services.system_setup import SystemSetupService
+
+        config = Path(self.settings.config_file)
+        config.write_text("systems: [{id: box, ssh: {enabled: true}}]")
+        public, runtime = self.root / "public", self.root / "runtime"
+        public.mkdir()
+        key = SSHKeyManager(str(config)).generate_keypair("source")
+        (public / "id_truenas.pub").write_text(key["public_key"])
+        with patch.dict(os.environ, APP_CONFIG_PATH=str(config), KEY_LIBRARY_EXTERNAL_DIR=str(public),
+                        KEY_LIBRARY_EXTERNAL_RUNTIME_DIR=str(runtime)):
+            SystemSetupService(str(config)).save_system(SystemSetupRequest(
+                system_id="box", label="Box", platform="linux", truenas_host="example.test",
+                ssh_enabled=True, ssh_host="example.test", ssh_user="reader", replace_existing=True,
+                ssh_key_path=str(runtime / "id_truenas"),
+            ))
+            saved = yaml.safe_load(config.read_bytes())["systems"][0]["ssh"]
+            self.assertEqual(saved.get("key_id"), "id_truenas")
+            self.assertNotIn("key_path", saved)
+            self.assertEqual(load_settings(create_directories=False).systems[0].ssh.key_path, str(runtime / "id_truenas"))
+
     def test_legacy_platform_lookup_preserves_managed_and_unmatched_paths(self):
         from app.config import load_settings
 

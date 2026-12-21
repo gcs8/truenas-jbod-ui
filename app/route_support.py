@@ -11,7 +11,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
@@ -57,6 +57,7 @@ from app.services.inventory import (
     SnapshotStateBusyError,
     SystemRetentionBusyError,
     SplitEnclosureError,
+    StorageViewHistoryTargetNotFound,
     SystemRetentionTooLargeError,
     UnknownEnclosureError,
     public_smart_failure_message,
@@ -140,6 +141,7 @@ ENCLOSURE_LAYOUT_UNAVAILABLE_DETAIL = "Unable to resolve selected enclosure layo
 
 EXCEPTION_RESPONSES: dict[type[Exception], ErrorResponseSpec] = {
     SystemNotConfiguredError: ErrorResponseSpec(status_code=404),
+    StorageViewHistoryTargetNotFound: ErrorResponseSpec(status_code=404),
     UnknownEnclosureError: ErrorResponseSpec(status_code=404, detail=UNKNOWN_ENCLOSURE_DETAIL),
     # A pre-#1000 combined shelf id: still 404, but the detail names the
     # separate shelves instead of calling the id unknown (#1006).
@@ -1157,11 +1159,11 @@ def ui_writable_directories(settings: Settings) -> list[str]:
 
 
 def split_known_hosts_paths(settings: Settings) -> tuple[list[str], list[KnownHostsFile]]:
-    """Known-hosts files in use, split into (derived default, operator-configured).
+    """Return paths needing a writable data folder and all files to probe.
 
-    The derived ``<data>/known_hosts`` lives in the data folder and is probed
-    with it. A configured path (e.g. a host bind mount) gets its own check,
-    which reports a missing folder instead of creating one.
+    A writable data folder does not imply an existing pin file is writable.
+    Only derived paths contribute a folder: a missing operator mount must
+    still be reported rather than created.
     """
     placeholders = known_hosts_placeholder_paths(settings.config_file)
     files: list[KnownHostsFile] = []
@@ -1175,27 +1177,24 @@ def split_known_hosts_paths(settings: Settings) -> tuple[list[str], list[KnownHo
     if settings.ssh.known_hosts_path:
         files.append(KnownHostsFile(settings.ssh.known_hosts_path, auto_pin=False))
 
-    derived: list[str] = []
-    configured: list[KnownHostsFile] = []
-    for file in merge_known_hosts_files(files):
-        if is_placeholder_known_hosts_path(file.path, placeholders):
-            derived.append(file.path)
-        else:
-            configured.append(file)
-    return derived, configured
+    merged = [
+        replace(file, derived=is_placeholder_known_hosts_path(file.path, placeholders))
+        for file in merge_known_hosts_files(files)
+    ]
+    return [file.path for file in merged if file.derived], merged
 
 
 def startup_storage_problems(settings: Settings) -> list[str]:
-    _, configured_known_hosts = split_known_hosts_paths(settings)
+    _, known_hosts_files = split_known_hosts_paths(settings)
     return [
         *probe_writable_directories(ui_writable_directories(settings)),
-        *probe_known_hosts_files(configured_known_hosts),
+        *probe_known_hosts_files(known_hosts_files),
     ]
 
 
 def startup_known_hosts_warnings(settings: Settings) -> list[str]:
-    _, configured_known_hosts = split_known_hosts_paths(settings)
-    return probe_read_only_known_hosts_files(configured_known_hosts)
+    _, known_hosts_files = split_known_hosts_paths(settings)
+    return probe_read_only_known_hosts_files(known_hosts_files)
 
 
 def known_hosts_warnings_for(request: Request) -> list[str]:
@@ -1242,8 +1241,9 @@ def refresh_storage_problems(request: Request) -> list[str]:
         if isinstance(checked_at, (int, float)) and now - checked_at < STORAGE_REPROBE_SECONDS:
             return list(previous)
         known_hosts_files = tuple(getattr(app_state, "known_hosts_files", None) or ())
+        directory_problems = probe_writable_directories(directories)
         known_hosts_problems, known_hosts_read_only = check_known_hosts_files(known_hosts_files)
-        current = tuple([*probe_writable_directories(directories), *known_hosts_problems])
+        current = tuple([*directory_problems, *known_hosts_problems])
         for problem in current:
             if problem not in previous:
                 logger.error("%s", problem)

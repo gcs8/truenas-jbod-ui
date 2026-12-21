@@ -486,8 +486,21 @@ retention waits for at most `HISTORY_RETENTION_BACKUP_SKIP_MAX_SECONDS`
 resumes. After that deadline retention prunes anyway and says that it ran
 without a recent backup, so a failing backup can no longer stop pruning until
 the database fills the disk. Set the value to `0` to prune immediately whatever
-the backup did. Segmented deployments keep their own gate: their retention
-consumes a sealed scheduled backup and waits for one.
+the backup did. This fallback applies only to unsegmented history.
+
+**Segmented retention requires `SCHEDULED_BACKUP_STATUS_FILE` on both the
+backup scheduler and History**, whether you use Compose, Kubernetes or another
+runtime. Mount the same status directory writable for the scheduler and
+read-only for History. Point both settings at the same file. Schedule FULL
+backups that include `history_db`.
+
+When cleanup is due and a slow collection finds no usable FULL status, the
+History dashboard and `/healthz` report why cleanup is waiting. Check file
+access and the age of the last successful FULL against
+`HISTORY_SEGMENTED_BACKUP_MAX_AGE_SECONDS`. After two
+`HISTORY_RETENTION_INTERVAL_SECONDS` intervals from the first such check in
+this process, `/healthz` reports `degraded` (HTTP 200). This deadline never
+authorizes pruning. Cleanup still requires a recent, unconsumed FULL backup.
 
 SQLite reuses pages released by pruning. The database file therefore plateaus
 near its high-water size rather than shrinking after every pass; retention does

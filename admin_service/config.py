@@ -34,7 +34,7 @@ class AdminSettings(ReadUiAuthSettings):
     container_version_probe_timeout_seconds: float = 1.5
     allow_plaintext_backup_export: bool = False
     clean_backup_targets: list[Literal["ui", "history"]] = Field(
-        default_factory=lambda: ["ui", "history"]
+        default_factory=lambda: ["ui", "history"], min_length=1
     )
     host_prep_temp_dir: str = Field(default_factory=_default_host_prep_temp_dir)
     host_prep_stale_ttl_seconds: StrictInt = Field(default=24 * 60 * 60, ge=0)
