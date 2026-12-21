@@ -48,6 +48,7 @@ for line in existing.rstrip("\n").split("\n") if existing else ():
 if not seen:
     lines.append(key)
 update = json.loads(policy)
+# Middleware stores one entry per line; normalize CRLF to LF when merging.
 update["sshpubkey"] = "\n".join(lines)
 if seen and None not in seen:
     print("restricted:", end="")
@@ -775,11 +776,19 @@ class ServiceAccountBootstrapService:
             if account_created
             else f"Provisioned {payload.service_user} on {payload.host}"
         )
+        if policy_unverified:
+            detail = "The requested sudo policy installation could not be verified. Account setup may have completed."
+        else:
+            detail = (f"{provisioned} using one-time setup credentials. "
+                      "Those bootstrap credentials were used only for this action and were not written to config.yaml.")
+            if no_slots:
+                detail += " Installed read-only permissions. Identify lights are unavailable: no SES slots found."
+            if payload.platform in {"linux", "quantastor"}:
+                detail += grant_notes(result.stdout)
         if restricted:
-            provisioned = (
-                "Warning: service login is restricted by existing SSH key options. "
-                "Verify the restrictions or choose a different service key and run setup again. "
-                "No unrestricted copy was added"
+            detail += (
+                " Warning: service login may be restricted by existing SSH key options. "
+                "No unrestricted copy was added. Verify the restrictions or choose a different service key and run setup again."
             )
         return {
             "ok": not policy_unverified,
@@ -797,14 +806,7 @@ class ServiceAccountBootstrapService:
             "sudoers_path": details.get("sudoers_path"),
             "permission_target": details.get("permission_target") or details.get("sudoers_path"),
             "key_source": key_source,
-            "detail": (
-                (f"{provisioned}. " if restricted else f"{provisioned} using one-time setup credentials. ")
-                + "Those bootstrap credentials were used only for this action and were not written to config.yaml."
-                + (" Installed read-only permissions. Identify lights are unavailable: no SES slots found." if no_slots else "")
-                + (grant_notes(result.stdout) if payload.platform in {"linux", "quantastor"} else "")
-                if not policy_unverified else
-                "The requested sudo policy installation could not be verified. Account setup may have completed."
-            ),
+            "detail": detail,
         }
 
     def _check_manual_key_path(self, path: str | None) -> None:
