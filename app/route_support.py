@@ -695,6 +695,7 @@ async def _load_live_enclosure_export_sources(
     return snapshots_by_enclosure, smart_summaries_by_enclosure
 
 
+READ_ONLY_REASON = "This installation is read-only. The operator has disabled changes."
 READ_UI_SIGN_IN_REQUIRED_REASON = "Sign in to make changes."
 READ_UI_WRITE_POLICY_UNAVAILABLE_REASON = "Changes are disabled because the sign-in settings could not be read."
 
@@ -706,6 +707,8 @@ def build_read_ui_write_policy(auth_settings: Any | None) -> dict[str, object]:
     the operator signs in. Missing or unknown settings fail closed.
     """
 
+    if getattr(auth_settings, "ui_read_only", False) is True:
+        return {"enabled": False, "mode": "read_only", "reason": READ_ONLY_REASON}
     auth_mode = getattr(auth_settings, "auth_mode", None)
     if auth_mode == "basic":
         return {
@@ -753,7 +756,13 @@ def require_read_ui_basic_credentials(request: Request) -> None:
         )
 
 
+def require_writable_ui(request: Request) -> None:
+    if resolve_read_ui_write_policy(request)["mode"] == "read_only":
+        raise HTTPException(status_code=403, detail=READ_ONLY_REASON)
+
+
 def require_read_ui_mutation_authorization(request: Request) -> None:
+    require_writable_ui(request)
     auth_settings = request.app.state.operator_auth_settings
     if auth_settings.auth_mode == "network":
         # #779, #737: the Host-derived origin is only trusted for IPs, localhost and listed names.

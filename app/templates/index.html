@@ -2,6 +2,7 @@
 {% block title %}TrueNAS JBOD Enclosure UI{% endblock %}
 {% block body %}
 {% set profile = snapshot.selected_profile %}
+{% set read_only = write_policy is defined and write_policy.mode == "read_only" %}
 {% set release_status_payload = release_status if release_status is defined and release_status else {} %}
 {% set release_note = release_status_payload.summary if release_status_payload and release_status_payload.summary else "Checking for updates..." %}
 {% if release_status_payload and release_status_payload.status == "disabled" %}{% set release_note = "" %}{% endif %}
@@ -131,9 +132,9 @@
     <button id="search-clear" class="button secondary small hidden" type="button" aria-controls="search-box">Clear search</button>
     <span id="search-summary" class="search-summary hidden" role="status"></span>
     {% if not snapshot_mode %}
-    {% if admin_launch_url %}
+    {% if admin_launch_url and not read_only %}
     <a class="button secondary" href="{{ admin_launch_url }}" target="_blank" rel="noopener">System Setup</a>
-    {% elif admin_launch_stopped %}
+    {% elif admin_launch_stopped and not read_only %}
     <div class="field" id="admin-launch-stopped">
       <button class="button secondary" type="button" disabled aria-describedby="admin-launch-stopped-note">System Setup</button>
       <span class="summary-note" id="admin-launch-stopped-note">{% if admin_profile_omitted %}Admin is not reachable and is not listed in COMPOSE_PROFILES.{% else %}Admin is not running. It may have stopped on its own: the published Compose files stop it after an hour by default.{% endif %} Start it on the Docker host: <code>docker compose up -d enclosure-admin</code></span>
@@ -141,7 +142,7 @@
     {% endif %}
     <button id="export-snapshot-button" class="button secondary">Save offline copy</button>
     {% endif %}
-    <button id="refresh-button" class="button{% if snapshot_mode %} hidden{% endif %}">Refresh Now</button>
+    <button id="refresh-button" class="button{% if snapshot_mode or read_only %} hidden{% endif %}">Refresh Now</button>
     <label class="toggle{% if snapshot_mode %} hidden{% endif %}" id="auto-refresh-field">
       <input id="auto-refresh-toggle" type="checkbox" checked>
       <span>Auto-refresh</span>
@@ -221,7 +222,7 @@
   {% if not snapshot_mode and upgrade_notice %}
   <section class="upgrade-notice" id="upgrade-notice" role="status" data-notice-version="{{ upgrade_notice.version }}">
     <p class="upgrade-notice-text" id="upgrade-notice-text">{{ upgrade_notice.text }}</p>
-    <button class="button secondary small" id="upgrade-notice-dismiss" type="button">Got it</button>
+    {% if not read_only %}<button class="button secondary small" id="upgrade-notice-dismiss" type="button">Got it</button>{% endif %}
   </section>
   {% endif %}
   <p id="inventory-scope-note" class="subtle hidden" role="status"></p>
@@ -330,7 +331,7 @@
               <h2 id="enclosure-panel-title">
                 {% if snapshot.enclosures | length > 1 %}{{ snapshot.selected_enclosure_label or "Enclosure" }}{% else %}{{ profile.panel_title if profile and profile.panel_title else (snapshot.selected_enclosure_label or "Enclosure") }}{% endif %}
               </h2>
-              {% if not snapshot_mode %}
+              {% if not snapshot_mode and not read_only %}
               <button
                 class="enclosure-alias-edit-button"
                 id="enclosure-alias-edit-button"
@@ -462,7 +463,7 @@
             <button class="button secondary small hidden" id="sas-fabric-show-all-button" type="button">
               Show all
             </button>
-            <button class="button secondary small{% if snapshot_mode %} hidden{% endif %}" id="sas-fabric-refresh-button" type="button">
+            <button class="button secondary small{% if snapshot_mode or read_only %} hidden{% endif %}" id="sas-fabric-refresh-button" type="button">
               Refresh connections
             </button>
             {% if not snapshot_mode %}
@@ -634,7 +635,7 @@
 
       {# A saved copy cannot change bay assignments, so the editor is hidden
          rather than shown disabled (#439). The markup stays for app.js. #}
-      <section class="panel detail-secondary-card{% if snapshot_mode %} hidden{% endif %}" id="mapping-panel">
+      <section class="panel detail-secondary-card{% if snapshot_mode or read_only %} hidden{% endif %}" id="mapping-panel">
         <div class="panel-header compact">
           <h2>Bay assignment</h2>
           <button class="button secondary small" id="prefill-mapping-button" type="button">Use the disk shown in this bay</button>

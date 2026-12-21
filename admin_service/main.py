@@ -9,6 +9,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.routing import Match
 
 from admin_service.config import get_admin_settings
 from admin_service.route_support import (
@@ -17,6 +18,7 @@ from admin_service.route_support import (
     _request_origin_allowed,
     _shutdown_after_ttl,
     admin_error_response,
+    config_managed,
     cross_origin_rejection_detail,
     get_esxi_host_prep_service,
     get_release_status_service,
@@ -31,6 +33,25 @@ from app.http_compression import SmartGZipMiddleware
 from app.metrics import install_metrics, metrics_path
 from app.router_inclusion import include_router_preserving_route_objects
 from app.services.inventory_registry import SystemNotConfiguredError
+
+
+# Bootstrap also writes a grant receipt under the config directory. Match the
+# registered routes, including dynamic IDs, before consuming any upload or body.
+MANAGED_ACTIONS = {
+    "create_system", "delete_system", "create_demo_system", "save_profile", "delete_profile",
+    "update_runtime_behavior", "save_backup_policy", "generate_ssh_key", "trust_ssh_host_key",
+    "import_tls_bundle", "trust_remote_tls_certificate", "bootstrap_service_account",
+    "import_backup", "import_catalog_backup", "start_container", "stop_container", "restart_container",
+}
+
+
+def requires_local_control(request: Request) -> bool:
+    for route in request.app.routes:
+        if route.matches(request.scope)[0] == Match.FULL:
+            if route.name in {"export_backup", "export_debug_bundle"}:
+                return request.query_params.get("stop_services", "false").lower() not in {"false", "0", "no", "off", "n", "f"}
+            return route.name in MANAGED_ACTIONS
+    return False
 
 
 async def validation_error_handler(_: Request, exc: RequestValidationError) -> JSONResponse:
@@ -124,6 +145,15 @@ def create_app() -> FastAPI:
             or request.url.path in public_paths
             or _basic_auth_matches(request.headers.get("authorization"), admin_settings)
         ):
+            if (
+                request.method in {"POST", "PUT", "PATCH", "DELETE"}
+                and requires_local_control(request)
+                and config_managed(admin_settings)
+            ):
+                return admin_error_response(
+                    "Configuration is managed outside Admin.", 409, code="config_managed",
+                    how_to_apply="Ask the deployment operator to apply the change at the configuration source.",
+                )
             return await call_next(request)
         return admin_error_response(
             "Admin authentication required.",

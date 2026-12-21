@@ -1095,6 +1095,7 @@
     const enclosure = getSelectedEnclosureOption();
     return Boolean(
       !state.snapshotMode
+      && state.writePolicy?.mode !== "read_only"
       && !state.selectedStorageViewRuntimeId
       && enclosure
       && enclosure.kind !== "virtual"
@@ -3307,6 +3308,11 @@
     if (!nextPolicy.publicOrigin) {
       nextPolicy.publicOrigin = retainedOrigin;
     }
+    if (nextPolicy.mode === "read_only" && state.writePolicy?.mode !== "read_only") {
+      for (const id of ["mapping-panel", "sas-fabric-refresh-button", "upgrade-notice"]) {
+        document.getElementById(id)?.classList.add("hidden");
+      }
+    }
     state.writePolicy = nextPolicy;
     renderWritePolicyNotice();
     syncWritePolicyControls();
@@ -3340,6 +3346,7 @@
       return;
     }
     upgradeNotice.classList.toggle("hidden", state.snapshotMode);
+    if (state.writePolicy?.mode === "read_only") return;
     if (upgradeNoticeDismissedLocally() || upgradeNotice.dataset.dismissedLocally === "true") {
       // A server-rendered pending notice is not proof of install-wide dismissal.
       if (upgradeNoticeText) {
@@ -3497,7 +3504,7 @@
   }
 
   function shouldQueueIdentifyVerify() {
-    if (state.snapshotMode || !state.snapshot) {
+    if (state.snapshotMode || !state.snapshot || state.writePolicy?.mode === "read_only") {
       return false;
     }
     if (currentPlatform() !== "quantastor") {
@@ -9338,8 +9345,8 @@
   function buildSmartNoteText(slotLike, smartEntry) {
     const smartMessage = smartEntry?.data?.message;
     const ledControlNote = (
-      !slotLike?.led_supported
-      && String(slotLike?.led_reason || "").trim()
+      !slotLike?.led_supported && String(slotLike?.led_reason || "").trim()
+      && state.writePolicy?.mode !== "read_only"
     )
       ? String(slotLike.led_reason).trim()
       : null;
@@ -9546,7 +9553,8 @@
     const showSasTransportFields = shouldShowSasTransportFields(slot, smartEntry);
     const showLinkRate = showSasTransportFields || formatLinkRateValue(smartEntry) !== "n/a";
     const showQuantastorContext = currentPlatform() === "quantastor";
-    const showLedControls = !state.snapshotMode && (slot.led_supported || slot.identify_active);
+    const showLedControls = !state.snapshotMode && state.writePolicy?.mode !== "read_only"
+      && (slot.led_supported || slot.identify_active);
 
     detailEmpty.classList.add("hidden");
     detailContent.classList.remove("hidden");
@@ -10478,6 +10486,7 @@
     return ({
       available: "Available",
       partial: "Some setup needed",
+      disabled: "Disabled",
       unavailable: "Unavailable",
       unsupported: "Not supported",
     })[String(status || "").toLowerCase()] || "Unknown";
@@ -10499,6 +10508,9 @@
       { label: "SMART details", aliases: ["smart_detail", "smart_details", "smart"] },
       { label: "Locate light", aliases: ["identify", "identify_leds", "locate_light", "locate"], perView: true },
     ].map((definition) => {
+      if (definition.perView && state.writePolicy?.mode === "read_only") {
+        return { ...definition, capability: { status: "disabled", summary: "Disabled on this installation" } };
+      }
       const capability = capabilityEntry(capabilities, definition.aliases);
       return {
         ...definition,
@@ -10718,7 +10730,7 @@
     refreshIntervalSelect.disabled = state.snapshotMode || !state.autoRefresh;
     // A saved copy cannot refresh, so the controls are hidden rather than left greyed out.
     for (const control of [refreshButton, autoRefreshField, refreshIntervalField, inventoryEvidenceDisclosure]) {
-      control?.classList?.toggle("hidden", state.snapshotMode);
+      control?.classList?.toggle("hidden", state.snapshotMode || (control === refreshButton && state.writePolicy?.mode === "read_only"));
     }
     renderTimingSurfaces();
     ensureTimingTick();
@@ -11802,12 +11814,13 @@
       return;
     }
     const platform = currentPlatform();
-    const showGroup = !state.snapshotMode && diskInventorySyncPlatformSupported(platform);
+    const canChange = !state.snapshotMode && state.writePolicy?.mode !== "read_only";
+    const showGroup = canChange && diskInventorySyncPlatformSupported(platform);
     const notice = document.getElementById("bootstrap-write-notice");
     if (notice) {
       const sudoControls = (showGroup && state.snapshot?.sources?.ssh?.enabled)
         || state.snapshot?.slots?.some(slot => slot.led_supported && ledBootstrapWriteReason(slot, "IDENTIFY"));
-      const reason = !state.snapshotMode && sudoControls ? bootstrapWriteReason() : "";
+      const reason = canChange && sudoControls ? bootstrapWriteReason() : "";
       notice.textContent = reason;
       notice.classList.toggle("hidden", !reason);
     }
@@ -12650,7 +12663,7 @@
   }
 
   document.getElementById("storage-view-runtime-retry")?.addEventListener("click", () => {
-    void fetchStorageViewRuntime(true, false);
+    void fetchStorageViewRuntime(state.writePolicy?.mode !== "read_only", false);
   });
 
   bindDelegatedGridInteractions();

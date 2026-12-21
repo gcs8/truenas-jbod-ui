@@ -40,7 +40,7 @@ class ReadUiAuthIsolationTests(unittest.TestCase):
         from admin_service.config import get_admin_settings
 
         self.assertEqual(set(ReadUiAuthSettings.model_fields), {
-            "auth_mode", "auth_username", "auth_password", "public_origin", "allowed_hosts",
+            "auth_mode", "auth_username", "auth_password", "public_origin", "allowed_hosts", "ui_read_only",
         })
         with tempfile.TemporaryDirectory() as temporary:
             password_file = Path(temporary) / "password"
@@ -49,6 +49,7 @@ class ReadUiAuthIsolationTests(unittest.TestCase):
             environment = {
                 "ADMIN_AUTH_MODE": "basic",
                 "ADMIN_AUTH_USERNAME": "  1234  ",
+                "UI_READ_ONLY": "true",
                 "ADMIN_AUTH_PASSWORD": "synthetic-direct-password",
                 "ADMIN_AUTH_PASSWORD_FILE": str(password_file),
                 "ADMIN_PUBLIC_ORIGIN": "https://admin.example.test",
@@ -62,7 +63,8 @@ class ReadUiAuthIsolationTests(unittest.TestCase):
                 admin = get_admin_settings()
                 for field in ReadUiAuthSettings.model_fields:
                     self.assertEqual(getattr(shared, field), getattr(admin, field))
-                self.assertEqual(shared.auth_username, "1234")
+                self.assertTrue(shared.ui_read_only)
+                self.assertEqual(shared.auth_username, "  1234  ")
                 assert shared.auth_password is not None
                 self.assertEqual(shared.auth_password.get_secret_value(), "  synthetic-file-password  ")
                 self.assertTrue(Path(admin.host_prep_temp_dir).is_dir())
@@ -288,6 +290,29 @@ class ReadUIAuthorizationTests(unittest.TestCase):
         allowed_hosts: str = "ui.example.test",
     ):
         return build_app(auth_mode=auth_mode, public_origin=public_origin, allowed_hosts=allowed_hosts)
+
+    def test_read_only_refuses_mutations_even_with_valid_credentials_but_keeps_reads(self) -> None:
+        from unittest.mock import AsyncMock
+
+        backend = patch.object(app_routes, "get_history_backend")
+        backend.start().return_value.refresh = AsyncMock(return_value={})
+        self.addCleanup(backend.stop)
+        for mode in ("network", "basic"):
+            app = self.make_app(auth_mode=mode, public_origin="http://ui.example.test")
+            app.state.operator_auth_settings = app.state.operator_auth_settings.model_copy(update={"ui_read_only": True})
+            for method, path in (
+                *MUTATION_ROUTES, ("POST", "/api/history/refresh"),
+                ("GET", "/api/inventory?force=true"), ("GET", "/api/storage-views?force=true"),
+                ("GET", "/api/sas-fabric?force=true"),
+            ):
+                with self.subTest(mode=mode, path=path, method=method):
+                    status, _, body = asyncio.run(invoke_asgi(
+                        app, path, method=method, origin="http://ui.example.test",
+                        authorization=basic_header("operator", "synthetic-passphrase"),
+                    ))
+                    self.assertEqual(status, 403)
+                    self.assertIn("read-only", json.loads(body)["detail"])
+            self.assertEqual(asyncio.run(invoke_asgi(app, "/api/mappings/import/preview", method="POST"))[0], 200)
 
     def test_network_mode_keeps_reads_and_mutations_available_without_auth(self) -> None:
         app = self.make_app(auth_mode="network")

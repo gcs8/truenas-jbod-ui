@@ -717,6 +717,30 @@
     }
   }
 
+  // Editor renders and late replies can re-enable individual controls. Keep the
+  // deployment lock separate from transient draft, session and request locks.
+  function applyManagedConfig() {
+    if (!state.admin.config_managed || state.managedConfigLocked) return;
+    state.managedConfigLocked = true;
+    document.querySelectorAll("[data-local-config-help]").forEach((node) => node.classList.add("hidden"));
+    document.getElementById("managed-config-notice").classList.remove("hidden");
+    for (const toggle of [elements.backupExportStopToggle, elements.debugExportStopToggle]) {
+      toggle.checked = false;
+    }
+    const lockWriters = () => {
+      document.querySelectorAll(
+        "[data-config-write], [data-runtime-action], [data-backup-action='restore'], " +
+        "[data-backup-action='restore-import'], [data-backup-action='policy-save']"
+      ).forEach((control) => {
+        if (!control.disabled) control.disabled = true;
+      });
+    };
+    lockWriters();
+    new MutationObserver(lockWriters).observe(document.body, {
+      childList: true, subtree: true, attributes: true, attributeFilter: ["disabled"],
+    });
+  }
+
   function lockActionsIfStopped() {
     // Renders re-enable buttons from their own rules; once admin has stopped, keep every action locked.
     if (!state.sessionStopped) {
@@ -6028,6 +6052,30 @@
   }
 
   async function readJsonResponse(response, signal) {
+    const type = response.headers?.get?.("Content-Type")?.split(";")[0].trim().toLowerCase();
+    if (response.status >= 400 && type?.startsWith("text/") && type !== "text/json" && !type.endsWith("+json")) {
+      // Proxies may refuse a write before it reaches Admin. Never echo an HTML
+      // error page or buffer an unlimited response to get a short explanation.
+      const reader = response.body?.getReader();
+      let text = "";
+      try {
+        if (reader && type === "text/plain") {
+          const decoder = new TextDecoder();
+          let remaining = 512;
+          while (remaining > 0) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            text += decoder.decode(value.subarray(0, remaining), { stream: true });
+            remaining -= value.length;
+          }
+        }
+      } finally {
+        await reader?.cancel();
+      }
+      if (signal?.aborted) throw signal.reason;
+      const detail = text.replace(/[\x00-\x08\x0b-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g, " ").trim();
+      return { detail: `HTTP ${response.status}${detail ? `: ${detail}` : ": Admin returned a non-JSON error."}` };
+    }
     let payload;
     try {
       payload = await response.json();
@@ -6040,7 +6088,9 @@
     if (!payload || typeof payload !== "object" || Array.isArray(payload) || !Object.keys(payload).length) {
       const rawId = validatedRequestId(response.headers?.get?.("X-Request-ID"));
       const requestId = rawId ? ` (request id ${rawId})` : "";
-      const error = new Error(`Invalid JSON response (${response.status || "unknown status"}). Check the admin connection.${requestId}`);
+      const error = new Error(response.status >= 400
+        ? `HTTP ${response.status}: Admin returned an unreadable error.${requestId}`
+        : `Invalid JSON response (${response.status || "unknown status"}). Check the admin connection.${requestId}`);
       error.requestId = requestId;
       throw error;
     }
@@ -6085,6 +6135,7 @@
     button.className = "button secondary small";
     button.type = "button";
     button.textContent = label;
+    button.dataset.configWrite = "";
     button.disabled = Boolean(state.sessionStopped);
     button.addEventListener("click", () => {
       button.disabled = true;
@@ -7067,6 +7118,7 @@
         throw new Error("Invalid admin state response. Last known state retained; retry the refresh.");
       }
       state.admin = payload.admin || {};
+      if (state.admin.config_managed) applyManagedConfig();
       state.appVersion = payload.app_version || state.appVersion;
       state.releaseStatus = payload.release_status || state.releaseStatus;
       state.systems = Array.isArray(payload.systems) ? payload.systems : [];
@@ -9327,6 +9379,7 @@
   backupLibrary?.bind();
 
   bindEvents();
+  applyManagedConfig();
   renderAll({ trackSetupDraft: false });
   void loadOrphanedHistory({ quiet: true });
   maybeLoadRecommendedCommands();

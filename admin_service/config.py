@@ -19,6 +19,7 @@ def _default_host_prep_temp_dir() -> str:
 
 
 class AdminSettings(ReadUiAuthSettings):
+    config_source: Literal["auto", "managed"] = "auto"
     app_name: str = "TrueNAS JBOD Admin Service"
     host: str = "0.0.0.0"
     port: int = 8002
@@ -43,6 +44,7 @@ class AdminSettings(ReadUiAuthSettings):
 
 
 ENV_OVERRIDES: dict[str, str] = {
+    "ADMIN_CONFIG_SOURCE": "config_source",
     "ADMIN_APP_NAME": "app_name",
     "ADMIN_HOST": "host",
     "ADMIN_PORT": "port",

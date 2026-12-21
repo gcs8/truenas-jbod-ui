@@ -116,6 +116,40 @@ def assert_cross_origin_rejection_body(test_case, body: bytes, opened_at: str, a
 
 
 class AdminAuthenticationTests(unittest.TestCase):
+    def test_managed_config_refuses_writers_before_dispatch_but_keeps_checks(self) -> None:
+        from starlette.responses import Response
+
+        settings = AdminSettings(public_origin=ADMIN_TEST_PUBLIC_ORIGIN)
+        writers = (
+            "POST system-setup", "DELETE system-setup/example", "POST system-setup/demo",
+            "POST profiles", "DELETE profiles/example", "POST runtime-behavior", "PUT backups/policy",
+            "POST ssh-keys/generate", "POST tls/import", "POST tls/trust-remote", "POST ssh-keys/trust-host",
+            "POST system-setup/bootstrap", "POST backup/import", "POST backups/example/restore/import",
+            "POST runtime/containers/ui/restart",
+        )
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"APP_CONFIG_PATH": str(Path(root) / "config.yaml")}):
+            with patch("admin_service.main.get_admin_settings", return_value=settings):
+                app = create_app()
+            # No actual handler may run, even on a regression (restore, SSH, service control).
+            app.router.middleware_stack = Response(status_code=204)
+
+            def send(action):
+                method, path = action.split()
+                return asyncio.run(invoke_asgi(app, f"/api/admin/{path}", method=method, origin=ADMIN_TEST_PUBLIC_ORIGIN))
+
+            self.assertEqual(send("POST system-setup")[0], 204)
+            with patch("os.access", return_value=False):
+                for action in writers:
+                    with self.subTest(action=action):
+                        status, headers, body = send(action)
+                        self.assertEqual(status, 409)
+                        payload = json.loads(body)
+                        self.assertEqual(payload["code"], "config_managed")
+                        self.assertTrue(payload["how_to_apply"])
+                        self.assertEqual(payload["request_id"], headers["x-request-id"])
+                for action in ("POST tls/inspect", "POST system-setup/preflight", "POST backups/run", "GET profiles"):
+                    self.assertEqual(send(action)[0], 204)
+
     def test_validation_errors_keep_guidance_without_credentials(self) -> None:
         settings = AdminSettings(public_origin=ADMIN_TEST_PUBLIC_ORIGIN)
         with patch("admin_service.main.get_admin_settings", return_value=settings):

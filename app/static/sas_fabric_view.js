@@ -3722,7 +3722,7 @@
   }
 
   function renderAliasRow(label, { objectId, objectKind, item }) {
-    if (state.offline) return kvRow(label, item?.display_label || item?.label || "Not set");
+    if (state.offline || state.writePolicy?.mode === "read_only") return kvRow(label, item?.display_label || item?.label || "Not set");
     if (!objectId) {
       return kvRow(label, "n/a");
     }
@@ -4547,6 +4547,7 @@
   function renderInteractionGuards() {
     const disabled = state.offline || state.loading;
     elements.refreshButton.disabled = disabled;
+    if (state.writePolicy?.mode === "read_only") elements.refreshButton.classList.add("hidden");
     elements.systemSelect.disabled = disabled || list(state.snapshot.systems).length <= 1;
     elements.enclosureSelect.disabled = disabled || list(state.snapshot.enclosures).length <= 1;
     const inert = !fabricScopeIsCurrent();

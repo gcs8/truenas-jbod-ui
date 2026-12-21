@@ -40,6 +40,10 @@
     </div>
   </header>
 
+  <div id="managed-config-notice" class="status-banner is-warning hidden" role="note">
+    Configuration is managed outside Admin. Ask the deployment operator to apply changes at the source.
+    Reload this page if management changes.
+  </div>
   <div id="admin-session-banner" class="status-banner hidden" role="alert" aria-live="assertive"></div>
 
   <div id="admin-status-banner" class="status-banner" role="status" aria-live="polite">
@@ -90,7 +94,7 @@
       <p id="runtime-behavior-detail" class="subtle"></p>
       <div id="runtime-behavior-fields" class="runtime-behavior-grid"></div>
       <div class="button-row runtime-behavior-actions">
-        <button id="runtime-behavior-save-button" class="button" type="button">Save timing</button>
+        <button id="runtime-behavior-save-button" data-config-write class="button" type="button">Save timing</button>
         <button id="runtime-behavior-discard-button" class="button ghost" type="button">Discard changes</button>
         <p id="runtime-behavior-result" class="subtle action-note"></p>
       </div>
@@ -140,7 +144,7 @@
 
           <div class="toggle-group">
             <label class="toggle">
-              <input id="backup-export-stop-toggle" type="checkbox">
+              <input id="backup-export-stop-toggle" data-config-write type="checkbox">
               <span>Pause the main UI and history while exporting (usually not needed)</span>
             </label>
             <label class="toggle">
@@ -200,7 +204,7 @@
 
             <div class="toggle-group">
               <label class="toggle">
-                <input id="debug-export-stop-toggle" type="checkbox">
+                <input id="debug-export-stop-toggle" data-config-write type="checkbox">
                 <span>Pause the main UI and history while exporting (usually not needed)</span>
               </label>
               <label class="toggle">
@@ -236,17 +240,17 @@
 
           <div class="toggle-group">
             <label class="toggle">
-              <input id="backup-import-stop-toggle" type="checkbox" checked>
+              <input id="backup-import-stop-toggle" data-config-write type="checkbox" checked>
               <span>Pause the main UI and history while importing (recommended)</span>
             </label>
             <label class="toggle">
-              <input id="backup-import-restart-toggle" type="checkbox" checked>
+              <input id="backup-import-restart-toggle" data-config-write type="checkbox" checked>
               <span>Start them again afterwards</span>
             </label>
           </div>
 
           <div class="button-row">
-            <button id="backup-import-button" class="button danger" type="button">Restore from backup</button>
+            <button id="backup-import-button" data-config-write class="button danger" type="button">Restore from backup</button>
           </div>
           <p id="backup-import-result" class="subtle action-note">
             Restoring replaces all current settings, mappings and history with the backup.
@@ -290,7 +294,7 @@
           <p class="eyebrow">Systems</p>
           <h2>Add or edit a system</h2>
           <p class="panel-copy">
-            Fill in the steps below and press Save.
+            <span data-local-config-help>Fill in the steps below and press Save.</span>
           </p>
         </div>
       </div>
@@ -454,7 +458,7 @@
               </div>
               <div class="button-row">
                 <button id="setup-inspect-tls-button" class="button secondary small" type="button">Show certificate</button>
-                <button id="setup-trust-remote-tls-button" class="button secondary small" type="button">Trust this server's certificate</button>
+                <button id="setup-trust-remote-tls-button" data-config-write class="button secondary small" type="button">Trust this server's certificate</button>
               </div>
               <div class="tls-trust-summary">
                 <span class="subtle">Trusted certificate</span>
@@ -482,7 +486,7 @@
                     <span id="setup-tls-ca-file-label" class="file-label">No file selected</span>
                   </div>
                   <div class="button-row">
-                    <button id="setup-tls-import-ca-button" class="button secondary small" type="button">Import</button>
+                    <button id="setup-tls-import-ca-button" data-config-write class="button secondary small" type="button">Import</button>
                   </div>
                   <p id="setup-tls-import-result" class="subtle action-note">
                     Import your own CA certificate if your NAS uses one.
@@ -627,7 +631,7 @@
                     <span>Key name</span>
                     <input id="setup-generate-key-name" data-ssh-field type="text" placeholder="id_truenas_offsite">
                   </label>
-                  <button id="setup-generate-key-button" class="button secondary small" data-ssh-field type="button">Create key</button>
+                  <button id="setup-generate-key-button" data-config-write class="button secondary small" data-ssh-field type="button">Create key</button>
                 </div>
               </div>
 
@@ -703,12 +707,12 @@
               </p>
               <div class="button-row">
                 <button id="setup-preflight-button" class="button secondary" data-ssh-field data-bootstrap-field type="button">Check setup</button>
-                <button aria-describedby="setup-bootstrap-key-problem" id="setup-bootstrap-button" class="button secondary" data-ssh-field data-bootstrap-field type="button">Set up the user</button>
+                <button aria-describedby="setup-bootstrap-key-problem" id="setup-bootstrap-button" data-config-write class="button secondary" data-ssh-field data-bootstrap-field type="button">Set up the user</button>
               </div>
               <p id="setup-bootstrap-key-problem" class="subtle action-note" role="status" hidden></p>
               <div id="setup-preflight-result" class="subtle action-note" role="status" hidden></div>
-              <button id="setup-trust-host-key" class="button secondary hidden" type="button">Trust this host key</button>
-              <button id="setup-replace-host-key" class="button danger hidden" type="button">Replace the saved host key</button>
+              <button id="setup-trust-host-key" data-config-write class="button secondary hidden" type="button">Trust this host key</button>
+              <button id="setup-replace-host-key" data-config-write class="button danger hidden" type="button">Replace the saved host key</button>
               <p id="setup-bootstrap-result" class="subtle action-note">
                 Bootstrap is off by default for saved systems. Enable it only when you intend to run one-time service-account setup.
               </p>
@@ -935,10 +939,10 @@
           </section>
 
           <div class="button-row">
-            <button id="setup-create-button" class="button" type="button">Save system</button>
+            <button id="setup-create-button" data-config-write class="button" type="button">Save system</button>
           </div>
           <p id="setup-result" class="subtle action-note">
-            Saved systems appear after the main UI next handles a page or API request.
+            <span data-local-config-help>Saved systems appear after the main UI next handles a page or API request.</span>
           </p>
         </div>
 
@@ -982,19 +986,19 @@
                 <span>Selected system</span>
                 <select id="existing-system-select"></select>
               </label>
-              <button id="existing-system-delete-button" class="button danger small" type="button">Delete</button>
+              <button id="existing-system-delete-button" data-config-write class="button danger small" type="button">Delete</button>
               <button id="existing-system-reset-button" class="button secondary small" type="button">New system</button>
             </div>
             <div class="toggle-group">
               <label class="toggle">
-                <input id="existing-system-delete-history-toggle" type="checkbox">
+                <input id="existing-system-delete-history-toggle" data-config-write type="checkbox">
                 <span id="existing-system-delete-history-label">Also delete its history</span>
               </label>
             </div>
             <p id="existing-system-help" class="subtle action-note"></p>
             <div id="existing-system-summary" class="profile-preview-meta"></div>
             <div class="button-row compact-button-row">
-              <button id="setup-create-demo-button" class="button secondary small" type="button">Add a sample system (fake data)</button>
+              <button id="setup-create-demo-button" data-config-write class="button secondary small" type="button">Add a sample system (fake data)</button>
             </div>
           </section>
         </aside>
@@ -1009,8 +1013,8 @@
           <p class="eyebrow">Backup</p>
           <h2 id="backup-library-heading" tabindex="-1">Backups</h2>
           <p class="panel-copy">
-            Copies this server keeps, here and on remote targets. Restore one without uploading it.
-            The list shows the scheduler's settings. The editor saves to Admin's <code>config.yaml</code>.
+            Copies this server keeps, here and on remote targets. <span data-local-config-help>Restore one without uploading it.</span>
+                          The list shows the scheduler's settings. <span data-local-config-help>The editor saves to Admin's <code>config.yaml</code>.</span>
             Values set in Admin's environment stay locked.
             Credentials are secret files only and are never shown.
           </p>
@@ -1072,8 +1076,8 @@
             <div class="button-row compact-button-row">
               <button id="profile-builder-load-button" class="button secondary small" type="button">Load selected</button>
               <button id="profile-builder-reset-button" class="button secondary small" type="button">Reset</button>
-              <button id="profile-builder-save-button" class="button secondary small" type="button">Save layout</button>
-              <button id="profile-builder-delete-button" class="button danger small" type="button">Delete layout</button>
+              <button id="profile-builder-save-button" data-config-write class="button secondary small" type="button">Save layout</button>
+              <button id="profile-builder-delete-button" data-config-write class="button danger small" type="button">Delete layout</button>
             </div>
             <div class="form-grid">
               <label class="field">
