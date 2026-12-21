@@ -2362,6 +2362,8 @@
       `).join('<span class="sas-fabric-bay-divider" aria-hidden="true"></span>');
       return `<div class="sas-fabric-bay-row">${groups}</div>`;
     }).join("");
+    // Mirrors app/static/style.css: .sas-fabric-bay-group / top-loader group gap (2/4px),
+    // .sas-fabric-bay-row gap (4/7px), .sas-fabric-bay-divider (2px), and .sas-fabric-lane chrome (26px).
     const topLoader = String(geometry.layoutMode || "").startsWith("top-loader");
     const groupGap = topLoader ? 2 : 4;
     const rowGap = topLoader ? 4 : 7;

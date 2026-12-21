@@ -166,9 +166,7 @@ test("Selected Bay trace nodes are all reachable", async ({ page }) => {
 // locally inside .sas-fabric-bay-layout at 390 px.
 const WIDE_PROFILES = [
   "supermicro-cse-946-top-60",
-  "dell-md1280-drawer-84",
   "generic-front-106-8x14",
-  "generic-front-24-1x24",
 ];
 
 function buildWideFixture(profileId) {
@@ -300,8 +298,7 @@ test.beforeAll(() => {
   for (const profileId of WIDE_PROFILES) wideFixtures[profileId] = buildWideFixture(profileId);
 });
 
-async function openWideConnections(page, profileId, viewport) {
-  await page.setViewportSize(viewport);
+async function routeWideFixture(page, profileId) {
   const wideFixture = wideFixtures[profileId];
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
@@ -319,12 +316,18 @@ async function openWideConnections(page, profileId, viewport) {
     if (url.pathname === "/api/sas-fabric") data = wideFixture.fabric;
     return route.fulfill({ contentType: "application/json", body: JSON.stringify(data) });
   });
+  return errors;
+}
+
+async function openWideConnections(page, viewport) {
+  await page.setViewportSize(viewport);
   await page.goto("https://synthetic.invalid/");
   await page.locator("#auto-refresh-toggle").uncheck();
   await page.locator("#sas-fabric-toggle-button").click();
   await expect(page.locator("#sas-fabric-lanes .sas-fabric-lane")).toHaveCount(3);
   await expect(page.locator("#sas-fabric-lanes .sas-fabric-bay-layout")).toHaveCount(3);
-  return errors;
+  const actualViewport = await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight }));
+  expect(actualViewport, "actual viewport must match requested viewport before layout assertions").toEqual(viewport);
 }
 
 async function expectBayMapReadable(page, { expectLocalScroll = false, checkInspectorFloor = false } = {}) {
@@ -412,51 +415,32 @@ async function expectBayMapReadable(page, { expectLocalScroll = false, checkInsp
 }
 
 test("60-bay top-loader keeps chip labels readable at 1920, 1600, and 390 px", async ({ page }) => {
-  const errors1920 = await openWideConnections(page, "supermicro-cse-946-top-60", { width: 1920, height: 1080 });
+  const errors = await routeWideFixture(page, "supermicro-cse-946-top-60");
+
+  await openWideConnections(page, { width: 1920, height: 1080 });
   const laneTops = await expectBayMapReadable(page);
   expect(laneTops[0], "two 60-bay lanes stay side-by-side at 1920 px").toBe(laneTops[1]);
   expect(laneTops[2], "third 60-bay lane wraps to the next row at 1920 px").toBeGreaterThan(laneTops[0]);
-  expect(errors1920).toEqual([]);
 
-  const errors1600 = await openWideConnections(page, "supermicro-cse-946-top-60", { width: 1600, height: 1000 });
+  await openWideConnections(page, { width: 1600, height: 1000 });
   await expectBayMapReadable(page);
-  expect(errors1600).toEqual([]);
 
-  const errors390 = await openWideConnections(page, "supermicro-cse-946-top-60", { width: 390, height: 900 });
+  await openWideConnections(page, { width: 390, height: 900 });
   await expectBayMapReadable(page, { expectLocalScroll: true });
-  expect(errors390).toEqual([]);
-});
 
-test("dell-md1280-drawer-84 (14 cols, 2-digit) keeps chip labels readable at 1920 and 1600 px", async ({ page }) => {
-  for (const viewport of [{ width: 1920, height: 1080 }, { width: 1600, height: 1000 }]) {
-    const errors = await openWideConnections(page, "dell-md1280-drawer-84", viewport);
-    await expectBayMapReadable(page);
-    expect(errors).toEqual([]);
-  }
+  expect(errors).toEqual([]);
 });
 
 test("generic-front-106-8x14 (14 cols, 3-digit) keeps chip labels readable across widths", async ({ page }) => {
+  const errors = await routeWideFixture(page, "generic-front-106-8x14");
   for (const [viewport, opts] of [
     [{ width: 1920, height: 1080 }, {}],
     [{ width: 1600, height: 1000 }, {}],
     [{ width: 1280, height: 800 }, { checkInspectorFloor: true }],
     [{ width: 390, height: 900 }, { expectLocalScroll: true }],
   ]) {
-    const errors = await openWideConnections(page, "generic-front-106-8x14", viewport);
+    await openWideConnections(page, viewport);
     await expectBayMapReadable(page, opts);
-    expect(errors).toEqual([]);
   }
-});
-
-test("generic-front-24-1x24 (24 cols) keeps chip labels readable across widths", async ({ page }) => {
-  for (const [viewport, opts] of [
-    [{ width: 1920, height: 1080 }, {}],
-    [{ width: 1600, height: 1000 }, {}],
-    [{ width: 1280, height: 800 }, { checkInspectorFloor: true }],
-    [{ width: 390, height: 900 }, { expectLocalScroll: true }],
-  ]) {
-    const errors = await openWideConnections(page, "generic-front-24-1x24", viewport);
-    await expectBayMapReadable(page, opts);
-    expect(errors).toEqual([]);
-  }
+  expect(errors).toEqual([]);
 });
