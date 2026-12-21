@@ -306,7 +306,10 @@ the SSH port. For an unknown host, compare the presented SHA256 fingerprint
 with a trusted channel before choosing **Trust this host key**. A changed key
 blocks setup. Verify the rotation independently before choosing **Replace the
 saved host key**. The action checks the key again without logging in and
-updates only this endpoint in the app's trust file. Run **Check setup** again.
+updates only this endpoint in the selected system's trust file. For hashed
+entries, the hostname must match the configured spelling or its lowercase
+form, including the brackets and port for a nondefault port. Admin refuses
+shared hard links and trust files larger than 4 MiB. Run **Check setup** again.
 Restore any temporary SSH settings after setup.
 
 | Code | What to do |

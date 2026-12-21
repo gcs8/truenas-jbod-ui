@@ -95,6 +95,58 @@ class SSHProbeTests(unittest.TestCase):
         keys = ssh_probe._load_endpoint_pins(pins, "key.test", "Key.test")
         self.assertEqual(keys[first.get_name()], first)
 
+    def test_failed_host_key_preparation_closes_and_unregisters_the_client(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "known_hosts"
+            path.touch()
+            probe = SSHProbe(SSHConfig(host="nas.test", known_hosts_path=str(path)))
+            for source, step in ((RealSSHClient, "load_host_keys"), (ssh_probe, "_load_endpoint_pins")):
+                cancel = ssh_probe._WorkerCancellation()
+                with (self.subTest(step=step), patch.object(source, step, side_effect=OSError("bad pins")),
+                      patch.object(RealSSHClient, "close") as close, patch.object(RealSSHClient, "connect") as dial):
+                    with self.assertRaisesRegex(OSError, "bad pins"):
+                        probe._client(_cancel=cancel)
+                    close.assert_called_once()
+                    cancel.interrupt()
+                    close.assert_called_once()
+                    dial.assert_not_called()
+
+    def test_malformed_pin_contents_stay_out_of_logs(self):
+        with self.assertNoLogs("paramiko.hostkeys", level="INFO"):
+            ssh_probe._snapshot_pins(b"synthetic-marker\n", paramiko.HostKeys())
+
+    def test_first_trust_uses_runtime_owner_and_mode_even_under_private_umask(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "known_hosts"
+            key = paramiko.ECDSAKey.generate()
+            probe = SSHProbe(SSHConfig(host="nas.test", known_hosts_path=str(path)))
+            review = ssh_probe.HostKeyReview("nas.test", key)
+            owner = os.geteuid() + 1, os.getegid() + 1
+            self.addCleanup(os.umask, os.umask(0o077))
+            with (patch.object(probe, "_client", side_effect=review), patch("os.geteuid", return_value=0),
+                  patch.dict(os.environ, APP_UID=str(owner[0]), APP_GID=str(owner[1])),
+                  patch("os.fchown") as chown):
+                probe.trust_host_key(key.fingerprint, None)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644)
+            self.assertEqual(chown.call_args.args[1:], owner)
+            self.assertTrue(paramiko.HostKeys(str(path)).check("nas.test", key))
+
+    def test_trust_refuses_linked_or_oversized_files_without_changing_them(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "known_hosts"
+            path.touch()
+            alias = path.with_name("alias")
+            alias.hardlink_to(path)
+            with self.subTest("hardlink"), self.assertRaisesRegex(ValueError, "Invalid trust file"):
+                with ssh_probe._trust_snapshot(None, path):
+                    pass
+            alias.unlink()
+            with path.open("wb") as stream:
+                stream.truncate(4 * 1024 * 1024 + 1)
+            with self.subTest("size"), self.assertRaisesRegex(ValueError, "too large"):
+                with ssh_probe._trust_snapshot(None, path):
+                    pass
+
     def test_trust_preserves_existing_owner_and_mode_before_replace(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "known_hosts"
@@ -113,7 +165,7 @@ class SSHProbeTests(unittest.TestCase):
                 if os.path.samestat(info, original):
                     reads.append(fd)
                     return MagicMock(wraps=info, st_dev=info.st_dev, st_ino=info.st_ino,
-                                     st_mode=info.st_mode, st_uid=owner[0], st_gid=owner[1])
+                                     st_mode=info.st_mode, st_nlink=info.st_nlink, st_uid=owner[0], st_gid=owner[1])
                 return info
 
             def transfer(fd, uid, gid):
@@ -175,7 +227,7 @@ class SSHProbeTests(unittest.TestCase):
 
     def test_trust_refuses_swapped_target_before_releasing_staging_permissions(self):
         key = paramiko.ECDSAKey.generate()
-        for change in ("same bytes, new inode", "changed bytes"):
+        for change in ("same bytes, new inode", "changed bytes", "changed mode"):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 path = root / "known_hosts"
@@ -194,6 +246,8 @@ class SSHProbeTests(unittest.TestCase):
                         other.write_bytes(path.read_bytes())
                         other.chmod(0o640)
                         other.replace(path)
+                    elif change == "changed mode":
+                        path.chmod(0o600)
                     else:
                         path.write_bytes(b"# different\n")
 
