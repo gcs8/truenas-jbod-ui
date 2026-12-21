@@ -554,10 +554,16 @@ class ScheduledBackupRunner:
         target: Path,
         *,
         passphrase: str,
+        source_bytes: int,
     ) -> tuple[int, str, list[str]]:
         size = source.stat().st_size
         require_space(target.parent, size, "Scheduled backup")
-        require_budget((target.parent, size), prune=self.prune)
+        # The original snapshot and export are already charged to disk usage.
+        # The verifier stages an archive alongside its decryption or extraction.
+        require_budget(
+            (Path(tempfile.gettempdir()), size + max(size, source_bytes)),
+            (target.parent, size), prune=self.prune,
+        )
         temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
         descriptor: int | None = None
         identity_mismatch = False
@@ -679,12 +685,12 @@ class ScheduledBackupRunner:
                 if scope_changed:
                     self._write_status(status)
                 passphrase = self._read_passphrase()
-                # Allow for the archive, decrypted staging and extraction during
-                # verification, plus the destination copy. Recheck its exact size
-                # before copying: source sizes do not include archive metadata.
-                size = self.backup_service.scheduled_source_bytes(self.included_groups)
+                # The snapshot and export stay until artifact.cleanup(). Verification
+                # adds two more copies in the workspace, even during publication.
+                source_bytes = self.backup_service.scheduled_source_bytes(self.included_groups)
                 require_budget(
-                    (Path(tempfile.gettempdir()), 3 * size), (self.destination_dir, size), prune=self.prune
+                    (Path(tempfile.gettempdir()), 4 * source_bytes),
+                    (self.destination_dir, source_bytes), prune=self.prune,
                 )
                 artifact = self.backup_service.export_scheduled_bundle_to_file(
                     passphrase=passphrase,
@@ -700,6 +706,7 @@ class ScheduledBackupRunner:
                     artifact.path,
                     self.destination_dir / filename,
                     passphrase=passphrase,
+                    source_bytes=source_bytes,
                 )
                 retention_removed = self._apply_retention() if self.apply_retention else 0
                 manifest = getattr(artifact, "manifest", None)

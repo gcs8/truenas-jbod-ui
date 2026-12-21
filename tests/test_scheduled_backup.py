@@ -475,6 +475,19 @@ class ScheduledBackupRunnerTests(unittest.TestCase):
                 app_gid=10001,
             )
 
+    def test_shared_volume_must_fit_snapshot_and_verification_during_publication(self):
+        runner = self._runner(included_groups=["history_db"])
+        size = self.artifact_path.stat().st_size
+        self.backup_service.scheduled_source_bytes.return_value = size
+        # Four copies fit, but the fifth (destination) would cross the limit.
+        usage = shutil.disk_usage(self.temp_dir)._replace(total=10000, used=8500 - 4 * size, free=1500 + 4 * size)
+        with patch.object(shutil, "disk_usage", return_value=usage), self.assertRaisesRegex(
+            ValueError, "skipped: disk budget"
+        ):
+            runner.run_once()
+        self.assertTrue(self.artifact_path.exists(), "refuse before exporting")
+        self.assertEqual(self._published_archives(), [])
+
     def test_full_destination_keeps_last_verified_archive_and_reports_failure(self) -> None:
         runner = self._runner(retention_count=1)
         first = runner.run_once()
