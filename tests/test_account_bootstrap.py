@@ -625,8 +625,12 @@ class BootstrapRemoteExecTests(BootstrapRemoteExecFixture):
                 transport.auth_none.assert_called_with("root")
                 transport.auth_password.assert_not_called()
             transport.auth_none.side_effect = paramiko.BadAuthenticationType("private diagnostic", ["password"])
+            both = self.payload("linux", bootstrap_key_path="unused")
             with self.assertRaisesRegex(ValueError, "public key"):
-                self.service.bootstrap_service_account(self.payload("linux", bootstrap_key_path="unused"))
+                self.service.bootstrap_service_account(both.model_copy(update={"bootstrap_password": None}))
+            transport.auth_password.assert_not_called()
+            self.assertEqual(self.service.preflight(both)["code"], "auth_failed_credentials")
+            transport.auth_password.assert_called_once_with("root", both.bootstrap_password)
             transport.auth_publickey.assert_not_called()
             result = self.service.preflight(self.payload("scale"))
             self.assertEqual(result["code"], "auth_failed_credentials")
@@ -634,11 +638,35 @@ class BootstrapRemoteExecTests(BootstrapRemoteExecFixture):
             self.assertNotIn("private diagnostic", str(result))
             run.assert_not_called()
 
+    def test_preflight_revokes_old_write_proof_only_on_observed_drift(self):
+        root, payload, receipt = self.scale_fixture()
+        for drift, code in (({"groups": [17]}, "scale_admin_group"),
+                            ({"sudo_commands_nopasswd": ["ALL"]}, "scale_foreign_sudo")):
+            with self.subTest(code=code):
+                self.drift = {}
+                self.service.bootstrap_service_account(payload)
+                installed = (root / "installed").read_bytes()
+                self.assertTrue(self.service.preflight(payload)["ok"])
+                self.assertEqual(receipt.read_text(), "scale:write\n")
+                self.drift = drift
+                self.assertEqual(self.service.preflight(payload)["code"], code)
+                self.assertEqual((root / "installed").read_bytes(), installed)
+                self.assertEqual(receipt.read_text(), "scale:unverified\n")
+
     def test_wrong_platform_stops_before_receipt_or_mutation(self):
         root, payload, receipt = self.scale_fixture()
         for platform in ("core", "linux"):
             with self.assertRaisesRegex(ValueError, "TrueNAS SCALE"):
                 self.service.bootstrap_service_account(payload.model_copy(update={"platform": platform}))
+        (root / "midclt").unlink()
+        for kernel, version, expected in (("FreeBSD", "", "Plain FreeBSD"), ("Linux", "25.10.8", "TrueNAS SCALE"),
+                                           ("Linux", "", "QuantaStor")):
+            (root / "uname").write_text(f"#!/bin/sh\necho {kernel}\n")
+            (root / "version").write_text(version)
+            if expected == "QuantaStor":
+                (root / "qs-off-path").touch(mode=0o755)
+            with self.subTest(expected=expected), self.assertRaisesRegex(ValueError, expected):
+                self.service.bootstrap_service_account(self.payload("linux"))
         self.assertFalse(receipt.exists())
         self.assertFalse((root / "calls").exists())
 
@@ -734,6 +762,10 @@ class BootstrapRemoteExecTests(BootstrapRemoteExecFixture):
         (root / "python3").symlink_to(sys.executable)
 
         def execute(command, *, stdin_data):
+            if (root / "version").exists():
+                stdin_data = stdin_data.replace("/etc/version", "version").replace("/usr/bin/qs", "qs-off-path")
+                for binary in ("/usr/local/bin/midclt", "/usr/bin/midclt"):
+                    stdin_data = stdin_data.replace(f"-x {binary} ]", "-x midclt ]")
             completed = subprocess.run(
                 shlex.split(command), text=True, capture_output=True, input=stdin_data,
                 cwd=root, timeout=10, env={
@@ -1571,6 +1603,9 @@ class BootstrapPolicyEvidenceTests(unittest.TestCase):
         self.assertEqual(result.stdout.strip(), target)
 
     def test_active_missing_directory_can_be_created(self):
+        check, _, created = self.run_policy('@includedir /usr/local/etc/sudoers.d\n', active="local", preflight=True)
+        self.assertEqual(check.returncode, 0, check.stderr)
+        self.assertFalse(created)
         result, target, _ = self.run_policy('#includedir /etc/sudoers.d\n', existing=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), target)

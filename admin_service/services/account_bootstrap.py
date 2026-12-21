@@ -13,7 +13,7 @@ from cryptography.hazmat.primitives import serialization
 from admin_service.services.sudo_sources import EFFECTIVE, SCAN, TRANSACTION, grant_notes, has_removable_grants
 from app.config import Settings, SSHConfig, _derive_runtime_layout_paths, normalize_text
 from app.models.domain import SystemSetupBootstrapRequest, validate_posix_service_user
-from app.services.bootstrap_grants import normalize_ssh_host, recording_bootstrap
+from app.services.bootstrap_grants import invalidate_write_grant, normalize_ssh_host, recording_bootstrap
 from app.services.core_expander_counters import SMP_PHY_ERROR_LOG_SUDO_GRANT
 from app.services.ssh_key_manager import SSHKeyManager
 from app.services.ssh_probe import (
@@ -127,6 +127,7 @@ _BOOTSTRAP_REFUSALS = {
     "host_key_rejected": "Verify the host key fingerprint and update the trusted known_hosts entry before retrying.",
     "sudo_password_required": "The setup user needs passwordless sudo. Log in as root or use an account that can run sudo -n true and sudo -n /bin/sh -s.",
     "preflight_failed": "Could not verify this host. Check the setup user's shell and permissions, then retry.",
+    "freebsd_unsupported": "Plain FreeBSD is not supported by Linux setup. For TrueNAS CORE, check the midclt installation.",
     "user_management_unavailable": "No supported user-management command was found on the remote host.",
     "service_user_invalid": "Service account username is invalid. Nothing was changed on the host.",
     "scale_midclt_missing": "TrueNAS SCALE midclt was not found. Check Platform and the setup user's PATH for /usr/bin/midclt.",
@@ -597,20 +598,21 @@ class ServiceAccountBootstrapService:
 
     def _preflight_script(self, payload: SystemSetupBootstrapRequest) -> str:
         user = validate_posix_service_user(payload.service_user)
-        # Derive the platform independently of the selection. Treat a TrueNAS
-        # version with missing middleware as an appliance, never generic Linux.
+        # SCALE writes a bare release number to /etc/version. Treat it as a
+        # backstop if midclt is missing, not a prerequisite for detection.
         lines = [
             'kernel=$(uname -s)',
             'midclt_path=$(command -v midclt || true)',
             'version=',
             'if [ -r /etc/version ]; then read -r version < /etc/version || :; fi',
             'case "$kernel" in',
-            '  FreeBSD) os=core ;;',
+            '  FreeBSD)',
+            '    if [ -n "$midclt_path" ] || [ -x /usr/local/bin/midclt ] || [ "${version#TrueNAS}" != "$version" ]; then os=core',
+            f'    else {_refusal_command("freebsd_unsupported")}; fi ;;',
             '  Linux)',
-            '    if [ -n "$midclt_path" ] || [ -x /usr/bin/midclt ] || [ -x /usr/local/bin/midclt ] ||',
-            '       [ "${version#TrueNAS}" != "$version" ]; then os=scale',
-            '    elif command -v qs >/dev/null 2>&1; then os=quantastor',
-            '    else os=linux; fi ;;',
+            '    if [ -n "$midclt_path" ] || [ -x /usr/bin/midclt ] || [ -x /usr/local/bin/midclt ]; then os=scale',
+            '    elif command -v qs >/dev/null 2>&1 || [ -x /usr/bin/qs ]; then os=quantastor',
+            '    else case "$version" in TrueNAS*|[0-9][0-9].[0-9][0-9].[0-9]*) os=scale ;; *) os=linux ;; esac; fi ;;',
             '  *) exit 1 ;;',
             'esac',
             f'[ "$os" = {shlex.quote(payload.platform)} ] || {{ echo "TNJ_MISMATCH=$os"; exit 1; }}',
@@ -650,7 +652,13 @@ class ServiceAccountBootstrapService:
             ])
             if payload.install_sudo_rules:
                 lines.append('echo "TNJ_SUDO=$sudo_version:$sudo_mode"')
-                lines.append(f'[ -d "$sudoers_dir" ] && [ -w "$sudoers_dir" ] || {_refusal_command("sudo_includedir_unwritable")}')
+                # Setup uses mkdir -p. Check the nearest existing ancestor
+                # without creating anything or following a dangling link.
+                lines.extend([
+                    'dir=$sudoers_dir',
+                    'while [ ! -e "$dir" ] && [ ! -L "$dir" ]; do dir=${dir%/*}; dir=${dir:-/}; done',
+                    f'[ -d "$dir" ] && [ -w "$dir" ] && [ -x "$dir" ] || {_refusal_command("sudo_includedir_unwritable")}',
+                ])
         return "\n".join([
             "set -eu", f"svc_user={shlex.quote(user)}", "check_host() {", *lines,
             'echo "TNJ_ACCOUNT=$account"', "}", "check_host </dev/null", "",
@@ -702,6 +710,9 @@ class ServiceAccountBootstrapService:
             if not code and self._requires_sudo(payload.bootstrap_user) and ssh_failure_reason(result) == "sudo_password_required":
                 code = "sudo_password_required"
             code = code or "preflight_failed"
+            if code in {"scale_admin_group", "scale_admin_uid", "scale_immutable", "scale_password_sudo",
+                        "scale_foreign_sudo", "linux_admin"}:
+                invalidate_write_grant(self.config_path, payload.host, payload.port, payload.service_user, platform)
             detail = _refusal_detail(platform, code, result.stderr)
             if code == "linux_admin":
                 detail += grant_notes(result.stdout)
@@ -715,7 +726,7 @@ class ServiceAccountBootstrapService:
         detail = "\n".join([
             "Pass: SSH login", f"Pass: {_PLATFORM_NAMES[platform]}",
             "Warn: setup will create the service account" if create else "Pass: service account found",
-            {"middleware": "Pass: sudo through TrueNAS middleware", "includedir": "Pass: active writable sudo includedir",
+            {"middleware": "Pass: sudo through TrueNAS middleware", "includedir": "Pass: sudo includedir writable or creatable",
              "skipped": "Sudo rules: not requested"}[sudo_path],
         ])
         if check_only and service_key:
@@ -772,7 +783,7 @@ class ServiceAccountBootstrapService:
         restricted = "TNJ_KEY_RESTRICTED=1" in result.stdout.splitlines()
         provisioned = (
             f"Created {payload.service_user} on {payload.host} through the TrueNAS middleware"
-            if account_created
+            if account_created and payload.platform == "core"
             else f"Provisioned {payload.service_user} on {payload.host}"
         )
         if restricted:
@@ -948,8 +959,9 @@ class ServiceAccountBootstrapService:
             account_lines = self._scale_account_lookup_script(service_user, payload.install_sudo_rules)
         else:
             account_lines = [
+                "account_created=1",
                 "if id -u \"$svc_user\" >/dev/null 2>&1; then",
-                "  :",
+                "  account_created=0",
                 "elif command -v pw >/dev/null 2>&1; then",
                 "  pw useradd \"$svc_user\" -m -s \"$svc_shell\"",
                 "elif command -v useradd >/dev/null 2>&1; then",
@@ -1017,7 +1029,7 @@ class ServiceAccountBootstrapService:
             "printf 'BOOTSTRAP_SUDO_RULES_INSTALLED=%s\\n' \"$install_sudo\"",
             ]
         )
-        if payload.platform == "core":
+        if payload.platform != "scale":
             script_lines.append("printf 'BOOTSTRAP_ACCOUNT_CREATED=%s\\n' \"$account_created\"")
         # `/bin/sh -s` reads this script from stdin. The shell parses the whole
         # function before running it, and the body's own stdin is /dev/null, so
