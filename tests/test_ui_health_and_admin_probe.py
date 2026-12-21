@@ -220,11 +220,38 @@ class ConfiguredKnownHostsStartupTests(unittest.TestCase):
     def test_derived_known_hosts_is_probed_with_the_data_folder(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
-            settings = self.settings_with_known_hosts(root, str(root / "data" / "known_hosts"))
-            derived, configured = app_main.split_known_hosts_paths(settings)
-            self.assertEqual(derived, [str(root / "data" / "known_hosts")])
-            self.assertEqual(configured, [])
-            self.assertIn(str(root / "data"), app_main.ui_writable_directories(settings))
+            pins = root / "data" / "known_hosts"
+            settings = self.settings_with_known_hosts(root, str(pins))
+            self.assertIn(str(pins.parent), app_main.ui_writable_directories(settings))
+            settings.systems[0].ssh.strict_host_key_checking = False
+            pins.parent.rmdir()  # First run creates the folder, not the pin file.
+            service = _service()
+            service.peek_cached_snapshot.return_value = _snapshot()
+            with (
+                patch.object(app_main, "get_settings", return_value=settings),
+                patch.object(app_main, "configure_logging"),
+                patch.object(app_routes, "get_inventory_registry", return_value=_registry(service)),
+            ):
+                application = app_main.create_app()
+                request = _request("/healthz")
+                request.scope["app"] = application
+                self.assertEqual(app_route_support.runtime_warnings_for(request), [])
+                self.assertFalse(pins.exists())
+                pins.touch()
+                with patch(
+                    "app.services.storage_writability.os.access",
+                    side_effect=lambda p, mode: p != pins or mode != os.W_OK,
+                ):
+                    application.state.storage_checked_at_monotonic = 0.0
+                    response = asyncio.run(_route("/healthz").endpoint(request))
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(json.loads(response.body)["status"], "degraded")
+                    warnings = app_route_support.runtime_warnings_for(request)
+                    self.assertEqual(len(warnings), 1)
+                    self.assertIn(str(pins), warnings[0])
+                application.state.storage_checked_at_monotonic = 0.0
+                self.assertEqual(app_route_support.runtime_warnings_for(request), [])
+                self.assertEqual(pins.stat().st_size, 0)
 
     def test_missing_configured_folder_is_reported_not_created(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -265,6 +292,25 @@ class ConfiguredKnownHostsStartupTests(unittest.TestCase):
                     self.assertIn("not a regular file", problems[0])
                     self.assertEqual(warnings, [])
 
+    @unittest.skipUnless(os.name == "posix", "POSIX symlink and FIFO semantics")
+    def test_derived_strict_pins_require_a_regular_file_when_present(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            pins = root / "data" / "known_hosts"
+            settings = self.settings_with_known_hosts(root, str(pins))
+            target = root / "trust"
+            pins.symlink_to(target)
+            with self.subTest(kind="dangling link"):
+                self.assertIn("not a regular file", app_route_support.startup_storage_problems(settings)[0])
+            target.touch()
+            with self.subTest(kind="readable link"):
+                self.assertEqual(app_route_support.startup_storage_problems(settings), [])
+            pins.unlink()
+            if hasattr(os, "mkfifo"):
+                with self.subTest(kind="FIFO"):
+                    os.mkfifo(pins)
+                    self.assertIn("not a regular file", app_route_support.startup_storage_problems(settings)[0])
+
     def test_only_enabled_writers_count_across_shared_path_spellings(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -284,7 +330,7 @@ class ConfiguredKnownHostsStartupTests(unittest.TestCase):
                 ])
                 self.assertEqual(problems, [])
                 self.assertEqual(len(warnings), 1)
-                writer.enabled = False
+                settings.systems[0] = SystemConfig(id="writer", ssh=writer.model_copy(update={"enabled": False}))
                 self.assertEqual(app_route_support.startup_known_hosts_warnings(settings), [])
 
     def test_strict_read_only_pins_stay_healthy_until_a_system_needs_to_auto_pin(self) -> None:
