@@ -352,13 +352,15 @@ def admin_health_fixture(mode: str) -> dict:
     runtime = {"available": False, "mode": mode, "containers": []}
     if mode == "kubernetes":
         runtime["pod"] = {"name": "sample-0", "namespace": "sample", "node": "node.example.test"}
-    for key, label in (("ui", "Main UI"), ("history", "History"), ("admin", "Admin")):
+    for key, label in (
+        ("ui", "Main UI"), ("history", "History"), ("admin", "Admin"), ("backup-scheduler", "Backup scheduler"),
+    ):
         status = "unknown" if mode == "unknown" else ("down" if key == "history" else "up")
         runtime["containers"].append({
             "key": key, "label": label, "lifecycle_state": status, "lifecycle_label": status.title(),
             "status_text": {"unknown": "Health check timed out.", "up": "Health check passed.",
                             "down": "Health check failed (HTTP 503)."}[status],
-            "running_version": "1.2.3" if status == "up" else None,
+            "running_version": "1.2.3" if status == "up" and key != "backup-scheduler" else None,
             "response_ms": None if status == "unknown" else 2,
         })
     return {**ADMIN_BOOTSTRAP, "runtime": runtime}

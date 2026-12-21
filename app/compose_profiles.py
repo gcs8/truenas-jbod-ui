@@ -3,10 +3,17 @@ from __future__ import annotations
 
 import os
 import socket
+from collections.abc import Mapping
 from urllib.parse import urlsplit
 
 
 HISTORY_OFF_DETAIL = "History is off (not listed in COMPOSE_PROFILES)."
+
+
+def kubernetes_runtime(environ: Mapping[str, str] = os.environ) -> bool:
+    override = environ.get("ADMIN_RUNTIME", "").strip().lower()
+    in_cluster = bool(environ.get("KUBERNETES_SERVICE_HOST", "").strip())
+    return override == "kubernetes" or (in_cluster and override != "docker")
 
 
 def profile_selected(name: str, service_url: str) -> bool | None:
