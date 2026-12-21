@@ -55,7 +55,7 @@ Format (see CONTRIBUTING.md, "Changelog And Release Notes"):
 
 ### Security
 
-- Requested Debian's `login.defs` and `passwd` updates during the image build and set the container smoke test minimum to `1:4.17.5-0+deb13u1` for both packages. Refs #1883, #1884.
+- Requested Debian's `login.defs` and `passwd` updates during the image build and set the container smoke test minimum to `1:4.17.5-0+deb13u1` for both packages. Refs #1883, #1884 (#1919).
 
 ### Fixed
 
