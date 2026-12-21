@@ -2629,6 +2629,7 @@ button.disk-path-card:hover,
   display: grid;
   gap: 2px;
   min-width: 0;
+  overflow-wrap: anywhere;
   padding: 7px 8px;
   border: 1px solid rgba(177, 190, 205, 0.13);
   border-left: 3px solid rgba(85, 214, 235, 0.58);
