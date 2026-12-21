@@ -708,11 +708,16 @@ the same script's longer `hardened`, `interrupted-migration` and
 `segmented-catalog` scenarios on every pull request and is report-only until
 branch protection adds it.
 `Topology mutation tests (<part>)` runs the Storage Fabric Topology mutation
-harness under `tests/mutation/` (four frontend shards and the backend) when any
-file the runners mutate, import or read changes (a contract test holds the
+harness under `tests/mutation/` (four frontend shards and the backend). On pull
+requests it runs when a mutated file (`app/services/sas_fabric*.py`,
+`app/static/sas_fabric*.js`), a listed topology test, a fixture or helper those
+tests read, `tests/mutation/**`, package or requirements locks, or
+`.github/workflows/ci.yml` changes. On pushes it keeps the full read-closure
+scope (any file the runners mutate, import or read; a contract test holds the
 scope to that set, a rename counts as both of its paths, and each runner's
-unmutated run fails when its tests read a tracked file the job's path filter
-misses), and on manual dispatch; otherwise it reports that it does not apply.
+unmutated run fails when its tests read a tracked file the wide filter misses),
+and on manual dispatch it always runs; otherwise it reports that it does not
+apply.
 On Linux, pass `--trace-opens` to the frontend runner to use the same `strace`
 child-process coverage as CI, including children that clear their environment.
 A selected backend module with only skipped tests is not an exercised baseline.
