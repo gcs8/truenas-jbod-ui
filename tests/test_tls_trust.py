@@ -669,6 +669,7 @@ class ApplianceLeafPinTests(unittest.TestCase):
         first, second = (leaf.serial_number(n).sign(ca_key, hashes.SHA256()) for n in (2, 3))
         pin.write_bytes(first.public_bytes(pem))
         server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server.minimum_version = ssl.TLSVersion.TLSv1_2
 
         def present(cert):
             chain.write_bytes(cert.public_bytes(pem) + key.private_bytes(
