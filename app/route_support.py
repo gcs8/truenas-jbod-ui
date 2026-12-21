@@ -11,7 +11,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
@@ -1174,9 +1174,11 @@ def split_known_hosts_paths(settings: Settings) -> tuple[list[str], list[KnownHo
     if settings.ssh.known_hosts_path:
         files.append(KnownHostsFile(settings.ssh.known_hosts_path, auto_pin=False))
 
-    merged = merge_known_hosts_files(files)
-    derived = [file.path for file in merged if is_placeholder_known_hosts_path(file.path, placeholders)]
-    return derived, merged
+    merged = [
+        replace(file, derived=is_placeholder_known_hosts_path(file.path, placeholders))
+        for file in merge_known_hosts_files(files)
+    ]
+    return [file.path for file in merged if file.derived], merged
 
 
 def startup_storage_problems(settings: Settings) -> list[str]:

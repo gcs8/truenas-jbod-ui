@@ -223,7 +223,8 @@ class ConfiguredKnownHostsStartupTests(unittest.TestCase):
             pins = root / "data" / "known_hosts"
             settings = self.settings_with_known_hosts(root, str(pins))
             self.assertIn(str(pins.parent), app_main.ui_writable_directories(settings))
-            settings.systems[0].ssh.strict_host_key_checking = False
+            writer = settings.systems[0].ssh.model_copy(update={"strict_host_key_checking": False})
+            settings.systems[0] = settings.systems[0].model_copy(update={"ssh": writer})
             pins.parent.rmdir()  # First run creates the folder, not the pin file.
             service = _service()
             service.peek_cached_snapshot.return_value = _snapshot()
