@@ -193,16 +193,18 @@ Use the SSH section when you want to:
 - generate a fresh Ed25519 keypair
 - inspect the recommended runtime command list for the target host
 
-For a key marked **Provided by the platform**, choose **Use an existing key**
-then check the SHA256 fingerprint against your secret store. **Check setup**
-and **Set up the user** use the public key in Admin, not the UI's private file.
-You still need a separate login for one-time setup. **Save** writes the UI path
-only where configuration is writable. With Git-managed config, put the runtime
-path in `ssh.key_path` in Git. Admin preselects a key only if it can see the
-matching saved path. When the path is omitted, Admin shows the effective
-default and keeps it on unrelated edits. If a platform key disappears on
-refresh, **Type a path** keeps its runtime path and warns you to check it.
-Do not save the Admin public path as the UI login key.
+For an existing system, check **SSH Key Source**. Admin preselects the key
+marked **Provided by the platform** when the shared config names it with
+`ssh.key_id: reader` or gives its matching path. Enter the separate one-time
+login and run **Check setup**. Compare the service key name and SHA256
+fingerprint with your secret store before choosing **Set up the user**.
+Both actions read the public key in Admin, not the UI's private file.
+
+If you see **No key selected**, choose the system's key under **Use an
+existing key**. Setup stays disabled until you choose a key. If the named key
+is unavailable, check its public mount and refresh. Admin never substitutes
+another key. For Git-managed config, set `ssh.key_id` on that system in Git.
+**Type a path** is an advanced override for other keys.
 
 Only the UI can log in with a platform key. For QuantaStor HA node discovery
 or ESXi host preparation from Admin, choose **Password only (no key)** and
@@ -220,6 +222,8 @@ env:
     value: /run/reader-private
 ```
 
+Set `KEY_LIBRARY_EXTERNAL_RUNTIME_DIR` on the UI too, pointing to its own
+private key directory. The UI does not need Admin's public mount.
 Have an init container copy only public keys to regular files in a dedicated
 volume mounted read-only at `/run/reader-public` in Admin. Mount the matching
 private keys only in the UI at `/run/reader-private`. The second variable tells

@@ -33,6 +33,7 @@ from app.log_limiter import RepeatedLogLimiter
 from app.services.atomic_write import temporary_path_for
 from app.services.bootstrap_grants import normalize_ssh_host
 from app.services.core_expander_counters import SMP_MAX_OUTPUT_BYTES_PER_COMMAND, mask_smp_identity, smp_output_key
+from app.services.external_ssh_keys import platform_key_binding
 from app.services.smartctl_status import (
     SMARTCTL_FAILING_MASK,
     SmartctlSudoFailure,
@@ -249,6 +250,7 @@ SSH_INTERNAL_ERROR_REASON = "internal_error"
 SSH_COMMAND_FAILURE_REASON = "ssh_command_failed"
 _KEY_FILE_LOAD_FRAMES = frozenset(
     {
+        (__name__, "_platform_key_file"),
         ("paramiko.client", "_key_from_filepath"),
         ("paramiko.pkey", "from_private_key_file"),
         ("paramiko.pkey", "_read_private_key_file"),
@@ -1693,8 +1695,16 @@ class SSHProbe:
         host = normalize_ssh_host(self.config.host)
         return _pin_name(raw if raw.lower() == host else host or self.config.host, self.config.port)
 
+    def _platform_key_file(self) -> str:
+        # Fail before dialing, even if a password or a different path was supplied.
+        _, path = platform_key_binding(self.config.key_id, "")
+        if not path or not Path(path).is_file():
+            raise FileNotFoundError(errno.ENOENT, f"Platform SSH key '{self.config.key_id}' is unavailable.")
+        return path
+
     def _client(self, *, _cancel: _WorkerCancellation | None = None, bootstrap: bool = False,
                 observe_only: bool = False, trust_snapshot: bytes | None = None):
+        key_path = self._platform_key_file() if self.config.key_id else self.config.key_path
         client = _NoLoginClient() if observe_only else _BootstrapClient() if bootstrap else paramiko.SSHClient()
         sock = None
         if _cancel is not None:
@@ -1725,7 +1735,7 @@ class SSHProbe:
                 "hostname": connect_host,
                 "port": self.config.port,
                 "username": self.config.user,
-                "key_filename": self.config.key_path or None,
+                "key_filename": key_path or None,
                 "password": self.config.password or None,
                 "look_for_keys": False,
                 "allow_agent": False,

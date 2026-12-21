@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, f
 from app.config_errors import ConfigurationError, describe_validation_error, format_location
 from app.env_values import annotation_is_text, env_is_set
 from app.secret_files import load_secret_environment_value
+from app.services.external_ssh_keys import platform_key_binding
 from app.slot_layout import normalize_slot_layout, validate_slot_layout
 
 logger = logging.getLogger(__name__)
@@ -381,6 +382,7 @@ class SSHConfig(BaseModel):
     ha_nodes: list[HANodeConfig] = Field(default_factory=list)
     port: int = 22
     user: str = ""
+    key_id: str | None = None
     key_path: str = "/run/ssh/id_truenas"
     password: str = ""
     sudo_password: str = ""
@@ -1645,6 +1647,11 @@ def _normalize_systems(settings: Settings) -> Settings:
                 suffix += 1
             system_id = f"{system_id}-{suffix}"
         seen_ids.add(system_id)
+        # Only saved reader settings migrate. Never reinterpret an Admin login
+        # path or guess a platform key from SSHConfig's implicit default.
+        key_id, path = platform_key_binding(
+            system.ssh.key_id, system.ssh.key_path if "key_path" in system.ssh.model_fields_set else "",
+        )
         normalized_systems.append(
             system.model_copy(
                 update={
@@ -1652,6 +1659,7 @@ def _normalize_systems(settings: Settings) -> Settings:
                     "label": normalize_text(system.label) or system_id.replace("-", " ").title(),
                     "ssh": system.ssh.model_copy(
                         update={
+                            **({"key_id": key_id, "key_path": path} if key_id else {}),
                             "extra_hosts": [
                                 host
                                 for host in (

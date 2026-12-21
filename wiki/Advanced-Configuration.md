@@ -181,6 +181,30 @@ systems:
         - /usr/bin/lsscsi -g
 ```
 
+## Platform SSH keys
+
+Set `ssh.key_id` at the top level for one system, or in each system's `ssh`
+section. Use the platform key name, not a file path:
+
+```yaml
+ssh:
+  enabled: true
+  user: reader
+  key_id: reader
+```
+
+The UI reads `reader` in `KEY_LIBRARY_EXTERNAL_RUNTIME_DIR`. Admin uses only
+`reader.pub` or `reader` in `KEY_LIBRARY_EXTERNAL_DIR`. See [Admin setup](Admin-UI-and-System-Setup.md#kubernetes-and-secret-stores)
+for the mount settings. `key_id` wins over `key_path`, including `SSH_KEY_PATH`.
+If the named key is missing, correct that system's name or mount. There is no
+fallback to another key.
+
+With platform directories configured, a direct key path in either directory
+or a legacy `/run/ssh/NAME` selects that name in memory. Loading does not
+rewrite the file. For an advanced path override outside those directories,
+omit `key_id` and use `key_path`. With no platform directories, existing
+Compose key paths continue to work.
+
 ## Moving a single system into systems
 
 A config without a `systems:` list monitors one system, with id `default`,

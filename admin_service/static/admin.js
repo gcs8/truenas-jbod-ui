@@ -250,6 +250,8 @@
     setupBootstrapServiceHomeField: document.getElementById("setup-bootstrap-service-home-field"),
     setupBootstrapInstallSudo: document.getElementById("setup-bootstrap-install-sudo"),
     setupBootstrapCleanup: document.getElementById("setup-bootstrap-cleanup"),
+    setupBootstrapCleanupHint: document.getElementById("setup-bootstrap-cleanup-hint"),
+    setupBootstrapKeyProblem: document.getElementById("setup-bootstrap-key-problem"),
     setupBootstrapCleanupField: document.getElementById("setup-bootstrap-cleanup-field"),
     setupBootstrapAllowWrites: document.getElementById("setup-bootstrap-allow-writes"),
     setupBootstrapWriteNote: document.getElementById("setup-bootstrap-write-note"),
@@ -4662,11 +4664,12 @@
   }
 
   function loadSetupSshKey(system) {
-    const path = system?.ssh_key_path || "";
-    state.implicitSshKeyPath = system?.ssh_key_path_explicit === false ? path : "";
-    state.missingSshKeyPath = "";
-    const matching = path && !state.implicitSshKeyPath && state.sshKeys.find((key) =>
-      [key.runtime_private_path, key.private_path].includes(path));
+    const id = system?.ssh_key_id;
+    const path = id || system?.ssh_key_path_explicit === false ? "" : system?.ssh_key_path || "";
+    const matching = id ? state.sshKeys.find((key) => key.source === "external" && key.name === id) : state.sshKeys.find((key) =>
+      system?.ssh_key_path && (path || key.source !== "external")
+      && [key.runtime_private_path, key.private_path].includes(system.ssh_key_path));
+    state.missingSshKeyId = id && !matching ? id : "";
     if (elements.setupSshExistingKey) elements.setupSshExistingKey.value = "";
     if (elements.setupSshKeyPath) elements.setupSshKeyPath.value = path;
     if (!elements.setupSshKeyMode) return;
@@ -4680,8 +4683,7 @@
       elements.setupSshKeyMode.value = "reuse";
       renderSshKeyOptions(sshKeyOption(matching));
     } else {
-      const offer = !system.ssh_password_configured && state.sshKeys.some((key) => key.source === "external");
-      elements.setupSshKeyMode.value = path ? "manual" : (offer ? "reuse" : "none");
+      elements.setupSshKeyMode.value = path ? "manual" : (!id && system.ssh_password_configured ? "none" : "reuse");
     }
   }
 
@@ -4690,7 +4692,7 @@
       return;
     }
     if (!state.sshKeys.length) {
-      elements.setupSshExistingKey.innerHTML = '<option value="">No SSH keys found</option>';
+      elements.setupSshExistingKey.innerHTML = '<option value="">No key selected</option>';
       elements.setupSshExistingKey.value = "";
       return;
     }
@@ -4703,7 +4705,8 @@
     const select = elements.setupSshExistingKey;
     const firstList = !select.innerHTML || select.options?.length === 1;
     const managedOnly = !state.sshKeys.some((key) => key.source === "external");
-    const fallback = managedOnly && (firstList || preferredName) ? state.sshKeys[0].name : "";
+    const fallback = managedOnly && firstList && !preferredName && !state.loadedSystemId && !state.missingSshKeyId
+      ? state.sshKeys[0].name : "";
     select.innerHTML = '<option value="">No key selected</option>' + options.join("");
     select.value = getSshKeyByName(preferredName) ? preferredName : fallback;
   }
@@ -4738,14 +4741,25 @@
       return;
     }
     const mode = normalizeKeyMode(elements.setupSshKeyMode?.value);
+    const selectedKey = mode === "reuse" && getSshKeyByName(elements.setupSshExistingKey?.value);
+    if (selectedKey) state.missingSshKeyId = "";
+    const missing = state.missingSshKeyId ? ` Platform key '${state.missingSshKeyId}' is unavailable.` : "";
+    const problem = mode === "generate" ? "Create the SSH key pair before setting up the user."
+      : selectedKey || (mode === "manual" && elements.setupSshKeyPath?.value.trim()) ? ""
+        : `No key selected.${missing} Choose the system's key under SSH Key Source.`;
+    if (elements.setupBootstrapKeyProblem) {
+      elements.setupBootstrapKeyProblem.textContent = problem;
+      elements.setupBootstrapKeyProblem.hidden = !problem;
+      if (problem) elements.setupBootstrapButton.disabled = true;
+    }
     if (mode === "reuse") {
-      const selectedKey = getSshKeyByName(elements.setupSshExistingKey?.value);
       if (!selectedKey) {
-        elements.setupSshKeyHelp.textContent = state.sshKeys.length ? "No key selected" : "No keys yet. Create one, or type a path.";
+        elements.setupSshKeyHelp.textContent = problem;
         return;
       }
       if (selectedKey.source === "external") badge?.classList.remove("hidden");
-      elements.setupSshKeyHelp.textContent = `Using ${selectedKey.runtime_private_path || selectedKey.private_path} (${selectedKey.fingerprint}).`;
+      const label = selectedKey.source === "external" ? selectedKey.name : selectedKey.runtime_private_path || selectedKey.private_path;
+      elements.setupSshKeyHelp.textContent = `Using ${label} (${selectedKey.fingerprint}).`;
       return;
     }
     if (mode === "generate") {
@@ -4758,21 +4772,14 @@
       return;
     }
     const path = elements.setupSshKeyPath?.value.trim();
-    if (path && path === state.implicitSshKeyPath) {
-      elements.setupSshKeyHelp.textContent = `Default: ${path} (not set in config)`;
-    } else if (path && path === state.missingSshKeyPath) {
-      elements.setupSshKeyHelp.textContent = `Platform key no longer available. Kept ${path}. Verify it before saving.`;
-    } else {
-      elements.setupSshKeyHelp.textContent = path ? `Key path: ${path}.` : "No key selected";
-    }
+    elements.setupSshKeyHelp.textContent = path ? `Key path: ${path}.` : problem;
   }
 
   function syncKeyMode() {
-    let mode = normalizeKeyMode(elements.setupSshKeyMode?.value);
+    const mode = normalizeKeyMode(elements.setupSshKeyMode?.value);
     const selected = elements.setupSshExistingKey?.value || "";
     if (mode === "reuse" && selected.startsWith("external:") && !getSshKeyByName(selected)) {
-      state.missingSshKeyPath = elements.setupSshKeyPath?.value;
-      mode = "manual";
+      state.missingSshKeyId = selected.slice("external:".length);
     }
     if (elements.setupSshKeyMode) {
       elements.setupSshKeyMode.value = mode;
@@ -4795,7 +4802,7 @@
     if (elements.setupGenerateKeyName && mode === "generate" && !elements.setupGenerateKeyName.value.trim()) {
       elements.setupGenerateKeyName.value = suggestedKeyName();
     }
-    renderSshKeyOptions(mode === "manual" && state.missingSshKeyPath ? "" : selected);
+    renderSshKeyOptions(selected);
     if (mode === "reuse") {
       applySelectedKey();
     }
@@ -4878,6 +4885,7 @@
     document.querySelectorAll("[data-bootstrap-field]").forEach((field) => {
       field.disabled = !bootstrapEnabled;
     });
+    if (elements.setupBootstrapKeyProblem?.textContent) elements.setupBootstrapButton.disabled = true;
     const installReadCommands = bootstrapEnabled && Boolean(elements.setupBootstrapInstallSudo?.checked);
     if (elements.setupBootstrapAllowWrites) {
       if (!installReadCommands) {
@@ -5643,7 +5651,8 @@
         : [],
       ssh_port: Number(elements.setupSshPort?.value) || 22,
       ssh_user: sshUser,
-      ssh_key_path: sshKeyPath,
+      // A disabled SSH section must not clear a binding Admin cannot see.
+      ssh_key_path: !sshEnabled && !sshKeyPath && loadedSystem?.ssh_key_id ? undefined : sshKeyPath,
       ssh_password: collectSecretField(elements.setupSshPassword, loadedSystem, "ssh_password_configured", "ssh_password", {
         preserve: preserveRedactedSecrets,
       }),
@@ -5790,9 +5799,11 @@
       for (const button of [elements.setupTrustHostKey, elements.setupReplaceHostKey]) {
         if (button) { button.classList.add("hidden"); button.onclick = null; }
       }
+      if (elements.setupBootstrapCleanupHint) elements.setupBootstrapCleanupHint.hidden = true;
       for (const control of [elements.setupBootstrapButton, elements.setupPreflightButton]) {
         if (control) control.disabled = Boolean(state.sessionStopped) || !bootstrapEnabledForSession();
       }
+      if (elements.setupBootstrapKeyProblem?.textContent) elements.setupBootstrapButton.disabled = true;
       for (const control of [
         elements.setupInspectTlsButton,
         elements.setupTrustRemoteTlsButton,
@@ -8079,6 +8090,7 @@
     const transportFailure = (code) => [
       "timeout", "connection_refused", "host_unreachable", "dns_failed", "ssh_transport_failed", "channel_refused", "protocol_error",
     ].includes(code);
+    if (elements.setupBootstrapCleanupHint) elements.setupBootstrapCleanupHint.hidden = true;
     if (elements.setupBootstrapButton) elements.setupBootstrapButton.disabled = true;
     if (elements.setupPreflightButton) elements.setupPreflightButton.disabled = true;
     if (elements.setupPreflightResult) elements.setupPreflightResult.hidden = true;
@@ -8097,6 +8109,9 @@
         const row = report.results?.[0];
         const shown = showPreflight(report, payload.host);
         blocked = !shown || (!report.ok && !transportFailure(row?.code));
+        if (elements.setupBootstrapCleanupHint && shown && report.ok && row.removable_grants === true) {
+          elements.setupBootstrapCleanupHint.hidden = false;
+        }
         if (shown && report.ok === false && row.code === "host_key_rejected") {
           offerHostKeyReview(owner, row, payload.port, payload.ssh_commands_source_system_id);
         }
@@ -8172,6 +8187,7 @@
       if (!checkOnly) recordAdminEditorOutcome("bootstrap", payload.host, error.adminOutcome || "error");
       const shown = owner.owns() && error.preflight && showPreflight(error.preflight, payload.host);
       if (shown) blocked = !transportFailure(error.preflight.results[0].code);
+      else if (checkOnly) blocked = true;
       const message = shown && elements.setupPreflightResult
         ? (blocked ? "Setup blocked. Correct the problem and check again." : "Check the connection and retry.")
         : (checkOnly ? error.message : describeMutationFailure("Bootstrap", error));
@@ -8182,7 +8198,8 @@
     } finally {
       if (owner.owns()) {
         if (elements.setupPreflightButton) elements.setupPreflightButton.disabled = Boolean(state.sessionStopped);
-        if (elements.setupBootstrapButton) elements.setupBootstrapButton.disabled = blocked || Boolean(state.sessionStopped);
+        if (elements.setupBootstrapButton) elements.setupBootstrapButton.disabled = blocked || Boolean(state.sessionStopped)
+          || Boolean(elements.setupBootstrapKeyProblem?.textContent);
       }
     }
   }

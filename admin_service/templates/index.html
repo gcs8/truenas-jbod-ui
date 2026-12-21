@@ -531,7 +531,7 @@
               </label>
               <label class="field field-span">
                 <span>SSH Key Path</span>
-                <input id="setup-ssh-key-path" data-ssh-field type="text" value="/run/ssh/id_truenas" placeholder="Leave blank for password-only auth">
+                <input id="setup-ssh-key-path" data-ssh-field type="text" placeholder="Leave blank for password-only auth">
               </label>
               <label class="field">
                 <span>SSH password</span>
@@ -686,7 +686,9 @@
                 </label>
                 <label class="toggle" id="setup-bootstrap-cleanup-field">
                   <input id="setup-bootstrap-cleanup" data-ssh-field data-bootstrap-field type="checkbox" autocomplete="off">
-                  <span>Remove other sudo grants for this user</span>
+                  <span>Remove other sudo grants for this user
+                    <strong id="setup-bootstrap-cleanup-hint" hidden>Check setup found other sudo grants you can remove.</strong>
+                  </span>
                 </label>
                 <p id="setup-bootstrap-write-note" class="subtle action-note field-span">
                   Off by default. Without this permission, identify-light and other write actions will be refused by the appliance. This adds only the app's command-limited LED and disk inventory actions.
@@ -697,8 +699,9 @@
               </p>
               <div class="button-row">
                 <button id="setup-preflight-button" class="button secondary" data-ssh-field data-bootstrap-field type="button">Check setup</button>
-                <button id="setup-bootstrap-button" class="button secondary" data-ssh-field data-bootstrap-field type="button">Set up the user</button>
+                <button aria-describedby="setup-bootstrap-key-problem" id="setup-bootstrap-button" class="button secondary" data-ssh-field data-bootstrap-field type="button">Set up the user</button>
               </div>
+              <p id="setup-bootstrap-key-problem" class="subtle action-note" role="status" hidden></p>
               <div id="setup-preflight-result" class="subtle action-note" role="status" hidden></div>
               <button id="setup-trust-host-key" class="button secondary hidden" type="button">Trust this host key</button>
               <button id="setup-replace-host-key" class="button danger hidden" type="button">Replace the saved host key</button>

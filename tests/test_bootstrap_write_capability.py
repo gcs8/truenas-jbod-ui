@@ -26,7 +26,7 @@ from app.services.credential_authority import (
 from app.services.ssh_probe import SSHProbe
 from app.services.system_setup import PRESERVE_SECRET_SENTINEL, SystemSetupService
 from app.services.truenas_ws import TrueNASAPIError
-from tests.test_account_bootstrap import FakeProbe
+from tests.account_bootstrap_fixture import FakeProbe, SYNTHETIC_PUBLIC_KEY
 from tests.test_background_refresh_busy_routes import FakeAppliance, SHELF, build_service
 
 
@@ -39,7 +39,7 @@ class BootstrapWriteCapabilityTests(unittest.IsolatedAsyncioTestCase):
 
     def bootstrap(self, allow, *, probe=FakeProbe, **changes):
         args = dict(platform="scale", host="nas.example.test", bootstrap_user="root",
-                    bootstrap_password="fixture-only", service_public_key="ssh-ed25519 fixture",
+                    bootstrap_password="fixture-only", service_public_key=SYNTHETIC_PUBLIC_KEY,
                     allow_write_commands=allow)
         return ServiceAccountBootstrapService(self.config, probe_factory=probe).bootstrap_service_account(
             SystemSetupBootstrapRequest(**(args | changes)))

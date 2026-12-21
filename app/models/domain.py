@@ -1184,7 +1184,7 @@ class SystemSetupRequest(BaseModel):
     ha_nodes: list[HANodeRequest] = Field(default_factory=list)
     ssh_port: int = 22
     ssh_user: str | None = None
-    ssh_key_path: str | None = "/run/ssh/id_truenas"
+    ssh_key_path: str | None = None
     ssh_password: str | None = None
     ssh_sudo_password: str | None = None
     ssh_strict_host_key_checking: bool = True

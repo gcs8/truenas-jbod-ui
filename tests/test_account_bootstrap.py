@@ -1308,7 +1308,7 @@ class BootstrapPolicyEvidenceTests(unittest.TestCase):
         return SystemSetupBootstrapRequest(
             platform="linux", host="bootstrap.example.test", bootstrap_user="root",
             bootstrap_password="synthetic-password", service_user="jbodmap",
-            service_public_key="ssh-ed25519 synthetic",
+            service_public_key=SYNTHETIC_PUBLIC_KEY,
         )
 
     def run_policy(self, policy, *, both=False, validator="ok", existing=True, active="etc",
@@ -2618,7 +2618,7 @@ class BootstrapPolicyAdmissionTests(unittest.TestCase):
             host="host.example.test",
             bootstrap_user="root",
             bootstrap_key_path="unused-bootstrap-key",
-            service_public_key="ssh-ed25519 placeholder",
+            service_public_key=SYNTHETIC_PUBLIC_KEY,
             sudo_commands=list(commands),
             install_sudo_rules=install,
             allow_write_commands=allow_writes,

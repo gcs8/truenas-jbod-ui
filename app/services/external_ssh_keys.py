@@ -1,4 +1,4 @@
-"""Admin's read-only view of platform-provided public keys. Never open the UI mount."""
+"""Platform key names and paths. Admin reads only the public mount."""
 from __future__ import annotations
 
 import os
@@ -14,6 +14,25 @@ from cryptography.hazmat.primitives import serialization
 _MAX_BYTES = 16384
 _NAME = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}")
 _INVALID = "External SSH key unavailable or invalid. Refresh the key list and check the platform public keys."
+
+
+def platform_key_binding(key_id: str | None, path: str) -> tuple[str | None, str]:
+    """Translate configured names without inspecting either service's mount."""
+    runtime = os.getenv("KEY_LIBRARY_EXTERNAL_RUNTIME_DIR", "").strip()
+    public = os.getenv("KEY_LIBRARY_EXTERNAL_DIR", "").strip()
+    if not key_id and path and (runtime or public):
+        candidate = PurePosixPath(path)
+        if public and candidate.parent == PurePosixPath(public):
+            key_id = candidate.name.removesuffix(".pub")
+        elif candidate.parent == PurePosixPath("/run/ssh") or (runtime and candidate.parent == PurePosixPath(runtime)):
+            key_id = candidate.name
+    if not key_id:
+        return None, path
+    root = PurePosixPath(runtime)
+    if (not root.is_absolute() or not root.name or ".." in root.parts
+            or not _NAME.fullmatch(key_id) or key_id.endswith(".pub")):
+        return key_id, ""  # Keep the failed binding, never the lower-priority path.
+    return key_id, str(root / key_id)
 
 
 @contextmanager
@@ -161,4 +180,5 @@ class ExternalSSHKeys:
                     if expected and expected != key["public_key"]:
                         raise ValueError("The platform key changed. Refresh the key list and verify its fingerprint.")
                     return key["public_key"], f"platform key {name}"
+            raise ValueError(f"Platform SSH key '{name}' is unavailable. Check SSH Key Source and the platform public keys.")
         raise ValueError(_INVALID)

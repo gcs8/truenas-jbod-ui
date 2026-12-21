@@ -40,6 +40,7 @@ from app.services.credential_authority import (
     same_credential_authority,
     ssh_credential_authorities,
 )
+from app.services.external_ssh_keys import platform_key_binding
 from app.services.parsers import CORE_ZPOOL_STATUS_BY_DEVICE_COMMAND
 from app.services.sas_fabric import (
     CORE_DMIDECODE_SLOT_COMMAND,
@@ -949,7 +950,18 @@ class SystemSetupService:
                 "strict_host_key_checking": payload.ssh_strict_host_key_checking,
                 "commands": list(ssh_commands),
             }
-            if existing_system is None:
+            keep_key = False
+            if existing_system is not None:
+                # Keep the original binding on unrelated edits. A deliberate
+                # change of key or Password only must retire a higher-priority id.
+                saved = existing_system.ssh
+                _, effective_path = platform_key_binding(saved.key_id, saved.key_path)
+                keep_key = "ssh_key_path" not in payload.model_fields_set or payload.ssh_key_path == effective_path
+                if keep_key:
+                    ssh_updates["key_path"] = saved.key_path
+                else:
+                    ssh_updates["key_id"] = None
+            else:
                 # Only a new system takes these from the request; a re-save
                 # keeps the saved values.
                 truenas_updates["timeout_seconds"] = payload.timeout_seconds
@@ -989,9 +1001,7 @@ class SystemSetupService:
             raw_system = system.model_dump(mode="python", exclude_none=True)
             # Password only sends an explicit blank (trimmed to None), not an
             # omitted field. Preserve inheritance only for an unchanged path.
-            if (existing_system is not None and "key_path" not in existing_system.ssh.model_fields_set
-                    and ("ssh_key_path" not in payload.model_fields_set
-                         or payload.ssh_key_path == existing_system.ssh.key_path)):
+            if keep_key and "key_path" not in base.ssh.model_fields_set:
                 raw_system["ssh"].pop("key_path", None)
                 system = SystemConfig.model_validate(raw_system)
             if system.auto_storage_views:

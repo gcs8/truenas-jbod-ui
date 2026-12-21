@@ -7,9 +7,10 @@ from contextlib import ExitStack
 from pathlib import Path
 from typing import Callable
 
+from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
 
-from admin_service.services.sudo_sources import EFFECTIVE, SCAN, TRANSACTION, grant_notes
+from admin_service.services.sudo_sources import EFFECTIVE, SCAN, TRANSACTION, grant_notes, has_removable_grants
 from app.config import Settings, SSHConfig, _derive_runtime_layout_paths, normalize_text
 from app.models.domain import SystemSetupBootstrapRequest, validate_posix_service_user
 from app.services.bootstrap_grants import normalize_ssh_host, recording_bootstrap
@@ -540,13 +541,9 @@ class ServiceAccountBootstrapService:
         if requires_sudo and payload.bootstrap_sudo_password:
             # The script travels on stdin, which a piped sudo password would share.
             raise ValueError(BOOTSTRAP_SUDO_PASSWORD_UNSUPPORTED_DETAIL)
-        external = self.key_manager.external
-        external.check_path(payload.bootstrap_key_path)
-        if check_only and payload.service_key_source == "external":
-            external.resolve(payload.service_key_name, payload.service_public_key)
-        elif check_only:
-            self._check_manual_key_path(payload.service_key_path)
-        key = None if check_only else self._resolve_public_key(payload)
+        self.key_manager.external.check_path(payload.bootstrap_key_path)
+        public_key, key_source = self._resolve_public_key(payload)
+        fingerprint = self.key_manager.fingerprint(public_key)
         ssh_config = SSHConfig(
             enabled=True,
             host=configured_host,
@@ -584,10 +581,10 @@ class ServiceAccountBootstrapService:
                 raise
             except Exception as exc:
                 result = ssh_exception_result("account preflight", exc)
-            report = self._preflight_report(payload, result, check_only)
-            if key is None:
+            report = self._preflight_report(payload, result, check_only, service_key=f"{key_source} ({fingerprint})")
+            if check_only:
                 return report
-            installed = self._install(payload, *key, run)
+            installed = self._install(payload, public_key, key_source, run)
             if installed.get("key_restricted"):
                 return {**installed, "results": [{"host": payload.host, "status": "warn",
                                                 "code": "key_restricted", "guidance": installed["detail"]}]}
@@ -672,6 +669,7 @@ class ServiceAccountBootstrapService:
 
     def _preflight_report(
         self, payload: SystemSetupBootstrapRequest, result: SSHCommandResult, check_only: bool,
+        *, service_key: str = "",
     ) -> dict[str, object]:
         platform = payload.platform
         family = platform if platform in {"scale", "core"} else "linux"
@@ -720,7 +718,9 @@ class ServiceAccountBootstrapService:
             {"middleware": "Pass: sudo through TrueNAS middleware", "includedir": "Pass: active writable sudo includedir",
              "skipped": "Sudo rules: not requested"}[sudo_path],
         ])
-        row = {
+        if check_only and service_key:
+            detail = f"Service key: {service_key}\n{detail}"
+        row: dict[str, object] = {
             "host": payload.host, "status": "warn" if create else "pass", "guidance": detail,
             "platform": platform, "service_user_exists": not create, "sudo_path": sudo_path,
         }
@@ -738,6 +738,8 @@ class ServiceAccountBootstrapService:
         if family == "linux" and (notes := grant_notes(result.stdout)):
             detail += notes
             row["guidance"] = detail
+            if check_only and payload.install_sudo_rules and payload.service_user not in {"root", payload.bootstrap_user}:
+                row["removable_grants"] = has_removable_grants(result.stdout)
             if "TNJ_GRANT=" in result.stdout or "TNJ_EFFECTIVE=unsafe:" in result.stdout:
                 row["status"] = "warn"
         return {"ok": True, "detail": detail, "results": [row]}
@@ -820,6 +822,7 @@ class ServiceAccountBootstrapService:
                     continue
                 if key.get("name") == payload.service_key_name and key.get("public_key"):
                     return str(key["public_key"]).strip(), f"managed key {payload.service_key_name}"
+            raise ValueError("Managed SSH key unavailable. Refresh SSH Key Source and choose a key.")
 
         if payload.service_key_path:
             self._check_manual_key_path(payload.service_key_path)
@@ -843,6 +846,10 @@ class ServiceAccountBootstrapService:
         for line in str(content).splitlines():
             stripped = line.strip()
             if stripped.startswith(PUBLIC_KEY_PREFIXES):
+                try:
+                    serialization.load_ssh_public_key(stripped.encode("utf-8"))
+                except (ValueError, UnsupportedAlgorithm):
+                    break
                 return stripped
         raise ValueError("The provided SSH public key text is not in a supported OpenSSH format.")
 

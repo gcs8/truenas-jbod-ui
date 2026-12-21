@@ -256,6 +256,10 @@ _GRANT = re.compile(
 )
 
 
+def has_removable_grants(stdout: str) -> bool:
+    return any(match and match[1] == "eligible" for match in map(_GRANT.fullmatch, stdout.splitlines()))
+
+
 def grant_notes(stdout: str) -> str:
     notes = []
     sources: dict[str, list[str]] = {}
