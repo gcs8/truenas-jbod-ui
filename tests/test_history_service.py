@@ -7162,6 +7162,46 @@ class HistoryCollectorTests(unittest.TestCase):
             "interrupted": False,
         }
 
+    def test_segmented_retention_deadline_degrades_health_but_never_authorizes_pruning(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            status_path = Path(temp_dir) / "scheduled-backup.json"
+            settings = HistorySettings(
+                sqlite_path=str(Path(temp_dir) / "history.db"),
+                segment_catalog_path=str(Path(temp_dir) / "segments" / "catalog.json"),
+                scheduled_backup_status_file=str(status_path),
+                retention_interval_seconds=600,
+                retention_backup_skip_max_seconds=0,
+            )
+            store = HistoryStore(settings.sqlite_path, segment_catalog_path=settings.segment_catalog_path)
+            collector = HistoryCollector(settings, store)
+            now = datetime(2030, 1, 2, 12, tzinfo=timezone.utc)
+            deadline = now + timedelta(minutes=20)
+            with (
+                patch.object(collector, "_enumerate_scopes", return_value=[]),
+                patch.object(history_collector_module, "utcnow", return_value=now) as clock,
+                patch.object(store, "maintain_retention", return_value=self._retention_result(has_more=False)) as prune,
+            ):
+                asyncio.run(collector.run_once(force_fast=True, include_due_intervals=False))
+                self.assertIsNone(collector.last_retention_skip_reason)
+                asyncio.run(collector.run_once(force_slow=True))
+                status = history_main.public_collector_status(collector.status())
+                self.assertIn("FULL", str(status["last_retention_skip_reason"]))
+                self.assertEqual(status["last_retention_skip_until"], deadline.isoformat())
+                self.assertIsNone(collector.degraded_reason())
+
+                clock.return_value = deadline
+                asyncio.run(collector.run_once(force_slow=True))
+                self.assertEqual(collector.degraded_reason(), status["last_retention_skip_reason"])
+                prune.assert_not_called()
+
+                status_path.write_text(json.dumps(self._scheduled_backup_status(success_at=now)), encoding="utf-8")
+                status_path.chmod(0o640)
+                asyncio.run(collector.run_once(force_slow=True))
+                prune.assert_called_once()
+                self.assertIsNone(collector.last_retention_skip_reason)
+                self.assertIsNone(collector.last_retention_skip_until)
+                self.assertIsNone(collector.degraded_reason())
+
     def test_segmented_retention_holds_shared_lock_from_claim_through_delete(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             now = datetime(2030, 1, 2, 12, 0, tzinfo=timezone.utc)

@@ -1214,6 +1214,10 @@ class CacheResult(Generic[CacheValueT]):
     cache_state: CacheState
 
 
+class StorageViewHistoryTargetNotFound(LocalServiceError):
+    """The requested saved view or slot is absent from the runtime inventory."""
+
+
 class UnknownEnclosureError(Exception):
     """Raised when a request does not name a discovered enclosure option."""
 
@@ -4450,10 +4454,10 @@ class InventoryService(
         )
         runtime_view = next((view for view in runtime.views if view.id == view_id), None)
         if not runtime_view:
-            raise LocalServiceError(f'The saved view "{view_id}" does not exist on this system.')
+            raise StorageViewHistoryTargetNotFound(f'The saved view "{view_id}" does not exist on this system.')
         runtime_slot = next((slot for slot in runtime_view.slots if slot.slot_index == slot_index), None)
         if not runtime_slot:
-            raise LocalServiceError(f"Storage view slot {slot_index} is not present in {runtime_view.label}.")
+            raise StorageViewHistoryTargetNotFound(f"Storage view slot {slot_index} is not present in {runtime_view.label}.")
 
         history_enclosure_id = (
             runtime_view.backing_enclosure_id

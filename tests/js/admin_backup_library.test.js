@@ -1900,11 +1900,16 @@ function syntheticPolicyView(overrides = {}) {
 
 test("settings editor shows secret state only and locks environment values", async () => {
   const api = fakeApi({ "GET /api/admin/backups/policy": () => syntheticPolicyView() });
+  api.data.classes.full.schedule = "17 1 * * *";
+  api.data.passphrase_configured = true;
   const { elements, library } = mount({ api });
   await library.load();
   await library.actions.openPolicyEditor(elements.editButton);
   await settle();
   const text = elements.dialog.textContent;
+  assert.ok(text.includes("17 1 * * *") && text.includes("Offsite SFTP"));
+  assert.match(text, /Archive passphrase file: configured/);
+  assert.equal(elements.dialog.querySelector("#backup-edit-full-enabled").checked, false, "scheduler state must not replace the Admin draft");
   assert.match(text, /Password file: Secret file missing or not private/);
   assert.match(text, /Private key file: Secret file present/);
   assert.match(text, /Set by BACKUP_FULL_SCHEDULE in the environment/);

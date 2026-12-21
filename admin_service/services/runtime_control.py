@@ -182,7 +182,7 @@ class DockerRuntimeService:
         # Maintenance must only use Docker's inventory, never infer a safe stop
         # from a liveness check or wait for version probes.
         by_name = self._docker_inventory()
-        requested = set(keys or self.managed_containers)
+        requested = set(self.managed_containers if keys is None else keys)
         return [
             key for key, meta in self.managed_containers.items()
             if key in requested and str(by_name.get(meta["name"], {}).get("State")).lower() == "running"

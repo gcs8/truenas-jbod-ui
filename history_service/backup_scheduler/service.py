@@ -201,7 +201,7 @@ class SchedulerPaths:
     state_dir: Path            # private: catalog + artifact metadata
     journal_path: Path         # shared config-change journal
     status_file: Path | None   # secret-free status for /healthz (shared status dir)
-    passphrase_file: Path
+    passphrase_file: Path | None
     runner_status_dir: Path    # shared status dir for ScheduledBackupRunner status files
     full_status_file: Path | None = None  # e.g. SCHEDULED_BACKUP_STATUS_FILE, keeps segment retention fed
     history_backup_dir: Path | None = None
@@ -845,6 +845,8 @@ class BackupScheduler:
             if backup_class == "full" and self.paths.full_status_file is not None
             else self.paths.runner_status_dir / f"archive-{backup_class}-backup.json"
         )
+        if self.paths.passphrase_file is None:
+            raise ValueError("No backup archive passphrase file is configured.")
         backup_service = self.backup_service
         if isinstance(snapshot, ConfigFileSnapshot):
             backup_service = backup_service.with_captured_config_files(snapshot.files)
@@ -1654,6 +1656,7 @@ class BackupScheduler:
                 if pending_publications else None
             ),
             "running": running,
+            "passphrase_configured": self.paths.passphrase_file is not None,
             "classes": {
                 "config": {
                     "enabled": config.enabled,
