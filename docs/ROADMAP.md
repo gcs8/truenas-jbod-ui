@@ -1,8 +1,9 @@
 # Roadmap
 
 See the [releases page](https://github.com/gcs8/truenas-jbod-ui/releases) for the
-latest published release. The [v0.24.6 release notes](./RELEASE_NOTES_0.24.6.md)
+latest published release. The [v0.24.7 release notes](./RELEASE_NOTES_0.24.7.md)
 and `CHANGELOG.md` explain what changed and what to check before upgrading. The
+[v0.24.6 release notes](./RELEASE_NOTES_0.24.6.md),
 [v0.24.5 release notes](./RELEASE_NOTES_0.24.5.md),
 [v0.24.4 release notes](./archive/RELEASE_NOTES_0.24.4.md),
 [v0.24.3 release notes](./archive/RELEASE_NOTES_0.24.3.md),
@@ -17,7 +18,7 @@ are historical records, not active scope.
 
 ## Next lane
 
-After the `v0.24.6` tag, development continues on `main`. The next cycle should
+After the `v0.24.7` tag, development continues on `main`. The next cycle should
 stay practical and incremental:
 
 - keep richer platform-native Storage Fabric enrichment in small validated

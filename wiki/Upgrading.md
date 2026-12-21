@@ -5,6 +5,27 @@ Use this page when a new release is out. The main UI header shows
 
 ## Before you start
 
+For [v0.24.7](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.7.md):
+
+- Remove `ADMIN_CLEAN_BACKUP_TARGETS_JSON=[]` before updating. Admin now
+  refuses to start with an empty list. Unset it for `["ui","history"]` or
+  specify a nonempty subset.
+- Keep a verified encrypted FULL backup and separately preserve any custom
+  host pins missing from the old backup. For a restore with custom **Known
+  Hosts** entries, configure each `ssh.known_hosts_path` locally first. The
+  root (config or data) and relative path must match the backup. Import
+  refuses a mismatch before applying files. Review warnings for skipped paths.
+- With [[platform keys|Advanced-Configuration#platform-ssh-keys]], set
+  `KEY_LIBRARY_EXTERNAL_RUNTIME_DIR` on the UI as well as Admin. Prefer
+  `ssh.key_id` over paths. Verify the preselected key's fingerprint in
+  **Check setup**. Credentials supplied only to the UI cannot be used by
+  Admin for QuantaStor HA discovery.
+- Check the scheduler's last report under **Backups** after a restart.
+  Admin edits `config.yaml`, not scheduler environment overrides. For segmented
+  history, share `SCHEDULED_BACKUP_STATUS_FILE` and schedule FULL backups
+  including `history_db`. Two intervals after cleanup first waits for a usable
+  backup, History can report `degraded` without authorizing cleanup.
+
 For [v0.24.6](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.6.md):
 
 - **QuantaStor:** After upgrading to v0.24.6, rerun **Set up the user** on each
@@ -44,7 +65,7 @@ For [v0.24.6](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOT
   override the `ADMIN_CONTAINER_*_LIVEZ_URL`
   [[health URLs|Admin-UI-and-System-Setup#runtime-control]].
 - **Maintenance targets:** Don't set `ADMIN_CLEAN_BACKUP_TARGETS_JSON` to an
-  empty list (`[]`). Admin treats an empty list as every managed container,
+  empty list (`[]`). In v0.24.6 that selected every managed container,
   including Admin itself, so a backup or restore that stops services could
   stop Admin during the operation. This predates v0.24.6 (#1878). Leave the
   setting unset for the default `["ui","history"]`, or list the services to
