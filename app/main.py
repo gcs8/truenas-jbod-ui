@@ -48,7 +48,7 @@ from app.services.storage_writability import (
     check_known_hosts_files,
     probe_writable_directories,
 )
-from app.writer_claim import WriterClaimError, claim_writer
+from app.writer_claim import WriterClaimError, claim_writer, writer_heartbeat
 
 
 def _refused_ui(reason: str) -> FastAPI:
@@ -100,7 +100,8 @@ def create_app() -> FastAPI:
             target=warm_admin_probe, args=(startup_settings,), name="admin-probe-warm", daemon=True,
         ).start()
         try:
-            yield
+            with writer_heartbeat(Path(startup_settings.paths.mapping_file).parent, "ui"):
+                yield
         finally:
             if release_task is not None and not release_task.done():
                 release_task.cancel()

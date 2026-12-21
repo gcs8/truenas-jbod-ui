@@ -400,9 +400,8 @@ print("RESULT " + json.dumps({
 }))
 """
 
-# Startup infrastructure that settings loading and the SQLite temporary
-# directory create beside the history database. Nothing else may appear.
-_STARTUP_INFRASTRUCTURE = (".sqlite-tmp", "backups")
+# Settings, writer admission and SQLite startup infrastructure only.
+_STARTUP_INFRASTRUCTURE = (".sqlite-tmp", "backups", ".tnj-history.lock")
 
 
 class PendingActivationRuntimeTests(unittest.TestCase):
@@ -493,6 +492,7 @@ class PendingActivationRuntimeTests(unittest.TestCase):
             for name, content in before.items():
                 self.assertIn(name, after)
                 self.assertEqual(after[name], content, f"{name} changed")
+            self.assertEqual(after[".tnj-history.lock"], b"", "process exit cleared the writer ID")
             new_entries = sorted(set(after) - set(before))
             self.assertEqual(
                 [name for name in new_entries if name.split(os.sep, 1)[0] not in _STARTUP_INFRASTRUCTURE],

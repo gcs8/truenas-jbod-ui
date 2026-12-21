@@ -19,6 +19,7 @@ import time
 from pathlib import Path
 from typing import Callable, TypeVar
 
+from app.writer_claim import WriterClaimError
 from app.services.storage_writability import (
     describe_capacity_failure,
     describe_unwritable_directory,
@@ -99,11 +100,17 @@ def open_history_store_with_retries(
             raise
         except Exception as exc:
             resolved_directory = _resolve_directory(directory)
-            reason = describe_capacity_failure(exc, resolved_directory)
+            # A claim may be the first write on a read-only or full mount.
+            failure = exc.__cause__ if isinstance(exc, WriterClaimError) and exc.__cause__ else exc
+            reason = describe_capacity_failure(failure, resolved_directory)
             if reason is not None:
                 reason = reason.removesuffix(".") + ", then restart the history service."
             if reason is None:
-                if not is_unwritable_error(exc):
+                if not is_unwritable_error(failure):
+                    if isinstance(exc, WriterClaimError):
+                        _record(str(exc))
+                        logger.error("%s", exc)
+                        raise HistoryStartupError(str(exc)) from exc
                     _record(None)
                     raise
                 reason = describe_unwritable_directory(resolved_directory)

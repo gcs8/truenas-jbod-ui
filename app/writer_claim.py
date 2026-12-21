@@ -10,13 +10,14 @@ import stat
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Literal
 
 _HEARTBEAT_SECONDS = 5
 _STALE_SECONDS = 3 * _HEARTBEAT_SECONDS
 # App factories and History startup retries in the same process share its claim.
-_owned: set[tuple[int, int, int]] = set()
+_owned: dict[tuple[int, int, int], int] = {}
 _guard = threading.Lock()
 
 
@@ -24,7 +25,11 @@ class WriterClaimError(RuntimeError):
     """A fixed, public-safe reason for refusing writer startup."""
 
 
-def _hold_until_exit(fd: int, identity: tuple[int, int, int]) -> None:
+@contextmanager
+def writer_heartbeat(directory: Path, role: Literal["ui", "history"]):
+    """Run only while serving. Importing a service must not start threads."""
+    info = (directory / f".tnj-{role}.lock").lstat()
+    fd = _owned[os.getpid(), info.st_dev, info.st_ino]
     stop = threading.Event()
 
     def heartbeat() -> None:
@@ -36,21 +41,27 @@ def _hold_until_exit(fd: int, identity: tuple[int, int, int]) -> None:
                 logging.getLogger(__name__).error("Cannot refresh the writer heartbeat.")
                 return
 
+    worker = threading.Thread(target=heartbeat, name="writer-heartbeat", daemon=True)
+    worker.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        worker.join()
+
+
+def _hold_until_exit(fd: int, identity: tuple[int, int, int]) -> None:
     def release() -> None:
         if os.getpid() != identity[0]:
             return
-        stop.set()
-        worker.join()
         try:
             os.ftruncate(fd, 0)
             os.fsync(fd)
         finally:
             os.close(fd)  # Never unlink: every contender must lock the same inode.
 
-    worker = threading.Thread(target=heartbeat, name="writer-heartbeat", daemon=True)
-    worker.start()
     atexit.register(release)
-    _owned.add(identity)
+    _owned[identity] = fd
 
 
 def claim_writer(directory: Path, role: Literal["ui", "history"]) -> None:

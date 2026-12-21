@@ -11,6 +11,7 @@ config/ssh/*
 config/tls/*
 config/backup-secrets/*
 secrets/*
+data/.tnj-ui.lock
 data/slot_mappings.json
 data/sas_fabric_aliases.json
 data/slot_detail_cache.json
