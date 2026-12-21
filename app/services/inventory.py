@@ -6110,7 +6110,10 @@ class InventoryService(
         shared_identity = False
         for field_name in SLOT_IDENTITY_FIELDS:
             current = normalize_text(getattr(slot_view, field_name))
-            previous = normalize_text(entry.slot_fields.get(field_name)) or normalize_text(entry.smart_fields.get(field_name))
+            normalize = normalize_text
+            if self.system.truenas.platform == "quantastor" and field_name in ("logical_unit_id", "gptid"):
+                normalize = reported_lun  # A saved placeholder neither confirms nor contradicts identity.
+            previous = normalize(entry.slot_fields.get(field_name)) or normalize(entry.smart_fields.get(field_name))
             if current and previous:
                 # A disagreement on any identity field, sas_address included,
                 # still rejects the entry: contradiction is cheap to trust.
@@ -7888,7 +7891,7 @@ class InventoryService(
         hosts: list[str] | None = None,
         device_type: str | None = None,
         slot_view: SlotView | None = None,
-    ) -> tuple[SmartSummaryView | None, str | None]:
+    ) -> tuple[SmartSummaryView | None, SmartSshFailure | None]:
         if not self.system.ssh.enabled:
             ssh_disabled = "SMART detail needs SSH on this system, and SSH is turned off."
             return None, SmartSshFailure(ssh_disabled, kind="ssh_disabled", public_message=ssh_disabled)
@@ -7941,8 +7944,7 @@ class InventoryService(
             paths, error = lookup.resolve(by_command, self._smartctl_ssh_failure)
             return self._smart_ssh_attempts(paths, device_type), error
 
-        last_error: str | None = None
-        map_error: SmartSshFailure | None = None
+        last_error: SmartSshFailure | None = None
         with perf_stage(
             "smart.ssh.fetch",
             candidate_count=len(candidates),
@@ -7979,12 +7981,9 @@ class InventoryService(
                 )
                 result_by_command = {result.command: result for result in planned_results}
                 attempts, error = host_attempts(result_by_command)
-                # Backoff and connection refusals can return without invoking the
-                # planner. A standby without active maps must not hide an owner error.
-                if error and error.kind in {"unsupported_dm", "unverified_dm", "invalid_map_reply"}:
-                    map_error = map_error or error
-                elif error:
-                    last_error = last_error or error
+                # Hosts are tried owner first. A standby lookup failure must
+                # not hide the owner's diagnosis, even on transport failure.
+                last_error = last_error or error
                 skipped_candidate: str | None = None
                 for attempt in attempts:
                     candidate, device_path, json_command, text_command, nvme_parsers = attempt
@@ -8047,7 +8046,7 @@ class InventoryService(
                     )
                     skipped_candidate = candidate
 
-        return None, last_error or map_error
+        return None, last_error
 
     def _smartctl_ssh_failure(self, result: SSHCommandResult, device_path: str) -> SmartSshFailure:
         device = _public_device_path(device_path)
@@ -10428,12 +10427,11 @@ class InventoryService(
             wwn, eui = disk.get("wwn"), disk.get("eui64")
             lunid = quantastor_lun(disk) or reported_lun(wwn) or reported_lun(disk.get("scsiId"))
             path = normalize_text(disk.get("devicePath"))
-            identifier, label = resolve_persistent_id(reported_lun(wwn), reported_lun(eui), path, disk_id)
-            # Empty fields never supplied an ID. Only replace a discarded
-            # placeholder, not an existing path-based identity, on upgrade.
-            if not label and identifier == path and any(
-                isinstance(value, str) and value.strip() and is_placeholder_lun(value) for value in (wwn, eui)
-            ):
+            reported = reported_lun(wwn), reported_lun(eui)
+            identifier, _ = resolve_persistent_id(*reported, path, disk_id)
+            # A discarded placeholder must fall back consistently, even when
+            # devicePath disappears. Preserve path IDs for genuinely empty fields.
+            if not any(reported) and any(isinstance(v, str) and v.strip() for v in (wwn, eui)):
                 identifier = lunid or disk_id
             if identifier and is_placeholder_lun(identifier):
                 identifier = None
@@ -17735,10 +17733,11 @@ class InventoryService(
         InventoryService._prune_unread_smart_fields(summary)
         return summary
 
-    @staticmethod
-    def _stored_smart_summary(smart_fields: Mapping[str, Any]) -> SmartSummaryView:
+    def _stored_smart_summary(self, smart_fields: Mapping[str, Any]) -> SmartSummaryView:
         """Rebuild a stored SMART half; a stored "not read" name counts for a stable field only."""
         summary = SmartSummaryView.model_validate(smart_fields)
+        if self.system.truenas.platform == "quantastor":
+            summary.logical_unit_id = reported_lun(summary.logical_unit_id)
         summary.unread_fields = [name for name in summary.unread_fields if name in STABLE_SMART_DETAIL_FIELDS]
         InventoryService._prune_unread_smart_fields(summary)
         # An earlier writer saved negative sizes as readings (#1299).

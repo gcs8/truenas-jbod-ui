@@ -847,12 +847,14 @@ that identify lights are unavailable. Both modes validate the fragment with
 `visudo -cf` before installation and check the active policy afterwards.
 
 **QuantaStor multipath SMART:** the SSH reader checks sysfs on the target
-node without sudo. If the disk is encrypted, the encryption layer must have
+node without sudo only when it has a usable SCSI ID or logical unit ID.
+If the disk is encrypted, the encryption layer must have
 exactly one slave, a whole multipath map. The reader checks the map WWID
 against the selected disk's SCSI ID or logical unit ID before running SMART
 on a physical `sd` disk. If several paths exist, it selects the first running
-path in name order. A reused mapper number on a partner node is not an
-identity match. A restricted SSH gateway must allow the read-only lookup.
+path in lexical name order (`sdaa` before `sdb`). A reused mapper number
+on a partner node is not an identity match. A restricted SSH gateway must
+allow the read-only lookup.
 
 Exact mode grants SMART only for installed executables. The 4096-rule limit
 includes identify slots. Multipath maps and aliases consume no additional
