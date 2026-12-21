@@ -7162,6 +7162,46 @@ class HistoryCollectorTests(unittest.TestCase):
             "interrupted": False,
         }
 
+    def test_segmented_retention_deadline_degrades_health_but_never_authorizes_pruning(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            status_path = Path(temp_dir) / "scheduled-backup.json"
+            settings = HistorySettings(
+                sqlite_path=str(Path(temp_dir) / "history.db"),
+                segment_catalog_path=str(Path(temp_dir) / "segments" / "catalog.json"),
+                scheduled_backup_status_file=str(status_path),
+                retention_interval_seconds=600,
+                retention_backup_skip_max_seconds=0,
+            )
+            store = HistoryStore(settings.sqlite_path, segment_catalog_path=settings.segment_catalog_path)
+            collector = HistoryCollector(settings, store)
+            now = datetime(2030, 1, 2, 12, tzinfo=timezone.utc)
+            deadline = now + timedelta(minutes=20)
+            with (
+                patch.object(collector, "_enumerate_scopes", return_value=[]),
+                patch.object(history_collector_module, "utcnow", return_value=now) as clock,
+                patch.object(store, "maintain_retention", return_value=self._retention_result(has_more=False)) as prune,
+            ):
+                asyncio.run(collector.run_once(force_fast=True, include_due_intervals=False))
+                self.assertIsNone(collector.last_retention_skip_reason)
+                asyncio.run(collector.run_once(force_slow=True))
+                status = history_main.public_collector_status(collector.status())
+                self.assertIn("FULL", str(status["last_retention_skip_reason"]))
+                self.assertEqual(status["last_retention_skip_until"], deadline.isoformat())
+                self.assertIsNone(collector.degraded_reason())
+
+                clock.return_value = deadline
+                asyncio.run(collector.run_once(force_slow=True))
+                self.assertEqual(collector.degraded_reason(), status["last_retention_skip_reason"])
+                prune.assert_not_called()
+
+                status_path.write_text(json.dumps(self._scheduled_backup_status(success_at=now)), encoding="utf-8")
+                status_path.chmod(0o640)
+                asyncio.run(collector.run_once(force_slow=True))
+                prune.assert_called_once()
+                self.assertIsNone(collector.last_retention_skip_reason)
+                self.assertIsNone(collector.last_retention_skip_until)
+                self.assertIsNone(collector.degraded_reason())
+
     def test_segmented_retention_holds_shared_lock_from_claim_through_delete(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             now = datetime(2030, 1, 2, 12, 0, tzinfo=timezone.utc)
@@ -10189,6 +10229,67 @@ class HistoryCollectorContractTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(json.loads(events[0]["details_json"])["present"],
                                      {"label": "Present", "previous": True, "current": False})
 
+    async def test_healthz_answers_during_backup_snapshot_and_publication(self):
+        with (
+            patch.object(history_main, "collector", self.collector),
+            patch.object(history_main, "store", self.store),
+            patch.object(history_main, "startup_failure_reason", None),
+        ):
+            with closing(sqlite3.connect(self.store.file_path)) as snapshot:
+                snapshot.execute("BEGIN")
+                snapshot.execute("SELECT count(*) FROM history_maintenance_state").fetchone()
+                response = await asyncio.wait_for(history_main.healthz(), 1)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(json.loads(bytes(response.body))["status"], "ok")
+                task = asyncio.create_task(history_main.healthz())
+                try:
+                    with history_write_lock(self.store.file_path, blocking=False):
+                        response = await asyncio.wait_for(asyncio.shield(task), 1)
+                    self.assertEqual(response.status_code, 200)
+                    payload = json.loads(bytes(response.body))
+                    self.assertEqual(payload["status"], "degraded")
+                    self.assertIsNone(payload["collector"]["history_recovery_required"])
+                    self.assertIn("busy", payload["detail"])
+                finally:
+                    await task
+                snapshot.rollback()
+                snapshot.execute("PRAGMA locking_mode=EXCLUSIVE")
+                snapshot.execute("BEGIN EXCLUSIVE")
+                response = await asyncio.wait_for(history_main.healthz(), 1)
+                self.assertEqual(response.status_code, 200)
+                self.assertIn("busy", json.loads(bytes(response.body))["detail"])
+            self.store.record_quarantine_recovery(self.now)
+            response = await history_main.healthz()
+            self.assertTrue(json.loads(bytes(response.body))["collector"]["history_recovery_required"])
+
+    async def test_healthz_busy_grace_expires_and_resets_after_read(self):
+        with (
+            patch.object(history_main, "collector", self.collector),
+            patch.object(history_main, "store", self.store),
+            patch.object(history_main, "startup_failure_reason", None),
+            patch.object(history_main, "time", wraps=time) as clock,
+        ):
+            with history_write_lock(self.store.file_path, blocking=False):
+                for elapsed, expected in ((0, 200), (899, 200), (900, 503), (901, 503)):
+                    clock.monotonic.return_value = 100 + elapsed
+                    response = await asyncio.wait_for(history_main.healthz(), 1)
+                    self.assertEqual(response.status_code, expected)
+                payload = json.loads(bytes(response.body))
+                self.assertEqual(payload["status"], "down")
+                self.assertEqual(payload["reason"], "history_storage_busy_timeout")
+            self.assertEqual((await history_main.healthz()).status_code, 200)
+            with history_write_lock(self.store.file_path, blocking=False):
+                self.assertEqual((await history_main.healthz()).status_code, 200)
+
+    def test_probe_releases_writer_fence_before_evidence_scan(self):
+        def scan():
+            with history_write_lock(self.store.file_path, blocking=False):
+                return [self.now]
+
+        with patch.object(self.store, "_quarantine_evidence_timestamps", side_effect=scan):
+            status = self.store.quarantine_recovery_status(probe=True)
+        self.assertEqual(status["history_quarantined_at"], self.now.isoformat())
+
     async def test_durable_status_does_not_block_liveness_under_lifecycle_lock(self):
         self.store.record_quarantine_recovery(self.now)
         for surface in ("health", "index", "overview", "metrics-success", "metrics-error"):
@@ -10211,12 +10312,16 @@ class HistoryCollectorContractTests(unittest.IsolatedAsyncioTestCase):
                 locked.set()
                 holder_saw_heartbeat.append(heartbeat.wait(2))
 
-        def observed_read():
+        def observed_read(**kwargs):
             reader_threads.append(threading.get_ident())
             entered.set()
             if not locked.wait(3):
                 raise AssertionError("Lifecycle lock holder did not start")
-            result = reader()
+            if surface == "health":
+                # Hold the simulated slow read until liveness answers, then let
+                # the nonblocking probe see the actual recovery marker.
+                holder.join(3)
+            result = reader(**kwargs)
             if surface.startswith("metrics"):
                 loop.call_soon_threadsafe(self.collector._stopping.set)
             return result

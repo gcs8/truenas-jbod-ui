@@ -3,12 +3,15 @@ from __future__ import annotations
 import asyncio
 import gc
 import os
+import socket
+import stat
 import threading
 import weakref
 import time
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from typing import cast
 from unittest.mock import MagicMock, patch
@@ -33,6 +36,176 @@ def _memory_streams(output=b"ok", error=b"", status=0):
 
 
 class SSHProbeTests(unittest.TestCase):
+    @contextmanager
+    def _loopback_server(self, key):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.settimeout(10)
+            listener.listen(1)
+
+            def serve():
+                connection, _ = listener.accept()
+                with connection, paramiko.Transport(connection) as transport:
+                    transport.add_server_key(key)
+                    # A refused client may close immediately after key exchange.
+                    transport.start_server(event=threading.Event(), server=paramiko.ServerInterface())
+                    transport.join(timeout=10)
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                finished = pool.submit(serve)
+                yield listener.getsockname()
+                finished.result(timeout=15)
+
+    def test_replace_changed_host_key_on_nondefault_port_over_loopback(self):
+        old, new = paramiko.ECDSAKey.generate(), paramiko.ECDSAKey.generate()
+        with tempfile.TemporaryDirectory() as directory, self._loopback_server(new) as (host, port):
+            endpoint = f"[{host}]:{port}"
+            path = Path(directory) / "known_hosts"
+            pins = paramiko.HostKeys()
+            pins.add(host, old.get_name(), old)
+            pins.add(endpoint, old.get_name(), old)
+            pins.save(str(path))
+            probe = SSHProbe(SSHConfig(host=host, port=port, known_hosts_path=str(path)))
+            with patch.object(probe, "_connect_socket", wraps=probe._connect_socket) as dial:
+                probe.trust_host_key(new.fingerprint, old.fingerprint)
+            dial.assert_called_once_with(host, None)
+            saved = paramiko.HostKeys(str(path))
+            self.assertEqual(saved.lookup(host)[old.get_name()], old)
+            self.assertEqual(saved.lookup(endpoint)[new.get_name()], new)
+
+    def test_loopback_accepts_second_separately_hashed_host_key_algorithm(self):
+        rsa, ecdsa = paramiko.RSAKey.generate(2048), paramiko.ECDSAKey.generate()
+        with tempfile.TemporaryDirectory() as directory, self._loopback_server(ecdsa) as (_, port):
+            path = Path(directory) / "known_hosts"
+            pins = paramiko.HostKeys()
+            for key in (rsa, ecdsa):
+                pins.add(pins.hash_host(f"[LocalHost]:{port}"), key.get_name(), key)
+            pins.save(str(path))
+            probe = SSHProbe(SSHConfig(host="LocalHost", port=port, known_hosts_path=str(path)))
+            # Stop at authentication, after Paramiko has verified the server key.
+            with patch.object(RealSSHClient, "_auth"), probe._client() as client:
+                self.assertEqual(client.get_transport().get_remote_server_key(), ecdsa)
+
+    def test_plain_aliases_keep_first_key_per_algorithm_and_ignore_unicode(self):
+        pins = paramiko.HostKeys()
+        first, other = paramiko.ECDSAKey.generate(), paramiko.ECDSAKey.generate()
+        pins.add("\N{KELVIN SIGN}ey.test", other.get_name(), other)
+        pins.add("Key.test", first.get_name(), first)
+        pins.add("KEY.test", other.get_name(), other)
+        keys = ssh_probe._load_endpoint_pins(pins, "key.test", "Key.test")
+        self.assertEqual(keys[first.get_name()], first)
+
+    def test_trust_preserves_existing_owner_and_mode_before_replace(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "known_hosts"
+            path.touch()
+            path.chmod(0o640)
+            original = path.stat()
+            key = paramiko.ECDSAKey.generate()
+            probe = SSHProbe(SSHConfig(host="nas.test", known_hosts_path=str(path)))
+            review = ssh_probe.HostKeyReview("nas.test", key)
+            fstat = os.fstat
+            owner = original.st_uid + 1, original.st_gid + 1
+            reads = []
+
+            def metadata(fd):
+                info = fstat(fd)
+                if os.path.samestat(info, original):
+                    reads.append(fd)
+                    return MagicMock(wraps=info, st_dev=info.st_dev, st_ino=info.st_ino,
+                                     st_mode=info.st_mode, st_uid=owner[0], st_gid=owner[1])
+                return info
+
+            def transfer(fd, uid, gid):
+                self.assertGreaterEqual(len(set(reads)), 2)
+                self.assertEqual((uid, gid), owner)
+                self.assertEqual(stat.S_IMODE(fstat(fd).st_mode), 0o600)
+                self.assertFalse(os.path.samestat(fstat(fd), original))
+
+            with (patch.object(probe, "_client", side_effect=review),
+                  patch("os.fstat", side_effect=metadata), patch("os.fchown", side_effect=transfer) as fchown):
+                probe.trust_host_key(key.fingerprint, None)
+            fchown.assert_called_once()
+            self.assertEqual(path.stat().st_mode, original.st_mode)
+            self.assertEqual(paramiko.HostKeys(str(path)).lookup("nas.test")[key.get_name()], key)
+
+    def test_trust_reads_the_open_inode_if_target_becomes_a_symlink_before_read(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path, secret = root / "known_hosts", root / "private"
+            path.write_bytes(b"# original\n")
+            secret.write_bytes(b"# synthetic private marker\n")
+            secret.chmod(0o600)
+            original = path.stat()
+            key = paramiko.ECDSAKey.generate()
+            probe = SSHProbe(SSHConfig(host="nas.test", known_hosts_path=str(path)))
+            review = ssh_probe.HostKeyReview("nas.test", key)
+            fstat, fsync = os.fstat, os.fsync
+            swaps, writes = [], []
+
+            def swap_after_open(fd):
+                info = fstat(fd)
+                self.assertFalse(os.path.samestat(info, secret.stat()))
+                if not swaps and os.path.samestat(info, original):
+                    swaps.append(fd)
+                    path.unlink()
+                    path.symlink_to(secret)
+                return info
+
+            def inspect_stage(fd):
+                fsync(fd)
+                info = fstat(fd)
+                if stat.S_ISREG(info.st_mode):
+                    stage, = root.glob("*.tmp")
+                    self.assertTrue(os.path.samestat(info, stage.stat()))
+                    self.assertEqual((info.st_uid, stat.S_IMODE(info.st_mode)), (os.geteuid(), 0o600))
+                    writes.append(stage.read_bytes())
+
+            with (patch.object(probe, "_client", side_effect=review),
+                  patch("os.fstat", side_effect=swap_after_open), patch("os.fsync", side_effect=inspect_stage),
+                  patch("os.fchown") as chown, self.assertRaises((ValueError, OSError))):
+                probe.trust_host_key(key.fingerprint, None)
+            self.assertEqual(len(swaps), 1)
+            self.assertEqual(len(writes), 1)
+            self.assertTrue(writes[0].startswith(b"# original\n"))
+            self.assertNotIn(secret.read_bytes(), writes[0])
+            chown.assert_not_called()
+            self.assertTrue(path.is_symlink())
+            self.assertEqual(set(root.iterdir()), {path, secret})
+
+    def test_trust_refuses_swapped_target_before_releasing_staging_permissions(self):
+        key = paramiko.ECDSAKey.generate()
+        for change in ("same bytes, new inode", "changed bytes"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                path = root / "known_hosts"
+                path.write_bytes(b"# original\n")
+                path.chmod(0o640)
+                probe = SSHProbe(SSHConfig(host="nas.test", known_hosts_path=str(path)))
+                review = ssh_probe.HostKeyReview("nas.test", key)
+                fsync = os.fsync
+
+                def swap_before_guard(fd):
+                    fsync(fd)
+                    info = os.fstat(fd)
+                    self.assertEqual((info.st_uid, stat.S_IMODE(info.st_mode)), (os.geteuid(), 0o600))
+                    if change == "same bytes, new inode":
+                        other = root / "other"
+                        other.write_bytes(path.read_bytes())
+                        other.chmod(0o640)
+                        other.replace(path)
+                    else:
+                        path.write_bytes(b"# different\n")
+
+                with (patch.object(probe, "_client", side_effect=review),
+                      patch("os.fsync", side_effect=swap_before_guard) as sync, patch("os.fchown") as chown,
+                      patch("os.fchmod", wraps=os.fchmod) as chmod, self.assertRaisesRegex(ValueError, "Trust file changed")):
+                    probe.trust_host_key(key.fingerprint, None)
+                sync.assert_called_once()
+                chown.assert_not_called()
+                chmod.assert_not_called()
+                self.assertEqual(list(root.iterdir()), [path])
+
     def test_tofu_pinning_serializes_reload_add_save_for_shared_known_hosts(self) -> None:
         shared_hosts: set[str] = set()
         active_saves = 0
@@ -47,6 +220,9 @@ class SSHProbeTests(unittest.TestCase):
 
             def add(self, hostname: str, _key_type: str, _key) -> None:
                 self.hosts.add(hostname)
+
+            def keys(self):
+                return self.hosts
 
             def lookup(self, _hostname: str) -> None:
                 return None

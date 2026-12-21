@@ -1,0 +1,30 @@
+{
+  "system": {"id": "demo-system", "host": "192.0.2.46", "user": "jbodmap", "key": "robot-reader", "replacement": "robot-second"},
+  "fake": [
+    {"platform": "scale", "suite": "noble", "checks": ["host_key_rejected", "auth_password_disabled_scale", "platform_mismatch"], "grants": ["read", "write"]},
+    {"platform": "core", "suite": "noble", "checks": ["host_key_rejected", "auth_password_disabled_core", "core_account_missing"], "grants": ["read", "write"]},
+    {"platform": "linux", "suite": "noble", "checks": ["host_key_rejected", "auth_password_disabled_linux", "sudo_includedir_missing"], "mode": "regex", "grants": ["read", "write"]},
+    {"platform": "linux", "suite": "jammy", "checks": ["host_key_rejected", "auth_password_disabled_linux", "sudo_includedir_missing"], "mode": "exact", "grants": ["read", "downgrade"]}
+  ],
+  "scenarios": [
+    {"name": "Start with no saved keys or systems", "action": "empty"},
+    {"name": "Create a key and inspect its fingerprint", "action": "generate"},
+    {"name": "Add a system with an existing key", "action": "add"},
+    {"name": "Check setup blocks password login on SCALE", "action": "check", "code": "auth_password_disabled_scale", "guidance": "Allow Password Authentication"},
+    {"name": "Set up the user read-only", "id": "read", "action": "install", "writes": false, "status": "unavailable", "summary": "read-only permissions"},
+    {"name": "Opt in to identify lights and disk inventory sync", "id": "write", "action": "install", "writes": true, "status": "available", "summary": "installed write permissions"},
+    {"name": "Edit the saved system and switch keys", "action": "edit"},
+    {"name": "Type a path instead of choosing a key", "action": "manual", "path": "/synthetic/ssh/reader"},
+    {"name": "Old sudo uses exact rules and no SES slots downgrades writes", "id": "downgrade", "action": "install", "platform": "linux", "writes": true, "mode": "exact", "reason": "no_ses_slots", "status": "unavailable", "summary": "read-only permissions"},
+    {"name": "Check setup rejects mismatched platform", "action": "check", "code": "platform_mismatch", "guidance": "Switch Platform to TrueNAS CORE"},
+    {"name": "Check setup refuses unknown keys in strict mode", "action": "check", "code": "host_key_rejected", "guidance": "fingerprint"},
+    {"name": "Setup rechecks before installing", "action": "refuse", "code": "scale_account_required", "guidance": "existing local service account"},
+    {"name": "Check setup reports account and SSH refusals", "action": "check", "codes": ["auth_failed_credentials", "auth_publickey_disabled", "sudo_password_required", "preflight_failed", "scale_midclt_missing", "scale_immutable", "scale_admin_uid", "scale_admin_group", "scale_password_sudo", "scale_foreign_sudo", "scale_account_required"]},
+    {"name": "Check setup reports CORE refusals", "action": "check", "platform": "core", "codes": ["auth_password_disabled_core", "core_midclt_missing", "core_home_invalid", "core_account_missing", "core_home_outside_mnt"]},
+    {"name": "Check setup reports Linux sudo refusals", "action": "check", "platform": "linux", "codes": ["auth_password_disabled_linux", "sudo_visudo_required", "sudo_timeout_required", "sudo_root_unavailable", "sudo_root_read_failed", "sudo_root_too_large", "sudo_include_unsupported", "sudo_includedir_missing", "sudo_includedir_unwritable"]},
+    {"name": "Check setup permits retry after transport failures", "action": "check", "retry": true, "codes": ["timeout", "connection_refused", "host_unreachable", "dns_failed", "ssh_transport_failed", "channel_refused", "protocol_error"]},
+    {"name": "Setup reports failed SCALE updates", "action": "error", "codes": ["scale_update_failed", "scale_policy_unverified"]},
+    {"name": "Setup reports failed CORE creation", "action": "error", "platform": "core", "codes": ["core_uid_unavailable", "core_create_failed", "core_created_account_missing"]},
+    {"name": "Setup reports failed Linux installation", "action": "error", "platform": "linux", "mode": "exact", "codes": ["user_management_unavailable", "service_user_invalid", "sudo_validation_failed", "sudo_root_unsupported", "sudo_rule_limit", "sudo_no_devices", "sudo_fragment_invalid", "sudo_fragment_unconfirmed"]}
+  ]
+}

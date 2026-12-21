@@ -1,0 +1,294 @@
+"""Inspect direct sudo grants. Only unambiguous single-user fragments may move."""
+
+import re
+
+
+# Sudo decides which rules apply. The source scan below never decides whether
+# an account is privileged. Both paths project only bounded executable names.
+_DISPLAY = r"""
+function commands(spec,    i,n,parts,name,args,risky) {
+    sub(/^[ \t]*\([^)]*\)[ \t]*/, "", spec)
+    gsub(/\\,|\{[0-9]+,[0-9]*\}/, "_", spec)
+    # Protect commas inside later runas lists before splitting compact lists.
+    gsub(/,[ \t]*\([^)]*\)/, ", ()", spec)
+    n=split(spec,parts,/,[ \t]*/)
+    for (i=1;i<=n;i++) {
+        name=parts[i]; sub(/^[ \t]*/, "", name)
+        sub(/^\([^)]*\)[ \t]*/, "", name)
+        while (sub(/^([A-Z_]+:|[A-Z_]+=[^ \t]+)[ \t]*/, "", name)) {}
+        sub(/^![ \t]*/, "", name)
+        args=name; sub(/^[^ \t]+[ \t]*/, "", args)
+        risky=(!length(args) || (args ~ /^\^.*\$$/ ? (mode != "regex" || args ~ /\.[*+]/) : args ~ /[*?\[]/))
+        sub(/[ \t].*/, "", name)
+        if (name !~ /^\// && name != "ALL") name="other"
+        sub(/^.*\//, "", name)
+        if (name !~ /^[a-zA-Z0-9_+.-]+$/ || length(name)>64) name="other"
+        if (risky && !warned[name]++ && ++risks<=32) unsafe=unsafe (length(unsafe) ? "," : "") name
+        if (!seen[name]++ && ++count<=32) names=names (names ? "," : "") name
+    }
+}
+function summary() {
+    return (length(unsafe) ? "unsafe:" names ":" unsafe : "review:" (names ? names : "other"))
+}
+"""
+
+EFFECTIVE = r"""
+listing_failed() { echo TNJ_BOOTSTRAP_REFUSAL=sudo_listing_failed >&2; exit 1; }
+require_dedicated() {
+    if [ "$admin" = 1 ]; then
+        echo "TNJ_EFFECTIVE=$effective"; echo TNJ_BOOTSTRAP_REFUSAL=linux_admin >&2; exit 1
+    fi
+}
+effective_grants() {
+    uid=$(id -u "$svc_user" 2>/dev/null || :)
+    groups=$(id -Gn "$svc_user" 2>/dev/null || :)
+    gids=$(id -G "$svc_user" 2>/dev/null || :)
+    admin=0; effective=none
+    [ "${account:-}" != create ] || return 0
+    [ -n "$uid" ] || listing_failed
+    case " $groups " in *' sudo '*|*' wheel '*|*' admin '*) admin=1 ;; esac
+    [ "$uid" != 0 ] || admin=1
+    if ! command -v sudo >/dev/null; then [ ! -e /etc/sudoers ] || listing_failed; return 0; fi
+    listing=$(timeout 10 sudo -l -U "$svc_user" 2>/dev/null) || listing_failed
+    effective=$(printf '%s\n' "$listing" | awk -v mode="$sudo_mode" '
+""" + _DISPLAY + r"""
+        { sub(/\r$/, "") }
+        /^User .* is not allowed to run sudo on / { denied=1; next }
+        /^User .* may run the following commands on / { active=1; next }
+        active && NF {
+            sub(/^[ \t]*\([^)]*\)[ \t]*/, "")
+            if ($0 ~ /(^|[ \t,])ALL([ \t,]|$)/) admin=1
+            commands($0)
+        }
+        END {
+            if (admin) print "admin"
+            else if (names) print summary()
+            else if (denied) print "none"
+            else exit 1
+        }
+    ') || listing_failed
+    if [ "$effective" = admin ]; then effective=unsafe:ALL:ALL; admin=1; fi
+}
+"""
+
+SCAN = EFFECTIVE + r"""
+scan_grants() {
+    effective_grants
+    for file in /etc/sudoers /etc/sudoers.d/* /usr/local/etc/sudoers.d/*; do
+        [ -f "$file" ] || continue
+        case "${file##*/}" in *.*|*~) continue ;; esac
+        managed=0
+        if [ "$file" = "$sudoers_path" ] || { [ -z "$sudoers_dir" ] && [ "${file##*/}" = "truenas-jbod-ui-$svc_user" ]; }; then
+            # Key-only preflight selects no target. During install the selected file is about to be replaced.
+            if [ -n "${temp_sudoers_path:-}" ]; then continue; fi
+            managed=1
+        fi
+        display=$file
+        case "$file" in *[![:print:]]*) display=$(printf '%s' "$file" | sed -n 'l 0' | tr -d '\n') ;; esac
+        grep -Fxq "$file: parsed OK" "$policy_check" || continue
+        summary=$(timeout 3 awk -v managed="$managed" -v user="$svc_user" -v uid="$uid" -v groups="$groups" -v gids="$gids" -v mode="$sudo_mode" '
+""" + _DISPLAY + r"""
+            function rejection(spec,    n,words,i,arg) {
+                if (spec ~ /^[ \t]*Defaults/) return "defaults"
+                if (index(spec,prefix)!=1) return "prefix"
+                spec=substr(spec,length(prefix)+1)
+                if (spec !~ /^\/[A-Za-z0-9_.+\/-]+([ \t]|$)/) return "command"
+                if (spec ~ /[^[:print:]\t]/) return "control"
+                n=split(spec,words,/[ \t]+/)
+                for (i=2;i<=n;i++) {
+                    arg=words[i]
+                    if (arg ~ /,/) return "comma"
+                    if (arg ~ /:/) return "colon"
+                    if (arg ~ /!/) return "negation"
+                    if (arg ~ /[()]/) return "paren"
+                    if (arg ~ /#/) return "comment"
+                    if (arg ~ /=/ && arg ~ /["\047]/) return "quoted"
+                    if (arg ~ /^(--[a-zA-Z0-9][a-zA-Z0-9_-]*|-[a-zA-Z0-9])\\?=[^=\\]+$/) continue
+                    if (arg ~ /\\([^=]|$)/) return "escape"
+                    if (arg ~ /=/) return "equals"
+                    if (arg ~ /\\/) return "escape"
+                }
+                return ""
+            }
+            function inspect(line,    reason,relevant) {
+                $0=line
+                if ($0 == "Defaults:" user " !requiretty") { mentioned=1; return }
+                if (managed && index($0,prefix)==1 && substr($0,length(prefix)+1) ~ /^JBODMAP_(LINUX|QUANTASTOR)_CMDS$/) {
+                    mentioned=1; return
+                }
+                if (managed && sub(/^Cmnd_Alias JBODMAP_(LINUX|QUANTASTOR)_CMDS = /, "")) {
+                    commands($0); return
+                }
+                reason=rejection($0)
+                if (!reason) {
+                    grant=1; mentioned=1; commands(substr($0,length(prefix)+1)); return
+                }
+                if (!complex) complex=reason
+                relevant=0
+                if ($0 ~ ("(^|[ \t:,=!])" user "([ \t,]|$)") || (uid && $1=="#" uid) ||
+                    ($1 ~ /^%#/ && index(" " gids " ", " " substr($1,3) " ")) ||
+                    ($1 ~ /^%/ && index(" " groups " ", " " substr($1,2) " "))) {
+                    mentioned=1; relevant=1
+                }
+                if (relevant && sub(/^[^=]*=[ \t]*/, "")) commands($0)
+            }
+            function flush() {
+                if (overflow) mentioned=1
+                else inspect(joined)
+                joined=""; pieces=0; overflow=0; joining=0
+            }
+            BEGIN { prefix=user " ALL=(root) NOPASSWD: " }
+            { sub(/\r$/, "") }
+            /^[ \t]*$/ || (/^[ \t]*#([^0-9]|$)/ && !/^[ \t]*#include/) {
+                if (joining) flush()
+                next
+            }
+            {
+                # Join only for display. Every non-comment continuation makes
+                # the entire file ineligible, even when the joined rule is simple.
+                more=sub(/\\$/, "")
+                if (!more && !joining) { inspect($0); next }
+                if (!complex) complex="continuation"
+                if (++pieces>64 || length(joined)+length($0)>16384) overflow=1
+                if (!overflow) joined=joined $0
+                joining=more
+                if (!more) flush()
+            }
+            END {
+                if (joining) flush()
+                if (mentioned) print (grant && !complex ? "single" : "complex_" (complex ? complex : "missing")) ":" summary()
+            }
+        ' "$file") || exit 1
+        [ -n "$summary" ] || continue
+        action=${summary%%:*}
+        if [ "$managed" = 1 ]; then
+            case "$summary" in *:unsafe:*) action=managed ;; *) continue ;; esac
+        elif [ "$file" = /etc/sudoers ]; then action=root
+        elif [ -L "$file" ] || [ "$(stat -c %h "$file")" != 1 ]; then action=link
+        elif [ "$action" = single ]; then
+            action=eligible
+            if [ "$remove_other" = 1 ] && [ "$admin" = 0 ]; then save_fragment "$file"; action=removed; fi
+        fi
+        printf 'TNJ_GRANT=%s:%s:%s\n' "$action" "$display" "${summary#*:}"
+    done
+    require_dedicated
+}
+"""
+
+# Only generated directory names enter the rollback list. Never split the
+# original file names. A failed restore leaves the private backup intact.
+TRANSACTION = r"""
+backups=
+archive=
+committed=0
+archive_dir() {
+    if [ -z "$archive" ]; then
+        root=/var/lib/truenas-jbod-ui/sudo-removed
+        install -d -m 700 "$root"
+        archive=$(mktemp -d "$root/$(date +%Y%m%d-%H%M%S).XXXXXX")
+        printf 'TNJ_ARCHIVE=%s\n' "$archive"
+    fi
+}
+save_fragment() {
+    if [ "$1" = "$sudoers_path" ]; then
+        backup=$(mktemp -d "$sudoers_dir/.tnj.XXXXXX")
+    else
+        archive_dir
+        case "$1" in /usr/local/etc/*) source=local ;; *) source=etc ;; esac
+        backup=$(mktemp -d "$archive/$source.XXXXXX")
+    fi
+    backups="$backup $backups"
+    mv "$1" "$backup/"
+}
+finish_policy() {
+    set +e
+    rm -f "$temp_sudoers_path" "$policy_check"
+    for folder in $backups; do
+        case "$folder" in
+            "$archive"/local.*) dest=/usr/local/etc/sudoers.d ;;
+            "$archive"/etc.*) dest=/etc/sudoers.d ;;
+            *) dest=$sudoers_dir ;;
+        esac
+        for saved in "$folder"/*; do
+            [ -e "$saved" ] || [ -L "$saved" ] || continue
+            if [ "$committed" = 0 ]; then mv -f "$saved" "$dest/"
+            elif [ "${folder%/*}" = "$sudoers_dir" ]; then rm -f "$saved"; fi
+        done
+        rmdir "$folder" 2>/dev/null
+    done
+    if [ -n "$archive" ] && [ "$committed" = 0 ]; then rmdir "$archive" 2>/dev/null; fi
+    set -e
+}
+trap finish_policy EXIT
+trap 'exit 1' HUP INT TERM
+if [ "$remove_other" = 1 ]; then
+    for stale in "$sudoers_dir"/.tnj.* "$sudoers_dir"/.jbod-policy.* "$sudoers_dir"/.jbod-new.*; do
+        [ -e "$stale" ] && [ "$stale" != "$policy_check" ] && [ "$stale" != "$temp_sudoers_path" ] || continue
+        case "${stale##*/}" in *[!a-zA-Z0-9_.-]*) continue ;; esac
+        archive_dir
+        mv "$stale" "$archive/"
+        printf 'TNJ_RECOVERED=%s\n' "$stale"
+    done
+fi
+"""
+
+_REASONS = {
+    "prefix": "expected only this user with ALL=(root) NOPASSWD:",
+    "defaults": "unsupported Defaults setting",
+    "continuation": "continued policy line",
+    "missing": "no command grant",
+    "command": "expected one absolute command path",
+    "control": "argument contains a control character",
+    "comma": "argument contains ,",
+    "colon": "argument contains :",
+    "negation": "argument contains !",
+    "paren": "argument contains parentheses",
+    "comment": "argument contains #",
+    "escape": "unsupported backslash escape",
+    "quoted": "expected an unquoted option value",
+    "equals": "expected an option with a nonempty value after =",
+}
+_NAMES = r"[A-Za-z0-9_+.\-]{1,64}(?:,[A-Za-z0-9_+.\-]{1,64}){0,31}"
+_SUMMARY = rf"(?:review:({_NAMES})|unsafe:({_NAMES}):({_NAMES}))"
+_GRANT = re.compile(
+    rf"TNJ_GRANT=(root|link|managed|complex_(?:{'|'.join(_REASONS)})|eligible|removed):"
+    r"(/etc/sudoers|/(?:usr/local/)?etc/sudoers\.d/[ -\.0-~]{1,1024}):" + _SUMMARY
+)
+
+
+def has_removable_grants(stdout: str) -> bool:
+    return any(match and match[1] == "eligible" for match in map(_GRANT.fullmatch, stdout.splitlines()))
+
+
+def grant_notes(stdout: str) -> str:
+    notes = []
+    sources: dict[str, list[str]] = {}
+    for line in stdout.splitlines():
+        if re.fullmatch(r"TNJ_ARCHIVE=/var/lib/truenas-jbod-ui/sudo-removed/\d{8}-\d{6}\.[A-Za-z0-9]{6}", line):
+            notes.append("\nBackup directory: " + line.split("=", 1)[1])
+        if re.fullmatch(r"TNJ_RECOVERED=/(?:usr/local/)?etc/sudoers\.d/\.(?:tnj|jbod-policy|jbod-new)\.[A-Za-z0-9_.-]{1,240}", line):
+            notes.append("\nArchived interrupted setup: " + line.split("=", 1)[1])
+        if line == "TNJ_EFFECTIVE=none":
+            notes.append("\nEffective sudo commands: none")
+        if match := _GRANT.fullmatch(line):
+            action, path, review, names, unsafe = match.groups()
+            if action.startswith("complex_"):
+                label = f"Left for manual review ({_REASONS[action.removeprefix('complex_')]})"
+            else:
+                label = {"root": "Left for manual review (root policy)", "link": "Left for manual review (linked file)",
+                         "eligible": "Other grant (removable)", "removed": "Removed", "managed": "Managed policy"}[action]
+            if unsafe and action != "removed":
+                for name in unsafe.split(","):
+                    sources.setdefault(name, []).append(path)
+            warning = f" (unsafe or unrestricted arguments: {unsafe})" if unsafe else ""
+            notes.append(f"\n{label}: {path}: {review or names}{warning}")
+        if match := re.fullmatch("TNJ_EFFECTIVE=" + _SUMMARY, line):
+            review, names, unsafe = match.groups()
+            notes.append("\nEffective sudo commands: " + (review or names))
+            # sudo -l expands aliases and omits provenance. Only correlate unsafe
+            # names in surviving, directly visible files, never infer from safe grants.
+            for name in unsafe.split(",") if unsafe else ():
+                paths = sources.get(name)
+                origin = ", ".join(paths) + " (possible source)" if paths else "source unknown"
+                notes.append(f"\nUnsafe or unrestricted arguments for {name}: {origin}")
+    return "".join(notes)

@@ -2,8 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import json
+import os
+import threading
+import time
 import unittest
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -12,8 +17,11 @@ from pydantic import SecretStr
 
 # Must precede admin_service.main, which builds its app at import time.
 from tests.admin_test_env import ADMIN_TEST_PUBLIC_ORIGIN
-from admin_service.config import AdminSettings
+from admin_service.config import AdminSettings, get_admin_settings
 from admin_service.main import create_app
+from admin_service.route_support import annotate_runtime_versions, build_offline_recovery_state, project_runtime_observation
+from admin_service.services import runtime_health
+from admin_service.services.runtime_control import DockerRuntimeError, DockerRuntimeService
 
 
 async def invoke_asgi(
@@ -71,6 +79,227 @@ async def invoke_asgi(
 def basic_header(username: str, password: str) -> str:
     token = base64.b64encode(f"{username}:{password}".encode()).decode("ascii")
     return f"Basic {token}"
+
+
+class RuntimeHealthTests(unittest.TestCase):
+    def _runtime(self, **settings):
+        return DockerRuntimeService(AdminSettings(docker_socket_path="/nonexistent.sock", **settings))
+
+    def test_missing_or_unreachable_socket_does_not_mean_stopped(self) -> None:
+        with patch.dict(os.environ, {}, clear=True), patch("socket.create_connection", side_effect=TimeoutError):
+            service = self._runtime()
+            for mounted in (False, True):
+                with self.subTest(mounted=mounted), patch("pathlib.Path.exists", return_value=mounted), patch.object(
+                    service, "_request_json", side_effect=DockerRuntimeError("private path")
+                ):
+                    payload = annotate_runtime_versions(service.status_payload(), {})
+                    self.assertFalse(payload["available"])
+                    self.assertEqual([c["lifecycle_label"] for c in payload["containers"]], ["Unknown"] * 3)
+                    self.assertNotIn("stopped", json.dumps(payload).lower())
+                    self.assertNotIn("private path", json.dumps(payload))
+
+    def test_kubernetes_defaults_overrides_and_control_boundary(self) -> None:
+        env = {"KUBERNETES_SERVICE_HOST": "cluster.example.test", "POD_NAME": "sample-0", "NODE_NAME": " "}
+        with (patch.dict(os.environ, env, clear=True), patch("pathlib.Path.exists", return_value=True),
+              patch("socket.create_connection", side_effect=TimeoutError) as dial):
+            service = self._runtime()
+            with patch.object(service, "_request_json", side_effect=DockerRuntimeError("unreachable")) as docker:
+                payload = project_runtime_observation(annotate_runtime_versions(service.status_payload(), {}))
+                docker.assert_not_called()
+            self.assertEqual(payload["mode"], "kubernetes")
+            self.assertEqual(payload["pod"], {"name": "sample-0"})
+            self.assertCountEqual([c.args[0] for c in dial.call_args_list], [("127.0.0.1", p) for p in (8000, 8001, 8002)])
+            os.environ["ADMIN_RUNTIME"] = "docker"
+            self.assertTrue(service.available)
+            os.environ["ADMIN_RUNTIME"] = "kubernetes"
+            del os.environ["KUBERNETES_SERVICE_HOST"]
+            with patch("socket.socket") as sock, self.assertRaisesRegex(DockerRuntimeError, "Kubernetes manages"):
+                service.restart_container("ui")
+            sock.assert_not_called()
+
+    def test_real_settings_resolve_shipped_blank_and_custom_urls(self) -> None:
+        env = {"KUBERNETES_SERVICE_HOST": "cluster.example.test", "ADMIN_DOCKER_SOCKET_PATH": " ", "ADMIN_PORT": "8082"}
+        shipped = {
+            "ADMIN_CONTAINER_UI_LIVEZ_URL": "http://enclosure-ui:8000/livez",
+            "ADMIN_CONTAINER_HISTORY_LIVEZ_URL": " ",
+            "ADMIN_CONTAINER_ADMIN_LIVEZ_URL": "http://127.0.0.1:8002/livez",
+        }
+        with (
+            patch.dict(os.environ, env, clear=True), patch("admin_service.config.Path.mkdir"),
+            patch("socket.create_connection", side_effect=TimeoutError) as dial,
+        ):
+            self.addCleanup(get_admin_settings.cache_clear)
+            for urls, ui in [
+                ({}, ("127.0.0.1", 8000)), (shipped, ("127.0.0.1", 8000)),
+                ({"ADMIN_CONTAINER_UI_LIVEZ_URL": "http://ui.example.test:9000/livez"}, ("ui.example.test", 9000)),
+            ]:
+                with self.subTest(urls=urls), patch.dict(os.environ, urls):
+                    get_admin_settings.cache_clear()
+                    service = DockerRuntimeService(get_admin_settings())
+                    dial.reset_mock()
+                    self.assertEqual(service.status_payload()["mode"], "kubernetes")
+                    self.assertCountEqual([c.args[0] for c in dial.call_args_list],
+                                          [ui, ("127.0.0.1", 8001), ("127.0.0.1", 8002)])
+            os.environ["KUBERNETES_SERVICE_HOST"] = " "
+            self.assertEqual(service.mode, "unknown")
+            self.assertEqual(self._runtime().mode, "unknown")
+
+    def test_docker_inventory_is_separate_from_health_and_preserves_unknown(self) -> None:
+        service = self._runtime()
+        with (patch.dict(os.environ, {}, clear=True), patch("pathlib.Path.exists", return_value=True),
+              patch.object(service, "_request_json") as inventory, patch("socket.create_connection", side_effect=TimeoutError) as dial):
+            inventory.side_effect = DockerRuntimeError("private path")
+            with self.assertRaisesRegex(DockerRuntimeError, "Docker"):
+                service.running_container_keys()
+            dial.assert_not_called()
+            failed = project_runtime_observation(annotate_runtime_versions(service.status_payload(), {}))
+            self.assertEqual(failed["mode"], "docker")
+            self.assertIn("Docker", failed["detail"])
+            self.assertNotIn("private path", json.dumps(failed))
+            self.assertEqual(project_runtime_observation({"mode": "other"})["detail"],
+                             "Docker runtime control is unavailable.")
+            inventory.side_effect = None
+            inventory.return_value = [{"Names": ["/unrelated"], "State": "running"}]
+            dial.reset_mock()
+            self.assertFalse(service.status_payload()["available"])
+            self.assertEqual(dial.call_count, 3)
+            inventory.return_value = [{"Names": ["/" + service.settings.container_ui_name], "State": "exited"}]
+            cards = annotate_runtime_versions(service.status_payload(), {})["containers"]
+            self.assertEqual([c["lifecycle_label"] for c in cards], ["Down", "Unknown", "Unknown"])
+            self.assertNotIn("stopped", json.dumps(cards[1:]).lower())
+            inventory.return_value[0]["State"] = "running"
+            with patch.object(service, "_probe_running_version", side_effect=AssertionError):
+                self.assertEqual(service.running_container_keys(), ["ui"])
+
+    def test_docker_inventory_reports_denials_and_http_errors_without_echoing_the_response(self) -> None:
+        service = self._runtime()
+        for status in (None, 401, 403, 500):
+            with (
+                self.subTest(status=status), patch.dict(os.environ, {}, clear=True),
+                patch("pathlib.Path.exists", return_value=True),
+                patch("admin_service.services.runtime_control.UnixSocketHTTPConnection") as connection,
+                patch("socket.create_connection", side_effect=TimeoutError),
+            ):
+                if status is None:
+                    connection.return_value.request.side_effect = PermissionError("private marker")
+                else:
+                    response = connection.return_value.getresponse.return_value
+                    response.status = status
+                    response.read.return_value = b"private marker"
+                with self.assertLogs("admin_service.services.runtime_control", level="WARNING") as logs:
+                    payload = project_runtime_observation(service.status_payload())
+                if status == 500:
+                    self.assertEqual(payload["detail"], "Docker returned an error.")
+                else:
+                    self.assertIn("denied access", payload["detail"])
+                self.assertNotIn("private marker", json.dumps(payload))
+                self.assertIn(str(status or "PermissionError"), logs.output[0])
+                self.assertNotIn("private marker", "".join(logs.output))
+
+    def test_busy_workers_are_isolated_and_do_not_delay_refresh_or_shutdown(self) -> None:
+        service = self._runtime(container_version_probe_timeout_seconds=0.5)
+        release = threading.Event()
+        workers = []
+
+        def block(url, timeout):
+            if "history" in url:
+                workers.append(threading.current_thread())
+                release.wait(3)
+            return {"status": "up"}
+
+        with patch.dict(os.environ, {}, clear=True), patch.object(runtime_health, "_probe", side_effect=block):
+            try:
+                for _ in range(3):
+                    started = time.monotonic()
+                    cards = service.status_payload()["containers"]
+                    self.assertLess(time.monotonic() - started, 0.8)
+                    self.assertEqual([c["status"] for c in cards], ["up", "unknown", "up"])
+                self.assertEqual(len(workers), 2)
+                self.assertTrue(all(t.daemon for t in workers))
+                self.assertIn("progress", cards[1]["status_text"])
+            finally:
+                release.set()
+                for worker in workers:
+                    if worker.daemon:
+                        worker.join(1)
+
+    def test_all_slots_busy_skips_new_connections(self) -> None:
+        service = self._runtime(container_version_probe_timeout_seconds=0.1)
+        with patch("socket.create_connection") as dial:
+            for slot in runtime_health._slots.values():
+                for _ in range(2):
+                    self.assertTrue(slot.acquire(blocking=False))
+                    self.addCleanup(slot.release)
+            self.assertEqual([c["status"] for c in service.status_payload()["containers"]], ["unknown"] * 3)
+            dial.assert_not_called()
+
+    def test_rejects_unsafe_urls_and_untrustworthy_responses(self) -> None:
+        with patch("socket.create_connection", side_effect=OSError) as dial:
+            for url in ("file://host.example.test/livez", "http://user@host.example.test/livez"):
+                self.assertNotEqual(runtime_health._probe(url, 1).get("status"), "up")
+            dial.assert_not_called()
+        valid = b'{"status":"ok"}'
+        for length, body, expected in [(100, valid, "unknown"), (65536, valid, "unknown"),
+                                       (None, b'{"status":"degraded"}', "unknown"),
+                                       (None, b'{"status":"ok","version":"<script>"}', "up")]:
+            header = f"Content-Length: {length}\r\n" if length else ""
+            with self.subTest(length=length, body=body), patch("socket.create_connection") as dial:
+                dial.return_value.makefile.return_value = io.BytesIO(f"HTTP/1.1 200 OK\r\n{header}\r\n".encode() + body)
+                result = runtime_health._probe("http://ui.example.test/livez", 1)
+                self.assertEqual(result.get("status", "unknown"), expected)
+                self.assertIsNone(result.get("running_version"))
+                self.assertTrue(result.get("status_text"))
+                if length:
+                    self.assertIn("too large" if length > 16384 else "incomplete", result["status_text"])
+
+    def test_trickling_chunked_response_uses_one_deadline(self) -> None:
+        with patch.object(runtime_health, "time") as clock, patch("socket.create_connection") as dial:
+            clock.monotonic.return_value = 0.0
+
+            class Trickle(io.BytesIO):
+                def readinto1(self, buf):
+                    clock.monotonic.return_value += 0.1
+                    return super().readinto1(memoryview(buf)[:8])
+
+            dial.return_value.makefile.return_value = Trickle(
+                b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nf\r\n{"status":"ok"}\r\n0\r\n\r\n'
+            )
+            result = runtime_health._probe("http://ui.example.test/livez", 0.7)
+            self.assertIn("timed out", result.get("status_text", ""))
+            self.assertLess(clock.monotonic(), 0.9)
+
+    def test_kubernetes_auto_stop_recovery(self) -> None:
+        now = datetime.now(timezone.utc)
+        state = build_offline_recovery_state(expires_at=now, now=now, kubernetes=True)
+        self.assertIn("Kubernetes normally restarts", state["next_step"])
+        self.assertNotIn("docker", state["next_step"].lower())
+
+    def test_socketless_probes_are_bounded_gets_and_do_not_follow_redirects(self) -> None:
+        valid = b'{"status":"ok","version":"1.2.3"}'
+        for status, body, expected in (
+            (200, valid, "Up"), (503, b"", "Down"), (302, b"", "Unknown"),
+            (200, b"not JSON", "Unknown"), (200, valid + b" " * 65536, "Unknown"),
+        ):
+            response = io.BytesIO(f"HTTP/1.1 {status} Test\r\nLocation: http://other.example.test/\r\n\r\n".encode() + body)
+            sock = MagicMock()
+            sock.makefile.return_value = response
+            response.close = MagicMock()  # Inspect the read position after the HTTPResponse closes.
+            with self.subTest(status=status, length=len(body)), patch.dict(os.environ, {}, clear=True), patch(
+                "socket.create_connection", return_value=sock
+            ) as dial:
+                service = self._runtime()
+                service.managed_containers = {"ui": service.managed_containers["ui"]}
+                runtime = project_runtime_observation(annotate_runtime_versions(service.status_payload(), {}))
+                card, = runtime["containers"]
+                self.assertEqual(card["lifecycle_label"], expected)
+                self.assertEqual(card["running_version"], "1.2.3" if expected == "Up" else None)
+                self.assertGreaterEqual(card["response_ms"], 0)
+                self.assertFalse(card["can_restart"])
+                self.assertEqual([c.args[0] for c in dial.call_args_list], [("enclosure-ui", 8000)])
+                self.assertTrue(sock.sendall.call_args.args[0].startswith(b"GET /livez HTTP/"))
+                if status == 200:
+                    # Allow a buffered read ahead, but never consume the large body.
+                    self.assertLessEqual(response.tell(), 3 * io.DEFAULT_BUFFER_SIZE)
 
 
 class AdminRuntimeRouteTests(unittest.TestCase):

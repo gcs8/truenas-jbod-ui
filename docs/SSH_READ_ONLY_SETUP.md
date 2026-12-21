@@ -152,6 +152,68 @@ Paste the public key from:
 
 into the TrueNAS user's `SSH Public Key` field.
 
+## One-time account setup checks
+
+`POST /api/admin/system-setup/preflight` accepts the same body as bootstrap.
+The standalone check requires a trusted host key and does not add one. Inspect
+`results` for the host, status, guidance and, on success, `sudo_path` (`middleware`,
+`includedir` or `skipped`). Warnings include account creation and sudo grants to review.
+
+On Linux and QuantaStor, **Check setup** summarizes `sudo -l -U` for the
+service account. Admin refuses users with effective `ALL` grants or membership
+in `sudo`, `wheel` or `admin`. Check the listed files and unsafe arguments.
+**Remove other sudo grants for this user** is off by default. It archives only
+dedicated fragments with single-command `ALL=(root) NOPASSWD:` lines and an
+optional `!requiretty` default. Admin reports the backup directory, validates
+with `visudo -c` and restores on failure. A single option may contain `=` or
+`\=` (for example, `--set=ident` or `--set\=ident`). Empty values, other
+escapes, command lists, continued rules and shared fragments stay for manual
+review. Setup gives the reason. `sudo -l` does not identify source files, so
+Admin lists possible matches by unsafe command name in remaining files or
+reports an unknown source. Check the actual policy before editing it.
+
+On TrueNAS, Admin replaces recognized legacy passwordless commands. Check any
+other commands under **Credentials > Users > Edit > Allowed sudo commands with
+no password** on SCALE or **Accounts > Users > Edit > Sudo Commands** on CORE.
+Do not use an administrator or shared account.
+
+On TrueNAS, setup reads the user's SSH public keys with `user.query` and
+merges the selected key through `user.update`, even when sudo setup is off.
+It keeps other keys and existing options, and collapses repeated copies of
+the selected key with the same options. Linux and QuantaStor append only a
+missing key. A different comment does not make a key new.
+
+Use **Check setup** before **Set up the user**. Admin checks the host key and
+asks which login methods the server accepts before offering credentials. If
+the method is available, it logs in to check the platform, account and sudo
+policy without installing anything. Setup repeats the checks on the same SSH
+connection it uses for installation. Correct hard failures and check again.
+You can retry after a connection error. Account setup always requires a
+verified key, even if runtime strict checking is off. Enter each SSH target
+in the bootstrap **Host** field separately, including extra hosts and HA nodes. Confirm
+the SSH port. For an unknown host, compare the presented SHA256 fingerprint
+with a trusted channel before choosing **Trust this host key**. A changed key
+blocks setup. Verify the rotation independently before choosing **Replace the
+saved host key**. The action checks the key again without logging in and
+updates only this endpoint in the app's trust file. Run **Check setup** again.
+Restore any temporary SSH settings after setup.
+
+| Code | What to do |
+| --- | --- |
+| `host_key_rejected` | Verify the fingerprint independently. Use Check setup to trust a new key or confirm a replacement. |
+| `auth_password_disabled_scale` | Use key login, or in Credentials > Users edit the setup user (including root). Turn on **SSH Access**. If **Disable Password** is checked, clear it and set a password. Then select **Allow SSH Login with Password (not recommended)**. In System > Services > SSH enable **Allow Password Authentication**. |
+| `auth_password_disabled_core` | In Services > SSH > Configure enable **Allow Password Authentication** and, for root, **Log in as Root with Password**. |
+| `auth_password_disabled_linux` | On Linux or QuantaStor check `PasswordAuthentication`, `PermitRootLogin` for root and `Match` blocks in `/etc/ssh/sshd_config`. Reload sshd after changes. |
+| `auth_publickey_disabled` | Check `PubkeyAuthentication` or use another setup account. |
+| `auth_failed_credentials` | Verify the username and password or key. For root, also check the platform settings above even if SSH offered password login. |
+| `platform_mismatch` | Verify the target and switch Platform to the detected system. |
+| `scale_midclt_missing`, `core_midclt_missing` | Check Platform and the setup user's PATH for `midclt`. |
+| `scale_account_required` | Create or correct the local service account in Credentials > Users with a home under `/mnt` or `/home`. |
+| `core_account_missing`, `core_home_invalid`, `core_home_outside_mnt` | Provide a Home directory under `/mnt` on a pool for creation or correct the account in Accounts > Users. |
+| `sudo_password_required` | Use root or a setup user with passwordless sudo for `sudo -n true` and `sudo -n /bin/sh -s`. |
+| `sudo_visudo_required`, `sudo_includedir_missing`, `sudo_includedir_unwritable` | On Linux or QuantaStor check `visudo`, the active includedir in `/etc/sudoers` and root write access to that directory. CORE and SCALE use middleware instead. |
+| `preflight_failed` | Check the setup user's shell and permissions. Admin could not confirm the checks. |
+
 ## First Test Matrix
 
 Before enabling SSH in the app, test each command manually from the Docker host.
@@ -173,6 +235,48 @@ What we want:
 - the login succeeds using the key
 - each command returns output without prompting
 - no command requires sudo
+
+## SSH connection limits and IPS alerts
+
+Inventory and on-demand SMART reads take turns on the same host connection.
+Concurrent requests for the same bays and freshness share one batch, including
+its cache write. The app keeps a clean connection idle for up to 90 seconds
+and retires it after five minutes. It never shares a login across systems or
+settings generations.
+
+The main UI allows **four new TCP connection attempts per host in any rolling
+120 seconds** by default. Set `app.ssh_connect_limit_per_120s` in `config.yaml`
+(3 to 120) or `APP_SSH_CONNECT_LIMIT_PER_120S` in the app environment. Failed
+attempts and alternate addresses count. Opening a channel does not. All ports
+on a host share this limit. A settings reload keeps the budget. A restart resets it.
+
+Optional SMART and SES reads leave one attempt for scheduled inventory and one
+for locate lights. A locate press uses the system's idle connection if available.
+It does not wait for a busy inventory connection. If a new connection would exceed
+the limit, `reason=connection_budget` gives the next retry time in the log. The
+app reports a refusal before dispatch and never replays a press automatically.
+
+After a connection timeout, reset or banner failure, optional reads pause for
+300 seconds plus up to 30 seconds of jitter. The SSH part of inventory waits
+60 seconds after the first failure, 120 after the next, then 300 after each
+further failure. A successful SSH refresh resets this sequence. API and BMC
+collection continue on schedule. Each host and port has its own pauses. Look
+for `system`, `retry_seconds` and `refresh_retry_seconds` in the warning.
+
+On Linux with `TCP_SYNCNT`, `app.ssh_syn_retries` (`APP_SSH_SYN_RETRIES`) sets
+one or two retries. The default is two, targeting at most three SYNs including
+the initial request. Linux may add linear retries, so the UI also limits the TCP
+connect wait to 1.5 or 2.5 seconds respectively. SSH negotiation and commands
+keep their own timeouts. Other platforms retain their normal TCP settings.
+
+Suricata and UniFi IPS can report legitimate monitoring as **ET SCAN Potential
+SSH Scan** (SID 2001219). Check the alert's source address, especially behind
+NAT. The app counts attempts per configured host and UI process. An IPS can
+count retransmissions and traffic across multiple hosts, aliases or replicas
+sharing one source address. If alerts persist, review the source and the
+signature with your network administrator. A signature-specific exception for
+a dedicated app source also reduces coverage for anything sharing that address.
+Keep other IPS protections enabled.
 
 ## If a Command Fails
 
@@ -450,15 +554,20 @@ SSH_KNOWN_HOSTS_PATH=/app/ssh-trust/known_hosts
 
 A system without its own value uses the top-level path. Leaving the setting
 unset, blank, or at the `/app/data/known_hosts` default keeps the derived
-file. The folder holding a configured file must already exist and be writable
-by the app user; if it is not, the UI reports it at startup (in the log, on
-`/healthz`, and as a page warning) and keeps running. An existing file on a
-read-only mount, such as the `/run/ssh` mount Compose provides, is a supported
-layout: SSH still checks hosts against the keys already in it, but it cannot
-save new ones, so `/healthz` reports `degraded` (HTTP 200) with that warning
-rather than `down`. Setup requests from the
-admin UI never choose the file; a per-system path set in `config.yaml` is kept
-when that system is saved again.
+file. Admin preserves per-system paths when you save a system. Setup requests
+cannot choose the file.
+
+The UI checks each configured file separately. When all enabled SSH systems
+sharing it use strict host-key checking, the UI only needs read access.
+Before mounting the trust folder read-only in the UI, make sure the file
+exists. It can be empty. Give Admin write access to the folder and use
+**Trust this host key** after verifying the fingerprint.
+
+If any enabled SSH system sharing the file pins new keys automatically, a
+read-only file still lets SSH check existing keys, but the UI warns and
+`/healthz` reports `degraded` (HTTP 200). In either mode, an unreadable file,
+a directory instead of a regular file, a missing folder, or a missing file in
+an unwritable folder causes `down` (HTTP 503).
 
 The current default already uses:
 
@@ -601,6 +710,14 @@ from a root shell on the appliance.
 
 ### Recommended SCALE Sudo Allow-List
 
+Create a dedicated local service account in TrueNAS with a home under `/mnt`
+or `/home`. Bootstrap stops before installing the key if it cannot find a
+suitable account. SCALE regenerates sudoers from middleware, so a file under
+`/etc/sudoers.d` is not a persistent grant. Admin uses `user.query` to find
+the middleware ID, then `user.update` to replace `sudo_commands_nopasswd`.
+Review the existing list first. Admin confirms the account and command list
+with a second `user.query` before recording a verified grant.
+
 Use the anchored `sg_ses` and `smartctl` grants from the generated SCALE policy
 in [SSH Setup and Sudo](../wiki/SSH-Setup-and-Sudo.md). Do not grant reads of
 specific devices such as `/dev/sg26`: `sg` numbers can change after a reboot or
@@ -638,16 +755,11 @@ sudo -n /usr/bin/sg_ses --dev-slot-num=0 --set=ident /dev/sg37
 sudo -n /usr/bin/sg_ses --dev-slot-num=0 --clear=ident /dev/sg37
 ```
 
-If your SCALE build accepts anchored regular-expression arguments in sudo
-rules, a bounded command shape would look like:
-
-```bash
-midclt call user.update USER_ID '{"sudo":true,"sudo_nopasswd":false,"sudo_commands":["/usr/bin/sg_ses ^-p aes /dev/sg[0-9]+$","/usr/bin/sg_ses ^-p ec /dev/sg[0-9]+$","/usr/bin/sg_ses ^--join --filter /dev/sg[0-9]+$","/usr/bin/sg_ses ^--dev-slot-num=[0-9]+ --set=ident /dev/sg[0-9]+$","/usr/bin/sg_ses ^--dev-slot-num=[0-9]+ --clear=ident /dev/sg[0-9]+$","/usr/bin/midclt call disk.sync_all","/usr/bin/midclt ^call core\\.get_jobs \\[\\[\\\"id\\\"\\,\\\"=\\\"\\,[0-9]+\\]\\]$"]}'
-```
-
-This is the write-enabled shape. The default read-only policy omits the two
-`sg_ses` identify entries and `disk.sync_all`, while retaining the bounded
-`core.get_jobs` poll.
+For write access, select **Allow identify lights and TrueNAS disk inventory
+sync** and review the full `midclt` command in Admin. Do not pre-escape the
+command arguments. SCALE escapes them when generating sudoers. The default
+read-only policy omits the two `sg_ses` identify entries and `disk.sync_all`
+while retaining the bounded `core.get_jobs` poll.
 
 Do not grant the bare `/usr/bin/sg_ses` executable or use a trailing `/dev/sg*`
 argument glob. Sudo globs can consume spaces and trailing options; keep the
@@ -710,16 +822,52 @@ If this SCALE build requires passworded command-limited sudo instead of
 SSH_SUDO_PASSWORD=your-long-random-password
 ```
 
+## Linux and QuantaStor sudo versions
+
+With sudo rules enabled, **Check setup** reports `sudo_version` and `sudo_mode`
+on each successful Linux or QuantaStor result. If the sudo front end and
+sudoers policy plugin report different versions, setup uses the older one.
+The preview shows the regex policy for sudo 1.9.10 or newer. It does not
+query the host.
+
+For older or unknown versions, setup installs **exact per-device rules** for
+supported devices present on that host. **Re-run setup after adding or replacing
+disks**, changing shelves, renumbering physical devices or changing the
+installed `smartctl` paths. Repeat on each affected HA node. Rules follow
+paths, not disk identities. The permissions receipt does not track individual
+devices. Never substitute a wildcard: sudo matches arguments
+as a single string, including spaces.
+
+Exact mode refuses to install a policy if it finds no supported devices, even
+when `mdadm` is available. With identify enabled, setup skips known storage
+nodes without enclosure services and reads `sg_ses -p aes` for possible
+shelves. It grants set and clear only for reported device slots. If it finds
+disks but no SES slots, setup installs and records read-only access and reports
+that identify lights are unavailable. Both modes validate the fragment with
+`visudo -cf` before installation and check the active policy afterwards.
+
+**QuantaStor multipath SMART:** the SSH reader checks sysfs on the target
+node without sudo. If the disk is encrypted, the encryption layer must have
+exactly one slave, a whole multipath map. The reader checks the map WWID
+against the selected disk's SCSI ID or logical unit ID before running SMART
+on a physical `sd` disk. If several paths exist, it selects the first running
+path in name order. A reused mapper number on a partner node is not an
+identity match. A restricted SSH gateway must allow the read-only lookup.
+
+Exact mode grants SMART only for installed executables. The 4096-rule limit
+includes identify slots. Multipath maps and aliases consume no additional
+rules: the reader uses the existing physical paths. A change to mapper
+numbers alone does not require setup. If you hit the limit, upgrade sudo
+where available and rerun setup on each affected node.
+
 ## Generic Linux NVMe Notes
 
 For generic Linux hosts that are inventory-only and do not expose SES devices,
 the app can still build profile-driven slot views and richer NVMe slot detail
 through SSH.
 
-The `gpu-server` Ubuntu `mdadm` / NVMe test host currently uses:
-
-These anchored command regexes require sudo 1.9.10 or newer. Use exact
-per-device commands on an older host.
+This Ubuntu `mdadm` / NVMe example requires sudo 1.9.10 or newer. Use
+exact per-device commands on an older host.
 
 ```bash
 jbodmap ALL=(root) NOPASSWD: /usr/sbin/smartctl ^-x -j /dev/nvme[0-9]+n[0-9]+$

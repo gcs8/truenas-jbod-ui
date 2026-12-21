@@ -64,6 +64,7 @@ from admin_service.route_support import (
     validate_admin_export_policy,
 )
 from admin_service.services.account_bootstrap import (
+    BootstrapRefused,
     ServiceAccountBootstrapService,
     saved_sudo_commands_for_system,
 )
@@ -85,6 +86,7 @@ from admin_service.services.tls_trust import TLSTrustStoreService  # noqa: F401 
 from admin_service.transport_routes import add_transport_routes
 from app import __version__
 from app.config import (
+    Settings,
     TrueNASConfig,
     known_hosts_path_for_target,
     restart_only_changes,
@@ -107,6 +109,7 @@ from app.models.domain import (
     TLSRemoteCertificateTrustRequest,  # noqa: F401  (kept importable here)
 )
 from app.secret_files import ReplacedDurabilityUncertainError
+from app.services.bootstrap_grants import normalize_ssh_host
 from app.services.config_change_journal import record_config_change
 from app.services.credential_authority import (
     api_credential_authority,
@@ -209,6 +212,28 @@ class HistorySummaryScans:
         if entry.task.exception() is not None and self._current is entry:
             self._current = None  # report a deferred failure once, then allow retry
         return entry.task.result(), 0
+
+
+def bootstrap_ssh_target(settings: Settings, host: str, system_id: str | None) -> tuple[str, str | None]:
+    """Recover the saved spelling for legacy hashes even when Admin sends lowercase."""
+    name = normalize_ssh_host(host)
+    path = known_hosts_path_for_target(settings, system_id=system_id, target_host=name)
+    targets = [system.ssh for system in settings.systems if not system_id or system.id == system_id]
+    for ssh in (*targets, settings.ssh):
+        if ssh.known_hosts_path != path:
+            continue
+        for saved in (ssh.host, *ssh.extra_hosts, *(node.host for node in ssh.ha_nodes)):
+            if name and saved and normalize_ssh_host(saved) == name:
+                return saved, path
+    return host, path
+
+
+async def _check_admin_key(settings: Settings, path: str | None, *, saving: bool = False) -> None:
+    if path:
+        try:
+            await asyncio.to_thread(SSHKeyManager(settings.config_file).external.check_path, path, saving=saving)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 def build_router(admin_settings: Any) -> APIRouter:
@@ -710,6 +735,7 @@ def build_router(admin_settings: Any) -> APIRouter:
     @router.post("/api/admin/esxi-host-prep/install")
     async def install_esxi_host_prep_package(payload: ESXiHostPrepInstallRequest) -> JSONResponse:
         settings = reload_app_settings()
+        await _check_admin_key(settings, payload.key_path)
         try:
             payload = payload.model_copy(
                 update={
@@ -768,6 +794,8 @@ def build_router(admin_settings: Any) -> APIRouter:
     @router.post("/api/admin/system-setup/quantastor-nodes")
     async def discover_quantastor_nodes(payload: QuantastorNodeDiscoveryRequest) -> JSONResponse:
         settings = reload_app_settings()
+        if payload.ssh_enabled:
+            await _check_admin_key(settings, payload.ssh_key_path)
 
         def matches_saved_api_credential_authority(system: Any) -> bool:
             if not same_credential_authority(
@@ -904,6 +932,7 @@ def build_router(admin_settings: Any) -> APIRouter:
     @router.post("/api/admin/system-setup")
     async def create_system(payload: SystemSetupRequest) -> JSONResponse:
         settings = reload_app_settings()
+        await _check_admin_key(settings, payload.ssh_key_path, saving=True)
         setup_service = SystemSetupService(settings.config_file)
         try:
             saved_system, updated_existing = await asyncio.to_thread(setup_service.save_system, payload)
@@ -1232,17 +1261,11 @@ def build_router(admin_settings: Any) -> APIRouter:
             }
         )
 
-    @router.post("/api/admin/system-setup/bootstrap")
-    async def bootstrap_service_account(payload: SystemSetupBootstrapRequest) -> JSONResponse:
+    async def run_account_setup(payload: SystemSetupBootstrapRequest, *, check_only: bool) -> JSONResponse:
         settings = reload_app_settings()
-        bootstrap_service = ServiceAccountBootstrapService(
-            settings.config_file,
-            known_hosts_path=known_hosts_path_for_target(
-                settings,
-                system_id=payload.ssh_commands_source_system_id,
-                target_host=payload.host,
-            ),
-        )
+        host, path = bootstrap_ssh_target(settings, payload.host, payload.ssh_commands_source_system_id)
+        payload = payload.model_copy(update={"host": host})
+        bootstrap_service = ServiceAccountBootstrapService(settings.config_file, known_hosts_path=path)
         try:
             if not payload.sudo_commands and payload.ssh_commands_source_system_id:
                 # Re-validate so saved commands pass the same request-model sanitizer
@@ -1256,10 +1279,21 @@ def build_router(admin_settings: Any) -> APIRouter:
                         ),
                     }
                 )
-            result = await asyncio.to_thread(bootstrap_service.bootstrap_service_account, payload)
+            action = bootstrap_service.preflight if check_only else bootstrap_service.bootstrap_service_account
+            result = await asyncio.to_thread(action, payload)
+        except BootstrapRefused as exc:
+            return JSONResponse(exc.report, status_code=400)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return JSONResponse(result)
+
+    @router.post("/api/admin/system-setup/preflight")
+    async def preflight_service_account(payload: SystemSetupBootstrapRequest) -> JSONResponse:
+        return await run_account_setup(payload, check_only=True)
+
+    @router.post("/api/admin/system-setup/bootstrap")
+    async def bootstrap_service_account(payload: SystemSetupBootstrapRequest) -> JSONResponse:
+        return await run_account_setup(payload, check_only=False)
 
     @router.post("/api/admin/system-setup/sudoers-preview")
     async def preview_sudoers_file(payload: SystemSetupSudoPreviewRequest) -> JSONResponse:

@@ -5,20 +5,24 @@ import contextvars
 import errno
 import functools
 import logging
+import os
 import re
 import shlex
 import socket
+import stat
 import sys
 import threading
 import time
 import traceback
+from collections import deque
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import TracebackType
+from typing import Literal
 from weakref import WeakValueDictionary
 
 import paramiko
@@ -26,8 +30,10 @@ from paramiko.transport import Transport
 
 from app.config import SSHConfig
 from app.log_limiter import RepeatedLogLimiter
+from app.services.atomic_write import temporary_path_for
 from app.services.bootstrap_grants import normalize_ssh_host
 from app.services.core_expander_counters import SMP_MAX_OUTPUT_BYTES_PER_COMMAND, mask_smp_identity, smp_output_key
+from app.services.external_ssh_keys import open_platform_key
 from app.services.smartctl_status import (
     SMARTCTL_FAILING_MASK,
     SmartctlSudoFailure,
@@ -244,6 +250,7 @@ SSH_INTERNAL_ERROR_REASON = "internal_error"
 SSH_COMMAND_FAILURE_REASON = "ssh_command_failed"
 _KEY_FILE_LOAD_FRAMES = frozenset(
     {
+        (__name__, "_platform_key_file"),
         ("paramiko.client", "_key_from_filepath"),
         ("paramiko.pkey", "from_private_key_file"),
         ("paramiko.pkey", "_read_private_key_file"),
@@ -276,6 +283,7 @@ class SSHLocalFailure:
     exception_type: str | None = None
     errno: int | None = None
     retry_after: datetime | None = None
+    during_command: bool = False
 
 
 def _raised_in(exc: BaseException, frames: frozenset[tuple[str, str]]) -> bool:
@@ -289,6 +297,223 @@ def _raised_in(exc: BaseException, frames: frozenset[tuple[str, str]]) -> bool:
 
 
 _BANNER_READ_FRAMES = frozenset({("paramiko.transport", "_check_banner")})
+
+
+class _LoginMethodDisabled(paramiko.AuthenticationException):
+    pass
+
+
+def _pin_name(host: str, port: int) -> str:
+    return host if port == 22 else f"[{host}]:{port}"
+
+
+def _pin_matches(alias: str, name: str, spelling: str) -> bool:
+    if not alias.startswith("|1|"):
+        return alias.isascii() and alias.lower() == name
+    # OpenSSH hashes the exact bytes, including brackets and port.
+    return any(paramiko.HostKeys.hash_host(candidate, alias) == alias for candidate in {name, spelling})
+
+
+def _load_endpoint_pins(pins: paramiko.HostKeys, name: str, spelling: str):
+    # Keep canonical pins. Separately salted aliases may each supply a
+    # different algorithm; as in Paramiko, the first key of each type wins.
+    algorithms = set(pins.lookup(name) or ())
+    for alias in pins.keys():
+        if alias != name and _pin_matches(alias, name, spelling):
+            for algorithm, key in pins.lookup(alias).items():
+                if algorithm not in algorithms:
+                    pins.add(name, algorithm, key)
+                    algorithms.add(algorithm)
+    return pins.lookup(name)
+
+
+class HostKeyReview(paramiko.SSHException):
+    """A refused handshake, never a source of credentials or remote text."""
+
+    def __init__(self, name: str, key: paramiko.PKey, previous: paramiko.PKey | None = None):
+        super().__init__("SSH host key needs verification")
+        self.name, self.key, self.previous = name, key, previous
+
+    def fingerprints(self) -> dict[str, str | None]:
+        return {"key_type": self.key.get_name(), "fingerprint": self.key.fingerprint,
+                "previous_fingerprint": self.previous.fingerprint if self.previous else None}
+
+
+class _ReviewUnknownKey(paramiko.RejectPolicy):
+    def missing_host_key(self, client, hostname, key):
+        raise HostKeyReview(hostname, key)
+
+
+class _NoLoginClient(paramiko.SSHClient):
+    def _auth(self, *args, **kwargs):
+        # A match means the operator's review is stale. Never try authentication.
+        raise paramiko.SSHException("Host key already trusted")
+
+
+# os.replace shares rename's dir_fd support but is not itself in supports_dir_fd.
+_TRUST_DIR_FD = (os.name == "posix" and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW")
+                 and {os.open, os.rename, os.unlink, os.stat} <= os.supports_dir_fd)
+_TRUST_FLAGS = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0)
+
+
+@contextmanager
+def _trust_directory(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not _TRUST_DIR_FD:
+        yield None, path
+        return
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | _TRUST_FLAGS)
+    try:
+        yield directory, Path(path.name)
+    finally:
+        os.close(directory)
+
+
+@contextmanager
+def _trust_snapshot(directory, target):
+    # Keep the first inode open through commit, so its number cannot be reused.
+    if directory is None and target.is_symlink():
+        raise ValueError("Invalid trust file")
+    try:
+        fd = os.open(target, os.O_RDONLY | _TRUST_FLAGS | getattr(os, "O_NONBLOCK", 0), dir_fd=directory)
+    except FileNotFoundError:
+        yield None, b""
+        return
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("Invalid trust file")
+        with open(fd, "rb", closefd=False) as stream:
+            data = stream.read()
+        if directory is not None:
+            yield info, data
+            return
+    finally:
+        os.close(fd)
+    # Windows cannot replace a file with an ordinary open handle.
+    yield info, data
+
+
+def _snapshot_pins(data: bytes, pins: paramiko.HostKeys) -> None:
+    # HostKeys.load reopens a pathname. Parse the admitted bytes instead,
+    # retaining Paramiko's first match for each alias and key algorithm.
+    seen = set()
+    for number, line in enumerate(data.decode().splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        try:
+            entry = paramiko.hostkeys.HostKeyEntry.from_line(line, number)
+        except paramiko.SSHException:
+            continue
+        if entry is not None:
+            for alias in entry.hostnames:
+                pair = (alias, entry.key.get_name())
+                if pair not in seen:
+                    pins.add(*pair, entry.key)
+                    seen.add(pair)
+
+
+def _publish_pins(directory, target, existing, before, updated):
+    stage = temporary_path_for(target)
+    create = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _TRUST_FLAGS
+    fd = os.open(stage, create, 0o600, dir_fd=directory)
+    staged = None
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            staged = os.fstat(fd)
+            stream.write(updated)
+            stream.flush()
+            os.fsync(fd)
+            with _trust_snapshot(directory, target) as (current, data):
+                if ((existing is None) != (current is None) or data != before
+                        or (existing is not None and not os.path.samestat(existing, current))):
+                    raise ValueError("Trust file changed during verification")
+            if os.name == "posix" and existing is not None:
+                owner = existing.st_uid, existing.st_gid
+                if (staged.st_uid, staged.st_gid) != owner:
+                    os.fchown(fd, *owner)
+                os.fchmod(fd, stat.S_IMODE(existing.st_mode))
+            elif os.name == "posix":
+                # An empty file gives us the ordinary creation mode under this
+                # umask and directory ACL without changing the process umask.
+                empty = temporary_path_for(target)
+                mode_fd = os.open(empty, create, 0o666, dir_fd=directory)
+                try:
+                    os.unlink(empty, dir_fd=directory)
+                    os.fchmod(fd, stat.S_IMODE(os.fstat(mode_fd).st_mode))
+                finally:
+                    os.close(mode_fd)
+        if not os.path.samestat(staged, os.lstat(stage, dir_fd=directory)):
+            raise ValueError("Trust staging file changed")
+        os.replace(stage, target, src_dir_fd=directory, dst_dir_fd=directory)
+    except BaseException:
+        try:
+            if staged is None or os.path.samestat(staged, os.lstat(stage, dir_fd=directory)):
+                os.unlink(stage, dir_fd=directory)
+        except FileNotFoundError:
+            pass
+        raise
+    if directory is not None:
+        os.fsync(directory)
+    with _trust_snapshot(directory, target) as (saved, data):
+        if saved is None or not os.path.samestat(staged, saved) or data != updated:
+            raise ValueError("Could not verify saved pin")
+        return data
+
+
+def _updated_pins(text: str, review: HostKeyReview, spelling: str) -> str:
+    # Replace this endpoint only. Preserve comments, other aliases and ports.
+    retained = []
+    found_previous = False
+    hashed = any(line.lstrip().startswith("|1|") for line in text.splitlines())
+    pin_name = paramiko.HostKeys.hash_host(review.name) if hashed else review.name
+    for line in text.splitlines(keepends=True):
+        fields = line.split(None, 2)
+        if not fields or fields[0].startswith("#"):
+            retained.append(line)
+            continue
+        aliases = fields[0].split(",")
+        keep = [alias for alias in aliases if not _pin_matches(alias, review.name, spelling)]
+        if len(keep) == len(aliases):
+            retained.append(line)
+            continue
+        if not review.previous or len(fields) != 3:
+            raise ValueError("Pin changed")
+        if fields[1] == review.previous.get_name() and fields[2].split()[0] == review.previous.get_base64():
+            found_previous = True
+        if keep:
+            retained.append(line.replace(fields[0], ",".join(keep), 1))
+    if review.previous and not found_previous:
+        raise ValueError("Pin changed")
+    prefix = "".join(retained)
+    if prefix and not prefix.endswith("\n"):
+        prefix += "\n"
+    return prefix + f"{pin_name} {review.key.get_name()} {review.key.get_base64()}\n"
+
+
+class _BootstrapClient(paramiko.SSHClient):
+    # SSHClient.connect checks the host key before calling _auth. Keep this
+    # check and the subsequent commands on that same verified transport.
+    def _auth(self, username, password, pkey, key_filenames, allow_agent, look_for_keys, passphrase):
+        try:
+            self.get_transport().auth_none(username)
+        except paramiko.BadAuthenticationType as exc:
+            methods = exc.allowed_types
+        else:
+            # An anonymous login cannot verify the submitted credentials.
+            raise paramiko.AuthenticationException()
+        if key_filenames:
+            if "publickey" not in methods:
+                raise _LoginMethodDisabled()
+            if "password" not in methods:
+                passphrase, password = password, None
+        elif "password" not in methods:
+            if "keyboard-interactive" in methods:
+                # Use the existing prompt handler without first offering password auth.
+                raise paramiko.BadAuthenticationType("", methods)
+            raise _LoginMethodDisabled()
+        return super()._auth(username, password, pkey, key_filenames, allow_agent, look_for_keys, passphrase)
 
 
 class _ProbeTransport(Transport):
@@ -320,6 +545,8 @@ def _socket_error_reason(error_number: int | None) -> str:
 def classify_ssh_exception(exc: BaseException) -> SSHLocalFailure:
     """Map a local SSH exception to a fixed category by type, errno and origin frame."""
 
+    if isinstance(exc, _ConnectionDeferred):
+        return SSHLocalFailure("connection_budget", retry_after=exc.retry_after)
     type_name = type(exc).__name__
     error_number = exc.errno if isinstance(exc, OSError) and isinstance(exc.errno, int) else None
     expected_type = isinstance(exc, (OSError, EOFError, paramiko.SSHException))
@@ -335,6 +562,8 @@ def classify_ssh_exception(exc: BaseException) -> SSHLocalFailure:
         isinstance(exc, paramiko.SSHException) and _raised_in(exc, _UNKNOWN_HOST_KEY_FRAMES)
     ):
         reason = "host_key_rejected"
+    elif isinstance(exc, _LoginMethodDisabled):
+        reason = "auth_method_disabled"
     elif isinstance(exc, paramiko.AuthenticationException):
         reason = "auth_failed"
     elif isinstance(exc, paramiko.ChannelException):
@@ -422,6 +651,9 @@ def format_value_safe_frames(tb: TracebackType | None) -> str:
 def _log_local_failure(template: str, args: tuple[object, ...], failure: SSHLocalFailure, exc: BaseException) -> None:
     """Log a local SSH failure with value-safe facts, never the exception message."""
 
+    if isinstance(exc, _ConnectionDeferred):
+        logger.info("SSH connect deferred: reason=connection_budget retry_after=%s", exc.retry_after.isoformat())
+        return
     if failure.reason == SSH_INTERNAL_ERROR_REASON:
         logger.error(
             template.replace("{detail}", "reason=%s type=%s") + "\nStack (exception message omitted):\n%s",
@@ -567,8 +799,9 @@ def _redact_unparsed_command(command: str) -> str:
 class AutoPinHostKeyPolicy(paramiko.MissingHostKeyPolicy):
     """Trust on first use, then persist the observed host key."""
 
-    def __init__(self, known_hosts_path: str) -> None:
+    def __init__(self, known_hosts_path: str, spelling: str | None = None) -> None:
         self.known_hosts_path = known_hosts_path
+        self.spelling = spelling
 
     def missing_host_key(
         self,
@@ -585,13 +818,16 @@ class AutoPinHostKeyPolicy(paramiko.MissingHostKeyPolicy):
             # #737: a competing first use may have pinned this host since the
             # handshake started. Never replace or add beside that pin; the same
             # key needs no write, and any other key is a host key mismatch.
-            pinned = host_keys.lookup(hostname)
+            spelling = self.spelling or hostname
+            hostname = hostname.lower()
+            pinned = _load_endpoint_pins(host_keys, hostname, spelling)
             if pinned:
                 if pinned.get(key.get_name()) == key:
                     return
                 expected = pinned.get(key.get_name()) or next(iter(pinned.values()))
                 raise paramiko.BadHostKeyException(hostname, key, expected)
-            host_keys.add(hostname, key.get_name(), key)
+            hashed = any(alias.startswith("|1|") for alias in host_keys.keys())
+            host_keys.add(paramiko.HostKeys.hash_host(hostname) if hashed else hostname, key.get_name(), key)
             client.save_host_keys(self.known_hosts_path)
         logger.info(
             "Pinned new SSH host key for %s (%s) in %s",
@@ -701,8 +937,89 @@ class _CommandDeadline:
         self._timer.join()
 
 
+class _ConnectionDeferred(Exception):
+    def __init__(self, retry_seconds: float) -> None:
+        super().__init__("SSH connection budget exhausted; retry later.")
+        self.retry_after = datetime.now(timezone.utc) + timedelta(seconds=retry_seconds)
+
+
+SSHWork = Literal["optional", "refresh", "locate"]
+# _run_owned copies the caller's context into the worker. No priority state
+# lives on the shared probe while a locate and a refresh run concurrently.
+_work: contextvars.ContextVar[SSHWork] = contextvars.ContextVar("ssh_work", default="optional")
+
+
+@contextmanager
+def ssh_work(kind: SSHWork):
+    token = _work.set(kind)
+    try:
+        yield
+    finally:
+        _work.reset(token)
+
+
+class SSHConnectionBudget:
+    """One rolling history per inventory registry, including its replacement generations."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._starts: dict[str, deque[tuple[float, SSHWork]]] = {}
+        # Only the inventory event loop touches the read locks and pauses.
+        # Never share a logged-in client or command results across systems.
+        self._reads: WeakValueDictionary[tuple[str, int], asyncio.Lock] = WeakValueDictionary()
+        self.optional_until: dict[tuple[str, int], datetime] = {}
+        self.refresh_pauses: dict[tuple[str, int], tuple[int, datetime]] = {}
+
+    @staticmethod
+    def host_key(host: str) -> str:
+        return (normalize_ssh_host(host) or host.strip().lower()).rstrip(".")
+
+    def read_lock(self, host: str, port: int) -> asyncio.Lock:
+        return self._reads.setdefault((self.host_key(host), port), asyncio.Lock())
+
+    def pause(self, endpoint: tuple[str, int], now: datetime, optional_seconds: int) -> int:
+        # Keep failure history between scheduled attempts, not indefinitely
+        # after an endpoint disappears from the configuration.
+        for old in [key for key, deadline in self.optional_until.items() if deadline <= now]:
+            del self.optional_until[old]
+        for old in [key for key, (_, deadline) in self.refresh_pauses.items() if deadline + timedelta(hours=1) <= now]:
+            del self.refresh_pauses[old]
+        self.optional_until[endpoint] = now + timedelta(seconds=optional_seconds)
+        previous, _ = self.refresh_pauses.get(endpoint, (0, now))
+        seconds = {0: 60, 60: 120}.get(previous, 300)
+        self.refresh_pauses[endpoint] = (seconds, now + timedelta(seconds=seconds))
+        return seconds
+
+    def reserve(self, host: str, limit: int) -> None:
+        key = self.host_key(host)
+        with self._lock:
+            now = time.monotonic()
+            # Forget removed hosts, but never evict a still-charged attempt.
+            expired = [name for name, starts in self._starts.items() if starts[-1][0] <= now - 120]
+            for name in expired:
+                del self._starts[name]
+            starts = self._starts.setdefault(key, deque())
+            while starts and starts[0][0] <= now - 120:
+                starts.popleft()
+            # Leave a slot for each priority not yet represented in the
+            # rolling window. Count backwards to find the first expiry that
+            # makes room, including when a reload lowered the limit.
+            kind = _work.get()
+            missing = {"refresh", "locate"} - {kind}
+            for count, (started, role) in enumerate(reversed(starts), start=2):
+                missing.discard(role)
+                if count + len(missing) > limit:
+                    raise _ConnectionDeferred(started + 120 - now)
+            starts.append((now, kind))
+            used = len(starts)
+        logger.debug("SSH connect admitted: work=%s used=%d limit=%d window_seconds=120", kind, used, limit)
+
+
 class SSHProbe:
-    def __init__(self, config: SSHConfig, *, idle_seconds: float = 0.0) -> None:
+    def __init__(
+        self, config: SSHConfig, *, idle_seconds: float = 0.0,
+        budget: SSHConnectionBudget | None = None, connect_limit: int = 4, syn_retries: int = 2,
+    ) -> None:
         """``idle_seconds`` > 0 keeps one finished connection for the next call.
 
         Only one caller uses a connection at a time: a call that finds the spare
@@ -713,6 +1030,9 @@ class SSHProbe:
         """
         self.config = config
         self.idle_seconds = idle_seconds
+        self.budget = budget
+        self.connect_limit = connect_limit
+        self.syn_retries = syn_retries
         self._idle: tuple[paramiko.SSHClient, threading.Timer] | None = None
         self._idle_lock = threading.Lock()
         self._opened_at: dict[int, float] = {}
@@ -889,9 +1209,9 @@ class SSHProbe:
         finally:
             self._return_client(client, cancellation, reusable=reusable)
 
-    def open_session(self) -> SSHSession:
-        """One reusable connection for a series of commands; see :class:`SSHSession`."""
-        return SSHSession(self)
+    def open_session(self, *, locate: bool = False) -> SSHSession:
+        """Locate sessions borrow the spare; long disk-sync sessions stay separate."""
+        return SSHSession(self, locate=locate)
 
     async def run_command(
         self,
@@ -1304,52 +1624,152 @@ class SSHProbe:
             )
             return self._failure_result(command, error_message, failure)
 
-    def _client(self, *, _cancel: _WorkerCancellation | None = None):
-        client = paramiko.SSHClient()
+    @contextmanager
+    def bootstrap_session(self):
+        # Do not reconnect between preflight and the mutating command.
+        with self._client(bootstrap=True) as client:
+            yield functools.partial(self._run_single_command, client)
+
+    def _connect_socket(self, host: str, cancellation: _WorkerCancellation | None) -> socket.socket:
+        # Paramiko normally tries several resolved addresses inside one connect().
+        # Charge each actual TCP attempt, preserving its address order, fallback
+        # errnos and timeouts. Paramiko still checks the configured host name.
+        errors = {}
+        for family, kind, proto, _, address in socket.getaddrinfo(host, self.config.port, type=socket.SOCK_STREAM):
+            sock = socket.socket(family, kind, proto)
+            try:
+                timeout = self.config.timeout_seconds + 1
+                connect_timeout = timeout
+                if sys.platform == "linux" and hasattr(socket, "TCP_SYNCNT"):
+                    # Recent kernels can add linear SYN retries to TCP_SYNCNT.
+                    # Also bound connect itself, not SSH negotiation or reads.
+                    connect_timeout = min(timeout, self.syn_retries + 0.5)
+                    try:
+                        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_SYNCNT, self.syn_retries)
+                    except OSError:
+                        logger.debug("SSH TCP_SYNCNT unavailable; using connect deadline")
+                sock.settimeout(connect_timeout)
+                if cancellation is not None:
+                    cancellation.check()
+                if self.budget is not None:
+                    self.budget.reserve(host, self.connect_limit)
+                sock.connect(address)
+                sock.settimeout(timeout)
+                return sock
+            except BaseException as exc:
+                sock.close()
+                if not isinstance(exc, OSError) or exc.errno not in (errno.ECONNREFUSED, errno.EHOSTUNREACH):
+                    raise
+                errors[address] = exc
+        if not errors:
+            raise socket.gaierror("SSH host has no stream address.")
+        raise paramiko.ssh_exception.NoValidConnectionsError(errors)
+
+    def trust_host_key(self, fingerprint: str, previous: str | None) -> None:
+        path = Path(self.config.known_hosts_path or "")
+        host = normalize_ssh_host(self.config.host)
+        if not host or not path.name or not self.config.strict_host_key_checking:
+            raise ValueError("Invalid SSH trust target")
+        name = _pin_name(host, self.config.port)
+        lock = _known_hosts_lock(str(path))
+        with (_trust_directory(path) as (directory, target),
+              _trust_snapshot(directory, target) as (existing, before)):
+            try:
+                with self._client(bootstrap=True, observe_only=True, trust_snapshot=before):
+                    raise ValueError("Expected a host key refusal")
+            except HostKeyReview as review:
+                if (review.name != name or review.key.fingerprint != fingerprint
+                        or review.fingerprints()["previous_fingerprint"] != previous):
+                    raise ValueError("Host key changed during verification") from None
+                with lock:
+                    updated = _updated_pins(before.decode(), review, self._configured_pin_name()).encode()
+                    saved = _publish_pins(directory, target, existing, before, updated)
+                    pins = paramiko.HostKeys()
+                    _snapshot_pins(saved, pins)
+                    if not pins.check(name, review.key):
+                        raise ValueError("Could not verify saved pin")
+
+    def _configured_pin_name(self) -> str:
+        # Only a spelling of the same endpoint may participate in hash matching.
+        raw = self.config.host.strip().split("://", 1)[-1].rstrip("/").strip("[]")
+        host = normalize_ssh_host(self.config.host)
+        return _pin_name(raw if raw.lower() == host else host or self.config.host, self.config.port)
+
+    def _platform_key_file(self, name: str) -> int:
+        try:
+            return open_platform_key(name)
+        except (OSError, ValueError):
+            raise FileNotFoundError(errno.ENOENT, f"Platform SSH key {name!r} is unavailable.") from None
+
+    def _client(self, *, _cancel: _WorkerCancellation | None = None, bootstrap: bool = False,
+                observe_only: bool = False, trust_snapshot: bytes | None = None):
+        client = _NoLoginClient() if observe_only else _BootstrapClient() if bootstrap else paramiko.SSHClient()
+        sock = None
         if _cancel is not None:
             _cancel.register(client)
-
-        if self.config.strict_host_key_checking:
-            if self.config.known_hosts_path:
-                known_hosts_path = Path(self.config.known_hosts_path)
-                if known_hosts_path.is_file():
-                    client.load_host_keys(str(known_hosts_path))
-            client.set_missing_host_key_policy(paramiko.RejectPolicy())
-        else:
-            if self.config.known_hosts_path:
-                known_hosts_path = self._prepare_known_hosts_path(self.config.known_hosts_path)
-                client.load_host_keys(known_hosts_path)
-                client.set_missing_host_key_policy(AutoPinHostKeyPolicy(known_hosts_path))
-            else:
-                client.set_missing_host_key_policy(paramiko.RejectPolicy())
-
-        connect_host = self.config.host
-        stripped_host = connect_host.strip()
-        if "://" in stripped_host or (stripped_host.startswith("[") and stripped_host.endswith("]")):
-            connect_host = normalize_ssh_host(stripped_host) or connect_host
-
-        connect_kwargs = {
-            "hostname": connect_host,
-            "port": self.config.port,
-            "username": self.config.user,
-            "key_filename": self.config.key_path or None,
-            "password": self.config.password or None,
-            "look_for_keys": False,
-            "allow_agent": False,
-            # Give Paramiko's banner reader time to report its own timeout.
-            "timeout": self.config.timeout_seconds + 1,
-            "banner_timeout": self.config.timeout_seconds,
-            "auth_timeout": self.config.timeout_seconds,
-            "transport_factory": _ProbeTransport,
-        }
-
+        key_fd = None
         try:
+            key_path = self.config.key_path
+            if self.config.key_id:
+                # Paramiko reopens its filename during authentication. Keep that
+                # read on the admitted inode even if the mount changes mid-dial.
+                key_fd = self._platform_key_file(self.config.key_id)
+                key_path = f"/proc/self/fd/{key_fd}"
+            if self.config.strict_host_key_checking:
+                if trust_snapshot is not None:
+                    _snapshot_pins(trust_snapshot, client.get_host_keys())
+                elif self.config.known_hosts_path:
+                    known_hosts_path = Path(self.config.known_hosts_path)
+                    if known_hosts_path.is_file():
+                        client.load_host_keys(str(known_hosts_path))
+                client.set_missing_host_key_policy(_ReviewUnknownKey() if bootstrap else paramiko.RejectPolicy())
+            else:
+                if self.config.known_hosts_path:
+                    known_hosts_path = self._prepare_known_hosts_path(self.config.known_hosts_path)
+                    client.load_host_keys(known_hosts_path)
+                    client.set_missing_host_key_policy(AutoPinHostKeyPolicy(known_hosts_path, self._configured_pin_name()))
+                else:
+                    client.set_missing_host_key_policy(paramiko.RejectPolicy())
+
+            connect_host = normalize_ssh_host(self.config.host) or self.config.host
+            if trust_snapshot is not None or (self.config.known_hosts_path and Path(self.config.known_hosts_path).is_file()):
+                _load_endpoint_pins(client.get_host_keys(), _pin_name(connect_host, self.config.port),
+                                    self._configured_pin_name())
+
+            connect_kwargs = {
+                "hostname": connect_host,
+                "port": self.config.port,
+                "username": self.config.user,
+                "key_filename": key_path or None,
+                "password": self.config.password or None,
+                "look_for_keys": False,
+                "allow_agent": False,
+                # Give Paramiko's banner reader time to report its own timeout.
+                "timeout": self.config.timeout_seconds + 1,
+                "banner_timeout": self.config.timeout_seconds,
+                "auth_timeout": self.config.timeout_seconds,
+                "transport_factory": _ProbeTransport,
+            }
+
             try:
                 # Host-key preparation can block after registration. Refuse a
                 # new connection phase if cancellation was observed meanwhile.
                 if _cancel is not None:
                     _cancel.check()
+                # Admin key review also needs the bounded TCP dial, even when
+                # the probe does not belong to an inventory registry.
+                if observe_only or (self.budget is not None and not bootstrap):
+                    sock = self._connect_socket(connect_host, _cancel)
+                    connect_kwargs["sock"] = sock
+                    if _cancel is not None:
+                        _cancel.check()
                 client.connect(**connect_kwargs)
+            except paramiko.BadHostKeyException as exc:
+                if bootstrap:
+                    # Paramiko passes a bare hostname on mismatch, unlike first use.
+                    name = _pin_name(connect_host, self.config.port)
+                    raise HostKeyReview(name, exc.key, exc.expected_key) from None
+                raise
             except paramiko.BadAuthenticationType as exc:
                 if _cancel is not None:
                     _cancel.check()
@@ -1358,11 +1778,20 @@ class SSHProbe:
         except BaseException:
             # A failed connect can leave a live transport thread and socket
             # behind; close before propagating so repeated failures can't
-            # accumulate threads/FDs.
-            client.close()
+            # accumulate threads/FDs. A cancellation before the handshake can
+            # also leave a socket not yet owned by Paramiko.
+            for resource in (client, sock):
+                if resource is not None:
+                    try:
+                        resource.close()
+                    except Exception:
+                        logger.warning("SSH connection cleanup failed", exc_info=False)
             if _cancel is not None:
                 _cancel.discard(client)
             raise
+        finally:
+            if key_fd is not None:
+                os.close(key_fd)
         return client
 
     @staticmethod
@@ -1506,7 +1935,7 @@ class SSHProbe:
             if raise_channel_refusal and isinstance(effective_error, paramiko.ChannelException):
                 raise
             error_message = str(effective_error) or effective_error.__class__.__name__
-            failure = classify_ssh_exception(effective_error)
+            failure = replace(classify_ssh_exception(effective_error), during_command=True)
             _log_local_failure(
                 "SSH command execution failed for %s@%s: {detail}",
                 (self.config.user, self.config.host),
@@ -1591,8 +2020,10 @@ class SSHSession:
     through cancellation. Synchronous callers close from their worker thread.
     """
 
-    def __init__(self, probe: SSHProbe) -> None:
+    def __init__(self, probe: SSHProbe, *, locate: bool = False) -> None:
         self._probe = probe
+        self._locate = locate
+        self._clean = True
         self._client: paramiko.SSHClient | None = None
         self._lock = threading.Lock()
         self.connections = 0
@@ -1601,6 +2032,7 @@ class SSHSession:
         try:
             return await self._probe._run_owned(self.run_command, command, timeout_seconds=timeout_seconds)
         except asyncio.CancelledError as cancelled:
+            self._clean = False
             # _run_owned has drained both the command and its interrupt helper.
             # Finish session teardown before the caller releases its host lock,
             # including cancellation racing with a successful worker return.
@@ -1639,9 +2071,15 @@ class SSHSession:
                     _cancel.register(client)
                     _cancel.check()
                 with self._probe._controller_passthru(command, _cancel):
-                    return self._probe._run_single_command(
+                    result = self._probe._run_single_command(
                         client, command, timeout_seconds=timeout_seconds, _cancel=_cancel,
                     )
+                if result.local_failure is not None:
+                    self._clean = False
+                return result
+            except BaseException:
+                self._clean = False
+                raise
             finally:
                 if _cancel is not None:
                     _cancel.discard(client)
@@ -1650,7 +2088,10 @@ class SSHSession:
         with self._lock:
             client, self._client = self._client, None
         if client is not None:
-            client.close()
+            if self._locate:
+                self._probe._return_client(client, _WorkerCancellation(), reusable=self._clean)
+            else:
+                client.close()
 
     def _connected_client(self, *, _cancel: _WorkerCancellation | None = None) -> paramiko.SSHClient:
         client = self._client
@@ -1658,9 +2099,15 @@ class SSHSession:
         if client is not None and transport is not None and transport.is_active():
             return client
         if client is not None:
-            client.close()
+            self._probe._close(client)
             self._client = None
-        client = self._probe._client() if _cancel is None else self._probe._client(_cancel=_cancel)
+        if self._locate:
+            with ssh_work("locate"):
+                client, reused = self._probe._lease_client(_cancel or _WorkerCancellation())
+        else:
+            client = self._probe._client() if _cancel is None else self._probe._client(_cancel=_cancel)
+            reused = False
         self._client = client
-        self.connections += 1
+        if not reused:
+            self.connections += 1
         return client

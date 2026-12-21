@@ -5,7 +5,144 @@ Use this page when a new release is out. The main UI header shows
 
 ## Before you start
 
-For [v0.24.2](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.2.md),
+For [v0.24.7](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.7.md):
+
+- Remove `ADMIN_CLEAN_BACKUP_TARGETS_JSON=[]` before updating. Admin now
+  refuses to start with an empty list. Unset it for `["ui","history"]` or
+  specify a nonempty subset.
+- Keep a verified encrypted FULL backup and separately preserve any custom
+  host pins missing from the old backup. For a restore with custom **Known
+  Hosts** entries, configure each `ssh.known_hosts_path` locally first. The
+  root (config or data) and relative path must match the backup. Import
+  refuses a mismatch before applying files. Review warnings for skipped paths.
+- With [[platform keys|Advanced-Configuration#platform-ssh-keys]], set
+  `KEY_LIBRARY_EXTERNAL_RUNTIME_DIR` on the UI as well as Admin. Prefer
+  `ssh.key_id` over paths. Verify the preselected key's fingerprint in
+  **Check setup**. Credentials supplied only to the UI cannot be used by
+  Admin for QuantaStor HA discovery.
+- Check the scheduler's last report under **Backups** after a restart.
+  Admin edits `config.yaml`, not scheduler environment overrides. For segmented
+  history, share `SCHEDULED_BACKUP_STATUS_FILE` and schedule FULL backups
+  including `history_db`. Two intervals after cleanup first waits for a usable
+  backup, History can report `degraded` without authorizing cleanup.
+
+For [v0.24.6](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.6.md):
+
+- **QuantaStor:** After upgrading to v0.24.6, rerun **Set up the user** on each
+  node. Confirm that each node shows SMART counters for encrypted bays. We
+  verified the encrypted multipath SMART path with synthetic sysfs fixtures and
+  list-only sudo tests. We have not yet tested it on QuantaStor hardware. If you
+  restrict SSH commands, allow the read-only sysfs lookup without sudo. See
+  `SmartMapLookup` in `app/services/quantastor_smart.py` for the command. Only
+  the trailing mapper paths change from disk to disk.
+- **Linux and QuantaStor:** With sudo older than 1.9.10 or an unrecognized
+  version, setup installs exact per-device rules. **Check setup** shows the
+  mode. Exact mode grants SMART access only for installed `smartctl` binaries.
+  The 4,096-rule limit still applies. Rerun setup on each affected node after
+  adding or replacing disks, changing physical paths or `smartctl` locations, or
+  upgrading sudo. Mapper renumbering alone needs no new grants. Regex grants for
+  sudo 1.9.10 and newer are unchanged. See
+  [[SSH setup and sudo|SSH-Setup-and-Sudo]].
+- QuantaStor uses the SCSI ID for the LUN when the WWN and SCSI ID conflict.
+  Expect one logged identity change if the old Persistent ID was a placeholder
+  WWN. A placeholder slot LUN no longer blocks valid SMART data on any platform.
+- **SATA/ATA disks on every platform:** If `smartctl` JSON omits
+  `logical_unit_id`, the app now derives a LUN from a valid NAA-5 `wwn` object
+  and compares it with the bay's expected LUN. It rejects mismatched SMART
+  readings and marks the ID unread for malformed or non-NAA-5 `wwn` objects. If
+  SMART data disappears after upgrading, compare the disk's WWN with the bay's
+  LUN and report any mismatch.
+- **Docker:** Maintenance that pauses services now refuses to run unless at
+  least one of `ADMIN_CONTAINER_UI_NAME`, `ADMIN_CONTAINER_HISTORY_NAME` or
+  `ADMIN_CONTAINER_ADMIN_NAME` matches a container in Docker's inventory.
+  Stopped containers count as matches. Only running targets are paused. A UI
+  or History name that doesn't match is treated as not running, so that
+  service keeps running during maintenance. Check these names if you renamed
+  containers.
+- **Kubernetes:** A mounted Docker socket no longer enables controls unless you
+  set `ADMIN_RUNTIME=docker`. Set `ADMIN_AUTO_STOP_SECONDS=0` to avoid restart
+  loops. Admin checks services in the same pod by default. For separate pods,
+  override the `ADMIN_CONTAINER_*_LIVEZ_URL`
+  [[health URLs|Admin-UI-and-System-Setup#runtime-control]].
+- **Maintenance targets:** Don't set `ADMIN_CLEAN_BACKUP_TARGETS_JSON` to an
+  empty list (`[]`). In v0.24.6 that selected every managed container,
+  including Admin itself, so a backup or restore that stops services could
+  stop Admin during the operation. This predates v0.24.6 (#1878). Leave the
+  setting unset for the default `["ui","history"]`, or list the services to
+  pause.
+- For platform SSH keys, set `KEY_LIBRARY_EXTERNAL_DIR` (public keys in Admin)
+  and `KEY_LIBRARY_EXTERNAL_RUNTIME_DIR` (private keys only in the UI) on Admin
+  and restart it. Keep the directories separate from each other and from managed
+  keys. Use regular public key files. Admin skips symlinks, including those in
+  projected Kubernetes Secret volumes. Leave both settings unset for managed
+  keys only. See the
+  [[Admin key setup example|Admin-UI-and-System-Setup#kubernetes-and-secret-stores]].
+- With the platform key picker enabled, Admin refuses typed platform paths for
+  account setup. Choose **Use an existing key** instead. For SSH from Admin
+  itself, including QuantaStor HA node discovery and ESXi host preparation, use
+  **Password only (no key)**. Switch back to the platform key before saving.
+  Admin keeps an inherited key path on unrelated edits.
+- The UI no longer reports `degraded` for a readable, read-only `known_hosts`
+  file when every enabled SSH system sharing it uses strict checking. Create the
+  file and verify the pins before mounting it read-only. Automatic pinning needs
+  UI write access. **Trust this host key** needs Admin write access to the
+  folder.
+- If the configured `known_hosts` path points to a directory, a dangling symlink
+  or another non-regular file, UI `/healthz` now reports `down` (HTTP 503) with
+  or without strict checking. Check the bind mount and point
+  `ssh.known_hosts_path` or `SSH_KNOWN_HOSTS_PATH` at a regular file.
+
+For [v0.24.5](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.5.md):
+
+- Allow `POST /api/admin/ssh-keys/trust-host` if anything in front of Admin
+  allows only listed routes.
+- Account setup no longer trusts a new SSH host key on first use. Run
+  **Check setup** for each host, port, extra host and HA node. Verify any new
+  fingerprint through a trusted channel, then choose **Trust this host key**.
+  A changed key blocks setup until you verify it and choose **Replace the saved
+  host key**. Do not replace an unexplained change.
+- On Linux and QuantaStor, **Check setup** lists other direct sudo grants for
+  the service account. The opt-in **Remove other sudo grants for this user**
+  moves dedicated single-user files to a root-only directory under
+  `/var/lib/truenas-jbod-ui/sudo-removed/` on the host. Review mixed files,
+  deny rules and `/etc/sudoers` separately, and check
+  `sudo -l -U <service user>` for group and alias grants behind the summary.
+- **Check setup** and setup refuse accounts that are not dedicated service
+  accounts: on Linux and QuantaStor, UID 0, members of `sudo`, `wheel` or
+  `admin`, or accounts with `ALL` grants; on TrueNAS CORE, built-in, non-local
+  or `wheel` accounts, accounts whose primary group has sudo enabled, and
+  accounts with password-required or unrestricted sudo. On TrueNAS, setup
+  replaces known older passwordless commands when it installs sudo rules;
+  **Check setup** and setup refuse any other passwordless commands (including
+  older ones when sudo rules are not installed), naming them so you can clear
+  them in the user editor.
+- The main UI allows four new SSH connection attempts per host in any rolling
+  two minutes (`APP_SSH_CONNECT_LIMIT_PER_120S`, 3 to 120) and, on Linux, two
+  TCP SYN retries with a 2.5-second connect wait (`APP_SSH_SYN_RETRIES`, 1 or
+  2). Check the source address before tuning an IPS
+  **ET SCAN Potential SSH Scan** alert.
+- History reports `degraded` while a FULL backup holds its storage and fails
+  readiness after `HISTORY_READINESS_BUSY_GRACE_SECONDS` (default 900). An
+  older Compose file does not forward that setting; add it under
+  `enclosure-history` `environment:` if you keep yours and need a different
+  value.
+
+For [v0.24.4](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/archive/RELEASE_NOTES_0.24.4.md),
+allow `POST /api/admin/system-setup/preflight` if anything in front of Admin
+allows only listed routes. On Linux and QuantaStor hosts with sudo older than
+1.9.10, or a version setup cannot recognize (**Check setup** shows the mode),
+run account setup again after adding or replacing disks or changing device
+paths, on each affected node. After moving from a hand-made sudo setup, check
+`sudo -l -U <service user>` and remove leftover hand-made grants from the sudo
+include directory and `/etc/sudoers`; keep `truenas-jbod-ui-<service user>`,
+which setup manages.
+
+For [v0.24.3](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/archive/RELEASE_NOTES_0.24.3.md),
+review the TrueNAS SCALE account-setup requirements before upgrading a v0.24.2
+installation: create a dedicated local service account before running Admin's
+account setup, and review the command preview before installing rules.
+
+For [v0.24.2](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/archive/RELEASE_NOTES_0.24.2.md),
 review the container security package updates, non-root helper procedure, and
 regular-file scheduler requirements before upgrading a v0.24.1 installation.
 

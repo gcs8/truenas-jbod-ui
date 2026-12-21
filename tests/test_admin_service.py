@@ -2412,7 +2412,7 @@ class MainAppBoundaryTests(unittest.TestCase):
         self.assertIn('setupSshSudoPasswordField.classList.toggle("hidden", !savedSudoSupported)', script_text)
         self.assertIn("VMware ESXi does not use the one-time Linux service-account bootstrap.", script_text)
         self.assertIn("VMware ESXi does not use the Linux sudoers/bootstrap path.", script_text)
-        self.assertIn("Password-only mode does not provide a service key for bootstrap.", script_text)
+        self.assertIn("Password only (no key) does not provide a service key for bootstrap.", script_text)
         self.assertIn("midclt user.update", script_text)
         self.assertIn("platformSupportsEsxiHostPrep", script_text)
         self.assertIn("/api/admin/esxi-host-prep/upload", script_text)
@@ -5167,9 +5167,9 @@ class AdminSudoPreviewRouteTests(unittest.TestCase):
         self.assertTrue(payload["ok"])
         self.assertTrue(payload["enabled"])
         self.assertFalse(payload["write_commands_included"])
-        self.assertEqual(payload["filename"], "truenas-jbod-ui-jbodmap")
-        self.assertIn("/usr/local/etc/sudoers.d/truenas-jbod-ui-jbodmap", payload["path_candidates"])
-        self.assertIn("Cmnd_Alias JBODMAP_SCALE_CMDS", payload["content"])
+        self.assertEqual(payload["filename"], "midclt user.update USER_ID")
+        self.assertEqual(payload["path_candidates"], [])
+        self.assertIn("sudo_commands_nopasswd", payload["content"])
         self.assertIn("/usr/bin/sg_ses ^-p aes /dev/sg[0-9]+$", payload["content"])
         self.assertIn("/usr/bin/sg_ses ^-p ec /dev/sg[0-9]+$", payload["content"])
         self.assertIn("/usr/bin/sg_ses ^--join --filter /dev/sg[0-9]+$", payload["content"])
@@ -5387,10 +5387,9 @@ class AdminSudoPreviewRouteTests(unittest.TestCase):
         route = next(route for route in admin_app.routes if route.path == "/api/admin/system-setup/bootstrap")
         remote_commands: list[str] = []
 
-        class RecordingProbe:
-            def __init__(self, config: SSHConfig) -> None:
-                self.config = config
+        from tests.account_bootstrap_fixture import FakeProbe, SYNTHETIC_PUBLIC_KEY
 
+        class RecordingProbe(FakeProbe):
             def run_command_sync(self, command: str, *, stdin_data: str | None = None) -> SSHCommandResult:
                 remote_commands.append(f"{command}\n{stdin_data or ''}")
                 return SSHCommandResult(
@@ -5420,7 +5419,7 @@ class AdminSudoPreviewRouteTests(unittest.TestCase):
                             bootstrap_user="root",
                             bootstrap_password="one-time-secret",
                             service_user="jbodmap",
-                            service_public_key="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyOnly saved-test",
+                            service_public_key=SYNTHETIC_PUBLIC_KEY,
                             install_sudo_rules=True,
                             sudo_commands=[],
                             ssh_commands_source_system_id="saved-scale",
@@ -5430,10 +5429,11 @@ class AdminSudoPreviewRouteTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(len(remote_commands), 1)
-        self.assertNotIn("/usr/sbin/smartctl -a /dev/sda", remote_commands[0])
-        self.assertIn("/usr/sbin/smartctl ^-x /dev/", remote_commands[0])
-        self.assertNotIn("/usr/sbin/zpool status -gP", remote_commands[0])
-        self.assertNotIn("/usr/bin/sg_ses -p aes /dev/sg*", remote_commands[0])
+        installed = remote_commands[0].split("midclt_payload=", 1)[1]
+        self.assertNotIn("/usr/sbin/smartctl -a /dev/sda", installed)
+        self.assertIn("/usr/sbin/smartctl ^-x /dev/", installed)
+        self.assertNotIn("/usr/sbin/zpool status -gP", installed)
+        self.assertNotIn("/usr/bin/sg_ses -p aes /dev/sg*", installed)
 
     def test_saved_sudo_commands_are_sanitized_like_request_supplied_commands(self) -> None:
         # An over-long saved line must go through the same request-model validator (per-item

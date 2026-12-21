@@ -116,6 +116,7 @@ CI_SOURCE_GATE_MARKER = re.compile(
     re.MULTILINE,
 )
 WINDOWS_PORTABLE_TEST_MODULES = (
+    "tests.test_account_bootstrap_host_keys",
     "tests.test_admin_command_state",
     "tests.test_admin_config",
     "tests.test_admin_secret_models",
@@ -359,6 +360,7 @@ WINDOWS_EXCLUSIONS = (
             "tests.test_public_demo_fixture",
             "tests.test_public_demo_provenance",
             "tests.test_qa_script_credentials",
+            "tests.test_quantastor_smart_policy",
             "tests.test_ses_discovery_filter",
             "tests.test_settings_reload",
             "tests.test_ssh_key_permissions",

@@ -433,11 +433,30 @@
       "covers": ["#refresh-state-button", "#admin-origin-link", "[data-admin-view-button=operations]", "[data-existing-system-id]", "#existing-system-select", "#existing-system-reset-button", "[data-runtime-behavior-key]", "#runtime-behavior-discard-button", "[data-admin-view-switch=builder]"]
     },
     {
+      "id": "admin.containers.kubernetes", "page": "admin", "safety": "read", "ci": true,
+      "fixture_only": true, "variant": "kubernetes",
+      "steps": [{"waitText": "#runtime-detail", "contains": "sample-0"}, {"waitText": "#runtime-cards", "contains": "1.2.3"}, {"waitFor": "#runtime-cards .is-down"}],
+      "covers": []
+    },
+    {
+      "id": "admin.containers.unknown", "page": "admin", "safety": "read", "ci": true,
+      "fixture_only": true, "variant": "unknown",
+      "steps": [{"waitText": "#runtime-cards", "contains": "Unknown"}, {"waitFor": "#runtime-cards .is-unknown"}],
+      "covers": []
+    },
+    {
       "id": "admin.system-form", "page": "admin", "safety": "read", "ci": true,
       "appliance_load": true, "selects_system": "[data-existing-system-id]",
       "read_requests": [{"method": "GET", "path": "/api/admin/storage-views/live-enclosures", "max": 8}, {"method": "GET", "path": "/api/admin/storage-views/candidates", "query": ["target_system_id"], "max": 8}, {"method": "GET", "path": "/api/admin/tls/saved-status", "query": ["system_id"], "max": 1}],
       "steps": [{"clickIfPresent": "[data-existing-system-id]"}, {"wait": 800}, {"openAll": "details"}, {"wait": 400}],
       "covers": ["#setup-system-label", "#setup-system-id", "#setup-platform", "#setup-profile", "#setup-make-default", "#setup-truenas-host", "#setup-verify-ssl", "#setup-tls-ca-bundle-path", "#setup-tls-server-name", "[data-tls-server-name]", "#setup-enclosure-filter", "#setup-api-key", "#setup-api-user", "#setup-api-password", "#setup-bmc-enabled", "#setup-bmc-host", "#setup-bmc-username", "#setup-bmc-password", "#setup-bmc-verify-ssl", "#setup-bmc-timeout-seconds", "#setup-ssh-enabled", "#setup-ha-enabled", "#setup-ssh-host", "#setup-ssh-user", "#setup-ssh-port", "#setup-ssh-key-mode", "#setup-ssh-key-path", "#setup-ssh-password", "#setup-ssh-sudo-password", "#setup-ssh-strict-host-key", "#setup-ssh-existing-key", "#setup-generate-key-name", "#setup-bootstrap-details", "#setup-bootstrap-enabled", "#setup-bootstrap-host", "#setup-bootstrap-user", "#setup-bootstrap-password", "#setup-bootstrap-key-path", "#setup-bootstrap-service-home", "#setup-bootstrap-install-sudo", "#setup-bootstrap-allow-writes", "#setup-ssh-commands-details", "#setup-ssh-commands", "#setup-load-recommended-button", "#setup-tls-ca-file", "#setup-tls-ca-pick-button"]
+    },
+    {
+      "id": "admin.robot.setup", "page": "admin", "safety": "read", "ci": true, "fixture_only": true,
+      "description": "Inspect a fresh bootstrap draft. Only the intercepted robot spec submits checks, setup and saves.",
+      "matrix": {"platform": ["core", "scale", "linux"]},
+      "steps": [{"select": "#setup-platform", "value": "{platform}"}, {"check": "#setup-ssh-enabled"}, {"open": "#setup-bootstrap-details"}, {"check": "#setup-bootstrap-enabled"}, {"check": "#setup-bootstrap-install-sudo"}, {"check": "#setup-bootstrap-allow-writes"}, {"requireVisible": "#setup-bootstrap-write-note"}],
+      "covers": ["#setup-platform", "#setup-ssh-enabled", "#setup-bootstrap-details", "#setup-bootstrap-enabled", "#setup-bootstrap-install-sudo", "#setup-bootstrap-allow-writes"]
     },
     {
       "id": "admin.system-form.proxmox", "page": "admin", "safety": "read", "ci": true, "fixture_only": true,
@@ -465,7 +484,7 @@
       "id": "admin.system-form.ssh-key", "page": "admin", "safety": "read", "ci": true,
       "appliance_load": true, "selects_system": "[data-existing-system-id]",
       "read_requests": [{"method": "GET", "path": "/api/admin/storage-views/live-enclosures", "max": 8}, {"method": "GET", "path": "/api/admin/storage-views/candidates", "query": ["target_system_id"], "max": 8}, {"method": "GET", "path": "/api/admin/tls/saved-status", "query": ["system_id"], "max": 1}],
-      "description": "Unsaved form edit: each SSH key source reveals its own fields. Generating or refreshing keys is never pressed here.",
+      "description": "Each SSH key source reveals its own fields. The fixture selects a platform key by its saved runtime path. Never generate or refresh keys.",
       "matrix": {"mode": ["reuse", "generate", "manual", "none"]},
       "steps": [{"clickIfPresent": "[data-existing-system-id]"}, {"wait": 800}, {"check": "#setup-ssh-enabled"}, {"select": "#setup-ssh-key-mode", "value": "{mode}"}, {"wait": 400}],
       "covers": ["#setup-ssh-key-mode", "#setup-ssh-existing-key", "#setup-refresh-keys-button", "#setup-generate-key-name", "#setup-generate-key-button", "#setup-ssh-key-path", "#setup-ssh-password"]
@@ -500,7 +519,7 @@
     {
       "id": "admin.account", "page": "admin", "safety": "forbidden",
       "reason": "Bootstrap, sudo, SSH key generation and host preparation change accounts or the appliance.",
-      "covers": ["#setup-bootstrap-button", "#setup-generate-key-button", "#setup-esxi-host-prep-upload-button", "#setup-esxi-host-prep-install-button"]
+      "covers": ["#setup-bootstrap-cleanup", "#setup-trust-host-key", "#setup-replace-host-key", "#setup-preflight-button", "#setup-bootstrap-button", "#setup-generate-key-button", "#setup-esxi-host-prep-upload-button", "#setup-esxi-host-prep-install-button"]
     },
     {
       "id": "admin.runtime-actions", "page": "admin", "safety": "forbidden",
@@ -589,6 +608,8 @@
   ],
   "runtime_controls": [],
   "render_gaps": [
+    {"key": "#setup-trust-host-key", "reason": "Only shown after an unknown SSH key refusal. Check setup uses one-time credentials and is forbidden during the crawl."},
+    {"key": "#setup-replace-host-key", "reason": "Only shown after a changed SSH key refusal. Check setup uses one-time credentials and is forbidden during the crawl."},
     {"key": "#export-estimate-retry", "reason": "Shown after the export estimate exhausts its busy retries; the crawl fixture returns an estimate."},
     {"key": "#backup-import-file", "reason": "Hidden file input; its visible pick button #backup-import-pick-button is rendered and audited."},
     {"key": "#mapping-import-file", "reason": "Hidden file input; its visible button #import-mappings-button is rendered and audited."},

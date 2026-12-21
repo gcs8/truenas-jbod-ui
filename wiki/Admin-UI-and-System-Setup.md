@@ -8,7 +8,7 @@ Use it when you want:
 - guided system setup
 - SSH key reuse or generation
 - TLS certificate inspection and trust import
-- runtime restart control
+- service health and, with the Docker socket, restart controls
 - config/history restore bundles or frozen debug bundles
 - one-click demo builder data for enclosure or storage-view testing
 - reusable custom profile authoring through the dedicated builder workspace
@@ -193,6 +193,57 @@ Use the SSH section when you want to:
 - generate a fresh Ed25519 keypair
 - inspect the recommended runtime command list for the target host
 
+For an existing system, check **SSH Key Source**. Admin preselects the key
+marked **Provided by the platform** when the shared config names it with
+`ssh.key_id: reader` or gives its matching path. Enter the separate one-time
+login and run **Check setup**. Compare the service key name and SHA256
+fingerprint with your secret store before choosing **Set up the user**.
+Both actions read the public key in Admin, not the UI's private file.
+
+If you see **No key selected**, choose the system's key under **Use an
+existing key**. Setup stays disabled until you choose a key. If the named key
+is unavailable, check its public mount and refresh. Admin never substitutes
+another key. For Git-managed config, set `ssh.key_id` on that system in Git.
+**Type a path** is an advanced override for other keys.
+
+Only the UI can log in with a platform key. For QuantaStor HA node discovery
+or ESXi host preparation from Admin, choose **Password only (no key)** and
+provide a password. Switch back to the platform key before saving.
+
+#### Kubernetes and secret stores
+
+Set both environment variables on the **Admin container**. For example:
+
+```yaml
+env:
+  - name: KEY_LIBRARY_EXTERNAL_DIR
+    value: /run/reader-public
+  - name: KEY_LIBRARY_EXTERNAL_RUNTIME_DIR
+    value: /run/reader-private
+```
+
+Set `KEY_LIBRARY_EXTERNAL_RUNTIME_DIR` on the UI too, pointing to its own
+private key directory. The UI does not need Admin's public mount.
+Have an init container copy only public keys to regular files in a dedicated
+volume mounted read-only at `/run/reader-public` in Admin. Mount the matching
+private keys as regular files only in the UI at `/run/reader-private`.
+The UI rejects symlinks, including projected Secret links. The second variable
+tells Admin which picker paths correspond to platform names, not where to
+open a key. Saving a new platform selection records `ssh.key_id`.
+For example, `reader.pub` or `reader` in Admin maps to `/run/reader-private/reader`
+in the UI. Keep both directories separate from each other and from the managed
+key mounts. Use one OpenSSH public line per file (16 KiB maximum). If both
+files exist, both must contain the same public key. Admin skips malformed or
+unreadable entries and symlinks, including projected Secret symlinks. Use regular
+files, not a direct symlinked projection. Rotate or remove these keys through
+the platform, then refresh the list and check the fingerprint again.
+
+Compose keeps the `config/ssh` and `/run/ssh` mounts. With both variables
+unset, only managed keys appear. Listing no longer creates `config/ssh`;
+generating a key creates it if needed.
+
+#### Saved commands
+
 Saved SSH commands are hidden when an existing system is loaded. The editor
 shows placeholders rather than returning the command text to the browser. The
 server resolves the saved list only when generating the bootstrap permission
@@ -201,10 +252,10 @@ preview or applying the one-time setup action.
 This is especially useful on CORE and SCALE systems where the main UI can use
 richer SSH detail, LED control, and CORE SAS fabric/topology diagnostics.
 
-For TrueNAS CORE, the permission preview is the same one-line
+For TrueNAS CORE and SCALE, the permission preview is the same one-line
 `midclt call user.update USER_ID '{...}'` payload the bootstrap action applies
-after resolving the service account's middleware user id. For Linux-like
-platforms, the preview remains the generated sudoers content.
+after resolving the service account's middleware user id. For Linux and QuantaStor,
+the preview remains the generated sudoers content.
 
 SCALE/Linux SAS transport enrichment needs no bootstrap or sudo rule. The app
 automatically runs one fixed, bounded `/usr/bin/python3 -I -c` survey of sysfs
@@ -221,6 +272,58 @@ For VMware ESXi, the Admin service now keeps the setup intentionally narrower:
 - the path stays read-only and SSH-only
 - the Linux one-time bootstrap and sudoers preview flow stay disabled because
   ESXi is not using Linux sudo
+
+### Check one-time account setup
+
+On Linux and QuantaStor, **Check setup** summarizes `sudo -l -U` for the
+service account. Admin refuses users with effective `ALL` grants or membership
+in `sudo`, `wheel` or `admin`. Check the listed files and unsafe arguments.
+**Remove other sudo grants for this user** is off by default. It archives only
+dedicated fragments with single-command `ALL=(root) NOPASSWD:` lines and an
+optional `!requiretty` default. Admin reports the backup directory, validates
+with `visudo -c` and restores on failure. Review other files separately.
+
+On TrueNAS, Admin replaces recognized legacy passwordless commands. Check any
+other commands under **Credentials > Users > Edit > Allowed sudo commands with
+no password** on SCALE or **Accounts > Users > Edit > Sudo Commands** on CORE.
+Do not use an administrator or shared account.
+
+On TrueNAS, setup reads the user's SSH public keys with `user.query` and
+merges the selected key through `user.update`, even when sudo setup is off.
+It keeps other keys and existing options, and collapses repeated copies of
+the selected key with the same options. Linux and QuantaStor append only a
+missing key. A different comment does not make a key new.
+
+Use **Check setup** before **Set up the user**. Admin checks the host key and
+asks which login methods the server accepts before offering credentials. If
+the method is available, it logs in to check the platform, account and sudo
+policy without installing anything. Setup repeats the checks on the same SSH
+connection it uses for installation. Correct hard failures and check again.
+You can retry after a connection error. Account setup always requires a
+verified key, even if runtime strict checking is off. Enter each SSH target
+in the bootstrap **Host** field separately, including extra hosts and HA nodes. Confirm
+the SSH port. For an unknown host, compare the presented SHA256 fingerprint
+with a trusted channel before choosing **Trust this host key**. A changed key
+blocks setup. Verify the rotation independently before choosing **Replace the
+saved host key**. The action checks the key again without logging in and
+updates only this endpoint in the app's trust file. Run **Check setup** again.
+Restore any temporary SSH settings after setup.
+
+| Code | What to do |
+| --- | --- |
+| `host_key_rejected` | Verify the fingerprint independently. Use Check setup to trust a new key or confirm a replacement. |
+| `auth_password_disabled_scale` | Use key login, or in Credentials > Users edit the setup user (including root). Turn on **SSH Access**. If **Disable Password** is checked, clear it and set a password. Then select **Allow SSH Login with Password (not recommended)**. In System > Services > SSH enable **Allow Password Authentication**. |
+| `auth_password_disabled_core` | In Services > SSH > Configure enable **Allow Password Authentication** and, for root, **Log in as Root with Password**. |
+| `auth_password_disabled_linux` | On Linux or QuantaStor check `PasswordAuthentication`, `PermitRootLogin` for root and `Match` blocks in `/etc/ssh/sshd_config`. Reload sshd after changes. |
+| `auth_publickey_disabled` | Check `PubkeyAuthentication` or use another setup account. |
+| `auth_failed_credentials` | Verify the username and password or key. For root, also check the platform settings above even if SSH offered password login. |
+| `platform_mismatch` | Verify the target and switch Platform to the detected system. |
+| `scale_midclt_missing`, `core_midclt_missing` | Check Platform and the setup user's PATH for `midclt`. |
+| `scale_account_required` | Create or correct the local service account in Credentials > Users with a home under `/mnt` or `/home`. |
+| `core_account_missing`, `core_home_invalid`, `core_home_outside_mnt` | Provide a Home directory under `/mnt` on a pool for creation or correct the account in Accounts > Users. |
+| `sudo_password_required` | Use root or a setup user with passwordless sudo for `sudo -n true` and `sudo -n /bin/sh -s`. |
+| `sudo_visudo_required`, `sudo_includedir_missing`, `sudo_includedir_unwritable` | On Linux or QuantaStor check `visudo`, the active includedir in `/etc/sudoers` and root write access to that directory. CORE and SCALE use middleware instead. |
+| `preflight_failed` | Check the setup user's shell and permissions. Admin could not confirm the checks. |
 
 ### ESXi host prep / vendor tool upload
 
@@ -269,22 +372,57 @@ material for later runtime use.
 
 ### Runtime control
 
-Use runtime control when you need to:
+Open **Containers** to check Main UI, History and Admin. With a working Docker
+socket, the cards show container state, restart needs, running versions and the
+latest stable release. You can start, stop or restart the main UI and History
+and pause them for maintenance.
 
-- restart the main UI
-- restart the history sidecar
-- coordinate backup or restore work with a cleaner maintenance window
-- confirm whether UI, history, and admin are all running the same app version
+If Docker cannot answer or none of the configured names match, Admin explains
+why controls are unavailable and checks the services directly. If only some
+names match, Docker controls remain available for those containers and missing
+ones show **Unknown**.
 
-The pills on the page can show whether each service is:
+Without the socket, Admin also checks each service directly. **Up** means `/livez`
+answered HTTP 200 with `status: ok`. **Down** means the check returned a server
+error (HTTP 5xx). **Unknown** means Admin could not verify health, for example
+a timeout, a redirect or an invalid reply. It does not mean the container
+stopped. Cards show the reported version and response time when available.
+There are no service controls in this mode.
 
-- normal
-- needs restart
-- down
+On Kubernetes (including k3s), a nonblank `KUBERNETES_SERVICE_HOST` selects
+same-pod checks even with a mounted socket. Set `ADMIN_RUNTIME=kubernetes` to
+force this mode or `ADMIN_RUNTIME=docker` to use a mounted Docker socket instead.
+Restart or update services through your deployment (GitOps or kubectl).
+Set `ADMIN_AUTO_STOP_SECONDS=0` on Kubernetes. Otherwise the timer stops Admin
+and Kubernetes normally starts it again, repeating the cycle.
 
-Each runtime card also shows the live running app version it probed from that
-container plus the latest tagged stable release, so you can spot a stale or
-partially updated sidecar without jumping across three separate pages.
+No Kubernetes API access or service account token is needed. Admin displays
+`POD_NAME`, `POD_NAMESPACE` and
+`NODE_NAME` only if supplied, for example via the downward API fields
+`metadata.name`, `metadata.namespace` and `spec.nodeName`. It cannot see
+container restart counts.
+
+Override these URLs in Admin's environment if the services run elsewhere.
+Compose uses its internal service names, not the host's published ports.
+On Kubernetes, missing, blank or unchanged Compose defaults copied from an
+older `.env.example` select loopback. Admin checks port `8002`, not the host
+port published by `ADMIN_PORT`. If Admin listens on a different port, set
+`ADMIN_CONTAINER_ADMIN_LIVEZ_URL`. For separate pods, use the fully qualified
+Service name, for example `http://enclosure-ui.storage.svc.example.test:8000/livez`.
+Replace `storage` and `example.test` with your namespace and cluster domain.
+
+| Variable | Kubernetes | Compose without a socket |
+| --- | --- | --- |
+| `ADMIN_CONTAINER_UI_LIVEZ_URL` | `http://127.0.0.1:8000/livez` | `http://enclosure-ui:8000/livez` |
+| `ADMIN_CONTAINER_HISTORY_LIVEZ_URL` | `http://127.0.0.1:8001/livez` | `http://enclosure-history:8001/livez` |
+| `ADMIN_CONTAINER_ADMIN_LIVEZ_URL` | `http://127.0.0.1:8002/livez` | `http://127.0.0.1:8002/livez` |
+
+Use direct HTTP or HTTPS URLs without credentials. Only the read-only health
+checks described here use these limits, not the version lookup when Docker
+controls work. Health checks send a GET, never follow redirects and accept
+at most 16 KiB. They run together on refresh.
+`ADMIN_CONTAINER_VERSION_PROBE_TIMEOUT_SECONDS` defaults to 1.5
+seconds, limited to 0.1 through 5 seconds for these checks.
 
 ### Runtime behavior
 

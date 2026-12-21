@@ -1392,6 +1392,9 @@ class ConnectionAdmissionTests(unittest.IsolatedAsyncioTestCase):
             auth_calls = 0
             command_calls = 0
 
+            def get_host_keys(self):
+                return paramiko.HostKeys()
+
             def load_host_keys(self, path):
                 case.assertEqual(path, synthetic_path)
                 case.assertIn(self, tokens[0]._clients)

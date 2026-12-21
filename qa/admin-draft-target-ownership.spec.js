@@ -54,7 +54,7 @@ async function openFixture(page, { platformBindings = false, beforeCandidate = n
       return route.abort();
     }
     if (url.pathname === "/") return route.fulfill({ contentType: "text/html", body: fixtureHtml });
-    if (["admin.js", "admin_backup_model.js", "admin_backups.js", "admin_profile_model.js", "admin.css"].some((name) => url.pathname === `/static/${name}`)) {
+    if (["admin.js", "admin_backup_model.js", "admin_backups.js", "admin_profile_model.js", "admin.css", "logo.svg"].some((name) => url.pathname === `/static/${name}`)) {
       // Optional exact predecessor bytes allow semantic RED replay without editing the candidate.
       const source = url.pathname === "/static/admin.js" && process.env.ADMIN_DRAFT_SCRIPT
         ? path.resolve(process.env.ADMIN_DRAFT_SCRIPT) : path.join(root, "admin_service", url.pathname);
@@ -151,6 +151,56 @@ function candidate(target, device = "sda") {
 async function candidateResponse(request, device = "sda") {
   await request.respond({ system_id: request.system, target_system_id: request.target, candidates: [candidate(request.target, device)] });
 }
+
+test("the real config writer preserves an implicit SSH path until Password only is selected", async ({ page }, testInfo) => {
+  const config = testInfo.outputPath("system.yaml");
+  const configStep = (body) => JSON.parse(execFileSync(process.env.PYTHON || "python", ["-c", `
+import json, os, sys, yaml
+from pathlib import Path
+from admin_service.route_support import serialize_systems
+from app.config import load_settings
+from app.models.domain import SystemSetupRequest
+from app.services.system_setup import SystemSetupService
+config = Path(sys.argv[1])
+os.environ.clear()
+os.environ["APP_CONFIG_PATH"] = str(config)
+body = json.load(sys.stdin)
+if body is None:
+    config.write_text(yaml.safe_dump({"systems": [{"id": "box", "truenas": {"platform": "linux", "host": "box.example.test"},
+        "ssh": {"enabled": True, "host": "box.example.test", "user": "reader"}}]}))
+else:
+    SystemSetupService(str(config)).save_system(SystemSetupRequest.model_validate(body))
+print(json.dumps(serialize_systems(load_settings(create_directories=False))[0]))
+`, config], { cwd: root, input: JSON.stringify(body), encoding: "utf8" }));
+  const state = { systems: [configStep(null)], default_system_id: "box", ssh_keys: [] };
+  const reads = require("./ui-crawl/transport").fixtureHandler({ pages: { "admin:/": renderFixture(state) }, api: {
+    "admin:/api/admin/state": state, "admin:/api/admin/ssh-keys": { keys: [] },
+    "admin:/api/admin/history/orphaned": { orphaned_systems: [] }, "admin:/api/admin/backups": { artifacts: [] },
+    "admin:/api/admin/storage-views/live-enclosures": { enclosures: [] }, "admin:/api/admin/storage-views/candidates": { candidates: [] },
+  } });
+  await page.route("**/*", route => {
+    const url = new URL(route.request().url());
+    if (url.origin !== "https://admin.example.test") return route.abort();
+    return reads(route, { method: route.request().method(), url, service: "admin" });
+  });
+  await page.goto("https://admin.example.test/");
+  await page.locator('[data-existing-system-id="box"]').click();
+  await expect(page.locator("#setup-ssh-key-help")).toContainText("No key selected");
+  await expect(page.locator("#setup-ssh-key-path")).toHaveValue("");
+  await page.locator("#setup-system-label").fill("Renamed");
+  for (const passwordOnly of [false, true]) {
+    if (passwordOnly) {
+      await page.locator("#setup-ssh-key-mode").selectOption("none");
+      await page.locator("#setup-ssh-password").fill("synthetic-login");
+    }
+    const posted = page.waitForRequest(r => r.method() === "POST" && r.url().endsWith("/api/admin/system-setup"));
+    await page.locator("#setup-create-button").click();
+    const body = (await posted).postDataJSON();
+    expect(body.ssh_key_path).toBe(passwordOnly ? "" : undefined);
+    expect(configStep(body)).toMatchObject({ label: "Renamed", ssh_key_path: passwordOnly ? "" : "/run/ssh/id_truenas",
+      ssh_key_path_explicit: passwordOnly });
+  }
+});
 
 test("save acknowledgement retains later typing and its discard guard", async ({ page }) => {
   const pending = await openFixture(page);
@@ -1157,6 +1207,48 @@ test("loaded selection and explicit discard establish clean generations, but new
   await expectDiscard(page); clean(p);
 });
 
+test("preflight blocks setup for the checked host until a successful recheck", async ({ page }) => {
+  const pending = await openFixture(page);
+  await page.locator("#setup-ssh-enabled").check();
+  await page.locator("#setup-ssh-key-mode").selectOption("manual");
+  await page.locator("#setup-ssh-key-path").fill("/synthetic/key");
+  await page.locator("#setup-ssh-user").fill("reader");
+  await page.locator("#setup-bootstrap-enabled").check();
+  await page.locator("#setup-bootstrap-key-path").fill("/synthetic/setup-key");
+  const check = page.locator("#setup-preflight-button");
+  const setup = page.locator("#setup-bootstrap-button");
+  const result = page.locator("#setup-preflight-result");
+  const codes = ["auth_password_disabled_scale", "auth_password_disabled_core", "auth_password_disabled_linux",
+    "auth_publickey_disabled", "auth_failed_credentials", "platform_mismatch", "core_account_missing",
+    "scale_account_required", "sudo_password_required", "sudo_includedir_missing", "preflight_failed"];
+  await page.route("**/api/admin/system-setup/preflight", (route) => {
+    const {host} = route.request().postDataJSON();
+    const code = codes.shift();
+    const guidance = code ? `Remedy for ${code}` : "Account will be created";
+    return route.fulfill({json: {ok: !code, results: [{host, status: code ? "fail" : "warn", code, guidance}]}});
+  });
+  for (const code of [...codes]) {
+    await check.click();
+    await expect(result).toContainText(`Remedy for ${code}`);
+    await expect(result).toContainText("node-a.example.test");
+    await expect(setup).toBeDisabled();
+  }
+  await check.click();
+  await expect(result).toContainText("Account will be created");
+  await expect(setup).toBeEnabled();
+  const strict = page.locator("#setup-ssh-strict-host-key");
+  for (const [code, enforce] of [["host_key_rejected", true], ["host_key_rejected", false], ["timeout", true]]) {
+    await strict.setChecked(enforce);
+    codes.push(code);
+    await check.click();
+    await expect(result).toContainText(`Remedy for ${code}`);
+    if (code === "host_key_rejected") await expect(setup).toBeDisabled();
+    else await expect(setup).toBeEnabled();
+  }
+  expect(pending.edits).toEqual([]);
+  expect(pending.errors).toEqual([]);
+});
+
 for (const operation of ["trust", "import", "HA discovery", "key refresh", "key generation", "bootstrap", "custom profile", "profile removal refresh"]) {
   test(`${operation} programmatic values after dispatch remain dirty`, async ({page}) => {
     const p = await openFixture(page);
@@ -1169,7 +1261,7 @@ for (const operation of ["trust", "import", "HA discovery", "key refresh", "key 
         await page.locator("#setup-ssh-key-mode").selectOption("reuse");
         await page.locator("#setup-refresh-keys-button").click();
         await expect(page.locator("#admin-status-banner")).toContainText("SSH key list refreshed");
-        await page.locator("#setup-ssh-key-mode").selectOption("reuse");
+        await page.locator("#setup-ssh-existing-key").selectOption("synthetic-old");
       }
       if (operation === "key generation") await page.locator("#setup-ssh-key-mode").selectOption("generate");
       if (operation === "bootstrap") {
@@ -1186,7 +1278,8 @@ for (const operation of ["trust", "import", "HA discovery", "key refresh", "key 
     if (operation === "key refresh") {
       p.state.ssh_keys = [{ name: "synthetic-new", runtime_private_path: "/synthetic/new-key" }];
       await page.locator("#setup-refresh-keys-button").click();
-      field = page.locator("#setup-ssh-key-path"); expected = "/synthetic/new-key";
+      // The selected key disappeared. Do not silently install its replacement.
+      field = page.locator("#setup-ssh-key-path"); expected = "";
     } else if (operation === "profile removal refresh") {
       p.state.profiles = [];
       await page.locator("#refresh-state-button").click();
@@ -1274,6 +1367,7 @@ for (const operation of ["TLS trust", "HA discovery", "key refresh", "custom pro
       await page.locator("#setup-ssh-enabled").check();
       await page.locator("#setup-ssh-key-mode").selectOption("reuse");
       await page.locator("#setup-refresh-keys-button").click();
+      await page.locator("#setup-ssh-existing-key").selectOption("synthetic-key");
       await expect(page.locator("#setup-ssh-key-path")).toHaveValue("/synthetic/key");
     } else if (operation === "custom profile") {
       await page.locator("#setup-profile").selectOption("synthetic-profile");

@@ -1184,7 +1184,7 @@ class SystemSetupRequest(BaseModel):
     ha_nodes: list[HANodeRequest] = Field(default_factory=list)
     ssh_port: int = 22
     ssh_user: str | None = None
-    ssh_key_path: str | None = "/run/ssh/id_truenas"
+    ssh_key_path: str | None = None
     ssh_password: str | None = None
     ssh_sudo_password: str | None = None
     ssh_strict_host_key_checking: bool = True
@@ -1465,6 +1465,21 @@ class QuantastorNodeDiscoveryRequest(BaseModel):
         return self
 
 
+class SSHHostKeyTrustRequest(BaseModel, extra="forbid"):
+    target_host: str = Field(alias="host", min_length=1, max_length=255)
+    port: int = Field(strict=True, ge=1, le=65535)
+    system_id: str | None = Field(default=None, max_length=128)
+    action: Literal["trust", "replace"]
+    fingerprint: str = Field(pattern=r"^SHA256:[a-zA-Z0-9+/]{43}$")
+    previous_fingerprint: str | None = Field(default=None, pattern=r"^SHA256:[a-zA-Z0-9+/]{43}$")
+
+    @model_validator(mode="after")
+    def confirm_previous(self) -> "SSHHostKeyTrustRequest":
+        if (self.action == "replace") != bool(self.previous_fingerprint):
+            raise ValueError("Only a replacement requires the previous fingerprint.")
+        return self
+
+
 class SSHKeyGenerateRequest(BaseModel):
     name: str
 
@@ -1493,12 +1508,14 @@ class SystemSetupBootstrapRequest(BaseModel):
     timeout_seconds: int = 15
     service_user: str = "jbodmap"
     service_shell: str = "/bin/sh"
+    service_key_source: Literal["external", "managed"] | None = None
     service_key_name: str | None = None
     service_key_path: str | None = None
     service_public_key: str | None = None
     # TrueNAS CORE only: home for a service account bootstrap has to create.
     # The bootstrap service validates it before connecting (#947).
     service_home: str | None = None
+    remove_other_sudo_grants: bool = Field(default=False, strict=True)
     install_sudo_rules: bool = True
     # Off by default: identify LEDs and disk inventory actuation are separate
     # from the read commands installed by the normal bootstrap.

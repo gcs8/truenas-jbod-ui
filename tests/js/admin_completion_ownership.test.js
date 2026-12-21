@@ -22,12 +22,12 @@ function deferred() {
 }
 const helpers = ["captureAdminEditorOperation", "retireAdminEditorControls", "recordAdminEditorOutcome", "recordSetupDraftChange",
   "validBootstrapResult", "validSystemDeleteResult", "validGeneratedKeyResult", "validHaNodesResult",
-  "validProfileDeleteResult", "fetchBootstrapResult", "isNonEmptyString", "requireMutationResult",
+  "validProfileDeleteResult", "fetchBootstrapResult", "showPreflight", "isNonEmptyString", "requireMutationResult",
   "describeMutationFailure", "adminRequestError", "validProfileSaveResult", "renderProfileSetupDependencies",
   "reconcileStorageViewProfilePins"];
 const methods = ["saveCustomProfile", "bootstrapServiceAccount", "generateSshKey", "discoverQuantastorHaNodes", "deleteSelectedSystem", "deleteCustomProfile"];
 const transportHelpers = ["fetchJson", "fetchOrReportStopped", "sessionRemainingMs", "fetchWithTimeout", "requestTimeoutError", "readJsonResponse", "describeApiError", "validatedRequestId", "describeRequestFailure", "isMutatingRequest", "browserIsOffline", "classifyTransportFailure", "describeTransportFailure", "classifyResponseFailure", "describeResponseFailure"];
-function fixture(method, { realTransport = false } = {}) {
+function fixture(method, { realTransport = false, status = 200 } = {}) {
   const requests = [], banners = [], renders = [], refreshes = [];
   let resets = 0, builderLoads = 0;
   const field = (value = "") => ({ value, textContent: "", disabled: false, checked: false });
@@ -59,10 +59,11 @@ function fixture(method, { realTransport = false } = {}) {
     setBanner: (message, tone) => banners.push({ message, tone }),
     fetchJson: (url, options) => { const d = deferred(); requests.push({ ...d, url, options }); return d.promise; },
     fetch: async (url, options) => { const d = deferred(); requests.push({ ...d, url, options }); const body = await d.promise;
-      return { ok: true, status: 200, headers: { get: () => null }, json: async () => body }; },
+      return { ok: status === 200, status, headers: { get: () => null }, json: async () => body }; },
     refreshState: (options) => { const d = deferred(); refreshes.push({ ...d, options }); return d.promise; },
     collectSetupPayload: () => ({ system_id: elements.setupSystemId.value, truenas_host: elements.setupTruenasHost.value,
-      platform: elements.setupPlatform.value, ssh_host: elements.setupSshHost.value, ssh_user: elements.setupSshUser.value }),
+      platform: elements.setupPlatform.value, api_password: "SYNTHETIC-A",
+      ssh_host: elements.setupSshHost.value, ssh_user: elements.setupSshUser.value }),
     collectBootstrapPayload: () => ({ host: elements.setupBootstrapHost.value, platform: "quantastor", service_user: elements.setupSshUser.value, install_sudo_rules: true }),
     bootstrapEnabledForSession: () => Boolean(elements.setupBootstrapEnabled.checked),
     setupDraftSnapshot: () => JSON.stringify([elements.setupProfile.value, elements.setupSshUser.value, state.haNodes, state.storageViews]),
@@ -240,6 +241,42 @@ for (const method of ["bootstrapServiceAccount", "deleteSelectedSystem", "genera
       assert.equal(p.requests[0].options.acceptPartialResult, undefined, "client-only policy is not sent to fetch");
     });
   }
+}
+test("bootstrap accepts a requested write downgrade only with explicit no-slot evidence", async () => {
+  const p = fixture("bootstrapServiceAccount", { realTransport: true });
+  const submitted = { ...p.context.collectBootstrapPayload(), allow_write_commands: true };
+  const result = valid("bootstrapServiceAccount");
+  assert.equal(p.context.validBootstrapResult(result, submitted), false);
+  result.write_unavailable_reason = "no_ses_slots";
+  assert.equal(p.context.validBootstrapResult(result, submitted), true);
+  result.write_rules_installed = true;
+  assert.equal(p.context.validBootstrapResult(result, submitted), false);
+});
+for (const scenario of ["success", "restricted", "partial", "refused"]) {
+  test(`bootstrap shows ${scenario} guidance once, including after an SSH draft change`, async () => {
+    const refused = scenario === "refused";
+    const p = fixture("bootstrapServiceAccount", { realTransport: true, status: refused ? 400 : 200 });
+    const { elements } = p;
+    elements.setupSshEnabled.checked = false;
+    p.context.setupDraftSnapshot = () => elements.setupSshEnabled.checked;
+    p.context.document = { createElement: () => ({ textContent: "" }) };
+    elements.setupPreflightResult = { hidden: true, textContent: "", append(line) { this.textContent += `\n${line.textContent}`; } };
+    elements.setupBootstrapResult = { textContent: "" };
+    const body = valid("bootstrapServiceAccount");
+    body.ok = body.sudo_rules_installed = !refused && scenario !== "partial";
+    body.key_restricted = scenario === "restricted";
+    body.detail = body.ok ? (body.key_restricted ? "Restricted by key options" : "Removed: /etc/sudoers.d/led")
+      : refused ? "Unsafe account\nEffective sudo commands: ALL" : "Unverified installation";
+    body.results = [{ host: body.host, guidance: body.detail, status: body.ok ? "warn" : "fail", code: refused ? "linux_admin" : "" }];
+    const run = p.api.bootstrapServiceAccount();
+    await settle(p, body); await run;
+    assert.equal(elements.setupSshEnabled.checked, body.ok);
+    assert.equal(elements.setupPreflightResult.hidden, false);
+    assert.equal(elements.setupBootstrapButton.disabled, refused);
+    const visible = [elements.setupPreflightResult.textContent, elements.setupBootstrapResult.textContent,
+      elements.setupResult.textContent, p.banners.at(-1).message].join("\n");
+    for (const line of body.detail.split("\n")) assert.equal(visible.split(line).length - 1, 1);
+  });
 }
 test("bootstrap real HTTP 200 preserves partial account setup with unverified sudo policy", async () => {
   const p = fixture("bootstrapServiceAccount", { realTransport: true }), body = valid("bootstrapServiceAccount");

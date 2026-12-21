@@ -625,6 +625,9 @@ jobs:
           for package in libc6 libc-bin; do
             check_version "$package" '2.41-12+deb13u6'
           done
+          for package in login.defs passwd; do
+            check_version "$package" '1:4.17.5-0+deb13u1'
+          done
           SH
           docker exec -i "$container_id" python - <<'PY'
           import errno
@@ -1117,6 +1120,14 @@ jobs:
             exit 1
           fi
 
+      - name: Exercise Admin with disposable SSH appliances
+        timeout-minutes: 7
+        env:
+          ROBOT_TARGET: fake
+          ROBOT_RUNNER: ${{ runner.environment }}
+          PYTHON: python
+        run: npx playwright test qa/admin-robot.spec.js --workers=1 --retries=0 --reporter=list
+
   # The fixture-only browser specs run as four parallel legs (#1191). Each leg
   # runs an explicit spec list with one Playwright worker; the lists are
   # balanced from measured per-spec times on ubuntu-latest (about 9.5 minutes
@@ -1150,6 +1161,7 @@ jobs:
             smoke: false
             specs: >-
               qa/ui-coverage.spec.js
+              qa/admin-robot.spec.js
               qa/ui-scope-safety.spec.js
               qa/connections-clear-selection.spec.js
               qa/chassis-row-overflow.spec.js
@@ -1280,6 +1292,8 @@ jobs:
           PLAYWRIGHT_BROWSER_CHANNEL: chrome
           PYTHON: python
           LEG_SPECS: ${{ matrix.specs }}
+          ROBOT_TARGET: fixture
+          ROBOT_CAPTURES: ${{ runner.temp }}/robot-captures
           SETUP_BUILDER_CAPTURES: ${{ runner.temp }}/setup-captures
         run: |
           set -euo pipefail
@@ -1294,6 +1308,15 @@ jobs:
             printf '%s\n' "$status"
             exit 1
           fi
+
+      - name: Save synthetic Admin robot screenshots
+        if: matrix.leg == '2' && success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: admin-robot-screenshots
+          path: ${{ runner.temp }}/robot-captures/*.png
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Save synthetic setup page screenshots
         if: matrix.leg == '3' && success()

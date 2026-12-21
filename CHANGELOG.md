@@ -31,6 +31,269 @@ Format (see CONTRIBUTING.md, "Changelog And Release Notes"):
   Highlights and Upgrade notes prepended via scripts/render_release_notes.py.
 -->
 
+## v0.24.7 - 2026-12-21
+
+### Highlights
+
+- Admin refuses to start with `ADMIN_CLEAN_BACKUP_TARGETS_JSON=[]` instead of risking a stop of Admin itself. Refs #1900.
+- Admin preselects the system's platform SSH key and shows its SHA256 fingerprint in **Check setup**. Refs #1906.
+- **Known Hosts** backups include custom SSH pin files under the config and data directories. Refs #1897.
+- History explains why segmented cleanup is waiting for a FULL backup and reports overdue cleanup in `/healthz`. Refs #1901.
+- Admin shows the scheduler's last reported backup policy separately from the settings you can edit. Refs #1895.
+
+### Upgrade notes
+
+- Record the current image digest and verify an encrypted FULL backup before updating. Keep the old configuration and a separate copy of custom SSH pins that the old backup may omit.
+- `ADMIN_CLEAN_BACKUP_TARGETS_JSON` no longer accepts `[]`, which could stop
+  Admin itself during backup or restore. Unset it for the default UI and history
+  services, or specify a nonempty list of services to stop (#1900).
+- **Platform SSH keys:** Set `KEY_LIBRARY_EXTERNAL_RUNTIME_DIR` on both Admin and the UI. Mount private keys only in the UI and public keys only in Admin (`KEY_LIBRARY_EXTERNAL_DIR`). Use regular files, not symlinks. Set `ssh.key_id` to the key name. It overrides `key_path` and `SSH_KEY_PATH` without fallback to another key. A legacy `/run/ssh/NAME` maps only if the platform provides that name and no managed entry conflicts. Check the selected fingerprint before setup. Refs #1906.
+- **Known Hosts:** Review manifest warnings for skipped files. Before restoring custom pins, configure the corresponding `ssh.known_hosts_path` locally under the same root and relative path. Import refuses a missing or mismatched destination before applying files, even if the archive includes configuration. Check that the UI can read `data/known_hosts` and write it when using automatic pinning. Refs #1897, #1902.
+- **Segmented History:** Share `SCHEDULED_BACKUP_STATUS_FILE` between the scheduler and History. Schedule FULL backups including `history_db`. After two retention intervals from the first skipped cleanup, History can report `degraded` (HTTP 200). The deadline never permits pruning without a recent, unused FULL backup. Refs #1901.
+- **Admin credentials:** “Not visible to Admin” does not mean the main UI lacks credentials. Enter the QuantaStor API password for HA discovery if Admin has none saved. Refs #1894.
+- **Backup settings:** Saving changes Admin's `config.yaml`, not scheduler environment overrides. After restarting the scheduler, choose **Reload list** and check the FULL schedule, active targets and passphrase file setting. Refs #1895.
+
+### Security
+
+- Requested Debian's `login.defs` and `passwd` updates during the image build and set the container smoke test minimum to `1:4.17.5-0+deb13u1` for both packages. Refs #1883, #1884 (#1919).
+
+### Fixed
+
+- Kept the admin backup routes from answering 500 on Python 3.14.11 when the
+  backup scheduler sends a `Content-Length` of more than 4300 digits: downloads
+  now answer 502, and the other routes answer as they do for any unusable
+  scheduler answer (#1891).
+- Returned 404 instead of a server error when a saved view or slot no longer
+  exists in slot history (#1893).
+- Clarified which saved credentials Admin can see when the platform supplies
+  credentials separately to the main UI. QuantaStor node discovery now asks
+  for the API password before sending a request if Admin has none saved (#1894).
+- Separated the scheduler's last reported full backup schedule, active targets
+  and passphrase configuration from Admin's editable backup settings. The
+  editor now explains which environment controls its fields and how to check
+  the scheduler after a restart (#1895).
+- Included configured SSH pin files under the data and config folders when
+  selecting Known Hosts for backup or debug export. Restore now checks that each
+  custom path is configured locally. The manifest lists skipped external paths (#1897).
+- Updated the password-only bootstrap error to point to the current SSH Key
+  Source options, `Use an existing key` and `Type a path` (#1900).
+- Reported when segmented history cleanup was waiting for a recent FULL
+  backup and marked History health as degraded after two retention intervals.
+  Cleanup still requires a backup (#1901).
+- UI health now reports degraded when automatic SSH pinning cannot write an
+  existing `data/known_hosts` file, even if the folder is writable. It reports
+  down for an unreadable file, a directory or another non-file at the pin path (#1902).
+- Improved contrast only on the serial number and pool line of NVMe heat-map tiles (#1903).
+- Wrapped long Storage Fabric diagnostic events within their cards (#1904).
+- Admin selected the system's platform SSH key by `ssh.key_id` instead of
+  offering a missing default path. Check setup verified the service key and
+  showed its SHA256 fingerprint before installation. It also identified other
+  sudo grants the operator could remove (#1906).
+
+### Internal
+
+- Moved test removal to Ubuntu 26.04, checked that it uses the configured
+  Python interpreter and kept the two Admin test images on their distinct
+  Ubuntu releases (#1898).
+- Allowed the small variation in Python line events seen across CPython builds
+  when metering StorCLI virtual drives. Kept exact checks on regex work and
+  parser results (#1899).
+
+## v0.24.6 - 2026-12-15
+
+### Highlights
+
+- QuantaStor checks the multipath identity before reading SMART from a physical disk, and a placeholder WWN no longer hides counters when a usable SCSI ID is available. Refs #1860.
+- Admin's **Check setup** suggests which files may grant unsafe sudo commands, and opt-in cleanup now handles options such as `--set=ident`. Refs #1860.
+- On Kubernetes and installations without a working Docker socket, **Containers** checks services directly and shows **Unknown** when it cannot verify health. Refs #1858.
+- Admin lists platform SSH keys without access to their private keys, and the main UI no longer reports degraded health for a readable, read-only `known_hosts` file when every enabled SSH system using it checks host keys strictly. Refs #1859, #1873.
+
+### Upgrade notes
+
+- Record your current image digest and take a verified encrypted FULL backup before updating. Keep your Compose files, overlays and writer fence.
+- **QuantaStor:** After upgrading to v0.24.6, rerun **Set up the user** on each node. Confirm that each node shows SMART counters for encrypted bays. We verified the encrypted multipath SMART path with synthetic sysfs fixtures and list-only sudo tests. We have not yet tested it on QuantaStor hardware. The image upgrade does not replace existing sudo rules. If you restrict SSH commands, allow the read-only sysfs lookup without sudo. See `SmartMapLookup` in `app/services/quantastor_smart.py` for the command. Only the trailing mapper paths change from disk to disk. Refs #1860.
+- **Linux and QuantaStor:** With sudo older than 1.9.10 or an unrecognized version, setup installs exact per-device rules. **Check setup** shows the mode. Exact mode grants SMART access only for installed `smartctl` binaries. The 4,096-rule limit still applies. Rerun setup on each affected node after adding or replacing disks, changing physical paths or `smartctl` locations, or upgrading sudo. Mapper renumbering alone needs no new grants. Regex grants for sudo 1.9.10 and newer are unchanged. Refs #1860.
+- QuantaStor bays with conflicting WWN and SCSI IDs now show the SCSI ID as
+  the LUN. Bays that previously showed a placeholder WWN as the Persistent ID
+  change that ID and log one identity change on upgrade. On every platform,
+  a placeholder slot LUN no longer blocks an otherwise valid SMART reading (#1860).
+- **SATA/ATA disks on every platform:** If `smartctl` JSON omits `logical_unit_id`, the app now derives a LUN from a valid NAA-5 `wwn` object and compares it with the bay's expected LUN. It rejects mismatched SMART readings and marks the ID unread for malformed or non-NAA-5 `wwn` objects. If SMART data disappears after upgrading, compare the disk's WWN with the bay's LUN and report any mismatch. Refs #1860.
+- **Docker:** Maintenance that pauses services now refuses to run unless at least one of `ADMIN_CONTAINER_UI_NAME`, `ADMIN_CONTAINER_HISTORY_NAME` or `ADMIN_CONTAINER_ADMIN_NAME` matches a container in Docker's inventory. Stopped containers count as matches. Only running targets are paused. A UI or History name that doesn't match is treated as not running, so that service keeps running during maintenance. Check these names if you renamed containers. Refs #1858.
+- **Kubernetes:** A mounted Docker socket no longer enables controls unless you set `ADMIN_RUNTIME=docker`. Set `ADMIN_AUTO_STOP_SECONDS=0` to avoid restart loops. Admin checks services in the same pod by default. For separate pods, override the `ADMIN_CONTAINER_*_LIVEZ_URL` settings. Refs #1858.
+- For platform SSH keys, set `KEY_LIBRARY_EXTERNAL_DIR` (public keys in Admin) and `KEY_LIBRARY_EXTERNAL_RUNTIME_DIR` (private keys only in the UI) on Admin and restart it. Keep the directories separate from each other and from managed keys. Use regular public key files. Admin skips symlinks, including those in projected Kubernetes Secret volumes. Leave both settings unset for managed keys only. Refs #1859.
+- With the platform key picker enabled, Admin refuses typed platform paths for account setup. Choose **Use an existing key** instead. For SSH from Admin itself, including QuantaStor HA node discovery and ESXi host preparation, use **Password only (no key)**. Switch back to the platform key before saving. Refs #1859.
+- The UI no longer reports `degraded` for a readable, read-only `known_hosts` file when every enabled SSH system sharing it uses strict checking. Create the file and verify the pins before mounting it read-only. Automatic pinning needs UI write access. **Trust this host key** needs Admin write access to the folder. Refs #1873.
+- If the configured `known_hosts` path points to a directory, a dangling symlink or another non-regular file, UI `/healthz` now reports `down` (HTTP 503) with or without strict checking. Check the bind mount and point `ssh.known_hosts_path` or `SSH_KNOWN_HOSTS_PATH` at a regular file. Refs #1873.
+
+### Added
+
+- Admin added read-only platform SSH keys to **Use an existing key**. With
+  `KEY_LIBRARY_EXTERNAL_DIR` and `KEY_LIBRARY_EXTERNAL_RUNTIME_DIR` set, you
+  can check the fingerprint and set up a host from a public key without typing
+  a path or mounting the private key in Admin (#1859).
+
+### Changed
+
+- Admin now labels an inherited SSH key path as the default and preserves it
+  when you edit other system settings. Refreshing the picker keeps the path
+  and shows a warning if a platform key disappears (#1859).
+
+### Fixed
+
+- Admin now checks service health on Kubernetes and when the Docker socket is
+  unavailable. The Containers panel shows Unknown instead of reporting an outage
+  when it cannot verify a service, and hides controls it cannot use. On Kubernetes,
+  a mounted Docker socket no longer enables controls unless you set
+  `ADMIN_RUNTIME=docker`. On Docker, maintenance that pauses services now
+  refuses to run if none of the configured container names match (#1858).
+- Changed QuantaStor SMART reads to verify the multipath disk identity and
+  read a physical disk instead of an encrypted device or mapper alias. Exact
+  sudo rules now cover only installed `smartctl` binaries. Rerun
+  **Set up the user** on each node after upgrading sudo or changing physical
+  paths. Setup also recognized options such as `--set=ident` during sudo
+  cleanup, explained why it kept other files, and showed results once with
+  possible source files for unsafe commands (#1860).
+- Kept QuantaStor SMART counters visible when a disk reported a placeholder WWN
+  but had a usable SCSI ID, including when SSH was disabled. Bays that showed a
+  placeholder WWN now show the SCSI ID or no LUN if neither ID is usable. When
+  both IDs identify the same disk, the displayed WWN and saved history stay
+  unchanged (#1860).
+- Stopped the UI from warning or reporting degraded health for a readable,
+  read-only `known_hosts` file when every enabled SSH system using it checks
+  host keys strictly. The automatic pinning warning now points to **Trust this
+  host key** in Admin. The UI reports `down` if the configured path points to
+  a directory instead of a file (#1873).
+
+### Docs
+
+- Prepared the v0.24.6 version metadata, release notes, and collected changelog (#1877).
+
+## v0.24.5 - 2026-12-15
+
+### Highlights
+
+- Admin's **Check setup** shows the fingerprint of an unknown or changed SSH host key and saves it only after you choose **Trust this host key** or **Replace the saved host key**, so account setup no longer pins a new key on first use. Refs #1845.
+- On Linux and QuantaStor, **Check setup** lists the service account's other sudo grants and flags unsafe arguments, setup can archive dedicated leftover files on request, and accounts with administrative privileges are refused. Refs #1831.
+- TrueNAS CORE and SCALE setup merges the service key through the middleware, so repeated setups no longer add duplicate keys. Refs #1834.
+- The main UI limits new SSH connection attempts per host and backs off after connection failures, which reduces bursts when opening SMART details. Refs #1835.
+- History stays ready during FULL backups, and QuantaStor HA systems again place linked multipath disks on both nodes and target each node's own SES enclosure for bay lights. Refs #1830, #1832, #1833.
+
+### Upgrade notes
+
+- Record your current image digest and take a verified encrypted FULL backup before upgrading. Existing Compose files, overlays, and writer fences stay compatible (see the History note below if you change `HISTORY_READINESS_BUSY_GRACE_SECONDS`).
+- If a reverse proxy, identity provider or network policy in front of Admin allows only listed routes, also allow `POST /api/admin/ssh-keys/trust-host`. **Trust this host key** and **Replace the saved host key** use it. Refs #1845.
+- Account setup no longer trusts a new SSH host key automatically, even when runtime strict host key checking is off. Before setting up a host whose key is not yet in the app's `known_hosts` file, run **Check setup** and compare the fingerprint it shows with one read through a trusted channel (for example `ssh-keygen -lf` on the host key file at the host console). Then choose **Trust this host key** and run **Check setup** again. A changed key blocks setup until you verify it and choose **Replace the saved host key**; do not replace an unexplained change. Check each extra host and HA node separately. Saved keys keep working. Refs #1845.
+- **Remove other sudo grants for this user** is new, off by default, and available only on Linux and QuantaStor when sudo rules are installed. It moves only dedicated files whose lines grant this user single commands as `ALL=(root) NOPASSWD:` (plus an optional `!requiretty` default) into a new directory under `/var/lib/truenas-jbod-ui/sudo-removed/` on the host, readable by root only, and restores them if `visudo -c` fails. Mixed files, deny rules, linked files and `/etc/sudoers` stay in place for manual review. Remove the backup directory once you no longer need it. Refs #1831.
+- On Linux and QuantaStor, **Check setup** and setup now refuse a service account that is UID 0, belongs to the `sudo`, `wheel` or `admin` group, or has an effective `ALL` grant, even when sudo rules are not selected (`linux_admin`). On TrueNAS CORE, **Check setup** and setup refuse an existing account that is built in or not local, belongs to `wheel`, has a primary group with sudo enabled, or has password-required or unrestricted sudo (`core_account_unsafe`). On CORE and SCALE, setup replaces recognized older passwordless commands when installing sudo rules; **Check setup** and setup refuse an account with any other passwordless commands (including older ones when sudo rules are not installed), naming them so you can clear them in the user editor (`scale_foreign_sudo`). Use a dedicated service account. Refs #1831.
+- The main UI now allows four new SSH connection attempts per host in any rolling 120 seconds (`app.ssh_connect_limit_per_120s` or `APP_SSH_CONNECT_LIMIT_PER_120S`, 3 to 120). Failed attempts count. Optional SMART and SES reads leave one attempt each for scheduled inventory and locate lights and pause after connection failures. A locate press that would exceed the limit is refused before dispatch, logs the next retry time under `reason=connection_budget`, and is never replayed. On Linux the UI also sets TCP SYN retries for SSH to two (`app.ssh_syn_retries` or `APP_SSH_SYN_RETRIES`, 1 or 2) and caps the TCP connect wait at 2.5 seconds (1.5 with one retry); SSH negotiation and command timeouts are unchanged. If an IPS such as Suricata or UniFi reports the app's SSH polling as **ET SCAN Potential SSH Scan**, check the alert's source address first: the app counts attempts per configured host and UI process, while an IPS can count all traffic from one source address. Refs #1835.
+- History `/healthz` no longer fails while a FULL backup briefly locks its storage; it answers HTTP 200 `degraded`. If storage stays busy for `HISTORY_READINESS_BUSY_GRACE_SECONDS` (default 900, range 1 to 86400), the next probe returns HTTP 503 with `history_storage_busy_timeout`. The default of 900 applies without any change. To change it, set the variable in `.env`; the v0.24.5 Compose file forwards it to History, but an older Compose file does not, so also add `HISTORY_READINESS_BUSY_GRACE_SECONDS: ${HISTORY_READINESS_BUSY_GRACE_SECONDS:-900}` under `enclosure-history` `environment:` if you keep yours. Refs #1830.
+
+### Added
+
+- Added SSH host key verification to Admin's Check setup. New keys require
+  explicit trust before account setup. A changed key blocks setup and shows
+  both fingerprints for independent verification before replacement (#1845).
+
+### Fixed
+
+- History stays ready during brief FULL backup locks. If storage stays busy
+  for 15 minutes, readiness fails. Set `HISTORY_READINESS_BUSY_GRACE_SECONDS`
+  to adjust that limit (#1830).
+- Added an optional cleanup of other dedicated sudo files to Admin setup on
+  Linux and QuantaStor. Check setup flagged unsafe wildcard arguments and
+  listed files left for review. TrueNAS setup recognized earlier passwordless
+  commands and named foreign commands without showing arguments (#1831).
+- Restored bay placement on both QuantaStor HA nodes when a disk has linked
+  raw, multipath and encrypted devices and only one node lists the pool.
+  Conflicting disk claims still leave the bay unknown (#1832).
+- Matched QuantaStor SES enclosures by logical ID so each HA node can target
+  its own bay lights. Bays without a matched SES target no longer report that
+  the appliance rejected an identify command (#1833).
+- Stopped Admin from appending duplicate SSH keys when comments or options
+  varied. TrueNAS CORE and SCALE now merge the selected public key through
+  middleware, preserving other keys and their restrictions (#1834).
+- Reduced SSH connection bursts when opening SMART details. The UI now reuses
+  idle connections for locate lights, reserves connection attempts for lights
+  and inventory, and backs off SSH reads after connection failures without
+  pausing API collection (#1835).
+
+### Docs
+
+- Prepared the v0.24.5 version metadata, release notes, and collected changelog (#1851).
+
+### Internal
+
+- Added browser coverage for Admin SSH key selection, setup refusals and the
+  write permissions reported by the inventory page (#1829).
+- Added a disposable SSH appliance check for Admin setup and inventory write
+  permissions on CORE, SCALE and Linux profiles (#1843).
+
+## v0.24.4 - 2026-12-14
+
+### Highlights
+
+- Added **Check setup** in Admin: a preflight that reports SSH login restrictions, platform mismatches, service account requirements and the sudo setup for a host before any key, account or permission is changed. Refs #1807.
+- Account setup now repeats those checks and refuses before changing the host when one fails, returning the code and remedy in a per-host `results` section. Refs #1807.
+- Fixed service account setup on Linux and QuantaStor hosts with sudo older than 1.9.10 (for example Ubuntu 22.04), which rejected the previous rules. Setup now installs exact rules for the devices it finds; sudo 1.9.10 and newer still get the existing pattern rules. Refs #1820.
+
+### Upgrade notes
+
+- Record your current image digest and take a verified encrypted FULL backup before upgrading. Existing Compose files, overlays, and writer fences stay compatible.
+- If a reverse proxy, identity provider or network policy in front of Admin allows only listed routes, also allow `POST /api/admin/system-setup/preflight`. Admin's **Check setup** uses it before account setup. Refs #1807.
+- On Linux and QuantaStor hosts with sudo older than 1.9.10, or when the version cannot be recognized, setup installs exact per-device rules for the devices present at setup time instead of pattern rules. Run setup again after adding or replacing disks, changing shelves or renumbering devices, on each affected HA node. Setup refuses when exact mode would need more than 4096 rules. **Check setup** cannot predict this, and the account and key may already be in place when it happens; upgrade sudo on such hosts and run setup again. With sudo rules selected, **Check setup** reports the host's sudo version and rule mode. Refs #1820.
+- After moving a Linux or QuantaStor host from a hand-made sudo setup to Admin's account setup, run `sudo -l -U <service user>` on the host. Remove leftover hand-made grants for that user from the active include directory (usually `/etc/sudoers.d`, or `/usr/local/etc/sudoers.d`) and from `/etc/sudoers`, and keep `truenas-jbod-ui-<service user>`, which setup manages. Setup validates the whole sudo policy but does not inspect or remove other grants. Refs #1807, #1820.
+
+### Added
+
+- Added a per-host check in Admin that explains SSH login restrictions, platform mismatches, service account requirements and sudo setup before installing a key or changing permissions (#1807).
+
+### Fixed
+
+- Fixed service account setup on Linux and QuantaStor with sudo older than
+  1.9.10. Setup now grants exact commands for the devices it finds. Run setup
+  again after adding or replacing disks on those hosts (#1820).
+
+### Docs
+
+- Prepared the v0.24.4 version metadata, release notes, and collected changelog (#1822).
+
+## v0.24.3 - 2026-12-14
+
+### Highlights
+
+- Fixed command-limited sudo setup on TrueNAS SCALE: Admin now installs and verifies the rules for an existing local service account through the TrueNAS middleware. Refs #1793.
+- Admin validation errors no longer return submitted passwords, API keys or other request values; each error now carries only its field location, type and message. Refs #1808.
+- Fixed TrueNAS CORE Storage Fabric controller reads that failed with "Device busy" when separate SSH sessions in the same service overlapped on the same host. Refs #1778.
+- Fixed History backup snapshots on setgid parent directories and the bay numbers in 60-bay Connections maps. Refs #1780, #1781.
+
+### Upgrade notes
+
+- Record your current image digest and take a verified encrypted FULL backup before upgrading. Existing Compose files, overlays, and writer fences stay compatible.
+- On TrueNAS SCALE, create a dedicated local service account (home under `/mnt` or `/home`) before running Admin's account setup. Admin refuses a missing, built-in or immutable account, the UID 950 administrator (`truenas_admin`), members of `builtin_administrators`, and accounts that already have password-required sudo commands or passwordless commands outside the app's policy. On an eligible account it replaces the passwordless command list with the previewed policy. Refs #1793.
+
+### Security
+
+- Stopped Admin validation errors from returning submitted passwords, API keys
+  and other request data. The errors still identify the field and explain what
+  to correct (#1808).
+
+### Fixed
+
+- Prevented overlapping `mprutil` and `mpsutil` reads from failing with
+  "Device busy" when separate SSH sessions in the same process queried the
+  same TrueNAS CORE host and port (#1778).
+- Fixed History backup snapshots and migration quarantine when private directories
+  inherited setgid from their parent (#1780).
+- Fixed clipped and overlapping bay numbers in the Connections maps for
+  60-bay top loaders (#1781).
+- Fixed command-limited sudo setup on TrueNAS SCALE. Admin now uses the
+  TrueNAS middleware to install and verify rules for an existing local service
+  account instead of looking for a sudoers directory (#1793).
+
+### Docs
+
+- Prepared the v0.24.3 version metadata, release notes, and collected changelog (#1811).
+
 ## v0.24.2 - 2026-12-11
 
 ### Highlights

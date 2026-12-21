@@ -31,6 +31,10 @@ app:
   startup_warm_cache_enabled: false
   # Also read SMART detail for every disk at startup (slower start, faster first page).
   startup_warm_smart_enabled: false
+  # New SSH connections per host in two minutes (3 to 120). Reserve one each for refresh and locate.
+  ssh_connect_limit_per_120s: 4
+  # Linux TCP SYN retries before SSH negotiation (1 or 2).
+  ssh_syn_retries: 2
   # Upper bound on SMART reads running at the same time. Over SSH, reads that
   # overlap on one host share a single connection and run on up to 8 channels
   # of it, so raising this past 8 does not add SSH parallelism.
@@ -122,6 +126,9 @@ ssh:
   ha_nodes: []
   port: 22
   user: jbodmap
+  # For a platform key set key_id to its name (for example reader).
+  # It takes precedence over key_path. Leave null for a Compose key.
+  key_id: null
   # Mount your SSH key into ./config/ssh on the Docker host.
   key_path: /run/ssh/id_truenas
   # Optional: use this for password-only appliances when key auth is not available.

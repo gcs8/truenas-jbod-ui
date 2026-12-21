@@ -30,8 +30,8 @@
       "column": 3,
       "severity": "High",
       "confidence": "Medium",
-      "source_sha256": "e27f3d5cf71543bbbf6667d5dd4516f47ea79e3a14efb5bbcbc7788dc66b8dce",
-      "reason": "The admission job requires the base workflow. Its permissions are read-only. It fetches public Git objects without checkout, runs only the helper at the workflow revision, and never imports candidate tests or tools. Only the live label, source ref update and pull request head can authorize reported removals."
+      "source_sha256": "59919dff6a37d5ca5f6a2ad9ad1140015b71dc0034a1dfd17a6dab6547acd8ce",
+      "reason": "The admission job requires the base workflow. Its permissions are read-only. SHA-pinned actions/setup-python selects Python 3.12 without caching dependencies. It fetches public Git objects without checkout, runs only the helper at the workflow revision, and never imports candidate tests or tools. Only the live label, source ref update and pull request head can authorize reported removals."
     }
   ]
 }

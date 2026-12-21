@@ -218,6 +218,14 @@
     },
     "reason": "Generated synthetic demo. Three image-data substrings match the compact-host detector, and six inlined JavaScript host-tier display labels match the YAML host detector. The dedicated artifact checker also applies."
   },
+  "qa/fake-appliance/midclt.py": {
+    "findings": {
+      "private_posix_host_path": {
+        "sha256:a0d82ceddab03088448446083144dc5d20af159bf301ab233aaced5e4053b045": 1
+      }
+    },
+    "reason": "The isolated CORE shim requires exactly the documented synthetic pool home. CORE rejects homes outside a mounted pool; this container has no host mounts."
+  },
   "qa/fixtures/admin-cleanroom-config.yaml": {
     "findings": {
       "internal_hostname": {
@@ -233,6 +241,14 @@
       }
     },
     "reason": "Reviewed source literal for sanitized capture or QA tooling."
+  },
+  "tests/account_bootstrap_fixture.py": {
+    "findings": {
+      "private_posix_host_path": {
+        "sha256:989baf8b8d6cd45c0744bd9a210f537a81a26e6e7c9ff4ee5354e978a7211d4c": 2
+      }
+    },
+    "reason": "Synthetic service home and authorized_keys paths moved with FakeProbe from tests/test_account_bootstrap.py."
   },
   "tests/fixtures/compose-runtime-config.yaml": {
     "findings": {
@@ -536,7 +552,7 @@
         "sha256:cb345dd95355b12b3628a9305b73277c0689a0b7dc4920453b607fc8ac81cda6": 2
       },
       "private_posix_host_path": {
-        "sha256:a23444ac1bb7fc30086a4193cc20322e3b5edcd2b80ba9da04d29b472bf21046": 31
+        "sha256:2fce2d7bb2db79c36a87370815b164adc6d95c722b65df88a83ec0d5bb5783c0": 29
       }
     },
     "reason": "Synthetic or adversarial test literal; exact detector counts are pinned."

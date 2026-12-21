@@ -203,7 +203,7 @@ class CIWorkflowContractTests(unittest.TestCase):
         for forbidden in ("secrets.", "github.token", "pip install", "npx", "curl", "-shellcheck="):
             self.assertNotIn(forbidden, text)
         config = yaml.safe_load(self.read(ROOT / ".github/actionlint.yaml"))
-        self.assertEqual(config, {"self-hosted-runner": {"labels": ["jbod-native-trial"]}})
+        self.assertEqual(config, {"self-hosted-runner": {"labels": ["jbod-native-trial", "ubuntu-26.04"]}})
 
     def test_dependency_audits_cover_inputs_policy_and_weekly_schedule(self) -> None:
         workflow = yaml.safe_load(self.read(WORKFLOW_DIR / "dependency-audit.yml"))
@@ -441,6 +441,14 @@ class CIWorkflowContractTests(unittest.TestCase):
         self.assertIn('cp qa/fixtures/admin-cleanroom-config.yaml "$APP_CONFIG_PATH"', commands)
         self.assertIn("npm ci --ignore-scripts", commands)
         self.assertIn("npx playwright test qa/admin-operations.spec.js", commands)
+        # The disposable appliance requires a hosted, bounded job with no
+        # retries; defaulting to fixture mode would silently skip real SSH.
+        robot, = (step for step in job["steps"] if "qa/admin-robot.spec.js" in step.get("run", ""))
+        self.assertEqual(job["runs-on"], "ubuntu-latest")
+        self.assertEqual(robot["env"]["ROBOT_TARGET"], "fake")
+        self.assertEqual(robot["env"]["ROBOT_RUNNER"], "${{ runner.environment }}")
+        self.assertIn("--retries=0", robot["run"])
+        self.assertLess(robot["timeout-minutes"], job["timeout-minutes"])
         self.assertIn("http://127.0.0.1:8082/healthz", commands)
         self.assertIn('cat "$runtime_root/admin.log"', commands)
         self.assertIn("git status --short", commands)
@@ -511,7 +519,8 @@ class CIWorkflowContractTests(unittest.TestCase):
         # secret-scan checkout and Python setup (#1513).
         # Release fixture QA uses checkout plus the Python and Node setup actions.
         # Successful setup-builder browser QA also uploads its synthetic PNGs.
-        self.assertEqual(action_count, 62)
+        # Test removal uses its own pinned Python setup.
+        self.assertEqual(action_count, 63)
         self.assertEqual(unpinned, [])
         self.assertEqual(uncommented, [])
 
@@ -1268,6 +1277,7 @@ class CIWorkflowContractTests(unittest.TestCase):
         setup, step = job["steps"]
         self.assertEqual(setup["uses"], "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0")
         self.assertEqual(setup["with"], {"python-version": "3.12"})
+        self.assertNotIn("env", setup)
         for action in (setup, step):
             self.assertNotIn("if", action)
             self.assertNotIn("continue-on-error", action)
@@ -1278,7 +1288,7 @@ class CIWorkflowContractTests(unittest.TestCase):
         self.assertNotIn("checkout", step["run"])
         self.assertIn('git show "$TRUSTED_SHA:.github/scripts/test_removal.py"', step["run"])
         self.assertIn('refs/pull/$PR_NUMBER/merge:refs/ci/merge', step["run"])
-        self.assertIn('refs/ci/merge "$PR_HEAD"', step["run"])
+        self.assertIn('python -I "$RUNNER_TEMP/test_removal.py" refs/ci/merge "$PR_HEAD"', step["run"])
 
     def test_pr_label_workflow_never_checks_out_or_runs_pull_request_code(self) -> None:
         workflow = yaml.safe_load(self.read(WORKFLOW_DIR / "pr-labels.yml"))

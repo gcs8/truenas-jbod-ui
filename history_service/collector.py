@@ -302,6 +302,7 @@ class HistoryCollector:
         self.settings = settings
         self.store = store
         self._paused_in_memory_at: datetime | None = None
+        self._readiness_busy_since: float | None = None
         self._task: asyncio.Task[None] | None = None
         self._stopping = asyncio.Event()
         # Native SQLite progress runs in the retained index worker thread.
@@ -924,11 +925,14 @@ class HistoryCollector:
                     )
         self._raise_if_stopping()
         self._enter_failure_stage("retention")
-        self._run_retention_if_due(
-            run_started,
-            backup_succeeded=backup_succeeded,
-            backup_at=retention_backup_at,
-        )
+        # Only slow passes check the segmented FULL status. A fast pass has
+        # no new evidence and must not start a missing-backup warning.
+        if collect_slow or self.settings.segment_catalog_path is None:
+            self._run_retention_if_due(
+                run_started,
+                backup_succeeded=backup_succeeded,
+                backup_at=retention_backup_at,
+            )
         self._enter_failure_stage("completion")
         self.last_success_at = observed_at
         if not enumeration_failed and not enumerate_kwargs.get("cached_root_only"):
@@ -952,8 +956,9 @@ class HistoryCollector:
 
         Degraded means one of: the last background collection pass failed, an
         inventory sweep had unavailable scopes, SMART metrics could not be read
-        for some or all scopes, the history database is read-only, or cleanup
-        failed twice in a row. Other manual refresh failures alone do not count;
+        for some or all scopes, the history database is read-only, cleanup
+        failed twice in a row, or segmented cleanup is overdue for a FULL
+        backup. Other manual refresh failures alone do not count;
         they are shown in "Last error" and cleared by the next successful pass.
         Inventory degradation clears after a complete sweep; SMART degradation
         clears once every failed scope has been read again or left the census.
@@ -967,6 +972,13 @@ class HistoryCollector:
             return "The history database is read-only."
         if self.retention_consecutive_failures >= 2:
             return "History cleanup has failed twice in a row."
+        deadline = self.last_retention_skip_until
+        if (
+            self.settings.segment_catalog_path is not None
+            and deadline is not None
+            and utcnow() >= datetime.fromisoformat(deadline)
+        ):
+            return self.last_retention_skip_reason
         if self._index_build_failures > 0 and self._index_build_waiting_for_space:
             return INDEX_BUILD_SPACE_DEGRADED_REASON
         if self._index_build_failures > INDEX_BUILD_QUICK_RETRIES:
@@ -975,7 +987,16 @@ class HistoryCollector:
             return INDEX_BUILD_DEGRADED_REASON
         return self._scope_collection_degraded_reason or self._smart_metric_degraded_reason
 
-    def status(self) -> dict[str, Any]:
+    def readiness_busy_expired(self, *, busy: bool, now: float) -> bool:
+        """Called on the event loop only, once per completed probe read."""
+        if not busy:
+            self._readiness_busy_since = None
+            return False
+        if self._readiness_busy_since is None:
+            self._readiness_busy_since = now
+        return now - self._readiness_busy_since >= self.settings.readiness_busy_grace_seconds
+
+    def status(self, *, probe: bool = False) -> dict[str, Any]:
         collection_started_at = self.current_collection_started_at
         collector_running = bool(self._task and not self._task.done())
         return {
@@ -1042,7 +1063,7 @@ class HistoryCollector:
             # Quarantine recovery is durable state, not collector state: a fresh
             # database created by recovery has to keep saying so after a restart
             # instead of looking like a first installation (#417).
-            **self._quarantine_recovery_status(),
+            **self._quarantine_recovery_status(probe=probe),
             **self._collection_pause_status(),
         }
 
@@ -1089,7 +1110,7 @@ class HistoryCollector:
             type(exc).__name__,
         )
 
-    def _quarantine_recovery_status(self) -> dict[str, Any]:
+    def _quarantine_recovery_status(self, *, probe: bool) -> dict[str, Any]:
         """Durable recovery fields from the store, tolerant of a store stub.
 
         A store that does not implement the marker at all - a unit-test double,
@@ -1098,7 +1119,9 @@ class HistoryCollector:
         """
 
         reader = getattr(self.store, "quarantine_recovery_status", None)
-        status = reader() if callable(reader) else None
+        status = None
+        if callable(reader):
+            status = reader(probe=True) if probe else reader()
         if isinstance(status, Mapping):
             return dict(status)
         return {"history_recovery_required": False, "history_quarantined_at": None}
@@ -1519,10 +1542,14 @@ class HistoryCollector:
             # reported there; on a v1 install an untrusted file simply does not
             # count as a backup and the ordinary bounded wait applies.
             self._report_unsafe_backup_status_mode(status_path)
-        return self._scheduled_full_backup_at(
-            now,
-            max_age=timedelta(seconds=self.settings.segmented_backup_max_age_seconds),
-        )
+        try:
+            return self._scheduled_full_backup_at(
+                now,
+                max_age=timedelta(seconds=self.settings.segmented_backup_max_age_seconds),
+            )
+        except OSError:
+            # A read can fail even after the status file opened successfully.
+            return None
 
     def _verified_scheduler_full_backup_at(
         self,
@@ -1627,6 +1654,20 @@ class HistoryCollector:
             # Segmented retention consumes a sealed scheduled backup; without one
             # there is nothing to claim, so that gate stays.
             if not backup_succeeded or backup_at is None:
+                # This deadline grades health only. Unlike the unsegmented
+                # guard, expiry never permits pruning without a backup.
+                if self.last_retention_skip_until is None:
+                    self.last_retention_skip_reason = (
+                        "No recent FULL backup of history_db verified. Check SCHEDULED_BACKUP_STATUS_FILE."
+                        if self.settings.scheduled_backup_status_file
+                        else "History cleanup needs a FULL backup. SCHEDULED_BACKUP_STATUS_FILE is not set."
+                    )
+                    deadline = now + timedelta(seconds=2 * self.settings.retention_interval_seconds)
+                    self.last_retention_skip_until = isoformat_utc(deadline)
+                    logger.warning(
+                        "%s Health degrades at %s.", self.last_retention_skip_reason, self.last_retention_skip_until
+                    )
+                self._record_collection_stage("db.retention.skipped", 0.0, reason="waiting_for_full_backup")
                 return
             self.last_retention_skip_reason = None
             self.last_retention_skip_until = None

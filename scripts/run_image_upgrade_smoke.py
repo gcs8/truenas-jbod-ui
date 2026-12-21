@@ -779,8 +779,12 @@ def check_runtime(deployment: Deployment, image: str, version: str, revision: st
             raise SmokeError(f"/healthz on {port} returned {status}")
         # A quarantined or paused history store (#417) is never an accepted
         # upgrade, even though /healthz only grades it degraded.
-        collector = payload.get("collector") if isinstance(payload.get("collector"), dict) else {}
+        collector = payload["collector"] if isinstance(payload.get("collector"), dict) else {}
         for flag in ("history_recovery_required", "history_collection_paused"):
+            # Older images may omit the flag. Explicit null means the probe
+            # could not verify durable state during contention (#1791).
+            if flag in collector and collector[flag] is None:
+                raise SmokeError(f"/healthz on {port} reports unknown {flag}")
             if collector.get(flag):
                 raise SmokeError(f"/healthz on {port} reports {flag}")
     if revision is not None:

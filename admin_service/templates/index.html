@@ -6,8 +6,8 @@
     <div class="hero-copy">
       <h1>Admin</h1>
       <p class="hero-summary">
-        Setup, backups and runtime control for your local stack.
-        For trusted LAN use only, not public Internet exposure. Starts explicitly; with the published Compose files it auto-stops after one hour.
+        Set up systems, manage backups and check service health.
+        For trusted LAN use only, not public Internet exposure. If a timer is set, save your work before Admin auto-stops.
       </p>
       <div class="hero-actions">
         <button id="refresh-state-button" class="button secondary" type="button">Refresh</button>
@@ -69,11 +69,11 @@
           <p class="eyebrow">Services</p>
           <h2>Containers</h2>
           <p class="panel-copy">
-            Start, stop or restart the app's containers.
+            Check service health and versions, and manage containers where supported.
           </p>
         </div>
       </div>
-      <p id="runtime-detail" class="subtle"></p>
+      <p id="runtime-detail" class="subtle" role="status"></p>
       <div id="runtime-cards" class="runtime-cards"></div>
     </section>
 
@@ -398,6 +398,10 @@
                 <span>API Password</span>
                 <input id="setup-api-password" type="password" placeholder="QuantaStor password">
               </label>
+              <p class="subtle action-note field-span proxmox-hide">
+                Credentials provided by the platform only to the main UI are not visible to Admin.
+                For QuantaStor discovery, enter the API password here if Admin has no saved password.
+              </p>
               <p id="setup-api-secret-reentry-note" class="subtle action-note field-span secret-reentry-note hidden" role="status"></p>
             </div>
             <div class="key-mode-panel proxmox-hide">
@@ -531,7 +535,7 @@
               </label>
               <label class="field field-span">
                 <span>SSH Key Path</span>
-                <input id="setup-ssh-key-path" data-ssh-field type="text" value="/run/ssh/id_truenas" placeholder="Leave blank for password-only auth">
+                <input id="setup-ssh-key-path" data-ssh-field type="text" placeholder="Leave blank for password-only auth">
               </label>
               <label class="field">
                 <span>SSH password</span>
@@ -610,8 +614,8 @@
               <div id="setup-reuse-key-panel" class="key-mode-panel">
                 <div class="inline-grid">
                   <label class="field">
-                    <span>Key</span>
-                    <select id="setup-ssh-existing-key" data-ssh-field></select>
+                    <span>Key <span id="setup-platform-key-badge" class="badge hidden" aria-hidden="true">Provided by the platform</span></span>
+                    <select id="setup-ssh-existing-key" data-ssh-field aria-describedby="setup-ssh-key-help"></select>
                   </label>
                   <button id="setup-refresh-keys-button" class="button secondary small" data-ssh-field type="button">Refresh</button>
                 </div>
@@ -638,12 +642,12 @@
             <p id="setup-ssh-key-warnings" role="status" class="action-note"></p>
 
             <details id="setup-bootstrap-details" class="setup-details setup-ssh-body">
-              <summary>Create a login on the host for this app (optional, one-time)</summary>
+              <summary>Set up a login on the host for this app (optional, one-time)</summary>
             <div id="setup-bootstrap-panel" class="key-mode-panel">
               <div class="setup-step-header">
                 <span class="badge">Optional</span>
                 <div>
-                  <h3>Create a login on the host</h3>
+                  <h3>Set up a login on the host</h3>
                   <p id="setup-bootstrap-copy" class="subtle">
                     Log in once as root to create a limited user for this app and install its key. Root's password is not saved.
                   </p>
@@ -684,6 +688,12 @@
                   <input id="setup-bootstrap-allow-writes" data-ssh-field data-bootstrap-field type="checkbox" aria-describedby="setup-bootstrap-write-note">
                   <span>Allow identify lights and TrueNAS disk inventory sync</span>
                 </label>
+                <label class="toggle" id="setup-bootstrap-cleanup-field">
+                  <input id="setup-bootstrap-cleanup" data-ssh-field data-bootstrap-field type="checkbox" autocomplete="off">
+                  <span>Remove other sudo grants for this user
+                    <strong id="setup-bootstrap-cleanup-hint" hidden>Check setup found other sudo grants you can remove.</strong>
+                  </span>
+                </label>
                 <p id="setup-bootstrap-write-note" class="subtle action-note field-span">
                   Off by default. Without this permission, identify-light and other write actions will be refused by the appliance. This adds only the app's command-limited LED and disk inventory actions.
                 </p>
@@ -692,18 +702,23 @@
                 These details are used once and never saved. Leave the SSH password fields above blank if the new user should use only its key.
               </p>
               <div class="button-row">
-                <button id="setup-bootstrap-button" class="button secondary" data-ssh-field data-bootstrap-field type="button">Create the user</button>
+                <button id="setup-preflight-button" class="button secondary" data-ssh-field data-bootstrap-field type="button">Check setup</button>
+                <button aria-describedby="setup-bootstrap-key-problem" id="setup-bootstrap-button" class="button secondary" data-ssh-field data-bootstrap-field type="button">Set up the user</button>
               </div>
+              <p id="setup-bootstrap-key-problem" class="subtle action-note" role="status" hidden></p>
+              <div id="setup-preflight-result" class="subtle action-note" role="status" hidden></div>
+              <button id="setup-trust-host-key" class="button secondary hidden" type="button">Trust this host key</button>
+              <button id="setup-replace-host-key" class="button danger hidden" type="button">Replace the saved host key</button>
               <p id="setup-bootstrap-result" class="subtle action-note">
                 Bootstrap is off by default for saved systems. Enable it only when you intend to run one-time service-account setup.
               </p>
               <div id="setup-bootstrap-sudoers-panel" class="sudoers-preview-panel">
                 <div class="preview-card-header">
-                  <h4>What will be allowed</h4>
+                  <h4>Permission preview</h4>
                   <span id="setup-bootstrap-sudoers-name" class="badge">truenas-jbod-ui-jbodmap</span>
                 </div>
                 <p id="setup-bootstrap-sudoers-detail" class="subtle action-note">
-                  These are the only commands the new user may run with sudo.
+                  Check setup to confirm how this host grants sudo permissions.
                 </p>
                 <pre id="setup-bootstrap-sudoers-preview" class="sudoers-preview"># Building sudoers preview...</pre>
               </div>
@@ -995,7 +1010,8 @@
           <h2 id="backup-library-heading" tabindex="-1">Backups</h2>
           <p class="panel-copy">
             Copies this server keeps, here and on remote targets. Restore one without uploading it.
-            Edit the backup settings here (saved to <code>config.yaml</code>); values set in <code>.env</code> stay locked.
+            The list shows the scheduler's settings. The editor saves to Admin's <code>config.yaml</code>.
+            Values set in Admin's environment stay locked.
             Credentials are secret files only and are never shown.
           </p>
         </div>

@@ -9845,7 +9845,7 @@ class InventoryServiceSmartSummaryTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("active on Node B", slot0.topology_label or "")
             self.assertEqual(slot0.mapping_source, "api-slot")
             self.assertFalse(slot0.led_supported)
-            self.assertIn("the appliance rejected the identify command", slot0.led_reason or "")
+            self.assertIn("SSH is disabled", slot0.led_reason or "")
             slot12 = next(slot for slot in snapshot.slots if slot.slot == 12)
             self.assertEqual(slot12.device_name, "sdm")
             self.assertEqual(slot12.pool_name, "archive")
@@ -18304,7 +18304,7 @@ ses0:
         with patch.object(probe, "open_session", return_value=session) as opened:
             results = await service._run_led_ssh_sequence(None, ["locate", "map"])
 
-        opened.assert_called_once_with()
+        opened.assert_called_once_with(locate=True)
         self.assertEqual([call.args[0] for call in session.run_command_owned.await_args_list], ["locate", "map"])
         session.close_owned.assert_awaited_once_with()
         service._ssh_session_lock_for_host.assert_not_called()
@@ -18406,8 +18406,9 @@ ses0:
         def probe_for(host: str) -> Mock:
             probe = Mock(spec=SSHProbe)
 
-            def open_session() -> GatedSession:
+            def open_session(*, locate: bool) -> GatedSession:
                 nonlocal open_now, peak
+                self.assertTrue(locate)
                 open_now += 1
                 peak = max(peak, open_now)
                 opened.append(host)

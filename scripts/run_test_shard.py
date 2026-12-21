@@ -94,6 +94,7 @@ LISTED_IDS = 25
 SHARDS: dict[str, tuple[str, ...]] = {
     "1": (
         "test_account_bootstrap",
+        "test_account_bootstrap_host_keys",
         "test_admin_config",
         "test_backup_7z_split",
         "test_bmc_inventory_scale",
@@ -258,6 +259,7 @@ SHARDS: dict[str, tuple[str, ...]] = {
         "test_quantastor_pool_device_scope",
         "test_quantastor_ses_projection",
         "test_quantastor_smart_admission",
+        "test_quantastor_smart_policy",
         "test_quantastor_storage_view_claims",
         "test_read_ui_auth",
         "test_release_wrap_evidence_rows",

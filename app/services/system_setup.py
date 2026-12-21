@@ -40,6 +40,7 @@ from app.services.credential_authority import (
     same_credential_authority,
     ssh_credential_authorities,
 )
+from app.services.external_ssh_keys import platform_key_binding
 from app.services.parsers import CORE_ZPOOL_STATUS_BY_DEVICE_COMMAND
 from app.services.sas_fabric import (
     CORE_DMIDECODE_SLOT_COMMAND,
@@ -949,7 +950,25 @@ class SystemSetupService:
                 "strict_host_key_checking": payload.ssh_strict_host_key_checking,
                 "commands": list(ssh_commands),
             }
-            if existing_system is None:
+            keep_key = False
+            if existing_system is not None:
+                # Keep the original binding on unrelated edits. A deliberate
+                # change of key or Password only must retire a higher-priority id.
+                saved = existing_system.ssh
+                effective_path = saved.key_path
+                if saved.key_id or "key_path" in saved.model_fields_set:
+                    _, effective_path = platform_key_binding(
+                        saved.key_id, saved.key_path, managed=self.config_path.parent / "ssh",
+                    )
+                keep_key = "ssh_key_path" not in payload.model_fields_set or payload.ssh_key_path == effective_path
+                if keep_key:
+                    ssh_updates["key_path"] = saved.key_path
+            else:
+                if "ssh_key_path" not in payload.model_fields_set and not (
+                    os.getenv("KEY_LIBRARY_EXTERNAL_DIR", "").strip()
+                    or os.getenv("KEY_LIBRARY_EXTERNAL_RUNTIME_DIR", "").strip()
+                ):
+                    ssh_updates["key_path"] = base.ssh.key_path
                 # Only a new system takes these from the request; a re-save
                 # keeps the saved values.
                 truenas_updates["timeout_seconds"] = payload.timeout_seconds
@@ -960,6 +979,11 @@ class SystemSetupService:
                     # must not silently move a JSON-RPC host back onto DDP.
                     truenas_updates["api_dialect"] = dialect_source.truenas.api_dialect
                     truenas_updates["api_version"] = dialect_source.truenas.api_version
+            if not keep_key:
+                # Only an explicit platform path from the picker becomes a
+                # durable id. Legacy guesses are confined to load time.
+                key_id, _ = platform_key_binding(None, ssh_updates["key_path"])
+                ssh_updates["key_id"] = key_id
             bmc_updates: dict[str, Any] = {
                 "enabled": bool(payload.bmc_enabled),
                 "host": payload.bmc_host or "",
@@ -987,6 +1011,11 @@ class SystemSetupService:
             system = _apply_form_fields(base, system_updates)
 
             raw_system = system.model_dump(mode="python", exclude_none=True)
+            # Password only sends an explicit blank (trimmed to None), not an
+            # omitted field. Do not write a derived path alongside a new key id.
+            if (keep_key and "key_path" not in base.ssh.model_fields_set) or (not keep_key and system.ssh.key_id):
+                raw_system["ssh"].pop("key_path", None)
+                system = SystemConfig.model_validate(raw_system)
             if system.auto_storage_views:
                 # Only the non-default value is written to config.yaml.
                 raw_system.pop("auto_storage_views", None)

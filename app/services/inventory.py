@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import os
+import random
 import re
 import shlex
 import ssl
@@ -21,6 +22,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar, copy_context
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
+from itertools import chain
 from typing import Any, Generic, Iterable, Literal, NoReturn, TypeVar
 from urllib.parse import urlsplit
 from urllib.request import Request as UrllibRequest
@@ -89,6 +91,10 @@ from app.services.disk_sync_status import (
 )
 from app.services.inventory_accounting import DiskRetentionAccounting, build_disk_retention_accounting
 from app.services.inventory_led_dispatch import InventoryLedDispatchMixin
+from app.services.inventory_ssh_failures import (
+    SSH_CONNECTION_STARTUP_FAILURE_REASONS as SSH_CONNECTION_STARTUP_FAILURE_REASONS,
+    InventorySSHFailureMixin,
+)
 from app.services import inventory_projection as _inventory_projection
 from app.services import inventory_sources as _inventory_sources
 from app.services.inventory_sources import (
@@ -184,6 +190,7 @@ from app.services.proxmox_api import ProxmoxClient, proxmox_request_destination
 from app.services.quantastor_api import QuantastorRESTClient, quantastor_request_destination
 from app.services.placement_index import AMBIGUOUS, AliasClaims
 from app.services.platform_pool_members import build_esxi_topology_members, build_linux_topology_members
+from app.services.quantastor_smart import canonical_lun, is_placeholder_lun, quantastor_lun, reported_lun, smart_map_lookup
 from app.services.quantastor_placement import quantastor_bay_claims
 from app.services.parsers import (
     CORE_ZPOOL_STATUS_BY_DEVICE_OPTIONAL_COMMAND,  # noqa: F401
@@ -237,6 +244,7 @@ from app.services.ssh_probe import (
     SSH_RESULT_MISSING_MESSAGE,
     SSH_INTERNAL_ERROR_REASON,
     SSHCommandResult,
+    SSHConnectionBudget,
     SSHLocalFailure,
     SSHProbe,
     SSHSession,
@@ -372,10 +380,6 @@ _ENCLOSURE_SLOT_NUMBER_KEYS = frozenset({"slot", "slot_number", "slotNumber", "i
 QUANTASTOR_OPTIONAL_SSH_BACKOFF_WARNING_REGEX = re.compile(
     r"^Quantastor SSH (?:CLI enrichment|SES discovery) failed on (?P<host>[^ ]+) "
     r"\(retry_backoff; exit 255; retry after (?P<retry_at>[^)]+)\)\."
-)
-# Local connection failures that pause optional SSH batches for a while.
-SSH_CONNECTION_STARTUP_FAILURE_REASONS = frozenset(
-    {"connection_refused", "host_unreachable", "protocol_error", "ssh_transport_failed", "timeout"}
 )
 # A host name: ASCII labels of letters, digits, hyphens and underscores (an
 # underscore is not valid DNS, but such names exist on real networks).
@@ -531,7 +535,7 @@ SMART_SUMMARY_VALUE_FIELDS = tuple(
     if field_name not in {"available", "message", "unavailable_since", "unavailable_reason",
                           SMART_SUMMARY_UNREAD_FIELD, *SMART_SUMMARY_READ_METADATA_FIELDS}
 )
-OPTIONAL_SSH_BATCH_FAILURE_BACKOFF_SECONDS = 30
+OPTIONAL_SSH_BATCH_FAILURE_BACKOFF_SECONDS = 300
 # Loop turns a per-host SSH round waits before choosing its plans.
 SSH_PLAN_GATHER_TURNS = 3
 PARSED_SSH_BUNDLE_CACHE_MAX_ENTRIES = 64
@@ -1210,6 +1214,10 @@ class CacheResult(Generic[CacheValueT]):
     cache_state: CacheState
 
 
+class StorageViewHistoryTargetNotFound(LocalServiceError):
+    """The requested saved view or slot is absent from the runtime inventory."""
+
+
 class UnknownEnclosureError(Exception):
     """Raised when a request does not name a discovered enclosure option."""
 
@@ -1862,6 +1870,7 @@ def slot_detail_collection_binding(system: SystemConfig) -> str:
 
 class InventoryService(
     InventorySnapshotReadMixin, InventorySourceCollectionMixin, DiskSyncStatusMixin, InventoryLedDispatchMixin,
+    InventorySSHFailureMixin,
 ):
     # Class defaults keep partially built services (tests, adapters) readable.
     _smp_counter_capability: str | None = None
@@ -1920,6 +1929,7 @@ class InventoryService(
         self._smart_disk_identities: dict[tuple, tuple[tuple[str, str], int]] = {}
         self._smart_cache_global_generation = 0
         self._smart_cache_enclosure_generations: dict[str, int] = {}
+        self._smart_batch_tasks: dict[tuple, asyncio.Task[list[SmartBatchItem]]] = {}
         self._smart_load_tasks: dict[SmartCacheKey, asyncio.Task[SmartSummaryView]] = {}
         self._smart_load_batches: dict[asyncio.Task[SmartSummaryView], SmartDetailBatch] = {}
         # Loaders that may answer from the persisted row instead of reading the
@@ -1976,6 +1986,8 @@ class InventoryService(
         self._snapshot_topology_generation = 0
         self._source_bundle_lock = asyncio.Lock()
         self._ssh_session_locks: dict[str, asyncio.Lock] = {}
+        budget = getattr(ssh_probe, "budget", None)
+        self._ssh_budget = budget if isinstance(budget, SSHConnectionBudget) else SSHConnectionBudget()
         # Locate-light SSH admission, per host, apart from the inventory locks.
         self._led_ssh_semaphores: dict[str, asyncio.Semaphore] = {}
         # In-flight Supermicro BMC drive-locate tasks, keyed by (controller_id, physical_index).
@@ -1991,7 +2003,7 @@ class InventoryService(
         # Injected so tests can drive the full-sync poll loop with a fake clock.
         self._disk_inventory_sync_clock = time.monotonic
         self._disk_inventory_sync_sleep = asyncio.sleep
-        self._optional_ssh_backoff_until: dict[str, datetime] = {}
+        self._optional_ssh_backoff_until = self._ssh_budget.optional_until
         # ESXi 7 runs the StorCLI binary, ESXi 8 only `esxcli storcli`. True once
         # this host answered StorCLI reads only in the form the saved commands lack.
         self._esxi_storcli_swapped = False
@@ -2081,7 +2093,8 @@ class InventoryService(
         }
         self._scale_preferred_ses_host = previous._scale_preferred_ses_host
         self._quantastor_preferred_ses_host = previous._quantastor_preferred_ses_host
-        self._optional_ssh_backoff_until = dict(previous._optional_ssh_backoff_until)
+        if self._ssh_budget is not previous._ssh_budget:
+            self._optional_ssh_backoff_until.update(previous._optional_ssh_backoff_until)
         if not keep_snapshots:
             return
         systems = [
@@ -4441,10 +4454,10 @@ class InventoryService(
         )
         runtime_view = next((view for view in runtime.views if view.id == view_id), None)
         if not runtime_view:
-            raise LocalServiceError(f'The saved view "{view_id}" does not exist on this system.')
+            raise StorageViewHistoryTargetNotFound(f'The saved view "{view_id}" does not exist on this system.')
         runtime_slot = next((slot for slot in runtime_view.slots if slot.slot_index == slot_index), None)
         if not runtime_slot:
-            raise LocalServiceError(f"Storage view slot {slot_index} is not present in {runtime_view.label}.")
+            raise StorageViewHistoryTargetNotFound(f"Storage view slot {slot_index} is not present in {runtime_view.label}.")
 
         history_enclosure_id = (
             runtime_view.backing_enclosure_id
@@ -5913,6 +5926,9 @@ class InventoryService(
                         continue
                 if field_name in UNSIGNED_SLOT_DETAIL_FIELDS and self._unsigned_block_size(cached_value) is None:
                     continue
+                if quantastor and field_name in ("logical_unit_id", "gptid") and isinstance(cached_value, str):
+                    if is_placeholder_lun(cached_value):
+                        continue  # Older entries stored placeholder WWNs in both fields.
                 if field_name in ("smart_device_names", "device_name") and quantastor:
                     # A QuantaStor path names a device on one node only, and a
                     # saved name cannot show which. Device names and SMART
@@ -7432,6 +7448,8 @@ class InventoryService(
                     summary = self._merge_missing_smart_fields(summary, self._merge_smart_summary(slot_view, ssh_summary))
                 elif not summary.available:
                     summary.unavailable_reason = smart_failure_reason(ssh_error)
+                    if isinstance(ssh_error, SmartSshFailure) and ssh_error.public_message:
+                        summary.message = ssh_error.public_message
             if self._admit_smart_summary_to_saved_row(
                 slot_view,
                 summary,
@@ -7807,38 +7825,34 @@ class InventoryService(
                         result.summary = self._replaced_disk_smart_summary()
                 return [result for result in results if isinstance(result, SmartBatchItem)]
 
-            task = asyncio.create_task(complete_batch())
-            task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
-            results = await _await_retained(task)
-            # The public caller may resume after the retained batch completed
-            # and a replacement snapshot was observed in the intervening turn.
-            return [SmartBatchItem(slot=item.slot, summary=(item.summary if self._smart_request_is_current(
-                identities[item.slot], generations[item.slot],
-            ) else self._replaced_disk_smart_summary())) for item in results]
+            # Share the complete read and save, even when two views list the
+            # same bays in opposite orders. Never join across disk generations
+            # or let a fresh request take a persisted answer.
+            key = (allow_stale_cache, bypass_negative_cache, effective_concurrency,
+                   frozenset((identities[i], generations[i]) for i in ordered_slots))
+            task = self._smart_batch_tasks.get(key) if self.system.ssh.enabled else None
+            if task is None or task.done():
+                def finished(done):
+                    if self._smart_batch_tasks.get(key) is done:
+                        self._smart_batch_tasks.pop(key)
+                    if not done.cancelled():
+                        done.exception()
 
-    async def _fetch_smart_summary_over_ssh(
-        self,
-        candidates: list[str],
-        hosts: list[str] | None = None,
-        device_type: str | None = None,
-        slot_view: SlotView | None = None,
-    ) -> tuple[SmartSummaryView | None, str | None]:
-        if not self.system.ssh.enabled:
-            ssh_disabled = "SMART detail needs SSH on this system, and SSH is turned off."
-            return None, SmartSshFailure(ssh_disabled, kind="ssh_disabled", public_message=ssh_disabled)
+                task = asyncio.create_task(complete_batch())
+                if self.system.ssh.enabled:
+                    self._smart_batch_tasks[key] = task
+                task.add_done_callback(finished)
+            else:
+                logger.debug("SMART batch joined: slots=%d", len(ordered_slots))
+            summaries = {item.slot: item.summary for item in await _await_retained(task)}
+            # Recheck after resuming in case a replacement snapshot won the race.
+            return [SmartBatchItem(slot=i, summary=(summaries[i] if self._smart_request_is_current(
+                identities[i], generations[i],
+            ) else self._replaced_disk_smart_summary())) for i in ordered_slots]
 
-        host_candidates = [normalize_text(host) for host in (hosts or []) if normalize_text(host)]
-        if not host_candidates:
-            host_candidates = [None]
-        attempts: list[
-            tuple[
-                str,
-                str,
-                str,
-                str,
-                tuple[tuple[str, Any], ...],
-            ]
-        ] = []
+    def _smart_ssh_attempts(self, candidates: list[str], device_type: str | None):
+        attempts: list[tuple[str, str, str, str, tuple[tuple[str, Any], ...]]] = []
+
         for candidate in candidates:
             # Remote inventory names are not trusted. Refuse oversized paths
             # before building commands or passing identifiers to log limiters.
@@ -7866,9 +7880,22 @@ class InventoryService(
                         self._linux_nvme_enrichment_command_parsers(device_path),
                     )
                 )
+        return attempts
 
-        if not attempts:
-            return None, None
+    async def _fetch_smart_summary_over_ssh(
+        self,
+        candidates: list[str],
+        hosts: list[str] | None = None,
+        device_type: str | None = None,
+        slot_view: SlotView | None = None,
+    ) -> tuple[SmartSummaryView | None, str | None]:
+        if not self.system.ssh.enabled:
+            ssh_disabled = "SMART detail needs SSH on this system, and SSH is turned off."
+            return None, SmartSshFailure(ssh_disabled, kind="ssh_disabled", public_message=ssh_disabled)
+
+        host_candidates = [normalize_text(host) for host in (hosts or []) if normalize_text(host)]
+        if not host_candidates:
+            host_candidates = [None]
 
         def parse_primary(result: SSHCommandResult | None) -> SmartSummaryView | None:
             if result is None or result.local_failure is not None or not result.stdout.strip():
@@ -7902,7 +7929,20 @@ class InventoryService(
                     commands.append(command_parser[0])
             return commands
 
+        lookup = smart_map_lookup(candidates, slot_view) if self.system.truenas.platform == "quantastor" else None
+        direct = self._smart_ssh_attempts(lookup.direct if lookup else candidates, device_type)
+        initial = [lookup.command] if lookup and lookup.command else [attempt[2] for attempt in direct[:1]]
+        if not initial:
+            return None, lookup.resolve({}, self._smartctl_ssh_failure)[1] if lookup else None
+
+        def host_attempts(by_command: dict[str, SSHCommandResult]):
+            if not lookup:
+                return direct, None
+            paths, error = lookup.resolve(by_command, self._smartctl_ssh_failure)
+            return self._smart_ssh_attempts(paths, device_type), error
+
         last_error: str | None = None
+        map_error: SmartSshFailure | None = None
         with perf_stage(
             "smart.ssh.fetch",
             candidate_count=len(candidates),
@@ -7911,6 +7951,7 @@ class InventoryService(
             for target_host in host_candidates:
                 def planner(results: list[SSHCommandResult]) -> list[str]:
                     result_by_command = {result.command: result for result in results}
+                    attempts, _ = host_attempts(result_by_command)
                     skipped_candidate: str | None = None
                     for attempt in attempts:
                         candidate, _device_path, json_command, _text_command, _nvme_parsers = attempt
@@ -7933,13 +7974,17 @@ class InventoryService(
 
                 planned_results = await self._run_ssh_planned_commands(
                     planner,
-                    initial_commands=[attempts[0][2]],
+                    initial_commands=initial,
                     host=target_host,
                 )
-                result_by_command = {
-                    result.command: result
-                    for result in planned_results
-                }
+                result_by_command = {result.command: result for result in planned_results}
+                attempts, error = host_attempts(result_by_command)
+                # Backoff and connection refusals can return without invoking the
+                # planner. A standby without active maps must not hide an owner error.
+                if error and error.kind in {"unsupported_dm", "unverified_dm", "invalid_map_reply"}:
+                    map_error = map_error or error
+                elif error:
+                    last_error = last_error or error
                 skipped_candidate: str | None = None
                 for attempt in attempts:
                     candidate, device_path, json_command, text_command, nvme_parsers = attempt
@@ -8002,7 +8047,7 @@ class InventoryService(
                     )
                     skipped_candidate = candidate
 
-        return None, last_error
+        return None, last_error or map_error
 
     def _smartctl_ssh_failure(self, result: SSHCommandResult, device_path: str) -> SmartSshFailure:
         device = _public_device_path(device_path)
@@ -10256,6 +10301,7 @@ class InventoryService(
             return ses_data.ses_slot_candidates
 
         selected_enclosure_aliases: set[str] = set()
+        logical_ids: set[str] = set()
         for row in self._quantastor_hw_enclosure_rows(raw_data):
             owner_id = normalize_text(
                 str(row.get("storageSystemId")) if row.get("storageSystemId") is not None else None
@@ -10265,6 +10311,12 @@ class InventoryService(
             row_id = self._quantastor_hw_enclosure_id(row)
             if selected_enclosure_id and row_id != selected_enclosure_id:
                 continue
+            # The SES primary logical identifier need not be the port SAS address.
+            for key in ("logicalId", "logical_id"):
+                value = (normalize_value_text(row.get(key)) or "").lower()
+                logical_id = normalize_hex_identifier(value.replace(":", "").replace("-", ""))
+                if logical_id and logical_id != "0":
+                    logical_ids.add(logical_id)
             for key in ("id", "enclosureId", "enclosure_id", "sasAddress", "sas_address", "wwn", "wwid"):
                 value = normalize_value_text(row.get(key))
                 if not value:
@@ -10281,19 +10333,29 @@ class InventoryService(
             normalized_hex = normalize_hex_identifier(enclosure_id)
             if normalized_hex:
                 aliases.add(normalized_hex)
-            if aliases & selected_enclosure_aliases:
+            # Count each shelf once. Disagreeing aliases must never pick a winner.
+            if normalized_hex in logical_ids or aliases & selected_enclosure_aliases:
                 selected_enclosures.append(enclosure)
 
         if not selected_enclosures and selected_enclosure_id is None:
-            profile_matches = [
-                enclosure
-                for enclosure in ses_data.ses_enclosures
-                if enclosure.profile_id == selected_profile_id
-            ]
-            if len(profile_matches) == 1:
-                selected_enclosures = profile_matches
-            elif len(ses_data.ses_enclosures) == 1:
-                selected_enclosures = list(ses_data.ses_enclosures)
+            # On HA grids the last reachable shelf may belong to the peer.
+            # Scope weaker profile/single-shelf guesses to the reporting host.
+            eligible = ses_data.ses_enclosures
+            if self._quantastor_has_several_nodes(raw_data):
+                if logical_ids:
+                    return {}
+                host = self._configured_quantastor_host_for_system(selected_system_id, raw_data=raw_data)
+                # A merged shelf retains only its first host at enclosure level.
+                eligible = [
+                    e for e in eligible
+                    if self._quantastor_hosts_match(e.ssh_host, host) or any(
+                        self._quantastor_hosts_match(target.get("ssh_host"), host)
+                        for slot in chain(e.slots.values(), e.unmapped_slots)
+                        for target in slot.control_targets if isinstance(target, dict)
+                    )
+                ]
+            profile_matches = [e for e in eligible if e.profile_id == selected_profile_id]
+            selected_enclosures = profile_matches if len(profile_matches) == 1 else eligible
 
         if len(selected_enclosures) != 1:
             return {}
@@ -10363,12 +10425,18 @@ class InventoryService(
                 else parse_size_to_bytes(disk.get("size"))
             )
             disk_id = normalize_value_text(disk.get("id"))
-            identifier, _ = resolve_persistent_id(
-                normalize_text(disk.get("wwn")),
-                normalize_text(disk.get("eui64")),
-                normalize_text(disk.get("devicePath")),
-                disk_id,
-            )
+            wwn, eui = disk.get("wwn"), disk.get("eui64")
+            lunid = quantastor_lun(disk) or reported_lun(wwn) or reported_lun(disk.get("scsiId"))
+            path = normalize_text(disk.get("devicePath"))
+            identifier, label = resolve_persistent_id(reported_lun(wwn), reported_lun(eui), path, disk_id)
+            # Empty fields never supplied an ID. Only replace a discarded
+            # placeholder, not an existing path-based identity, on upgrade.
+            if not label and identifier == path and any(
+                isinstance(value, str) and value.strip() and is_placeholder_lun(value) for value in (wwn, eui)
+            ):
+                identifier = lunid or disk_id
+            if identifier and is_placeholder_lun(identifier):
+                identifier = None
             health = self._quantastor_text(disk.get("healthStatus"), disk.get("status"))
             pool_id = normalize_text(
                 str(disk.get("storagePoolId") or disk.get("poolId"))
@@ -10459,7 +10527,7 @@ class InventoryService(
                     identifier=identifier,
                     health=health,
                     pool_name=pool_names.get(pool_id),
-                    lunid=normalize_text(disk.get("wwn") or disk.get("scsiId")),
+                    lunid=lunid,
                     bus=normalize_text(disk.get("transportType") or disk.get("protocol") or disk.get("mediaInterface")),
                     temperature_c=self._extract_quantastor_int(disk, "temperature", "currentTemperature", "currTemp"),
                     last_smart_test_type=None,
@@ -12313,7 +12381,7 @@ class InventoryService(
                 else None
             ),
             transport_protocol=transport_protocol,
-            logical_unit_id=normalize_text(raw_disk.get("wwn") or raw_disk.get("scsiId")) or slot_view.logical_unit_id,
+            logical_unit_id=quantastor_lun(raw_disk) or slot_view.logical_unit_id,
             sas_address=normalize_hex_identifier(raw_disk.get("sasAddress")) or slot_view.sas_address,
             attached_sas_address=normalize_hex_identifier(
                 raw_disk.get("attachedSasAddress")
@@ -16158,8 +16226,8 @@ class InventoryService(
             led_supported = False
             led_backend = None
             led_reason = (
-                "Bay lights cannot be controlled on this QuantaStor cluster: the appliance rejected the "
-                "identify command and no SES enclosure was reachable over SSH."
+                "Bay lights are unavailable: no SES enclosure target was matched for this bay."
+                if self.system.ssh.enabled else "Bay lights are unavailable: SSH is disabled."
             )
         elif self.system.truenas.platform == "esxi":
             led_supported = False
@@ -16587,7 +16655,6 @@ class InventoryService(
                 host_targets: list[dict[str, Any]] = host_targets,
                 commands: list[str] = commands,
             ) -> list[str]:
-                nonlocal locate_attempted
                 for target, preflight in zip(host_targets, results, strict=True):
                     if not preflight.ok:
                         raise self._led_command_failure(
@@ -16597,8 +16664,6 @@ class InventoryService(
                         )
                     if parse_sg_ses_enclosure_logical_id(preflight.stdout) != normalize_text(target.get("enclosure_id")):
                         raise self._led_target_moved(slot_view, not_dispatched=not locate_attempted)
-                if commands:
-                    locate_attempted = True
                 return commands
 
             try:
@@ -16729,7 +16794,7 @@ class InventoryService(
         *,
         then: Callable[[list[SSHCommandResult]], list[str]] | None = None,
     ) -> list[tuple[SSHCommandResult, float]]:
-        """Run locate commands over one short session of their own.
+        """Lease one exclusive connection for a locate sequence.
 
         ``then`` sees the first commands' results and returns the next
         commands for the same session, or raises to stop before them. The
@@ -16765,23 +16830,9 @@ class InventoryService(
             busy.not_dispatched = True  # No SSH session was opened for this attempt.
             raise busy from exc
         try:
-            session = probe.open_session()
-            results: list[tuple[SSHCommandResult, float]] = []
-            try:
-                pending = list(commands)
-                while pending:
-                    for command in pending:
-                        started = time.perf_counter()
-                        result = await session.run_command_owned(command)
-                        results.append((result, max(0.0, time.perf_counter() - started)))
-                    if then is None:
-                        break
-                    pending, then = then([result for result, _duration in results]), None
-            finally:
-                await session.close_owned()
+            return await self._run_locate_commands(probe.open_session(locate=True), commands, then)
         finally:
             admission.release()
-        return results
 
     @staticmethod
     def _led_target_needs_snapshot_reread(slot_view: SlotView) -> bool:
@@ -16825,7 +16876,7 @@ class InventoryService(
         self._led_slot_targets.pop((request_scope, slot), None)
 
     def _led_ssh_semaphore_for_host(self, host: str | None) -> asyncio.Semaphore:
-        key = self._optional_ssh_backoff_key(host)
+        key = self._ssh_host_key(host)
         semaphore = self._led_ssh_semaphores.get(key)
         if semaphore is None:
             semaphore = self._led_ssh_semaphores[key] = asyncio.Semaphore(LED_SSH_SESSIONS_PER_HOST)
@@ -16895,13 +16946,7 @@ class InventoryService(
                 return await session.run_command_owned(command, timeout_seconds=timeout_seconds)
         if isinstance(ssh_probe, SSHProbe):
             async with self._ssh_session_lock_for_host(host):
-                target_host = normalize_text(host)
-                if not target_host or target_host == normalize_text(self.system.ssh.host):
-                    if timeout_seconds is None:
-                        return await ssh_probe.run_command(command)
-                    return await ssh_probe.run_command(command, timeout_seconds=timeout_seconds)
-
-                probe = self._ssh_probe_for_host(target_host)
+                probe = self._ssh_probe_for_host(normalize_text(host))
                 if timeout_seconds is None:
                     return await probe.run_command(command)
                 return await probe.run_command(command, timeout_seconds=timeout_seconds)
@@ -16969,8 +17014,11 @@ class InventoryService(
             for command in commands
         ]
 
-    def _optional_ssh_backoff_key(self, host: str | None = None) -> str:
-        return normalize_text(host) or normalize_text(self.system.ssh.host) or UNSCOPED_KEY
+    def _ssh_host_key(self, host: str | None = None) -> str:
+        return self._ssh_budget.host_key(normalize_text(host) or normalize_text(self.system.ssh.host) or UNSCOPED_KEY)
+
+    def _optional_ssh_backoff_key(self, host: str | None = None) -> tuple[str, int]:
+        return self._ssh_host_key(host), self.system.ssh.port
 
     def _ssh_probe_for_host(self, target_host: str | None) -> SSHProbe:
         """The system's probe for its own host; one kept probe for each other host."""
@@ -16981,11 +17029,14 @@ class InventoryService(
             probe = self._ssh_host_probes[target_host] = SSHProbe(
                 self.system.ssh.model_copy(update={"host": target_host}),
                 idle_seconds=getattr(self.ssh_probe, "idle_seconds", 0.0),
+                budget=getattr(self.ssh_probe, "budget", None),
+                connect_limit=self.settings.app.ssh_connect_limit_per_120s,
+                syn_retries=self.settings.app.ssh_syn_retries,
             )
         return probe
 
     def _ssh_session_lock_for_host(self, host: str | None = None) -> asyncio.Lock:
-        key = self._optional_ssh_backoff_key(host)
+        key = self._ssh_host_key(host)
         lock = self._ssh_session_locks.get(key)
         if lock is None:
             lock = asyncio.Lock()
@@ -17001,27 +17052,21 @@ class InventoryService(
         backoff_until = self._optional_ssh_backoff_until.get(key)
         if backoff_until is None or utcnow() >= backoff_until:
             return None
-        message = (
-            "Skipping optional SSH command batch after a recent connection startup failure; "
-            f"retry after {backoff_until.isoformat()}."
-        )
-        failure = SSHLocalFailure("retry_backoff", retry_after=backoff_until)
-        return [
-            SSHCommandResult(command=command, ok=False, stderr=message, exit_code=255, local_failure=failure)
-            for command in commands
-        ]
+        return self._paused_ssh_results(commands, backoff_until)
 
     def _record_optional_ssh_batch_failure(self, results: list[SSHCommandResult], host: str | None = None) -> None:
-        if not self._is_ssh_connection_startup_failure(results):
-            return
         key = self._optional_ssh_backoff_key(host)
-        self._optional_ssh_backoff_until[key] = utcnow() + timedelta(
-            seconds=OPTIONAL_SSH_BATCH_FAILURE_BACKOFF_SECONDS
-        )
+        if not self._is_ssh_connection_startup_failure(results):
+            # A response proves a working session. A local budget refusal or
+            # an empty plan must not reset a run of connection failures.
+            if any(result.ok or result.local_failure is None for result in results):
+                self._ssh_budget.refresh_pauses.pop(key, None)
+            return
+        seconds = OPTIONAL_SSH_BATCH_FAILURE_BACKOFF_SECONDS + random.randint(0, 30)
+        refresh = self._ssh_budget.pause(key, utcnow(), seconds)
         logger.warning(
-            "Optional SSH command batches for %s are paused for %ss after a connection startup failure.",
-            key,
-            OPTIONAL_SSH_BATCH_FAILURE_BACKOFF_SECONDS,
+            "Optional SSH command batches paused: system=%s reason=connection_startup "
+            "retry_seconds=%d refresh_retry_seconds=%d", _log_safe_host(self.system.id), seconds, refresh,
         )
 
     @staticmethod
@@ -17053,50 +17098,6 @@ class InventoryService(
         )
         return collapsed
 
-    @staticmethod
-    def _optional_ssh_transport_failure(
-        results: Iterable[SSHCommandResult],
-    ) -> tuple[str, int | None, str | None] | None:
-        """One local failure shared by every result, or None.
-
-        The category, and the retry time of a paused host, come from the
-        failure this process recorded, never from the result's text.
-        """
-        result_list = list(results)
-        if not result_list:
-            return None
-        failures = [
-            local_failure
-            for result in result_list
-            if not result.ok and isinstance(local_failure := getattr(result, "local_failure", None), SSHLocalFailure)
-        ]
-        if len(failures) != len(result_list):
-            return None
-        reasons = {failure.reason for failure in failures}
-        if len(reasons) != 1:
-            return None
-        reason = next(iter(reasons))
-        exit_codes = {result.exit_code for result in result_list}
-        exit_code = next(iter(exit_codes)) if len(exit_codes) == 1 else None
-        retry_at: str | None = None
-        if reason == "retry_backoff":
-            retry_times = {failure.retry_after for failure in failures}
-            retry_after = next(iter(retry_times)) if len(retry_times) == 1 else None
-            if isinstance(retry_after, datetime):
-                retry_at = retry_after.isoformat()
-        return reason, exit_code, retry_at
-
-    @staticmethod
-    def _is_ssh_connection_startup_failure(results: list[SSHCommandResult]) -> bool:
-        if not results:
-            return False
-        return all(
-            not result.ok
-            and isinstance(local_failure := getattr(result, "local_failure", None), SSHLocalFailure)
-            and local_failure.reason in SSH_CONNECTION_STARTUP_FAILURE_REASONS
-            for result in results
-        )
-
     async def _run_ssh_planned_commands(
         self,
         planner: Any,
@@ -17115,9 +17116,7 @@ class InventoryService(
             return backoff_results
 
         if isinstance(self.ssh_probe, SSHProbe):
-            results = await self._queue_ssh_plan(planner, initial_list, host)
-            self._record_optional_ssh_batch_failure(results, host)
-            return results
+            return await self._queue_ssh_plan(planner, initial_list, host)
 
         results: list[SSHCommandResult] = []
         seen_commands: set[str] = set()
@@ -17142,14 +17141,11 @@ class InventoryService(
     ) -> list[SSHCommandResult]:
         """Run one command plan on the host's next shared SSH connection.
 
-        A SMART grid asks for one plan per bay. Plans that arrive while the
-        host's connection is busy wait for the next round, and each round opens
-        one connection (one handshake and host-key check) and runs its plans on
-        parallel channels. The per-host lock is held for each round, as it was
-        for a single plan, and released between rounds, so other SSH work on the
-        host waits at most one round.
+        A SMART grid asks for one plan per bay. Each round runs the queued plans
+        on parallel channels of one connection, reusing an idle one if possible.
+        Release both locks between rounds so inventory and operator calls get a turn.
         """
-        key = self._optional_ssh_backoff_key(host)
+        key = self._ssh_host_key(host)
         future: asyncio.Future[list[SSHCommandResult]] = asyncio.get_running_loop().create_future()
         self._ssh_plan_queues.setdefault(key, []).append((planner, initial_commands, future))
         drain = self._ssh_plan_drains.get(key)
@@ -17170,14 +17166,17 @@ class InventoryService(
                     await asyncio.sleep(0)
                 if not queue:
                     break
-                # Each round takes the host lock on its own, so SSH work already
-                # waiting on this host (an LED action, a disk-sync poll) runs
-                # between rounds instead of after the whole grid.
-                async with self._ssh_session_lock_for_host(host):
+                # Do not hold the operator lock while waiting for inventory.
+                endpoint = self._optional_ssh_backoff_key(host)
+                async with self._ssh_budget.read_lock(*endpoint), self._ssh_session_lock_for_host(host):
                     batch = list(queue)
                     queue.clear()
                     try:
-                        if len(batch) == 1:
+                        # A prior round or the refresh may have failed while we waited.
+                        until = self._optional_ssh_backoff_until.get(endpoint)
+                        if until is not None and utcnow() < until:
+                            outcomes = [self._paused_ssh_results(commands, until) for _, commands, _ in batch]
+                        elif len(batch) == 1:
                             planner, commands, _future = batch[0]
                             outcomes = [await probe.run_planned_commands(planner, initial_commands=commands)]
                         else:
@@ -17185,6 +17184,7 @@ class InventoryService(
                                 [(planner, commands) for planner, commands, _future in batch],
                                 max_parallel_channels=min(len(batch), MAX_PARALLEL_CHANNELS_PER_CONNECTION),
                             )
+                        self._record_optional_ssh_batch_failure([r for group in outcomes for r in group], host)
                     except asyncio.CancelledError:
                         for _planner, _commands, future in batch:
                             future.cancel()
@@ -17241,20 +17241,17 @@ class InventoryService(
             return backoff_results
 
         if isinstance(self.ssh_probe, SSHProbe):
-            async with self._ssh_session_lock_for_host(host):
-                target_host = normalize_text(host)
-                if not target_host or target_host == normalize_text(self.system.ssh.host):
-                    if stdin_data is None:
-                        results = await self.ssh_probe.run_commands(command_list)
-                    else:
-                        results = await self.ssh_probe.run_commands(command_list, stdin_data=stdin_data)
+            probe = self._ssh_probe_for_host(normalize_text(host))
+            key = self._optional_ssh_backoff_key(host)
+            async with self._ssh_budget.read_lock(*key), self._ssh_session_lock_for_host(host):
+                backoff_results = self._optional_ssh_backoff_failure_results(command_list, host)
+                if backoff_results is not None:
+                    return backoff_results
+                if stdin_data is None:
+                    results = await probe.run_commands(command_list)
                 else:
-                    probe = self._ssh_probe_for_host(target_host)
-                    if stdin_data is None:
-                        results = await probe.run_commands(command_list)
-                    else:
-                        results = await probe.run_commands(command_list, stdin_data=stdin_data)
-            self._record_optional_ssh_batch_failure(results, host)
+                    results = await probe.run_commands(command_list, stdin_data=stdin_data)
+                self._record_optional_ssh_batch_failure(results, host)
             if results:
                 return results
 
@@ -17663,8 +17660,18 @@ class InventoryService(
         # Compare overlapping disk identifiers; absence is not contradiction.
         expected = slot_view.logical_unit_id
         returned = summary.logical_unit_id
-        return bool(expected and returned and
-                    normalize_hex_identifier(expected) != normalize_hex_identifier(returned))
+        if not expected or not returned:
+            return False
+        left, right = canonical_lun(expected), canonical_lun(returned)
+        if left is None:
+            # Opaque IDs such as ESXi mpx. paths must still agree.
+            return not is_placeholder_lun(expected) and expected.strip().lower() != returned.strip().lower()
+        if left == right:
+            return False
+        # SMART parsers remove hex padding. Preserve that comparison without
+        # treating two different non-hex identifiers as equal.
+        numeric = normalize_hex_identifier(left)
+        return numeric is None or numeric != normalize_hex_identifier(right)
 
     @staticmethod
     def _parse_smart_payload_for_slot(

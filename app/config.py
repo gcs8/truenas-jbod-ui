@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, f
 from app.config_errors import ConfigurationError, describe_validation_error, format_location
 from app.env_values import annotation_is_text, env_is_set
 from app.secret_files import load_secret_environment_value
+from app.services.external_ssh_keys import platform_key_binding
 from app.slot_layout import normalize_slot_layout, validate_slot_layout
 
 logger = logging.getLogger(__name__)
@@ -152,6 +153,8 @@ class AppConfig(BaseModel):
     release_check_timeout_seconds: float = 5.0
     startup_warm_cache_enabled: bool = False
     startup_warm_smart_enabled: bool = False
+    ssh_connect_limit_per_120s: int = Field(default=4, ge=3, le=120)
+    ssh_syn_retries: int = Field(default=2, ge=1, le=2)
     smart_batch_max_concurrency: int = 12
     smart_prefetch_delay_ms: int = 120
     smart_prefetch_strategy: Literal["auto", "single", "chunked"] = "auto"
@@ -379,6 +382,7 @@ class SSHConfig(BaseModel):
     ha_nodes: list[HANodeConfig] = Field(default_factory=list)
     port: int = 22
     user: str = ""
+    key_id: str | None = None
     key_path: str = "/run/ssh/id_truenas"
     password: str = ""
     sudo_password: str = ""
@@ -788,6 +792,8 @@ ENV_OVERRIDES: dict[str, tuple[str, ...]] = {
     "RELEASE_CHECK_TIMEOUT_SECONDS": ("app", "release_check_timeout_seconds"),
     "APP_STARTUP_WARM_CACHE_ENABLED": ("app", "startup_warm_cache_enabled"),
     "APP_STARTUP_WARM_SMART_ENABLED": ("app", "startup_warm_smart_enabled"),
+    "APP_SSH_CONNECT_LIMIT_PER_120S": ("app", "ssh_connect_limit_per_120s"),
+    "APP_SSH_SYN_RETRIES": ("app", "ssh_syn_retries"),
     "APP_SMART_BATCH_MAX_CONCURRENCY": ("app", "smart_batch_max_concurrency"),
     "APP_SMART_PREFETCH_DELAY_MS": ("app", "smart_prefetch_delay_ms"),
     "APP_SMART_PREFETCH_STRATEGY": ("app", "smart_prefetch_strategy"),
@@ -1641,6 +1647,12 @@ def _normalize_systems(settings: Settings) -> Settings:
                 suffix += 1
             system_id = f"{system_id}-{suffix}"
         seen_ids.add(system_id)
+        # Only saved reader settings migrate. Never reinterpret an Admin login
+        # path or guess a platform key from SSHConfig's implicit default.
+        key_id, path = platform_key_binding(
+            system.ssh.key_id, system.ssh.key_path if "key_path" in system.ssh.model_fields_set else "",
+            managed=Path(settings.config_file).parent / "ssh",
+        )
         normalized_systems.append(
             system.model_copy(
                 update={
@@ -1648,6 +1660,7 @@ def _normalize_systems(settings: Settings) -> Settings:
                     "label": normalize_text(system.label) or system_id.replace("-", " ").title(),
                     "ssh": system.ssh.model_copy(
                         update={
+                            **({"key_id": key_id, "key_path": path} if key_id else {}),
                             "extra_hosts": [
                                 host
                                 for host in (
@@ -1854,6 +1867,9 @@ def load_settings(
     Secret-file environment overrides retain their own bounded reader.
     """
     defaults = Settings().model_dump()
+    # Let SSHConfig supply its runtime fallback on legacy single-system installs.
+    # Admin needs model_fields_set to distinguish it from an explicit choice.
+    defaults["ssh"].pop("key_path")
     config_path = Path(os.getenv("APP_CONFIG_PATH", defaults["config_file"]))
     yaml_config = _load_yaml_config(config_path, read_yaml_file, captured_files)
     merged = _deep_merge(defaults, yaml_config)
