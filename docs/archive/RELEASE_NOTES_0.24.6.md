@@ -45,4 +45,4 @@ Without Docker controls, **Containers** shows versions and response times when a
 - The UI no longer reports `degraded` for a readable, read-only `known_hosts` file when every enabled SSH system sharing it uses strict checking. Create the file and verify the pins before mounting it read-only. Automatic pinning needs UI write access. **Trust this host key** needs Admin write access to the folder. Refs #1873.
 - If the configured `known_hosts` path points to a directory, a dangling symlink or another non-regular file, UI `/healthz` now reports `down` (HTTP 503) with or without strict checking. Check the bind mount and point `ssh.known_hosts_path` or `SSH_KNOWN_HOSTS_PATH` at a regular file. Refs #1873.
 
-For earlier upgrades, see the [v0.24.5 notes](RELEASE_NOTES_0.24.5.md) and [Upgrading](https://github.com/gcs8/truenas-jbod-ui/wiki/Upgrading). See the [changelog](../CHANGELOG.md) for the full change list.
+For earlier upgrades, see the [v0.24.5 notes](../RELEASE_NOTES_0.24.5.md) and [Upgrading](https://github.com/gcs8/truenas-jbod-ui/wiki/Upgrading). See the [changelog](../../CHANGELOG.md) for the full change list.

@@ -3,7 +3,7 @@
 See the [releases page](https://github.com/gcs8/truenas-jbod-ui/releases) for the
 latest published release. The [v0.24.7 release notes](./RELEASE_NOTES_0.24.7.md)
 and `CHANGELOG.md` explain what changed and what to check before upgrading. The
-[v0.24.6 release notes](./RELEASE_NOTES_0.24.6.md),
+[v0.24.6 release notes](./archive/RELEASE_NOTES_0.24.6.md),
 [v0.24.5 release notes](./RELEASE_NOTES_0.24.5.md),
 [v0.24.4 release notes](./archive/RELEASE_NOTES_0.24.4.md),
 [v0.24.3 release notes](./archive/RELEASE_NOTES_0.24.3.md),

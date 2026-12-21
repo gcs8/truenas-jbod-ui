@@ -37,4 +37,4 @@ The first slow collection that skips a due cleanup for lack of a usable FULL bac
 - On NVMe heat-map tiles, only the line showing the serial number and pool has better contrast. The slot label and device name remain dim. Long Storage Fabric diagnostic events now wrap inside their cards. Refs #1903, #1904, [#1922](https://github.com/gcs8/truenas-jbod-ui/issues/1922).
 - The Python base image and runtime dependencies were refreshed, including boto3, FastAPI, Uvicorn, PyYAML and the Prometheus client. Refs #1887, #1888.
 
-For earlier upgrades, see the [v0.24.6 notes](RELEASE_NOTES_0.24.6.md) and [Upgrading](https://github.com/gcs8/truenas-jbod-ui/wiki/Upgrading). See the [changelog](../CHANGELOG.md) for the full change list.
+For earlier upgrades, see the [v0.24.6 notes](archive/RELEASE_NOTES_0.24.6.md) and [Upgrading](https://github.com/gcs8/truenas-jbod-ui/wiki/Upgrading). See the [changelog](../CHANGELOG.md) for the full change list.
