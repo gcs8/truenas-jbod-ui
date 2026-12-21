@@ -30,11 +30,12 @@ Checkout and Python setup reuse the repository's full action commit pins.
 
 Actionlint receives an explicit, nonempty `-shellcheck` executable path after
 all three tool versions are checked. Missing ShellCheck fails the job instead
-of silently losing shell coverage. `.github/actionlint.yaml` only registers
-the existing dispatch-only trial's custom runner label. It suppresses no
-rules. Two per-command SC2016 comments in the image-digest summary explain
-literal Markdown backticks in single-quoted printf format strings. The
-format strings and publication behavior remain unchanged.
+of silently losing shell coverage. `.github/actionlint.yaml` registers the
+dispatch-only trial's custom label and `ubuntu-26.04`, a GitHub-hosted label
+that actionlint 1.7.12 does not yet recognize. It suppresses no rules. Two
+per-command SC2016 comments in the image-digest summary explain literal
+Markdown backticks in single-quoted printf format strings. The format
+strings and publication behavior remain unchanged.
 
 Zizmor runs with `--offline --no-config --no-ignores --strict-collection`,
 `--persona=regular`, and the explicit `--format=json-v1` output contract.
