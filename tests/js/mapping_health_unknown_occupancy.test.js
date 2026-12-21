@@ -283,3 +283,43 @@ test("Storage Fabric renders an unread bay as unknown, not no", () => {
   assert.match(sandbox.metricRows({ present: "unknown" }), /<span>present<\/span>\s*<strong>unknown<\/strong>/);
   assert.match(sandbox.metricRows({ present: false }), /<span>present<\/span>\s*<strong>no<\/strong>/);
 });
+
+test("mapping health reports disputed bays, duplicates, and unplaced disks", () => {
+  const { summarizeMappingHealth, stateLabel, slotPrimaryLabel, mappingSourceLabel } = load([
+    "summarizeMappingHealth",
+    "stateLabel",
+    "slotPrimaryLabel",
+    "mappingSourceLabel",
+    "platformMappingSourceLabel",
+  ]);
+  const disputedSlot = {
+    slot: 0,
+    state: "unmapped",
+    present: true,
+    mapping_source: "disputed",
+    raw_status: { mapping_disputed: true },
+  };
+  const result = summarizeMappingHealth([disputedSlot, { slot: 1, state: "healthy", present: true }], 2, {
+    enclosure_count: 1,
+    duplicate_disk_view_count: 1,
+    unplaced_disk_count: 1,
+  });
+  assert.equal(result.tone, "warning");
+  assert.equal(result.disputed, 1);
+  assert.equal(
+    result.headline,
+    "1 bay has a disputed assignment. 1 disk is shown in two bays. 1 disk is not shown in any bay.",
+  );
+  // Multi-enclosure snapshots must not warn on enclosure-local unplaced_disk_count.
+  const multi = summarizeMappingHealth(
+    [{ slot: 0, state: "healthy", present: true }, { slot: 1, state: "healthy", present: true }],
+    2,
+    { enclosure_count: 2, duplicate_disk_view_count: 0, unplaced_disk_count: 5 },
+  );
+  assert.equal(multi.tone, "ok");
+  assert.equal(multi.headline, "All 2 disks are in known bays.");
+  assert.equal(stateLabel(disputedSlot), "Disputed");
+  assert.equal(slotPrimaryLabel(disputedSlot), "DISPUTED");
+  assert.equal(mappingSourceLabel("disputed"), "disputed assignment");
+  assert.match(APP_SOURCE, /const showLedControls = !state\.snapshotMode && !slot\.raw_status\?\.mapping_disputed/);
+});

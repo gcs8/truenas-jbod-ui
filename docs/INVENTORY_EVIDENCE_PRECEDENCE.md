@@ -60,6 +60,14 @@ BMC, StorCLI, appliance APIs, and vendor tools do not enter the SES merge at an 
 
 A live SES empty result is checked before a stored manual mapping. The mapping remains in the mapping store, but the slot renders empty, omits the mapping's disk identity, reports `mapping_source="ses-empty"`, and includes a stale-mapping annotation. An operator can then inspect or recalibrate the preserved mapping.
 
+When nothing contradicts a stored manual mapping (including on a bay with no hardware evidence), it keeps its documented precedence and resolves with the mapping's source (normally `manual`). When a saved assignment records a `serial`, lookup never falls back to a reusable `device_name` if that serial is not found; a `gptid` fallback is admitted only when the matched record has no conflicting serial.
+
+When the enclosure contradicts a stored manual mapping on CORE, SCALE, Linux, or QuantaStor, the resolver never silently chooses one disk over the other:
+
+- If hardware evidence for the bay names a different disk (or identifies a disk while the saved assignment's disk cannot be found), the bay is marked disputed (`mapping_source="disputed"`, `state="unmapped"`, `raw_status.mapping_disputed=true`).
+- If the disk claimed by a saved assignment is also reported by the enclosure in another bay, or if two saved assignments claim the same disk, the saved-assignment bay(s) are marked disputed while any hardware-reported bay keeps its reading.
+- Disputed bays omit resolved disk identity, carry a warning and bay note naming both disks or the conflicting bay(s), hide Locate controls on the page, and refuse Locate requests on the server until the saved assignment is updated or cleared. Updating or clearing the saved assignment remains allowed even when bay occupancy is otherwise unknown.
+
 ## Disk-resolution order and labels
 
 The platform correlation layer stops at the first usable match in this order:
@@ -67,16 +75,17 @@ The platform correlation layer stops at the first usable match in this order:
 | Order | Evidence | `mapping_source` |
 |---:|---|---|
 | 1 | Authoritative live SES empty evidence | `ses-empty` |
-| 2 | Stored mapping matched by serial, GPTID, or device | The mapping's source, normally `manual` |
-| 3 | Quantastor SAS-address match | `sas-address` |
-| 4 | Exact appliance API enclosure and slot | `api-slot` |
-| 5 | Kernel enclosure binding | `enclosure-sysfs` |
-| 6 | Other SES device name | `device-name` |
-| 7 | Unscoped appliance API slot fallback | `api-slot-fallback` |
-| 8 | Device, serial, or GPTID hint | `device-hint`, `serial-hint`, or `gptid-hint` |
-| 9 | General SAS-address match | `sas-address` |
-| 10 | Parsed SES slot-to-device map | `ses-slot-map` |
-| 11 | No disk match | `unknown` |
+| 2 | Stored mapping contradicted by enclosure evidence or another bay | `disputed` |
+| 3 | Stored mapping matched with no contradiction | The mapping's source, normally `manual` |
+| 4 | Quantastor SAS-address match | `sas-address` |
+| 5 | Exact appliance API enclosure and slot | `api-slot` |
+| 6 | Kernel enclosure binding | `enclosure-sysfs` |
+| 7 | Other SES device name | `device-name` |
+| 8 | Unscoped appliance API slot fallback | `api-slot-fallback` |
+| 9 | Device, serial, or GPTID hint | `device-hint`, `serial-hint`, or `gptid-hint` |
+| 10 | General SAS-address match | `sas-address` |
+| 11 | Parsed SES slot-to-device map | `ses-slot-map` |
+| 12 | No disk match | `unknown` |
 
 Platform builders can supply a more specific direct source when they resolve a disk before this shared sequence. Current values include `storcli-slot`, `bmc-slot`, and `ubntstorage`.
 

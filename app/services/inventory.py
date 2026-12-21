@@ -90,6 +90,10 @@ from app.services.disk_sync_status import (
     _parse_disk_inventory_sync_job_id,
 )
 from app.services.inventory_accounting import DiskRetentionAccounting, build_disk_retention_accounting
+from app.services.mapping_disputes import (
+    DiskResolution, apply_resolution_to_raw_status, dispute_led_reason,
+    finalize_slot_resolution, match_manual_mapping, reconcile_enclosure_mapping_disputes,
+)
 from app.services.inventory_led_dispatch import InventoryLedDispatchMixin
 from app.services.inventory_ssh_failures import (
     SSH_CONNECTION_STARTUP_FAILURE_REASONS as SSH_CONNECTION_STARTUP_FAILURE_REASONS,
@@ -956,13 +960,6 @@ class QuantaStorEnclosureOptionsRead:
         return self.omitted_count > 0
 
 
-@dataclass(frozen=True, slots=True)
-class DiskResolution:
-    disk: DiskRecord | None
-    source: str
-    stale_manual_mapping: bool = False
-
-
 _CorrelationResult = tuple[
     list[SlotView],
     list[EnclosureOption],
@@ -1096,15 +1093,7 @@ class _ManualOnlyStorageViewSlots:
                 **common, occupied=False, presence_known=False, state="unknown", source="placeholder",
                 placement_key="assigned by hand only",
             )
-        live = next(
-            (
-                self.live_slots_by_key[key]
-                for candidate in (mapping.serial, mapping.gptid, mapping.device_name)
-                for key in normalize_lookup_keys(candidate)
-                if key in self.live_slots_by_key
-            ),
-            None,
-        )
+        live = match_manual_mapping(mapping, self.live_slots_by_key)
         if live is None:
             return StorageViewRuntimeSlot(
                 **common, occupied=False, presence_known=False, state=SlotState.unmapped.value,
@@ -1153,8 +1142,10 @@ def _warn_unmatched_mapping(
     disk: DiskRecord | None,
     slot: int,
     target: str,
+    *,
+    disputed: bool = False,
 ) -> None:
-    if mapping and not disk:
+    if mapping and not disk and not disputed:
         warnings.append(f"Manual mapping for slot {slot:02d} did not match any current {target}.")
 
 
@@ -6197,7 +6188,7 @@ class InventoryService(
             slot_view = next((item for item in snapshot.slots if item.slot == slot), None)
         if not slot_view:
             raise self._led_pre_dispatch_error(f"Slot {slot:02d} is not present in the current snapshot.")
-        if not slot_view.led_supported or not slot_view.led_backend:
+        if slot_view.raw_status.get("mapping_disputed") is True or not slot_view.led_supported or not slot_view.led_backend:
             raise self._led_pre_dispatch_error(
                 slot_view.led_reason
                 or f"LED control is not available for slot {slot:02d} on this system."
@@ -6724,7 +6715,7 @@ class InventoryService(
         Nothing can be checked against such a bay, so no editor revision lets
         the write through, and the refusal does not claim the disk changed.
         """
-        if slot_view is not None and slot_occupancy(slot_view) == "unknown":
+        if slot_view is not None and slot_occupancy(slot_view) == "unknown" and slot_view.raw_status.get("mapping_disputed") is not True:
             raise refusal(bind_mapping_revision(revision(), binding))
 
     async def _get_pre_write_snapshot(self, selected_enclosure_id: str | None) -> InventorySnapshot:
@@ -8890,6 +8881,7 @@ class InventoryService(
         loaded_mappings = frame.loaded_mappings
 
         slot_views: list[SlotView] = []
+        slot_mappings: dict[int, ManualMapping] = {}
 
         for slot in frame.actual_slot_ids():
             row_index, column_index = _slot_grid_position(
@@ -8906,6 +8898,8 @@ class InventoryService(
                 allow_legacy_fallback=allow_legacy_mapping_fallback,
                 loaded_entries=loaded_mappings,
             )
+            if mapping is not None:
+                slot_mappings[slot] = mapping
             resolution = self._resolve_disk_for_slot(
                 slot,
                 enclosure_id,
@@ -8918,8 +8912,7 @@ class InventoryService(
                 manual_only=_profile_is_manual_only(frame.selected_profile),
             )
             disk = resolution.disk
-            candidate["mapping_resolution_source"] = resolution.source
-            candidate["stale_manual_mapping"] = resolution.stale_manual_mapping
+            apply_resolution_to_raw_status(candidate, resolution, mapping)
             bmc_disk = self._match_bmc_disk_by_serial(disk, bmc_disks_by_serial)
             if bmc_disk is not None:
                 self._apply_bmc_serial_match_to_raw_slot_status(candidate, bmc_disk, disk)
@@ -8937,14 +8930,14 @@ class InventoryService(
                 api_enclosure_query_failed=raw_data.enclosure_query_failed,
                 bay_peer_devices=_bay_peer_devices(candidate, disk, disks_by_key),
             )
-            _warn_unmatched_mapping(warnings, mapping, disk, slot, "disk")
+            _warn_unmatched_mapping(warnings, mapping, disk, slot, "disk", disputed=resolution.disputed_manual_mapping)
             if slot_view.raw_status.get("pool_membership_conflict") is True:
                 conflict_warning = _CORE_POOL_MEMBERSHIP_CONFLICT_WARNING.format(slot_label=slot_view.slot_label)
                 if conflict_warning not in warnings:
                     warnings.append(conflict_warning)
             slot_views.append(slot_view)
 
-        return frame.result(slot_views)
+        return frame.result(reconcile_enclosure_mapping_disputes(slot_views, slot_mappings, warnings))
 
     def _build_system_disk_virtual_enclosure(
         self,
@@ -9347,6 +9340,7 @@ class InventoryService(
         linux_topology_members = self._build_linux_topology_members(disk_records)
         loaded_mappings = frame.loaded_mappings
         slot_views: list[SlotView] = []
+        slot_mappings: dict[int, ManualMapping] = {}
         selected_meta = frame.selected_meta
         if selected_profile.slot_number_base is not None:
             # Same rule as the SES path: a chassis that prints its bays from 1
@@ -9408,6 +9402,8 @@ class InventoryService(
                 allow_legacy_fallback=allow_legacy_mapping_fallback,
                 loaded_entries=loaded_mappings,
             )
+            if mapping is not None:
+                slot_mappings[slot] = mapping
             resolution = self._resolve_disk_for_slot(
                 slot,
                 selected_option.id,
@@ -9420,12 +9416,7 @@ class InventoryService(
                 manual_only=_profile_is_manual_only(frame.selected_profile),
             )
             disk = resolution.disk
-            raw_slot_status["mapping_resolution_source"] = (
-                resolution.source
-                if resolution.source != "unknown"
-                else normalize_text(raw_slot_status.get("mapping_resolution_source")) or "unknown"
-            )
-            raw_slot_status["stale_manual_mapping"] = resolution.stale_manual_mapping
+            apply_resolution_to_raw_status(raw_slot_status, resolution, mapping, preserve_source_on_unknown=True)
             slot_view = self._build_slot_view(
                 slot=slot,
                 row_index=row_index,
@@ -9438,10 +9429,10 @@ class InventoryService(
                 api_topology_members=linux_topology_members,
                 api_enclosure_ids=set(),
             )
-            _warn_unmatched_mapping(warnings, mapping, disk, slot, "Linux device")
+            _warn_unmatched_mapping(warnings, mapping, disk, slot, "Linux device", disputed=resolution.disputed_manual_mapping)
             slot_views.append(slot_view)
 
-        return frame.result(slot_views, selected_meta=selected_meta)
+        return frame.result(reconcile_enclosure_mapping_disputes(slot_views, slot_mappings, warnings), selected_meta=selected_meta)
 
     def _correlate_esxi_host(
         self,
@@ -9886,6 +9877,7 @@ class InventoryService(
             slot_count = len(slots_to_render)
         loaded_mappings = frame.loaded_mappings
         slot_views: list[SlotView] = []
+        slot_mappings: dict[int, ManualMapping] = {}
 
         for slot in slots_to_render:
             row_index, column_index = _slot_grid_position(
@@ -9901,6 +9893,8 @@ class InventoryService(
                 allow_legacy_fallback=allow_legacy_mapping_fallback,
                 loaded_entries=loaded_mappings,
             )
+            if mapping is not None:
+                slot_mappings[slot] = mapping
             resolution = self._resolve_disk_for_slot(
                 slot,
                 mapping_enclosure_id,
@@ -9913,8 +9907,7 @@ class InventoryService(
                 manual_only=_profile_is_manual_only(frame.selected_profile),
             )
             disk = resolution.disk
-            candidate["mapping_resolution_source"] = resolution.source
-            candidate["stale_manual_mapping"] = resolution.stale_manual_mapping
+            apply_resolution_to_raw_status(candidate, resolution, mapping)
             bmc_disk = self._match_bmc_disk_by_serial(disk, bmc_disks_by_serial)
             if bmc_disk is not None:
                 self._apply_bmc_serial_match_to_raw_slot_status(candidate, bmc_disk, disk)
@@ -9932,11 +9925,11 @@ class InventoryService(
                 api_enclosure_ids=api_enclosure_ids,
                 api_enclosure_query_failed=raw_data.enclosure_query_failed,
             )
-            _warn_unmatched_mapping(warnings, mapping, disk, slot, "disk")
+            _warn_unmatched_mapping(warnings, mapping, disk, slot, "disk", disputed=resolution.disputed_manual_mapping)
             slot_views.append(slot_view)
 
         return frame.result(
-            slot_views,
+            reconcile_enclosure_mapping_disputes(slot_views, slot_mappings, warnings),
             selected_meta=selected_meta,
             layout_slot_count=slot_count,
         )
@@ -10015,6 +10008,7 @@ class InventoryService(
         )
         loaded_mappings = frame.loaded_mappings
         slot_views: list[SlotView] = []
+        slot_mappings: dict[int, ManualMapping] = {}
 
         for slot in frame.actual_slot_ids():
             row_index, column_index = _slot_grid_position(
@@ -10029,6 +10023,8 @@ class InventoryService(
                 allow_legacy_fallback=allow_legacy_mapping_fallback,
                 loaded_entries=loaded_mappings,
             )
+            if mapping is not None:
+                slot_mappings[slot] = mapping
             ses_candidate = quantastor_ses_candidates.get(slot, {})
             # Occupancy is unknown until the SES candidate decides it; a
             # default False here was read as live empty evidence (#1214).
@@ -10051,18 +10047,17 @@ class InventoryService(
                 manual_only=_profile_is_manual_only(frame.selected_profile),
             )
             disk = resolution.disk
-            slot_hints["mapping_resolution_source"] = resolution.source
-            slot_hints["stale_manual_mapping"] = resolution.stale_manual_mapping
+            apply_resolution_to_raw_status(slot_hints, resolution, mapping)
             # A failed disk match is not an empty report when SES reached this
             # bay and left occupancy undecided: the final status keeps it
             # unknown. Without SES, the appliance disk list decides (#1218).
             disputed_bay = bay_claims.resolve("bay", [(selected_option.id, slot)]).state == AMBIGUOUS
             occupancy_undecided = (
-                disk is None and (bool(ses_candidate) or disputed_bay)
+                disk is None and (bool(ses_candidate) or disputed_bay or resolution.disputed_manual_mapping)
                 and not self._slot_has_live_empty_evidence(slot_hints)
             )
             raw_slot_status = {
-                "present": None if occupancy_undecided else disk is not None,
+                "present": True if (resolution.disputed_manual_mapping and resolution.disputed_hardware_disk is not None) else (None if occupancy_undecided else disk is not None),
                 "status": disk.health if disk else (None if occupancy_undecided else "Empty"),
                 "device_hint": disk.path_device_name if disk else None,
                 "device_names": list(dict.fromkeys(disk.smart_devices if disk else [])),
@@ -10078,8 +10073,7 @@ class InventoryService(
                 "disk_raw": disk.raw if disk else None,
             }
             self._merge_quantastor_ses_candidate(raw_slot_status, ses_candidate)
-            raw_slot_status["mapping_resolution_source"] = resolution.source
-            raw_slot_status["stale_manual_mapping"] = resolution.stale_manual_mapping
+            apply_resolution_to_raw_status(raw_slot_status, resolution, mapping)
             bmc_disk = self._match_bmc_disk_by_serial(disk, bmc_disks_by_serial)
             if bmc_disk is not None:
                 self._apply_bmc_serial_match_to_raw_slot_status(raw_slot_status, bmc_disk, disk)
@@ -10096,10 +10090,10 @@ class InventoryService(
                 api_topology_members=api_topology_members,
                 api_enclosure_ids=set(),
             )
-            _warn_unmatched_mapping(warnings, mapping, disk, slot, "Quantastor disk")
+            _warn_unmatched_mapping(warnings, mapping, disk, slot, "Quantastor disk", disputed=resolution.disputed_manual_mapping)
             slot_views.append(slot_view)
 
-        return frame.result(slot_views)
+        return frame.result(reconcile_enclosure_mapping_disputes(slot_views, slot_mappings, warnings))
 
     def _build_quantastor_enclosure_options(
         self,
@@ -15810,87 +15804,49 @@ class InventoryService(
     ) -> DiskResolution:
         if manual_only:
             # A layout whose bay order is unvalidated (#1068): only a saved
-            # manual mapping places a disk. Slot-order evidence, including an
-            # "empty" report, says nothing reliable about this bay.
-            if mapping:
-                for candidate in (mapping.serial, mapping.gptid, mapping.device_name):
-                    if not candidate:
-                        continue
-                    for key in normalize_lookup_keys(candidate):
-                        disk = disks_by_key.get(key)
-                        if disk:
-                            return DiskResolution(disk=disk, source=mapping.source or "manual")
-            return DiskResolution(disk=None, source="unknown")
+            # manual mapping places a disk.
+            disk = match_manual_mapping(mapping, disks_by_key)
+            return DiskResolution(disk=disk, source=mapping.source or "manual") if disk else DiskResolution(disk=None, source="unknown")
 
         if self._slot_has_live_empty_evidence(raw_slot_status):
-            return DiskResolution(
-                disk=None,
-                source="ses-empty",
-                stale_manual_mapping=mapping is not None,
-            )
+            return DiskResolution(disk=None, source="ses-empty", stale_manual_mapping=mapping is not None)
 
-        if mapping:
-            for candidate in (mapping.serial, mapping.gptid, mapping.device_name):
-                if not candidate:
-                    continue
-                for key in normalize_lookup_keys(candidate):
-                    disk = disks_by_key.get(key)
-                    if disk:
-                        return DiskResolution(disk=disk, source=mapping.source or "manual")
-
-        if not allow_slot_fallback:
-            return DiskResolution(disk=None, source="unknown")
-
-        sas_address_hint = normalize_hex_identifier(raw_slot_status.get("sas_address_hint"))
-        if self.system.truenas.platform == "quantastor" and sas_address_hint and sas_address_hint != "0":
-            hinted = disks_by_sas.get(sas_address_hint)
-            if hinted:
-                return DiskResolution(disk=hinted, source="sas-address")
-
-        direct = disks_by_slot.get((enclosure_id, slot)) if enclosure_id is not None else None
-        if direct:
-            return DiskResolution(disk=direct, source="api-slot")
-
-        for candidate in raw_slot_status.get("device_names", []) or []:
-            normalized = normalize_device_name(candidate)
-            if normalized:
-                hinted = disks_by_key.get(normalized.lower())
+        def resolve_hardware() -> DiskResolution:
+            sas_address_hint = normalize_hex_identifier(raw_slot_status.get("sas_address_hint"))
+            if self.system.truenas.platform == "quantastor" and sas_address_hint and sas_address_hint != "0":
+                hinted = disks_by_sas.get(sas_address_hint)
                 if hinted:
+                    return DiskResolution(disk=hinted, source="sas-address")
+            direct = disks_by_slot.get((enclosure_id, slot)) if enclosure_id is not None else None
+            if direct:
+                return DiskResolution(disk=direct, source="api-slot")
+            for candidate in raw_slot_status.get("device_names", []) or []:
+                normalized = normalize_device_name(candidate)
+                if normalized and (hinted := disks_by_key.get(normalized.lower())):
                     device_source = normalize_text(raw_slot_status.get("device_names_source"))
                     source = "enclosure-sysfs" if device_source == "enclosure_sysfs" else "device-name"
                     return DiskResolution(disk=hinted, source=source)
-
-        # Bare slots are admitted only when unambiguous. A known foreign
-        # owner can never be weakened into evidence for this physical bay.
-        direct = disks_by_slot.get((None, slot))
-        if direct and (
-            direct.enclosure_id is None
-            or resolve_physical_mapping_scope(direct.enclosure_id) == resolve_physical_mapping_scope(enclosure_id)
-        ):
-            return DiskResolution(disk=direct, source="api-slot-fallback")
-
-        for source, candidate in (
-            ("device-hint", raw_slot_status.get("device_hint")),
-            ("serial-hint", raw_slot_status.get("serial_hint")),
-            ("gptid-hint", raw_slot_status.get("gptid_hint")),
-        ):
-            for key in normalize_lookup_keys(str(candidate) if candidate is not None else None):
-                hinted = disks_by_key.get(key)
-                if hinted:
-                    return DiskResolution(disk=hinted, source=source)
-
-        if sas_address_hint:
-            hinted = disks_by_sas.get(sas_address_hint)
-            if hinted:
+            # Bare slots are admitted only when unambiguous.
+            direct = disks_by_slot.get((None, slot))
+            if direct and (direct.enclosure_id is None or resolve_physical_mapping_scope(direct.enclosure_id) == resolve_physical_mapping_scope(enclosure_id)):
+                return DiskResolution(disk=direct, source="api-slot-fallback")
+            for source, candidate in (
+                ("device-hint", raw_slot_status.get("device_hint")),
+                ("serial-hint", raw_slot_status.get("serial_hint")),
+                ("gptid-hint", raw_slot_status.get("gptid_hint")),
+            ):
+                for key in normalize_lookup_keys(str(candidate) if candidate is not None else None):
+                    if hinted := disks_by_key.get(key):
+                        return DiskResolution(disk=hinted, source=source)
+            if sas_address_hint and (hinted := disks_by_sas.get(sas_address_hint)):
                 return DiskResolution(disk=hinted, source="sas-address")
-
-        ssh_device_hint = ssh_data.ses_slot_to_device.get(slot)
-        if ssh_device_hint:
-            hinted = disks_by_key.get(ssh_device_hint.lower())
-            if hinted:
+            ssh_device_hint = ssh_data.ses_slot_to_device.get(slot)
+            if ssh_device_hint and (hinted := disks_by_key.get(ssh_device_hint.lower())):
                 return DiskResolution(disk=hinted, source="ses-slot-map")
+            return DiskResolution(disk=None, source="unknown")
 
-        return DiskResolution(disk=None, source="unknown")
+        hardware = resolve_hardware() if allow_slot_fallback else DiskResolution(disk=None, source="unknown")
+        return finalize_slot_resolution(mapping, match_manual_mapping(mapping, disks_by_key), hardware)
 
     @staticmethod
     def _slot_has_live_empty_evidence(raw_slot_status: dict[str, Any]) -> bool:
@@ -15950,15 +15906,14 @@ class InventoryService(
     ) -> SlotView:
         resolution_source = resolution_source or normalize_text(raw_slot_status.get("mapping_resolution_source"))
         stale_manual_mapping = stale_manual_mapping or raw_slot_status.get("stale_manual_mapping") is True
+        disputed_manual_mapping = raw_slot_status.get("mapping_disputed") is True
         device_names = raw_slot_status.get("device_names", []) if isinstance(raw_slot_status.get("device_names"), list) else []
         fallback_device = next(
             (normalized for normalized in (normalize_device_name(item) for item in device_names) if normalized),
             None,
         )
-        device_name = (
-            disk.device_name
-            if disk
-            else normalize_device_name(raw_slot_status.get("device_hint")) or fallback_device
+        device_name = None if disputed_manual_mapping else (
+            disk.device_name if disk else normalize_device_name(raw_slot_status.get("device_hint")) or fallback_device
         )
         if not disk and self._is_placeholder_hint_device(device_name):
             device_name = None
@@ -16079,7 +16034,11 @@ class InventoryService(
         # False `present` without empty evidence only means nothing was read.
         presence_known = present or empty
 
-        if faulty and not ses_says_empty_without_disk and not ses_presence_unknown_without_disk:
+        if disputed_manual_mapping:
+            present = raw_present is True or raw_slot_status.get("disputed_hardware_disk") is not None
+            presence_known = present or empty
+            non_identify_state = SlotState.unmapped
+        elif faulty and not ses_says_empty_without_disk and not ses_presence_unknown_without_disk:
             non_identify_state = SlotState.fault
         elif quantastor_ses_empty or empty:
             non_identify_state = SlotState.empty
@@ -16091,21 +16050,22 @@ class InventoryService(
             non_identify_state = SlotState.unknown
         state = SlotState.identify if identify_active else non_identify_state
 
-        identity_mapping = None if stale_manual_mapping else mapping
-        serial = disk.serial if disk else normalize_text(raw_slot_status.get("serial_hint"))
+        identity_mapping = None if (stale_manual_mapping or disputed_manual_mapping) else mapping
+        serial = None if disputed_manual_mapping else (disk.serial if disk else normalize_text(raw_slot_status.get("serial_hint")))
         if not serial and identity_mapping:
             serial = identity_mapping.serial
-        size_bytes = _read_capacity_bytes(disk.size_bytes if disk else None)
-        if size_bytes is None:
+        model = None if disputed_manual_mapping else model
+        size_bytes = None if disputed_manual_mapping else _read_capacity_bytes(disk.size_bytes if disk else None)
+        if not disputed_manual_mapping and size_bytes is None:
             size_bytes = _read_capacity_bytes(raw_slot_status.get("reported_size_bytes"))
-        if size_bytes is None:
+        if not disputed_manual_mapping and size_bytes is None:
             size_bytes = _read_capacity_bytes(raw_slot_status.get("reported_size"))
         size_human = format_bytes(size_bytes)
         notes = mapping.notes if mapping else None
         if stale_manual_mapping:
             stale_note = "This bay is assigned by hand, but the enclosure reports it empty."
             notes = f"{notes}\n{stale_note}" if notes else stale_note
-        persistent_id, persistent_id_label = resolve_persistent_id(
+        persistent_id, persistent_id_label = (None, None) if disputed_manual_mapping else resolve_persistent_id(
             gptid,
             raw_slot_status.get("gptid_hint"),
             disk.identifier if disk else None,
@@ -16205,7 +16165,12 @@ class InventoryService(
             and isinstance(raw_slot_status.get("bmc_controller_id"), int)
             and isinstance(raw_slot_status.get("bmc_physical_index"), int)
         )
-        if raw_slot_status.get("manual_mapping_only") is True:
+        label_base = enclosure_meta.get("slot_number_base")
+        if not isinstance(label_base, int):
+            label_base = self.settings.layout.slot_number_base
+        if disputed_manual_mapping:
+            led_supported, led_backend, led_reason = False, None, dispute_led_reason(f"{slot + label_base:02d}")
+        elif raw_slot_status.get("manual_mapping_only") is True:
             # Every light backend addresses a bay by its slot order, which is
             # what a manual-only layout (#1068) has not validated, so Identify
             # could light a different physical bay than the one drawn here.
@@ -16310,10 +16275,6 @@ class InventoryService(
             )
             enriched_raw_status["transport_address"] = linux_scsi_summary.get("transport_address")
 
-        label_base = enclosure_meta.get("slot_number_base")
-        if not isinstance(label_base, int):
-            label_base = self.settings.layout.slot_number_base
-
         return SlotView(
             slot=slot,
             slot_label=f"{slot + label_base:02d}",
@@ -16347,7 +16308,7 @@ class InventoryService(
             vdev_name=zpool.vdev_name if zpool else None,
             vdev_class=zpool.vdev_class if zpool else None,
             topology_label=zpool.topology_label if zpool else None,
-            health=disk.health if disk and disk.health else zpool.health if zpool else raw_slot_status.get("status"),
+            health=None if disputed_manual_mapping else (disk.health if disk and disk.health else zpool.health if zpool else raw_slot_status.get("status")),
             multipath=multipath,
             temperature_c=disk.temperature_c if disk else None,
             last_smart_test_type=disk.last_smart_test_type if disk else None,

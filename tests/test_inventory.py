@@ -19394,6 +19394,10 @@ class MappingCorrelationCostTests(unittest.TestCase):
             service = self.make_fixture(root, 24, 24, 1)
             first = self.snapshot(service)
             store = service.mapping_store
+            # Clear slot 1 first so moving SYNTHETIC-1 to slot 0 is not a duplicate bay assignment (#1957).
+            store.clear_mapping(service.system.id, "synthetic-shelf", 1,
+                                expected_revision=first.slots[1].mapping_clear_revision,
+                                revision_binding=service._slot_disk_binding(first.slots[1]))
             store.save_mapping(ManualMapping(system_id=service.system.id,
                                              enclosure_id="synthetic-shelf", slot=0,
                                              serial="SYNTHETIC-1"),
