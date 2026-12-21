@@ -14,6 +14,7 @@ import hashlib
 import http.client
 import json
 import os
+import shutil
 import threading
 import unittest
 from datetime import timedelta
@@ -135,6 +136,100 @@ class KeeperReadScopeTests(CatalogCase):
         for record, path in older:
             self.assertTrue(path.exists(), "budget exhaustion deleted a copy")
             self.assertIsNotNone(self.catalog.get(record.artifact_id))
+
+
+class DiskBudgetTests(SchedulerTestBase):
+    def setUp(self):
+        super().setUp()
+        from history_service.store import HistoryStore
+        from history_service.config import HistorySettings
+        from history_service.scheduled_backup import ScheduledBackupRunner
+        from history_service.system_backup import SystemBackupService
+
+        self.scheduler = self.make({})
+        self.config = self.root / "config.yaml"
+        self.config.write_text("systems: []\n")
+        self.enterContext(patch.dict(os.environ, {"APP_CONFIG_PATH": str(self.config)}))
+        assert self._paths.passphrase_file is not None
+        self._paths.passphrase_file.write_text("synthetic-budget-test")
+        self._paths.passphrase_file.chmod(0o600)
+        self.scheduler.backup_service = SystemBackupService(
+            HistorySettings(sqlite_path=str(self.root / "unused.db")),
+            HistoryStore(str(self.root / "unused.db")),
+        )
+        self.scheduler._runner_factory = ScheduledBackupRunner
+        self.volume = shutil.disk_usage(self.root)._replace(total=100_000_000, used=84_999_999, free=15_000_001)
+
+    def copy(self, kind):
+        name = f"{kind}/copy-{len(self.scheduler.catalog.list())}"
+        path = self._paths.local_dir / name
+        path.parent.mkdir(exist_ok=True, mode=0o700)
+        path.write_bytes(b"synthetic archive")
+        self.now += timedelta(minutes=1)
+        self.scheduler.catalog.add(ArtifactRecord(
+            artifact_id=path.name, backup_class=kind, location="local", name=name,
+            created_at=self.now, size=path.stat().st_size, sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+            verified=True,
+        ))
+        return path
+
+    def test_workspace_pressure_cannot_delete_archives_on_a_different_volume(self):
+        import tempfile
+
+        copies = [self.copy("full") for _ in range(2)]
+        workspace = Path(tempfile.gettempdir())
+        real_stat = Path.stat
+
+        def stat(path, **kwargs):
+            info = real_stat(path, **kwargs)
+            return os.stat_result((*info[:2], 0, *info[3:])) if path == workspace else info
+
+        other = self.volume._replace(used=70_000_000, free=30_000_000)
+        with (
+            patch.object(Path, "stat", stat),
+            patch.object(shutil, "disk_usage", side_effect=lambda path: self.volume if path == workspace else other),
+            patch.dict(os.environ, {"BACKUP_DISK_LIMIT_PERCENT": "80"}),
+            self.assertRaisesRegex(ValueError, "80% limit"),
+        ):
+            self.scheduler.run_now("config")
+        self.assertTrue(all(path.exists() for path in copies))
+        self.assertFalse(self.scheduler.catalog.tombstones())
+
+    def test_prune_most_numerous_class_then_stop_on_measured_space(self):
+        config = [self.copy("config") for _ in range(2)]
+        full = [self.copy("full") for _ in range(4)]
+        self.scheduler.preserve(full[0].name, actor="admin", reason="rollback")
+        recovered = self.volume._replace(used=70_000_000, free=30_000_000)
+        with patch.object(shutil, "disk_usage", side_effect=lambda _: self.volume if full[1].exists() else recovered):
+            new = self.scheduler.run_now("config")
+        self.assertFalse(full[1].exists())
+        self.assertTrue(all(path.exists() for path in [*config, full[0], *full[2:], self._paths.local_dir / new.name]))
+        self.assertEqual([t.record.artifact_id for t in self.scheduler.catalog.tombstones()], [full[1].name])
+
+    def test_unusable_newest_cannot_authorize_removing_rollback_to_fit(self):
+        rollback = self.copy("full")
+        damaged = self.copy("full")
+        damaged.write_bytes(b"x" * damaged.stat().st_size)
+        self.copy("full").unlink()
+        with patch.object(shutil, "disk_usage", return_value=self.volume), self.assertRaisesRegex(
+            ValueError, "skipped: disk budget.*needs"
+        ):
+            self.scheduler.run_now("config")
+        self.assertTrue(rollback.exists())
+        self.assertFalse(self.scheduler.catalog.get(damaged.name).verified)
+        self.assertFalse(self.scheduler.catalog.tombstones())
+        self.assertFalse(self.scheduler.catalog.list(backup_class="config"))
+        self.assertFalse(list(self._paths.local_dir.rglob("*.tmp")))
+        assert self._paths.status_file is not None
+        status = json.loads(self._paths.status_file.read_text())
+        self.assertIn("disk budget", status["classes"]["config"]["detail"])
+        self.assertEqual(status["disk_budget"]["class_bytes"]["full"], 2 * rollback.stat().st_size)
+        from app.services.backup_health import backup_archive_problems
+        budget = {}
+        problems = backup_archive_problems(self._paths.status_file, disk_budget=budget)
+        self.assertIn("disk budget", " ".join(problems))
+        self.assertEqual(budget, status["disk_budget"])
+        self.assertNotIn(str(self.root), json.dumps(budget))
 
 
 class SchedulerKeeperCheckTests(SchedulerTestBase):

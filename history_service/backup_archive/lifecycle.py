@@ -383,8 +383,12 @@ class LifecycleManager:
         *,
         actor: str = DEFAULT_ACTOR,
         now: Callable[[], datetime] | None = None,
+        stop_when: Callable[[], bool] | None = None,
     ) -> ApplyResult:
-        """Delete exactly ``plan.items`` in order, tombstoning each one.
+        """Delete ``plan.items`` in order, tombstoning each one.
+
+        A disk-pressure run stops as soon as the volume has enough space.
+        Report the remaining suffix as not attempted.
 
         Before each deletion the catalog atomically claims the record: it must
         still equal the planned record (so a copy pinned after planning is not
@@ -415,6 +419,9 @@ class LifecycleManager:
         confirmed: dict[tuple[str, str], set[str]] = {}
         items = list(plan.items)
         for index, item in enumerate(items):
+            if stop_when is not None and stop_when():
+                skipped.extend(items[index:])
+                break
             record = item.record
 
             def stop(message: str) -> ApplyResult:

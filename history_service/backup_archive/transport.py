@@ -58,6 +58,7 @@ from typing import Any, BinaryIO, Protocol, runtime_checkable
 import paramiko
 
 from history_service.backup_archive.errors import describe_error
+from history_service.backup_capacity import require_budget
 from history_service.backup_archive.settings import (
     ArchiveConfigError,
     ArchiveTargetSettings,
@@ -565,7 +566,8 @@ class LocalDirectoryTarget(_TargetBase):
             | getattr(os, "O_CLOEXEC", 0)
             | getattr(os, "O_NOFOLLOW", 0)
         )
-        with _open_local_source(local_path) as (source, _size):
+        with _open_local_source(local_path) as (source, source_size):
+            require_budget((final.parent, source_size))
             descriptor = os.open(partial, flags, 0o600)
             try:
                 with os.fdopen(descriptor, "wb") as target:

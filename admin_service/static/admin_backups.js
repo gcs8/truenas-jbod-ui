@@ -224,6 +224,7 @@
             targets: Array.isArray(payload.targets) ? payload.targets : [],
             artifacts: Array.isArray(payload.artifacts) ? payload.artifacts : [],
             storage: payload.storage && typeof payload.storage === "object" ? payload.storage : {},
+            diskBudget: payload.disk_budget,
             available: payload.available !== false,
             passphraseConfigured: typeof payload.passphrase_configured === "boolean" ? payload.passphrase_configured : null,
             detail: typeof payload.detail === "string" ? payload.detail : "",
@@ -243,6 +244,14 @@
             parts.push(`A ${CLASS_SHORT[state.data.running.backup_class].toLowerCase()} backup is running.`);
           }
           if (state.data.cleanupRunning) parts.push("A clean-up is running.");
+          const budget = state.data.diskBudget;
+          if (budget?.available === false) parts.push("Disk usage unavailable. Check the backup volumes and disk limit.");
+          for (const kind of CLASSES) {
+            const last = state.data.classes[kind]?.last_run;
+            if (last?.ok === false && last.detail?.startsWith?.("Backup skipped: disk budget")) {
+              parts.push(`${CLASS_SHORT[kind]}: ${scrubText(last.detail)}`);
+            }
+          }
           setStatus(parts.join(" "));
           const cleanup = state.data.available ? cleanupSummary(payload.grooming, state.data.targets, fmtTime) : null;
           if (cleanup && els.status) els.status.append(" ", el("span", { className: `backup-run-status ${cleanup.tone}`, text: cleanup.text }));
@@ -355,16 +364,39 @@
         el("tbody", {}, rows)));
     }
 
+    function diskUsage() {
+      const budget = state.data?.diskBudget;
+      if (!Array.isArray(budget?.volumes)) return [];
+      const labels = { config: "Settings", full: "Full", history: "History", segments: "Segments",
+        snapshots: "Snapshots", weekly: "Weekly", monthly: "Monthly", workspace: "Workspace" };
+      const sizes = Object.entries(labels).filter(([key]) => Number.isFinite(budget.class_bytes?.[key]))
+        .map(([key, label]) => `${label}: ${fmtBytes(budget.class_bytes[key])}`);
+      const lines = [el("p", { text: `Local backup files: ${sizes.join(" · ")}` })];
+      for (const volume of budget.volumes) {
+        if (!Array.isArray(volume?.roles) || !(volume.total_bytes > 0) || !Number.isFinite(volume.used_bytes)) continue;
+        const used = 100 * volume.used_bytes / volume.total_bytes;
+        const roles = volume.roles.map((key) => labels[key]).filter(Boolean).join(", ");
+        const over = used > budget.threshold_percent;
+        lines.push(el("p", {
+          className: over ? "backup-run-status is-bad" : "subtle",
+          text: `${roles}: ${Number(used.toFixed(1))}% used (${fmtBytes(volume.free_bytes)} free of ${fmtBytes(volume.total_bytes)}). `
+            + (over ? `Over the ${budget.threshold_percent}% backup limit. Free space or move backups.` : `Backup limit: ${budget.threshold_percent}%.`),
+        }));
+      }
+      return lines;
+    }
+
     function renderStorage() {
       if (!els.storage) return;
       const storage = state.data?.storage || {};
       const keys = Object.keys(storage).filter((key) => validId(key));
       if (!keys.length) {
-        els.storage.replaceChildren(state.data ? el("p", { className: "subtle", text: "Nothing stored yet." }) : "");
+        const usage = diskUsage();
+        els.storage.replaceChildren(...usage, state.data && !usage.length ? el("p", { className: "subtle", text: "Nothing stored yet." }) : "");
         return;
       }
       keys.sort((a, b) => (a === "local" ? -1 : b === "local" ? 1 : a.localeCompare(b)));
-      els.storage.replaceChildren(el("table", { className: "backup-table" },
+      els.storage.replaceChildren(...diskUsage(), el("table", { className: "backup-table" },
         el("caption", { className: "visually-hidden", text: "Space used per location" }),
         el("thead", {}, el("tr", {}, ["Location", "Settings", "Full", "Copies"].map((label) => el("th", { scope: "col", text: label })))),
         el("tbody", {}, keys.map((key) => {

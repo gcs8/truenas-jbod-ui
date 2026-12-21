@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import stat
+import tempfile
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -17,7 +18,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field, model_validator
 
-from history_service.backup_capacity import require_space
+from history_service.backup_capacity import Prune, require_budget, require_space
 
 _ARCHIVE_PREFIX = "jbod-scheduled-backup-"
 _ARCHIVE_SUFFIX = ".tar.zst.enc"
@@ -263,6 +264,7 @@ class ScheduledBackupRunner:
         apply_retention: bool = True,
         archive_format: str = DEFAULT_FULL_ARCHIVE_FORMAT,
         before_publish: Callable[[Path, Path], None] | None = None,
+        prune: Prune | None = None,
     ) -> None:
         self.backup_service = backup_service
         self.destination_dir = Path(destination_dir)
@@ -278,6 +280,7 @@ class ScheduledBackupRunner:
         self.archive_format = archive_format
         self.last_manifest: dict[str, Any] | None = None
         self.before_publish = before_publish
+        self.prune = prune
 
     def _now(self) -> datetime:
         value = self._clock()
@@ -551,8 +554,16 @@ class ScheduledBackupRunner:
         target: Path,
         *,
         passphrase: str,
+        source_bytes: int,
     ) -> tuple[int, str, list[str]]:
-        require_space(target.parent, source.stat().st_size, "Scheduled backup")
+        size = source.stat().st_size
+        require_space(target.parent, size, "Scheduled backup")
+        # The original snapshot and export are already charged to disk usage.
+        # The verifier stages an archive alongside its decryption or extraction.
+        require_budget(
+            (Path(tempfile.gettempdir()), size + max(size, source_bytes)),
+            (target.parent, size), prune=self.prune,
+        )
         temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
         descriptor: int | None = None
         identity_mismatch = False
@@ -674,6 +685,13 @@ class ScheduledBackupRunner:
                 if scope_changed:
                     self._write_status(status)
                 passphrase = self._read_passphrase()
+                # The snapshot and export stay until artifact.cleanup(). Verification
+                # adds two more copies in the workspace, even during publication.
+                source_bytes = self.backup_service.scheduled_source_bytes(self.included_groups)
+                require_budget(
+                    (Path(tempfile.gettempdir()), 4 * source_bytes),
+                    (self.destination_dir, source_bytes), prune=self.prune,
+                )
                 artifact = self.backup_service.export_scheduled_bundle_to_file(
                     passphrase=passphrase,
                     included_paths=list(self.included_groups),
@@ -688,6 +706,7 @@ class ScheduledBackupRunner:
                     artifact.path,
                     self.destination_dir / filename,
                     passphrase=passphrase,
+                    source_bytes=source_bytes,
                 )
                 retention_removed = self._apply_retention() if self.apply_retention else 0
                 manifest = getattr(artifact, "manifest", None)

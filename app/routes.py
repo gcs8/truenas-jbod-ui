@@ -1885,10 +1885,11 @@ def build_router() -> APIRouter:
         registry = get_inventory_registry()
         service = registry.get_service(None)
         default_system = registry.get_system(None)
+        disk_budget: dict = {}
         storage_problems, history_problem, backup_problems = await asyncio.gather(
             asyncio.to_thread(refresh_storage_problems, request),
             asyncio.to_thread(history_service_problem, get_settings()),
-            asyncio.to_thread(backup_archive_problems),
+            asyncio.to_thread(backup_archive_problems, disk_budget=disk_budget),
         )
         default_snapshot = service.peek_cached_snapshot()
         payload = build_health_payload(
@@ -1913,6 +1914,8 @@ def build_router() -> APIRouter:
             systems.append(build_system_health_entry(system.id, system.label, snapshot, default=is_default))
         if history_problem == HISTORY_OFF_DETAIL:
             payload["history"] = history_problem
+        if disk_budget:
+            payload["backup_disk_budget"] = disk_budget
         payload["scope"] = "default_system"
         payload["systems"] = systems
         return JSONResponse(payload, status_code=health_status_code(payload))
