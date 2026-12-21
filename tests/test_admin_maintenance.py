@@ -49,6 +49,10 @@ class FakeRuntimeService:
         requested = set(self.running if keys is None else keys)
         return [key for key in self.running if key in requested]
 
+    def require_restore_quiescence(self, stopped: list[str]) -> None:
+        if self.running:
+            raise DockerRuntimeError("Writers are still running")
+
     def stop_container(self, key: str) -> None:
         self.calls.append(("stop", key))
         if key in self.stop_failures:
@@ -273,9 +277,33 @@ class MaintenanceQuiesceTests(unittest.TestCase):
             archive_path = Path(temporary_directory) / "synthetic.archive"
             archive_path.write_bytes(b"synthetic")
             with patch("admin_service.services.maintenance.shutil.rmtree", side_effect=rmtree):
-                build_service(FakeRuntimeService(["ui", "history"]), backup).import_bundle_from_file(archive_path)
+                build_service(FakeRuntimeService([]), backup).import_bundle_from_file(archive_path)
 
         self.assertIs(observed.get("writable"), True)
+
+    def test_restore_rechecks_inventory_after_stop_and_recovers_on_ambiguous_state(self):
+        runtime = DockerRuntimeService(AdminSettings())
+        ui = runtime.settings.container_ui_name
+        backup = MagicMock()
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "bundle"
+            archive.write_bytes(b"synthetic")
+            for state in ("running", "restarting", None):
+                running = {ui: {"State": "running"}}
+                with (
+                    self.subTest(state=state),
+                    patch.object(runtime, "_docker_inventory", side_effect=[
+                        running, {ui: {"State": state}}, {ui: {"State": "exited"}}, running,
+                    ]),
+                    patch.object(runtime, "stop_container"),
+                    patch.object(runtime, "start_container") as start,
+                ):
+                    with self.assertRaisesRegex(DockerRuntimeError, "stopped"):
+                        AdminMaintenanceService(backup, runtime, clean_backup_targets=("ui",)).import_bundle_from_file(
+                            archive, stop_services=True,
+                        )
+                    backup.import_bundle_from_file.assert_not_called()
+                    start.assert_called_once_with("ui")
 
     def test_stop_error_after_effect_recovers_complete_initial_running_state(self) -> None:
         class EffectThenErrorRuntime(FakeRuntimeService):

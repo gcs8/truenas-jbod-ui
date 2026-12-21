@@ -365,7 +365,8 @@ class AdminMaintenanceService:
         restart_services: bool = True,
         admission_callback: Callable[[str, str], None] | None = None,
     ) -> tuple[dict[str, Any], MaintenanceOutcome]:
-        with reserve_runtime_targets(self._reservation_targets):
+        # A custom pause list must not let another Admin action start a writer.
+        with reserve_runtime_targets((*self._reservation_targets, "ui", "history")):
             snapshot, workspace = self._stage_archive_snapshot(archive_path)
             primary_error: Exception | None = None
             try:
@@ -384,7 +385,9 @@ class AdminMaintenanceService:
                 # means the history integrity check already covered these bytes.
                 preflighted_digest = preflighted if isinstance(preflighted, str) else None
 
-                def operation(_stopped: list[str]) -> dict[str, Any]:
+                def operation(stopped: list[str]) -> dict[str, Any]:
+                    # Skipping automatic stops is not evidence of an offline restore.
+                    self.runtime_service.require_restore_quiescence(stopped)
                     return self.backup_service.import_bundle_from_file(
                         snapshot,
                         passphrase=passphrase,

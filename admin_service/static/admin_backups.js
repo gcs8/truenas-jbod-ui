@@ -423,8 +423,8 @@
           action: "restore",
           id,
           cls: "danger small",
-          disabled: !id || !restorable,
-          title: restorable ? undefined : "This copy can't be restored",
+          disabled: !id || !restorable || Boolean(deps.restoreUnavailable?.()),
+          title: restorable ? deps.restoreUnavailable?.() || undefined : "This copy can't be restored",
         }));
       return el("tr", { dataset: { artifactId: id, restorable: restorable ? "true" : "false" }, className: restorable ? "" : "is-not-restorable" },
         el("td", { text: fmtTime(artifact.created_at) }),
@@ -960,7 +960,7 @@
     // inspection receipt; only the archive comes from the server, not a file.
     function openRestore(id, trigger) {
       const artifact = findArtifact(id);
-      if (!artifact || !isRestorable(artifact)) return;
+      if (!artifact || !isRestorable(artifact) || deps.restoreUnavailable?.()) return;
       state.dialogArtifactId = id;
       state.restoreInspection = null;
       openDialog("Restore from this backup", [
@@ -970,7 +970,7 @@
           el("input", { id: "backup-restore-passphrase", type: "password", autocomplete: "off", placeholder: "Only needed for encrypted backups" })),
         el("p", { className: "subtle action-note", text: "The backup is checked first, then you confirm what it replaces. Passphrases keep all spaces." }),
         el("div", { className: "toggle-group" },
-          el("label", { className: "toggle" }, el("input", { id: "backup-restore-stop", type: "checkbox", checked: true }), el("span", { text: "Pause the main UI and history while importing (recommended)" })),
+          el("label", { className: "toggle" }, el("input", { id: "backup-restore-stop", type: "checkbox", checked: true }), el("span", { text: "Pause the main UI and History unless already stopped" })),
           el("label", { className: "toggle" }, el("input", { id: "backup-restore-restart", type: "checkbox", checked: true }), el("span", { text: "Start them again afterwards" }))),
       ], [primary("Check backup", "restore-inspect"), cancelButton()], trigger);
       els.dialog?.querySelectorAll("input[type=checkbox]").forEach((box) => {
@@ -1020,6 +1020,12 @@
       if (!inspection || !scope.live()) return Promise.resolve();
       return once(`restore:${id}`, async () => {
         if (!scope.live() || state.restoreInspection !== inspection) return;
+        const blocked = deps.restoreUnavailable?.();
+        if (blocked) {
+          scope.result(blocked, "is-bad");
+          scope.actions(cancelButton("Close"));
+          return;
+        }
         // An admitted apply may consume the receipt even if its reply is lost.
         // Never retain it for a retry; the operator must check the backup again.
         state.restoreInspection = null;

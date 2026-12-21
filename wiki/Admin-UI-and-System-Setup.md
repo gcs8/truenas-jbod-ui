@@ -438,6 +438,13 @@ show a **Restart main UI now** button next to the save result.
 
 ## Backup, restore, debug, and demo data
 
+On Kubernetes or without Docker control, Admin cannot verify that writers have
+stopped. It refuses both uploaded and library restores, even if you disable
+pausing or health checks fail. Use the
+[[offline cutover procedure|Backup-Restore-and-Debug-Bundles#pause-writers-before-restoring]]
+to stage the restore separately and stop and resume writers through your
+deployment. No cluster permissions are needed by Admin.
+
 The setup page exposes these tools, but the detailed guidance now lives on
 separate pages so the setup walkthrough stays readable:
 

@@ -41,7 +41,7 @@ For a migration:
 2. Start the target Docker deployment with separate local directories.
 3. Choose the bundle in Admin on the target deployment.
    Supply the original passphrase if the archive is encrypted.
-4. Select `Import Backup`. The Admin service inspects the exact bytes and shows
+4. Select `Restore from backup`. Admin inspects the exact bytes and shows
    the observed encryption mode, selected groups, and aggregate counts.
 5. Confirm that inspection. Import then requires the short-lived, single-use
    receipt and rehashes the same bytes before any service stop or restore parse.
@@ -49,6 +49,41 @@ For a migration:
 7. Check `/livez`, the runtime selector, one live enclosure, and one history drawer or dashboard view.
 
 Run the first restore in a disposable stack with separate ports and state directories. Do not test import, restore, purge, adopt, delete, or runtime overrides against a long-running deployment unless you intend to change it.
+
+### Pause writers before restoring
+
+Both `Restore from backup` and `Restore` in the backup library require Docker
+control. By default Admin pauses the running UI and History containers and
+starts them again afterwards. Leave both options checked for normal restores.
+If you clear the pause option, stop the writers yourself first. Admin checks
+Docker again before replacing data, even with `stop_services=false`. Check the
+container names, including History if deployed. Don't run other writers or
+start containers from outside Admin during a restore. If a stop or check fails,
+verify which services are running and inspect the backup again before retrying.
+
+**Kubernetes and installations without Docker control:** Admin refuses both
+imports, even if the service cards say `Down`. A failed health check cannot
+prove that a writer stopped. Don't give Admin cluster permissions or point it
+at an unrelated Docker socket. Use an offline cutover instead:
+
+1. Download the backup from the library if needed. Restore it in an isolated
+   Docker deployment using the steps above and separate storage. Match the
+   target version, paths and history layout. Stop the staging deployment and
+   verify that all its writers have exited before copying any files.
+2. Record replica counts. Suspend scheduled jobs, autoscaling and reconciliation
+   that could recreate writers. Scale down the deployment through its owner,
+   including Admin, UI, History and the backup scheduler. Wait for all pods and
+   active jobs using the volumes to terminate. Confirm exclusive access at the
+   storage layer. If you can't confirm it, do not switch or overwrite volumes.
+3. Keep the original volumes and configuration for rollback. Populate fresh
+   volumes from the stopped staging copy, preserving ownership and permissions.
+   Include the complete history store and any segment catalog and segments.
+   Reconcile deployment-managed settings and secrets at their source. Switch
+   the deployment to the matching configuration and volumes together.
+4. Restore replica counts through the deployment. Verify settings, mappings,
+   history and service health before resuming jobs and automation. If validation
+   fails, stop and verify all writers again before switching back to the original
+   volumes and configuration. Changes made after cutover won't be on that copy.
 
 ### Which backups this deployment accepts
 

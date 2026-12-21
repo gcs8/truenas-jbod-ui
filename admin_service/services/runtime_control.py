@@ -188,6 +188,21 @@ class DockerRuntimeService:
             if key in requested and str(by_name.get(meta["name"], {}).get("State")).lower() == "running"
         ]
 
+    def require_restore_quiescence(self, stopped: list[str]) -> None:
+        # Only Docker inventory can distinguish stopped writers from failed
+        # health probes. History is optional and may never have been created.
+        by_name = self._docker_inventory()
+        for key in ("ui", "history"):
+            meta = self.managed_containers[key]
+            container = by_name.get(meta["name"])
+            if container is None and key == "history" and key not in stopped:
+                continue
+            if not container or container.get("State") not in ("created", "exited"):
+                raise DockerRuntimeError(
+                    f"Restore refused: could not verify that {meta['label']} is stopped. "
+                    "Check the configured container names and pause services before restoring."
+                )
+
     @property
     def _stop_grace_seconds(self) -> int:
         return max(0, int(self.settings.container_control_timeout_seconds))

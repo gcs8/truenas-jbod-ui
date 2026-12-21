@@ -284,6 +284,10 @@ class AdminLifecycleOwnershipTests(unittest.TestCase):
             (b"x-backup-expected-encryption", b"plaintext"),
             (b"x-backup-inspection-receipt", issued["receipt"].encode()),
         ])
+        if kind == "catalog":
+            return await self._endpoint("/api/admin/backups/{artifact_id}/restore/import")(
+                "a" * 32, request, stop_services=stop, restart_services=True,
+            )
         return await self._endpoint("/api/admin/backup/import")(
             request, stop_services=stop, restart_services=True,
         )
@@ -532,6 +536,39 @@ class AdminLifecycleOwnershipTests(unittest.TestCase):
                         await asyncio.gather(owner, return_exceptions=True)
                     self.assertIsNone(owner.exception())
         asyncio.run(exercise())
+
+    def test_restore_requires_stopped_writers_even_without_automatic_pause(self):
+        def download(artifact_id, handle, **kwargs):
+            handle.write(b"synthetic lifecycle archive")
+            return SimpleNamespace(status=200, payload={})
+
+        with tempfile.TemporaryDirectory() as directory:
+            runtime, backup, service, receipts = self._fixture(directory)
+            target = Path(directory) / "settings"
+            target.write_bytes(b"original")
+            backup.hook = lambda kind: target.write_bytes(b"restored")
+            runtime.running.clear()
+            docker = DockerRuntimeService(AdminSettings(docker_socket_path=directory))
+            service.runtime_service = docker
+            inventory = [{"Names": [docker.settings.container_ui_name], "State": "exited"}]
+            with (
+                self._patches(runtime, backup, service, receipts),
+                patch("admin_service.routes.get_backup_scheduler_client") as scheduler,
+                patch.object(docker, "_request_json", return_value=inventory),
+            ):
+                scheduler.return_value.download_to = download
+                for kind in ("import", "catalog"):
+                    for stop in (True, False):
+                        with self.subTest(kind=kind, stop=stop), patch.dict(os.environ, ADMIN_RUNTIME="kubernetes"):
+                            with self.assertRaises(HTTPException) as refused:
+                                asyncio.run(self._maintenance(kind, receipts, stop=stop))
+                            self.assertEqual(refused.exception.status_code, 400)
+                            self.assertIn("Kubernetes", refused.exception.detail)
+                            self.assertEqual(target.read_bytes(), b"original")
+                    with patch.dict(os.environ, ADMIN_RUNTIME="docker"):
+                        asyncio.run(self._maintenance(kind, receipts, stop=False))
+                    self.assertEqual(target.read_bytes(), b"restored")
+                    target.write_bytes(b"original")
 
     def test_catalog_inspect_import_preserves_receipts_and_acquisition_error_cleanup(self):
         from admin_service.services.backup_scheduler_client import SchedulerUnavailableError

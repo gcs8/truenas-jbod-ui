@@ -24,6 +24,14 @@
     sshKeyWarnings: bootstrap.ssh_key_warnings || [],
     esxiHostPrep: bootstrap.esxi_host_prep || { temp_dir: "", staged_packages: [] },
     runtime: bootstrap.runtime || { available: false, detail: null, containers: [] },
+    get restoreUnavailable() {
+      if (this.runtime.mode === "kubernetes") {
+        return "Restore unavailable on Kubernetes. Admin cannot verify that the UI and History have stopped. Use the offline cutover in the Backup and Restore guide.";
+      }
+      return this.runtime.mode && (this.runtime.mode !== "docker" || !this.runtime.available)
+        ? "Restore unavailable. Admin needs Docker control to verify that writers have stopped. Check Docker access and refresh this page."
+        : "";
+    },
     runtimeBehavior: bootstrap.runtime_behavior || { fields: [] },
     backupDefaults: bootstrap.backup_defaults || {},
     selectedBackupPaths: Array.isArray(bootstrap.backup_defaults?.included_paths)
@@ -159,6 +167,9 @@
     debugExportRestartToggle: document.getElementById("debug-export-restart-toggle"),
     debugExportButton: document.getElementById("debug-export-button"),
     debugExportResult: document.getElementById("debug-export-result"),
+    backupImportControls: document.getElementById("backup-import-controls"),
+    backupImportUnavailable: document.getElementById("backup-import-unavailable"),
+    backupLibraryRestoreNote: document.getElementById("backup-library-restore-note"),
     backupImportFile: document.getElementById("backup-import-file"),
     backupImportPickButton: document.getElementById("backup-import-pick-button"),
     backupImportFileLabel: document.getElementById("backup-import-file-label"),
@@ -5212,8 +5223,22 @@
     });
     const debugPolicy = getDebugExportPolicy();
     const backupPolicy = getBackupExportPolicy();
+    const blocked = Boolean(state.restoreUnavailable);
+    elements.backupImportControls?.classList.toggle("hidden", blocked);
+    if (elements.backupImportUnavailable) {
+      elements.backupImportUnavailable.textContent = state.restoreUnavailable;
+      elements.backupImportUnavailable.hidden = !blocked;
+    }
+    if (elements.backupLibraryRestoreNote) {
+      const note = state.restoreUnavailable ||
+        "Have a backup file that isn't listed? Use Restore on the Setup + Maintenance page to upload it.";
+      if (elements.backupLibraryRestoreNote.textContent !== note) {
+        elements.backupLibraryRestoreNote.textContent = note;
+        if (backupLibrary?.state.data) backupLibrary.render();
+      }
+    }
     if (elements.backupImportButton) {
-      elements.backupImportButton.disabled = Boolean(state.operationPromises?.importBackup);
+      elements.backupImportButton.disabled = blocked || Boolean(state.operationPromises?.importBackup);
     }
     if (elements.backupExportButton) {
       elements.backupExportButton.disabled = Boolean(state.operationPromises?.exportBackup) || !state.selectedBackupPaths.length || !backupPolicy.allowed;
@@ -7568,6 +7593,10 @@
   }
 
   async function runImportBackup() {
+    if (state.restoreUnavailable) {
+      setBanner(state.restoreUnavailable, "error");
+      return;
+    }
     const file = readSelectedImportFile();
     const passphrase = readOptionalSecretValue(elements.backupImportPassphrase);
     if (!file) {
@@ -7608,6 +7637,7 @@
       ) {
         throw new Error("The backup check did not finish. Try the restore again.");
       }
+      if (state.restoreUnavailable) throw new Error(state.restoreUnavailable);
       const confirmed = window.confirm(describeBackupRestoreConfirmation(inspection));
       if (!confirmed) {
         return;
@@ -7666,7 +7696,7 @@
       setBanner(message, "error");
     } finally {
       if (elements.backupImportButton) {
-        elements.backupImportButton.disabled = Boolean(state.sessionStopped);
+        elements.backupImportButton.disabled = Boolean(state.sessionStopped || state.restoreUnavailable);
       }
     }
   }
@@ -9320,6 +9350,7 @@
     describeMaintenanceOutcome,
     renderMaintenanceResult,
     refreshAdminState: (options = {}) => refreshState({ ...options, quiet: true }),
+    restoreUnavailable: () => state.restoreUnavailable,
     isStopped: () => state.sessionStopped,
     isVisible: () => state.currentAdminView === "backups" && document.visibilityState !== "hidden",
     setTimeout: (callback, ms) => window.setTimeout(callback, ms),

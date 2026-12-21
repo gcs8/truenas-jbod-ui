@@ -220,6 +220,8 @@
 
         <div class="backup-column">
           <h3>Restore</h3>
+          <p id="backup-import-unavailable" class="subtle action-note" hidden></p>
+          <div id="backup-import-controls" class="hidden">
           <div class="import-picker">
             <input id="backup-import-file" type="file" accept=".7z,.zip,.tar.gz,.tgz,.tar.zst,.zst,.gz,.enc" class="hidden">
             <button id="backup-import-pick-button" class="button secondary" type="button">Choose backup file</button>
@@ -237,7 +239,7 @@
           <div class="toggle-group">
             <label class="toggle">
               <input id="backup-import-stop-toggle" type="checkbox" checked>
-              <span>Pause the main UI and history while importing (recommended)</span>
+              <span>Pause the main UI and History unless already stopped</span>
             </label>
             <label class="toggle">
               <input id="backup-import-restart-toggle" type="checkbox" checked>
@@ -251,6 +253,7 @@
           <p id="backup-import-result" class="subtle action-note">
             Restoring replaces all current settings, mappings and history with the backup.
           </p>
+          </div>
           <h3 id="admin-section-history">History cleanup</h3>
           <p class="subtle action-note">
             Renamed a system? Adopt its history below to preserve it. Purge only when you intend to permanently delete removed-system history.
@@ -1009,7 +1012,7 @@
           <p class="eyebrow">Backup</p>
           <h2 id="backup-library-heading" tabindex="-1">Backups</h2>
           <p class="panel-copy">
-            Copies this server keeps, here and on remote targets. Restore one without uploading it.
+            Copies this server keeps, here and on remote targets.
             The list shows the scheduler's settings. The editor saves to Admin's <code>config.yaml</code>.
             Values set in Admin's environment stay locked.
             Credentials are secret files only and are never shown.
@@ -1031,11 +1034,9 @@
       <h3>Space used</h3>
       <div id="backup-library-storage" class="backup-library-section"></div>
 
+      <p id="backup-library-restore-note" class="subtle action-note"></p>
       <div id="backup-library-artifacts" class="backup-library-artifacts"></div>
 
-      <p class="subtle action-note">
-        Have a backup file that isn't listed? Use Restore on the Setup + Maintenance page to upload it.
-      </p>
       <dialog id="backup-library-dialog" class="backup-dialog" aria-modal="true"></dialog>
     </section>
 
