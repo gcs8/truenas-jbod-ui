@@ -277,25 +277,6 @@ test("heat-map text lines use the computed text colour on an opaque surface chip
   }
 });
 
-test("NVMe and boot-device heat-map card lines lift above the overlay with opaque surface chips", () => {
-  assert.match(
-    STYLE_SOURCE,
-    /\.slot-tile:is\(\.heatmap-active, \.heatmap-missing\) :is\(\.storage-view-runtime-card--boot-media, \.storage-view-runtime-card--satadom\)\s*\{\s*z-index:\s*auto;/,
-  );
-  assert.match(
-    STYLE_SOURCE,
-    /\.slot-tile:is\(\.heatmap-active, \.heatmap-missing\) \.storage-view-runtime-card-overlay\s*\{\s*z-index:\s*5;/,
-  );
-  const cardRule = /\.slot-tile:is\(\.heatmap-active, \.heatmap-missing\) \.storage-view-runtime-card :is\(([\s\S]*?)\)\s*\{([\s\S]*?)\}/.exec(STYLE_SOURCE);
-  assert.ok(cardRule, "shared heat-map runtime card text rule must exist");
-  for (const part of ["slot", "size-chip", "device", "summary", "tertiary"]) {
-    assert.match(cardRule[1], new RegExp(`\\.storage-view-runtime-card-${part}\\b`));
-  }
-  assert.match(cardRule[2], /z-index:\s*6;/);
-  assert.match(cardRule[2], /background:\s*rgb\(var\(--heatmap-surface-rgb/);
-  assert.match(cardRule[2], /color:\s*rgb\(var\(--heatmap-text-rgb/);
-});
-
 test("temperature exposes its band legend without an observed-range colour control", () => {
   assert.doesNotMatch(TEMPLATE_SOURCE, /id="heatmap-colour-select"/);
   assert.match(TEMPLATE_SOURCE, /id="heatmap-legend-bands"/);

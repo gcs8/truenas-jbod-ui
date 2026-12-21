@@ -6255,6 +6255,12 @@ button.fabric-trace-crumb:hover {
   z-index: auto;
 }
 
+.chassis-shell[data-face-style="nvme-carrier"] .slot-tile.storage-view-slot-nvme-absolute:is(.heatmap-active, .heatmap-missing):hover .storage-view-runtime-card--nvme,
+.nvme-carrier-canvas .slot-tile.storage-view-slot-nvme-absolute:is(.heatmap-active, .heatmap-missing):hover .storage-view-runtime-card--nvme,
+.chassis-shell[data-face-style="boot-devices"] .slot-tile.storage-view-slot-boot:is(.heatmap-active, .heatmap-missing):hover :is(.storage-view-runtime-card--satadom, .storage-view-runtime-card--boot-media) {
+  transform: none;
+}
+
 .slot-tile:is(.heatmap-active, .heatmap-missing) .storage-view-runtime-card-overlay {
   z-index: 5;
 }

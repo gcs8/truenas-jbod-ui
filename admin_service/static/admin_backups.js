@@ -348,7 +348,7 @@
             button(isPending(testKey) ? "Testing..." : "Test", { action: "test-target", id: target.id, disabled: isPending(testKey) }),
             tested ? el("span", { className: `backup-test-result ${tested.ok ? "is-ok" : "is-bad"}`, role: "status", text: ` ${tested.text}` }) : null));
       });
-      els.targets.replaceChildren(el("div", { className: "backup-table-scroll" }, el("table", { className: "backup-table" },
+      els.targets.replaceChildren(el("div", { className: "backup-table-scroll", role: "region", "aria-label": "Backup targets", tabindex: "0" }, el("table", { className: "backup-table" },
         el("caption", { className: "visually-hidden", text: "Backup targets" }),
         el("thead", {}, el("tr", {},
           ["Target", "Type", "Status", "Last run", ""].map((label) => el("th", { scope: "col", text: label })))),
@@ -364,7 +364,7 @@
         return;
       }
       keys.sort((a, b) => (a === "local" ? -1 : b === "local" ? 1 : a.localeCompare(b)));
-      els.storage.replaceChildren(el("div", { className: "backup-table-scroll" }, el("table", { className: "backup-table" },
+      els.storage.replaceChildren(el("div", { className: "backup-table-scroll", role: "region", "aria-label": "Space used per location", tabindex: "0" }, el("table", { className: "backup-table" },
         el("caption", { className: "visually-hidden", text: "Space used per location" }),
         el("thead", {}, el("tr", {}, ["Location", "Settings", "Full", "Copies"].map((label) => el("th", { scope: "col", text: label })))),
         el("tbody", {}, keys.map((key) => {
@@ -388,7 +388,7 @@
         const rows = groups[backupClass];
         const headingId = `backup-artifacts-${backupClass}`;
         const body = rows.length
-          ? el("div", { className: "backup-table-scroll" }, el("table", { className: "backup-table backup-artifact-table", "aria-labelledby": headingId },
+          ? el("div", { className: "backup-table-scroll", role: "region", "aria-labelledby": headingId, tabindex: "0" }, el("table", { className: "backup-table backup-artifact-table", "aria-labelledby": headingId },
             el("thead", {}, el("tr", {},
               ["Date", "Size", "Location", "Verified", "State", "Kept", "Actions"].map((label) => el("th", { scope: "col", text: label })))),
             el("tbody", {}, rows.map(renderArtifactRow))))

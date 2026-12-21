@@ -689,11 +689,6 @@ h3 {
   resize: vertical;
 }
 
-.field input::placeholder,
-.field textarea::placeholder {
-  text-overflow: ellipsis;
-}
-
 .field input:focus,
 .field select:focus,
 .field textarea:focus {
@@ -1905,6 +1900,10 @@ h3 {
 }
 
 /* Backups library (#398) */
+.backup-library-panel {
+  min-width: 0;
+}
+
 .backup-library-panel h3 {
   margin: 22px 0 10px;
 }
