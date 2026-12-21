@@ -398,6 +398,10 @@
                 <span>API Password</span>
                 <input id="setup-api-password" type="password" placeholder="QuantaStor password">
               </label>
+              <p class="subtle action-note field-span proxmox-hide">
+                Credentials provided by the platform only to the main UI are not visible to Admin.
+                For QuantaStor discovery, enter the API password here if Admin has no saved password.
+              </p>
               <p id="setup-api-secret-reentry-note" class="subtle action-note field-span secret-reentry-note hidden" role="status"></p>
             </div>
             <div class="key-mode-panel proxmox-hide">
@@ -1003,7 +1007,8 @@
           <h2 id="backup-library-heading" tabindex="-1">Backups</h2>
           <p class="panel-copy">
             Copies this server keeps, here and on remote targets. Restore one without uploading it.
-            Edit the backup settings here (saved to <code>config.yaml</code>); values set in <code>.env</code> stay locked.
+            The list shows the scheduler's settings. The editor saves to Admin's <code>config.yaml</code>.
+            Values set in Admin's environment stay locked.
             Credentials are secret files only and are never shown.
           </p>
         </div>
