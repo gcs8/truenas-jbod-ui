@@ -2362,9 +2362,32 @@
       `).join('<span class="sas-fabric-bay-divider" aria-hidden="true"></span>');
       return `<div class="sas-fabric-bay-row">${groups}</div>`;
     }).join("");
+    const topLoader = String(geometry.layoutMode || "").startsWith("top-loader");
+    const groupGap = topLoader ? 2 : 4;
+    const rowGap = topLoader ? 4 : 7;
+    let maxColumns = 0;
+    let maxLabelChars = 2;
+    gridRows.forEach((layoutRow) => {
+      maxColumns = Math.max(maxColumns, layoutRow.slots.length);
+      layoutRow.slots.forEach((slotNumber) => {
+        if (Number.isInteger(slotNumber)) {
+          maxLabelChars = Math.max(maxLabelChars, formatSlotLabel(slotNumber).length);
+        }
+      });
+    });
+    const chipMin = maxLabelChars >= 3 ? Math.max(30, maxLabelChars * 8 + 6) : 24;
+    let maxRowMin = 0;
+    gridRows.forEach((layoutRow) => {
+      const columns = layoutRow.slots.length;
+      const dividers = Math.max(layoutRow.groups.length - 1, 0);
+      const internalGaps = Math.max(columns - layoutRow.groups.length, 0);
+      const rowMin = columns * chipMin + internalGaps * groupGap + dividers * (rowGap * 2 + 2);
+      maxRowMin = Math.max(maxRowMin, rowMin);
+    });
+    const laneMin = Math.max(250, maxRowMin + 26);
     const edgeLabel = viewProfile?.edgeLabel || viewProfile?.edge_label || "System front";
     return `
-      <div class="sas-fabric-bay-layout" data-layout-mode="${escapeHtml(geometry.layoutMode)}" data-latch-edge="${escapeHtml(geometry.latchEdge)}">
+      <div class="sas-fabric-bay-layout" data-layout-mode="${escapeHtml(geometry.layoutMode)}" data-latch-edge="${escapeHtml(geometry.latchEdge)}" data-bay-columns="${maxColumns}" style="--sas-chip-min: ${chipMin}px; --sas-lane-min: ${laneMin}px">
         ${rowsMarkup}
         <span class="sas-fabric-bay-edge-label">${escapeHtml(edgeLabel)}</span>
       </div>
@@ -2715,6 +2738,17 @@
         sasFabricLanes.innerHTML = '<div class="warning-item muted compact">Not available on this system.</div>';
       } else {
         sasFabricLanes.innerHTML = renderSasFabricMap(fabric);
+      }
+      const fabricLayout = sasFabricLanes.closest?.(".sas-fabric-layout");
+      if (fabricLayout) {
+        const laneMins = Array.from(sasFabricLanes.querySelectorAll?.(".sas-fabric-bay-layout") || [])
+          .map((layout) => parseFloat(layout.style?.getPropertyValue("--sas-lane-min")))
+          .filter((value) => Number.isFinite(value) && value > 0);
+        if (laneMins.length) {
+          fabricLayout.style.setProperty("--sas-lane-min", `${Math.max(...laneMins)}px`);
+        } else {
+          fabricLayout.style.removeProperty("--sas-lane-min");
+        }
       }
     }
     renderSasFabricInspector(fabric);

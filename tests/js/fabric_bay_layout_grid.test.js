@@ -536,3 +536,34 @@ test("the chassis renderer and the fabric grid share one layout source", () => {
     "the layout grid must not truncate the enclosure"
   );
 });
+
+test("the fabric bay grid emits column- and label-aware minimum widths", () => {
+  const layout14 = {
+    name: "14-col 2-digit layout",
+    profile: { profileId: "generic-front-84-6x14", edgeLabel: "Front", faceStyle: "front-drive", latchEdge: "top", baySize: "3.5", rowGroups: [] },
+    layoutRows: [range(0, 14)],
+  };
+  const layout24 = {
+    name: "24-col 1x24 layout",
+    profile: { profileId: "generic-front-24-1x24", edgeLabel: "Front", faceStyle: "front-drive", latchEdge: "top", baySize: "2.5", rowGroups: [] },
+    layoutRows: [range(0, 24)],
+  };
+  const cases = [
+    [FRONT_24, 4, 24, 250],
+    [CSE_946, 15, 24, 430],
+    [layout14, 14, 24, 414],
+    [COMBINED_PAIR, 14, 30, 498],
+    [layout24, 24, 24, 694],
+  ];
+  for (const [layout, expectedColumns, expectedChipMin, expectedLaneMin] of cases) {
+    const loaded = loadFunctions([...LAYOUT_FUNCTIONS, ...RENDER_FUNCTIONS], {
+      ...bayGridContext(layout, { impactedSlots: [0] }),
+      document: { createElement: fakeElement },
+      grid: fakeElement("div"),
+    });
+    const markup = loaded.renderSasFabricBayChips([0], 72);
+    assert.match(markup, new RegExp(`data-bay-columns="${expectedColumns}"`), layout.name);
+    assert.match(markup, new RegExp(`--sas-chip-min: ${expectedChipMin}px`), layout.name);
+    assert.match(markup, new RegExp(`--sas-lane-min: ${expectedLaneMin}px`), layout.name);
+  }
+});
