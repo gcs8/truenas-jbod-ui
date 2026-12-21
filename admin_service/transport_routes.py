@@ -149,6 +149,7 @@ def add_transport_routes(router: APIRouter, routes: ModuleType) -> None:
                 bundle_path,
                 timeout_seconds=min(int(truenas.timeout_seconds or 10), 10),
                 tls_server_name=truenas.tls_server_name,
+                tls_pin_leaf=truenas.tls_pin_leaf,
             )
         except ValueError:
             # Fixed wording only: the exception text is not echoed (CodeQL

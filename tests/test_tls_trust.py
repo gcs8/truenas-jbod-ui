@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import ssl
 import tempfile
@@ -23,11 +24,12 @@ from app.services.quantastor_api import QuantastorRESTClient
 from app.services.supermicro_bmc import SupermicroBMCService
 from app.services.tls_context import (
     build_tls_client_context,
+    certificate_verification_failure_reason,
     redirect_keeps_origin,
     resolve_tls_server_name,
     urlopen_with_tls_config,
 )
-from app.services.truenas_ws import TrueNASAPIError
+from app.services.truenas_ws import TrueNASAPIError, TrueNASWebsocketClient
 
 
 def build_self_signed_pem(
@@ -458,7 +460,7 @@ class SavedTLSBundleStatusRouteTests(unittest.TestCase):
             "detail": "TLS verification failed with the saved bundle: certificate has expired",
         }
         with patch.object(TLSTrustStoreService, "validate_bundle_for_host", return_value=failure) as validate:
-            payload = self._call(self._settings(tls_server_name="truenas.example.test"))
+            payload = self._call(self._settings(tls_server_name="truenas.example.test", tls_pin_leaf=True))
 
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["system_id"], "synthetic-core")
@@ -467,6 +469,7 @@ class SavedTLSBundleStatusRouteTests(unittest.TestCase):
         args, kwargs = validate.call_args
         self.assertEqual(args, ("https://truenas.example.test", str(self.bundle_path)))
         self.assertEqual(kwargs["tls_server_name"], "truenas.example.test")
+        self.assertTrue(kwargs["tls_pin_leaf"])
         self.assertLessEqual(kwargs["timeout_seconds"], 10)
 
     def test_no_probe_when_verification_is_off_or_no_bundle_is_saved(self) -> None:
@@ -600,7 +603,7 @@ class TLSContextTests(unittest.TestCase):
 class _RedirectProbeServer:
     """Loopback HTTP server that records each request and may redirect it."""
 
-    def __init__(self, location: str | None = None) -> None:
+    def __init__(self, location: str | None = None, *, tls: ssl.SSLContext | None = None) -> None:
         self.location = location
         self.requests: list[tuple[str, str | None]] = []
         probe = self
@@ -625,6 +628,8 @@ class _RedirectProbeServer:
                 return
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        if tls:
+            self.server.socket = tls.wrap_socket(self.server.socket, server_side=True)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
 
@@ -636,6 +641,88 @@ class _RedirectProbeServer:
         self.server.shutdown()
         self.server.server_close()
         self.thread.join(timeout=2)
+
+
+class ApplianceLeafPinTests(unittest.TestCase):
+    def test_same_issuer_renewal_needs_explicit_acceptance_before_any_request(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Synthetic CA")])
+        now = datetime.now(timezone.utc)
+        base = (x509.CertificateBuilder().issuer_name(issuer).not_valid_before(now - timedelta(days=1))
+                .not_valid_after(now + timedelta(days=1)))
+        ca = (base.subject_name(issuer).public_key(ca_key.public_key()).serial_number(1)
+              .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+              .add_extension(x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key()), critical=False)
+              .add_extension(x509.KeyUsage(False, False, False, False, False, True, True, False, False), critical=True)
+              .sign(ca_key, hashes.SHA256()))
+        pem = serialization.Encoding.PEM
+        authority, pin, chain = root / "issuer.pem", root / "pin.pem", root / "server.pem"
+        authority.write_bytes(ca.public_bytes(pem))
+        self.enterContext(patch.dict(os.environ, {"SSL_CERT_FILE": str(authority), "NO_PROXY": "*"}))
+        name = "storage.example.test"
+        # Renew with the same name, issuer and key. Only the leaf differs.
+        leaf = (base.subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)]))
+                .public_key(key.public_key()).add_extension(x509.SubjectAlternativeName([x509.DNSName(name)]), False)
+                .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()), False))
+        first, second = (leaf.serial_number(n).sign(ca_key, hashes.SHA256()) for n in (2, 3))
+        pin.write_bytes(first.public_bytes(pem))
+        server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+
+        def present(cert):
+            chain.write_bytes(cert.public_bytes(pem) + key.private_bytes(
+                pem, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+            server.load_cert_chain(chain)
+
+        present(first)
+        probe = _RedirectProbeServer(tls=server)
+        self.addCleanup(probe.close)
+        host = probe.base_url.replace("http:", "https:")
+        options = dict(host=host, verify_ssl=True, tls_server_name=name, tls_ca_bundle_path=str(pin))
+        rest = dict(options, platform="quantastor", api_user="reader", api_password="fixture")
+        pinned = TrueNASConfig.model_validate(dict(rest, tls_pin_leaf=True))
+        client = QuantastorRESTClient(pinned)
+        self.assertEqual(client._request_json("storageSystemEnum"), [])
+        present(second)
+        normal = QuantastorRESTClient(TrueNASConfig.model_validate(rest))
+        self.assertEqual(normal._request_json("storageSystemEnum"), [])
+        fingerprint = second.fingerprint(hashes.SHA256()).hex(":").upper()
+        with self.subTest(transport="HTTPS"):
+            with self.assertRaises(TrueNASAPIError) as refused:
+                client._request_json("storageSystemEnum")
+            self.assertEqual(refused.exception.category, "certificate_verification")
+            self.assertIn(fingerprint, str(refused.exception))
+            self.assertIn(fingerprint, certificate_verification_failure_reason(refused.exception) or "")
+
+        async def connect():
+            context = TrueNASWebsocketClient(TrueNASConfig.model_validate(dict(options, tls_pin_leaf=True)))._ssl_context()
+            _, writer = await asyncio.open_connection(
+                str(probe.server.server_address[0]), probe.server.server_port, ssl=context, server_hostname=name,
+            )
+            writer.close()
+            await writer.wait_closed()
+
+        with self.subTest(transport="WebSocket TLS"), self.assertRaisesRegex(
+            ssl.SSLCertVerificationError, "certificate changed.*" + fingerprint,
+        ):
+            asyncio.run(connect())
+        self.assertEqual(len(probe.requests), 2)  # no HTTP request on a pin failure
+        self.assertEqual(pin.read_bytes(), first.public_bytes(pem))
+        pin.write_bytes(second.public_bytes(pem))  # explicit re-accept
+        self.assertEqual(client._request_json("storageSystemEnum"), [])
+        asyncio.run(connect())
+
+    def test_pin_requires_verified_https_and_one_certificate(self) -> None:
+        options = dict(host="https://storage.example.test", verify_ssl=True, tls_ca_bundle_path="leaf.pem", tls_pin_leaf=True)
+        for override in ({"host": "http://storage.example.test"}, {"verify_ssl": False}, {"tls_ca_bundle_path": None}):
+            with self.subTest(override=override), self.assertRaisesRegex(ValueError, "tls_pin_leaf"):
+                TrueNASConfig.model_validate(options | override)
+        from app.services.tls_context import TlsTrustConfigurationError
+        bundle = Path(self.enterContext(tempfile.TemporaryDirectory())) / "bundle.pem"
+        bundle.write_text(build_self_signed_pem("storage.example.test") * 2)
+        with self.assertRaisesRegex(TlsTrustConfigurationError, "one PEM certificate"):
+            build_tls_client_context(TrueNASConfig.model_validate(dict(options, tls_ca_bundle_path=str(bundle))))
 
 
 class CredentialRedirectTests(unittest.TestCase):

@@ -102,6 +102,10 @@ truenas:
   # certificate name differs from the host in the URL.
   verify_ssl: false
   tls_ca_bundle_path: null
+  # For CORE, SCALE and QuantaStor, require the exact leaf on every connection.
+  # Set verify_ssl: true and put just that certificate in tls_ca_bundle_path.
+  # Verify a replacement independently before replacing that PEM file.
+  tls_pin_leaf: false
   tls_server_name: null
   timeout_seconds: 15
   # Most middleware calls the app keeps in flight against this appliance at

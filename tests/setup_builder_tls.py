@@ -120,6 +120,7 @@ fs.writeFileSync(process.argv[3],archive.zip(await archive.seal(pack.files,m)));
                 assert ssl.PEM_cert_to_DER_cert(installed.read_text()) == ssl.PEM_cert_to_DER_cert(rotated.decode())
                 settings = (folder / 'installation/config/config.yaml').read_text()
                 assert 'verify_ssl: true' in settings and 'verify_ssl: false' not in settings
+                assert 'tls_pin_leaf: true' in settings
             else:
                 assert b'Could not verify the exact storage certificate' in result.stdout
                 assert not (folder / 'installation/.accepted-storage.pem').exists()

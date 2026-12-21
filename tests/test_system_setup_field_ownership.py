@@ -107,6 +107,7 @@ NOT_FORM_OWNED: dict[str, Callable[[Path], Any]] = {
     "truenas.api_dialect": lambda root: "jsonrpc",
     "truenas.api_version": lambda root: "v25.10.0",
     "truenas.timeout_seconds": lambda root: 41,
+    "truenas.tls_pin_leaf": lambda root: True,
     "truenas.max_concurrent_calls": lambda root: 1,
     "ssh.extra_hosts": lambda root: ["extra.example.test"],
     "ssh.known_hosts_path": lambda root: str(root / "operator_known_hosts"),

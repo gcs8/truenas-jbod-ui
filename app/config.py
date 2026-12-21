@@ -244,6 +244,7 @@ class TrueNASConfig(BaseModel):
     api_version: str = "current"
     verify_ssl: bool = False
     tls_ca_bundle_path: str | None = None
+    tls_pin_leaf: bool = False
     tls_server_name: str | None = None
     timeout_seconds: int = 15
     enclosure_filter: str | None = None
@@ -257,6 +258,15 @@ class TrueNASConfig(BaseModel):
     max_concurrent_calls: int | None = Field(
         default=None, ge=1, le=TRUENAS_MIDDLEWARE_SOFT_CALL_LIMIT,
     )
+
+    @model_validator(mode="after")
+    def validate_leaf_pin(self) -> "TrueNASConfig":
+        if self.tls_pin_leaf:
+            url = urlsplit(self.host if "://" in self.host else f"https://{self.host}")
+            if (self.platform not in {"core", "scale", "quantastor"} or not self.verify_ssl
+                    or url.scheme != "https" or not url.hostname or not (self.tls_ca_bundle_path or "").strip()):
+                raise ValueError("tls_pin_leaf requires verified HTTPS and a tls_ca_bundle_path for CORE, SCALE or QuantaStor.")
+        return self
 
     @model_validator(mode="after")
     def validate_proxmox_connection(self) -> "TrueNASConfig":

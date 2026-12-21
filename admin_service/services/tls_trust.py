@@ -142,6 +142,7 @@ class TLSTrustStoreService:
         host: str,
         bundle_path: str,
         *,
+        tls_pin_leaf: bool = False,
         timeout_seconds: int = 10,
         tls_server_name: str | None = None,
     ) -> dict[str, Any]:
@@ -154,6 +155,7 @@ class TLSTrustStoreService:
             host=normalized_url,
             verify_ssl=True,
             tls_ca_bundle_path=str(bundle_file),
+            tls_pin_leaf=tls_pin_leaf,
             tls_server_name=tls_server_name,
         )
         server_hostname = resolve_tls_server_name(config) or connect_host

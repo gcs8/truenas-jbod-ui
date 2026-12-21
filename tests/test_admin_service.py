@@ -6007,6 +6007,7 @@ class AdminSudoPreviewRouteTests(unittest.TestCase):
                         platform="quantastor",
                         api_user="admin",
                         api_password=MARKER_ALPHA,
+                        verify_ssl=True, tls_ca_bundle_path="saved.pem", tls_pin_leaf=True,
                     ),
                     ssh=SSHConfig(
                         enabled=True,
@@ -6035,6 +6036,7 @@ class AdminSudoPreviewRouteTests(unittest.TestCase):
                                     truenas_host="https://192.0.2.30",
                                     api_user="admin",
                                     api_password=PRESERVE_SECRET_SENTINEL,
+                                    verify_ssl=True, tls_ca_bundle_path="saved.pem",
                                     ssh_enabled=True,
                                     ssh_host="192.0.2.31",
                                     ssh_user="svc",
@@ -6047,6 +6049,7 @@ class AdminSudoPreviewRouteTests(unittest.TestCase):
         api_config = client_factory.call_args.args[0]
         discovery_payload = enrich.call_args.args[0]
         self.assertEqual(api_config.api_password, MARKER_ALPHA)
+        self.assertTrue(api_config.tls_pin_leaf)
         self.assertEqual(discovery_payload.ssh_password, MARKER_BRAVO)
         self.assertEqual(discovery_payload.ssh_timeout_seconds, 45)
 
