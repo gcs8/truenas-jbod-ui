@@ -229,6 +229,20 @@ class SchedulerKeeperCheckTests(SchedulerTestBase):
         self.assertEqual(credit, 0, "credit counts only copies inside the attempt cap")
         self.assertTrue(scheduler.catalog.get(records[0].artifact_id).verified, "the unread copy keeps its flag")
 
+    def test_sidecar_credit_check_on_empty_dir_does_not_downgrade_fulls(self) -> None:
+        scheduler = self.make({"full": {"enabled": True, "local_keep": 100}})
+        records = []
+        for _ in range(3):
+            records.append(scheduler.run_now("full"))
+            self.now += timedelta(days=1)
+        for record in records:
+            (self._paths.local_dir / record.name).unlink()
+
+        credit = scheduler._verified_local_full_count()
+
+        self.assertEqual(credit, 0)
+        self.assertTrue(all(scheduler.catalog.get(record.artifact_id).verified for record in records))
+
     def test_credit_check_downgrade_unpublishes_the_full_receipt(self) -> None:
         scheduler = self.make({"full": {"enabled": True, "local_keep": 100}})
         real_ship = scheduler._ship

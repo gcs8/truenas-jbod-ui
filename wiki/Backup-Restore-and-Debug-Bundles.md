@@ -487,6 +487,16 @@ Some copies are never deleted:
   completed check is always kept. For an FTP copy that check can be the
   upload's size check, and for an S3 copy the store's checksum; its Verified
   column says so until **Verify** re-reads it.
+- `remote_max_age_days` never removes copies below a floor of the newest 3
+  unpreserved copies of that class at that location that passed their last
+  completed check, so a long backup gap or a forward clock jump cannot reduce
+  a target to one copy. An explicit `remote_keep` count limit still applies.
+- Unverified copies past the 24-hour grace period are read back before
+  deletion. A copy whose size and SHA-256 still match has its verified flag
+  restored and is kept; a copy that fails verification is deleted; a copy
+  reported missing is tombstoned only after a flagged copy at that location is
+  confirmed intact (otherwise the location is refused with
+  `keeper-all-missing`).
 - Only catalogued copies are deleted. Files you put in the archive folder
   yourself are left alone.
 
@@ -545,6 +555,9 @@ the status names the reason, when:
 - three kept copies of the same class and location in a row were missing or
   did not match (`keeper-check-budget-exhausted`). Running out of reads never
   allows a deletion;
+- every kept copy checked for that class and location was missing at once
+  (`keeper-all-missing`). That is treated as a target outage rather than
+  damage, so no copy is marked unverified and nothing is deleted;
 - there is not enough free space to stage a remote readback
   (`keeper-scratch-capacity`, see below).
 

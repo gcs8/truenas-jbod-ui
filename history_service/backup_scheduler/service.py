@@ -1033,6 +1033,8 @@ class BackupScheduler:
         verified: list[ArtifactRecord] = []
         attempts = len(prior)
         downgraded = False
+        missing: list[ArtifactRecord] = []
+        saw_present = False
         for artifact in reversed(self.catalog.list(backup_class="full", location=LOCAL_LOCATION)):
             reused = artifact.artifact_id in prior
             unused.discard(artifact.artifact_id)
@@ -1049,15 +1051,18 @@ class BackupScheduler:
                 observed = prior[artifact.artifact_id]
                 if observed is None:
                     continue  # grooming could not read it; already counted
+                saw_present = True
             else:
                 attempts += 1
                 try:
                     observed = local_payload_digest(artifact, local)
                 except FileNotFoundError:
-                    observed = (-1, "")
+                    missing.append(artifact)
+                    continue
                 except KeeperCheckUnavailable as exc:
                     logger.warning("A local FULL earned no history sidecar credit (%s).", exc.reason)
                     continue
+                saw_present = True
             if observed != (artifact.size, artifact.sha256):
                 try:
                     self.catalog.mark_unverified(artifact.artifact_id)
@@ -1067,6 +1072,13 @@ class BackupScheduler:
                 downgraded = True
                 continue
             verified.append(artifact)
+        if saw_present:
+            for artifact in missing:
+                try:
+                    self.catalog.mark_unverified(artifact.artifact_id)
+                except CatalogError:
+                    continue
+                downgraded = True
         if downgraded:
             self._write_status()
         return verified
@@ -1452,6 +1464,14 @@ class BackupScheduler:
             detail = note if detail is None else f"{detail} {note}"
             logger.warning(
                 "Backup grooming marked %d kept %s unverified.", count, "copy" if count == 1 else "copies"
+            )
+        restored = getattr(result, "restored", ())
+        if restored:
+            count = len(restored)
+            logger.info(
+                "Backup grooming restored %d unverified %s after readback matched.",
+                count,
+                "copy" if count == 1 else "copies",
             )
         self._record_grooming(
             ok=not result.error,

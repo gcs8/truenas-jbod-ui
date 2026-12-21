@@ -19,14 +19,18 @@ from history_service.backup_archive.catalog import (
     CatalogError,
 )
 from history_service.backup_archive.lifecycle import (
+    KEEPER_ALL_MISSING,
+    MIN_AGE_KEEP_COUNT,
     ApplyResult,
     GroomingPlan,
+    KeeperCheckUnavailable,
     LifecycleManager,
     LocalBackupDirectory,
     RetentionRule,
     local_target_resolver,
     reconcile,
 )
+from history_service.backup_archive.transport import ArchiveDownloadTooLargeError, LocalDirectoryTarget
 
 NOW = datetime(2026, 9, 24, 12, 0, tzinfo=timezone.utc)
 
@@ -391,13 +395,14 @@ class LifecyclePlanTests(CatalogCase):
         oldest = records[-1]
         self.catalog.set_preserve(oldest.artifact_id, reason="known good", actor="admin")
         self.catalog.set_preserve(records[0].artifact_id, reason="newest pinned", actor="admin")
-        plan = self.manager(RetentionRule("config", "local", keep_count=3, max_age=timedelta(days=2))).plan(NOW)
+        plan = self.manager(RetentionRule("config", "local", keep_count=5, max_age=timedelta(days=3))).plan(NOW)
         ids = self.planned_ids(plan)
         self.assertNotIn(oldest.artifact_id, ids)
         self.assertNotIn(records[0].artifact_id, ids)
-        # Pinned copies do not use keep_count slots: records 1..3 are kept, 4..8 go.
-        # Record 3 is 3 days old, past max_age 2d, so it goes too; 1 and 2 are within age.
-        self.assertEqual(ids, [r.artifact_id for r in reversed(records[3:9])])
+        # Pinned copies do not use keep_count slots: records 1..3 stay within
+        # the age floor (MIN_AGE_KEEP_COUNT = 3), 4..5 are removed by max_age,
+        # and 6..8 are beyond keep_count 5.
+        self.assertEqual(ids, [r.artifact_id for r in reversed(records[4:9])])
 
     def test_unpreserve_returns_to_grooming(self) -> None:
         records = self.add_series(5)
@@ -423,12 +428,13 @@ class LifecyclePlanTests(CatalogCase):
         self.assertEqual(age_only.items, ())
 
     def test_newest_verified_copy_is_guarded(self) -> None:
-        records = self.add_series(3, age=None)
+        records = self.add_series(5, age=None)
         plan = self.manager(RetentionRule("config", "local", max_age=timedelta(hours=1))).plan(NOW + timedelta(days=30))
-        self.assertEqual(self.planned_ids(plan), [records[2].artifact_id, records[1].artifact_id])
-        self.assertEqual([item.record.artifact_id for item in plan.guarded], [records[0].artifact_id])
+        self.assertEqual(self.planned_ids(plan), [records[4].artifact_id, records[3].artifact_id])
+        self.assertEqual(plan.guarded, ())
         zero = self.manager(RetentionRule("config", "local", keep_count=0)).plan(NOW)
-        self.assertNotIn(records[0].artifact_id, self.planned_ids(zero))
+        self.assertEqual(self.planned_ids(zero), [r.artifact_id for r in reversed(records[1:])])
+        self.assertEqual([item.record.artifact_id for item in zero.guarded], [records[0].artifact_id])
 
     def test_guard_skips_unverified_newer_copies(self) -> None:
         verified = self.catalog.add(make_record(5), now=NOW)
@@ -1061,6 +1067,268 @@ class ReconcileTests(CatalogCase):
         report = reconcile(self.catalog, target, "nas-1")
         self.assertEqual([o.name for o in report.tombstoned_but_present], [records[1].name])
         self.assertEqual(report.uncatalogued, ())
+
+
+class OutageAndAgeFloorTests(CatalogCase):
+    """#1964: outages never lose good copies; age rules keep a safe floor."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        base = Path(self._tmp.name)
+        self.local_dir = base / "local"
+        self.local_dir.mkdir()
+        self.remote_real = base / "remote_real"
+        (self.remote_real / "full").mkdir(parents=True)
+        self.remote_empty = base / "remote_empty"
+        self.remote_empty.mkdir()
+        self.scratch = base / "scratch"
+        self.scratch.mkdir()
+
+    def _digest(self, record: ArtifactRecord, target) -> tuple[int, str]:
+        readback = self.scratch / "readback"
+        try:
+            size, sha = target.get(record.name, readback, limit=record.size)
+            return int(size), str(sha)
+        except ArchiveDownloadTooLargeError:
+            return record.size + 1, ""
+        except FileNotFoundError:
+            raise
+        except Exception as exc:
+            raise KeeperCheckUnavailable("keeper-readback-failed") from exc
+        finally:
+            readback.unlink(missing_ok=True)
+
+    def _seed_remote(self, count: int, *, anchor: datetime = NOW) -> list[ArtifactRecord]:
+        records: list[ArtifactRecord] = []
+        for i in range(count):
+            created_at = anchor - timedelta(days=count - 1 - i)
+            data = f"full-copy-{i:04d}".encode()
+            name = f"full/copy-{i:04d}.tar.zst"
+            (self.remote_real / name).write_bytes(data)
+            records.append(
+                self.catalog.add(
+                    ArtifactRecord(
+                        artifact_id=f"full-{i:04d}",
+                        backup_class="full",
+                        location="nas",
+                        name=name,
+                        created_at=created_at,
+                        size=len(data),
+                        sha256=hashlib.sha256(data).hexdigest(),
+                        verified=True,
+                    ),
+                    now=created_at,
+                )
+            )
+        return records
+
+    def _clear_remote_and_catalog(self) -> None:
+        for path in (self.remote_real / "full").glob("*"):
+            path.unlink()
+        for record in self.catalog.list(backup_class="full", location="nas"):
+            self.catalog.record_deletion(record.artifact_id, reason="reset", actor="test", now=NOW)
+
+    def test_empty_target_outage_preserves_good_copies(self) -> None:
+        cases = (
+            ("age-only 90d", RetentionRule("full", "nas", max_age=timedelta(days=90)), 95),
+            ("count 14 + age 30d (14)", RetentionRule("full", "nas", keep_count=14, max_age=timedelta(days=30)), 14),
+            ("count 14 + age 30d (35)", RetentionRule("full", "nas", keep_count=14, max_age=timedelta(days=30)), 35),
+        )
+        for label, rule, initial_count in cases:
+            for nights in (1, 10, 20):
+                with self.subTest(case=label, nights=nights):
+                    self._clear_remote_and_catalog()
+                    seeded = self._seed_remote(initial_count)
+                    manager = LifecycleManager(self.catalog, (rule,), payload_digest=self._digest)
+                    empty_resolver = local_target_resolver(
+                        self.local_dir, remote=lambda _loc: LocalDirectoryTarget(self.remote_empty)
+                    )
+                    for night in range(1, nights + 1):
+                        at = NOW + timedelta(days=night)
+                        plan = manager.plan(at)
+                        if not plan.items:
+                            continue
+                        result = manager.apply(plan, empty_resolver, now=lambda at=at: at)
+                        self.assertEqual(result.deleted, ())
+                        self.assertEqual(result.downgraded, ())
+                        self.assertIn(KEEPER_ALL_MISSING, result.failed_locations["nas"])
+                    self.assertTrue(
+                        all(self.catalog.get(r.artifact_id).verified for r in seeded),
+                        "an empty-target outage must not mark copies unverified",
+                    )
+
+                    returned_at = NOW + timedelta(days=nights + 1)
+                    real_resolver = local_target_resolver(
+                        self.local_dir, remote=lambda _loc: LocalDirectoryTarget(self.remote_real)
+                    )
+                    new_data = b"full-copy-return"
+                    new_name = "full/copy-return.tar.zst"
+                    (self.remote_real / new_name).write_bytes(new_data)
+                    self.catalog.add(
+                        ArtifactRecord(
+                            artifact_id="full-return",
+                            backup_class="full",
+                            location="nas",
+                            name=new_name,
+                            created_at=returned_at,
+                            size=len(new_data),
+                            sha256=hashlib.sha256(new_data).hexdigest(),
+                            verified=True,
+                        ),
+                        now=returned_at,
+                    )
+                    expected_plan = manager.plan(returned_at)
+                    self.assertEqual(expected_plan.unverified_items, ())
+                    result = manager.apply(expected_plan, real_resolver, now=lambda: returned_at)
+                    self.assertTrue(result.complete)
+                    self.assertEqual(result.downgraded, ())
+                    survivors = self.catalog.list(backup_class="full", location="nas")
+                    self.assertGreaterEqual(len(survivors), MIN_AGE_KEEP_COUNT)
+                    self.assertTrue(all((self.remote_real / r.name).exists() for r in survivors))
+
+    def test_unverified_candidate_is_reread_before_deletion(self) -> None:
+        rule = RetentionRule("full", "nas", max_age=timedelta(days=90))
+        manager = LifecycleManager(self.catalog, (rule,), payload_digest=self._digest)
+        records = self._seed_remote(4)
+        intact, corrupt, unreadable, missing_copy = records
+        for record in records:
+            self.catalog.mark_unverified(record.artifact_id)
+        keeper_data = b"verified-keeper"
+        keeper_name = "full/keeper.tar.zst"
+        (self.remote_real / keeper_name).write_bytes(keeper_data)
+        keeper = self.catalog.add(
+            ArtifactRecord(
+                artifact_id="full-keeper",
+                backup_class="full",
+                location="nas",
+                name=keeper_name,
+                created_at=NOW + timedelta(days=1),
+                size=len(keeper_data),
+                sha256=hashlib.sha256(keeper_data).hexdigest(),
+                verified=True,
+            ),
+            now=NOW + timedelta(days=1),
+        )
+        (self.remote_real / corrupt.name).write_bytes(b"X" * corrupt.size)
+        (self.remote_real / missing_copy.name).unlink()
+
+        later = NOW + timedelta(days=3)
+        target = LocalDirectoryTarget(self.remote_real)
+
+        # 1. Intact copy is restored; corrupt copy is deleted; missing copy on a
+        # populated target is tombstoned without calling target.delete.
+        deleted_names: list[str] = []
+        real_delete = target.delete
+
+        def recording_delete(name: str) -> None:
+            deleted_names.append(name)
+            real_delete(name)
+
+        def selective_digest(record: ArtifactRecord, tgt) -> tuple[int, str]:
+            if record.artifact_id == unreadable.artifact_id:
+                raise KeeperCheckUnavailable("keeper-readback-failed")
+            return self._digest(record, tgt)
+
+        # Run intact, corrupt, and missing with unreadable skipped via separate apply.
+        single_plan = GroomingPlan(
+            generated_at=later,
+            items=tuple(
+                item
+                for item in manager.plan(later).items
+                if item.record.artifact_id != unreadable.artifact_id
+            ),
+        )
+        with contextlib.ExitStack():
+            target.delete = recording_delete  # type: ignore[method-assign]
+            result = manager.apply(
+                single_plan, local_target_resolver(self.local_dir, remote=lambda _loc: target), now=lambda: later
+            )
+        self.assertTrue(result.complete)
+        self.assertEqual([r.artifact_id for r in result.restored], [intact.artifact_id])
+        self.assertTrue(self.catalog.get(intact.artifact_id).verified)
+        self.assertTrue((self.remote_real / intact.name).exists())
+        self.assertEqual([i.record.artifact_id for i in result.deleted], [corrupt.artifact_id])
+        self.assertFalse((self.remote_real / corrupt.name).exists())
+        self.assertEqual(deleted_names, [corrupt.name])
+        self.assertEqual([i.record.artifact_id for i in result.already_missing], [missing_copy.artifact_id])
+        self.assertIsNone(self.catalog.get(missing_copy.artifact_id))
+        self.assertTrue(self.catalog.get(keeper.artifact_id).verified)
+
+        # 2. Unreadable copy refuses the location and stays untouched.
+        unreadable_mgr = LifecycleManager(self.catalog, (rule,), payload_digest=selective_digest)
+        unreadable_plan = unreadable_mgr.plan(later)
+        res_unreadable = unreadable_mgr.apply(
+            unreadable_plan,
+            local_target_resolver(self.local_dir, remote=lambda _loc: LocalDirectoryTarget(self.remote_real)),
+            now=lambda: later,
+        )
+        self.assertEqual(res_unreadable.deleted, ())
+        self.assertIn("keeper-readback-failed", res_unreadable.failed_locations["nas"])
+        self.assertIsNotNone(self.catalog.get(unreadable.artifact_id))
+
+        # 3. Missing unverified copy on an empty target refuses with keeper-all-missing.
+        empty_res = manager.apply(
+            unreadable_plan,
+            local_target_resolver(self.local_dir, remote=lambda _loc: LocalDirectoryTarget(self.remote_empty)),
+            now=lambda: later,
+        )
+        self.assertEqual(empty_res.deleted, ())
+        self.assertEqual(empty_res.already_missing, ())
+        self.assertIn(KEEPER_ALL_MISSING, empty_res.failed_locations["nas"])
+        self.assertIsNotNone(self.catalog.get(unreadable.artifact_id))
+
+    def test_age_rule_floor_survives_gap_clock_jump_and_stays_bounded(self) -> None:
+        rule = RetentionRule("full", "nas", max_age=timedelta(days=90))
+        manager = LifecycleManager(self.catalog, (rule,), payload_digest=self._digest)
+        resolver = local_target_resolver(
+            self.local_dir, remote=lambda _loc: LocalDirectoryTarget(self.remote_real)
+        )
+
+        # 100-day gap: keeps MIN_AGE_KEEP_COUNT (3) copies.
+        self._seed_remote(61)
+        gap_now = NOW + timedelta(days=100)
+        res_gap = manager.apply(manager.plan(gap_now), resolver, now=lambda: gap_now)
+        self.assertTrue(res_gap.complete)
+        self.assertEqual(len(self.catalog.list(backup_class="full", location="nas")), MIN_AGE_KEEP_COUNT)
+
+        # 1-year clock jump without a new backup: keeps 3 copies.
+        self._clear_remote_and_catalog()
+        seeded = self._seed_remote(85)
+        jump_now = NOW + timedelta(days=365)
+        res_jump = manager.apply(manager.plan(jump_now), resolver, now=lambda: jump_now)
+        self.assertTrue(res_jump.complete)
+        remaining = self.catalog.list(backup_class="full", location="nas")
+        self.assertEqual([r.artifact_id for r in remaining], [r.artifact_id for r in seeded[-MIN_AGE_KEEP_COUNT:]])
+
+        # 1-year clock jump with one new +1y backup: keeps 3 copies (2 pre-jump).
+        jump_data = b"full-clock-jump"
+        jump_name = "full/copy-jump.tar.zst"
+        (self.remote_real / jump_name).write_bytes(jump_data)
+        self.catalog.add(
+            ArtifactRecord(
+                artifact_id="full-jump",
+                backup_class="full",
+                location="nas",
+                name=jump_name,
+                created_at=jump_now,
+                size=len(jump_data),
+                sha256=hashlib.sha256(jump_data).hexdigest(),
+                verified=True,
+            ),
+            now=jump_now,
+        )
+        res_jump_new = manager.apply(manager.plan(jump_now), resolver, now=lambda: jump_now)
+        self.assertTrue(res_jump_new.complete)
+        remaining_after = self.catalog.list(backup_class="full", location="nas")
+        self.assertEqual(len(remaining_after), MIN_AGE_KEEP_COUNT)
+        self.assertEqual(sum(1 for r in remaining_after if r.created_at <= NOW), MIN_AGE_KEEP_COUNT - 1)
+
+        # Steady-state daily backups: copies older than 90d still prune (bounded target).
+        self._clear_remote_and_catalog()
+        self._seed_remote(120)
+        res_steady = manager.apply(manager.plan(NOW), resolver, now=lambda: NOW)
+        self.assertTrue(res_steady.complete)
+        self.assertEqual(len(self.catalog.list(backup_class="full", location="nas")), 91)
 
 
 if __name__ == "__main__":
