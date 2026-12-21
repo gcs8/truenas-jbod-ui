@@ -297,6 +297,8 @@ def _script_json_env(directory: Path) -> Environment:
 
 
 ADMIN_BOOTSTRAP = {
+    # Keep pause/restart controls reachable alongside the read-only runtime variants.
+    "runtime": {"mode": "docker", "available": True, "containers": []},
     "ssh_keys": [{
         "name": "fixture-reader", "source": "external", "read_only": True,
         "algorithm": "ssh-ed25519", "fingerprint": "SHA256:syntheticPublicFingerprint",
