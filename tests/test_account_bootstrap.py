@@ -1554,12 +1554,12 @@ class BootstrapPolicyEvidenceTests(unittest.TestCase):
     def test_active_etc_include_wins_with_both_directories_existing(self):
         result, target, _ = self.run_policy('#includedir /etc/sudoers.d\n', both=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), target)
+        self.assertEqual(result.stdout.splitlines(), ["TNJ_EFFECTIVE=none", target])
 
     def test_active_include_does_not_create_an_unincluded_local_directory(self):
         result, target, local_exists = self.run_policy('@includedir /etc/sudoers.d\n')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), target)
+        self.assertEqual(result.stdout.splitlines(), ["TNJ_EFFECTIVE=none", target])
         self.assertFalse(local_exists)
 
     def test_explicit_local_include_and_commented_decoy_use_the_active_directory(self):
@@ -1568,12 +1568,12 @@ class BootstrapPolicyEvidenceTests(unittest.TestCase):
             both=True, active="local",
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), target)
+        self.assertEqual(result.stdout.splitlines(), ["TNJ_EFFECTIVE=none", target])
 
     def test_active_missing_directory_can_be_created(self):
         result, target, _ = self.run_policy('#includedir /etc/sudoers.d\n', existing=False)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), target)
+        self.assertEqual(result.stdout.splitlines(), ["TNJ_EFFECTIVE=none", target])
 
     def test_nonincluded_and_unsupported_policy_layouts_fail_closed(self):
         policies = [None, '', '# comment /etc/sudoers.d\n', '# #includedir /etc/sudoers.d\n',

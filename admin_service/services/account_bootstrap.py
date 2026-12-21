@@ -10,7 +10,7 @@ from typing import Callable
 from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
 
-from admin_service.services.sudo_sources import EFFECTIVE, SCAN, TRANSACTION, grant_notes, has_removable_grants
+from admin_service.services.sudo_sources import EFFECTIVE, SCAN, TRANSACTION, grant_notes, has_grant_warning, has_removable_grants
 from app.config import Settings, SSHConfig, _derive_runtime_layout_paths, normalize_text
 from app.models.domain import SystemSetupBootstrapRequest, validate_posix_service_user
 from app.services.bootstrap_grants import normalize_ssh_host, recording_bootstrap
@@ -180,8 +180,13 @@ _BOOTSTRAP_REFUSALS = {
         "Use visudo to check for an active @includedir /etc/sudoers.d or /usr/local/etc/sudoers.d in /etc/sudoers."
     ),
     "sudo_includedir_unwritable": "The active sudo includedir is missing or not writable. Check the directory and root access.",
-    "sudo_listing_failed": "Cannot verify the effective sudo permissions. Check sudo -l -U for this user before retrying.",
-    "linux_admin": "This user has administrative privileges. Use a dedicated service account outside admin groups and without ALL grants.",
+    "sudo_listing_failed": (
+        "Cannot verify the effective sudo permissions. Check sudo -l -U for this user. "
+        "Global Defaults requiretty can block even root over SSH without a terminal."
+    ),
+    "linux_admin": (
+        "Use a dedicated account outside admin groups. Setup refuses ALL, directory and wildcard command grants."
+    ),
     "sudo_validation_failed": "Unable to verify sudo policy: default policy validation failed or exceeded its bounds.",
     "sudo_root_unsupported": "Unable to verify sudo policy: the default policy root is unsupported.",
     "sudo_rule_limit": "Exact sudo policy exceeds 4096 rules. Upgrade sudo where available (1.9.10 or newer) and rerun setup.",
@@ -585,6 +590,7 @@ class ServiceAccountBootstrapService:
             if check_only:
                 return report
             installed = self._install(payload, public_key, key_source, run)
+            sudo_warning = installed.pop("sudo_warning")
             if installed.get("key_restricted"):
                 return {**installed, "results": [{"host": payload.host, "status": "warn",
                                                 "code": "key_restricted", "guidance": installed["detail"]}]}
@@ -592,7 +598,8 @@ class ServiceAccountBootstrapService:
                 # The check described the previous policy. Show the final state instead.
                 results = report.get("results")
                 if isinstance(results, list) and results:
-                    results[0]["guidance"] = installed["detail"]
+                    status = "fail" if not installed["ok"] else "warn" if sudo_warning else "pass"
+                    results[0].update(status=status, guidance=installed["detail"])
             return {**installed, "results": report["results"]}
 
     def _preflight_script(self, payload: SystemSetupBootstrapRequest) -> str:
@@ -740,7 +747,7 @@ class ServiceAccountBootstrapService:
             row["guidance"] = detail
             if check_only and payload.install_sudo_rules and payload.service_user not in {"root", payload.bootstrap_user}:
                 row["removable_grants"] = has_removable_grants(result.stdout)
-            if "TNJ_GRANT=" in result.stdout or "TNJ_EFFECTIVE=unsafe:" in result.stdout:
+            if has_grant_warning(result.stdout):
                 row["status"] = "warn"
         return {"ok": True, "detail": detail, "results": [row]}
 
@@ -783,6 +790,7 @@ class ServiceAccountBootstrapService:
             )
         return {
             "ok": not policy_unverified,
+            "sudo_warning": no_slots or has_grant_warning(result.stdout),
             "key_restricted": restricted,
             "host": payload.host,
             "platform": payload.platform,
@@ -801,7 +809,7 @@ class ServiceAccountBootstrapService:
                 (f"{provisioned}. " if restricted else f"{provisioned} using one-time setup credentials. ")
                 + "Those bootstrap credentials were used only for this action and were not written to config.yaml."
                 + (" Installed read-only permissions. Identify lights are unavailable: no SES slots found." if no_slots else "")
-                + (grant_notes(result.stdout) if payload.platform in {"linux", "quantastor"} else "")
+                + (grant_notes(result.stdout, after_setup=True) if payload.platform in {"linux", "quantastor"} else "")
                 if not policy_unverified else
                 "The requested sudo policy installation could not be verified. Account setup may have completed."
             ),
@@ -1242,8 +1250,11 @@ print(str(user["id"]) + ":" + home)
         # Support only direct, unquoted includedir directives in the conventional
         # Linux root policy, not arbitrary include graphs. The default visudo
         # report must confirm the root and final file, not just fragment syntax.
+        patterns = "\n".join((*LINUX_SG_SES_SUDO_COMMANDS, *SMARTCTL_SUDO_COMMANDS, *LINUX_NVME_SUDO_COMMANDS))
+        patterns = patterns.replace(r"\,", ",")
         return [
             "  sudoers_dir=",
+            f"  managed_patterns={shlex.quote(patterns)}",
             "  export LC_ALL=C",
             f"  command -v visudo >/dev/null 2>&1 || {_refusal_command('sudo_visudo_required')}",
             f"  command -v timeout >/dev/null 2>&1 || {_refusal_command('sudo_timeout_required')}",
@@ -1252,7 +1263,7 @@ print(str(user["id"]) + ":" + home)
             "  policy=${policy%.}",
             f"  [ ${{#policy}} -le 65536 ] || {_refusal_command('sudo_root_too_large')}",
             "  included_dirs=$(printf '%s\\n' \"$policy\" | awk '",
-            r"    /\\$/ && $0 !~ /^[ \t]*#([^0-9]|$)/ { bad=1 }",
+            r"    /\\$/ && ($0 !~ /^[ \t]*#/ || $0 ~ /^[ \t]*#[+-]?[0-9]/) { bad=1 }",
             "    $1 ~ /^[@#]include/ {",
             "      if (($1 != \"#includedir\" && $1 != \"@includedir\") ||",
             "          ($2 != \"/etc/sudoers.d\" && $2 != \"/usr/local/etc/sudoers.d\") ||",
@@ -1437,7 +1448,7 @@ done""",
             '  grep -Fxq "$sudoers_path: parsed OK" "$policy_check" ||',
             f"    {_refusal_command('sudo_fragment_unconfirmed')}",
             '  effective_grants; require_dedicated',
-            '  if [ "$effective" != none ]; then echo "TNJ_EFFECTIVE=$effective"; fi',
+            '  echo "TNJ_EFFECTIVE=$effective"',
             '  trap - EXIT HUP INT TERM',
             '  committed=1',
             '  finish_policy',

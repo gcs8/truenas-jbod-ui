@@ -276,8 +276,15 @@ For VMware ESXi, the Admin service now keeps the setup intentionally narrower:
 ### Check one-time account setup
 
 On Linux and QuantaStor, **Check setup** summarizes `sudo -l -U` for the
-service account. Admin refuses users with effective `ALL` grants or membership
-in `sudo`, `wheel` or `admin`. Check the listed files and unsafe arguments.
+service account. Admin refuses `ALL`, directory and wildcard command grants
+and membership in `sudo`, `wheel` or `admin`. A literal `ALL` argument is not
+an `ALL` grant. Global `Defaults requiretty` can block this check even as root
+because setup uses SSH without a terminal. If the listing fails, setup stops.
+
+Check the listed files and unsafe arguments. Setup reports deny rules separately
+and shows a fresh command summary after installation. If the listing includes
+`SETENV:`, Admin leaves other fragments in place: removing a later rule could
+restore the earlier permission to set environment variables.
 **Remove other sudo grants for this user** is off by default. It archives only
 dedicated fragments with single-command `ALL=(root) NOPASSWD:` lines and an
 optional `!requiretty` default. Admin reports the backup directory, validates

@@ -62,7 +62,7 @@ def check_effective_arguments(case):
                     result = SSHCommandResult("synthetic", True, done.stdout, exit_code=0)
                     payload = case.payload().model_copy(update={"platform": platform, "allow_write_commands": writes})
                     case.assertEqual(service._preflight_report(payload, result, True)["results"][0]["status"], status)
-    for args in ("^a.*$", "^a.+$", "a*", "a?", "[ab]", ""):
+    for args in ("^a.*$", "^a.+$", "^[[:print:]]*$", r"^.{0\,}$", "a*", "a?", "[ab]", ""):
         with case.subTest(args=args):
             done, _, _ = case.run_policy("@includedir /etc/sudoers.d\n", preflight=True, listing="(root) /bin/id " + args)
             case.assertIn("TNJ_EFFECTIVE=unsafe:id", done.stdout)
@@ -107,11 +107,31 @@ def review_matrix(case):
             case.assertIn("linux_admin", done.stderr)
             case.assertIn("ALL", done.stdout)
             case.assertIn("first", files)
+    for command in ("/usr/bin/", "/usr/bin/*", "/usr/bin/i?"):
+        with case.subTest(command=command):
+            files = {"old": ID}
+            done, _, _ = case.run_policy(policy, fragments=files, remove=True,
+                                         listing="(root) /bin/id -u, (root) NOPASSWD: " + command)
+            case.assertIn("linux_admin", done.stderr)
+            case.assertEqual(files, {"old": ID})
+    done, _, _ = case.run_policy(policy, listing="(root) !/usr/bin/*, /usr/bin/id -u ALL", preflight=True)
+    case.assertEqual(done.returncode, 0, done.stderr)
+    case.assertIn("TNJ_EFFECTIVE=review:id:deny=other", done.stdout)
+    for tag in ("SETENV", "NOSETENV"):
+        with case.subTest(tag=tag):
+            files = {"early": RULE + tag + ": /usr/bin/id", "late": ID}
+            listing = f"(root) NOPASSWD: {tag}: /usr/bin/id\n    (root) NOPASSWD: /usr/bin/id"
+            done, _, _ = case.run_policy(policy, fragments=files, remove=True, listing=listing)
+            case.assertEqual(done.returncode, 0, done.stderr)
+            case.assertEqual("late" in files, tag == "SETENV")
+            if tag == "SETENV":
+                case.assertIn("complex_setenv:", done.stdout)
     for label, groups in (("c26", "sudo other"), ("c35", "other sudo"), ("wheel", "wheel"), ("admin", "admin")):
         with case.subTest(label=label):
             done, _, _ = case.run_policy(policy, groups=groups, preflight=True)
             case.assertIn("linux_admin", done.stderr)
     keep = {
+        "signed": "#-2 ALL=(root) /bin/ls\n" + ID,
         "c02": ID + "alice ALL=(ALL) ALL\n", "c03b": RULE + "!/bin/id\n",
         "c04": ID.rstrip() + "\ralice ALL=(ALL) ALL\n", "c12.bak": ID, "c12~": ID,
         "c14": ID + "#include /etc/other\n", "c14-at": ID + "@include /etc/other\n",
