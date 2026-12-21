@@ -33,6 +33,7 @@ from app.log_limiter import RepeatedLogLimiter
 from app.services.atomic_write import temporary_path_for
 from app.services.bootstrap_grants import normalize_ssh_host
 from app.services.core_expander_counters import SMP_MAX_OUTPUT_BYTES_PER_COMMAND, mask_smp_identity, smp_output_key
+from app.services.external_ssh_keys import open_platform_key
 from app.services.smartctl_status import (
     SMARTCTL_FAILING_MASK,
     SmartctlSudoFailure,
@@ -249,6 +250,7 @@ SSH_INTERNAL_ERROR_REASON = "internal_error"
 SSH_COMMAND_FAILURE_REASON = "ssh_command_failed"
 _KEY_FILE_LOAD_FRAMES = frozenset(
     {
+        (__name__, "_platform_key_file"),
         ("paramiko.client", "_key_from_filepath"),
         ("paramiko.pkey", "from_private_key_file"),
         ("paramiko.pkey", "_read_private_key_file"),
@@ -1693,13 +1695,26 @@ class SSHProbe:
         host = normalize_ssh_host(self.config.host)
         return _pin_name(raw if raw.lower() == host else host or self.config.host, self.config.port)
 
+    def _platform_key_file(self, name: str) -> int:
+        try:
+            return open_platform_key(name)
+        except (OSError, ValueError):
+            raise FileNotFoundError(errno.ENOENT, f"Platform SSH key {name!r} is unavailable.") from None
+
     def _client(self, *, _cancel: _WorkerCancellation | None = None, bootstrap: bool = False,
                 observe_only: bool = False, trust_snapshot: bytes | None = None):
         client = _NoLoginClient() if observe_only else _BootstrapClient() if bootstrap else paramiko.SSHClient()
         sock = None
         if _cancel is not None:
             _cancel.register(client)
+        key_fd = None
         try:
+            key_path = self.config.key_path
+            if self.config.key_id:
+                # Paramiko reopens its filename during authentication. Keep that
+                # read on the admitted inode even if the mount changes mid-dial.
+                key_fd = self._platform_key_file(self.config.key_id)
+                key_path = f"/proc/self/fd/{key_fd}"
             if self.config.strict_host_key_checking:
                 if trust_snapshot is not None:
                     _snapshot_pins(trust_snapshot, client.get_host_keys())
@@ -1725,7 +1740,7 @@ class SSHProbe:
                 "hostname": connect_host,
                 "port": self.config.port,
                 "username": self.config.user,
-                "key_filename": self.config.key_path or None,
+                "key_filename": key_path or None,
                 "password": self.config.password or None,
                 "look_for_keys": False,
                 "allow_agent": False,
@@ -1774,6 +1789,9 @@ class SSHProbe:
             if _cancel is not None:
                 _cancel.discard(client)
             raise
+        finally:
+            if key_fd is not None:
+                os.close(key_fd)
         return client
 
     @staticmethod

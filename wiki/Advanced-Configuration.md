@@ -181,6 +181,34 @@ systems:
         - /usr/bin/lsscsi -g
 ```
 
+## Platform SSH keys
+
+Set `ssh.key_id` at the top level for one system, or in each system's `ssh`
+section. Use the platform key name, not a file path:
+
+```yaml
+ssh:
+  enabled: true
+  user: reader
+  key_id: reader
+```
+
+The UI reads `reader` in `KEY_LIBRARY_EXTERNAL_RUNTIME_DIR`. Admin uses only
+`reader.pub` or `reader` in `KEY_LIBRARY_EXTERNAL_DIR`. See [Admin setup](Admin-UI-and-System-Setup.md#kubernetes-and-secret-stores)
+for the mount settings. `key_id` wins over `key_path`, including `SSH_KEY_PATH`.
+If the named key is missing, correct that system's name or mount. There is no
+fallback to another key.
+
+Use regular files for platform keys. The UI rejects symlinks in the key
+path, including the mount directory. Copy projected secrets to a private
+directory before starting the UI if the secret store uses symlinks.
+
+Loading a direct path in either platform directory selects that name in
+memory. A legacy `/run/ssh/NAME` maps only when the platform supplies that
+name and no managed key has it. Loading does not rewrite the file. Choosing
+a platform key and saving a new binding stores `key_id`. For an advanced
+path override outside those directories, omit `key_id` and use `key_path`.
+
 ## Moving a single system into systems
 
 A config without a `systems:` list monitors one system, with id `default`,

@@ -11,7 +11,7 @@ from app.models.domain import SystemSetupBootstrapRequest
 from app.services.ssh_probe import SSHCommandResult
 
 
-SYNTHETIC_PUBLIC_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISyntheticBootstrapKey synthetic-bootstrap"
+SYNTHETIC_PUBLIC_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f synthetic-bootstrap"
 
 
 class FakeProbe:

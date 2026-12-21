@@ -31,7 +31,7 @@ from app.config import (
 )
 from app.settings_reload import SettingsGeneration, SettingsRuntime, config_reload_problems
 from app.services.profile_registry import build_profile_reference_warnings
-from app.services.ssh_key_manager import configured_key_paths, private_key_warnings
+from app.services.ssh_key_manager import configured_key_paths, configured_platform_keys, private_key_warnings
 from app.http_auth import (
     basic_auth_matches,
     browser_write_origin_decision,
@@ -343,6 +343,7 @@ def after_config_reload(app: Any, _before: Settings, after: Settings) -> None:
     app.state.writable_directories = tuple(ui_writable_directories(after))
     app.state.known_hosts_files = tuple(split_known_hosts_paths(after)[1])
     app.state.ssh_key_paths = configured_key_paths(after)
+    app.state.platform_keys = configured_platform_keys(after)
     app.state.known_hosts_warnings = tuple(startup_known_hosts_warnings(after))
     app.state.storage_checked_at_monotonic = 0.0
     for warning in build_profile_reference_warnings(after):
@@ -1255,7 +1256,7 @@ def refresh_storage_problems(request: Request) -> list[str]:
             logger.info("Data, log and known-hosts folders are writable again.")
         elif previous_warnings and not known_hosts_read_only:
             logger.info("Pinned known-hosts files are writable again.")
-        key_warnings = private_key_warnings(getattr(app_state, "ssh_key_paths", ()))
+        key_warnings = private_key_warnings(getattr(app_state, "ssh_key_paths", ()), getattr(app_state, "platform_keys", ()))
         for warning in key_warnings:
             if warning not in getattr(app_state, "ssh_key_warnings", ()):
                 logger.warning("%s", warning)

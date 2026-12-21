@@ -67,6 +67,7 @@ FORM_REPLACES = frozenset({
     "ssh.ha_nodes",
     "ssh.port",
     "ssh.user",
+    "ssh.key_id",
     "ssh.key_path",
     "ssh.password",
     "ssh.sudo_password",
