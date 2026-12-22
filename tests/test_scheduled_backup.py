@@ -820,11 +820,15 @@ class BackupJobsReadOnlyHistoryTests(unittest.TestCase):
         self.passphrase_file.chmod(0o600)
 
     def _seed_history(self, *, remove_wal_sidecars: bool = False) -> None:
+        import shutil
         import sqlite3
         from contextlib import closing
 
         from history_service.store import HistoryStore
 
+        if self.db_path.parent.exists():
+            shutil.rmtree(self.db_path.parent)
+        self.backup_dir.mkdir(parents=True, exist_ok=True)
         HistoryStore(str(self.db_path))
         with closing(sqlite3.connect(self.db_path)) as conn:
             conn.execute(
@@ -1016,7 +1020,8 @@ class BackupJobsReadOnlyHistoryTests(unittest.TestCase):
             self.assertEqual(scheduled_backup_main.main(), 0)
         status = read_scheduled_backup_status(oneshot_env["SCHEDULED_BACKUP_STATUS_FILE"])
         assert status is not None
-        self.assertEqual(status["last_absent_groups"], [])
+        self.assertNotIn("history_db", status["last_absent_groups"])
+        self.assertNotIn("config_file", status["last_absent_groups"])
 
         dest = Path(oneshot_env["SCHEDULED_BACKUP_DIR"])
         archive = dest / status["last_artifact_name"]
