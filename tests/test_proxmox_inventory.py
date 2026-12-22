@@ -440,6 +440,44 @@ class ProxmoxInventoryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(sock.makefile.return_value.closed)
                 sock.sendall.assert_called_once()
 
+    def test_a_slow_member_cannot_spend_the_others_time(self):
+        self.client.config.timeout_seconds = 60
+        clock = Mock()
+        clock.monotonic.return_value = 0
+        real_get = self.client.get
+        calls = []
+
+        def get(route, secret, *, timeout, context=None, deadline=None):
+            calls.append((route, clock.monotonic.return_value, deadline))
+            if route == "/nodes/paper-moon/status":
+                clock.monotonic.return_value = deadline  # this member uses all the time it was given
+                raise pve.ReadFailure("timed out")
+            return real_get(route, secret, timeout=timeout, context=context, deadline=deadline)
+
+        with patch.object(pve, "time", clock), patch.object(self.client, "get", side_effect=get):
+            cluster = self.client.collect()
+
+        routes = [route for route, _, _ in calls]
+        self.assertNotIn("/nodes/paper-moon/disks/list?skipsmart=1", routes)
+        self.assertIn("/nodes/velvet-kite/disks/list?skipsmart=1", routes)
+        member = next(member for member in cluster.members if member.name == "velvet-kite")
+        self.assertEqual(member.disk_census, "observed")
+        self.assertEqual(len(member.disks), 1)
+
+    def test_an_offline_member_is_kept_but_not_read(self):
+        self.responses["/cluster/resources"] = [
+            dict(type="node", node="paper-moon", status="offline"),
+            dict(type="node", node="velvet-kite", status="online"),
+        ]
+
+        cluster = self.client.collect()
+
+        self.assertNotIn("/nodes/paper-moon/status", self.sent)
+        self.assertNotIn("/nodes/paper-moon/disks/list?skipsmart=1", self.sent)
+        self.assertIn("/nodes/velvet-kite/status", self.sent)
+        self.assertEqual([member.name for member in cluster.members], ["paper-moon", "velvet-kite"])
+        self.assertEqual([member.cached_status for member in cluster.members], ["offline", "online"])
+
     def test_response_body_size_boundary(self):
         route = "/storage"
         overhead = len(json.dumps({"data": ""}).encode())

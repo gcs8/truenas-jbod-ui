@@ -274,17 +274,39 @@ class ProxmoxClient:
             cluster.storage = definitions
         except ReadFailure as exc:
             cluster.warnings.append(f"Storage definitions: {exc}.")
+        # A member that hangs must not spend the time of the members after it: each
+        # readable member gets an equal share of what is left of the collection deadline.
+        # A node the cluster already reports offline is kept in the inventory but not read.
+        pending = []
         for member in cluster.members:
+            if member.cached_status == "offline":
+                member.disk_census = "offline"
+            else:
+                pending.append(member)
+        remaining = len(pending)
+        for member in pending:
             prefix = "/nodes/" + member.name
+            left = deadline - time.monotonic()
+            remaining -= 1
+            if left <= 0:
+                member.disk_census = "timed out"
+                cluster.warnings.append(f"{member.name}: collection deadline exhausted.")
+                continue
+            member_deadline = time.monotonic() + left / (remaining + 1)
+
+            def get_member(route, member_deadline=member_deadline):
+                return self.get(route, secret, timeout=10, context=context, deadline=member_deadline)
+
             try:
-                status = get(prefix + "/status")
+                status = get_member(prefix + "/status")
                 if not isinstance(status, dict):
                     raise ReadFailure("invalid response")
                 member.uptime = unsigned(status.get("uptime"))
             except ReadFailure as exc:
                 cluster.warnings.append(f"{member.name}: node status {exc}.")
+                continue  # a member that did not answer its status is not asked for disks
             try:
-                self._read_disks(get, prefix, member, cluster.warnings)
+                self._read_disks(get_member, prefix, member, cluster.warnings)
             except ReadFailure as exc:
                 member.disk_census = str(exc)
                 cluster.warnings.append(f"{member.name}: disk census {exc}.")
