@@ -549,7 +549,7 @@
     {
       "id": "admin.builder", "page": "admin", "safety": "read", "ci": true,
       "steps": [{"click": "[data-admin-view-button=builder]"}, {"wait": 800}],
-      "covers": ["[data-admin-view-button=builder]", "[data-profile-id]", "#profile-builder-load-button", "#profile-builder-reset-button", "#profile-builder-id", "#profile-builder-label", "#profile-builder-eyebrow", "#profile-builder-summary", "#profile-builder-panel-title", "#profile-builder-edge-label", "#profile-builder-face-style", "#profile-builder-latch-edge", "#profile-builder-bay-size", "#profile-builder-rows", "#profile-builder-columns", "#profile-builder-slot-count", "#profile-builder-ordering", "#profile-builder-row-groups", "#profile-builder-layout-text"]
+      "covers": ["[data-admin-view-button=builder]", "[data-profile-id]", "#profile-builder-load-button", "#profile-builder-reset-button", "#profile-builder-id", "#profile-builder-label", "#profile-builder-eyebrow", "#profile-builder-summary", "#profile-builder-panel-title", "#profile-builder-edge-label", "#profile-builder-face-style", "#profile-builder-latch-edge", "#profile-builder-bay-size", "#profile-builder-rows", "#profile-builder-columns", "#profile-builder-slot-count", "#profile-builder-ordering", "#profile-builder-slot-number-base", "#profile-builder-row-groups", "#profile-builder-layout-text"]
     },
     {
       "id": "admin.builder.profile", "page": "admin", "safety": "read", "ci": true,
