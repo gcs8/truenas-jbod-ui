@@ -321,6 +321,9 @@ Restore any temporary SSH settings after setup.
 | `freebsd_unsupported` | Plain FreeBSD is not supported by Linux setup. For TrueNAS CORE, check the `midclt` installation. |
 | `scale_midclt_missing`, `core_midclt_missing` | Check Platform and the setup user's PATH for `midclt`. |
 | `scale_account_required` | Create or correct the local service account in Credentials > Users with a home under `/mnt` or `/home`. |
+| `scale_admin_group` | Use a dedicated local service account without `builtin_administrators` membership, an effective `FULL_ADMIN` role or group sudo grants. |
+| `scale_roles_unverified` | Admin could not read the `roles` field returned by TrueNAS SCALE `user.query`. Nothing was changed on the host. |
+| `scale_groups_unverified` | Admin could not verify `builtin_administrators` or the service user's local group sudo grants from TrueNAS SCALE middleware. Nothing was changed on the host. |
 | `core_account_missing`, `core_home_invalid`, `core_home_outside_mnt` | Provide a Home directory under `/mnt` on a pool for creation or correct the account in Accounts > Users. |
 | `sudo_password_required` | Use root or a setup user with passwordless sudo for `sudo -n true` and `sudo -n /bin/sh -s`. |
 | `sudo_visudo_required`, `sudo_includedir_missing`, `sudo_includedir_unwritable` | On Linux or QuantaStor check `visudo`, the active includedir in `/etc/sudoers` and root write access to that directory. CORE and SCALE use middleware instead. |
