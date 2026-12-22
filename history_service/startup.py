@@ -19,6 +19,7 @@ import time
 from pathlib import Path
 from typing import Callable, TypeVar
 
+from app.compose_profiles import kubernetes_runtime
 from app.services.storage_writability import (
     describe_capacity_failure,
     describe_unwritable_directory,
@@ -33,6 +34,16 @@ DEFAULT_INITIAL_BACKOFF_SECONDS = 2.0
 logger = logging.getLogger(__name__)
 
 _startup_failure_reason: str | None = None
+
+
+def recovery_command(arguments: str, *, admin: bool = False) -> str:
+    """Describe an offline check with the volumes needed for its role."""
+    if kubernetes_runtime():
+        role = "Admin mounts and APP_SERVICE_ROLE=admin" if admin else "History mounts"
+        return f"with all writers stopped, use a one-off Kubernetes Job with the {role} to run python {arguments}"
+    if admin:
+        return f"docker compose run --rm --no-deps -e APP_SERVICE_ROLE=admin --entrypoint python enclosure-admin {arguments}"
+    return f"docker compose run --rm --entrypoint python enclosure-history {arguments}"
 
 
 class HistoryStartupError(RuntimeError):

@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from history_service.migration_lock import history_write_lock
+from history_service.startup import recovery_command
 from history_service.scheduled_backup import read_scheduled_backup_status
 from history_service.segment_catalog import (
     RecoveryScanLimitReached,
@@ -1269,11 +1270,11 @@ def recover_pending_rotation(
         # Only the admin service mounts the configuration volume, and an older
         # Compose file sets no role, so any other role (or none) must not read
         # as if configuration had been checked.
-        command = (
-            "docker compose run --rm --no-deps -e APP_SERVICE_ROLE=admin "
-            "--entrypoint python enclosure-admin scripts/rotate_segmented_history.py --source "
+        command = recovery_command(
+            "scripts/rotate_segmented_history.py --source "
             f"{shlex.quote(str(source))} --segments-dir "
-            f"{shlex.quote(str(segments_directory))} --recover"
+            f"{shlex.quote(str(segments_directory))} --recover",
+            admin=True,
         )
         receipt = {
             **receipt,
