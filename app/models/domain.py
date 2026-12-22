@@ -1341,7 +1341,8 @@ class SystemSetupRequest(BaseModel):
             self.truenas_host = primary_host
         if bmc_only_host_platform and not self.truenas_host:
             self.truenas_host = primary_host
-        if self.ssh_enabled and not self.ssh_host:
+        has_ha_ssh_hosts = self.platform == "quantastor" and any(node.host for node in self.ha_nodes)
+        if self.ssh_enabled and not self.ssh_host and not has_ha_ssh_hosts:
             if bmc_only_host_platform or same_host(primary_host, self.bmc_host):
                 raise ValueError("Enter an SSH host.")
             self.ssh_host = primary_host

@@ -514,11 +514,36 @@ test("SSH and bootstrap host follow load, enable, edit, and submit sequences", (
   });
   assert.equal(h.elements.setupSshHost.value, "https://BMC.example.test.:443/");
   assert.equal(h.elements.setupSshHostBmcWarning.classList.contains("hidden"), false);
-  assert.equal(h.elements.setupSshHostBmcWarning.textContent, "This is the BMC's address. Enter the host's own address.");
+  assert.equal(h.elements.setupSshHostBmcWarning.textContent, "This is also the BMC's address.");
+  // Notice stays visible when BMC access is unticked while a BMC host remains in the form.
+  h.elements.setupBmcEnabled.checked = false;
+  h.syncBmcFields();
+  assert.equal(h.elements.setupSshHostBmcWarning.classList.contains("hidden"), false);
+  assert.equal(h.elements.setupSshHostBmcWarning.textContent, "This is also the BMC's address.");
+  h.elements.setupBmcHost.value = "";
+  h.syncBmcFields();
+  assert.equal(h.elements.setupSshHostBmcWarning.classList.contains("hidden"), true);
+  h.elements.setupBmcHost.value = "bmc.example.test";
+  h.syncBmcFields();
+  assert.equal(h.elements.setupSshHostBmcWarning.classList.contains("hidden"), false);
   h.elements.setupSshHost.value = "host.example.test";
   h.elements.setupSshHost.dispatch("input");
   assert.equal(h.elements.setupSshHostBmcWarning.classList.contains("hidden"), true);
   assert.equal(h.elements.setupBootstrapHost.value, "host.example.test");
+
+  // Uppercase auto-filled host still follows SSH host edits after bootstrap lowercases it.
+  const upper = buildHarness();
+  upper.resetSetupForm();
+  upper.elements.setupTruenasHost.value = "NAS.example.test";
+  upper.elements.setupSshEnabled.checked = true;
+  upper.elements.setupBootstrapEnabled.checked = true;
+  upper.syncSshFields();
+  assert.equal(upper.elements.setupBootstrapHost.value, "NAS.example.test");
+  upper.elements.setupBootstrapHost.value = "nas.example.test";
+  upper.elements.setupSshHost.value = "ssh2.example.test";
+  upper.elements.setupSshHost.dispatch("input");
+  upper.elements.setupSshHost.dispatch("change");
+  assert.equal(upper.elements.setupBootstrapHost.value, "ssh2.example.test");
 
   // Normal-form matching (trailing dot, scheme, case, port) prevents BMC prefill on other platforms.
   for (const primary of ["https://bmc.example.test./", "HTTPS://BMC.EXAMPLE.TEST:8443/", "ssh://bmc.example.test:22"]) {
@@ -537,10 +562,32 @@ test("SSH and bootstrap host follow load, enable, edit, and submit sequences", (
     assert.throws(() => same.collectBootstrapPayload(), /Enter an SSH host/i);
   }
 
-  // TLS bundle name fallback uses the primary host, never the BMC.
+  // TLS bundle name fallback uses the primary host, or BMC only on IPMI, before trusted-remote.
   const tls = buildHarness();
   tls.elements.setupTruenasHost.value = "https://nas.example.test";
   tls.elements.setupBmcEnabled.checked = true;
   tls.elements.setupBmcHost.value = "bmc.example.test";
   assert.equal(tls.suggestedTlsBundleName(), "nas.example.test");
+
+  const tlsIpmiNew = buildHarness();
+  tlsIpmiNew.elements.setupPlatform.value = "ipmi";
+  tlsIpmiNew.elements.setupBmcHost.value = "bmc.example.test";
+  assert.equal(tlsIpmiNew.suggestedTlsBundleName(), "bmc.example.test");
+
+  const tlsIpmiLoaded = buildHarness();
+  tlsIpmiLoaded.elements.setupPlatform.value = "ipmi";
+  tlsIpmiLoaded.elements.setupTruenasHost.value = "bmc.example.test";
+  tlsIpmiLoaded.elements.setupBmcHost.value = "bmc.example.test";
+  assert.equal(tlsIpmiLoaded.suggestedTlsBundleName(), "bmc.example.test");
+
+  const tlsCoreShared = buildHarness();
+  tlsCoreShared.elements.setupPlatform.value = "core";
+  tlsCoreShared.elements.setupTruenasHost.value = "https://shared.example.test";
+  tlsCoreShared.elements.setupBmcHost.value = "shared.example.test";
+  assert.equal(tlsCoreShared.suggestedTlsBundleName(), "shared.example.test");
+
+  const tlsCoreEmpty = buildHarness();
+  tlsCoreEmpty.elements.setupPlatform.value = "core";
+  tlsCoreEmpty.elements.setupBmcHost.value = "bmc.example.test";
+  assert.equal(tlsCoreEmpty.suggestedTlsBundleName(), "trusted-remote");
 });

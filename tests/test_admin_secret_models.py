@@ -152,6 +152,84 @@ class AdminSecretFlowModelTests(unittest.TestCase):
             self.assertEqual(by_id["legacy-bmc-ssh"]["ssh_host"], "bmc.example.test")
             self.assertEqual(by_id["distinct-core"]["ssh_host"], "nas.example.test")
 
+            with self.subTest(platform="quantastor", ha_nodes="with-hosts"):
+                ha_saved, _ = service.save_system(
+                    SystemSetupRequest(
+                        system_id="qs-ha-shared",
+                        label="QS HA shared",
+                        platform="quantastor",
+                        truenas_host="https://shared.example.test",
+                        bmc_enabled=True,
+                        bmc_host="shared.example.test",
+                        bmc_username="ADMIN",
+                        bmc_password="synthetic",
+                        ssh_enabled=True,
+                        ssh_host=None,
+                        ssh_user="jbodmap",
+                        ssh_password="synthetic-ssh-password",
+                        ha_enabled=True,
+                        ha_nodes=[{"system_id": "node-a", "host": "node1.example.test"}],
+                    )
+                )
+                self.assertEqual(ha_saved.ssh.host, "")
+                ha_resaved, _ = service.save_system(
+                    SystemSetupRequest(
+                        system_id="qs-ha-shared",
+                        label="QS HA shared updated",
+                        platform="quantastor",
+                        truenas_host="https://shared.example.test",
+                        bmc_enabled=True,
+                        bmc_host="shared.example.test",
+                        bmc_username="ADMIN",
+                        bmc_password=system_setup.PRESERVE_SECRET_SENTINEL,
+                        ssh_enabled=True,
+                        ssh_host=None,
+                        ssh_user="jbodmap",
+                        ssh_password=system_setup.PRESERVE_SECRET_SENTINEL,
+                        ha_enabled=True,
+                        ha_nodes=[{"system_id": "node-a", "host": "node1.example.test"}],
+                        replace_existing=True,
+                    )
+                )
+                self.assertEqual(ha_resaved.ssh.host, "")
+                self.assertEqual(ha_resaved.ssh.password, "synthetic-ssh-password")
+
+            with self.subTest(platform="quantastor", ha_nodes="hostless"):
+                with self.assertRaisesRegex(ValueError, "Enter an SSH host"):
+                    SystemSetupRequest(
+                        system_id="qs-ha-hostless",
+                        label="QS HA hostless",
+                        platform="quantastor",
+                        truenas_host="https://shared.example.test",
+                        bmc_enabled=True,
+                        bmc_host="shared.example.test",
+                        bmc_username="ADMIN",
+                        bmc_password="synthetic",
+                        ssh_enabled=True,
+                        ssh_host=None,
+                        ssh_user="jbodmap",
+                        ha_enabled=True,
+                        ha_nodes=[{"label": "Node A"}],
+                    )
+
+            with self.subTest(platform="quantastor", ssh_host="explicit-shared"):
+                typed_saved, _ = service.save_system(
+                    SystemSetupRequest(
+                        system_id="qs-shared-typed",
+                        label="QS shared typed",
+                        platform="quantastor",
+                        truenas_host="https://shared.example.test",
+                        bmc_enabled=True,
+                        bmc_host="shared.example.test",
+                        bmc_username="ADMIN",
+                        bmc_password="synthetic",
+                        ssh_enabled=True,
+                        ssh_host="shared.example.test",
+                        ssh_user="jbodmap",
+                    )
+                )
+                self.assertEqual(typed_saved.ssh.host, "shared.example.test")
+
 
 if __name__ == "__main__":
     unittest.main()

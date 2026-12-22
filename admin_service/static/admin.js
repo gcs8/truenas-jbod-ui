@@ -1715,7 +1715,10 @@
     if (systemLabel) {
       return systemLabel;
     }
-    return suggestedConnectionHost() || "trusted-remote";
+    return suggestedConnectionHost()
+      || normalizeConnectionHost(elements.setupTruenasHost?.value)
+      || (setupPlatformUsesBmcOnlyHost() ? normalizeConnectionHost(elements.setupBmcHost?.value) : "")
+      || "trusted-remote";
   }
 
   function formatTlsValidityDate(value) {
@@ -4605,12 +4608,6 @@
     return Boolean(normalizedLeft && normalizedLeft === comparableConnectionHost(right));
   }
 
-  function bmcHostIsActive() {
-    return setupPlatformUsesBmcOnlyHost()
-      || !elements.setupBmcEnabled
-      || Boolean(elements.setupBmcEnabled.checked);
-  }
-
   function suggestedConnectionHost() {
     const explicitSshHost = normalizeConnectionHost(elements.setupSshHost?.value);
     if (explicitSshHost) {
@@ -4620,7 +4617,7 @@
       return "";
     }
     const primaryHost = normalizeConnectionHost(elements.setupTruenasHost?.value);
-    if (bmcHostIsActive() && sameConnectionHost(primaryHost, elements.setupBmcHost?.value)) {
+    if (sameConnectionHost(primaryHost, elements.setupBmcHost?.value)) {
       return "";
     }
     return primaryHost;
@@ -4635,7 +4632,7 @@
     }
     const current = field.value.trim();
     const autoValue = autoBootstrapHosts.get(field) || "";
-    if (!current || current === autoValue) {
+    if (!current || current.toLowerCase() === autoValue.toLowerCase()) {
       field.value = suggestedHost;
       if (suggestedHost) {
         autoBootstrapHosts.set(field, suggestedHost);
@@ -4651,9 +4648,8 @@
       return;
     }
     const matchesBmc = Boolean(elements.setupSshEnabled?.checked)
-      && bmcHostIsActive()
       && sameConnectionHost(elements.setupSshHost?.value, elements.setupBmcHost?.value);
-    warning.textContent = matchesBmc ? "This is the BMC's address. Enter the host's own address." : "";
+    warning.textContent = matchesBmc ? "This is also the BMC's address." : "";
     warning.classList.toggle("hidden", !matchesBmc);
   }
 
