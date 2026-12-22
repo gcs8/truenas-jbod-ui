@@ -7761,6 +7761,10 @@
         elements.backupImportResult.textContent = message;
       }
       setBanner(message, "error");
+      if (error?.status && !error.outcomeUnknown) {
+        // Docker control may have come or gone; offer what the server accepts now.
+        await refreshState({ quiet: true, failureMessage: message });
+      }
     } finally {
       if (elements.backupImportButton) {
         elements.backupImportButton.disabled = Boolean(state.sessionStopped);

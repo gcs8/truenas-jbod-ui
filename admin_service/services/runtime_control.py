@@ -25,6 +25,8 @@ DOCKER_UNAVAILABLE = "Docker did not respond. Check the socket and its permissio
 DOCKER_ERROR = "Docker returned an error."
 DOCKER_DENIED = "Docker denied access to the socket. Check its permissions."
 DOCKER_NOT_FOUND = "Docker did not find any of the configured containers. Check their names."
+# Docker reports these states only for a container that isn't running.
+_STOPPED_STATES = ("created", "exited", "dead", "removing")
 DOCKER_FAILURES = (DOCKER_UNAVAILABLE, DOCKER_DENIED, DOCKER_NOT_FOUND, DOCKER_ERROR)
 
 
@@ -193,7 +195,7 @@ class DockerRuntimeService:
             key for key, meta in self.managed_containers.items()
             if key in requested
             and (container := by_name.get(meta["name"])) is not None
-            and str(container.get("State") or "").lower() not in ("created", "exited")
+            and str(container.get("State") or "").lower() not in _STOPPED_STATES
         ]
 
     def require_restore_quiescence(
@@ -219,7 +221,7 @@ class DockerRuntimeService:
             container = by_name.get(meta["name"])
             if container is None and key not in stopped:
                 continue
-            if not container or str(container.get("State") or "").lower() not in ("created", "exited"):
+            if not container or str(container.get("State") or "").lower() not in _STOPPED_STATES:
                 raise DockerRuntimeError(
                     f"Restore refused: could not verify that {meta['label']} is stopped. "
                     "Check the configured container names and pause services before restoring."

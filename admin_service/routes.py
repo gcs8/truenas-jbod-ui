@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import json
+import logging
 import os
 import secrets
 import sqlite3
@@ -126,6 +127,8 @@ from app.services.quantastor_api import QuantastorRESTClient
 from app.services.ssh_key_manager import SSHKeyManager  # noqa: F401  (kept importable here)
 from app.services.system_setup import _CONFIG_WRITE_LOCK, SystemSetupService
 from app.services.tls_context import host_uses_tls  # noqa: F401  (kept importable here)
+from history_service.migration_lock import HistoryLockHeldError
+from history_service.segmented_restore import ImportRollbackIncompleteError
 from history_service import backup_capacity
 
 
@@ -237,16 +240,14 @@ async def _check_admin_key(settings: Settings, path: str | None, *, saving: bool
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-def _is_history_busy_error(exc: sqlite3.OperationalError) -> bool:
+def _is_history_busy_error(exc: BaseException | None) -> bool:
+    if isinstance(exc, HistoryLockHeldError):
+        return True
     code = getattr(exc, "sqlite_errorcode", None)
     if isinstance(code, int) and code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
         return True
     message = str(exc).lower()
-    return (
-        "history migration lock is held" in message
-        or "database is locked" in message
-        or "database table is locked" in message
-    )
+    return "database is locked" in message or "database table is locked" in message
 
 
 def build_router(admin_settings: Any) -> APIRouter:
@@ -657,15 +658,29 @@ def build_router(admin_settings: Any) -> APIRouter:
                     result, maintenance = await run_retained_thread_worker(
                         admitted_import,
                     )
+                except sqlite3.OperationalError as exc:
+                    if not _is_history_busy_error(exc):
+                        raise
+                    # A held lock refuses before History is touched. SQLite can also be busy
+                    # after the swap; then the copy made just before it was put back.
+                    detail = "History was busy, nothing was changed. Try again."
+                    if not isinstance(exc, HistoryLockHeldError):
+                        detail = (
+                            "History was busy and the restore was undone. "
+                            "Readings saved while it ran can be missing. Try again."
+                        )
+                    raise HTTPException(status_code=409, detail=detail) from exc
+                except ImportRollbackIncompleteError as exc:
+                    if not _is_history_busy_error(exc.__cause__):
+                        raise
+                    logging.getLogger(__name__).error("Restore could not be fully undone.", exc_info=exc)
+                    detail = (
+                        "History was busy and the restore could not be fully undone. "
+                        f"Check the settings and history before you continue. {exc}"
+                    )
+                    raise HTTPException(status_code=409, detail=detail) from exc
                 except RuntimeBusyError as exc:
                     raise HTTPException(status_code=409, detail=str(exc)) from exc
-                except sqlite3.OperationalError as exc:
-                    if _is_history_busy_error(exc):
-                        raise HTTPException(
-                            status_code=409,
-                            detail="History was busy, nothing was changed. Try again.",
-                        ) from exc
-                    raise
                 except (ValueError, DockerRuntimeError) as exc:
                     raise HTTPException(status_code=400, detail=str(exc)) from exc
 

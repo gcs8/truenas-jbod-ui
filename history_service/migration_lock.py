@@ -29,6 +29,10 @@ _lock_address_cache: dict[tuple[str, int, int, int, int], bytes] = {}
 _lock_address_cache_lock = threading.Lock()
 
 
+class HistoryLockHeldError(sqlite3.OperationalError):
+    """Another writer holds the history lock, so the refused caller changed nothing."""
+
+
 def clear_lock_address_cache() -> None:
     """Drop every cached lock address (used by tests and lifecycle changes)."""
 
@@ -124,7 +128,7 @@ def history_write_lock(database_path: Path, *, blocking: bool) -> Iterator[None]
                 if exc.errno != errno.EADDRINUSE:
                     raise
                 if not blocking:
-                    raise sqlite3.OperationalError(
+                    raise HistoryLockHeldError(
                         "History migration lock is held; write was not committed."
                     ) from exc
                 time.sleep(0.05)
@@ -143,7 +147,7 @@ def history_write_lock(database_path: Path, *, blocking: bool) -> Iterator[None]
         try:
             fcntl.flock(directory_descriptor, directory_lock_operation)
         except BlockingIOError as exc:
-            raise sqlite3.OperationalError(
+            raise HistoryLockHeldError(
                 "History migration lock is held; write was not committed."
             ) from exc
         yield

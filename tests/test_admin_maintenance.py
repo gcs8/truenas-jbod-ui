@@ -457,50 +457,127 @@ class MaintenanceQuiesceTests(unittest.TestCase):
             self.assertEqual(outcome.restarted_containers, [])
             backup.import_bundle_from_file.assert_called_once()
 
-    def test_restore_history_busy_returns_clear_409_and_leaves_other_errors_alone(self):
+    def test_dead_or_removing_containers_count_as_stopped_for_a_restore(self):
+        runtime = DockerRuntimeService(AdminSettings())
+        backup = MagicMock()
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "bundle"
+            archive.write_bytes(b"synthetic")
+            for key, state in (("ui", "dead"), ("ui", "removing"), ("history", "dead"), ("history", "removing")):
+                inventory = [{"Names": [f"/{runtime.managed_containers[key]['name']}"], "State": state}]
+                with (
+                    self.subTest(key=key, state=state),
+                    patch.object(DockerRuntimeService, "mode", new_callable=PropertyMock, return_value="docker"),
+                    patch.object(runtime, "_request_json", return_value=inventory),
+                    patch.object(runtime, "stop_container") as stop,
+                    patch.object(runtime, "start_container") as start,
+                ):
+                    AdminMaintenanceService(backup, runtime, clean_backup_targets=("ui", "history")).import_bundle_from_file(
+                        archive, stop_services=True,
+                    )
+                    backup.import_bundle_from_file.assert_called_once()
+                    backup.import_bundle_from_file.reset_mock()
+                    stop.assert_not_called()
+                    start.assert_not_called()
+
+    def test_busy_history_answer_is_true_for_a_real_import_and_a_real_lock(self):
         import asyncio
         import sqlite3
-        from types import SimpleNamespace
+        from contextlib import ExitStack, closing
         from fastapi import HTTPException
+        from admin_service.services.backup_receipts import BackupInspectionReceiptStore
+        from history_service.migration_lock import history_write_lock
+        from history_service.store import HistoryStore
+        from history_service.system_backup import CONFIG_FILE_KEY, HISTORY_DB_KEY, _ImportActivationTransaction
         from tests.test_admin_service import AdminLifecycleOwnershipTests
+        from tests.test_restore_refusal_cleanup import (
+            RollbackSnapshotTimestampBoundTests, _history_database, _metric_rows,
+        )
 
-        helper = AdminLifecycleOwnershipTests()
-
-        def download(artifact_id, handle, **kwargs):
-            handle.write(b"synthetic lifecycle archive")
-            return SimpleNamespace(status=200, payload={})
-
-        with tempfile.TemporaryDirectory() as directory:
-            runtime, backup, service, receipts = helper._fixture(directory)
-            runtime.running.clear()
-            with helper._patches(runtime, backup, service, receipts), patch(
-                "admin_service.routes.get_backup_scheduler_client"
-            ) as scheduler:
-                scheduler.return_value.download_to = download
-                for kind in ("import", "catalog"):
-                    for message in (
-                        "History migration lock is held; write was not committed.",
-                        "database is locked",
-                    ):
-                        def raise_busy(_kind, msg=message):
-                            raise sqlite3.OperationalError(msg)
-                        backup.hook = raise_busy
-                        with self.subTest(kind=kind, message=message):
-                            with self.assertRaises(HTTPException) as refused:
-                                asyncio.run(helper._maintenance(kind, receipts, stop=False))
-                            self.assertEqual(refused.exception.status_code, 409)
-                            self.assertEqual(
-                                refused.exception.detail,
-                                "History was busy, nothing was changed. Try again.",
-                            )
-                backup.hook = lambda _kind: (_ for _ in ()).throw(sqlite3.OperationalError("disk I/O error"))
-                with self.assertRaisesRegex(sqlite3.OperationalError, "disk I/O error"):
-                    asyncio.run(helper._maintenance("import", receipts, stop=False))
-                backup.hook = lambda _kind: (_ for _ in ()).throw(
-                    RuntimeError("Import activation rollback is incomplete")
+        before_import, late, imported = (f"2024-01-0{day}T00:00:00+00:00" for day in (1, 2, 3))
+        nothing = "History was busy, nothing was changed. Try again."
+        undone = "History was busy and the restore was undone. Readings saved while it ran can be missing. Try again."
+        partial = "History was busy and the restore could not be fully undone."
+        # (lock taken after the rollback copy, lock free again for the rollback, error after the swap, answer)
+        cases = (
+            (True, True, None, nothing),
+            (True, False, None, nothing),
+            (False, True, "database is locked", undone),
+            (False, False, "database is locked", partial),
+            (False, True, "disk I/O error", None),
+        )
+        build = RollbackSnapshotTimestampBoundTests()._service
+        for case in cases:
+            hold_early, free_for_rollback, swap_error, answer = case
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory, ExitStack() as patches:
+                root = Path(directory)
+                services = {}
+                for name, day in (("source", imported), ("target", before_import)):
+                    (root / f"{name}-history").mkdir()
+                    history = _history_database(root / f"{name}-history" / "history.sqlite3", [day])
+                    services[name] = build(root / name, history)
+                    Path(services[name].app_settings.config_file).write_text(f"default_system_id: {name}\n")
+                artifact = services["source"].export_bundle_to_file(
+                    packaging="tar.zst", encrypt=False, included_paths=[CONFIG_FILE_KEY, HISTORY_DB_KEY],
                 )
-                with self.assertRaisesRegex(RuntimeError, "rollback is incomplete"):
-                    asyncio.run(helper._maintenance("import", receipts, stop=False))
+                content = artifact.path.read_bytes()
+                artifact.cleanup()
+                target = services["target"]
+                # Admin opens History without schema startup.
+                target.store = HistoryStore(
+                    str(target.store.file_path), recover_unreadable_database=False, initialize=False,
+                )
+                live, config = target.store.file_path, Path(target.app_settings.config_file)
+                lock = patches.enter_context(ExitStack())
+                snapshot, rollback = HistoryStore._create_rollback_snapshot, _ImportActivationTransaction.rollback
+                during_rollback = []
+
+                def snapshot_then_save(store, *args):
+                    result = snapshot(store, *args)
+                    self.assertIn("source", config.read_text(), "the settings are replaced before History")
+                    if hold_early:
+                        with closing(sqlite3.connect(live)) as writer, writer:
+                            writer.execute("UPDATE metric_samples SET observed_at = ?", (late,))
+                        lock.enter_context(history_write_lock(live, blocking=False))
+                    return result
+
+                def release_then_roll_back(transaction):
+                    during_rollback.append(True)
+                    if free_for_rollback:
+                        lock.close()
+                    elif not hold_early:
+                        lock.enter_context(history_write_lock(live, blocking=False))
+                    rollback(transaction)
+
+                patches.enter_context(patch.object(HistoryStore, "_create_rollback_snapshot", snapshot_then_save))
+                patches.enter_context(patch.object(_ImportActivationTransaction, "rollback", release_then_roll_back))
+                if swap_error:
+                    patches.enter_context(patch.object(
+                        HistoryStore, "_ensure_table_count_triggers", side_effect=sqlite3.OperationalError(swap_error),
+                    ))
+                helper, runtime = AdminLifecycleOwnershipTests(), FakeRuntimeService([])
+                receipts = BackupInspectionReceiptStore(signing_key=b"s" * 32)
+                service = build_service(runtime, target)
+                patches.enter_context(helper._patches(runtime, target, service, receipts))
+                temporary = root / "tmp"
+                temporary.mkdir()
+                patches.enter_context(patch.object(tempfile, "tempdir", str(temporary)))
+                with self.assertRaises(HTTPException if answer else sqlite3.OperationalError) as refused:
+                    asyncio.run(helper._maintenance("import", receipts, stop=False, content=content))
+                left = list(temporary.iterdir())
+                self.assertEqual(during_rollback, [True])
+                self.assertIn("target", config.read_text())
+                if answer:
+                    self.assertEqual(refused.exception.status_code, 409)
+                if answer == partial:
+                    self.assertIn(partial, refused.exception.detail)
+                    self.assertEqual(len(left), 1)
+                    self.assertIn(str(left[0]), refused.exception.detail)
+                    self.assertEqual(_metric_rows(live)[0][0], imported)
+                else:
+                    self.assertEqual(getattr(refused.exception, "detail", None), answer)
+                    self.assertEqual(left, [])
+                    self.assertEqual(_metric_rows(live)[0][0], late if hold_early else before_import)
 
     def test_restore_requires_stopped_writers_even_without_automatic_pause(self):
         import asyncio

@@ -174,7 +174,7 @@ for (const status of [400, 403, 409, 422]) {
     await fixture.api.runImportBackup();
     assert.match(fixture.elements.backupImportResult.textContent, /Import failed:.*Synthetic admission refused/);
     assert.doesNotMatch(fixture.banners.at(-1).message, /unknown|may or may not/);
-    assert.equal(fixture.refreshes, 0);
+    assert.equal(fixture.refreshes, 1, "a refusal reads the runtime state again");
     assert.equal(fixture.calls.length, 2);
   });
 }

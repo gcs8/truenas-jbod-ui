@@ -1098,11 +1098,17 @@
             }
           }
         } catch (error) {
-          if (!scope.live()) return;
           const message = scrubText(deps.describeBackupRestoreFailure(error));
           scope.result(message);
           scope.actions(primary("Check backup", "restore-inspect"), cancelButton("Close"));
-          setBanner(message, "error");
+          if (scope.live()) setBanner(message, "error");
+          if (!error?.status || error.outcomeUnknown) return;
+          // Docker control may have come or gone; offer what the server accepts now.
+          await deps.refreshAdminState?.({ canPublish: scope.live, failureMessage: message });
+          if (scope.live() && withoutDocker !== Boolean(deps.restoreWithoutDocker?.())) {
+            openRestore(id, state.dialogReturnFocus);
+            dialogResult(message);
+          }
         }
       });
     }

@@ -1116,6 +1116,26 @@ test("library restore without Docker omits pause toggles, focuses Cancel, and se
   assert.equal(Buffer.from(imported.options.headers["X-Backup-Passphrase-Base64"], "base64").toString("utf8"), " two words ");
 });
 
+for (const before of [true, false]) {
+  test(`a refused library restore offers the choice for the new state (without Docker before: ${before})`, async () => {
+    let withoutDocker = before;
+    const { elements, library } = mount({ deps: {
+      restoreWithoutDocker: () => withoutDocker,
+      fetchBackupRestore: async () => { throw Object.assign(new Error("Synthetic refusal"), { status: 400 }); },
+      describeBackupRestoreFailure: (error) => `Import failed: ${error.message}`,
+      refreshAdminState: async () => { withoutDocker = !before; },
+    } });
+    await library.load();
+    library.actions.openRestore("full-new");
+    assert.equal(Boolean(elements.dialog.querySelector("#backup-restore-stop")), !before);
+    await library.actions.restoreInspect();
+    await library.actions.restoreImport({ confirmUnpaused: before });
+    assert.equal(Boolean(elements.dialog.querySelector("#backup-restore-stop")), before);
+    assert.match(elements.dialog.querySelector(".backup-dialog-result").textContent, /Synthetic refusal/);
+    assert.ok(action(elements.dialog, "restore-inspect"), "the backup is checked again first");
+  });
+}
+
 test("clean up shows the dry-run plan and applies exactly its token", async () => {
   const { elements, library, api, banners } = mount();
   await library.load();
@@ -1757,7 +1777,7 @@ for (const status of [400, 403, 409, 422]) {
     const message = fixture.banners.at(-1)[0];
     assert.match(message, /Import failed:.*Synthetic admission refused.*\[path\]/);
     assert.doesNotMatch(message, /unknown|may or may not|\/srv\//);
-    assert.equal(fixture.refreshCount, 0);
+    assert.equal(fixture.refreshCount, 1, "a refusal reads the runtime state again");
     assert.equal(fixture.library.state.restoreInspection, null);
     assert.equal(fixture.applies().length, 1);
   });
