@@ -125,6 +125,7 @@ from app.services.inventory import (
     shared_wait_budget,
     user_refresh,
 )
+from app.services.inventory_snapshot_reads import health_snapshot, inventory_reply
 from app.services.mapping_store import (
     MappingImportDigestMismatch,
     MappingRevisionConflict,
@@ -728,6 +729,7 @@ def build_router() -> APIRouter:
     ) -> tuple[Any, Any, Any, Any, Any, Any]:
         # The views this export reads share one wait bound behind a running
         # background refresh, then fall back to their cached views (#1144).
+        notes: dict[int, str] = {}
         with shared_wait_budget():
             snapshot, smart_summary_cache = await _load_snapshot_export_source(
                 service=service,
@@ -735,7 +737,7 @@ def build_router() -> APIRouter:
                 enclosure_id=enclosure_id,
                 stage_prefix=stage_prefix,
                 settings=settings,
-                preview=preview,
+                preview=preview, notes=notes,
             )
             storage_view_runtime, storage_view_smart_summary_cache = await _load_storage_view_export_source(
                 service=service,
@@ -752,8 +754,17 @@ def build_router() -> APIRouter:
                 enclosure_id=enclosure_id,
                 stage_prefix=stage_prefix,
                 settings=settings,
-                preview=preview,
+                preview=preview, notes=notes,
             )
+        if preview is None:
+            # Keep the original objects through view assembly. Only the rendered
+            # download needs the warnings, including each secondary shelf's own.
+            if live_enclosure_snapshots:
+                live_enclosure_snapshots = {
+                    key: inventory_reply(service, item, notes.get(id(item)))
+                    for key, item in live_enclosure_snapshots.items()
+                }
+            snapshot = inventory_reply(service, snapshot, notes.get(id(snapshot)))
         return (
             snapshot,
             smart_summary_cache,
@@ -828,13 +839,14 @@ def build_router() -> APIRouter:
                     snapshot=snapshot,
                 )
         startup_problems = await asyncio.to_thread(runtime_warnings_for, request)
-        if startup_problems:
-            snapshot = snapshot.model_copy(update={"warnings": [*startup_problems, *snapshot.warnings]})
         upgrade_notice_payload = await asyncio.to_thread(
             upgrade_notice.current_notice,
             upgrade_notice_data_dir(current_settings),
             auth_mode=resolve_read_ui_write_policy(request)["mode"],
         )
+        snapshot = inventory_reply(service, snapshot)
+        if startup_problems:
+            snapshot = snapshot.model_copy(update={"warnings": [*startup_problems, *snapshot.warnings]})
         context = build_index_context(
             request=request,
             snapshot=snapshot,
@@ -906,7 +918,7 @@ def build_router() -> APIRouter:
             selected_enclosure_id=snapshot.selected_enclosure_id or enclosure_id,
         )
         bootstrap = {
-            "snapshot": snapshot.model_dump(mode="json"),
+            "snapshot": inventory_reply(service, snapshot).model_dump(mode="json"),
             "fabric": fabric.model_dump(mode="json"),
             "systemId": snapshot.selected_system_id or service.system.id,
             "enclosureId": snapshot.selected_enclosure_id or enclosure_id,
@@ -974,7 +986,7 @@ def build_router() -> APIRouter:
         # leaves the page stuck on stale policy or stale JavaScript.
         return await cached_inventory_response(
             request,
-            snapshot,
+            inventory_reply(service, snapshot),
             retention=retention,
             runtime_warnings=runtime_warnings,
             write_policy=live_write_policy(request),
@@ -1382,7 +1394,7 @@ def build_router() -> APIRouter:
             {
                 "ok": True,
                 "mapping": mapping.model_dump(mode="json"),
-                "snapshot": snapshot.model_dump(mode="json"),
+                "snapshot": inventory_reply(service, snapshot).model_dump(mode="json"),
                 "warning": " ".join(filter(None, [led_warning, readback_warning])) or None,
             }
         )
@@ -1429,7 +1441,7 @@ def build_router() -> APIRouter:
             fallback=before_change,
             change="Cleared the bay assignment." if cleared else "The bay assignment was already clear.",
         )
-        response: dict[str, Any] = {"ok": cleared, "snapshot": snapshot.model_dump(mode="json")}
+        response: dict[str, Any] = {"ok": cleared, "snapshot": inventory_reply(service, snapshot).model_dump(mode="json")}
         if readback_warning:
             response["warning"] = readback_warning
         return JSONResponse(response)
@@ -1521,7 +1533,7 @@ def build_router() -> APIRouter:
         response = {
             "ok": True,
             **result,
-            "snapshot": snapshot.model_dump(mode="json"),
+            "snapshot": inventory_reply(service, snapshot).model_dump(mode="json"),
         }
         if readback_warning:
             response["warning"] = readback_warning
@@ -1890,7 +1902,7 @@ def build_router() -> APIRouter:
             asyncio.to_thread(history_service_problem, get_settings()),
             asyncio.to_thread(backup_archive_problems),
         )
-        default_snapshot = service.peek_cached_snapshot()
+        default_snapshot = health_snapshot(service)
         payload = build_health_payload(
             default_snapshot,
             startup_problems=storage_problems,
@@ -1909,7 +1921,7 @@ def build_router() -> APIRouter:
                 snapshot = default_snapshot
             else:
                 other = registry.peek_service(system.id)
-                snapshot = other.peek_cached_snapshot() if other is not None else None
+                snapshot = health_snapshot(other) if other is not None else None
             systems.append(build_system_health_entry(system.id, system.label, snapshot, default=is_default))
         if history_problem == HISTORY_OFF_DETAIL:
             payload["history"] = history_problem

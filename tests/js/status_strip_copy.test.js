@@ -166,52 +166,46 @@ test("header, bay status, and status-line copy avoids developer vocabulary", () 
   assert.doesNotMatch(TEMPLATE, /Calibration Mapping|Inventory evidence counters|Prefill From Slot|Evidence source and snapshot freshness/);
 });
 
-test("stale_notice marks healthy source chips stale and updates the status line until cleared", () => {
+test("a displayed read ages without another request and recovers without clearing a Locate error", () => {
+  const events = {};
+  const clock = { now: 0 };
+  let timer;
+  const banner = { textContent: "", classList: { toggle() {} } };
+  const document = { getElementById: () => banner, addEventListener: (name, fn) => { events[name] = fn; } };
+  const window = {
+    addEventListener: document.addEventListener,
+    setTimeout(fn, ms) { timer = { fn, ms }; }, clearTimeout() { timer = null; },
+  };
+  const sandbox = vm.createContext({ document, window, clock });
+  vm.runInContext("Date.now = () => clock.now", sandbox);
+  vm.runInContext(fs.readFileSync(path.join(ROOT, "app/static/app_inventory_age.js"), "utf8"), sandbox);
   const apiStatusChip = chip();
-  const sshStatusChip = chip();
-  const statuses = [];
   const state = {
-    snapshotMode: false,
-    snapshot: {
-      sources: { api: { ok: true, message: "OK" }, ssh: { enabled: true, ok: true, message: "OK" } },
-      last_updated: "2026-09-01T12:00:00Z",
-      stale_notice: "Showing cached inventory read 5 h ago.",
-    },
-    history: { configured: false },
+    snapshot: { sources: { api: { ok: true } }, last_updated: new Date(0).toISOString() },
+    refreshIntervalSeconds: 300, history: { configured: false },
   };
   const { renderStatus } = loadFunctions([
-    "renderStatus",
-    "snapshotSshStatus",
-    "apiStatusChipState",
-    "sshStatusChipState",
-    "platformApiName",
-    "currentPlatform",
+    "renderStatus", "apiStatusChipState", "sshStatusChipState", "platformApiName", "currentPlatform",
   ], {
-    state,
-    snapshotStatusChip: chip(),
-    apiStatusChip,
-    sshStatusChip,
-    historyStatusChip: chip(),
-    lastUpdated: { textContent: "", title: "" },
-    formatTimestamp: (value) => String(value),
-    setStatus: (message, tone = "info") => statuses.push([message, tone]),
-    renderTimezoneLabel() {},
-    renderSnapshotBanner() {},
-    syncLocation() {},
+    state, renderInventoryAge: sandbox.renderInventoryAge, apiStatusChip, snapshotStatusChip: chip(),
+    sshStatusChip: chip(), historyStatusChip: chip(), lastUpdated: {}, formatTimestamp: String,
+    setStatus() { assert.fail("must not overwrite an action result"); },
+    renderTimezoneLabel() {}, renderSnapshotBanner() {}, syncLocation() {},
   });
-
   renderStatus();
-  assert.equal(apiStatusChip.textContent, "TrueNAS API: stale");
-  assert.equal(apiStatusChip.className, "status-chip partial");
-  assert.equal(sshStatusChip.textContent, "SSH: stale");
-  assert.equal(sshStatusChip.className, "status-chip partial");
-  assert.deepEqual(statuses, [["Showing cached inventory read 5 h ago.", "error"]]);
-
-  delete state.snapshot.stale_notice;
+  assert.ok(timer.ms > 330000);
+  clock.now = timer.ms;
+  timer.fn();
+  assert.ok(banner.textContent);
+  assert.doesNotMatch(apiStatusChip.className, /\bok\b/);
+  state.snapshot.last_updated = new Date(clock.now).toISOString();
   renderStatus();
-  assert.equal(apiStatusChip.textContent, "TrueNAS API: OK");
-  assert.equal(apiStatusChip.className, "status-chip ok");
-  assert.equal(sshStatusChip.textContent, "SSH: OK");
-  assert.equal(sshStatusChip.className, "status-chip ok");
-  assert.deepEqual(statuses.at(-1), ["Up to date.", "info"]);
+  assert.equal(banner.textContent, "");
+  document.hidden = true;
+  clock.now += timer.ms;
+  timer.fn();
+  document.hidden = false;
+  events.visibilitychange();
+  assert.ok(banner.textContent);
+  assert.doesNotMatch(apiStatusChip.className, /\bok\b/);
 });

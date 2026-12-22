@@ -2156,7 +2156,7 @@ class ReadsDuringARunningRefreshTests(RefreshDeadlineTests):
         for snapshot, note in results:
             # Each read fell back to the cached view and says when it was read.
             self.assertIn("read at", note)
-            self.assertEqual(snapshot.warnings[0], note)
+            self.assertIs(snapshot, self.service._cache[SHELF])
         self.assert_no_new_appliance_call()
 
     def scoped_reads(self):

@@ -7,8 +7,7 @@ source status and warnings travel with it, and the strict reader used by the
 snapshot export returns that warning. The canonical cached snapshot itself is
 never changed.
 
-Every id here is synthetic; the snapshot build is replaced, so no appliance or
-SSH call is made.
+All inputs are synthetic; no appliance or SSH call is made.
 """
 
 from __future__ import annotations
@@ -17,15 +16,14 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock
 
-import app.metrics as metrics_module
-from app.config import Settings, SystemConfig, TrueNASConfig
+from app.config import Settings, StorageViewConfig, SystemConfig, TrueNASConfig
 from app.models.domain import EnclosureOption, InventorySnapshot, SlotView, SourceStatus
 from app.route_support import build_health_payload
 from app.services.inventory import InventoryService
-from app.services.inventory_sources import SourcePublication
+from app.services.inventory_snapshot_reads import health_snapshot, inventory_reply
+from app.services.inventory_sources import InventorySourceBundle, ParsedSSHData, TrueNASRawData
 from app.services.mapping_store import MappingStore
 from app.services.profile_registry import ProfileRegistry
 from app.services.slot_detail_store import SlotDetailStore
@@ -130,9 +128,10 @@ class IncompleteRefreshStatusTests(unittest.IsolatedAsyncioTestCase):
             result = await self.service._get_snapshot_result(force_refresh=True, selected_enclosure_id=SHELF)
 
             self.assertEqual(result.cache_state, "trusted-fallback")
-            self.assert_retained_with_failure(result.value, trusted)
+            self.assertIs(result.value, trusted)
             returned = await self.service.get_snapshot(force_refresh=True, selected_enclosure_id=SHELF)
-            self.assert_retained_with_failure(returned, trusted)
+            self.assertIs(returned, trusted)
+            self.assert_retained_with_failure(inventory_reply(self.service, returned), trusted)
 
     async def test_expired_read_discloses_failed_attempt_on_quantastor(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -143,7 +142,8 @@ class IncompleteRefreshStatusTests(unittest.IsolatedAsyncioTestCase):
 
             returned = await self.service.get_snapshot(selected_enclosure_id=SHELF)
 
-            self.assert_retained_with_failure(returned, trusted)
+            self.assertIs(returned, trusted)
+            self.assert_retained_with_failure(inventory_reply(self.service, returned), trusted)
 
     async def test_strict_reader_returns_retained_warning(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -156,8 +156,8 @@ class IncompleteRefreshStatusTests(unittest.IsolatedAsyncioTestCase):
 
             self.assertIsNotNone(warning, "the export must be told the view is retained")
             self.assertIn(RETAINED_PHRASE, warning)
-            self.assertEqual(returned.warnings[0], warning)
-            self.assert_retained_with_failure(returned, trusted)
+            self.assertIs(returned, trusted)
+            self.assert_retained_with_failure(inventory_reply(self.service, returned, warning), trusted)
 
     async def test_complete_refresh_publishes_without_retained_warning(self) -> None:
         # Control: a complete refresh replaces the cache and carries no
@@ -191,88 +191,64 @@ class IncompleteRefreshStatusTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(returned.sources["api"].ok)
             self.assertEqual(returned.warnings, [ATTEMPT_WARNING])
 
-    async def test_failed_background_refresh_is_disclosed_to_auto_refresh_health_and_metrics(self) -> None:
+    async def test_failed_sibling_never_redirects_locate_or_overrides_a_newer_host_read(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
-            self.service = build_service(temp_dir, "core")
-            old_time = datetime.now(timezone.utc) - timedelta(hours=5)
-            trusted = trusted_snapshot(self.service).model_copy(
-                update={"last_updated": old_time, "generated_at": old_time}
-            )
-            self.service._cache[SHELF] = trusted
-            self.service._cache_until[SHELF] = old_time + timedelta(seconds=30)
-            self.service._canonical_default_enclosure_id = SHELF
-            self.service._build_snapshot = AsyncMock(return_value=incomplete_snapshot(self.service))
-            self.service._get_inventory_source_bundle = AsyncMock(
-                return_value=SimpleNamespace(publication=SourcePublication(sequence=1))
-            )
+            service = build_service(temp_dir, "core")
+            other = "second-shelf"
+            first = trusted_snapshot(service)
+            first.enclosures.append(EnclosureOption(id=other, label=other, slot_count=1))
+            for shelf in (SHELF, other):
+                snapshot = first.model_copy(deep=True)
+                snapshot.selected_enclosure_id = snapshot.slots[0].enclosure_id = shelf
+                snapshot.slots[0].led_backend = "api"
+                service._cache[shelf] = snapshot
+                service._cache_until[shelf] = datetime.now(timezone.utc) + timedelta(minutes=1)
+            service._canonical_default_enclosure_id = SHELF
+            failed = incomplete_snapshot(service).model_copy(update={"selected_enclosure_id": other})
+            service._build_snapshot = AsyncMock(return_value=failed)
+            await service.get_snapshot(force_refresh=True, selected_enclosure_id=other)
+            self.assertEqual(build_health_payload(health_snapshot(service))["status"], "degraded")
+            service._cache_until[SHELF] = READ_AT
+            target = service._resolve_led_slot(0, None)
+            assert target is not None
+            self.assertEqual(target.enclosure_id, SHELF)
 
-            def outcomes() -> dict[tuple[str, str], float]:
-                return {
-                    (sample.labels["outcome"], sample.labels["reason"]): sample.value
-                    for metric in metrics_module.INVENTORY_BACKGROUND_SNAPSHOT_REFRESHES_TOTAL.collect()
-                    for sample in metric.samples
-                    if sample.name.endswith("_total") and sample.labels.get("system_id") == self.service.system.id
-                }
+            service._build_snapshot.return_value = first
+            await service.get_snapshot(force_refresh=True, selected_enclosure_id=SHELF)
+            service._cache_until[SHELF] = READ_AT
+            self.assertEqual(build_health_payload(health_snapshot(service))["status"], "ok")
+            self.assertIsNotNone(inventory_reply(service, service._cache[other]).stale_notice)
+            self.assertIsNone(inventory_reply(service, first).stale_notice)
 
-            with patch.dict("os.environ", {"METRICS_ENABLED": "true"}, clear=False):
-                before = outcomes()
-                await self.service._background_snapshot_refresh(SHELF)
-                after = outcomes()
-
-            self.assertEqual(
-                {k: after[k] - before.get(k, 0.0) for k in after if after[k] - before.get(k, 0.0)},
-                {("failed", "trusted-fallback"): 1.0},
-            )
-            auto_result = await self.service._get_snapshot_result(
-                selected_enclosure_id=SHELF, allow_stale_cache=True
-            )
-            await self.service._snapshot_refresh_tasks[SHELF]
-            self.assertEqual(auto_result.cache_state, "trusted-fallback")
-            self.assertFalse(auto_result.value.sources["api"].ok)
-            self.assertIsNotNone(auto_result.value.stale_notice)
-            self.assertIn(RETAINED_PHRASE, auto_result.value.warnings[0])
-
-            health = build_health_payload(self.service.peek_cached_snapshot())
-            self.assertEqual(health["status"], "degraded")
-            self.assertFalse(health["sources"]["api"]["ok"])
-
-            recovered = trusted_snapshot(self.service).model_copy(
-                update={"last_updated": datetime.now(timezone.utc), "generated_at": datetime.now(timezone.utc)}
-            )
-            self.service._build_snapshot = AsyncMock(return_value=recovered)
-            await self.service.get_snapshot(force_refresh=True, selected_enclosure_id=SHELF)
-            self.assertEqual(build_health_payload(self.service.peek_cached_snapshot())["status"], "ok")
-
-    async def test_stale_hit_applies_storage_fabric_age_rule(self) -> None:
+    async def test_outage_keeps_the_occupied_saved_bay_and_its_estimate_inputs(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
-            self.service = build_service(temp_dir, "core")
-            now = datetime.now(timezone.utc)
-            young = trusted_snapshot(self.service).model_copy(
-                update={"last_updated": now - timedelta(minutes=2), "generated_at": now - timedelta(minutes=2)}
-            )
-            self.service._cache[SHELF] = young
-            self.service._cache_until[SHELF] = now - timedelta(seconds=1)
-            self.service._schedule_background_snapshot_refresh = lambda *_args, **_kwargs: None
+            service = build_service(temp_dir, "scale")
+            service.system.storage_views = [StorageViewConfig(
+                id="nvme", label="NVMe", kind="nvme_carrier", template_id="nvme-carrier-4",
+                binding={"mode": "serial", "serials": ["SANITIZED-N0"]},
+            )]
 
-            young_result = await self.service._get_snapshot_result(
-                selected_enclosure_id=SHELF, allow_stale_cache=True
-            )
-            self.assertEqual(young_result.cache_state, "stale-hit")
-            self.assertIs(young_result.value, young)
-            self.assertIsNone(young_result.value.stale_notice)
-            self.assertNotIn("stale_notice", young_result.value.model_dump(mode="json"))
+            def bundle(ok):
+                shelf = {"id": SHELF, "name": "Synthetic", "elements": {"Array Device Slot": {1: {"status": "Not Installed"}}}}
+                disk = {"name": "nvme0n1", "serial": "SANITIZED-N0", "bus": "NVME", "type": "SSD"}
+                return InventorySourceBundle(
+                    TrueNASRawData([shelf] if ok else [], [disk] if ok else [], [], {}, []), {}, False, [],
+                    {key: SourceStatus(enabled=True, ok=ok) for key in ("api", "ssh")}, ParsedSSHData(), ParsedSSHData(),
+                )
 
-            old = trusted_snapshot(self.service).model_copy(
-                update={"last_updated": now - timedelta(hours=5), "generated_at": now - timedelta(hours=5)}
-            )
-            self.service._cache[SHELF] = old
-            old_result = await self.service._get_snapshot_result(
-                selected_enclosure_id=SHELF, allow_stale_cache=True
-            )
-            self.assertEqual(old_result.cache_state, "stale-hit")
-            self.assertIsNotNone(old_result.value.stale_notice)
-            self.assertIn("5 h ago", old_result.value.stale_notice)
-            self.assertEqual(old_result.value.warnings[0], old_result.value.stale_notice)
+            service._collect_inventory_source_bundle = AsyncMock(side_effect=[bundle(True), bundle(False)])
+            original = await service.get_snapshot(force_refresh=True)
+            service._cache_until[SHELF] = service._source_bundle_until = READ_AT
+            await service._background_snapshot_refresh(SHELF)
+            snapshot, note = await service.cached_export_inventory(SHELF, view_inputs=True)
+            self.assertIs(snapshot, original)
+            self.assertTrue(note)
+            runtime = await service.get_storage_view_runtime(snapshot=snapshot, cache_only=True)
+            bay = next(view for view in runtime.views if view.id == "nvme").slots[0]
+            self.assertEqual((bay.occupied, bay.state, bay.serial), (True, "matched", "SANITIZED-N0"))
+            reply = inventory_reply(service, original)
+            self.assertFalse(reply.sources["api"].ok)
+            self.assertTrue(reply.stale_notice)
 
 
 if __name__ == "__main__":

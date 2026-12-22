@@ -133,6 +133,7 @@ Pressing Refresh while a background refresh is running uses its result, even if 
 Check `truenas_jbod_ui_inventory_background_snapshot_refreshes_total` alongside the main UI log:
 
 - `outcome="busy", reason="wait-timeout"`: the snapshot worker stopped waiting for a shared source read. The log says `Background snapshot refresh failed (reason=wait-timeout)`. This is not proof of an appliance outage.
+- `outcome="failed", reason="trusted-fallback"`: the read was incomplete. The page keeps the last known bays and shows when they were read. Check the failing source in `/healthz`.
 - `outcome="source-unavailable", reason="source-refresh-failed"`: the source worker finished without a bundle. Check the source refresh log for the failure.
 
 History classifies the HTTP response, not these worker labels. An inventory 503 with an integer `Retry-After` remains `source_busy`, including when the joined refresh failed or produced no snapshot. History retries once when the delay is at most five seconds. A timeout waiting for the main UI itself is `source_timeout`.

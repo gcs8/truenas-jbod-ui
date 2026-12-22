@@ -3,68 +3,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from app.models.domain import InventorySnapshot, utcnow
+from app.models.domain import InventorySnapshot, SourceStatus, utcnow
 from app.services.parsers import ParsedSSHData, canonicalize_ssh_command
 
 if TYPE_CHECKING:
     from app.services.inventory_sources import InventorySourceBundle
 
-STALE_WINDOW_MIN_SECONDS = 300
-STALE_WINDOW_MAX_SECONDS = 900
-STALE_WINDOW_INTERVALS = 3
-STALE_CLOCK_SKEW_SECONDS = 120
-
-
-def refreshing_window_seconds(refresh_interval_seconds: int | float | None) -> int:
-    """Same stale-while-revalidate window as Storage Fabric (#1158, #1958)."""
-    try:
-        interval = float(refresh_interval_seconds) if refresh_interval_seconds is not None else 0.0
-    except (TypeError, ValueError):
-        interval = 0.0
-    scaled = int(interval * STALE_WINDOW_INTERVALS) if interval > 0 else 0
-    return min(STALE_WINDOW_MAX_SECONDS, max(STALE_WINDOW_MIN_SECONDS, scaled))
-
-
-def snapshot_age_seconds(last_updated: datetime | None, *, now: datetime | None = None) -> float | None:
-    """Evidence age in seconds, or None when missing or future-skewed beyond tolerance."""
-    if last_updated is None:
-        return None
-    current = now or utcnow()
-    read_at = last_updated if last_updated.tzinfo is not None else last_updated.replace(tzinfo=timezone.utc)
-    age = (current - read_at).total_seconds()
-    if age < -STALE_CLOCK_SKEW_SECONDS:
-        return None
-    return max(0.0, age)
-
-
-def format_snapshot_age(age_seconds: float) -> str:
-    if age_seconds < 60:
-        return "less than a minute ago"
-    if age_seconds < 3600:
-        return f"{int(age_seconds // 60)} min ago"
-    if age_seconds < 86400:
-        return f"{int(age_seconds // 3600)} h ago"
-    return f"{int(age_seconds // 86400)} d ago"
-
-
-def stale_snapshot_age_warning(snapshot: InventorySnapshot, *, now: datetime | None = None) -> str | None:
-    """Return a staleness warning when a stale-hit snapshot exceeds the Storage Fabric window."""
-    age_seconds = snapshot_age_seconds(snapshot.last_updated, now=now)
-    window_seconds = refreshing_window_seconds(snapshot.refresh_interval_seconds)
-    if age_seconds is not None and age_seconds <= window_seconds:
-        return None
-    if age_seconds is None:
-        return "Showing cached inventory of unknown age; refreshing in the background."
-    read_at = snapshot.last_updated
-    if read_at.tzinfo is None:
-        read_at = read_at.replace(tzinfo=timezone.utc)
-    read_at_text = read_at.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-    return (
-        f"Showing cached inventory read {format_snapshot_age(age_seconds)} "
-        f"({read_at_text}); refreshing in the background."
-    )
+SNAPSHOT_NO_ENCLOSURE_KEY = "__service_no_enclosure__"
 
 
 def ssh_disk_list_read(platform: str, outputs: dict[str, str], parsed: ParsedSSHData) -> bool:
@@ -121,67 +68,117 @@ class InventoryDiscoveryUnavailable(Exception):
         return enclosure_id is not None and self.snapshot.selected_enclosure_id not in (None, enclosure_id)
 
 
-class InventorySnapshotReadMixin:
-    @staticmethod
-    def _retained_snapshot_response(retained: InventorySnapshot, attempt: InventorySnapshot) -> InventorySnapshot:
-        """A response copy of ``retained`` that discloses the incomplete ``attempt`` (#1208).
+@dataclass(frozen=True, slots=True)
+class InventoryReadOutcome:
+    """Evidence about one host read. Never hold bays or choose a layout here."""
 
-        The slots and their read time stay those of the trusted snapshot. The
-        attempt's source status replaces the old one, and its warnings follow
-        a first warning that says the view is retained and when it was read.
-        ``retained`` itself is not changed.
-        """
-        read_at = retained.last_updated
+    sequence: int
+    attempted_at: datetime
+    read_at: datetime
+    sources: dict[str, SourceStatus]
+    warnings: tuple[str, ...]
+    failure: str | None
+
+    def notice(self, snapshot: InventorySnapshot) -> str | None:
+        if not self.failure:
+            return None
+        read_at = snapshot.last_updated
         if read_at.tzinfo is None:
             read_at = read_at.replace(tzinfo=timezone.utc)
-        read_at_text = read_at.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-        warning = (
-            "The latest inventory refresh was incomplete, so this view keeps the inventory "
-            f"read at {read_at_text}. Source status is from the latest refresh."
-        )
-        warnings = [warning]
-        for item in (*attempt.warnings, *retained.warnings):
-            if item not in warnings:
-                warnings.append(item)
-        return retained.model_copy(
-            update={
-                "warnings": warnings,
-                "sources": {**retained.sources, **attempt.sources},
-                "stale_notice": warning,
-            }
-        )
+        stamp = read_at.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        return f"{self.failure} This view keeps the inventory read at {stamp}."
 
-    def _disclosed_cached_snapshot(
-        self,
-        cache_key: str,
-        snapshot: InventorySnapshot,
-        *,
-        allow_sibling_failure: bool = False,
-    ) -> InventorySnapshot:
-        retained = self._retained_inventory_snapshots.get(cache_key)
-        if retained is not None:
-            return retained
-        if (
-            allow_sibling_failure
-            and self._retained_inventory_snapshots
-            and utcnow() >= self._cache_until.get(cache_key, datetime.min.replace(tzinfo=timezone.utc))
-        ):
-            return next(iter(self._retained_inventory_snapshots.values()))
+
+def inventory_reply(service: Any, snapshot: InventorySnapshot, note: str | None = None) -> InventorySnapshot:
+    """Decorate only at serialization, after the last await, including cache joins."""
+    if not isinstance(service, InventorySnapshotReadMixin):
         return snapshot
+    return service._inventory_reply(snapshot, note)
 
-    def _retained_inventory_note(self, cache_key: str) -> str | None:
-        retained = self._retained_inventory_snapshots.get(cache_key)
-        return retained.warnings[0] if retained is not None and retained.warnings else None
 
-    def _stale_snapshot_response(self, snapshot: InventorySnapshot, *, waited: bool = False) -> InventorySnapshot:
-        warning = self._refresh_delay_warning(snapshot, waited=waited)
-        if warning is None:
-            warning = stale_snapshot_age_warning(snapshot)
-        if warning is None:
-            return snapshot
-        return snapshot.model_copy(
-            update={"warnings": [warning, *snapshot.warnings], "stale_notice": warning}
+def health_snapshot(service: Any) -> InventorySnapshot | None:
+    """Use the latest host observation, never an arbitrary sibling's bays or TTL."""
+    if not isinstance(service, InventorySnapshotReadMixin) or service._host_read is None:
+        return service.peek_cached_snapshot()
+    read = service._host_read
+    evidence = InventorySnapshot(
+        slots=[], selected_system_platform=service.system.truenas.platform,
+        refresh_interval_seconds=service.settings.app.refresh_interval_seconds,
+        sources=read.sources, warnings=list(read.warnings), last_updated=read.read_at,
+    )
+    if notice := read.notice(evidence):
+        evidence.stale_notice = notice
+        evidence.warnings.insert(0, notice)
+    return evidence
+
+
+class InventorySnapshotReadMixin:
+    _host_read: InventoryReadOutcome | None = None
+
+    def _record_inventory_read(
+        self, snapshot: InventorySnapshot, sequence: int, *, retained: InventorySnapshot | None = None,
+    ) -> InventoryReadOutcome:
+        # Rebuilding another shelf from an older bundle cannot undo a newer
+        # source publication. For the same bundle, completion order wins.
+        failure = None if self._snapshot_has_trusted_topology(snapshot) else "The latest inventory refresh was incomplete."
+        read = InventoryReadOutcome(
+            sequence, utcnow(), (retained or snapshot).last_updated,
+            {**(retained.sources if retained else {}), **snapshot.sources}, tuple(snapshot.warnings), failure,
         )
+        if self._host_read is None or sequence >= self._host_read.sequence:
+            self._host_read = read
+        return read
+
+    def _record_interrupted_read(self, message: str) -> None:
+        cached = self.peek_cached_snapshot()
+        if cached is None:
+            return
+        # A subsequent rebuild from the existing bundle is not a recovery.
+        self._host_read = InventoryReadOutcome(
+            self._source_bundle_published_sequence + 1, utcnow(),
+            self._host_read.read_at if self._host_read else cached.last_updated,
+            {name: SourceStatus(enabled=True, ok=False, message=message) if status.enabled else status
+             for name, status in cached.sources.items()}, (), message,
+        )
+
+    def _read_failure(self, snapshot: InventorySnapshot) -> InventoryReadOutcome | None:
+        key = snapshot.selected_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY
+        local = self._retained_reads.get(key)
+        host = self._host_read
+        if host and host.failure and (local is None or (host.sequence, host.attempted_at) > (local.sequence, local.attempted_at)):
+            return host
+        return local
+
+    def _inventory_note(self, snapshot: InventorySnapshot, *, waited: bool = False) -> str | None:
+        if not self._snapshot_has_trusted_topology(snapshot):
+            return None  # No earlier read to retain; the failed attempt speaks for itself.
+        if failure := self._read_failure(snapshot):
+            return failure.notice(snapshot)
+        until = self._cache_until.get(snapshot.selected_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY)
+        if waited or (until is not None and utcnow() >= until):
+            return self._refresh_delay_warning(snapshot, waited=waited)
+        return None
+
+    def _inventory_reply(self, snapshot: InventorySnapshot, note: str | None) -> InventorySnapshot:
+        notice = self._inventory_note(snapshot) or note
+        if not notice:
+            return snapshot
+        failure = self._read_failure(snapshot)
+        key = snapshot.selected_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY
+        # A host outage applies across shelves; correlation warnings and
+        # successful reads of another shelf do not.
+        sources = dict(snapshot.sources)
+        extra: tuple[str, ...] = ()
+        if failure is not None:
+            if failure is self._retained_reads.get(key):
+                sources.update(failure.sources)
+                extra = failure.warnings
+            else:
+                sources.update({k: v for k, v in failure.sources.items() if v.enabled and not v.ok})
+        return snapshot.model_copy(update={
+            "sources": sources,
+            "stale_notice": notice, "warnings": list(dict.fromkeys([notice, *extra, *snapshot.warnings])),
+        })
 
     async def get_snapshot(
         self,
@@ -219,7 +216,7 @@ class InventorySnapshotReadMixin:
         cached view served instead, even if it has expired, with a warning
         that says when it was read. With no cached view the retryable busy
         answer stands. Returns the snapshot and, for that fallback, its
-        warning (also the first of the snapshot's warnings); otherwise None.
+        warning separately, so view assembly can use the original read inputs.
         """
         try:
             result = await self._get_snapshot_result(
@@ -231,8 +228,4 @@ class InventorySnapshotReadMixin:
                 raise
             # A failed live listing does not erase persisted bay mappings from a download.
             return exc.snapshot, None
-        if result.cache_state not in {"stale-hit", "trusted-fallback"}:
-            return result.value, None
-        # _get_snapshot_result always prepends a note to a waited fallback,
-        # and a view kept past an incomplete refresh always carries one (#1208).
-        return result.value, result.value.warnings[0]
+        return result.value, self._inventory_note(result.value, waited=result.cache_state == "stale-hit")

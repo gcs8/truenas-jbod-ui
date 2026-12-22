@@ -10211,19 +10211,13 @@
     const used = source.enabled !== false;
     const prefix = label || "API";
     const suffix = snapshotMode ? " at capture" : "";
-    let className = "status-chip";
-    let stateText = "not used";
-    if (used) {
-      const isStale = !snapshotMode && stale && source.ok;
-      stateText = isStale ? "stale" : source.ok ? "OK" : "error";
-      className = snapshotMode ? "status-chip snapshot" : `status-chip ${isStale ? "partial" : source.ok ? "ok" : "error"}`;
-    } else if (snapshotMode) {
-      className = "status-chip snapshot";
-    }
-    let title = typeof source.message === "string" ? source.message : "";
-    if (snapshotMode) {
-      title = `Recorded when this copy was saved. No ${label || "API"} is connected.`;
-    }
+    const captured = snapshotMode ? "snapshot" : "";
+    const isStale = !snapshotMode && stale && source.ok;
+    const stateText = !used ? "not used" : isStale ? "stale" : source.ok ? "OK" : "error";
+    const tone = captured || (!used ? "" : isStale ? "partial" : source.ok ? "ok" : "error");
+    const className = tone ? `status-chip ${tone}` : "status-chip";
+    const title = snapshotMode ? `Recorded when this copy was saved. No ${prefix} is connected.`
+      : typeof source.message === "string" ? source.message : "";
     return { className, textContent: `${prefix}: ${stateText}${suffix}`, title };
   }
 
@@ -10243,44 +10237,26 @@
   }
 
   function renderStatus() {
-    const staleNotice = !state.snapshotMode && state.snapshot?.stale_notice ? String(state.snapshot.stale_notice) : "";
+    state.inventoryStale = !state.snapshotMode && (globalThis.renderInventoryAge?.(
+      state.snapshot, state.refreshIntervalSeconds, renderStatus,
+    ) ?? Boolean(state.snapshot.stale_notice));
     const ssh = state.snapshot.sources?.ssh || { enabled: false, ok: true, message: "Disabled" };
-    const apiChip = apiStatusChipState(state.snapshot.sources, currentPlatform(), state.snapshotMode, Boolean(staleNotice));
-    apiStatusChip.className = apiChip.className;
-    apiStatusChip.textContent = apiChip.textContent;
-    apiStatusChip.title = apiChip.title;
+    Object.assign(apiStatusChip, apiStatusChipState(state.snapshot.sources, currentPlatform(), state.snapshotMode, state.inventoryStale));
 
     if (snapshotStatusChip) {
-      if (state.snapshotMode) {
-        const generatedAt = state.snapshotExportMeta?.generated_at;
-        snapshotStatusChip.className = "status-chip snapshot";
-        snapshotStatusChip.textContent = "SNAPSHOT";
-        snapshotStatusChip.title = generatedAt
-          ? `Offline copy saved ${formatTimestamp(generatedAt)}.`
-          : "Offline copy.";
-      } else {
-        snapshotStatusChip.className = "status-chip hidden";
-        snapshotStatusChip.textContent = "SNAPSHOT";
-        snapshotStatusChip.title = "";
-      }
+      const generatedAt = state.snapshotExportMeta?.generated_at;
+      snapshotStatusChip.className = state.snapshotMode ? "status-chip snapshot" : "status-chip hidden";
+      snapshotStatusChip.textContent = "SNAPSHOT";
+      snapshotStatusChip.title = !state.snapshotMode ? "" : generatedAt
+        ? `Offline copy saved ${formatTimestamp(generatedAt)}.` : "Offline copy.";
     }
 
     const sshMessage = typeof ssh.message === "string" ? ssh.message : "";
-    if (state.snapshotMode) {
-      const snapshotSsh = snapshotSshStatus(ssh);
-      sshStatusChip.className = snapshotSsh.className;
-      sshStatusChip.textContent = snapshotSsh.textContent;
-      // A partial read names the optional reads that failed.
-      sshStatusChip.title = [
-        "Recorded when this copy was saved. No SSH session is connected.",
-        ssh.enabled && !ssh.ok && ssh.required_ok === true ? sshMessage : "",
-      ].filter(Boolean).join(" ");
-    } else {
-      const sshChip = sshStatusChipState(ssh, Boolean(staleNotice));
-      sshStatusChip.className = sshChip.className;
-      sshStatusChip.textContent = sshChip.textContent;
-      sshStatusChip.title = sshMessage;
-    }
+    Object.assign(sshStatusChip, state.snapshotMode ? snapshotSshStatus(ssh) : sshStatusChipState(ssh, state.inventoryStale));
+    sshStatusChip.title = state.snapshotMode ? [
+      "Recorded when this copy was saved. No SSH session is connected.",
+      ssh.enabled && !ssh.ok && ssh.required_ok === true ? sshMessage : "",
+    ].filter(Boolean).join(" ") : sshMessage;
 
     if (historyStatusChip) {
       if (!state.history.configured) {
@@ -10328,10 +10304,6 @@
 
     lastUpdated.textContent = formatTimestamp(state.snapshot.last_updated);
     lastUpdated.title = "Shown in your local time zone.";
-    if (!state.snapshotMode && typeof setStatus === "function") {
-      if (staleNotice) { setStatus(staleNotice, "error"); state.showingStaleNotice = true; }
-      else if (state.showingStaleNotice) { setStatus("Up to date."); state.showingStaleNotice = false; }
-    }
     renderTimezoneLabel();
     renderSnapshotBanner();
     syncLocation();
@@ -11581,7 +11553,8 @@
       scheduleSmartPrefetch();
       ensureHeatmapData();
       maybeFinalizeUiPerfRun(perfRun);
-      if (!background && !state.snapshot?.stale_notice) {
+      if (!background && state.inventoryStale) setStatus("");
+      if (!background && !state.inventoryStale) {
         setStatus("Up to date.");
       }
     } catch (error) {
@@ -12665,7 +12638,8 @@
       ensureTimingTick();
       return;
     }
-    const waitMs = Math.max(1000, Number.isFinite(delayMs) ? delayMs : state.refreshIntervalSeconds * 1000);
+    const interval = Number.isFinite(delayMs) ? delayMs : state.refreshIntervalSeconds * 1000;
+    const waitMs = Math.max(1000, state.inventoryStale && !state.snapshot?.stale_notice ? Math.min(15000, interval) : interval);
     state.timerScheduledAt = Date.now();
     state.timerDueAt = state.timerScheduledAt + waitMs;
     state.timerDelayMs = waitMs;
@@ -12884,6 +12858,7 @@
     state.refreshIntervalSeconds = refreshIntervalOptions.includes(selected) ? selected : 30;
     resetTimer();
     renderRefreshControls();
+    renderStatus();
     setStatus(`Auto-refresh interval set to ${formatRefreshInterval(state.refreshIntervalSeconds)}.`);
   });
   if (upgradeNoticeDismiss) {
