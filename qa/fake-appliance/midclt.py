@@ -30,7 +30,7 @@ scale = Path("/run/robot-platform").read_text().strip() == "scale"
 user = {
     "id": 42, "username": "jbodmap", "uid": 2001, "local": True, "builtin": False,
     "immutable": False, "home": pwd.getpwnam("jbodmap").pw_dir, "group": {"id": 42}, "groups": [],
-    "sudo_commands": [], "sudo_commands_nopasswd": [], "sshpubkey": None,
+    "roles": [], "sudo_commands": [], "sudo_commands_nopasswd": [], "sshpubkey": None,
 } if scale else None
 if state.exists():
     user = json.loads(state.read_text())
@@ -44,8 +44,11 @@ if method == "user.query":
     assert filters == [["username", "=", "jbodmap"]] + ([["local", "=", True]] if scale else [])
     result = [{key: user[key] for key in options["select"]}] if user else []
 elif method == "group.query":
-    assert json.loads(args[0]) == [["name", "=", "builtin_administrators"], ["local", "=", True]]
-    result = [{"id": 99}]
+    assert json.loads(args[0]) == [["local", "=", True], ["OR", [["name", "=", "builtin_administrators"], ["id", "in", [42]]]]]
+    result = [
+        {"id": 99, "name": "builtin_administrators", "sudo_commands": [], "sudo_commands_nopasswd": ["ALL"]},
+        {"id": 42, "name": "service", "sudo_commands": [], "sudo_commands_nopasswd": []},
+    ]
 elif method == "user.get_next_uid":
     result = 2001
 elif method == "user.create":

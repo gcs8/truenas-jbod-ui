@@ -9,8 +9,8 @@ Open Admin on port `8082` to create backups, restore application state, or colle
 | `Full Backup` | restore-grade archive | yes | Migration and disaster recovery |
 | `Debug Bundle` | support archive | no | Sharing selected, scrubbed diagnostic files |
 | `Export Snapshot` | self-contained HTML file | no | Sharing one enclosure or storage view offline |
-| `Purge Orphaned Data` | maintenance action | not an export | Removing history for deleted systems |
-| `Adopt Removed System History` | maintenance action | not an export | Moving orphaned history to a current saved system ID |
+| `Preview Orphan Purge` | maintenance action | not an export | Removing history for deleted systems |
+| `Move history` | maintenance action | not an export | Moving orphaned history to a current saved system ID |
 
 Use `Full Backup` if you may need to restore the data. Use `Debug Bundle` only for inspection. Use `Export Snapshot` when the recipient needs an offline bay map rather than application state.
 
@@ -41,7 +41,7 @@ For a migration:
 2. Start the target Docker deployment with separate local directories.
 3. Choose the bundle in Admin on the target deployment.
    Supply the original passphrase if the archive is encrypted.
-4. Select `Restore from backup`. Admin inspects the exact bytes and shows
+4. Select `Restore from backup`. The Admin service inspects the exact bytes and shows
    the observed encryption mode, selected groups, and aggregate counts.
 5. Confirm that inspection. Import then requires the short-lived, single-use
    receipt and rehashes the same bytes before any service stop or restore parse.

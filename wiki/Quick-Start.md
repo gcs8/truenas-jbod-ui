@@ -30,7 +30,7 @@ cd /docker-local/truenas-jbod-ui
 ```bash
 curl -fsSL \
   -o compose.yaml \
-  https://raw.githubusercontent.com/gcs8/truenas-jbod-ui/v0.24.0/docker-compose.yml
+  https://raw.githubusercontent.com/gcs8/truenas-jbod-ui/v0.24.7/docker-compose.yml
 ```
 
 For immutable pins, follow the [source commit and image digest checks](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/AGENT_INSTALL.md#2-check-docker-resolve-the-release-and-prepare-the-files).
@@ -41,7 +41,7 @@ Create `.env` with the URL and API key for your system:
 
 ```bash
 cat > .env <<'EOF'
-JBOD_UI_IMAGE=ghcr.io/gcs8/truenas-jbod-ui:v0.24.0
+JBOD_UI_IMAGE=ghcr.io/gcs8/truenas-jbod-ui:v0.24.7
 # COMPOSE_PROFILES=history
 TRUENAS_HOST=https://truenas.example.test
 TRUENAS_API_KEY=replace-with-your-api-key

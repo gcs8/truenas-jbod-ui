@@ -1357,7 +1357,8 @@ class RouteContractTests(unittest.TestCase):
                     )
                     self.assertNotIn("synthetic failure", json.dumps(payload))
                     service.set_slot_led.assert_awaited_once()
-                    self.assert_mapping_refresh_owner(service, led_changed=False)
+                    dispatched = any("--dev-slot-num" in command for _host, command in sent)
+                    self.assert_mapping_refresh_owner(service, led_changed=dispatched)
                     if failure == "moved":
                         self.assertNotIn(("shelf-a", 0), service._led_slot_targets)
                         service.schedule_led_snapshot_refresh.assert_called_once_with(enclosure_id="shelf-a")

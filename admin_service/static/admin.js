@@ -8289,7 +8289,7 @@
       }
       if (result.key_restricted) {
         if (elements.setupResult) elements.setupResult.textContent = "Review SSH key restrictions before saving.";
-        setBanner("Service login is restricted. Review SSH key options before saving.", "warning");
+        setBanner("Service login may be restricted. Review SSH key options before saving.", "warning");
         return;
       }
       if (elements.setupResult) {
