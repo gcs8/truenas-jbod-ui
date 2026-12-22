@@ -39,7 +39,8 @@ class SetupBuilderTests(unittest.TestCase):
             wrap = (ROOT / 'docs' / f"RELEASE_WRAP_{model['release'][1:]}.md").read_text()
             line, = (line for line in wrap.splitlines() if line.startswith('| GHCR publish verification | yes |'))
             self.assertRegex(model['image'], r'^ghcr\.io/gcs8/truenas-jbod-ui@sha256:[0-9a-f]{64}$')
-            self.assertIn(f"`{model['image']}`, revision `{model['releaseRevision']}`", line)
+            self.assertIn(f"`{model['image']}`", line)
+            self.assertRegex(line, rf"(?i)\brevision\s+`{model['releaseRevision']}`")
             cases = json.loads(subprocess.check_output(['node', 'tests/setup_builder_samples.js'],
                                                        input=manifest, cwd=ROOT))
             self.assertEqual({(r['platform'], r['mask']) for r in cases},

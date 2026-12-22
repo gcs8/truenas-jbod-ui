@@ -5477,6 +5477,18 @@ class InventoryService(
             self._observe_inventory_source_bundle_request(refresh_trigger)
             return CacheResult(bundle, refresh_trigger)
 
+    def track_running_source_refresh(self) -> Callable[[], bool]:
+        """Check later whether the refresh already in flight supplied newer, still-current sources."""
+        task = self._source_bundle_refresh_task
+        sequence = self._source_bundle_published_sequence
+
+        def published_since_request() -> bool:
+            return (task is not None and task.done() and not task.cancelled() and task.exception() is None
+                    and self._source_bundle_published_sequence > sequence
+                    and self._source_bundle is not None and task.result() is self._source_bundle)
+
+        return published_since_request
+
     def _schedule_background_source_bundle_refresh(self) -> asyncio.Task[InventorySourceBundle | None]:
         existing = self._source_bundle_refresh_task
         if existing is not None and not existing.done():
