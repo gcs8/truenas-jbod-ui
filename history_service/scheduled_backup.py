@@ -33,6 +33,7 @@ _ARCHIVE_NAME = re.compile(
 )
 _MAX_PASSPHRASE_BYTES = 512
 _MAX_STATUS_BYTES = 64 * 1024
+_MAX_FILES_BYTES = 4 * 1024 * 1024
 _COPY_CHUNK_BYTES = 1024 * 1024
 _STATUS_SCHEMA_VERSION = 1
 _SHARED_STATUS_DIRECTORY_MODE = 0o2750
@@ -137,7 +138,7 @@ def validate_scheduled_backup_status(
         raise ValueError("Scheduled backup status is invalid.")
 
 
-def read_scheduled_backup_status(path: str | Path) -> dict[str, Any] | None:
+def _read_json_object(path: str | Path, limit: int) -> dict[str, Any] | None:
     flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
         descriptor = os.open(Path(path), flags)
@@ -148,11 +149,12 @@ def read_scheduled_backup_status(path: str | Path) -> dict[str, Any] | None:
         if (
             not stat.S_ISREG(metadata.st_mode)
             or stat.S_IMODE(metadata.st_mode) & 0o022
-            or metadata.st_size > _MAX_STATUS_BYTES
+            or metadata.st_size > limit
         ):
             return None
-        content = os.read(descriptor, _MAX_STATUS_BYTES + 1)
-        if len(content) > _MAX_STATUS_BYTES or os.read(descriptor, 1):
+        with os.fdopen(os.dup(descriptor), "rb") as stream:
+            content = stream.read(limit + 1)
+        if len(content) > limit:
             return None
     finally:
         os.close(descriptor)
@@ -160,7 +162,12 @@ def read_scheduled_backup_status(path: str | Path) -> dict[str, Any] | None:
         payload = json.loads(content)
     except (UnicodeDecodeError, json.JSONDecodeError):
         return None
-    if not isinstance(payload, dict):
+    return payload if isinstance(payload, dict) else None
+
+
+def read_scheduled_backup_status(path: str | Path) -> dict[str, Any] | None:
+    payload = _read_json_object(path, _MAX_STATUS_BYTES)
+    if payload is None:
         return None
     try:
         validate_scheduled_backup_status(payload)
@@ -261,6 +268,7 @@ class ScheduledBackupRunner:
         app_gid: int,
         clock: Callable[[], datetime] | None = None,
         apply_retention: bool = True,
+        rotation: Callable[..., Any] | None = None,
         archive_format: str = DEFAULT_FULL_ARCHIVE_FORMAT,
         before_publish: Callable[[Path, Path], None] | None = None,
     ) -> None:
@@ -279,6 +287,11 @@ class ScheduledBackupRunner:
         self.last_manifest: dict[str, Any] | None = None
         self.last_contents: frozenset[str] | None = None
         self.before_publish = before_publish
+        # Passed in, because the main UI imports this module only to read the status.
+        if self.apply_retention and rotation is None:
+            raise ValueError("Scheduled backup retention needs the one-shot rotation.")
+        self._rotation_factory = rotation
+        self._rotation: Any = None
 
     def _now(self) -> datetime:
         value = self._clock()
@@ -479,10 +492,23 @@ class ScheduledBackupRunner:
         return payload
 
     def _write_status(self, status: dict[str, Any]) -> None:
+        self._write_shared(self.status_file, status, _MAX_STATUS_BYTES)
+
+    def _open_rotation(self) -> Any:
+        assert self._rotation_factory is not None
+        # A second file, because app versions that are already installed refuse a status file with new fields.
+        path = self.status_file.with_name(f"{self.status_file.stem}-files.json")
+        return self._rotation_factory(
+            self.backup_service, self.destination_dir, self.retention_count, self._owned_archive,
+            load=lambda: _read_json_object(path, _MAX_FILES_BYTES),
+            save=lambda payload: self._write_shared(path, payload, _MAX_FILES_BYTES),
+        )
+
+    def _write_shared(self, path: Path, status: dict[str, Any], limit: int) -> None:
         content = (json.dumps(status, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
-        if len(content) > _MAX_STATUS_BYTES:
+        if len(content) > limit:
             raise ValueError("Scheduled backup status exceeds its size limit.")
-        temporary = self.status_file.with_name(f".{self.status_file.name}.{uuid.uuid4().hex}.tmp")
+        temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
         descriptor: int | None = None
         try:
             descriptor = os.open(
@@ -512,7 +538,7 @@ class ScheduledBackupRunner:
                 stream.write(content)
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.replace(temporary, self.status_file)
+            os.replace(temporary, path)
             directory_descriptor = os.open(
                 self.status_file.parent,
                 os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
@@ -533,18 +559,6 @@ class ScheduledBackupRunner:
         except OSError:
             return False
         return stat.S_ISREG(metadata.st_mode) and _ARCHIVE_NAME.fullmatch(path.name) is not None
-
-    def _apply_retention(self) -> int:
-        owned = sorted(
-            (path for path in self.destination_dir.iterdir() if self._owned_archive(path)),
-            key=lambda path: path.name,
-            reverse=True,
-        )
-        removed = 0
-        for path in owned[self.retention_count :]:
-            path.unlink()
-            removed += 1
-        return removed
 
     def _publish(
         self,
@@ -582,6 +596,8 @@ class ScheduledBackupRunner:
             source_metadata = temporary.lstat()
             # Scheduler ownership must be durable before the final name exists.
             # The standalone runner keeps its existing retention/status contract.
+            if self._rotation is not None:
+                self._rotation.remember(target.name, source_metadata.st_size, preflight)
             if self.before_publish is not None:
                 self.before_publish(temporary, target)
             os.link(temporary, target, follow_symlinks=False)
@@ -673,6 +689,7 @@ class ScheduledBackupRunner:
             status["last_attempt_at"] = attempted_at.isoformat()
             try:
                 self._validate_scope()
+                self._rotation = self._open_rotation() if self.apply_retention else None
                 scope_changed = self._reconcile_status_groups(status)
                 if scope_changed:
                     self._write_status(status)
@@ -692,22 +709,31 @@ class ScheduledBackupRunner:
                     self.destination_dir / filename,
                     passphrase=passphrase,
                 )
-                retention_removed = self._apply_retention() if self.apply_retention else 0
                 manifest = getattr(artifact, "manifest", None)
                 self.last_manifest = manifest if isinstance(manifest, dict) else None
-                status.update(
-                    {
-                        "success_count": int(status.get("success_count") or 0) + 1,
-                        "last_success_at": attempted_at.isoformat(),
-                        "last_size_bytes": size_bytes,
-                        "last_sha256": digest,
-                        "last_artifact_name": filename,
-                        "last_absent_groups": absent_groups,
-                        "last_retention_removed": retention_removed,
-                        "last_error_code": None,
-                    }
-                )
+                status.update({
+                    "success_count": int(status.get("success_count") or 0) + 1,
+                    "last_success_at": attempted_at.isoformat(),
+                    "last_size_bytes": size_bytes,
+                    "last_sha256": digest,
+                    "last_artifact_name": filename,
+                    "last_absent_groups": absent_groups,
+                    "last_retention_removed": 0,
+                    "last_error_code": None,
+                })
+                # Reading older archives can take minutes, so the new backup is on record first.
                 self._write_status(status)
+                if self._rotation is not None:
+                    status["last_retention_removed"] = self._rotation.run(
+                        passphrase, filename, size_bytes, digest, attempted_at
+                    )
+                    try:
+                        self._write_status(status)
+                    except (OSError, ValueError) as exc:
+                        logger.error(
+                            "The new backup is fine and on record, but the status file could not be updated "
+                            "after deleting older backups (%s).", type(exc).__name__,
+                        )
                 return status
             except Exception as exc:
                 status.update(
