@@ -47,7 +47,7 @@ from app.models.domain import (
 )
 from app.perf import add_perf_metadata, perf_stage
 from app.script_json import register_script_json_filters
-from app.compose_profiles import HISTORY_OFF_DETAIL, history_profile_off, profile_selected
+from app.compose_profiles import HISTORY_OFF_DETAIL, history_profile_off, kubernetes_runtime, profile_selected
 from app.services.history_backend import HistoryBackendClient
 from app.services.inventory import (
     SYSTEM_RETENTION_MAX_ENCLOSURES,
@@ -871,6 +871,7 @@ def build_index_context(
         "admin_launch_url": admin_launch_url,
         "system_notice": system_notice,
         "admin_launch_stopped": admin_launch_stopped,
+        "admin_kubernetes": admin_launch_stopped and kubernetes_runtime(),
         "admin_profile_omitted": admin_launch_stopped and profile_selected("admin", settings.admin.service_url or "") is False,
         "write_policy": write_policy,
         "write_policy_json": json.dumps(write_policy),
