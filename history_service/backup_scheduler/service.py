@@ -1359,8 +1359,10 @@ class BackupScheduler:
         return rules
 
     def _history_recovery_required(self, present_groups: list[str]) -> bool:
+        from history_service.store import HistoryStore
+
         store = getattr(self.backup_service, "store", None)
-        if store is None or not callable(getattr(store, "read_collection_pause", None)):
+        if not isinstance(store, HistoryStore):
             return False
         try:
             if store.read_collection_pause()[0]:
@@ -2059,15 +2061,8 @@ _ARCHIVE_DESCRIPTION_KEYS = (
 
 
 def _present_groups(
-    manifest: Mapping[str, Any], fallback_groups: list[str], runner_status: Mapping[str, Any] | None = None
+    fallback_groups: list[str], runner_status: Mapping[str, Any] | None = None
 ) -> list[str]:
-    entries = manifest.get("groups")
-    if isinstance(entries, list) and entries:
-        return [
-            entry["key"] for entry in entries
-            if isinstance(entry, dict) and entry.get("selected") is True
-            and entry.get("present") is True and isinstance(entry.get("key"), str)
-        ]
     included = runner_status.get("included_groups") if isinstance(runner_status, Mapping) else None
     absent = runner_status.get("last_absent_groups") if isinstance(runner_status, Mapping) else None
     if isinstance(included, list) and isinstance(absent, list):
@@ -2146,7 +2141,7 @@ def _full_completeness_view(
 def _manifest_meta(
     manifest: Mapping[str, Any], groups: list[str], runner_status: Mapping[str, Any] | None = None
 ) -> dict[str, Any]:
-    present = _present_groups(manifest, groups, runner_status)
+    present = _present_groups(groups, runner_status)
     return {
         "app_version": manifest.get("app_version") if isinstance(manifest.get("app_version"), str) else None,
         "schema_version": manifest.get("schema_version") if isinstance(manifest.get("schema_version"), int) else None,

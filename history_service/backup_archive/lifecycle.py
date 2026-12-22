@@ -241,7 +241,9 @@ class LifecycleManager:
             key=lambda record: (record.created_at, record.artifact_id),
             default=None,
         )
-        guarded_record = newest_complete if newest_complete is not None else newest_verified
+        guarded_ids = {
+            record.artifact_id for record in (newest_verified, newest_complete) if record is not None
+        }
         # Newest first so complete and incomplete FULLs are ranked separately (#1965).
         counted = sorted(
             (record for record in verified if not record.preserved),
@@ -265,7 +267,7 @@ class LifecycleManager:
             if not reasons or self.catalog.is_deletion_claimed(record.artifact_id):
                 continue
             item = PlanItem(record=record, reason="; ".join(reasons), kind="retention")
-            if guarded_record is not None and record.artifact_id == guarded_record.artifact_id:
+            if record.artifact_id in guarded_ids:
                 guarded.append(item)
             else:
                 items.append(item)
