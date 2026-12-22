@@ -1253,6 +1253,62 @@ class SavedViewStableSlotTests(unittest.TestCase):
             ],
         )
 
+        # Mixed bindings join aliases per live drive without positional zipping.
+        mixed_dev = self._view(mode="hybrid", serials=["SER-A"], device_names=["ada0", "ada1"])
+        r_dev = service._build_candidate_storage_view_runtime(
+            mixed_dev, snap, [
+                {"candidate_id": "a", "serial": "SER-A", "device_names": ["ada0"], "transport_address": "p0", "health": "ONLINE"},
+                {"candidate_id": "d1", "serial": None, "device_names": ["ada1"], "transport_address": "p1", "health": "ONLINE"},
+            ], set(),
+        )
+        self.assertEqual([(s.serial, s.device_name, s.state) for s in r_dev.slots[:2]], [("SER-A", "ada0", "matched"), (None, "ada1", "matched")])
+        self.assertEqual(r_dev.warnings, [])
+
+        mixed_pcie = self._view(mode="hybrid", serials=["SER-B"], pcie_addresses=["pA", "pB"])
+        r_pcie = service._build_candidate_storage_view_runtime(
+            mixed_pcie, snap, [
+                {"candidate_id": "pa", "serial": None, "device_names": ["ada0"], "transport_address": "pA", "health": "ONLINE"},
+                {"candidate_id": "b", "serial": "SER-B", "device_names": ["ada1"], "transport_address": "pB", "health": "ONLINE"},
+            ], set(),
+        )
+        self.assertEqual([(s.serial, s.transport_address, s.state) for s in r_pcie.slots[:2]], [("SER-B", "pB", "matched"), (None, "pA", "matched")])
+        self.assertEqual(r_pcie.warnings, [])
+
+        equal_len = self._view(mode="hybrid", serials=["SER-A"], pcie_addresses=["0000:51:00.0"])
+        r_eq = service._build_candidate_storage_view_runtime(
+            equal_len, snap, [
+                {"candidate_id": "a", "serial": "SER-A", "device_names": ["ada0"], "transport_address": "0000:50:00.0", "health": "ONLINE"},
+                {"candidate_id": "b", "serial": "SER-B", "device_names": ["ada1"], "transport_address": "0000:51:00.0", "health": "ONLINE"},
+            ], set(),
+        )
+        self.assertEqual([s.serial for s in r_eq.slots[:2]], ["SER-A", "SER-B"])
+
+        # Serial-less replacement on a saved device name never silently replaces an absent saved serial.
+        rep_view = self._view(mode="hybrid", serials=["SER-A"], device_names=["ada0"])
+        r_rep = service._build_candidate_storage_view_runtime(
+            rep_view, snap, [
+                {"candidate_id": "rep", "serial": None, "device_names": ["ada0"], "transport_address": "p0", "health": "ONLINE"},
+            ], set(),
+        )
+        self.assertEqual(
+            [(s.serial, s.device_name, s.state, s.presence_known) for s in r_rep.slots[:2]],
+            [("SER-A", None, "unknown", False), (None, "ada0", "matched", True)],
+        )
+        self.assertEqual(r_rep.warnings, ["NVMe Card (M2-1): saved drive SER-A not found."])
+
+        # A drive already claimed by an earlier view (even disabled) says "shown in another view".
+        first = StorageViewConfig.model_validate({
+            "id": "first", "label": "First", "kind": "nvme_carrier", "template_id": "nvme-carrier-4",
+            "enabled": False, "binding": {"mode": "serial", "serials": ["SER-A"]},
+        })
+        second = StorageViewConfig.model_validate({
+            "id": "second", "label": "Second", "kind": "nvme_carrier", "template_id": "nvme-carrier-4",
+            "binding": {"mode": "serial", "serials": ["SER-A"]},
+        })
+        views = service._serialize_storage_views_runtime(snap, [first, second], {snap.selected_enclosure_id: snap}, {snap.selected_enclosure_id: [all_cands[0]]})
+        self.assertIn("shown in another view", views[1].slots[0].description or "")
+        self.assertEqual(views[1].warnings, ["Second (M2-1): saved drive SER-A is shown in another view."])
+
     def test_pool_matched_drives_fill_only_spare_slots(self) -> None:
         service = self._service()
         view = self._view(mode="hybrid", serials=["SER-A", "SER-B"], pool_names=["fast"])
@@ -1274,8 +1330,25 @@ class SavedViewStableSlotTests(unittest.TestCase):
         self.assertEqual(after.slots[2].placement_key, "pool match: fast")
         self.assertEqual(after.warnings, ["NVMe Card (M2-2): saved drive SER-B not found."])
 
+        # Named pool mode preserves saved pool order and ignores old serial hints.
+        pool_order_view = self._view(mode="pool", pool_names=["z", "a"])
+        r_order = service._build_candidate_storage_view_runtime(
+            pool_order_view, snap, [
+                self._candidate("Z2", 2, pool="z"), self._candidate("Z1", 1, pool="z"),
+                self._candidate("A1", 0, pool="a"),
+            ], set(),
+        )
+        self.assertEqual([s.serial for s in r_order.slots[:3]], ["SER-Z1", "SER-Z2", "SER-A1"])
+
+        named_pool_hint = self._view(mode="pool", pool_names=["fast"], serials=["OLD"])
+        r_hint = service._build_candidate_storage_view_runtime(named_pool_hint, snap, all_cands, set())
+        self.assertEqual([s.serial for s in r_hint.slots], ["SER-A", "SER-B", "SER-C", "SER-D"])
+        self.assertEqual(r_hint.warnings, [])
+
     def test_history_and_export_redaction_stay_consistent_when_a_saved_drive_disappears(self) -> None:
-        from app.models.domain import StorageViewRuntimePayload
+        from unittest.mock import Mock
+        from app.models.domain import StorageViewRuntimePayload, StorageViewRuntimeView
+        from app.services.snapshot_export import SnapshotExportService
         from app.services.snapshot_redaction import SnapshotRedactor
         from history_service.scope_enumeration import build_storage_view_scopes
 
@@ -1320,6 +1393,38 @@ class SavedViewStableSlotTests(unittest.TestCase):
         redactor = SnapshotRedactor(snap, {}, {}, extra_payloads=[payload.model_dump(mode="json")])
         redacted = redactor.redact_object(payload.model_dump(mode="json"))["views"][0]
         self.assertNotIn("SERBRAVO2002", json.dumps(redacted))
+
+        # Missing saved-drive placeholders are display-only across SMART, history and export.
+        missing_view = StorageViewRuntimeView(
+            id="nv", label="NV", kind="nvme_carrier", template_id="nvme-carrier-4",
+            source="inventory_binding", backing_enclosure_id=snap.selected_enclosure_id,
+            slots=[StorageViewRuntimeSlot(
+                slot_index=0, slot_label="M2-1", occupied=False, presence_known=False,
+                state="unknown", source="placeholder", serial="OLD", device_name="da1",
+                description="Saved drive OLD not found.",
+            )],
+        )
+        missing_payload = StorageViewRuntimePayload(system_id="s", views=[missing_view])
+        service.get_storage_view_runtime = AsyncMock(return_value=missing_payload)  # type: ignore[method-assign]
+        service.truenas_client.fetch_disk_smartctl = AsyncMock(return_value=json.dumps({"power_on_time": {"hours": 321}}))
+        smart = asyncio.run(service.get_storage_view_slot_smart_summary("nv", 0, selected_enclosure_id=snap.selected_enclosure_id))
+        batch = asyncio.run(service.get_storage_view_slot_smart_summaries("nv", [0], selected_enclosure_id=snap.selected_enclosure_id))
+        self.assertFalse(smart.available)
+        self.assertIsNone(smart.power_on_hours)
+        self.assertFalse(batch[0].summary.available)
+        self.assertEqual(service.truenas_client.fetch_disk_smartctl.await_count, 0)
+        self.assertEqual(service.slot_detail_store.load_all(), {})
+        with self.assertRaises(inventory_module.StorageViewHistoryTargetNotFound):
+            asyncio.run(service.resolve_storage_view_slot_history_target("nv", 0, selected_enclosure_id=snap.selected_enclosure_id))
+        hist = Mock(configured=True, get_status=AsyncMock(return_value={"available": True}),
+                    get_scopes_history=AsyncMock(return_value={"scopes": []}), get_scope_history=AsyncMock(return_value={}))
+        exporter = SnapshotExportService(service.settings, hist, Mock())
+        asyncio.run(exporter._collect_storage_view_histories(snap, missing_payload, history_window_hours=24))
+        self.assertEqual(hist.get_scopes_history.await_count, 0)
+        self.assertEqual(hist.get_scope_history.await_count, 0)
+        fresh_scopes = build_storage_view_scopes("s", system_snap, missing_payload.model_dump(mode="json"), slot_occupancy_fn=domain_models.slot_occupancy)
+        self.assertIsNone(fresh_scopes[0].snapshot["slots"][0]["serial"])
+        self.assertIsNone(fresh_scopes[0].snapshot["slots"][0]["device_name"])
 
 
 if __name__ == "__main__":

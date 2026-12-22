@@ -42,6 +42,7 @@ from app.services.history_backend import (
     HistoryBackendBusyError,
     HistoryBackendPolicyError,
 )
+from app.services.storage_view_placement import is_missing_saved_drive_slot
 from app.services.truenas_ws import TrueNASAPIError
 from history_service.operation_bounds import (
     HistoryBudgetExceeded,
@@ -332,6 +333,8 @@ def add_history_routes(router: APIRouter, routes: ModuleType) -> None:
             else enclosure_id or runtime_view.backing_enclosure_id
         )
         for runtime_slot in runtime_view.slots:
+            if is_missing_saved_drive_slot(runtime_slot):
+                continue
             # A bay number only names a disk inside its own enclosure; a candidate
             # from another enclosure reads the view's own history scope instead.
             if runtime_slot.snapshot_slot is not None and runtime_slot.snapshot_enclosure_id in {None, bay_enclosure_id}:
@@ -363,6 +366,15 @@ def add_history_routes(router: APIRouter, routes: ModuleType) -> None:
             for history_enclosure_id, history_slots in slots_by_enclosure.items()
         ]
         history_backend = routes.get_history_backend()
+        if not scopes:
+            return JSONResponse(
+                {
+                    "configured": history_backend.configured,
+                    "system_id": service.system.id,
+                    "storage_view_id": runtime_view.id,
+                    "histories": {},
+                }
+            )
         try:
             payload = await history_backend.get_scopes_history(
                 scopes=scopes,

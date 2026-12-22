@@ -142,7 +142,8 @@ from app.services.profile_registry import (
 )
 from app.services.storage_view_templates import get_storage_view_template
 from app.services.storage_view_placement import (
-    SavedDriveSlotSpec, placeholder_runtime_slot_kwargs, plan_candidate_storage_view_slots,
+    SavedDriveSlotSpec, is_missing_saved_drive_slot, missing_saved_warning,
+    placeholder_runtime_slot_kwargs, plan_candidate_storage_view_slots,
 )
 from app.services.storage_views import (
     build_storage_view_rows, ordered_storage_view_slot_indices, resolve_storage_view_profile,
@@ -159,7 +160,6 @@ from app.services.sas_fabric import (
     populate_core_observed_paths,
     storage_node_legacy_alias_ids,
 )
-from app.services.bmc_bay_order import BmcBayNumberingStore, resolve_bmc_bay_numbering
 from app.services.disk_placement import index_disks_by_sas
 from app.services.core_expander_counters import (
     CAPABILITY_DENIED,  # noqa: F401
@@ -1893,7 +1893,6 @@ class InventoryService(
         self.ssh_probe = ssh_probe
         self.bmc_service = bmc_service
         self.mapping_store = mapping_store
-        self._bmc_bay_numbering_store = BmcBayNumberingStore.from_mapping_store(mapping_store)
         self.sas_fabric_alias_store = sas_fabric_alias_store
         self.profile_registry = profile_registry
         self.slot_detail_store = slot_detail_store
@@ -4324,6 +4323,8 @@ class InventoryService(
         runtime_slot = next((slot for slot in runtime_view.slots if slot.slot_index == slot_index), None)
         if not runtime_slot:
             raise LocalServiceError(f"Storage view slot {slot_index} is not present in {runtime_view.label}.")
+        if runtime_slot.source == "placeholder" and slot_occupancy(runtime_slot) != "present":
+            return self._display_only_storage_view_smart_summary(runtime_slot)
 
         smart_enclosure_id = selected_enclosure_id or runtime_view.backing_enclosure_id
         if runtime_slot.snapshot_slot is not None and runtime_slot.snapshot_enclosure_id in {None, smart_enclosure_id}:
@@ -4381,16 +4382,24 @@ class InventoryService(
         if not ordered:
             return []
 
+        summaries: dict[int, SmartSummaryView] = {}
+        live_ordered: list[int] = []
+        for slot_index in ordered:
+            slot = runtime_slots[slot_index]
+            if slot.source == "placeholder" and slot_occupancy(slot) != "present":
+                summaries[slot_index] = self._display_only_storage_view_smart_summary(slot)
+            else:
+                live_ordered.append(slot_index)
+
         smart_enclosure_id = selected_enclosure_id or runtime_view.backing_enclosure_id
         # A bay number only means something in its own enclosure; a candidate
         # from another enclosure (a rear BMC disk) goes through the synthetic path.
         snapshot_slot_by_index = {
             slot_index: runtime_slots[slot_index].snapshot_slot
-            for slot_index in ordered
+            for slot_index in live_ordered
             if runtime_slots[slot_index].snapshot_slot is not None
             and runtime_slots[slot_index].snapshot_enclosure_id in {None, smart_enclosure_id}
         }
-        summaries: dict[int, SmartSummaryView] = {}
         if snapshot_slot_by_index:
             batch = await self.get_slot_smart_summaries(
                 list(dict.fromkeys(snapshot_slot_by_index.values())),
@@ -4405,7 +4414,7 @@ class InventoryService(
                 if summary is not None:
                     summaries[slot_index] = summary
 
-        synthetic = [slot_index for slot_index in ordered if slot_index not in snapshot_slot_by_index]
+        synthetic = [slot_index for slot_index in live_ordered if slot_index not in snapshot_slot_by_index]
         if synthetic:
             limit = self._smart_operation_limit
             if max_concurrency is not None:
@@ -4458,6 +4467,10 @@ class InventoryService(
         runtime_slot = next((slot for slot in runtime_view.slots if slot.slot_index == slot_index), None)
         if not runtime_slot:
             raise StorageViewHistoryTargetNotFound(f"Storage view slot {slot_index} is not present in {runtime_view.label}.")
+        if is_missing_saved_drive_slot(runtime_slot):
+            raise StorageViewHistoryTargetNotFound(
+                runtime_slot.description or f"Storage view slot {slot_index} has no live drive."
+            )
 
         history_enclosure_id = (
             runtime_view.backing_enclosure_id
@@ -4484,11 +4497,21 @@ class InventoryService(
             return SlotState.fault
         return SlotState.healthy
 
+    @staticmethod
+    def _display_only_storage_view_smart_summary(runtime_slot: StorageViewRuntimeSlot) -> SmartSummaryView:
+        if slot_occupancy(runtime_slot) == "unknown":
+            return SmartSummaryView(
+                available=False,
+                message=runtime_slot.description or "Saved drive is not present; SMART is unavailable.",
+            )
+        return SmartSummaryView(available=False, message="This bay has no device to read SMART from.")
+
     def _build_slot_view_from_storage_view_runtime_slot(
         self,
         runtime_view: StorageViewRuntimeView,
         runtime_slot: StorageViewRuntimeSlot,
     ) -> SlotView:
+        display_only = runtime_slot.source == "placeholder" and slot_occupancy(runtime_slot) != "present"
         synthetic_slot_number = STORAGE_VIEW_SLOT_NUMBER_BASE + int(runtime_slot.slot_index)
         search_text = " ".join(
             filter(
@@ -4517,10 +4540,10 @@ class InventoryService(
             presence_known=slot_occupancy(runtime_slot) != "unknown",
             state=self._storage_view_runtime_slot_state(runtime_slot),
             non_identify_state=self._storage_view_runtime_slot_state(runtime_slot, include_identify=False).value,
-            device_name=runtime_slot.device_name,
-            smart_device_names=list(runtime_slot.smart_device_names),
-            smart_device_type=runtime_slot.smart_device_type,
-            serial=runtime_slot.serial,
+            device_name=None if display_only else runtime_slot.device_name,
+            smart_device_names=[] if display_only else list(runtime_slot.smart_device_names),
+            smart_device_type=None if display_only else runtime_slot.smart_device_type,
+            serial=None if display_only else runtime_slot.serial,
             model=runtime_slot.model,
             size_bytes=runtime_slot.size_bytes,
             size_human=runtime_slot.size_human,
@@ -4765,15 +4788,18 @@ class InventoryService(
         )
         layout_rows = build_storage_view_rows(storage_view, selected_profile=storage_view_profile)
         visible_slots = ordered_storage_view_slot_indices(storage_view, selected_profile=storage_view_profile)
-        available_candidates = [
-            candidate for candidate in candidate_payloads
-            if not ((key := self._candidate_identity_key(candidate)) and key in claimed_candidate_ids)
-            and self._candidate_matches_storage_view(storage_view, candidate)
-        ]
+        available_candidates: list[dict[str, Any]] = []
+        claimed_candidates: list[dict[str, Any]] = []
+        for candidate in candidate_payloads:
+            if (key := self._candidate_identity_key(candidate)) and key in claimed_candidate_ids:
+                claimed_candidates.append(candidate)
+            elif self._candidate_matches_storage_view(storage_view, candidate):
+                available_candidates.append(candidate)
         placements = plan_candidate_storage_view_slots(
             storage_view, available_candidates, len(visible_slots),
             candidate_matches_token=self._candidate_matches_binding_token,
             candidate_sort_key=self._candidate_sort_key,
+            claimed_candidates=claimed_candidates,
         )
         runtime_slots: list[StorageViewRuntimeSlot] = []
         view_warnings: list[str] = []
@@ -4787,14 +4813,16 @@ class InventoryService(
                 if candidate_key:
                     claimed_candidate_ids.add(candidate_key)
             label = storage_view_slot_label(storage_view, slot_value, selected_profile=storage_view_profile)
-            if placement.missing is not None:
-                view_warnings.append(f"{storage_view.label} ({label}): saved drive {placement.missing.identity_label} not found.")
+            warning = missing_saved_warning(storage_view.label, label, placement)
+            if warning:
+                view_warnings.append(warning)
             runtime_slots.append(
                 self._build_candidate_runtime_slot(
                     storage_view, slot_value, label, assignment_rank, candidate,
                     target_system_id=target_system_id,
                     target_system_label=snapshot.selected_enclosure_label,
                     missing_saved=placement.missing,
+                    claimed_elsewhere=placement.claimed_elsewhere,
                 )
             )
 
@@ -4849,13 +4877,14 @@ class InventoryService(
         target_system_id: str | None = None,
         target_system_label: str | None = None,
         missing_saved: SavedDriveSlotSpec | None = None,
+        claimed_elsewhere: bool = False,
     ) -> StorageViewRuntimeSlot:
         if not candidate:
             return StorageViewRuntimeSlot(
                 slot_index=slot_value, slot_label=slot_label,
                 target_system_id=target_system_id, target_system_label=target_system_label,
                 slot_size=storage_view_slot_size(storage_view, slot_value),
-                **placeholder_runtime_slot_kwargs(assignment_rank, missing_saved),
+                **placeholder_runtime_slot_kwargs(assignment_rank, missing_saved, claimed_elsewhere=claimed_elsewhere),
             )
 
         match_reasons = self._candidate_match_reasons(storage_view, candidate)
@@ -4910,64 +4939,6 @@ class InventoryService(
         if self.system.truenas.platform != "quantastor":
             return snapshot.selected_enclosure_id
         return normalize_text(storage_view.binding.target_system_id) or snapshot.selected_enclosure_id
-
-    def _ordered_storage_view_candidates(
-        self,
-        storage_view: StorageViewConfig,
-        candidate_payloads: list[dict[str, Any]],
-        claimed_candidate_ids: set[str],
-    ) -> list[dict[str, Any]]:
-        available_candidates = []
-        for candidate in candidate_payloads:
-            candidate_key = self._candidate_identity_key(candidate)
-            if candidate_key and candidate_key in claimed_candidate_ids:
-                continue
-            if not self._candidate_matches_storage_view(storage_view, candidate):
-                continue
-            available_candidates.append(candidate)
-
-        remaining_candidates = list(enumerate(available_candidates))
-        ordered_candidates: list[dict[str, Any]] = []
-        for field_name, token in self._storage_view_binding_sequence(storage_view):
-            matched_for_token = [
-                (index, candidate)
-                for index, candidate in remaining_candidates
-                if self._candidate_matches_binding_token(candidate, field_name, token)
-            ]
-            matched_for_token.sort(key=lambda item: self._candidate_sort_key(item[1]))
-            matched_indices = {index for index, _candidate in matched_for_token}
-            ordered_candidates.extend(
-                {**candidate, "_placement_key": f"{field_name} match: {token}"}
-                for _index, candidate in matched_for_token
-            )
-            remaining_candidates = [
-                (index, candidate)
-                for index, candidate in remaining_candidates
-                if index not in matched_indices
-            ]
-
-        remaining_candidates.sort(key=lambda item: self._candidate_sort_key(item[1]))
-        ordered_candidates.extend(
-            {**candidate, "_placement_key": "fallback inventory order"}
-            for _index, candidate in remaining_candidates
-        )
-        return ordered_candidates
-
-    def _storage_view_binding_sequence(
-        self,
-        storage_view: StorageViewConfig,
-    ) -> list[tuple[str, str]]:
-        binding = storage_view.binding
-        sequence: list[tuple[str, str]] = []
-        sequence.extend(("serial", normalize_text(value)) for value in binding.serials if normalize_text(value))
-        sequence.extend(("pcie", normalize_text(value)) for value in binding.pcie_addresses if normalize_text(value))
-        sequence.extend(
-            ("device", normalize_device_name(value) or normalize_text(value))
-            for value in binding.device_names
-            if (normalize_device_name(value) or normalize_text(value))
-        )
-        sequence.extend(("pool", normalize_text(value)) for value in binding.pool_names if normalize_text(value))
-        return sequence
 
     def _candidate_identity_key(self, candidate: dict[str, Any]) -> str | None:
         base_key = (
@@ -5059,12 +5030,6 @@ class InventoryService(
         if field_name == "pool":
             return normalize_text(candidate.get("pool_name")) == token
         return False
-
-    def reset_bmc_bay_numbering(self, enclosure_id: str | None = None) -> bool:
-        removed = self._bmc_bay_numbering_store.reset(self.system.id, enclosure_id)
-        if removed:
-            self.invalidate_snapshot_cache(reason="reset_bmc_bay_numbering")
-        return removed
 
     def invalidate_snapshot_cache(
         self,
@@ -5317,6 +5282,8 @@ class InventoryService(
         physical = {slot.slot: slot for slot in snapshot.slots}
         slots = {}
         for slot in occupied:
+            if slot.source == "placeholder" or slot_occupancy(slot) != "present":
+                continue
             candidate = self._build_slot_view_from_storage_view_runtime_slot(view, slot)
             if slot.snapshot_slot is not None and slot.snapshot_enclosure_id in {None, snapshot.selected_enclosure_id}:
                 mapped = physical.get(slot.snapshot_slot)
@@ -6032,6 +5999,8 @@ class InventoryService(
                 return None
             return stored.model_copy(update={"identity_unknown": True})
 
+        if slot_occupancy(slot_view) != "present":
+            return None
         if smart_summary is not None and self._smart_summary_identity_conflicts(slot_view, smart_summary):
             return None
         identifiers = sorted(self._slot_detail_identifiers(slot_view))
@@ -6052,8 +6021,6 @@ class InventoryService(
                                      identifiers=identifiers, slot_fields=slot_fields,
                                      collection_binding=slot_detail_collection_binding(self.system))
         if smart_summary is not None and (smart_summary.unavailable_reason or smart_summary.available is False):
-            if slot_occupancy(slot_view) != "present":
-                return None
             store = self.slot_detail_store
             previous = store.get_entry(self.system.id, slot_view.enclosure_id, slot_view.slot, loaded_entries=loaded_entries) if store else None
             if previous and (not self._slot_detail_entry_is_bound_here(previous) or not self._slot_detail_entry_matches(
@@ -9736,24 +9703,23 @@ class InventoryService(
 
         bmc_slot_hints = self._profile_bmc_slot_numbers(selected_profile)
         discovered_slot_numbers = sorted({*disks_by_slot, *ambiguous_bmc_slots})
-        actual_slots = frame.actual_slot_ids()
-        numbering_store = getattr(self, "_bmc_bay_numbering_store", None) or BmcBayNumberingStore(None)
-        slot_to_bmc, numbering_warnings = resolve_bmc_bay_numbering(
-            system_id=self.system.id, enclosure_id=selected_option.id, actual_slots=actual_slots,
-            bmc_slot_hints=bmc_slot_hints, discovered_slot_numbers=discovered_slot_numbers,
-            manual_only=_profile_is_manual_only(selected_profile), store=numbering_store,
-        )
-        warnings.extend(numbering_warnings)
+        if not bmc_slot_hints and discovered_slot_numbers:
+            warnings.append(
+                "Bays are numbered in the order the BMC reported them; verify against the chassis."
+            )
+
         empty_ssh = ParsedSSHData()
         loaded_mappings = frame.loaded_mappings
         slot_views: list[SlotView] = []
-        for slot in actual_slots:
+        for ordinal, slot in enumerate(frame.actual_slot_ids()):
             row_index, column_index = _slot_grid_position(
                 slot,
                 frame.slot_positions,
                 frame.layout_columns,
             )
-            mapped_bmc_slot = slot_to_bmc.get(slot)
+            mapped_bmc_slot = bmc_slot_hints.get(slot)
+            if mapped_bmc_slot is None and ordinal < len(discovered_slot_numbers):
+                mapped_bmc_slot = discovered_slot_numbers[ordinal]
             slot_hint = f"bmc-slot:{mapped_bmc_slot}" if isinstance(mapped_bmc_slot, int) else None
             ambiguous_rows = ambiguous_bmc_slots.get(mapped_bmc_slot) if isinstance(mapped_bmc_slot, int) else None
             raw_slot_status: dict[str, Any] = {

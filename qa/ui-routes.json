@@ -49,7 +49,7 @@
     {"service":"ui","method":"POST","path":"/api/history/scopes/bundle","class":"read-post","why":"Batch history read for a scope.","fingerprint":"091f3c77f2e211241d6f2afb"},
     {"service":"ui","method":"GET","path":"/api/slots/{slot}/history","class":"read","why":"Bay history read.","fingerprint":"771db34eec8e3202d9257091"},
     {"service":"ui","method":"GET","path":"/api/history/scope","class":"read","why":"Scope history read.","fingerprint":"8a3e3573ba6cd01820c08c2e"},
-    {"service":"ui","method":"GET","path":"/api/storage-views/{view_id}/history","class":"read","why":"Storage-view history read.","fingerprint":"8e704849161f72c57bdb2c52"},
+    {"service":"ui","method":"GET","path":"/api/storage-views/{view_id}/history","class":"read","why":"Storage-view history read; skips display-only missing saved-drive placeholders.","fingerprint":"01049d00af052fbb111fd389"},
     {"service":"ui","method":"POST","path":"/api/export/enclosure-snapshot","class":"read-heavy","why":"Builds the offline snapshot download; declared per state.","fingerprint":"84d273911b52e4056ec02c12"},
     {"service":"ui","method":"POST","path":"/api/export/enclosure-snapshot/estimate","class":"read-post","why":"Size estimate uses cached SMART and bounded history; a missing inventory schedules the normal background inventory refresh.","fingerprint":"80510c34c67719c1e58008b6"},
     {"service":"ui","method":"GET","path":"/livez","class":"read","why":"Liveness probe.","fingerprint":"9ee2c3b9239653cf08d6d634"},

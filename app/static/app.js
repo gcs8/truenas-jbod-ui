@@ -3923,6 +3923,7 @@
     if (
       !isLiveStyledStorageView(view)
       || !slot
+      || slot.source === "placeholder"
       || storageViewSlotIsManualOnly(slot)
       || !Number.isInteger(slot.snapshot_slot)
     ) {
@@ -4238,6 +4239,7 @@
     const storageViewSlot = selectedStorageView ? getSelectedStorageViewRuntimeSlot(state.selectedSlot) : null;
     const windowHours = currentHistoryWindowHours();
     if (selectedStorageView && storageViewSlot) {
+      if (storageViewSlot.source === "placeholder" && slotOccupancy(storageViewSlot) === "unknown") return null;
       const slot = buildStorageViewHistoryContextSlot(selectedStorageView, storageViewSlot);
       const params = storageViewHistoryParams(selectedStorageView);
       if (Number.isInteger(windowHours)) {
