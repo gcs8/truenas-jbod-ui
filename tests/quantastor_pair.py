@@ -76,7 +76,7 @@ def aes_page(occupied: tuple[int, ...] = (0, 1, 2)) -> str:
         text += (
             f"    Element index: {bay}  eiioe=0\n      number of phys: 1, device slot number: {bay}\n"
             f"      phy index: 0\n        SAS device type: {'end device' if bay in occupied else 'no SAS device attached'}\n"
-            f"        attached SAS address: 0x5eeeee1000000000\n        SAS address: {address}\n"
+            f"        SAS address: {address}\n"
         )
     return text
 
