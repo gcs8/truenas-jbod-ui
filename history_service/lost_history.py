@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -257,6 +257,13 @@ def record_start(store: HistoryStore, settings: HistorySettings, before: Before)
         connection.execute(_INSERT, (START_STATE_NAME, now, STARTED_AFTER_LOSS if signs else STARTED))
         if signs:
             connection.execute(_INSERT, (_RECOVERY_STATE_NAME, now, _PENDING))
+
+
+def open_and_note_start(settings: HistorySettings, build: Callable[[HistorySettings], HistoryStore]) -> HistoryStore:
+    before = look_before_start(settings)
+    store = build(settings)
+    record_start(store, settings, before)
+    return store
 
 
 def known_loss(store: HistoryStore, settings: HistorySettings, *, own: bool = False) -> dict[str, str | None] | None:

@@ -82,16 +82,13 @@ configure_service_logging(
 
 
 def build_history_store(settings: HistorySettings) -> HistoryStore:
-    before = lost_history.look_before_start(settings)
-    opened = HistoryStore(
+    return HistoryStore(
         settings.sqlite_path,
         segment_catalog_path=settings.segment_catalog_path,
         permission_repair_enabled=settings.permission_repair_enabled,
         shared_dir_mode=settings.shared_dir_mode,
         shared_file_mode=settings.shared_file_mode,
     )
-    lost_history.record_start(opened, settings, before)
-    return opened
 
 
 HISTORY_UNAVAILABLE_DETAIL = "History storage is unavailable; see the service logs."
@@ -140,7 +137,7 @@ def open_history_runtime(
         return loaded, open_history_store_after_recovery(
             sqlite_path=loaded.sqlite_path,
             segment_catalog_path=loaded.segment_catalog_path,
-            build_store=lambda: build_history_store(loaded),
+            build_store=lambda: lost_history.open_and_note_start(loaded, build_history_store),
         )
 
     return open_history_store_with_retries(
