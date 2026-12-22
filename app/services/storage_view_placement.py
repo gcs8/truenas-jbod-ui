@@ -1,0 +1,78 @@
+"""Put each saved drive in its own slot of a saved view (#1956).
+
+The answer depends only on the saved values and the drives reported now. Never
+keep earlier positions here: they showed drives in the wrong slot.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Callable
+from typing import Any
+
+from app.config import StorageViewBindingConfig
+from app.services.parsers import normalize_device_name, normalize_text
+
+Candidate = dict[str, Any]
+
+
+def saved_values(binding: StorageViewBindingConfig) -> list[tuple[str, str]]:
+    """Every saved value in matching order: serials, addresses, device names, then pools."""
+    values = [("serial", normalize_text(value)) for value in binding.serials]
+    values += [("pcie", normalize_text(value)) for value in binding.pcie_addresses]
+    values += [("device", normalize_device_name(value) or normalize_text(value)) for value in binding.device_names]
+    values += [("pool", normalize_text(value)) for value in binding.pool_names]
+    return [(field, value) for field, value in values if value]
+
+
+def place_candidates(
+    ordered: list[Candidate], saved: list[tuple[str, str]], slot_count: int, is_reported: Callable[[str, str], bool],
+) -> tuple[list[Candidate | str | None], list[str], list[Candidate]]:
+    """Slots, the saved serials that are missing, and the drives that did not fit.
+
+    A slot is a drive, the missing serial it is held for, or None when empty.
+    The first kind of value the view saves decides the slots, in saved order.
+    """
+    matched: dict[str, list[Candidate]] = defaultdict(list)
+    for candidate in ordered:
+        matched[candidate["_placement_key"]].append(candidate)
+    rows: list[Candidate | str | None] = []
+    for field, value in dict.fromkeys(saved):
+        if field != saved[0][0] or field == "pool":
+            break
+        if found := matched.pop(f"{field} match: {value}", None):
+            rows.extend(found)
+        elif not is_reported(field, value):
+            # An address or name without a drive is an empty socket, not a missing drive.
+            rows.append(value if field == "serial" else None)
+    waiting = [row for row in rows[slot_count:] if isinstance(row, dict)]
+    waiting += [candidate for group in matched.values() for candidate in group]
+    slots = (rows + [None] * slot_count)[:slot_count]
+    open_slots = [index for index, row in enumerate(slots) if not isinstance(row, dict)]
+    # When every open slot fills anyway, keep slot order: a stale saved serial then moves no drive.
+    fills_view = len(waiting) >= len(open_slots)
+    while waiting and open_slots:
+        candidate = waiting.pop(0)
+        # A drive that matches a saved value takes a held slot first, a pool-only match an empty one.
+        pool_only = candidate["_placement_key"].startswith("pool match")
+        index = open_slots[0] if fills_view else min(open_slots, key=lambda i: (slots[i] is None) != pool_only)
+        open_slots.remove(index)
+        slots[index] = candidate
+    return slots, [row for row in rows if isinstance(row, str)], waiting
+
+
+def missing_drive_text(serial: str) -> str:
+    """Only what is known: another drive may sit in the slot, or this one may not report its serial."""
+    return f"No drive with the saved serial {serial} was found for this view."
+
+
+def placement_warnings(label: str, missing: list[str], unplaced: list[Candidate]) -> tuple[list[str], list[dict[str, str | None]]]:
+    """What the page says about a view, and the unplaced drives as data that an export can mask."""
+    warnings = [f"{label}: {missing_drive_text(serial)}" for serial in missing]
+    drives = [
+        {"serial": item.get("serial"), "device_name": (item.get("device_names") or [item["candidate_id"]])[0]}
+        for item in unplaced
+    ]
+    if drives:
+        warnings.append(f"{label}: no free slot for {', '.join(item['serial'] or item['device_name'] for item in drives)}.")
+    return warnings, drives

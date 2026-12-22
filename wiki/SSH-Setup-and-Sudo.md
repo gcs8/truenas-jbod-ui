@@ -17,7 +17,7 @@ read-only, and intentionally skips the Linux bootstrap/sudo flow. On the
 validated ESXi host the saved SSH user stays `root`, and the app uses direct
 read-only runtime commands instead of trying to synthesize Linux sudo rules.
 If the host is using password auth, leave `key_path` blank and use Admin's
-`Password Only / No Key` mode instead of forcing a fake key path.
+`Password only (no key)` mode instead of forcing a fake key path.
 
 ## Recommended SSH user pattern
 
@@ -297,11 +297,16 @@ midclt call user.update USER_ID '{"sudo":true,"sudo_nopasswd":true,"sudo_command
 
 Create a dedicated local user in TrueNAS first, with a home under `/mnt` or
 `/home`. Bootstrap looks up its middleware ID with `user.query`. Before it
-installs the key, it refuses immutable accounts, UID 950, full administrators,
-users with password-required sudo commands and users with passwordless commands
-outside the app's policy. Readonly Admin membership is allowed. Bootstrap
-replaces the user's **Allowed sudo commands (no password)** list and reads it
-back before reporting success.
+installs the key, it refuses immutable accounts, UID 950,
+`builtin_administrators` membership, an effective `FULL_ADMIN` role (when
+`user.query` reports `roles`), primary or auxiliary group sudo grants, users
+with password-required sudo commands and users with passwordless commands
+outside the app's policy. On SCALE releases whose `user.query` omits `roles`,
+only the roles check is skipped and the group and sudo checks still run. An
+unreadable `roles` field or unverifiable local group record is refused without
+changing the host. Readonly Admin membership is allowed. Bootstrap replaces the
+user's **Allowed sudo commands (no password)** list and reads it back before
+reporting success.
 SCALE regenerates sudoers, so do not install a file in `sudoers.d`.
 
 For manual setup, substitute the middleware ID for `USER_ID`, not the Unix

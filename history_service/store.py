@@ -63,7 +63,7 @@ from history_service.sqlite_temp import effective_sqlite_temporary_directory
 from history_service import store_retention, store_retention_pass
 from history_service.restore_timestamps import require_orderable_restored_timestamps
 from history_service import store_schema
-from history_service.startup import HistorySchemaVersionError, HistoryStartupError
+from history_service.startup import HistorySchemaVersionError, HistoryStartupError, recovery_command
 
 logger = logging.getLogger(__name__)
 # The schema helpers in store_schema and the retention helpers in
@@ -1087,15 +1087,12 @@ class HistoryStore:
         restore_note = (
             " If the interrupted run was a backup restore that also restored "
             "configuration, run the same command through the admin service instead, "
-            "which also checks the configuration folders: docker compose "
-            "run --rm --no-deps -e APP_SERVICE_ROLE=admin --entrypoint python "
-            f"enclosure-admin {arguments}."
+            f"which also checks the configuration folders: {recovery_command(arguments, admin=True)}."
             if admin_for_restore
             else ""
         )
         return (
-            f"{summary} Inspect it with: docker compose run --rm --entrypoint python "
-            f"enclosure-history {arguments}"
+            f"{summary} Inspect it with: {recovery_command(arguments)}"
             f" (add --apply to carry it out), then start the history service again.{restore_note}"
             f"{catalog_note} Marker file: {marker_path}."
         )
@@ -1660,7 +1657,9 @@ class HistoryStore:
             with self._readonly_connection(timeout=0) as connection:
                 yield connection
 
-    def read_quarantine_recovery(self, *, readonly: bool = False, probe: bool = False) -> datetime | None:
+    def read_quarantine_recovery(
+        self, *, readonly: bool = False, probe: bool = False, archived: sqlite3.Connection | None = None
+    ) -> datetime | None:
         """Return when history was quarantined, or None once it is acknowledged.
 
         The row lives in `history_maintenance_state` beside the retention
@@ -1669,29 +1668,27 @@ class HistoryStore:
         first installation (#417). Retained broken database files are fallback
         evidence if writing that row failed. An unreadable marker is not repaired
         here; the caller fails closed on it rather than reporting health.
-        `readonly=True` reads through a `mode=ro` connection (recovery CLI).
+        `readonly=True` reads through a `mode=ro` connection (recovery CLI);
+        `archived` asks about the history copy inside a backup instead.
         """
-
-        if probe:
+        if archived is not None:
+            reader = nullcontext(archived)
+        elif probe:
             reader = self._probe_recovery_connection()
         else:
             reader = self._readonly_connection() if readonly else self._read_connection()
         with reader as connection:
             row = connection.execute(
-                """
-                SELECT backup_at, state
-                FROM history_maintenance_state
-                WHERE name = ?
-                """,
+                "SELECT backup_at, state FROM history_maintenance_state WHERE name = ?",
                 (QUARANTINE_RECOVERY_STATE_NAME,),
             ).fetchone()
         evidence = self._quarantine_evidence_timestamps()
         if row is None:
             return evidence[0] if evidence else None
-        state = str(row["state"])
+        state = str(row[1])
         if state not in QUARANTINE_RECOVERY_STATES:
             raise ValueError("History quarantine recovery state is invalid.")
-        marked_at, _ = self._normalize_retention_backup_at(str(row["backup_at"]))
+        marked_at, _ = self._normalize_retention_backup_at(str(row[0]))
         if state == QUARANTINE_RECOVERY_REQUIRED_STATE:
             return marked_at
         later_evidence = [timestamp for timestamp in evidence if timestamp > marked_at]
