@@ -58,6 +58,7 @@ EFFECTIVE = r"""
 listing_failed() { echo TNJ_BOOTSTRAP_REFUSAL=sudo_listing_failed >&2; exit 1; }
 require_dedicated() {
     if [ "$admin" = 1 ]; then
+        [ -z "$new" ] || echo "TNJ_NEW_ADMIN=${admin_group:-rule}"
         echo "TNJ_EFFECTIVE=$effective"; echo TNJ_BOOTSTRAP_REFUSAL=linux_admin >&2; exit 1
     fi
 }
@@ -65,10 +66,13 @@ effective_grants() {
     uid=$(id -u "$svc_user" 2>/dev/null || :)
     groups=$(id -Gn "$svc_user" 2>/dev/null || :)
     gids=$(id -G "$svc_user" 2>/dev/null || :)
-    admin=0; has_setenv=0; effective=none
-    [ "${account:-}" != create ] || return 0
-    [ -n "$uid" ] || listing_failed
-    case " $groups " in *' sudo '*|*' wheel '*|*' admin '*) admin=1 ;; esac
+    admin=0; has_setenv=0; effective=none; new=; admin_group=
+    # sudo cannot list an account that does not exist yet. Look at the groups it would get.
+    if [ "${account:-}" = create ]; then new=1; effective=; planned_groups; else [ -n "$uid" ] || listing_failed; fi
+    for name in sudo wheel admin; do
+        case " $groups " in *" $name "*) admin=1; admin_group=$name ;; esac
+    done
+    [ -z "$new" ] || return 0
     [ "$uid" != 0 ] || admin=1
     if ! command -v sudo >/dev/null; then [ ! -e /etc/sudoers ] || listing_failed; return 0; fi
     listing=$(timeout 10 sudo -l -U "$svc_user" 2>/dev/null) || listing_failed
@@ -112,8 +116,10 @@ scan_grants() {
         display=$file
         case "$file" in *[![:print:]]*) display=$(printf '%s' "$file" | sed -n 'l 0' | tr -d '\n') ;; esac
         grep -Fxq "$file: parsed OK" "$policy_check" || continue
-        summary=$(timeout 3 awk -v managed="$managed" -v user="$svc_user" -v uid="$uid" -v groups="$groups" -v gids="$gids" -v mode="$sudo_mode" -v patterns="${managed_patterns:-}" '
+        summary=$(timeout 3 awk -v managed="$managed" -v user="$svc_user" -v uid="$uid" -v groups="$groups" -v gids="$gids" -v new="$new" -v mode="$sudo_mode" -v patterns="${managed_patterns:-}" '
 """ + _DISPLAY + r"""
+            # For a new account, only a rule for every host that names it or its group is certain.
+            function review(spec,sure) { admin=0; commands(spec); if (new && admin && sure) certain=1 }
             function rejection(spec,    n,words,i,arg) {
                 if (spec ~ /^[ \t]*Defaults/) return "defaults"
                 if (index(spec,prefix)!=1) return "prefix"
@@ -147,16 +153,16 @@ scan_grants() {
                 }
                 reason=rejection($0)
                 if (!reason) {
-                    grant=1; mentioned=1; commands(substr($0,length(prefix)+1)); return
+                    grant=1; mentioned=1; review(substr($0,length(prefix)+1), 1); return
                 }
                 if (!complex) complex=reason
                 relevant=0
-                if ($0 ~ ("(^|[ \t:,=!])" user "([ \t,]|$)") || (uid && $1=="#" uid) ||
+                if ($0 ~ ("(^|[ \t:,=!])" user "([ \t,]|$)") || (uid && $1=="#" uid) || (new && $1=="ALL") ||
                     ($1 ~ /^%#/ && index(" " gids " ", " " substr($1,3) " ")) ||
                     ($1 ~ /^%/ && index(" " groups " ", " " substr($1,2) " "))) {
                     mentioned=1; relevant=1
                 }
-                if (relevant && sub(/^[^=]*=[ \t]*/, "")) commands($0)
+                if (relevant && sub(/^[^=]*=[ \t]*/, "")) review($0, line ~ /^[^ \t,:!]+[ \t]+ALL[ \t]*=/)
             }
             function flush() {
                 if (overflow) mentioned=1
@@ -182,10 +188,11 @@ scan_grants() {
             }
             END {
                 if (joining) flush()
-                if (mentioned) print (grant && !complex ? "single" : "complex_" (complex ? complex : "missing")) ":" summary()
+                if (mentioned) print (certain ? "admin " : "") (grant && !complex ? "single" : "complex_" (complex ? complex : "missing")) ":" summary()
             }
         ' "$file") || exit 1
         [ -n "$summary" ] || continue
+        case "$summary" in 'admin '*) admin=1; summary=${summary#admin } ;; esac
         action=${summary%%:*}
         if [ "$managed" = 1 ]; then
             case "$summary" in *:unsafe:*) action=managed ;; *) continue ;; esac
@@ -213,6 +220,7 @@ committed=0
 archive_dir() {
     if [ -z "$archive" ]; then
         root=/var/lib/truenas-jbod-ui/sudo-removed
+        make_dirs "$root"
         install -d -m 700 "$root"
         archive=$(mktemp -d "$root/$(date +%Y%m%d-%H%M%S).XXXXXX")
         printf 'TNJ_ARCHIVE=%s\n' "$archive"
@@ -230,6 +238,7 @@ save_fragment() {
     mv "$1" "$backup/"
 }
 finish_policy() {
+    trap '' HUP INT TERM PIPE
     set +e
     rm -f "$temp_sudoers_path" "$policy_check"
     for folder in $backups; do
@@ -243,13 +252,16 @@ finish_policy() {
             if [ "$committed" = 0 ]; then mv -f "$saved" "$dest/"
             elif [ "${folder%/*}" = "$sudoers_dir" ]; then rm -f "$saved"; fi
         done
-        rmdir "$folder" 2>/dev/null
+        rmdir "$folder" 2>/dev/null || [ "$committed" = 1 ] || echo "TNJ_LEFT=sudo_backup:$folder"
     done
-    if [ -n "$archive" ] && [ "$committed" = 0 ]; then rmdir "$archive" 2>/dev/null; fi
+    if [ "$committed" = 0 ]; then
+        if [ -n "$archive" ] && ! rmdir "$archive" 2>/dev/null; then echo "TNJ_LEFT=archive:$archive"; fi
+        undo_setup
+    fi
     set -e
 }
 trap finish_policy EXIT
-trap 'exit 1' HUP INT TERM
+trap 'exit 1' HUP INT TERM PIPE
 if [ "$remove_other" = 1 ]; then
     for stale in "$sudoers_dir"/.tnj.* "$sudoers_dir"/.jbod-policy.* "$sudoers_dir"/.jbod-new.*; do
         [ -e "$stale" ] && [ "$stale" != "$policy_check" ] && [ "$stale" != "$temp_sudoers_path" ] || continue

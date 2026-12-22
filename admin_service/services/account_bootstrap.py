@@ -10,6 +10,7 @@ from typing import Callable
 from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
 
+from admin_service.services.linux_account import CREATE, PLANNED_GROUPS, UNDO, setup_notes
 from admin_service.services.sudo_sources import EFFECTIVE, SCAN, TRANSACTION, grant_notes, has_grant_warning, has_removable_grants
 from app.config import Settings, SSHConfig, _derive_runtime_layout_paths, normalize_text
 from app.models.domain import SystemSetupBootstrapRequest, validate_posix_service_user
@@ -24,14 +25,20 @@ from app.services.ssh_probe import (
 # Parse only the optional leading field, never comments. Preserve restrictions:
 # an existing restricted key must not get an unrestricted second entry.
 _MERGE_KEYS = r"""
-import json, re, sys
+import json, os, re, sys
 user, = json.load(sys.stdin)
 identifier, username, home, key, policy = sys.argv[1:]
 if (str(user["id"]), user["username"], user["home"]) != (identifier, username, home):
     sys.exit(1)
-existing = user["sshpubkey"]
-if existing is None:
-    existing = ""
+# SCALE 23.10 leaves out a key that is not set. Trust that only without a key file:
+# an update replaces every key in it.
+if "sshpubkey" not in user:
+    try:
+        if os.stat(home + "/.ssh/authorized_keys").st_size:
+            sys.exit(1)
+    except FileNotFoundError:
+        pass
+existing = user.get("sshpubkey") or ""
 kind, blob = key.split()[:2]
 pattern = re.compile(r'^[ \t]*(?:(?P<options>(?:[^" \t]|"(?:[^"\\]|\\.)*")+)[ \t]+)?'
                      + re.escape(kind) + r'[ \t]+' + re.escape(blob) + r'(?=[ \t]|$)')
@@ -73,6 +80,7 @@ present=$(TNJ_PUBLIC_KEY="$pubkey" awk '
 if [ "$present" = 2 ]; then
     echo TNJ_KEY_RESTRICTED=1
 elif [ "$present" = 0 ]; then
+    key_added=1
     if [ -s "$authorized_keys_path" ] && [ -n "$(tail -c 1 "$authorized_keys_path")" ]; then
         printf '\n' >> "$authorized_keys_path"
     fi
@@ -129,7 +137,13 @@ _BOOTSTRAP_REFUSALS = {
     "sudo_password_required": "The setup user needs passwordless sudo. Log in as root or use an account that can run sudo -n true and sudo -n /bin/sh -s.",
     "preflight_failed": "Could not verify this host. Check the setup user's shell and permissions, then retry.",
     "freebsd_unsupported": "Plain FreeBSD is not supported by Linux setup. For TrueNAS CORE, check the midclt installation.",
-    "user_management_unavailable": "No supported user-management command was found on the remote host.",
+    "user_management_unavailable": (
+        "The service account doesn't exist and this host has no useradd command to create it. "
+        "Install useradd or create the account yourself, then retry."
+    ),
+    "account_create_failed": (
+        "The host could not create the service account. Check that the username and a group with the same name are free, then retry."
+    ),
     "service_user_invalid": "Service account username is invalid. Nothing was changed on the host.",
     "scale_midclt_missing": "TrueNAS SCALE midclt was not found. Check Platform and the setup user's PATH for /usr/bin/midclt.",
     "scale_immutable": "This TrueNAS SCALE account is immutable. Use a dedicated service account.",
@@ -662,7 +676,12 @@ class ServiceAccountBootstrapService:
                 f'else case "$home_dir" in "$pool_root"/?*) ;; *) {_refusal_command("core_home_outside_mnt")} ;; esac; fi',
             ])
         else:
-            lines.append('id -u "$svc_user" >/dev/null 2>&1 || account=create')
+            lines.extend([
+                'id -u "$svc_user" >/dev/null 2>&1 || account=create',
+                '[ "$account" = present ] || command -v pw >/dev/null 2>&1 || command -v useradd >/dev/null 2>&1 || '
+                + _refusal_command("user_management_unavailable"),
+                PLANNED_GROUPS,
+            ])
             if payload.install_sudo_rules:
                 lines.extend(self._linux_sudo_checks())
             else:
@@ -685,7 +704,14 @@ class ServiceAccountBootstrapService:
                     'dir=$sudoers_dir',
                     'while [ ! -e "$dir" ] && [ ! -L "$dir" ]; do dir=${dir%/*}; dir=${dir:-/}; done',
                     f'[ -d "$dir" ] && [ -w "$dir" ] && [ -x "$dir" ] || {_refusal_command("sudo_includedir_unwritable")}',
+                    # Build the same rules as setup and drop them. Without writes this sends nothing to a shelf.
+                    'if [ "$sudo_mode" = exact ]; then (',
+                    self._exact_sudo_script(user, payload.platform, mdadm=True, writes=False),
+                    ') >/dev/null; fi',
                 ])
+        if payload.platform in {"core", "scale"}:
+            # Merge a stand-in key and drop the result. Setup would refuse the same unreadable reply.
+            lines.extend(['if [ -n "$svc_id" ]; then', "pubkey='ssh-ed25519 check'", "midclt_payload={}", *self._merge_key_lines(), "fi"])
         return "\n".join([
             "set -eu", f"svc_user={shlex.quote(user)}", "check_host() {", *lines,
             'echo "TNJ_ACCOUNT=$account"', "}", "check_host </dev/null", "",
@@ -748,6 +774,12 @@ class ServiceAccountBootstrapService:
                     "then run Check setup and Set up the user in Admin."
                 )
             if code == "linux_admin":
+                if new := re.search(r"(?m)^TNJ_NEW_ADMIN=(sudo|wheel|admin|rule)$", result.stdout):
+                    detail = (
+                        f"A new account named {payload.service_user} would get admin rights on this host from "
+                        f"{'an existing sudo rule' if new[1] == 'rule' else f'the group {new[1]}'}. Nothing was changed on the host. "
+                        "Change that rule or group, or create a limited account yourself, then run Check setup again."
+                    )
                 detail += grant_notes(result.stdout)
             return self._refused(payload, code, check_only, detail)
         create = "TNJ_ACCOUNT=create" in markers
@@ -799,10 +831,14 @@ class ServiceAccountBootstrapService:
             except Exception as exc:
                 result = ssh_exception_result("account setup", exc)
             if not result.ok:
+                code = None
                 if result.local_failure is None and result.exit_code is not None and result.exit_code > 0:
-                    if code := _refusal_code(result.stderr):
-                        raise ValueError(_refusal_detail(payload.platform, code, result.stderr))
-                raise ValueError(f"SSH account setup failed: {ssh_failure_public_summary(result, explain_local=True)}")
+                    code = _refusal_code(result.stderr)
+                notes = setup_notes(result.stdout, payload.platform, payload.service_user,
+                                    refused=code is not None, home=payload.service_home)
+                if code:
+                    raise ValueError(_refusal_detail(payload.platform, code, result.stderr) + notes)
+                raise ValueError(f"SSH account setup failed: {ssh_failure_public_summary(result, explain_local=True)}{notes}")
             details = self._parse_output(result.stdout)
             policy = details.get("sudo_rules_installed")
             no_slots = (policy == "read_no_slots" and payload.platform in {"linux", "quantastor"}
@@ -994,13 +1030,17 @@ class ServiceAccountBootstrapService:
             account_lines = self._scale_account_lookup_script(service_user, payload.install_sudo_rules)
         else:
             account_lines = [
+                UNDO, CREATE,
+                "trap undo_setup EXIT",
+                "trap 'exit 1' HUP INT TERM PIPE",
                 "account_created=1",
                 "if id -u \"$svc_user\" >/dev/null 2>&1; then",
                 "  account_created=0",
                 "elif command -v pw >/dev/null 2>&1; then",
+                "  account_made=maybe",
                 "  pw useradd \"$svc_user\" -m -s \"$svc_shell\"",
                 "elif command -v useradd >/dev/null 2>&1; then",
-                "  useradd -m -s \"$svc_shell\" \"$svc_user\"",
+                f"  create_account || {_refusal_command('account_create_failed')}",
                 "else",
                 f"  {_refusal_command('user_management_unavailable')}",
                 "fi",
@@ -1021,18 +1061,23 @@ class ServiceAccountBootstrapService:
             "permission_target=",
         ]
         if middleware:
-            select = json.dumps({"select": ["id", "username", "home", "sshpubkey"]}, separators=(",", ":"))
             script_lines.extend([
-                f'rows=$(midclt call user.query "$svc_query" {shlex.quote(select)}) || {_refusal_command("key_merge_failed")}',
                 f"midclt_payload={shlex.quote(midclt_payload or '{}')}",
-                f'midclt_payload=$(printf \'%s\\n\' "$rows" | python3 -I -c {shlex.quote(_MERGE_KEYS)} '
-                f'"$svc_id" "$svc_user" "$home_dir" "$pubkey" "$midclt_payload") || {_refusal_command("key_merge_failed")}',
+                *self._merge_key_lines(),
                 'case "$midclt_payload" in restricted:*) echo TNJ_KEY_RESTRICTED=1; midclt_payload=${midclt_payload#restricted:} ;; esac',
                 'midclt call user.update "$svc_id" "$midclt_payload" >/dev/null 2>&1 || '
                 + _refusal_command(f"{payload.platform}_update_failed"),
+                *(["echo TNJ_LEFT=saved"] if payload.platform == "scale" else []),
             ])
         else:
-            script_lines.append(_LINUX_KEYS)
+            # Last of all: a setup that stops earlier never leaves a key behind.
+            script_lines.extend([
+                "install_key() {",
+                '  [ -e "$authorized_keys_path" ] || [ -L "$authorized_keys_path" ] || keys_new=1',
+                "  key_step=1",
+                '  make_dirs "$ssh_dir"',
+                _LINUX_KEYS + "}",
+            ])
         script_lines.append('if [ "$install_sudo" = "1" ]; then')
         if middleware:
             script_lines.extend([
@@ -1052,7 +1097,7 @@ class ServiceAccountBootstrapService:
                 service_user, payload.platform, commands, remove=payload.remove_other_sudo_grants,
             ).splitlines())
         else:
-            script_lines.append("  :")
+            script_lines.extend(["  :", "else", "  install_key", "  trap - EXIT HUP INT TERM PIPE"])
         script_lines.extend(
             [
             "fi",
@@ -1082,6 +1127,15 @@ class ServiceAccountBootstrapService:
                 "bootstrap_main </dev/null",
             ]
         )
+
+    @staticmethod
+    def _merge_key_lines() -> list[str]:
+        select = json.dumps({"select": ["id", "username", "home", "sshpubkey"]}, separators=(",", ":"))
+        return [
+            f'rows=$(midclt call user.query "$svc_query" {shlex.quote(select)}) || {_refusal_command("key_merge_failed")}',
+            f'midclt_payload=$(printf \'%s\\n\' "$rows" | python3 -I -c {shlex.quote(_MERGE_KEYS)} '
+            f'"$svc_id" "$svc_user" "$home_dir" "$pubkey" "$midclt_payload") || {_refusal_command("key_merge_failed")}',
+        ]
 
     @staticmethod
     def _scale_account_lookup_script(service_user: str, install: bool) -> list[str]:
@@ -1295,6 +1349,7 @@ print(str(user["id"]) + ":" + home)
                 f"    {_refusal_command('core_create_failed')}",
                 "  fi",
                 "  account_created=1",
+                "  echo TNJ_LEFT=created",
                 *(f"  {line}" for line in cls._core_account_query_lines(install)),
                 "  if [ -z \"$svc_id\" ]; then",
                 f"    {_refusal_command('core_created_account_missing')}",
@@ -1497,14 +1552,14 @@ done""",
         sudoers_filename = cls._sudoers_filename(service_user)
         return "\n".join([
             *cls._linux_sudo_checks(),
-            f"  mkdir -p \"$sudoers_dir\" || {_refusal_command('sudo_includedir_unwritable')}",
+            f"  make_dirs \"$sudoers_dir\" || {_refusal_command('sudo_includedir_unwritable')}",
             f"  sudoers_filename={shlex.quote(sudoers_filename)}",
             '  sudoers_path="$sudoers_dir/$sudoers_filename"',
             f"  svc_user={shlex.quote(service_user)}",
             f"  remove_other={int(remove)}",
             '  exec 9<"$sudoers_dir"; flock -n 9 || exit 1',
             '  temp_sudoers_path=$(mktemp "$sudoers_dir/.jbod-new.XXXXXX")',
-            '  policy_check=$(mktemp "$sudoers_dir/.jbod-policy.XXXXXX")',
+            '  policy_check=$(mktemp "$sudoers_dir/.jbod-policy.XXXXXX") || { rm -f "$temp_sudoers_path"; exit 1; }',
             TRANSACTION, SCAN,
             "  check_sudo_policy() {",
             "    if ! (ulimit -f 128 && timeout 10 visudo -c > \"$policy_check\" 2>&1); then",
@@ -1531,14 +1586,15 @@ done""",
             f"    {_refusal_command('sudo_fragment_invalid')}",
             '  scan_grants',
             '  if [ -f "$sudoers_path" ]; then save_fragment "$sudoers_path"; fi',
-            "  trap 'set +e; rm -f \"$sudoers_path\"; finish_policy' EXIT",
+            "  trap 'set +e; rm -f \"$sudoers_path\" || echo \"TNJ_LEFT=sudo_file:$sudoers_path\"; finish_policy' EXIT",
             '  mv "$temp_sudoers_path" "$sudoers_path"',
             "  check_sudo_policy",
             '  grep -Fxq "$sudoers_path: parsed OK" "$policy_check" ||',
             f"    {_refusal_command('sudo_fragment_unconfirmed')}",
             '  effective_grants; require_dedicated',
             '  echo "TNJ_EFFECTIVE=$effective"',
-            '  trap - EXIT HUP INT TERM',
+            '  install_key',
+            '  trap - EXIT HUP INT TERM PIPE',
             '  committed=1',
             '  finish_policy',
             '  permission_target="$sudoers_path"',
