@@ -1479,7 +1479,7 @@ for node in $devices; do
     # Only generic Linux boot media force a smartctl device type.
     options=-x
     if [ "$node" = boot ]; then options='-d scsi -x'; fi
-    # Reserve both reader forms per installed binary, never a partial set.
+    # Check the rule budget for both reader forms on every installed binary before granting this device.
     [ $((count + smart_cost)) -le 4096 ] || limit
     for binary in $smart_bins; do
         grant "$binary $options -j $dev"

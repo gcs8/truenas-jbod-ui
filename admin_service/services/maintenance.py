@@ -140,10 +140,12 @@ class AdminMaintenanceService:
         initially_running: list[str],
         *,
         restart_on_failure: bool,
+        active_keys: Callable[[list[str]], list[str]] | None = None,
     ) -> list[str]:
         """Stop every running clean-backup target, failing closed."""
 
         stopped: list[str] = []
+        observe_active = active_keys or self.runtime_service.running_container_keys
         for key in initially_running:
             try:
                 self.runtime_service.stop_container(key)
@@ -154,7 +156,7 @@ class AdminMaintenanceService:
                 final_running: list[str] = []
                 try:
                     observed_running: set[str] | None = set(
-                        self.runtime_service.running_container_keys(initially_running)
+                        observe_active(initially_running)
                     )
                 except DockerRuntimeError:
                     observed_running = None
@@ -238,6 +240,8 @@ class AdminMaintenanceService:
         *,
         stop_services: bool,
         restart_services: bool,
+        stop_targets: tuple[str, ...] | None = None,
+        stop_any_unstopped: bool = False,
     ) -> tuple[Any, MaintenanceOutcome]:
         stopped_containers: list[str] = []
         restarted_containers: list[str] = []
@@ -245,12 +249,21 @@ class AdminMaintenanceService:
         final_running_containers: list[str] = []
         initially_running: list[str] = []
         if stop_services:
-            initially_running = self.runtime_service.running_container_keys(
-                self.clean_backup_targets
+            targets = self.clean_backup_targets if stop_targets is None else stop_targets
+            active_keys = (
+                getattr(
+                    self.runtime_service,
+                    "unstopped_container_keys",
+                    self.runtime_service.running_container_keys,
+                )
+                if stop_any_unstopped
+                else self.runtime_service.running_container_keys
             )
+            initially_running = active_keys(targets)
             stopped_containers = self._stop_targets(
                 initially_running,
                 restart_on_failure=restart_services,
+                active_keys=active_keys,
             )
         try:
             result = operation(stopped_containers)
@@ -381,9 +394,11 @@ class AdminMaintenanceService:
         expected_encrypted: bool | None = None,
         stop_services: bool = False,
         restart_services: bool = True,
+        confirm_unpaused: bool = False,
         admission_callback: Callable[[str, str], None] | None = None,
     ) -> tuple[dict[str, Any], MaintenanceOutcome]:
-        with reserve_runtime_targets(self._reservation_targets):
+        # A custom pause list must not let another Admin action start a writer.
+        with reserve_runtime_targets((*self._reservation_targets, "ui", "history")):
             snapshot, workspace = self._stage_archive_snapshot(archive_path)
             primary_error: Exception | None = None
             try:
@@ -402,7 +417,12 @@ class AdminMaintenanceService:
                 # means the history integrity check already covered these bytes.
                 preflighted_digest = preflighted if isinstance(preflighted, str) else None
 
-                def operation(_stopped: list[str]) -> dict[str, Any]:
+                def operation(stopped: list[str]) -> dict[str, Any]:
+                    # Skipping automatic stops is not evidence of an offline restore.
+                    self.runtime_service.require_restore_quiescence(
+                        stopped,
+                        confirm_unpaused=confirm_unpaused,
+                    )
                     return self.backup_service.import_bundle_from_file(
                         snapshot,
                         passphrase=passphrase,
@@ -414,6 +434,8 @@ class AdminMaintenanceService:
                     operation,
                     stop_services=stop_services,
                     restart_services=restart_services,
+                    stop_targets=("ui", "history"),
+                    stop_any_unstopped=True,
                 )
             except Exception as exc:
                 primary_error = exc

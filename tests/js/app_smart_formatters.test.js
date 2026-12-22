@@ -30,6 +30,9 @@ const NAMES = [
   "formatUnsafeShutdownsValue", "formatHardwareResetsValue", "formatInterfaceCrcErrorsValue",
   "formatSmartHealthStatusValue",
   "nullableMetricNumber",
+  "formatAttachedSasAddressValue", "formatLinkRateValue", "formatNamespaceNguidValue", "formatNamespaceEui64Value",
+  "formatFirmwareValue", "formatProtocolVersionValue", "formatWarningTemperatureValue", "formatCriticalTemperatureValue",
+  "appendSmartTooltipMetrics",
 ];
 
 function entry(data, unread = []) {

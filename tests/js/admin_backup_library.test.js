@@ -1095,6 +1095,47 @@ test("restore is not offered for a non-restorable copy even if called directly",
   assert.equal(elements.dialog.open, false);
 });
 
+test("library restore without Docker omits pause toggles, focuses Cancel, and sends confirm_unpaused", async () => {
+  const { doc, elements, library, api } = mount({ deps: { restoreWithoutDocker: () => true } });
+  await library.load();
+  assert.equal(action(rowFor(elements, "full-new"), "restore").disabled, false);
+  action(rowFor(elements, "full-new"), "restore").click();
+  assert.equal(elements.dialog.querySelector("#backup-restore-stop"), null);
+  assert.equal(elements.dialog.querySelector("#backup-restore-restart"), null);
+  elements.dialog.querySelector("#backup-restore-passphrase").value = " two words ";
+  await library.actions.restoreInspect();
+  const stepOne = action(elements.dialog, "restore-confirm-unpaused");
+  assert.equal(stepOne.textContent, "Restore");
+  stepOne.click();
+  assert.match(elements.dialog.textContent, /Admin can't pause the main UI and History here\. If they write during the restore, recent readings can be lost or the restore can fail\./);
+  assert.equal(doc.activeElement.dataset.backupAction, "dialog-cancel");
+  assert.equal(api.calls.some((call) => call.url.includes("/restore/import")), false);
+  await library.actions.restoreImport({ confirmUnpaused: true });
+  const imported = api.calls.find((call) => call.url.includes("/restore/import"));
+  assert.equal(imported.url, "/api/admin/backups/full-new/restore/import?stop_services=false&restart_services=false&confirm_unpaused=true");
+  assert.equal(Buffer.from(imported.options.headers["X-Backup-Passphrase-Base64"], "base64").toString("utf8"), " two words ");
+});
+
+for (const before of [true, false]) {
+  test(`a refused library restore offers the choice for the new state (without Docker before: ${before})`, async () => {
+    let withoutDocker = before;
+    const { elements, library } = mount({ deps: {
+      restoreWithoutDocker: () => withoutDocker,
+      fetchBackupRestore: async () => { throw Object.assign(new Error("Synthetic refusal"), { status: 400 }); },
+      describeBackupRestoreFailure: (error) => `Import failed: ${error.message}`,
+      refreshAdminState: async () => { withoutDocker = !before; },
+    } });
+    await library.load();
+    library.actions.openRestore("full-new");
+    assert.equal(Boolean(elements.dialog.querySelector("#backup-restore-stop")), !before);
+    await library.actions.restoreInspect();
+    await library.actions.restoreImport({ confirmUnpaused: before });
+    assert.equal(Boolean(elements.dialog.querySelector("#backup-restore-stop")), before);
+    assert.match(elements.dialog.querySelector(".backup-dialog-result").textContent, /Synthetic refusal/);
+    assert.ok(action(elements.dialog, "restore-inspect"), "the backup is checked again first");
+  });
+}
+
 test("clean up shows the dry-run plan and applies exactly its token", async () => {
   const { elements, library, api, banners } = mount();
   await library.load();
@@ -1736,7 +1777,7 @@ for (const status of [400, 403, 409, 422]) {
     const message = fixture.banners.at(-1)[0];
     assert.match(message, /Import failed:.*Synthetic admission refused.*\[path\]/);
     assert.doesNotMatch(message, /unknown|may or may not|\/srv\//);
-    assert.equal(fixture.refreshCount, 0);
+    assert.equal(fixture.refreshCount, 1, "a refusal reads the runtime state again");
     assert.equal(fixture.library.state.restoreInspection, null);
     assert.equal(fixture.applies().length, 1);
   });
@@ -1752,6 +1793,19 @@ test("library restore attempts reachable local apply despite offline hint", asyn
   assert.match(fixture.banners.at(-1)[0], /Backup restored/i);
   assert.doesNotMatch(fixture.banners.at(-1)[0], /unknown|may or may not/i);
   assert.equal(fixture.library.state.restoreInspection, null);
+});
+
+test("library restore names the damaged history file it set aside", async () => {
+  const fixture = restoreFixture({ imported: () => jsonResponse(200, restoreResult({
+    restored_history_database: true,
+    set_aside_history_files: ["history.db.damaged-before-restore-test"],
+  })) });
+  await fixture.prepare();
+  await fixture.library.actions.restoreImport();
+  assert.match(fixture.elements.dialog.querySelector(".backup-dialog-result").textContent,
+    /Restored.*damaged-before-restore-test/s);
+  assert.match(fixture.banners.at(-1)[0], /damaged-before-restore-test/);
+  assert.equal(fixture.banners.at(-1)[1], "info");
 });
 
 test("library restore deliberate retry requires a fresh inspection and confirmation", async () => {

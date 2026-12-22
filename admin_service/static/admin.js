@@ -10,6 +10,10 @@
 
   const bootstrap = window.ADMIN_BOOTSTRAP || {};
   const PRESERVE_SECRET_SENTINEL = "__TRUENAS_JBOD_KEEP_EXISTING_VALUE__";
+  const UNPAUSED_RESTORE_NOTE =
+    "Admin can't pause or check the main UI and History here. Restore stays available with an extra confirmation.";
+  const UNPAUSED_RESTORE_RISK =
+    "Admin can't pause the main UI and History here. If they write during the restore, recent readings can be lost or the restore can fail.";
   const state = {
     admin: bootstrap.admin || {},
     appVersion: bootstrap.app_version || "",
@@ -24,6 +28,9 @@
     sshKeyWarnings: bootstrap.ssh_key_warnings || [],
     esxiHostPrep: bootstrap.esxi_host_prep || { temp_dir: "", staged_packages: [] },
     runtime: bootstrap.runtime || { available: false, detail: null, containers: [] },
+    get restoreWithoutDocker() {
+      return !this.runtime?.available;
+    },
     runtimeBehavior: bootstrap.runtime_behavior || { fields: [] },
     backupDefaults: bootstrap.backup_defaults || {},
     selectedBackupPaths: Array.isArray(bootstrap.backup_defaults?.included_paths)
@@ -159,6 +166,13 @@
     debugExportRestartToggle: document.getElementById("debug-export-restart-toggle"),
     debugExportButton: document.getElementById("debug-export-button"),
     debugExportResult: document.getElementById("debug-export-result"),
+    backupImportPauseControls: document.getElementById("backup-import-pause-controls"),
+    backupImportNote: document.getElementById("backup-import-note"),
+    backupLibraryRestoreNote: document.getElementById("backup-library-restore-note"),
+    backupUnpausedRestoreDialog: document.getElementById("backup-unpaused-restore-dialog"),
+    backupUnpausedRestoreRisk: document.getElementById("backup-unpaused-restore-risk"),
+    backupUnpausedRestoreConfirm: document.getElementById("backup-unpaused-restore-confirm"),
+    backupUnpausedRestoreCancel: document.getElementById("backup-unpaused-restore-cancel"),
     backupImportFile: document.getElementById("backup-import-file"),
     backupImportPickButton: document.getElementById("backup-import-pick-button"),
     backupImportFileLabel: document.getElementById("backup-import-file-label"),
@@ -5219,6 +5233,23 @@
     });
     const debugPolicy = getDebugExportPolicy();
     const backupPolicy = getBackupExportPolicy();
+    const withoutDocker = Boolean(state.restoreWithoutDocker);
+    elements.backupImportPauseControls?.classList.toggle("hidden", withoutDocker);
+    if (elements.backupImportNote) {
+      const importNotice = withoutDocker ? UNPAUSED_RESTORE_NOTE : "";
+      elements.backupImportNote.textContent = importNotice;
+      elements.backupImportNote.hidden = !importNotice;
+    }
+    if (elements.backupLibraryRestoreNote) {
+      const baseLibraryNote = "Have a backup file that isn't listed? Use Restore on the Setup + Maintenance page to upload it.";
+      const note = withoutDocker ? `${UNPAUSED_RESTORE_NOTE} ${baseLibraryNote}` : baseLibraryNote;
+      const modeChanged = state.lastBackupLibraryWithoutDocker !== withoutDocker;
+      state.lastBackupLibraryWithoutDocker = withoutDocker;
+      if (elements.backupLibraryRestoreNote.textContent !== note || modeChanged) {
+        elements.backupLibraryRestoreNote.textContent = note;
+        if (backupLibrary?.state.data) backupLibrary.render();
+      }
+    }
     if (elements.backupImportButton) {
       elements.backupImportButton.disabled = Boolean(state.operationPromises?.importBackup);
     }
@@ -6511,7 +6542,9 @@
     try {
       const payload = await fetchJson(url, options);
       requireMutationResult(validBackupRestoreResult(payload), "backup restore");
-      return payload;
+      const kept = Array.isArray(payload.set_aside_history_files) ? payload.set_aside_history_files.filter(Boolean) : [];
+      const detail = kept.length ? ` Set aside damaged history files: ${kept.join(", ")}.` : "";
+      return { ...payload, restoreDetail: detail };
     } catch (error) {
       // An ok:false 2xx is not the route's documented pre-apply refusal.
       if ((error.status >= 200 && error.status < 300)
@@ -7573,6 +7606,50 @@
       "Restoring replaces all current settings, mappings and history with this backup. Continue?";
   }
 
+  function confirmUnpausedRestore() {
+    const dialog = elements.backupUnpausedRestoreDialog;
+    const confirmBtn = elements.backupUnpausedRestoreConfirm;
+    const cancelBtn = elements.backupUnpausedRestoreCancel;
+    if (!dialog || !confirmBtn || !cancelBtn) {
+      return Promise.resolve(false);
+    }
+    if (elements.backupUnpausedRestoreRisk) {
+      elements.backupUnpausedRestoreRisk.textContent = UNPAUSED_RESTORE_RISK;
+    }
+    const returnFocus = document.activeElement || elements.backupImportButton || null;
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (accepted) => {
+        if (settled) return;
+        settled = true;
+        confirmBtn.removeEventListener("click", onConfirm);
+        cancelBtn.removeEventListener("click", onCancel);
+        dialog.removeEventListener("cancel", onDialogCancel);
+        if (typeof dialog.close === "function" && dialog.open) {
+          dialog.close();
+        } else {
+          dialog.removeAttribute("open");
+        }
+        returnFocus?.focus?.();
+        resolve(accepted);
+      };
+      const onConfirm = () => finish(true);
+      const onCancel = () => finish(false);
+      const onDialogCancel = (event) => {
+        event.preventDefault?.();
+        finish(false);
+      };
+      confirmBtn.addEventListener("click", onConfirm);
+      cancelBtn.addEventListener("click", onCancel);
+      dialog.addEventListener("cancel", onDialogCancel);
+      if (!dialog.open) {
+        if (typeof dialog.showModal === "function") dialog.showModal();
+        else dialog.setAttribute("open", "");
+      }
+      cancelBtn.focus?.();
+    });
+  }
+
   function importBackup() {
     return runBackupOperation("importBackup", runImportBackup);
   }
@@ -7622,11 +7699,24 @@
       if (!confirmed) {
         return;
       }
+      const withoutDocker = Boolean(state.restoreWithoutDocker);
+      if (withoutDocker) {
+        const confirmedUnpaused = await confirmUnpausedRestore();
+        if (!confirmedUnpaused) {
+          if (elements.backupImportResult) {
+            elements.backupImportResult.textContent = "Restore cancelled.";
+          }
+          return;
+        }
+      }
       if (elements.backupImportResult) {
         elements.backupImportResult.textContent = `Importing inspected ${file.name}...`;
       }
+      const importQuery = withoutDocker
+        ? "stop_services=false&restart_services=false&confirm_unpaused=true"
+        : `stop_services=${String(stopServices)}&restart_services=${String(restartServices)}`;
       const payload = await fetchBackupRestore(
-        `/api/admin/backup/import?stop_services=${String(stopServices)}&restart_services=${String(restartServices)}`,
+        `/api/admin/backup/import?${importQuery}`,
         {
           timeoutMs: BACKUP_TRANSFER_TIMEOUT_MS,
           method: "POST",
@@ -7652,21 +7742,22 @@
       const preservedAbsentDetail = preservedAbsentGroups.length
         ? ` Preserved live data for source-absent groups: ${preservedAbsentGroups.join(", ")}.`
         : "";
+      const extraDetail = preservedAbsentDetail + payload.restoreDetail;
       renderMaintenanceResult(elements.backupImportResult, `Imported ${file.name}`, outcome);
-      if (elements.backupImportResult && preservedAbsentDetail) {
-        elements.backupImportResult.append(preservedAbsentDetail);
+      if (elements.backupImportResult && extraDetail) {
+        elements.backupImportResult.append(extraDetail);
       }
       if (!outcome.ok) {
-        setBanner(`Full backup imported from ${file.name}, but ${outcome.sentence} Use the Start button in the import result.${preservedAbsentDetail}`, "error");
-      } else if (preservedAbsentGroups.length) {
-        setBanner(`Full backup imported from ${file.name}.${preservedAbsentDetail}`, "info");
+        setBanner(`Full backup imported from ${file.name}, but ${outcome.sentence} Use the Start button in the import result.${extraDetail}`, "error");
+      } else if (extraDetail) {
+        setBanner(`Full backup imported from ${file.name}.${extraDetail}`, "info");
       } else {
         setBanner(`Full backup imported from ${file.name}.`, "success");
       }
       try {
         await refreshState({ quiet: true });
       } catch (_) {
-        setBanner(`Full backup imported from ${file.name}, but the page could not refresh. Refresh to check the current settings and service status.`, "error");
+        setBanner(`Full backup imported from ${file.name}, but the page could not refresh. Refresh to check the current settings and service status.${extraDetail}`, "error");
       }
     } catch (error) {
       const message = describeBackupRestoreFailure(error, file.name);
@@ -7674,6 +7765,10 @@
         elements.backupImportResult.textContent = message;
       }
       setBanner(message, "error");
+      if (error?.status && !error.outcomeUnknown) {
+        // Docker control may have come or gone; offer what the server accepts now.
+        await refreshState({ quiet: true, failureMessage: message });
+      }
     } finally {
       if (elements.backupImportButton) {
         elements.backupImportButton.disabled = Boolean(state.sessionStopped);
@@ -9330,6 +9425,7 @@
     describeMaintenanceOutcome,
     renderMaintenanceResult,
     refreshAdminState: (options = {}) => refreshState({ ...options, quiet: true }),
+    restoreWithoutDocker: () => state.restoreWithoutDocker,
     isStopped: () => state.sessionStopped,
     isVisible: () => state.currentAdminView === "backups" && document.visibilityState !== "hidden",
     setTimeout: (callback, ms) => window.setTimeout(callback, ms),

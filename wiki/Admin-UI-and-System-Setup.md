@@ -471,6 +471,17 @@ show a **Restart main UI now** button next to the save result.
 
 ## Backup, restore, debug, and demo data
 
+Admin has Docker control only when it can read the containers. With Docker
+control, Admin stops the main UI and History in any non-stopped state and
+verifies from Docker that they stopped before replacing data; a missing
+container does not block a restore. Whenever Admin cannot read the containers
+(Kubernetes, no Docker socket, denied or unresponsive socket, a folder at that
+path, or none of the configured containers found), both uploaded and library
+restores stay available after one extra confirmation naming the risk, and the
+server requires that confirmation too. No cluster permissions are needed by
+Admin. Issue #2054 will let Admin pause its own parts before a restore. See
+[[Backup, Restore, and Debug Bundles|Backup-Restore-and-Debug-Bundles#pause-writers-before-restoring]].
+
 The setup page exposes these tools, but the detailed guidance now lives on
 separate pages so the setup walkthrough stays readable:
 

@@ -221,7 +221,6 @@ from app.services.parsers import (
     normalize_lookup_keys,
     normalize_text,
     parse_enclosure_sysfs_map,
-    parse_esxcli_smart_get,
     parse_pool_query_topology,
     parse_nvme_id_ctrl_summary,
     parse_nvme_id_ns_summary,
@@ -260,7 +259,8 @@ from app.services.inventory_refresh_waits import (
     _BackgroundRefreshTicket, _SnapshotWaitBudget, await_background_refresh, bounded_refresh_deadline,
 )
 from app.services.inventory_snapshot_reads import (
-    FailedDiscovery, InventoryDiscoveryUnavailable, InventorySnapshotReadMixin, discovery_failure_reason, ssh_disk_list_read,
+    SNAPSHOT_NO_ENCLOSURE_KEY, FailedDiscovery, InventoryDiscoveryUnavailable, InventoryReadOutcome,
+    InventorySnapshotReadMixin, discovery_failure_reason, ssh_disk_list_read,
 )
 from app.services.slot_detail_store import SlotDetailCacheEntry, SlotDetailStore
 from app.services.smart_read_failure import SmartFailureReason, SmartSshFailure, smart_failure_reason
@@ -567,7 +567,6 @@ SNAPSHOT_REFRESH_WAIT_SECONDS = 5.0
 # stop, it may never publish, and the next refresh can be scheduled (#1125).
 # Far above a healthy refresh, so a slow appliance is not abandoned routinely.
 BACKGROUND_REFRESH_DEADLINE_SECONDS = 300.0
-SNAPSHOT_NO_ENCLOSURE_KEY = "__service_no_enclosure__"
 # Storage-view bays are numbered from here so they never collide with a real
 # enclosure slot number in the same snapshot.
 STORAGE_VIEW_SLOT_NUMBER_BASE = 10_000
@@ -1899,7 +1898,7 @@ class InventoryService(
         self.profile_registry = profile_registry
         self.slot_detail_store = slot_detail_store
         self._cache: dict[str, InventorySnapshot] = {}
-        self._retained_inventory_notes: dict[str, str] = {}
+        self._retained_reads: dict[str, InventoryReadOutcome] = {}
         self._cache_until: dict[str, datetime] = {}
         # LED writes must not wait for snapshot-state admission. Keep the last
         # published, identity-checked target for each enclosure view while a
@@ -2098,6 +2097,7 @@ class InventoryService(
             self._optional_ssh_backoff_until.update(previous._optional_ssh_backoff_until)
         if not keep_snapshots:
             return
+        self._host_read = previous._host_read
         systems = [
             SystemOption(id=system.id, label=system.label or system.id, platform=system.truenas.platform)
             for system in self.settings.systems
@@ -2112,8 +2112,11 @@ class InventoryService(
                 }
             )
             self._cache[cache_key] = adopted_snapshot
-            if cache_key in previous._retained_inventory_notes:
-                self._retained_inventory_notes[cache_key] = previous._retained_inventory_notes[cache_key]
+            # Keep saved bays tied to this read, not the latest (possibly failed) sources.
+            if inputs := previous._opening_order_inputs_for(snapshot):
+                self._view_order_read_inputs[id(adopted_snapshot)] = (weakref.ref(adopted_snapshot), *inputs)
+            if cache_key in previous._retained_reads:
+                self._retained_reads[cache_key] = previous._retained_reads[cache_key]
             self._remember_led_snapshot(cache_key, adopted_snapshot)
             self._cache_until[cache_key] = min(
                 previous._cache_until.get(cache_key, datetime.min.replace(tzinfo=timezone.utc)),
@@ -2235,7 +2238,6 @@ class InventoryService(
             None if outer_budget is not None and outer_budget.shared
             else _snapshot_wait_budget.set(_SnapshotWaitBudget())
         )
-        waited_fallback = False
         try:
             key = selected_enclosure_id or self._canonical_default_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY
             # Join before acquiring the shelf lock: the worker may still be reading
@@ -2274,18 +2276,9 @@ class InventoryService(
             add_perf_metadata(snapshot_cache="stale-hit", snapshot_cache_key=cache_key)
             self._observe_inventory_snapshot_request("stale-hit")
             result = CacheResult(cached, "stale-hit")
-            waited_fallback = True
         finally:
             if budget_token is not None:
                 _snapshot_wait_budget.reset(budget_token)
-        if result.cache_state == "stale-hit":
-            warning = self._refresh_delay_warning(result.value, waited=waited_fallback)
-            if warning is not None:
-                stale = result.value
-                result = CacheResult(
-                    stale.model_copy(update={"warnings": [warning, *stale.warnings]}),
-                    result.cache_state,
-                )
         return result
 
     async def _join_snapshot_refresh(self, key: str) -> SnapshotRefreshOutcome | None:
@@ -2643,19 +2636,18 @@ class InventoryService(
                 )
                 if not self._snapshot_has_trusted_topology(snapshot):
                     add_perf_metadata(snapshot_topology="untrusted", snapshot_cache_key=cache_key)
+                    failure = self._record_inventory_read(
+                        snapshot, self._built_source_publication(source_publications).sequence, retained=cached,
+                    )
                     if cached and self._snapshot_has_trusted_topology(cached):
                         self._observe_inventory_snapshot_request("trusted-fallback")
                         logger.warning(
                             "Preserving previously trusted snapshot for %s because the refreshed topology is incomplete.",
                             log_identifier(cache_key),
                         )
-                        # Keep the trusted facts, but answer with a copy that
-                        # says this refresh failed (#1208); the cache keeps
-                        # the last-good snapshot unchanged.
-                        retained = self._retained_snapshot_response(cached, snapshot)
                         if self._cache.get(cache_key) is cached:
-                            self._retained_inventory_notes[cache_key] = retained.warnings[0]
-                        return CacheResult(retained, "trusted-fallback")
+                            self._retained_reads[cache_key] = failure
+                        return CacheResult(cached, "trusted-fallback")
                     self._observe_inventory_snapshot_request(refresh_trigger)
                     self._remember_led_snapshot(
                         cache_key,
@@ -2990,7 +2982,8 @@ class InventoryService(
                 return current, False
             raise SupersededSnapshotRefreshError()
         self._cache[cache_key] = snapshot
-        self._retained_inventory_notes.pop(cache_key, None)
+        self._record_inventory_read(snapshot, source_publication.sequence)
+        self._retained_reads.pop(cache_key, None)
         self._cache_until[cache_key] = utcnow() + timedelta(
             seconds=max(0, int(self.settings.app.snapshot_cache_ttl_seconds))
         )
@@ -3041,6 +3034,7 @@ class InventoryService(
         # builds; the others are cleanup of a change already recorded (#1113).
         if self._snapshot_activity.get(cache_key):
             self._cache.pop(cache_key, None)
+            self._retained_reads.pop(cache_key, None)
             self._cache_until.pop(cache_key, None)
             self._mark_snapshot_invalidated(cache_key, fence=cancel_task)
             return False
@@ -3049,6 +3043,7 @@ class InventoryService(
             if not cancel_task:
                 return False
             self._cache.pop(cache_key, None)
+            self._retained_reads.pop(cache_key, None)
             self._cache_until.pop(cache_key, None)
             task.cancel()
             self._mark_snapshot_invalidated(cache_key, fence=True)
@@ -3064,7 +3059,7 @@ class InventoryService(
             task.add_done_callback(_finish_invalidation)
             return False
         self._cache.pop(cache_key, None)
-        self._retained_inventory_notes.pop(cache_key, None)
+        self._retained_reads.pop(cache_key, None)
         self._cache_until.pop(cache_key, None)
         self._snapshot_locks.pop(cache_key, None)
         self._snapshot_refresh_tasks.pop(cache_key, None)
@@ -3955,8 +3950,8 @@ class InventoryService(
             try:
                 self._schedule_missing_export_inventory(active_snapshot.selected_enclosure_id, view_inputs=True)
             except ExportInventoryUnavailable:
-                # A settings reload can carry the exact snapshot and its source publication
-                # without the optional view-order inputs. Never substitute a different read.
+                # The view-order inputs are optional and bounded, so the exact snapshot can
+                # outlive them. Never substitute a different read.
                 source_bundle = self._source_bundle
                 if (source_bundle is None or self._cache.get(key) is not active_snapshot
                         or self._snapshot_source_publications.get(key) != source_bundle.publication):
@@ -5165,17 +5160,10 @@ class InventoryService(
         exact: bool = False,
     ) -> InventorySnapshot | None:
         """Return a cached snapshot without waiting; ``exact`` never substitutes another view."""
-        preferred_keys: list[str] = []
-        if selected_enclosure_id:
-            preferred_keys.append(selected_enclosure_id)
-        else:
-            preferred_keys.append(self._canonical_default_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY)
-        for key in preferred_keys:
-            snapshot = self._cache.get(key)
-            if snapshot is not None:
-                return snapshot
-        if exact or not self._cache:
-            return None
+        key = selected_enclosure_id or self._canonical_default_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY
+        snapshot = self._cache.get(key)
+        if snapshot is not None or exact or not self._cache:
+            return snapshot
         return max(self._cache.values(), key=lambda snapshot: snapshot.last_updated)
 
     def _schedule_missing_export_inventory(self, enclosure_id: str | None, *, view_inputs: bool = False) -> None:
@@ -5201,11 +5189,7 @@ class InventoryService(
             return recent.inventory if recent is not None else None
         # Download can render this exact layout with its persisted mappings even
         # when discovery failed. Using it for a preview does not publish topology.
-        until = self._cache_until.get(key)
-        note = self._retained_inventory_notes.get(key)
-        if not note and until is not None and utcnow() >= until:
-            note = self._refresh_delay_warning(snapshot)
-        return snapshot, note
+        return snapshot, self._inventory_note(snapshot)
 
     async def cached_export_inventory(self, enclosure_id: str | None, *, view_inputs: bool = False) -> ExportInventory:
         inventory = self._peek_export_inventory(enclosure_id)
@@ -5442,7 +5426,12 @@ class InventoryService(
             build_started = time.perf_counter()
             previous_bundle = self._source_bundle
             generation = self._source_bundle_generation
-            bundle = await self._collect_inventory_source_bundle()
+            try:
+                bundle = await self._collect_inventory_source_bundle()
+            except Exception:
+                if generation == self._source_bundle_generation and not _background_refresh_abandoned():
+                    self._record_interrupted_read("The inventory source read failed.")
+                raise
             if generation != self._source_bundle_generation or _background_refresh_abandoned():
                 # Never label a pre-mutation observation fresh. Reject this
                 # attempt; the next caller recollects under the same single flight.
@@ -5520,6 +5509,7 @@ class InventoryService(
         work: Awaitable[RetainedResultT],
         *,
         unregister: Callable[[asyncio.Task[Any]], None],
+        cache_key: str | None = None,
     ) -> asyncio.Task[RetainedResultT]:
         """Start one background refresh with an overall deadline (#1125).
 
@@ -5551,6 +5541,7 @@ class InventoryService(
                 ticket.abandoned = True
             task.cancel()
             self._background_refresh_abandoned_at = utcnow()
+            self._record_interrupted_read("The inventory refresh did not finish before its deadline.", cache_key)
             logger.warning(
                 "Background inventory %s refresh for system %s did not finish within %g seconds; "
                 "abandoned it so the next refresh can start. Its late result will not be used.",
@@ -5614,7 +5605,7 @@ class InventoryService(
         task = self._start_background_refresh(
             # The label reaches the abandonment warning: the key only through the strict formatter.
             f"snapshot {log_identifier(cache_key)}", work,
-            unregister=_unregister,
+            unregister=_unregister, cache_key=cache_key,
         )
         self._snapshot_refresh_tasks[cache_key] = task
 
@@ -5671,7 +5662,11 @@ class InventoryService(
                 force_source_refresh=False,
                 minimum_source_publication=minimum_source_publication,
             )
-            self._observe_background_snapshot_refresh("completed", str(getattr(result, "cache_state", "unknown")))
+            cache_state = str(getattr(result, "cache_state", "unknown"))
+            if cache_state == "trusted-fallback":
+                self._observe_background_snapshot_refresh("failed", cache_state)
+                return SnapshotRefreshOutcome.FAILED
+            self._observe_background_snapshot_refresh("completed", cache_state)
             return SnapshotRefreshOutcome.COMPLETED
         except SupersededSnapshotRefreshError as exc:
             # Another enclosure published newer topology first, possibly while
@@ -5693,6 +5688,8 @@ class InventoryService(
                 self._observe_background_snapshot_refresh("abandoned", exc.reason)
             return SnapshotRefreshOutcome.FAILED
         except Exception as exc:  # noqa: BLE001 - background refreshes should stay best-effort.
+            if not _background_refresh_abandoned():
+                self._record_interrupted_read("The inventory refresh failed.", cache_key)
             log_failure(logger, "Background snapshot refresh", exc, level=logging.ERROR)
             self._observe_background_snapshot_refresh("failed", "unexpected")
             return SnapshotRefreshOutcome.FAILED
@@ -6119,7 +6116,10 @@ class InventoryService(
         shared_identity = False
         for field_name in SLOT_IDENTITY_FIELDS:
             current = normalize_text(getattr(slot_view, field_name))
-            previous = normalize_text(entry.slot_fields.get(field_name)) or normalize_text(entry.smart_fields.get(field_name))
+            normalize = normalize_text
+            if self.system.truenas.platform == "quantastor" and field_name in ("logical_unit_id", "gptid"):
+                normalize = reported_lun  # A saved placeholder neither confirms nor contradicts identity.
+            previous = normalize(entry.slot_fields.get(field_name)) or normalize(entry.smart_fields.get(field_name))
             if current and previous:
                 # A disagreement on any identity field, sas_address included,
                 # still rejects the entry: contradiction is cheap to trust.
@@ -7236,6 +7236,8 @@ class InventoryService(
             return self._replaced_disk_smart_summary()
         if self.system.truenas.platform == "proxmox":
             return proxmox_inventory.smart_summary(slot_view)
+        if self.system.truenas.platform == "esxi" and slot_view.raw_status.get("storcli_missing"):
+            return SmartSummaryView(available=False, message="SMART unavailable: StorCLI is not installed on ESXi.")
         candidates = list(cache_key[4])
         self._evict_expired_smart_cache_entries()
         cache_until = self._smart_cache_until.get(cache_key, datetime.min.replace(tzinfo=timezone.utc))
@@ -7897,7 +7899,7 @@ class InventoryService(
         hosts: list[str] | None = None,
         device_type: str | None = None,
         slot_view: SlotView | None = None,
-    ) -> tuple[SmartSummaryView | None, str | None]:
+    ) -> tuple[SmartSummaryView | None, SmartSshFailure | None]:
         if not self.system.ssh.enabled:
             ssh_disabled = "SMART detail needs SSH on this system, and SSH is turned off."
             return None, SmartSshFailure(ssh_disabled, kind="ssh_disabled", public_message=ssh_disabled)
@@ -7950,8 +7952,7 @@ class InventoryService(
             paths, error = lookup.resolve(by_command, self._smartctl_ssh_failure)
             return self._smart_ssh_attempts(paths, device_type), error
 
-        last_error: str | None = None
-        map_error: SmartSshFailure | None = None
+        last_error: SmartSshFailure | None = None
         with perf_stage(
             "smart.ssh.fetch",
             candidate_count=len(candidates),
@@ -7988,12 +7989,9 @@ class InventoryService(
                 )
                 result_by_command = {result.command: result for result in planned_results}
                 attempts, error = host_attempts(result_by_command)
-                # Backoff and connection refusals can return without invoking the
-                # planner. A standby without active maps must not hide an owner error.
-                if error and error.kind in {"unsupported_dm", "unverified_dm", "invalid_map_reply"}:
-                    map_error = map_error or error
-                elif error:
-                    last_error = last_error or error
+                # Hosts are tried owner first. A standby lookup failure must
+                # not hide the owner's diagnosis, even on transport failure.
+                last_error = last_error or error
                 skipped_candidate: str | None = None
                 for attempt in attempts:
                     candidate, device_path, json_command, text_command, nvme_parsers = attempt
@@ -8056,7 +8054,7 @@ class InventoryService(
                     )
                     skipped_candidate = candidate
 
-        return None, last_error or map_error
+        return None, last_error
 
     def _smartctl_ssh_failure(self, result: SSHCommandResult, device_path: str) -> SmartSshFailure:
         device = _public_device_path(device_path)
@@ -8591,6 +8589,7 @@ class InventoryService(
         elif self.system.truenas.platform == "esxi":
             with perf_stage("inventory.esxi.build_platform_context"):
                 platform_context = self._build_esxi_platform_context(ssh_data)
+                self._annotate_esxi_smart_availability(slots, sources.get("ssh"))
         elif self.system.truenas.platform == "scale" and selected_meta.get("unmapped_ses_elements"):
             platform_context = {
                 "unmapped_ses_elements": selected_meta["unmapped_ses_elements"],
@@ -10437,11 +10436,12 @@ class InventoryService(
             wwn, eui = disk.get("wwn"), disk.get("eui64")
             lunid = quantastor_lun(disk) or reported_lun(wwn) or reported_lun(disk.get("scsiId"))
             path = normalize_text(disk.get("devicePath"))
-            identifier, label = resolve_persistent_id(reported_lun(wwn), reported_lun(eui), path, disk_id)
-            # Empty fields never supplied an ID. Only replace a discarded
-            # placeholder, not an existing path-based identity, on upgrade.
-            if not label and identifier == path and any(
-                isinstance(value, str) and value.strip() and is_placeholder_lun(value) for value in (wwn, eui)
+            reported = reported_lun(wwn), reported_lun(eui)
+            identifier, _ = resolve_persistent_id(*reported, path, disk_id)
+            # Keep stable by-id names. Only replace a placeholder when the
+            # remaining path is a plain device path or is missing.
+            if (not path or identifier == path) and not any(reported) and any(
+                isinstance(v, str) and v.strip() for v in (wwn, eui)
             ):
                 identifier = lunid or disk_id
             if identifier and is_placeholder_lun(identifier):
@@ -12236,72 +12236,6 @@ class InventoryService(
         else:
             summary.message = "SMART data comes from ESXi and the RAID controller (StorCLI)."
         return summary
-
-    async def _fetch_esxi_host_smart_summary(self, slot_view: SlotView) -> SmartSummaryView | None:
-        if self.system.truenas.platform != "esxi" or not self.system.ssh.enabled:
-            return None
-
-        raw_drive = slot_view.raw_status.get("storcli_physical_drive") if isinstance(slot_view.raw_status, dict) else None
-        if not isinstance(raw_drive, dict):
-            return None
-
-        drive_type = normalize_text(raw_drive.get("esxi_drive_type"))
-        raid_level = normalize_text(raw_drive.get("esxi_raid_level"))
-        if drive_type and drive_type.lower() != "physical":
-            return None
-        if raid_level and raid_level.upper() not in {"NA", "NONE"}:
-            return None
-
-        logical_block_size = slot_view.logical_block_size or self._int_like(raw_drive.get("logical_block_size"))
-        device_commands = [
-            (
-                device_name,
-                shlex.join(["esxcli", "storage", "core", "device", "smart", "get", "-d", device_name]),
-            )
-            for device_name in self._esxi_host_smart_device_candidates(slot_view, raw_drive)
-        ]
-        results = {
-            result.command: result
-            for result in await self._run_ssh_commands(
-                [command for _device_name, command in device_commands]
-            )
-        }
-        for _device_name, command in device_commands:
-            result = results.get(command)
-            if result is None:
-                continue
-            if not result.stdout.strip():
-                continue
-            summary = SmartSummaryView.model_validate(
-                parse_esxcli_smart_get(result.stdout, logical_block_size)
-            )
-            if summary.available:
-                return summary
-        return None
-
-    @staticmethod
-    def _esxi_host_smart_device_candidates(slot_view: SlotView, raw_drive: dict[str, Any]) -> list[str]:
-        candidates: list[str] = []
-        seen: set[str] = set()
-
-        def append(value: str | None) -> None:
-            normalized = normalize_device_name(value)
-            if not normalized:
-                return
-            lowered = normalized.lower()
-            if lowered in seen:
-                return
-            seen.add(lowered)
-            candidates.append(normalized)
-
-        append(normalize_text(raw_drive.get("esxi_device_id")))
-        other_uids = normalize_text(raw_drive.get("esxi_other_uids"))
-        if other_uids:
-            for token in re.split(r"[\s,]+", other_uids):
-                append(token)
-        for device_name in slot_view.smart_device_names or []:
-            append(device_name)
-        return candidates
 
     def _build_quantastor_smart_summary(self, slot_view: SlotView) -> SmartSummaryView:
         raw_disk = slot_view.raw_status.get("disk_raw") if isinstance(slot_view.raw_status, dict) else None
@@ -16900,7 +16834,7 @@ class InventoryService(
             raise self._led_pre_dispatch_error("SSH is off, so bay lights cannot be switched through the UniFi service.")
 
         vendor_slot_number = slot_view.raw_status.get("vendor_slot_number")
-        if not isinstance(vendor_slot_number, int):
+        if type(vendor_slot_number) is not int or vendor_slot_number < 1:
             raise self._led_pre_dispatch_error(
                 slot_view.led_reason
                 or f"Slot {slot_view.slot_label} is missing the UniFi vendor bay number required for LED control."
@@ -16932,7 +16866,8 @@ class InventoryService(
             raise self._led_command_failure("SSH LED action failed.", action_result)
         readback_result = results[1][0]
         states = parse_unifi_gpio_debug(readback_result.stdout) if readback_result.ok else {}
-        observed = states.get(vendor_slot_number)
+        # sata_led_sm.set_fault uses 1-based bays; /sys/kernel/debug/gpio uses 0-based hdd@N.
+        observed = states.get(vendor_slot_number - 1)
         return self._led_readback_result(
             requested_active,
             [
@@ -17744,10 +17679,11 @@ class InventoryService(
         InventoryService._prune_unread_smart_fields(summary)
         return summary
 
-    @staticmethod
-    def _stored_smart_summary(smart_fields: Mapping[str, Any]) -> SmartSummaryView:
+    def _stored_smart_summary(self, smart_fields: Mapping[str, Any]) -> SmartSummaryView:
         """Rebuild a stored SMART half; a stored "not read" name counts for a stable field only."""
         summary = SmartSummaryView.model_validate(smart_fields)
+        if self.system.truenas.platform == "quantastor":
+            summary.logical_unit_id = reported_lun(summary.logical_unit_id)
         summary.unread_fields = [name for name in summary.unread_fields if name in STABLE_SMART_DETAIL_FIELDS]
         InventoryService._prune_unread_smart_fields(summary)
         # An earlier writer saved negative sizes as readings (#1299).
