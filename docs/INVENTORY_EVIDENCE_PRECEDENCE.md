@@ -62,7 +62,8 @@ A live SES empty result is checked before a stored manual mapping. The mapping r
 
 Compare the saved serial only with a reported serial or, for older assignments,
 the disk's LUN ID. A device name, model or GPTID is not a fallback for a
-missing serial. A missing serial is not a contradiction. Two readings naming
+missing serial. A missing serial, or a LUN ID shown in its place, is not a
+contradiction, unless the saved serial is live on a different device. Two readings naming
 the same device describe one disk, even if their serial text differs.
 
 Resolve hardware for the whole shelf before drawing a drawer. An exact API

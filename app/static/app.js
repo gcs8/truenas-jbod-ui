@@ -856,13 +856,13 @@
         state: "unknown",
         slot_size: null,
       };
-      const visualState = slot.mapping_disputed ? "unmapped" : slot.state === "matched" ? "healthy" : slot.state;
+      const visualState = slot.state === "matched" ? "healthy" : slot.state;
       const liveSlot = getLiveBackedStorageViewSlot(selectedView, slot);
       const tile = document.createElement("button");
       tile.type = "button";
       tile.className = liveSlot
         ? `slot-tile state-${liveSlot.raw_status?.mapping_disputed ? "unmapped" : liveSlot.state || "unknown"}`
-        : `slot-tile state-${visualState} storage-view-slot`;
+        : `slot-tile state-${slot.mapping_disputed ? "unmapped" : visualState} storage-view-slot`;
       if (selectedView.kind === "boot_devices") {
         tile.classList.add("storage-view-slot-boot");
       }

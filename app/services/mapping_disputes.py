@@ -24,24 +24,29 @@ def serial_key(value: str | None) -> str:
 
 
 def disk_key(disk: DiskRecord) -> str:
+    # The record shows a LUN ID when the disk reports no serial. That is not a
+    # serial, so it cannot contradict one.
+    lun = canonical_lun(disk.serial)
+    borrowed = lun and (lun == canonical_lun(disk.lunid) or (
+        not disk.raw.get("serial") and lun == canonical_lun(disk.raw.get("serial_lunid"))))
     # A device is only comparable within this poll on the same node.
-    return serial_key(disk.serial) or "device:" + serial_key(disk.device_name or disk.identifier or disk.lunid)
+    return (not borrowed and serial_key(disk.serial)) or "device:" + serial_key(disk.device_name or disk.identifier or disk.lunid)
 
 
 def match_manual_mapping(mapping: ManualMapping | None, records: Mapping[str, RecordT]) -> RecordT | None:
     if not mapping:
         return None
     if mapping.serial:
-        # Older releases stored a LUN ID in the serial field. Never interpret
-        # a device-looking serial (or a substring of it) as a path or model.
+        # Never interpret a device-looking serial (or a substring of it) as a
+        # path or model.
         record = records.get(mapping.serial.lower())
-        if record:
-            lun = record.logical_unit_id if isinstance(record, SlotView) else record.lunid
-            if serial_key(record.serial) == serial_key(mapping.serial) or (
-                canonical_lun(lun) and canonical_lun(lun) == canonical_lun(mapping.serial)
-            ):
-                return record
-        return None
+        if record is None or serial_key(record.serial) == serial_key(mapping.serial):
+            return record
+        # Older releases stored a LUN ID in the serial field. Neighbouring LUNs
+        # share shifted lookup keys, so find the disk with exactly this one.
+        wanted = canonical_lun(mapping.serial)
+        return next((item for item in records.values() if wanted and wanted == canonical_lun(
+            item.logical_unit_id if isinstance(item, SlotView) else item.lunid)), None)
     for value in (mapping.gptid, mapping.device_name):
         for key in normalize_lookup_keys(value):
             if record := records.get(key):
@@ -158,6 +163,10 @@ def decide_shelf(bays: dict[int, DiskResolution], warnings: list[str], *, label_
             continue
         observed = next(iter(bay.claims), None) if len(bay.claims) == 1 else None
         unique = bool(observed and len(locations[observed]) == 1 and observed not in foreign)
+        # The saved serial is live on one device and this bay names another.
+        elsewhere = bool(bay.manual and bay.hardware and bay.manual is not bay.hardware and key not in bay.claims
+                         and not (canonical_lun(bay.manual.lunid)
+                                  and canonical_lun(bay.manual.lunid) == canonical_lun(bay.hardware.lunid)))
         if not unique:
             bay.hardware = None  # Ambiguous serials cannot select a BMC position, either.
         here = bay.claims.get(observed) if observed and not observed.startswith("device:") else None
@@ -173,6 +182,8 @@ def decide_shelf(bays: dict[int, DiskResolution], warnings: list[str], *, label_
         if saved and key:
             if any(k != key and not k.startswith("device:") for k in bay.claims):
                 evidence.append(f"{', '.join(bay.claims.values())} reported here")
+            elif elsewhere:
+                evidence.append("A different disk, without a serial, reported here")
             if key not in bay.claims and other:
                 evidence.append(f"{saved} reported in bay {', '.join(f'{s + label_base:02d}' for s in sorted(other))}")
             if key in foreign:
@@ -186,7 +197,7 @@ def decide_shelf(bays: dict[int, DiskResolution], warnings: list[str], *, label_
             bay.disk = bay.hardware if unique and here and not moved else None
             bay.status.update(mapping_disputed=True, observed_disk={"serial": here}, mapping_override_allowed=bool(
                 bay.disk and mapping.serial and bay.manual and key not in agreed and key not in foreign
-                and key != observed and len(corrections[key]) <= 1))
+                and key != observed and corrections[key] <= {n}))
             reason = f"Saved assignment: {saved}. {'; '.join(evidence)}."
             if mapping.notes:
                 reason += f" The saved note is for {saved}."
@@ -195,6 +206,9 @@ def decide_shelf(bays: dict[int, DiskResolution], warnings: list[str], *, label_
             bay.disk, bay.source = None, "unknown"
             reason = "Conflicting positions for the same disk. Verify the bay numbering."
         else:
+            if mapping and bay.disk and not bay.disk.serial and len(assignments[key]) > 1:
+                # Two bays claim this serial and this disk reports none.
+                bay.mapping = mapping.model_copy(update={"serial": None})
             continue
         if not bay.disk and evidence and unique and here and not moved and not bay.hardware:
             # A serial-only enclosure reading establishes identity, not a SMART path.

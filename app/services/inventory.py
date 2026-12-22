@@ -15334,11 +15334,7 @@ class InventoryService(
                     device_name = parsed_multipath.device_name
                     multipath_source = "gmultipath list"
                     grouped_multipath = (geom_key, parsed_multipath, False)
-            # Older mappings may name a LUN, but a LUN is not a reported serial.
-            serial = normalize_text(disk.get("serial"))
-            lunid = normalize_text(disk.get("lunid") or disk.get("serial_lunid"))
-            if lunid and canonical_lun(lunid) and canonical_lun(serial) == canonical_lun(lunid):
-                serial = None
+            serial = normalize_text(disk.get("serial") or disk.get("serial_lunid") or disk.get("lunid"))
             model = normalize_text(disk.get("model"))
             size_bytes = disk.get("size") if isinstance(disk.get("size"), int) else None
             logical_block_size = self._extract_logical_block_size(disk, size_bytes)
@@ -15381,9 +15377,7 @@ class InventoryService(
                 for peer in ssh_data.camcontrol_peer_devices.get(candidate.lower(), []):
                     lookup_keys.update(normalize_lookup_keys(peer))
 
-            lookup_keys.update(build_lunid_aliases(lunid, self.system.truenas.platform))
-            if lunid:
-                lookup_keys.add(lunid.lower())
+            lookup_keys.update(build_lunid_aliases(disk.get("lunid"), self.system.truenas.platform))
 
             linux_blockdevice = self._lookup_index_by_keys(linux_block_index, lookup_keys)
             if linux_blockdevice is not None:
@@ -15471,7 +15465,7 @@ class InventoryService(
                 identifier=identifier,
                 health=health,
                 pool_name=pool_name,
-                lunid=lunid,
+                lunid=normalize_text(disk.get("lunid")),
                 bus=bus,
                 temperature_c=temperature_c,
                 last_smart_test_type=normalize_text(latest_test.get("description")) if latest_test else None,
@@ -16064,7 +16058,7 @@ class InventoryService(
             non_identify_state = SlotState.unknown
         state = SlotState.identify if identify_active else non_identify_state
 
-        identity_mapping = None if stale_manual_mapping or empty or (disk and not disk.serial) else mapping
+        identity_mapping = None if stale_manual_mapping or empty else mapping
         serial = disk.serial if disk else normalize_text(raw_slot_status.get("serial_hint"))
         if not serial and identity_mapping:
             serial = identity_mapping.serial
