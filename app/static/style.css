@@ -1216,6 +1216,10 @@ textarea {
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12);
 }
 
+.heatmap-legend.heatmap-legend-reversed .heatmap-legend-bar {
+  background: linear-gradient(270deg, #2f6ebb, #2cab67 30%, #d7b62b 68%, #d24a4a);
+}
+
 /* #1103: bands replace the min-max gradient. */
 .heatmap-legend.heatmap-legend-banded {
   max-width: 300px;
@@ -3598,6 +3602,13 @@ button.fabric-trace-crumb:hover {
 
 .slot-scroll-hint {
   display: none;
+  margin: 0 0 10px;
+  color: var(--muted);
+  font-size: 0.86rem;
+}
+
+.slot-scroll-hint.is-visible {
+  display: block;
 }
 
 .enclosure-face {
@@ -3621,6 +3632,8 @@ button.fabric-trace-crumb:hover {
   --slot-bay-aspect: 0.8 / 1;
   --chassis-min-height: auto;
   --slot-grid-justify: flex-start;
+  scrollbar-color: rgba(188, 199, 212, 0.55) rgba(12, 17, 22, 0.6);
+  scrollbar-width: thin;
   position: relative;
   flex: 0 0 auto;
   display: flex;
@@ -3655,7 +3668,7 @@ button.fabric-trace-crumb:hover {
 }
 
 .chassis-shell[data-face-style="top-loader"] {
-  --slot-track-min-width: 76px;
+  --slot-track-min-width: 58px;
 }
 
 .chassis-shell[data-face-style="front-drive"] .service-zone,
@@ -3839,7 +3852,7 @@ button.fabric-trace-crumb:hover {
   --slot-grid-justify: flex-start;
   --slot-grid-gap: 8px;
   --slot-bay-width: 172px;
-  --slot-bay-height-fixed: 116px;
+  --slot-bay-height-fixed: 128px;
   --service-zone-min-height: 72px;
   --service-zone-margin-bottom: 10px;
   padding: 14px 12px 12px;
@@ -4201,6 +4214,7 @@ button.fabric-trace-crumb:hover {
   height: auto;
   min-height: var(--slot-bay-height-fixed);
   aspect-ratio: auto;
+  gap: 3px;
   padding: 5px 4px 15px;
   border-radius: 2px;
   border-color: rgba(198, 208, 219, 0.24);
@@ -7068,13 +7082,6 @@ button.fabric-trace-crumb:hover {
 
   .summary-strip {
     grid-template-columns: 1fr 1fr;
-  }
-
-  .slot-scroll-hint {
-    display: block;
-    margin: 0 0 10px;
-    color: var(--muted);
-    font-size: 0.86rem;
   }
 
   /* #1114, #1115: faces scroll inside the shell; bays never overlap. */

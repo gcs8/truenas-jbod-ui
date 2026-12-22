@@ -60,7 +60,7 @@ from history_service.segment_reader import (
     metric_sample_identity,
 )
 from history_service.sqlite_temp import effective_sqlite_temporary_directory
-from history_service import store_retention, store_retention_pass
+from history_service import store_backup, store_retention, store_retention_pass
 from history_service.restore_timestamps import require_orderable_restored_timestamps
 from history_service import restore_damaged_history, store_schema
 from history_service.startup import HistorySchemaVersionError, HistoryStartupError, recovery_command
@@ -2659,6 +2659,8 @@ class HistoryStore:
         weekly_retention_count: int = 0,
         monthly_retention_count: int = 0,
     ) -> Path | None:
+        if not self._initialize_enabled and not store_backup.has_history(self):
+            return None
         final_path, _ = self._write_backup(
             backup_dir,
             snapshot_label=snapshot_label,
@@ -2707,18 +2709,9 @@ class HistoryStore:
             # hot file meanwhile, so the source identity is recorded first and
             # re-checked under the publication lock; a copy of a replaced file is
             # discarded instead of published as a current backup.
-            source_identity = self._database_file_identity()
-            with closing(self._connect()) as source_connection, closing(
-                sqlite3.connect(f"/proc/self/fd/{temp_fd}")
-            ) as backup_connection:
-                backup_connection.execute("PRAGMA journal_mode=MEMORY")
-                source_connection.backup(backup_connection)
-                backup_connection.commit()
-                oversized_timestamps = (
-                    count_oversized_restored_timestamps(backup_connection)
-                    if count_oversized_timestamps
-                    else None
-                )
+            source_identity, oversized_timestamps = store_backup.copy_history(
+                self, f"/proc/self/fd/{temp_fd}", count_oversized=count_oversized_timestamps
+            )
             with history_write_lock(self.file_path, blocking=True):
                 with self._lock:
                     if source_identity is None or self._database_file_identity() != source_identity:

@@ -4,10 +4,12 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import stat
 import tempfile
 import threading
 import unittest
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -815,6 +817,8 @@ class ScheduledBackupDeploymentContractTests(unittest.TestCase):
 
         history_store.assert_called_once_with(
             "/tmp/hot.db",
+            recover_unreadable_database=False,
+            initialize=False,
             segment_catalog_path="/tmp/segments/catalog.json",
         )
         self.assertEqual(runner_factory.call_args.kwargs["app_gid"], 10001)
@@ -839,6 +843,275 @@ class ScheduledBackupDeploymentContractTests(unittest.TestCase):
         self.assertNotIn("docker", source.lower())
         self.assertNotIn("admin_service", source)
         self.assertRegex(source, re.compile(r"def main\("))
+
+
+class BackupJobsReadOnlyHistoryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        from history_service.config import get_history_settings
+        from history_service.system_backup import DEFAULT_BACKUP_GROUP_KEYS
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.db = root / "history" / "history.db"
+        self.db.parent.mkdir(mode=0o770)
+        self.config = root / "config.yaml"
+        self.config.write_text(
+            "systems:\n  - id: primary\n    label: Primary\n    truenas:\n      host: 127.0.0.1\n"
+            "backups:\n  full:\n    enabled: true\n", encoding="utf-8",
+        )
+        status = root / "status"
+        status.mkdir()
+        status.chmod(0o2750)
+        self.oneshot = status / "scheduled.json"
+        self.archive = status / "archive.json"
+        self.dest = root / "dest"
+        phrase = root / "passphrase"
+        phrase.write_text("synthetic-passphrase", encoding="utf-8")
+        phrase.chmod(0o600)
+        self.enterContext(patch.dict(os.environ, {
+            "APP_CONFIG_PATH": str(self.config), "APP_GID": str(os.getegid()),
+            "HISTORY_SQLITE_PATH": str(self.db), "HISTORY_BACKUP_DIR": str(root / "backups"),
+            "SCHEDULED_BACKUP_ENABLED": "true", "SCHEDULED_BACKUP_DIR": str(self.dest),
+            "SCHEDULED_BACKUP_STATUS_FILE": str(self.oneshot), "SCHEDULED_BACKUP_RETENTION_COUNT": "3",
+            "SCHEDULED_BACKUP_INCLUDED_GROUPS_JSON": json.dumps(DEFAULT_BACKUP_GROUP_KEYS),
+            "SCHEDULED_BACKUP_PASSPHRASE_FILE": str(phrase),
+            "BACKUP_ARCHIVE_DIR": str(root / "local"), "BACKUP_ARCHIVE_STATE_DIR": str(root / "state"),
+            "BACKUP_JOURNAL_PATH": str(root / "journal.jsonl"), "BACKUP_ARCHIVE_STATUS_FILE": str(self.archive),
+            "BACKUP_ARCHIVE_PASSPHRASE_FILE": str(phrase),
+        }))
+        get_history_settings.cache_clear()
+        self.addCleanup(get_history_settings.cache_clear)
+
+    def _both_jobs(self, *, success: bool, advice: bool = True) -> dict:
+        from history_service import scheduled_backup_main
+        from history_service.backup_archive.policy import load_backup_policy
+        from history_service.backup_scheduler.main import build_scheduler
+        from history_service.backup_scheduler.service import read_archive_status
+        from history_service.startup import HistoryStartupError
+
+        before = sorted(self.db.parent.iterdir())
+        self.oneshot.unlink(missing_ok=True)
+        self.archive.unlink(missing_ok=True)
+        with patch.object(scheduled_backup_main, "configure_service_logging"), self.assertLogs(scheduled_backup_main.logger) as logs:
+            self.assertEqual(scheduled_backup_main.main(), 0 if success else 1)
+        self.assertEqual(sorted(self.db.parent.iterdir()), before)
+        status = read_scheduled_backup_status(self.oneshot)
+        assert status is not None
+        self.assertEqual(status["success_count"], int(success))
+        self.assertEqual(status["failure_count"], int(not success))
+        with closing(build_scheduler(load_backup_policy(self.config, os.environ))) as scheduler:
+            if success:
+                scheduler.run_now("full")
+            else:
+                with self.assertRaises((ValueError, sqlite3.DatabaseError, HistoryStartupError)):
+                    scheduler.run_now("full")
+        self.assertEqual(sorted(self.db.parent.iterdir()), before)
+        result = read_archive_status(self.archive)
+        assert result is not None
+        self.assertIs(result["classes"]["full"]["ok"], success)
+        if not success:
+            # Both places a person looks say what to do, where a repair is needed.
+            for text in (logs.output[-1], result["classes"]["full"]["detail"]):
+                self.assertEqual("Restore a backup in Admin" in text, advice)
+        return status
+
+    def test_damaged_database_fails_and_stays_untouched_in_both_jobs(self) -> None:
+        from history_service.store import HistoryStore
+
+        HistoryStore(str(self.db))
+        with closing(sqlite3.connect(self.db)) as history:
+            root = history.execute("SELECT rootpage FROM sqlite_master WHERE name = 'slot_events'").fetchone()[0]
+        healthy = self.db.read_bytes()
+        page = healthy[:100] + b"\xff" * 100 + healthy[200:]
+        table = (root - 1) * 4096
+        found_after_the_copy = healthy[:table] + b"\xff" * 100 + healthy[table + 100:]
+        for payload in (page, found_after_the_copy, b"damaged header!" * 50, b""):
+            with self.subTest(damage="data page" if payload is found_after_the_copy else payload[:16]):
+                self.db.write_bytes(payload)
+                self._both_jobs(success=False)
+                self.assertEqual(self.db.read_bytes(), payload)
+
+    def test_locked_database_is_a_recorded_failure_not_an_endless_wait(self) -> None:
+        from history_service.store import HistoryStore
+
+        HistoryStore(str(self.db))
+        connect = sqlite3.connect
+        with closing(connect(self.db)) as writer:
+            writer.execute("PRAGMA journal_mode=DELETE")
+            writer.execute("BEGIN EXCLUSIVE")
+            with patch("sqlite3.connect", lambda *args, **options: connect(*args, **{**options, "timeout": 0})):
+                self._both_jobs(success=False, advice=False)
+        self._both_jobs(success=True)
+
+    def test_history_closing_as_the_copy_starts_leaves_no_log_behind(self) -> None:
+        """An empty log owned by the backup user can keep History from opening its database."""
+        from history_service.store import HistoryStore
+
+        HistoryStore(str(self.db))
+        jobs = HistoryStore(str(self.db), recover_unreadable_database=False, initialize=False)
+        history = sqlite3.connect(self.db)
+        history.execute("INSERT INTO history_maintenance_state VALUES ('synthetic', '', 'ready')")
+        history.commit()
+
+        def history_closes_first(connection: sqlite3.Connection) -> closing:
+            history.close()
+            return closing(connection)
+
+        with patch("history_service.store_backup.closing", history_closes_first):
+            self.assertIsNotNone(jobs.create_backup(self.dest))
+        self.assertEqual(list(self.db.parent.iterdir()), [self.db])
+
+    def test_install_without_history_backs_up_other_groups_without_creating_db(self) -> None:
+        from history_service.config import get_history_settings
+
+        absent = self._both_jobs(success=True)["last_absent_groups"]
+        self.assertIn("history_db", absent)
+        self.assertNotIn("config_file", absent)
+        self.assertFalse(self.db.exists())
+        # Only used History is ever segmented, so an empty folder is then a loss.
+        with patch.dict(os.environ, HISTORY_SEGMENT_CATALOG_PATH=str(self.db.parent / "segments" / "catalog.json")):
+            get_history_settings.cache_clear()
+            self._both_jobs(success=False)
+
+    def test_healthy_history_backup_preserves_wal_rows(self) -> None:
+        from history_service.config import get_history_settings
+        from history_service.store import HistoryStore
+        from history_service.system_backup import SystemBackupService
+
+        store = HistoryStore(str(self.db))
+        with closing(sqlite3.connect(self.db)) as writer:
+            writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            writer.execute(
+                "INSERT INTO slot_events (observed_at, system_id, enclosure_key, slot, slot_label, event_type, details_json) "
+                "VALUES ('2026-09-01T00:00:00+00:00', 'primary', 'enc1', 1, '1', 'state_change', '{}')"
+            )
+            writer.commit()
+            query = "SELECT count(*) FROM slot_events"
+            with closing(sqlite3.connect(self.db.as_uri() + "?immutable=1", uri=True)) as main:
+                self.assertEqual(main.execute(query).fetchone(), (0,))
+            status = self._both_jobs(success=True)
+            log = {path: path.read_bytes() for path in self.db.parent.iterdir() if path != self.db}
+        service = SystemBackupService(get_history_settings(), store)
+        archive = self.dest / status["last_artifact_name"]
+        _, files, _, meta = service._read_archive_file(archive, passphrase="synthetic-passphrase")
+        self.addCleanup(service._cleanup_extracted_archive, meta["_cleanup_root"])
+        copied = files["history_db"]
+        assert isinstance(copied, Path)
+        with closing(sqlite3.connect(copied.as_uri() + "?immutable=1", uri=True)) as copy:
+            self.assertEqual(copy.execute(query).fetchone(), (1,))
+        # A stopped History must not inherit sidecars owned by the backup user.
+        self.assertEqual(list(self.db.parent.iterdir()), [self.db])
+        self._both_jobs(success=True)
+        # A failed copy keeps the log beside the damaged database; so does a lost database.
+        wal = Path(f"{self.db}-wal")
+        for path, content in log.items():
+            path.write_bytes(content)
+        damaged = b"\xff" * 100 + self.db.read_bytes()[100:]
+        self.db.write_bytes(damaged)
+        self._both_jobs(success=False)
+        self.assertEqual((self.db.read_bytes(), wal.read_bytes()), (damaged, log[wal]))
+        self.db.unlink()
+        self._both_jobs(success=False)
+        self.assertEqual(wal.read_bytes(), log[wal])
+
+    def test_every_state_of_history_keeps_the_last_good_full_and_can_be_restored_over(self) -> None:
+        """The backup jobs, the clean-up rule (#2053) and a restore (#2010) together."""
+        from app.services.backup_health import backup_archive_problems
+        from history_service.backup_archive.policy import load_backup_policy
+        from history_service.backup_scheduler.main import build_scheduler
+        from history_service.config import get_history_settings
+        from history_service.store import HistoryStore
+        from history_service.system_backup import SystemBackupService
+
+        self.config.write_text(self.config.read_text() + "    local_keep: 1\n", encoding="utf-8")
+        HistoryStore(str(self.db))
+        with closing(sqlite3.connect(self.db)) as history, history:
+            history.execute("INSERT INTO history_maintenance_state VALUES ('synthetic', '', 'ready')")
+        healthy = self.db.read_bytes()
+        damaged = healthy[:100] + b"\xff" * 100 + healthy[200:]
+        aside = f"{self.db}.damaged-before-restore-20260901T000000.000000Z"
+
+        def copies() -> tuple[dict[str, bool], list[str]]:
+            with closing(build_scheduler(load_backup_policy(self.config, os.environ))) as scheduler:
+                records = scheduler.catalog.list(backup_class="full", location="local")
+                return {r.name: "history_db" in (r.contents or ()) for r in records}, scheduler.library()["notices"]
+
+        def restore(source: Path) -> None:
+            SystemBackupService(get_history_settings(), HistoryStore(
+                str(self.db), recover_unreadable_database=False, initialize=False,
+            )).import_bundle_from_file(source, passphrase="synthetic-passphrase")
+
+        def marked() -> bool:
+            with closing(sqlite3.connect(self.db)) as history:
+                query = "SELECT count(*) FROM history_maintenance_state WHERE name = 'synthetic'"
+                return history.execute(query).fetchone() == (1,)
+
+        activate = SystemBackupService._activate_import_bundle
+
+        def fail_late(*args, **options):
+            activate(*args, **options)
+            raise RuntimeError("synthetic late failure")
+
+        # What is in the History folder, whether the jobs succeed, and whether that FULL contains History.
+        for label, content, extra, success, contains in (
+            ("healthy", healthy, None, True, True),
+            ("folder empty", None, None, True, False),
+            ("no bytes", b"", None, False, False),
+            ("damaged", damaged, None, False, False),
+            ("only the copy an earlier restore set aside", None, aside, False, False),
+            ("restore interrupted", healthy, f"{aside}.pending", False, False),
+            ("set aside by History", damaged, None, True, False),
+        ):
+            with self.subTest(label):
+                for path in self.db.parent.glob("history.db*"):
+                    path.unlink()
+                self.db.write_bytes(healthy)
+                self._both_jobs(success=True)
+                [good], _ = copies()
+                source = self.db.parents[1] / "restore.tar.zst.enc"
+                shutil.copy(self.db.parents[1] / "local" / good, source)
+                self.db.unlink()
+                if content is not None:
+                    self.db.write_bytes(content)
+                if extra is not None:
+                    Path(extra).write_bytes(damaged)
+                if label == "set aside by History":
+                    HistoryStore(str(self.db))
+
+                def check_jobs() -> None:
+                    self._both_jobs(success=success, advice=label != "restore interrupted")
+                    kept, notices = copies()
+                    self.assertEqual(good in kept, not contains, "only a FULL with History replaces one with it")
+                    self.assertEqual(list(kept.values()), [True] if contains or not success else [True, False])
+                    self.assertEqual(bool(backup_archive_problems(self.archive)), not success)
+                    self.assertEqual(any("does not contain History" in n for n in notices), success and not contains)
+
+                check_jobs()
+                with patch.object(SystemBackupService, "_activate_import_bundle", fail_late):
+                    with self.assertRaisesRegex(RuntimeError, "synthetic late failure"):
+                        restore(source)
+                # The undone restore leaves the jobs exactly where they were.
+                check_jobs()
+                restore(source)
+                self.assertTrue(marked())
+                self._both_jobs(success=True)
+                # History that was set aside counts again once someone acknowledges it.
+                self.assertEqual(list(copies()[0].values()), [True, False] if success and content is damaged else [True])
+
+    def test_lost_segmented_history_does_not_rotate_a_full(self) -> None:
+        from history_service.config import get_history_settings
+        from history_service.store import HistoryStore
+
+        HistoryStore(str(self.db))
+        with patch.dict(os.environ, SCHEDULED_BACKUP_RETENTION_COUNT="1"):
+            good = self.dest / self._both_jobs(success=True)["last_artifact_name"]
+            self.db.unlink()
+            folder = self.db.parent / "segments"
+            folder.mkdir()
+            (folder / "seg-2025.sqlite3").touch()
+            with patch.dict(os.environ, HISTORY_SEGMENT_CATALOG_PATH=str(folder / "catalog.json")):
+                get_history_settings.cache_clear()
+                self._both_jobs(success=False)
+            self.assertTrue(good.is_file())
 
 
 if __name__ == "__main__":
