@@ -94,6 +94,29 @@ bay-to-disk mapping is manual until validated on real hardware.
 Set `slot_number_base` to `0` or `1`. If omitted, it inherits the global layout
 setting (`LAYOUT_SLOT_NUMBER_BASE`).
 
+Every platform prints these numbers, on the bays and in every message about
+them. Only the printed number follows this setting. Saved assignments, notes,
+locate lights and History belong to the bay's own position and never move.
+These built-in layouts count from 1, like the chassis: the three Dell MD1280
+layouts, UNVR, UNVR Pro, UNVR-G2, UNVR-G2-Pro, ENVR and ENVR-Core.
+
+To print other numbers, for example because you relabelled the shelf by hand,
+copy the layout in Admin:
+
+1. Load the layout, then type a new ID and name.
+2. Change **First bay number**, for example to `0`. For the 84-bay MD1280
+   layout, also empty **Row groups**; it can't be saved otherwise.
+3. Save, and choose the copy as the layout of the system or shelf.
+
+A saved chassis view shows the bays of the live shelf, so it prints that shelf's
+numbers, whatever layout the view uses. Its own layout decides only when no live
+bay is known, and when the layout's bays are assigned by hand only.
+
+An assignment backup stores the bay's position counted from 0, not the printed
+number. A backup made before a numbering change restores to the same bay after
+it, and the other way round. The question before a restore shows the numbers
+that the page prints now.
+
 In Admin, the layout editor, the previews, **Bay names** and **M.2 sizes** use
 the numbers printed on the chassis. `slot_layout`, `slot_labels` and
 `slot_sizes` in the files still count from 0.

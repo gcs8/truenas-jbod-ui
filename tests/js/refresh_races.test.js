@@ -788,7 +788,7 @@ test("virtual detail and aria location copy says disk while physical copy says s
 });
 
 test("mapping import preview lists every exact scope and slot classification", () => {
-  const { fn: mappingImportPreviewMessage } = loadFunction(APP_SOURCE, "mappingImportPreviewMessage", {});
+  const { fn: mappingImportPreviewMessage } = loadFunction(APP_SOURCE, "mappingImportPreviewMessage", { formatSlotLabel: (slot) => String(slot).padStart(2, "0") });
   const message = mappingImportPreviewMessage({
     additions: [{ enclosure_id: "enc-a", slot: 1, incoming: { serial: "ADD" } }],
     updates: [{
@@ -810,7 +810,7 @@ test("mapping import preview lists every exact scope and slot classification", (
 });
 
 test("mapping import preview warns about bays that now hold a different disk (#1141)", () => {
-  const { fn: mappingImportPreviewMessage } = loadFunction(APP_SOURCE, "mappingImportPreviewMessage", {});
+  const { fn: mappingImportPreviewMessage } = loadFunction(APP_SOURCE, "mappingImportPreviewMessage", { formatSlotLabel: (slot) => String(slot).padStart(2, "0") });
   const message = mappingImportPreviewMessage({
     additions: [{ enclosure_id: "enc-a", slot: 1, incoming: { serial: "SANITIZED-A" } }],
     updates: [],
@@ -827,6 +827,18 @@ test("mapping import preview warns about bays that now hold a different disk (#1
     /This bay now holds a different disk \(2\): enc-a slot 1 \[backup Serial SANITIZED-A, bay now Serial SANITIZED-B\], enc-a slot 2 \[backup Persistent ID SANITIZED-ID, bay now empty\]/,
   );
   assert.match(message, /Confirming restores the backup's assignments to these bays anyway\./);
+});
+
+test("the restore question names bays by their printed number (#2061)", () => {
+  const ask = (slots) => {
+    const { mappingImportPreviewMessage } = loadFunctions(APP_SOURCE, ["mappingImportPreviewMessage", "formatSlotLabel"], {
+      state: { snapshot: { slots } }, getSlotById: (number) => slots.find((slot) => slot.slot === number) || null,
+    });
+    return mappingImportPreviewMessage({ additions: [0, 7].map((slot) => ({ enclosure_id: "enc-a", slot, incoming: { serial: "SANITIZED-A" } })) });
+  };
+  // Bay 7 of the file isn't on this shelf. It counts like the bays that are.
+  assert.match(ask([{ slot: 0, slot_label: "01" }]), /Add \(2\): enc-a slot 1 \[.*enc-a slot 8 \[/);
+  assert.match(ask([{ slot: 0, slot_label: "00" }]), /Add \(2\): enc-a slot 0 \[.*enc-a slot 7 \[/);
 });
 
 test("mapping import previews and confirms the exact diff before rendering imported state", async () => {

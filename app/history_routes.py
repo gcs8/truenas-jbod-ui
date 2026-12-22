@@ -49,6 +49,25 @@ from history_service.operation_bounds import (
 )
 
 
+def _number_history_homes(payload: dict[str, Any], registry: Any) -> dict[str, Any]:
+    """Name the bays a followed disk was in by the numbers they print now (#2061).
+
+    History keeps the number a bay printed when the row was written, and that
+    row stays as it is. A shelf whose layout isn't known keeps the stored one.
+    """
+    disk_history = payload.get("disk_history")
+    if not isinstance(disk_history, dict):
+        return payload
+    homes = disk_history.get("homes")
+    for home in [*(homes if isinstance(homes, list) else []), disk_history.get("current_home")]:
+        if not isinstance(home, dict) or not home.get("enclosure_id") or not isinstance(home.get("slot"), int):
+            continue
+        printed = registry.printed_bay(str(home.get("system_id")), home["slot"], home["enclosure_id"])
+        if printed is not None:
+            home["slot_label"] = printed
+    return payload
+
+
 def _history_service_refusal_detail(slot_count: int) -> str:
     """Page text for a read the history service refused under its own policy."""
     return (
@@ -90,7 +109,7 @@ def add_storage_view_slot_history_route(router: APIRouter, routes: ModuleType) -
             history_enclosure_id,
             window_hours=window_hours,
         )
-        return JSONResponse(payload)
+        return JSONResponse(_number_history_homes(payload, registry))
 
 
 def add_history_routes(router: APIRouter, routes: ModuleType) -> None:
@@ -205,7 +224,7 @@ def add_history_routes(router: APIRouter, routes: ModuleType) -> None:
             enclosure_id,
             window_hours=window_hours,
         )
-        return JSONResponse({**payload, "layout_bounds": layout_bounds})
+        return JSONResponse({**_number_history_homes(payload, registry), "layout_bounds": layout_bounds})
 
     @router.get("/api/history/scope")
     async def get_history_scope(
@@ -253,7 +272,7 @@ def add_history_routes(router: APIRouter, routes: ModuleType) -> None:
         layout_slots, layout_bounds = await routes.resolve_read_layout_slots(service, enclosure_id)
         for slot in normalized_slots:
             if layout_slots is not None:
-                routes.check_slot_bounds(slot, layout_slots)
+                routes.check_slot_bounds(slot, layout_slots, service, enclosure_id)
         routes.add_perf_metadata(
             system_id=service.system.id,
             platform=service.system.truenas.platform,

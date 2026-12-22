@@ -330,14 +330,14 @@ class InventoryHelpersTests(unittest.TestCase):
                     warnings,
                     MagicMock(),
                     None,
-                    3,
+                    "03",
                     target_by_platform[platform],
                 )
                 self.assertEqual(warnings, [expected])
 
         warnings = []
-        inventory_module._warn_unmatched_mapping(warnings, None, None, 3, "disk")
-        inventory_module._warn_unmatched_mapping(warnings, MagicMock(), MagicMock(), 3, "disk")
+        inventory_module._warn_unmatched_mapping(warnings, None, None, "03", "disk")
+        inventory_module._warn_unmatched_mapping(warnings, MagicMock(), MagicMock(), "03", "disk")
         self.assertEqual(warnings, [])
 
     def test_index_disk_records_matches_core_and_scale_lookup_shapes(self) -> None:

@@ -2334,6 +2334,7 @@ class MappingImportRouteTests(unittest.TestCase):
         service.system.id = "system-a"
         service.system.truenas.platform = "core"
         service.set_slot_led = AsyncMock(side_effect=TrueNASAPIError("Synthetic refusal."))
+        service.printed_bay.return_value = "03"
         registry = Mock()
         registry.get_service.return_value = service
 
@@ -2356,7 +2357,7 @@ class MappingImportRouteTests(unittest.TestCase):
 
         self.assertEqual(raised.exception.status_code, 400)
         self.assertIn("system-a", " ".join(logged.output))
-        self.assertIn("bay 2", " ".join(logged.output))
+        self.assertIn("bay 03", " ".join(logged.output))
         self.assertIn("Synthetic refusal.", " ".join(logged.output))
         service.schedule_led_snapshot_refresh.assert_not_called()
 

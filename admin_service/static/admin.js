@@ -3236,14 +3236,23 @@
       return templateLabels[slotValue] || templateLabels[String(slotValue)];
     }
     if (storageView?.kind === "ses_enclosure" && selectedProfile) {
-      return String(Number(slotValue) + firstBayOf(selectedProfile)).padStart(2, "0");
+      return String(Number(slotValue) + storageViewFirstBay(storageView)).padStart(2, "0");
     }
     return `Slot ${Number(slotValue) + 1}`;
   }
 
+  // A saved chassis view draws the live shelf's bays, so it prints that shelf's
+  // numbers (InventoryService._build_ses_storage_view_runtime). A layout that is
+  // assigned by hand only, or a view with no known shelf, uses its own number.
   function storageViewFirstBay(storageView) {
     const profile = storageView?.kind === "ses_enclosure" ? storageViewProfile(storageView) : null;
-    return profile ? firstBayOf(profile) : 1;
+    if (!profile) {
+      return 1;
+    }
+    const live = new Set(profile.manual_mapping_only ? [] : currentLiveEnclosures()
+      .filter((enclosure) => !String(enclosure?.id || "").startsWith("virtual-system:"))
+      .map((enclosure) => firstBayOf(getProfileById(enclosure?.profile_id))));
+    return live.size === 1 ? [...live][0] : firstBayOf(profile);
   }
 
   function storageViewSlotSize(storageView, slotValue) {

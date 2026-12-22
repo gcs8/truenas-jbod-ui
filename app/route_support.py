@@ -882,9 +882,14 @@ def build_index_context(
     }
 
 
-def check_slot_bounds(slot: int, layout_slots: Collection[int]) -> None:
-    if slot < 0 or slot not in layout_slots:
-        raise HTTPException(status_code=404, detail=f"Slot {slot} is not part of this enclosure.")
+def check_slot_bounds(
+    slot: int, layout_slots: Collection[int], service: Any, selected_enclosure_id: str | None,
+) -> None:
+    if slot >= 0 and slot in layout_slots:
+        return
+    # A bay the layout doesn't have is named by the number it would print (#2061).
+    number = slot if slot < 0 else int(service.printed_bay(slot, selected_enclosure_id, guess=True))
+    raise HTTPException(status_code=404, detail=f"Slot {number} is not part of this enclosure.")
 
 
 def snapshot_layout_slots(snapshot: Any) -> frozenset[int]:
@@ -993,7 +998,8 @@ async def ensure_slot_bounds(
 ) -> None:
     if slot < 0:
         raise HTTPException(status_code=404, detail=f"Slot {slot} is not part of this enclosure.")
-    check_slot_bounds(slot, await resolve_layout_slots(service, selected_enclosure_id))
+    layout_slots = await resolve_layout_slots(service, selected_enclosure_id)
+    check_slot_bounds(slot, layout_slots, service, selected_enclosure_id)
 
 
 async def resolve_read_layout_slots(
@@ -1020,7 +1026,7 @@ async def ensure_read_slot_bounds(
         raise HTTPException(status_code=404, detail=f"Slot {slot} is not part of this enclosure.")
     layout_slots, layout_bounds = await resolve_read_layout_slots(service, selected_enclosure_id)
     if layout_slots is not None:
-        check_slot_bounds(slot, layout_slots)
+        check_slot_bounds(slot, layout_slots, service, selected_enclosure_id)
     return layout_bounds
 
 

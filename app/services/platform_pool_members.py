@@ -9,6 +9,9 @@ from app.services.parsers import ZpoolMember, normalize_lookup_keys, normalize_t
 from app.services.placement_index import AliasClaims
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
+    from app.models.domain import SlotView
     from app.services.inventory import DiskRecord
 
 
@@ -132,3 +135,17 @@ def build_esxi_topology_members(disk_records: list[DiskRecord]) -> dict[str, Zpo
         for key in disk_keys:
             members.add(key, id(disk), member)
     return members.unique()
+
+
+def storcli_printed_bays(slots: Iterable[SlotView]) -> dict[str, str]:
+    """The number printed on the bay of each StorCLI drive, by its "enclosure:slot".
+
+    Only where the controller's own slot is that bay's index. Elsewhere, as on
+    the FatTwin rear bays, the two count differently and the drive keeps the
+    controller's number.
+    """
+    return {
+        key: view.slot_label
+        for view in slots
+        if (key := normalize_text(view.raw_status.get("storcli_slot"))) and key.rpartition(":")[2] == str(view.slot)
+    }
