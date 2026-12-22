@@ -234,7 +234,7 @@
     const username = elements.authUsername?.value || "";
     const password = elements.authPassword?.value || "";
     if (!username || !password) {
-      state.error = state.loadError || "Enter both the write username and password.";
+      state.error = "Enter both the write username and password.";
       render();
       return;
     }
@@ -250,7 +250,7 @@
         return;
       }
       state.writePolicy = { enabled: true, mode: "basic", reason: "" };
-      state.error = state.loadError || null;
+      state.error = null;
     } catch (error) {
       if (requestToken !== state.writeAuthRequestToken) {
         return;
@@ -258,7 +258,7 @@
       clearFabricAuthorization();
       const reason = error?.message || "Write sign-in failed.";
       state.writePolicy = { enabled: false, mode: "basic", reason };
-      state.error = state.loadError || reason;
+      state.error = reason;
     } finally {
       if (requestToken === state.writeAuthRequestToken) {
         state.writeAuthPending = false;
@@ -274,17 +274,22 @@
       mode: "basic",
       reason: "Sign in to enable mapping, LED, and alias changes.",
     };
-    state.error = state.loadError || null;
+    state.error = null;
     render();
   }
 
+  function matchesFabricScope(snapshot, fabric, systemId, enclosureId) {
+    return typeof systemId === "string" && systemId.trim() !== ""
+      && typeof enclosureId === "string" && enclosureId.trim() !== ""
+      && snapshot?.selected_system_id === systemId
+      && snapshot.selected_enclosure_id === enclosureId
+      && fabric?.system_id === systemId
+      && fabric.selected_enclosure_id === enclosureId;
+  }
+
   function fabricScopeIsCurrent(requireReady = true) {
-    const systemId = state.selectedSystemId || null;
-    const enclosureId = state.selectedEnclosureId || null;
     return (!requireReady || (state.fabricScopeReady && !state.loading))
-      && Boolean(state.fabric && state.snapshot && systemId)
-      && (state.fabric.system_id || null) === systemId && (state.fabric.selected_enclosure_id || null) === enclosureId
-      && (state.snapshot.selected_system_id || null) === systemId && (state.snapshot.selected_enclosure_id || null) === enclosureId;
+      && matchesFabricScope(state.snapshot, state.fabric, state.selectedSystemId, state.selectedEnclosureId);
   }
 
   function fabricAliasWriteAttributes() {
@@ -1009,15 +1014,25 @@
     `;
   }
 
-  function selectedParams({ force = null, includeMode = false, displayed = false } = {}) {
+  function selectedParams({
+    systemId = state.selectedSystemId,
+    enclosureId = state.selectedEnclosureId,
+    force = null,
+    includeMode = false,
+  } = {}) {
     const params = new URLSearchParams();
-    const scope = displayed ? (state.fabric?.system_id ? state.fabric : state.snapshot?.selected_system_id ? state.snapshot : null) : null;
-    const systemId = scope ? scope.system_id || scope.selected_system_id : state.selectedSystemId;
-    const enclosureId = scope ? scope.selected_enclosure_id || null : state.selectedEnclosureId;
-    if (systemId) params.set("system_id", systemId);
-    if (enclosureId) params.set("enclosure_id", enclosureId);
-    if (force !== null) params.set("force", force ? "true" : "false");
-    if (includeMode && state.mode !== "lanes") params.set("mode", state.mode);
+    if (systemId) {
+      params.set("system_id", systemId);
+    }
+    if (enclosureId) {
+      params.set("enclosure_id", enclosureId);
+    }
+    if (force !== null) {
+      params.set("force", force ? "true" : "false");
+    }
+    if (includeMode && state.mode !== "lanes") {
+      params.set("mode", state.mode);
+    }
     return params;
   }
 
@@ -1046,8 +1061,8 @@
 
   function syncLocation() {
     if (state.offline) return;
-    replaceLocationIfChanged(appUrl("sas-fabric", selectedParams({ includeMode: true, displayed: true })));
-    const backHref = appUrl("./", selectedParams({ displayed: true }));
+    replaceLocationIfChanged(appUrl("sas-fabric", selectedParams({ includeMode: true })));
+    const backHref = appUrl("./", selectedParams());
     elements.backLinks.forEach((link) => {
       link.href = backHref;
     });
@@ -1522,8 +1537,7 @@
     if (!Number.isInteger(Number(slotNumber))) {
       return null;
     }
-    if (state.offline) return fabricScopeIsCurrent(false) ? (bootstrap.smartSummaries?.[slotNumber] || null) : null;
-    if (!fabricScopeIsCurrent()) return null;
+    if (state.offline) return bootstrap.smartSummaries?.[slotNumber] || null;
     const key = smartCacheKey(slotNumber);
     return key ? state.smartSummaries[key] || null : null;
   }
@@ -1685,12 +1699,8 @@
       return;
     }
     const owner = {};
-    const refreshToken = state.refreshRequestToken;
     state.smartRequests[key] = owner;
-    const stillCurrent = () => state.smartRequests[key] === owner
-      && refreshToken === state.refreshRequestToken
-      && fabricScopeIsCurrent()
-      && smartCacheKey(slotNumber) === key;
+    const stillCurrent = () => state.smartRequests[key] === owner && smartCacheKey(slotNumber) === key;
     fetchJson(scopedUrl(`/api/slots/${slotNumber}/smart`), { signal: AbortSignal.timeout(SMART_SUMMARY_REQUEST_TIMEOUT_MS) })
       .then((summary) => {
         if (!stillCurrent()) return;
@@ -4202,7 +4212,7 @@
     } else if (state.loading) {
       className += " partial";
       text = `${copy.statusBase} LOADING`;
-      elements.statusText.textContent = fabric ? `Refreshing ${copy.statusBase.toLowerCase()} data.` : `Loading ${copy.statusBase.toLowerCase()} data.`;
+      elements.statusText.textContent = `Loading ${copy.statusBase.toLowerCase()} data.`;
       elements.statusText.dataset.tone = "info";
     } else if (fabric?.available === false) {
       className += " partial";
@@ -4221,6 +4231,9 @@
     } else {
       elements.statusText.textContent = "Ready.";
       elements.statusText.dataset.tone = "info";
+    }
+    if (state.loading && fabric) {
+      elements.statusText.textContent += ` Still showing ${state.selectedSystemId} / ${state.selectedEnclosureId}.`;
     }
     elements.apiChip.className = className;
     elements.apiChip.textContent = text;
@@ -4410,7 +4423,7 @@
           inventory: state.snapshot,
           formatTimestamp,
           openEvidencePanels: state.openEvidencePanels,
-          enclosureHref: (id) => { const params = selectedParams({ includeMode: true, displayed: true }); params.set("enclosure_id", id); return `/sas-fabric?${params}`; },
+          enclosureHref: (id) => scopedUrl("sas-fabric", { includeMode: true, enclosureId: id }),
           width: elements.mapPanel.clientWidth,
           // The box's height limit (78vh in the stylesheet), not rounded.
           height: (window.innerHeight || 0) * 0.78,
@@ -4593,25 +4606,34 @@
   }
 
   function applySnapshot(snapshot) {
-    state.snapshot = snapshot || state.snapshot;
-    state.selectedSystemId = state.snapshot.selected_system_id || state.selectedSystemId;
-    state.selectedEnclosureId = state.snapshot.selected_enclosure_id || state.selectedEnclosureId;
+    state.snapshot = snapshot;
+    state.selectedSystemId = snapshot.selected_system_id;
+    state.selectedEnclosureId = snapshot.selected_enclosure_id;
     pruneSmartCache();
   }
 
-  function applyFabric(fabric) {
-    state.fabric = fabric || null;
+  function applyFabric(fabric, snapshot = state.snapshot, {
+    systemId = state.selectedSystemId,
+    enclosureId = state.selectedEnclosureId,
+  } = {}) {
+    // A system switch lets the server choose the shelf, but both reads must agree.
+    const shelf = enclosureId ?? snapshot?.selected_enclosure_id;
+    if (!matchesFabricScope(snapshot, fabric, systemId, shelf)) {
+      state.fabricScopeReady = false;
+      state.loadError = "Inventory and Storage Fabric did not match the requested system and enclosure.";
+      return false;
+    }
+    if (systemId !== state.selectedSystemId || shelf !== state.selectedEnclosureId) {
+      clearFabricSelection();
+      state.selectedDiskTraceId = null;
+      state.expandedSlotLists = {};
+      state.diagnosticTables = {};
+    }
+    state.fabric = fabric;
+    applySnapshot(snapshot);
     state.loadError = state.error = null;
-    if (state.selectedNodeId && !nodeById(state.selectedNodeId, fabric)) {
-      state.selectedNodeId = null;
-    }
-    if (state.selectedTraceId && !traceById(state.selectedTraceId, fabric)) {
-      state.selectedTraceId = null;
-    }
-    rememberedDiskTrace(fabric);
-    ensureSelectionForMode(fabric);
-    pruneSelectionTrail(fabric);
-    pruneSmartCache();
+    state.fabricScopeReady = true;
+    return true;
   }
 
   function cancelStaleRefetch() {
@@ -4639,14 +4661,23 @@
     }, FABRIC_STALE_REFETCH_DELAY_MS);
   }
 
-  async function refreshFabric(force = false, { revalidation = false } = {}) {
+  async function refreshFabric(force = false, {
+    revalidation = false,
+    systemId = state.selectedSystemId,
+    enclosureId = state.selectedEnclosureId,
+  } = {}) {
     if (state.offline) return;
     cancelStaleRefetch();
     const requestToken = ++state.refreshRequestToken;
+    const target = { systemId, enclosureId, force };
     state.fabricScopeReady = false;
     state.loading = true;
     state.loadError = state.error = null;
-    state.smartRequests = {};
+    if (systemId !== state.selectedSystemId || enclosureId !== state.selectedEnclosureId) {
+      state.smartRequests = {};
+      closeAliasEditor();
+      renderSelectors();
+    }
     if (state.fabric) {
       renderStatus();
       renderInteractionGuards();
@@ -4655,13 +4686,13 @@
     }
     try {
       const [snapshot, fabric] = await Promise.all([
-        fetchJson(scopedUrl("/api/inventory", { force })),
-        fetchJson(scopedUrl("/api/sas-fabric", { force })),
+        fetchJson(scopedUrl("/api/inventory", target)),
+        fetchJson(scopedUrl("/api/sas-fabric", target)),
       ]);
       if (requestToken !== state.refreshRequestToken) {
         return;
       }
-      applySnapshot(snapshot);
+      if (!applyFabric(fabric, snapshot, target)) return;
       // A completed inventory refresh is an explicit retry opportunity. Avoid a
       // render/failure loop while still bounding warm results on later renders.
       Object.keys(state.smartSummaries).forEach((key) => {
@@ -4670,8 +4701,6 @@
           delete state.smartSummaryTimes[key];
         }
       });
-      applyFabric(fabric);
-      state.fabricScopeReady = true;
       if (!revalidation && fabricHasStaleHit(fabric)) {
         scheduleStaleRefetch(requestToken);
       }
@@ -4712,38 +4741,11 @@
   });
 
   elements.systemSelect.addEventListener("change", () => {
-    syncSelectTitle(elements.systemSelect);
-    syncHeaderSelectRoom();
-    state.smartRequests = {};
-    state.smartSummaries = {};
-    state.smartSummaryTimes = {};
-    state.selectedSystemId = elements.systemSelect.value || null;
-    state.selectedEnclosureId = null;
-    state.selectedTraceId = null;
-    state.selectedNodeId = null;
-    state.selectedDiskTraceId = null;
-    state.selectionTrail = [];
-    state.expandedSlotLists = {};
-    state.diagnosticTables = {};
-    closeAliasEditor();
-    void refreshFabric(false);
+    void refreshFabric(false, { systemId: elements.systemSelect.value, enclosureId: null });
   });
 
   elements.enclosureSelect.addEventListener("change", () => {
-    syncSelectTitle(elements.enclosureSelect);
-    syncHeaderSelectRoom();
-    state.smartRequests = {};
-    state.smartSummaries = {};
-    state.smartSummaryTimes = {};
-    state.selectedEnclosureId = elements.enclosureSelect.value || null;
-    state.selectedTraceId = null;
-    state.selectedNodeId = null;
-    state.selectedDiskTraceId = null;
-    state.selectionTrail = [];
-    state.expandedSlotLists = {};
-    state.diagnosticTables = {};
-    closeAliasEditor();
-    void refreshFabric(false);
+    void refreshFabric(false, { enclosureId: elements.enclosureSelect.value });
   });
 
   function handleFabricActivation(target) {
@@ -4982,6 +4984,10 @@
     });
   }
 
+  if (!state.offline && state.fabric && state.selectedSystemId && !fabricScopeIsCurrent(false)) {
+    state.fabric = null;
+    state.fabricScopeReady = false;
+  }
   ensureSelectionForMode(state.fabric);
   render();
   if (!state.fabric) {

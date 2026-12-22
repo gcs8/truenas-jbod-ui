@@ -472,6 +472,7 @@ test("Storage Fabric rejects blocked alias writes and adopts 401/403 details", (
     "normalizeFabricWritePolicy",
     "fabricWritePolicyAllowsWrites",
     "fabricWritePolicyReason",
+    "matchesFabricScope",
     "fabricScopeIsCurrent",
     "fabricAliasWriteAttributes",
     "fabricWriteBlockedByPolicy",
