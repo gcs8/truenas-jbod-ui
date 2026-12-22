@@ -289,9 +289,9 @@ class FailedDiskTests(unittest.TestCase):
         self.assert_old(fleet.step(restart=True))
 
     def test_a_padded_serial_number_is_not_another_disk(self) -> None:
-        for lun, count in (("0x5000000000000001", 1), ("0x5000000000000002", 0)):
+        for lun, count in (("synthetic-lun-1", 1), ("synthetic-lun-2", 0)):
             with self.subTest(lun):
-                fleet = self.fleet({"s1": {0: A, 1: {**B, "logical_unit_id": "0x5000000000000001"}}})
+                fleet = self.fleet({"s1": {0: A, 1: {**B, "logical_unit_id": "synthetic-lun-1"}}})
                 fleet.systems["s"]["s1"][1] = {"serial": "SANITIZED-B000", "logical_unit_id": lun}
                 fleet.silent = {"SANITIZED-B000"}
                 self.assertEqual(fleet.step(restart=True)[0], count)
