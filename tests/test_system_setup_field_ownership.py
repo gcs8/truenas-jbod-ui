@@ -96,6 +96,7 @@ FORM_KEEPS_WHEN_OMITTED: dict[str, Callable[[Path], Any]] = {
     "auto_storage_views": lambda root: False,
     "view_order": lambda root: ["view:synthetic-view", "enclosure:synthetic-enclosure"],
     "truenas.tls_ca_bundle_path": lambda root: str(root / "synthetic-ca.pem"),
+    "truenas.tls_pin_leaf": lambda root: True,
     "truenas.tls_server_name": lambda root: "nas-cert.example.test",
 }
 
@@ -107,7 +108,6 @@ NOT_FORM_OWNED: dict[str, Callable[[Path], Any]] = {
     "truenas.api_dialect": lambda root: "jsonrpc",
     "truenas.api_version": lambda root: "v25.10.0",
     "truenas.timeout_seconds": lambda root: 41,
-    "truenas.tls_pin_leaf": lambda root: True,
     "truenas.max_concurrent_calls": lambda root: 1,
     "ssh.extra_hosts": lambda root: ["extra.example.test"],
     "ssh.known_hosts_path": lambda root: str(root / "operator_known_hosts"),
@@ -353,6 +353,25 @@ class LabelOnlySaveKeepsUnownedFieldsTests(_ConfigMixin, unittest.TestCase):
 
 class FormOwnedChangesStillApplyTests(_ConfigMixin, unittest.TestCase):
     """Controls: keeping unowned fields must not stop the form changing or clearing its own."""
+
+    def test_pin_follows_only_compatible_edits_and_clones(self) -> None:
+        saved = SystemConfig(id="lab", label="Pinned", truenas=TrueNASConfig(
+            host="https://nas.example.test", verify_ssl=True, tls_ca_bundle_path="pin.pem", tls_pin_leaf=True,
+        ))
+        request = dict(system_id="lab", label="Edited", truenas_host=saved.truenas.host,
+                       verify_ssl=True, tls_ca_bundle_path="pin.pem", replace_existing=True)
+        for updates, expected in [
+            (dict(system_id="copy", clone_source_system_id="lab", replace_existing=False), True),
+            (dict(tls_ca_bundle_path="issuer.pem"), False),
+            (dict(tls_ca_bundle_path="new.pem", tls_pin_leaf=True), True),
+            (dict(verify_ssl=False), False),
+            (dict(truenas_host="http://nas.example.test"), False),
+            (dict(platform="scale"), False),
+            (dict(platform="linux"), False),
+        ]:
+            with self.subTest(updates=updates):
+                self._write(saved)
+                self.assertEqual(self._save(request | updates).truenas.tls_pin_leaf, expected)
 
     def test_changed_form_fields_still_change(self) -> None:
         self._write(_limited_system(2))

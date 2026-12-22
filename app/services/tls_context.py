@@ -12,6 +12,9 @@ import urllib.request
 from functools import lru_cache
 from urllib.parse import urlsplit
 
+from cryptography import x509
+from cryptography.hazmat.primitives.serialization import Encoding
+
 from app.config import TrueNASConfig
 
 _DEFAULT_PORTS = {"http": 80, "https": 443}
@@ -152,6 +155,8 @@ def certificate_verification_failure_reason(exc: BaseException) -> str | None:
         if id(current) in seen:
             continue
         seen.add(id(current))
+        if isinstance(current, TlsLeafChanged):
+            return current.verify_message
         if isinstance(current, ssl.SSLCertVerificationError):
             reason = " ".join(str(getattr(current, "verify_message", None) or "").split())
             return reason[:200] or "the certificate could not be verified"
@@ -162,35 +167,52 @@ def certificate_verification_failure_reason(exc: BaseException) -> str | None:
 
 
 class TlsLeafChanged(ssl.SSLCertVerificationError):
-    def __init__(self, presented: bytes) -> None:
-        self.fingerprint = hashlib.sha256(presented).digest().hex(":").upper()
-        self.verify_message = f"certificate changed; presented SHA-256: {self.fingerprint}"
+    def __init__(self, presented: bytes | None = None) -> None:
+        self.fingerprint = hashlib.sha256(presented).digest().hex(":").upper() if presented else None
+        detail = (f"presented SHA-256: {self.fingerprint}" if self.fingerprint
+                  else "use Show certificate in Admin to see the new SHA-256 fingerprint")
+        self.verify_message = (
+            f"certificate changed; {detail}. Compare the new fingerprint on the box itself. "
+            "If it matches, accept it in Admin or rerun the installer."
+        )
         super().__init__(1, self.verify_message)
 
 
+def _verify_pinned_handshake(handshake, *args) -> None:
+    try:
+        handshake(*args)
+    except ssl.SSLCertVerificationError as exc:
+        # Each accepted leaf is itself a trust anchor. An untrusted chain
+        # means another certificate, but OpenSSL withholds it on failure.
+        if getattr(exc, "verify_code", None) in {18, 19, 20, 21}:
+            raise TlsLeafChanged() from exc
+        raise
+
+
 @lru_cache(maxsize=_TLS_CONTEXT_CACHE_MAX)
-def _pinned_context(leaf: bytes) -> ssl.SSLContext:
+def _pinned_context(leaves: tuple[bytes, ...]) -> ssl.SSLContext:
     # urllib uses SSLSocket, asyncio (WebSockets) uses SSLObject. Check the
     # actual connection after OpenSSL verifies it, before either can send data.
     def check(presented: bytes | None) -> None:
         if not presented:
             raise ssl.SSLCertVerificationError(1, "No TLS leaf certificate was presented.")
-        if presented != leaf:
+        if presented not in leaves:
             raise TlsLeafChanged(presented)
 
     class PinnedSocket(ssl.SSLSocket):
         def do_handshake(self, block: bool = False) -> None:
-            super().do_handshake(block)
+            _verify_pinned_handshake(super().do_handshake, block)
             check(self.getpeercert(binary_form=True))
 
     class PinnedObject(ssl.SSLObject):
         def do_handshake(self) -> None:
-            super().do_handshake()
+            _verify_pinned_handshake(super().do_handshake)
             check(self.getpeercert(binary_form=True))
 
     context = ssl.create_default_context()
     context.minimum_version = ssl.TLSVersion.TLSv1_2
-    context.load_verify_locations(cadata=leaf)
+    for leaf in leaves:
+        context.load_verify_locations(cadata=leaf)
     context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
     context.sslsocket_class = PinnedSocket
     context.sslobject_class = PinnedObject
@@ -210,9 +232,13 @@ def build_tls_client_context(config: TrueNASConfig) -> ssl.SSLContext | None:
                 if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
                     raise ValueError("The TLS pin must be a regular file.")
                 pem = f.read(_MAX_LEAF_PEM_BYTES + 1)
-            if len(pem) > _MAX_LEAF_PEM_BYTES or pem.count(b"-----BEGIN CERTIFICATE-----") != 1:
-                raise ValueError("The TLS pin must contain exactly one PEM certificate (maximum 128 KiB).")
-            return _pinned_context(ssl.PEM_cert_to_DER_cert(pem.decode("ascii").strip()))
+            count = pem.count(b"-----BEGIN CERTIFICATE-----")
+            if len(pem) > _MAX_LEAF_PEM_BYTES or not 1 <= count <= 4:
+                raise ValueError("The TLS pin must contain 1 to 4 PEM certificates (maximum 128 KiB).")
+            leaves = x509.load_pem_x509_certificates(pem)
+            if len(leaves) != count:
+                raise ValueError("Invalid certificate in the TLS pin file.")
+            return _pinned_context(tuple(cert.public_bytes(Encoding.DER) for cert in leaves))
         except (OSError, ValueError) as exc:
             raise TlsTrustConfigurationError(path, exc) from exc
 

@@ -16,6 +16,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 
 from app.config import TrueNASConfig
 from app.services.tls_context import (
+    TlsLeafChanged,
     TlsTrustConfigurationError,
     build_tls_client_context,
     resolve_tls_server_name,
@@ -80,6 +81,7 @@ class TLSTrustStoreService:
         bundle_name: str | None = None,
         system_id: str | None = None,
         host: str | None = None,
+        pin_leaf: bool = False,
     ) -> dict[str, Any]:
         certificates = self._parse_pem_certificates(pem_text)
         normalized_name = self._suggest_bundle_name(
@@ -87,11 +89,16 @@ class TLSTrustStoreService:
             system_id=system_id,
             host=host,
         )
-        bundle_path = self.trust_dir / f"{normalized_name}.pem"
         bundle_payload = "".join(
             cert.public_bytes(serialization.Encoding.PEM).decode("ascii")
             for cert in certificates
         )
+        # Admin edits are drafts. Never overwrite the active pin (or a
+        # copy sharing it) before the operator saves the new trust settings.
+        kind = "leaf" if pin_leaf else "ca"
+        digest = hashlib.sha256(bundle_payload.encode("ascii")).hexdigest()
+        normalized_name = f"{normalized_name}-{kind}-{digest}"
+        bundle_path = self.trust_dir / f"{normalized_name}.pem"
         self._write_text_atomic(bundle_path, bundle_payload)
         return {
             "bundle_name": normalized_name,
@@ -108,6 +115,7 @@ class TLSTrustStoreService:
         bundle_name: str | None = None,
         system_id: str | None = None,
         tls_server_name: str | None = None,
+        expected_fingerprint: str | None = None,
     ) -> dict[str, Any]:
         inspection = self.inspect_remote_certificate(
             host,
@@ -119,8 +127,12 @@ class TLSTrustStoreService:
         validity_problem = self.leaf_validity_problem(inspection.get("leaf"))
         if validity_problem:
             raise ValueError(validity_problem)
+        if expected_fingerprint and inspection["leaf"]["sha256_fingerprint"] != expected_fingerprint:
+            raise ValueError(TlsLeafChanged().verify_message)
+        leaf = self._parse_pem_certificates(inspection["pem_chain"])[0]
         imported = self.import_pem_bundle(
-            inspection["pem_chain"],
+            leaf.public_bytes(serialization.Encoding.PEM).decode("ascii"),
+            pin_leaf=True,
             bundle_name=bundle_name,
             system_id=system_id,
             host=host,
@@ -128,11 +140,13 @@ class TLSTrustStoreService:
         validation = self.validate_bundle_for_host(
             host,
             imported["bundle_path"],
+            tls_pin_leaf=True,
             timeout_seconds=timeout_seconds,
             tls_server_name=tls_server_name,
         )
         return {
             **imported,
+            "tls_pin_leaf": True,
             "inspection": inspection,
             "validation": validation,
         }

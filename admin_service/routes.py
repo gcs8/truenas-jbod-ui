@@ -24,6 +24,7 @@ from fastapi.responses import (
     Response,
     StreamingResponse,
 )
+from pydantic import ValidationError
 from starlette.concurrency import iterate_in_threadpool
 
 from admin_service.config import get_admin_settings
@@ -904,7 +905,7 @@ def build_router(admin_settings: Any) -> APIRouter:
                 platform="quantastor",
                 verify_ssl=payload.verify_ssl,
                 tls_ca_bundle_path=payload.tls_ca_bundle_path,
-                tls_pin_leaf=pin_leaf,
+                tls_pin_leaf=pin_leaf or payload.tls_pin_leaf,
                 tls_server_name=payload.tls_server_name,
                 timeout_seconds=payload.timeout_seconds,
             )
@@ -943,6 +944,8 @@ def build_router(admin_settings: Any) -> APIRouter:
         setup_service = SystemSetupService(settings.config_file)
         try:
             saved_system, updated_existing = await asyncio.to_thread(setup_service.save_system, payload)
+        except ValidationError as exc:
+            raise HTTPException(status_code=400, detail="Check the system address, platform and certificate settings.") from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

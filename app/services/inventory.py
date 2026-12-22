@@ -1574,7 +1574,7 @@ def _certificate_verify_code_label(exc: BaseException) -> str | None:
             continue
         seen.add(id(current))
         if isinstance(current, TlsLeafChanged):
-            return f"certificate changed; presented SHA-256: {current.fingerprint}"
+            return current.verify_message.rstrip(".")
         if isinstance(current, ssl.SSLCertVerificationError):
             code = getattr(current, "verify_code", None)
             if isinstance(code, int) and not isinstance(code, bool):

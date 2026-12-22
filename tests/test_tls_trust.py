@@ -79,7 +79,7 @@ class TLSTrustStoreServiceTests(unittest.TestCase):
         bundle_path = Path(result["bundle_path"])
         self.assertTrue(bundle_path.exists())
         self.assertEqual(bundle_path.parent, self.temp_dir / "tls")
-        self.assertEqual(bundle_path.name, "archive-core.pem")
+        self.assertRegex(bundle_path.name, r"^archive-core-ca-[0-9a-f]{64}\.pem$")
         self.assertEqual(result["certificate_count"], 1)
         self.assertIn("BEGIN CERTIFICATE", bundle_path.read_text(encoding="utf-8"))
 
@@ -258,9 +258,10 @@ class TLSTrustStoreServiceTests(unittest.TestCase):
         import_pem_bundle: MagicMock,
         validate_bundle_for_host: MagicMock,
     ) -> None:
+        leaf = build_self_signed_pem("archive-core.local")
         inspect_remote_certificate.return_value = {
             "host": "https://archive-core.local",
-            "pem_chain": build_self_signed_pem("archive-core.local"),
+            "pem_chain": leaf + build_self_signed_pem("issuer.example.test"),
             "leaf": {"subject": "CN=archive-core.local"},
         }
         import_pem_bundle.return_value = {
@@ -278,12 +279,14 @@ class TLSTrustStoreServiceTests(unittest.TestCase):
 
         result = self.service.trust_remote_certificate("https://archive-core.local", timeout_seconds=7)
 
+        self.assertEqual(import_pem_bundle.call_args.args[0], leaf)
         self.assertTrue(result["validation"]["validated"])
         validate_bundle_for_host.assert_called_once_with(
             "https://archive-core.local",
             "/tmp/archive-core.pem",
             timeout_seconds=7,
             tls_server_name=None,
+            tls_pin_leaf=True,
         )
 
 
@@ -693,6 +696,7 @@ class ApplianceLeafPinTests(unittest.TestCase):
             with self.assertRaises(TrueNASAPIError) as refused:
                 client._request_json("storageSystemEnum")
             self.assertEqual(refused.exception.category, "certificate_verification")
+            self.assertIn("rerun the installer", str(refused.exception))
             self.assertIn(fingerprint, str(refused.exception))
             self.assertIn(fingerprint, certificate_verification_failure_reason(refused.exception) or "")
 
@@ -714,6 +718,55 @@ class ApplianceLeafPinTests(unittest.TestCase):
         self.assertEqual(client._request_json("storageSystemEnum"), [])
         asyncio.run(connect())
 
+        # Both HA controllers work. A third certificate from the same CA does not.
+        pin.write_bytes(first.public_bytes(pem) + second.public_bytes(pem))
+        for accepted in (first, second):
+            present(accepted)
+            self.assertEqual(client._request_json("storageSystemEnum"), [])
+            asyncio.run(connect())
+
+        async def open_session():
+            config = TrueNASConfig.model_validate(dict(options, tls_pin_leaf=True, api_key="synthetic-key"))
+            async with TrueNASWebsocketClient(config)._session():
+                self.fail("unexpected WebSocket login")
+
+        other = leaf.serial_number(4).sign(ca_key, hashes.SHA256())
+        self_signed = (x509.CertificateBuilder().issuer_name(first.subject).subject_name(first.subject)
+                       .public_key(key.public_key()).not_valid_before(now - timedelta(days=2))
+                       .add_extension(x509.SubjectAlternativeName([x509.DNSName(name)]), False))
+        current = self_signed.not_valid_after(now + timedelta(days=1))
+        original, regenerated = (current.serial_number(n).sign(key, hashes.SHA256()) for n in (5, 6))
+        for replacement in (other, regenerated):
+            if replacement == regenerated:
+                pin.write_bytes(original.public_bytes(pem))
+                present(original)
+                self.assertEqual(client._request_json("storageSystemEnum"), [])
+            present(replacement)
+            before = len(probe.requests)
+            with self.assertRaises(TrueNASAPIError) as error:
+                client._request_json("storageSystemEnum")
+            self.assertRegex(str(error.exception), "certificate changed.*fingerprint.*Admin.*installer")
+            with self.assertRaisesRegex(ssl.SSLCertVerificationError, "certificate changed.*fingerprint.*Admin.*installer"):
+                asyncio.run(open_session())
+            self.assertEqual(len(probe.requests), before)  # no Authorization or WebSocket upgrade
+
+        store = TLSTrustStoreService(str(root / "settings.yaml"))
+        with self.assertRaisesRegex(ValueError, "certificate changed"):
+            store.trust_remote_certificate(host, tls_server_name=name, expected_fingerprint=fingerprint)
+        accepted = store.trust_remote_certificate(host, tls_server_name=name)
+        self.assertTrue(accepted["validation"]["validated"])
+        saved = Path(accepted["bundle_path"])
+        store.import_pem_bundle(ca.public_bytes(pem).decode(), host=host)
+        self.assertEqual(saved.read_bytes(), regenerated.public_bytes(pem))
+        wrong_name = store.validate_bundle_for_host(host, str(saved), tls_pin_leaf=True, tls_server_name="other.example.test")
+        self.assertIn("mismatch", wrong_name["detail"].lower())
+        expired = self_signed.not_valid_after(now - timedelta(days=1)).serial_number(7).sign(key, hashes.SHA256())
+        pin.write_bytes(expired.public_bytes(pem))
+        present(expired)
+        with self.assertRaisesRegex(ssl.SSLCertVerificationError, "expired"):
+            asyncio.run(open_session())
+        self.assertEqual(len(probe.requests), before)
+
     def test_pin_requires_verified_https_and_one_certificate(self) -> None:
         options = dict(host="https://storage.example.test", verify_ssl=True, tls_ca_bundle_path="leaf.pem", tls_pin_leaf=True)
         for override in ({"host": "http://storage.example.test"}, {"verify_ssl": False}, {"tls_ca_bundle_path": None}):
@@ -721,8 +774,8 @@ class ApplianceLeafPinTests(unittest.TestCase):
                 TrueNASConfig.model_validate(options | override)
         from app.services.tls_context import TlsTrustConfigurationError
         bundle = Path(self.enterContext(tempfile.TemporaryDirectory())) / "bundle.pem"
-        bundle.write_text(build_self_signed_pem("storage.example.test") * 2)
-        with self.assertRaisesRegex(TlsTrustConfigurationError, "one PEM certificate"):
+        bundle.write_text(build_self_signed_pem("storage.example.test") * 5)
+        with self.assertRaisesRegex(TlsTrustConfigurationError, "PEM certificate"):
             build_tls_client_context(TrueNASConfig.model_validate(dict(options, tls_ca_bundle_path=str(bundle))))
 
 
@@ -839,7 +892,7 @@ class TLSBundleStagingTests(unittest.TestCase):
             x509.load_pem_x509_certificate(pem_text.encode("ascii")).fingerprint(hashes.SHA256()),
         )
         self.assertEqual(foreign_staging.read_text(encoding="utf-8"), "another operation's staged bytes\n")
-        self.assertEqual(sorted(path.name for path in trust_dir.iterdir()), ["archive-core.pem", "archive-core.pem.tmp"])
+        self.assertEqual(set(trust_dir.iterdir()), {bundle_path, foreign_staging})
 
     def test_failed_write_removes_its_staging_file_and_keeps_the_published_bundle(self) -> None:
         first = self.service.import_pem_bundle(build_self_signed_pem("archive-core.example.test"), bundle_name="archive-core")
@@ -851,4 +904,4 @@ class TLSBundleStagingTests(unittest.TestCase):
                 self.service.import_pem_bundle(build_self_signed_pem("archive-core.example.test"), bundle_name="archive-core")
 
         self.assertEqual(bundle_path.read_bytes(), published)
-        self.assertEqual([path.name for path in bundle_path.parent.iterdir()], ["archive-core.pem"])
+        self.assertEqual(list(bundle_path.parent.iterdir()), [bundle_path])

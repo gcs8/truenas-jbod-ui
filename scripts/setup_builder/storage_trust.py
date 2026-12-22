@@ -47,11 +47,15 @@ def confirm_leaf(address, cached, answer, output):
     verify = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     verify.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
     verify.load_verify_locations(cadata=pem.decode('ascii'))
+    changed = ('The storage certificate changed. Compare the new fingerprint on the box itself. '
+               'If it matches, accept it in Admin or rerun the installer. Nothing was started.')
     try:
         if leaf != peer(verify):
-            raise ValueError('The storage certificate changed. No certificate was accepted.')
-    except ssl.SSLError:
-        raise ValueError('Could not verify the exact storage certificate. It may have changed, expired, or name a different host. Nothing was started.') from None
+            raise ValueError(changed)
+    except ssl.SSLError as exc:
+        if getattr(exc, 'verify_code', None) in {18, 19, 20, 21}:
+            raise ValueError(changed) from None
+        raise ValueError('Could not verify the exact storage certificate. Check the expiry date and hostname. Nothing was started.') from None
     except OSError:
         raise ValueError('Could not reconnect to verify the storage certificate. Nothing was started.') from None
     return pem

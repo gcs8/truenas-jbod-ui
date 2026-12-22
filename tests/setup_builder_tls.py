@@ -122,7 +122,7 @@ fs.writeFileSync(process.argv[3],archive.zip(await archive.seal(pack.files,m)));
                 assert 'verify_ssl: true' in settings and 'verify_ssl: false' not in settings
                 assert 'tls_pin_leaf: true' in settings
             else:
-                assert b'Could not verify the exact storage certificate' in result.stdout
+                assert b'certificate changed' in result.stdout and b'Compare the new fingerprint' in result.stdout
                 assert not (folder / 'installation/.accepted-storage.pem').exists()
 
 

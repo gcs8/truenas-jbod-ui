@@ -119,6 +119,7 @@ def add_transport_routes(router: APIRouter, routes: ModuleType) -> None:
             trusted = await asyncio.to_thread(
                 trust_service.trust_remote_certificate,
                 payload.host,
+                expected_fingerprint=payload.expected_fingerprint,
                 timeout_seconds=payload.timeout_seconds,
                 bundle_name=payload.bundle_name,
                 system_id=payload.system_id,

@@ -181,6 +181,7 @@
     setupProfile: document.getElementById("setup-profile"),
     setupMakeDefault: document.getElementById("setup-make-default"),
     setupPlatformHelp: document.getElementById("setup-platform-help"),
+    setupPinStatus: document.getElementById("setup-pin-status"),
     setupPlatformRequirements: document.getElementById("setup-platform-requirements"),
     setupTruenasHost: document.getElementById("setup-truenas-host"),
     setupVerifySsl: document.getElementById("setup-verify-ssl"),
@@ -1841,6 +1842,15 @@
   }
 
   function syncVerifySslHelp() {
+    if (elements.setupPinStatus) {
+      const saved = getSystemById(state.loadedSystemId);
+      const pinned = draftPinsLeaf();
+      elements.setupPinStatus.textContent = saved?.tls_pin_leaf
+        ? (pinned ? "Certificate pinning is on. Only certificates in the pin file are accepted."
+          : "Certificate pinning is on now. Saving these changes will turn it off.")
+        : (pinned ? "Saving will pin this server's certificate. Compare its SHA-256 fingerprint on the box itself first."
+          : ["core", "scale", "quantastor"].includes(currentSetupPlatform()) ? "Certificate pinning is off." : "");
+    }
     if (!elements.setupVerifySslHelp) {
       return;
     }
@@ -1951,7 +1961,8 @@
             selectedSystem.ha_enabled ? `${Array.isArray(selectedSystem.ha_nodes) ? selectedSystem.ha_nodes.length : 0} HA nodes` : null,
             selectedSystem.verify_ssl ? "TLS verify on" : "TLS verify off",
             selectedSystem.tls_server_name ? `Verify as: ${selectedSystem.tls_server_name}` : null,
-            selectedSystem.tls_ca_bundle_path ? "Custom TLS trust bundle" : "System/public trust only",
+            selectedSystem.tls_pin_leaf ? "Server certificate pinned"
+              : selectedSystem.tls_ca_bundle_path ? "Custom TLS trust bundle" : "System/public trust only",
             selectedSystem.ssh_enabled ? "SSH enabled" : "SSH optional",
           ].filter(Boolean)
         : [];
@@ -5264,6 +5275,7 @@
     retireAdminEditorControls();
     state.setupEditorGeneration = (state.setupEditorGeneration || 0) + 1;
     state.loadedSystemId = null;
+    state.trustedLeafPath = null;
     state.selectedProfileId = "";
     state.tlsInspection = null;
     state.lastTlsValidation = null;
@@ -5435,6 +5447,7 @@
     state.setupEditorGeneration = (state.setupEditorGeneration || 0) + 1;
     state.setupDirty = false;
     state.loadedSystemId = system.id || null;
+    state.trustedLeafPath = null;
     state.selectedExistingSystemId = system.id || state.selectedExistingSystemId;
     state.selectedProfileId = system.default_profile_id || "";
     state.haNodes = normalizeHaNodes(system.ha_nodes || []);
@@ -5651,6 +5664,7 @@
       }),
       verify_ssl: Boolean(elements.setupVerifySsl?.checked),
       tls_ca_bundle_path: elements.setupTlsCaBundlePath?.value?.trim() || null,
+      tls_pin_leaf: draftPinsLeaf(),
       tls_server_name: collectTlsServerName() || null,
       enclosure_filter: elements.setupEnclosureFilter?.value?.trim() || null,
       ssh_enabled: sshEnabled,
@@ -5743,6 +5757,18 @@
           : null,
       make_default: Boolean(elements.setupMakeDefault?.checked),
     };
+  }
+
+  function draftPinsLeaf() {
+    const platform = elements.setupPlatform?.value || "core";
+    const saved = state.loadedSystemId ? getSystemById(state.loadedSystemId) : null;
+    const savedPath = saved?.tls_ca_bundle_path?.trim();
+    const path = elements.setupTlsCaBundlePath?.value?.trim() || savedPath;
+    return Boolean(path && elements.setupVerifySsl?.checked
+      && ["core", "scale", "quantastor"].includes(platform)
+      && (!saved || saved.platform === platform)
+      && !/^http:\/\//i.test(elements.setupTruenasHost?.value?.trim())
+      && (path === state.trustedLeafPath || (saved?.tls_pin_leaf && path === savedPath)));
   }
 
   // Programmatic edits do not emit input/change. Compare only submitted values,
@@ -5871,6 +5897,7 @@
           api_password: setupPayload.api_password,
           verify_ssl: setupPayload.verify_ssl,
           tls_ca_bundle_path: setupPayload.tls_ca_bundle_path,
+          tls_pin_leaf: setupPayload.tls_pin_leaf,
           tls_server_name: setupPayload.tls_server_name,
           ssh_enabled: setupPayload.ssh_enabled,
           ssh_host: setupPayload.ssh_host,
@@ -6845,6 +6872,7 @@
           timeout_seconds: 10,
           system_id: elements.setupSystemId?.value?.trim() || null,
           bundle_name: suggestedTlsBundleName(),
+          ...(state.tlsInspection?.leaf?.sha256_fingerprint ? { expected_fingerprint: state.tlsInspection.leaf.sha256_fingerprint } : {}),
           tls_server_name: owner.serverName || null,
         }),
       });
@@ -6852,6 +6880,10 @@
       // verify-SSL state into the form that is open now.
       if (!owner.owns()) return;
       const draftBefore = setupDraftSnapshot();
+      if (payload.tls_pin_leaf && !payload.validation?.validated) {
+        throw new Error(buildTlsValidationSuggestion(payload.validation) || "The certificate could not be verified.");
+      }
+      state.trustedLeafPath = payload.bundle_path;
       state.tlsInspection = payload.inspection || state.tlsInspection;
       if (elements.setupTlsCaBundlePath) {
         elements.setupTlsCaBundlePath.value = payload.bundle_path || "";
@@ -6873,7 +6905,7 @@
       const validationDetail = buildTlsValidationSuggestion(payload.validation);
       if (elements.setupTlsImportResult) {
         elements.setupTlsImportResult.textContent = trusted
-          ? `Saved the presented remote certificate material to ${payload.bundle_path} and verified it for ${payload.validation?.host || host}.`
+          ? `Verified the server certificate for ${payload.validation?.host || host}. Compare its SHA-256 fingerprint on the box itself before saving.`
           : `Saved the presented remote certificate material to ${payload.bundle_path}, but the validation check still needs attention. ${validationDetail || ""}${leftOff ? " Certificate checks were left off." : " Certificate checks are still on, so refreshes will fail until this passes."}`.trim();
       }
       setBanner(
@@ -6964,6 +6996,7 @@
         return;
       }
       const draftBefore = setupDraftSnapshot();
+      state.trustedLeafPath = null;
       if (elements.setupTlsCaBundlePath) {
         elements.setupTlsCaBundlePath.value = payload.bundle_path || "";
       }
@@ -8261,6 +8294,7 @@
       if (ownsDraft()) {
         state.setupDirty = false;
         state.loadedSystemId = result.system?.id || state.loadedSystemId;
+        state.trustedLeafPath = null;
         if (state.selectedExistingSystemId === selectedSystemId) {
           state.selectedExistingSystemId = result.system?.id || state.selectedExistingSystemId;
         }
@@ -8814,8 +8848,13 @@
         syncApiSecretReentry();
       });
     });
+    elements.setupTruenasHost?.addEventListener("input", () => {
+      syncVerifySslHelp();
+      syncApiSecretReentry();
+    });
     // The platform is part of the API credential authority too.
     elements.setupPlatform?.addEventListener("change", () => {
+      syncVerifySslHelp();
       syncApiSecretReentry();
     });
     elements.setupTlsServerNameSuggestions?.addEventListener("click", (event) => {

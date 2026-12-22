@@ -103,8 +103,9 @@ truenas:
   verify_ssl: false
   tls_ca_bundle_path: null
   # For CORE, SCALE and QuantaStor, require the exact leaf on every connection.
-  # Set verify_ssl: true and put just that certificate in tls_ca_bundle_path.
-  # Verify a replacement independently before replacing that PEM file.
+  # Set verify_ssl: true and put 1 to 4 verified server certificates in
+  # tls_ca_bundle_path (PEM, 128 KiB total). For HA, include both controllers.
+  # Check each new fingerprint on the box itself before replacing the file.
   tls_pin_leaf: false
   tls_server_name: null
   timeout_seconds: 15
