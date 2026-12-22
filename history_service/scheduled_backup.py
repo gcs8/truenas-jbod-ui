@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import shutil
+import sqlite3
 import stat
 import uuid
 from collections.abc import Callable, Iterator
@@ -18,6 +19,7 @@ from typing import Any
 from pydantic import BaseModel, Field, model_validator
 
 from history_service.backup_capacity import require_space
+from history_service.store_backup import HISTORY_UNUSABLE, HistoryBackupError
 
 _ARCHIVE_PREFIX = "jbod-scheduled-backup-"
 _ARCHIVE_SUFFIX = ".tar.zst.enc"
@@ -715,6 +717,9 @@ class ScheduledBackupRunner:
                     }
                 )
                 self._write_status(status)
+                # sqlite3 raises exactly DatabaseError for a damaged file; its subclasses mean locked, full and so on.
+                if type(exc) is sqlite3.DatabaseError or isinstance(exc, HistoryBackupError):
+                    raise HistoryBackupError(HISTORY_UNUSABLE) from exc
                 raise
             finally:
                 if artifact is not None:

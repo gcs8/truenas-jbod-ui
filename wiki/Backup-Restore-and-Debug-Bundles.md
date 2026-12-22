@@ -210,6 +210,22 @@ The runner writes private `0600` archives, validates the archive through restore
 
 When `history_db` is selected, the runner creates `.tar.zst.enc` (or `.7z` with `BACKUP_FULL_ARCHIVE_FORMAT=7z`). Without `history_db`, it creates a validated inner system backup and encrypts the `.tar.zst.enc` envelope with AES-256-GCM, a per-file salt, and a per-file nonce. Import either format through the admin restore path with the same passphrase.
 
+### If History is missing, empty or damaged
+
+A backup or export reads the History database as it is. It never creates,
+upgrades, sets aside or replaces it.
+
+- If the database is missing, empty or damaged, or segments are left without
+  their database or catalog, the backup fails, no older backup is removed, and
+  the reason appears under `Backups` in Admin and in the backup's log. Restore a
+  backup in Admin. If you have none, restart History in Admin: it keeps a damaged
+  file under another name and starts a new database. Segmented History can only
+  be restored.
+- If the History folder was never used, the backup contains the other selected
+  groups and lists `history_db` as absent.
+- If another program keeps the database locked, the backup fails and the next
+  run tries again.
+
 ### Enable the systemd timer
 
 The supplied unit files assume the Compose project is in `/opt/truenas-jbod-ui`. If your deployment uses another directory, update `WorkingDirectory`, `ConditionPathExists`, and `ReadWritePaths` together.

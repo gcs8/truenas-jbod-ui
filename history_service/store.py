@@ -2657,7 +2657,7 @@ class HistoryStore:
         weekly_retention_count: int = 0,
         monthly_retention_count: int = 0,
     ) -> Path | None:
-        if not store_backup.has_history_source(self):
+        if not self._initialize_enabled and not store_backup.has_history(self):
             return None
         final_path, _ = self._write_backup(
             backup_dir,
@@ -2700,19 +2700,26 @@ class HistoryStore:
         temp_metadata = os.fstat(temp_fd)
 
         try:
-            # Copy outside both locks; a replaced generation cannot publish.
-            source_identity = self._database_file_identity()
+            # The copy is an ordinary WAL read: it needs neither the cross-process
+            # lifecycle lock nor the in-process write lock, so readers in other
+            # containers and this collector's own writes keep going while it runs.
+            # A restore, quarantine or segmented lifecycle step may replace the
+            # hot file meanwhile, so the source identity is recorded first and
+            # re-checked under the publication lock; a copy of a replaced file is
+            # discarded instead of published as a current backup.
+            oversized_timestamps = None
             if self._initialize_enabled or count_oversized_timestamps:
-                # Collector and restore rollback keep the ordinary writable
-                # close: fold the old WAL in before swapping a restored file.
-                with closing(self._connect()) as source, closing(sqlite3.connect(f"/proc/self/fd/{temp_fd}")) as copy:
-                    copy.execute("PRAGMA journal_mode=MEMORY")
-                    source.backup(copy)
-                    copy.commit()
-                    oversized_timestamps = count_oversized_restored_timestamps(copy) if count_oversized_timestamps else None
+                source_identity = self._database_file_identity()
+                with closing(self._connect()) as source_connection, closing(
+                    sqlite3.connect(f"/proc/self/fd/{temp_fd}")
+                ) as backup_connection:
+                    backup_connection.execute("PRAGMA journal_mode=MEMORY")
+                    source_connection.backup(backup_connection)
+                    backup_connection.commit()
+                    if count_oversized_timestamps:
+                        oversized_timestamps = count_oversized_restored_timestamps(backup_connection)
             else:
-                store_backup.copy_snapshot(self, f"/proc/self/fd/{temp_fd}")
-                oversized_timestamps = None
+                source_identity = store_backup.copy_snapshot(self, f"/proc/self/fd/{temp_fd}")
             with history_write_lock(self.file_path, blocking=True):
                 with self._lock:
                     if source_identity is None or self._database_file_identity() != source_identity:
@@ -4554,7 +4561,7 @@ class HistoryStore:
         segmented_reader = self._segmented_reader()
         if segmented_reader is not None:
             return segmented_reader.counts()
-        with closing(self._connect() if self._initialize_enabled else store_backup.open_source(self)) as connection:
+        with closing(self._connect()) as connection:
             tracked_slots = int(connection.execute("SELECT COUNT(*) FROM slot_state_current").fetchone()[0])
             event_count = int(connection.execute("SELECT COUNT(*) FROM slot_events").fetchone()[0])
             metric_sample_count = int(connection.execute("SELECT COUNT(*) FROM metric_samples").fetchone()[0])

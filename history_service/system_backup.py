@@ -98,7 +98,7 @@ from history_service.segment_catalog import (
     require_unchanged,
     validate_segmented_manifest,
 )
-from history_service.migration_lock import history_snapshot_lock, history_write_lock
+from history_service.migration_lock import history_write_lock
 from history_service.segment_reader import SegmentedHistoryReader
 from history_service.segment_sealer import SEGMENT_DIRECTORY_MODE, SEGMENT_FILE_MODE
 from history_service.segmented_restore import (
@@ -2601,7 +2601,7 @@ class SystemBackupService:
             segmented_snapshot: _SegmentedExportSnapshot | None = None
             history_snapshot_path: Path | None = None
             if HISTORY_DB_KEY in selected_groups:
-                if self.store.segment_catalog_path is not None and store_backup.has_history_source(self.store):
+                if self.store.segment_catalog_path is not None and store_backup.has_history(self.store):
                     segmented_snapshot = self._build_segmented_history_snapshot_to_directory(
                         workspace / "history-snapshot"
                     )
@@ -3331,7 +3331,7 @@ class SystemBackupService:
             history_snapshot_path: Path | None = None
             history_segment_paths: tuple[Path, ...] = ()
             if HISTORY_DB_KEY in selected_groups:
-                if self.store.segment_catalog_path is not None and store_backup.has_history_source(self.store):
+                if self.store.segment_catalog_path is not None and store_backup.has_history(self.store):
                     segmented_snapshot = self._build_segmented_history_snapshot_to_directory(
                         workspace / "history-snapshot"
                     )
@@ -4207,9 +4207,8 @@ class SystemBackupService:
                     "would not load it after a restore."
                 ) from exc
             except (UnicodeError, yaml.YAMLError, json.JSONDecodeError, sqlite3.Error, TypeError, ValueError) as exc:
-                raise ValueError(
-                    f"Backup bundle selected {group_key} member is invalid."
-                ) from exc
+                error = store_backup.HistoryBackupError if group_key == HISTORY_DB_KEY else ValueError
+                raise error(f"Backup bundle selected {group_key} member is invalid.") from exc
         return validated
 
     def _preflight_selected_group_members(
@@ -4772,7 +4771,7 @@ class SystemBackupService:
         segment_digests: dict[Path, tuple[int, str]] = {}
         catalog: dict[str, Any]
         catalog_record: dict[str, Any]
-        with history_snapshot_lock(self.store.file_path):
+        with history_write_lock(self.store.file_path, blocking=False):
             with self.store._lock:
                 catalog_record = record_restore_file(catalog_path)
                 raw_catalog, catalog_segments, _ = SegmentedHistoryReader.load_catalog_metadata(
