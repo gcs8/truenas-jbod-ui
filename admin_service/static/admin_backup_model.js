@@ -206,7 +206,7 @@
     const text = scrubText(reason);
     return text
       .replace(/^(retention|unverified):\s*/i, "")
-      .replace(/beyond keep_count (\d+) \(newest #(\d+)\)/gi, (_m, keep, rank) => `only ${keep} copies are kept and this is number ${rank}`)
+      .replace(/covered by keep_count (\d+)/gi, (_m, keep) => (Number(keep) > 1 ? `${keep} newer copies contain everything in it` : "a newer copy contains everything in it"))
       .replace(/older than max_age (\S+) \(age (\S+)\)/gi, (_m, max, age) => `older than ${describeSpan(max)} (it is ${describeSpan(age)} old)`)
       .replace(/unverified for longer than grace (\S+) \(age (\S+)\)/gi, (_m, grace, age) => `never verified, and older than ${describeSpan(grace)} (it is ${describeSpan(age)} old)`)
       .replace(/;\s*/g, "; ");

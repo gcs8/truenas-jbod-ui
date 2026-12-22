@@ -482,10 +482,32 @@ targets still get their copy and the local copy is kept.
 
 ### Retention and preserve
 
-Retention applies per class and per location. `local_keep` keeps the newest N
-local copies. Remote copies keep the newest `remote_keep` and/or those younger
-than `remote_max_age_days`. Grooming runs after every backup, and you can
-preview and apply it from the admin API.
+Clean-up runs after every backup, and you can preview and start it from Admin.
+One rule decides every deletion: **a copy may go only when enough newer copies
+of the same class in the same place contain everything it contains.** Settings
+and FULL backups are judged separately, and so is each location. Two backups
+that each hold half of the old one do not replace it.
+
+- **How many is enough:** N with `local_keep` or `remote_keep` set to N, and
+  three once a copy is older than `remote_max_age_days`. With both set, either
+  is enough. With a count limit, at most N ordinary copies stay for each
+  different set of contents.
+- **What a copy contains** is recorded when its archive is checked, not taken
+  from the selection. History counts only if the copy inside the archive did
+  not need recovery. Only such a FULL can replace History's own daily and
+  weekly copies.
+- **Unknown contents never replace anything.** To remove a copy with unknown
+  contents, each replacement must hold every group seen in that class and
+  place, and at least Config, plus History for a FULL. Backups from before this
+  rule count for Config, and for History if their details say so. Their
+  optional files are not counted.
+- **When older copies stay because of what they contain,** the Backups page says
+  so. If the newest backup in a place lacks something an older one there has, it
+  names the place and what is missing. It also says how many older copies stay
+  because newer ones are not known to contain everything in them. This is a
+  notice, not a problem: `/healthz` does not change. If you removed a file on
+  purpose, you can ignore it. The older copies and the notice stay until newer
+  backups contain that file again.
 
 Some copies are never deleted:
 
@@ -498,20 +520,20 @@ Some copies are never deleted:
 - Only catalogued copies are deleted. Files you put in the archive folder
   yourself are left alone.
 
-Before grooming deletes a copy of a class at a location, it makes sure at
-least one copy it is keeping is still good. Of the copies that stay, it reads
-back the newest one that passed its last completed check, and checks its size
-and SHA-256 against the catalog. If that copy matches, the check ends and the
-deletions go ahead. If it is missing or no longer matches, it is marked
-unverified, the plan is worked out again (which can only remove deletions,
-never add one), and the next newest such copy is read. The check stops as soon
-as nothing is left to delete. The clean-up result
+A preview reads only the catalogue. When you apply it, the rule is worked out
+again and only copies allowed by both are deleted, so it can delete fewer than
+it listed but never more. Before anything goes, a newer copy that replaces it
+is read back and must match its recorded size and SHA-256. If several copies go
+because of their age, or a copy that was relied on failed its check, all three
+replacements must match. A copy that does not match is marked unverified and
+replaces nothing. A missing copy is marked only if another one there matches,
+because an empty mount says nothing about the files. The clean-up result
 and the backup page's "Last clean-up" status line both say how many copies were
 marked unverified, even when the clean-up otherwise finished, in the same words
 ("3 of the copies it kept failed the size and SHA-256 check and were marked
 unverified."). The clean-up result also says how many planned deletions were
-not carried out because the copies that would have stayed could not be
-confirmed good, and what to do next: run Verify on the copies marked
+not carried out, because those copies are still needed or were not checked this
+time, and what to do next: run Verify on the copies marked
 unverified, then clean up again if they pass, or back up again to replace them
 if they do not. In the clean-up dialog that result is shown in the problem
 colour, directly under the plan's introduction, which changes to say the
@@ -545,30 +567,32 @@ A clean-up started while a backup or another clean-up is running does not
 start and deletes nothing; the dialog says so and asks you to open Clean up
 again after it finishes.
 
-Grooming refuses to delete anything more at that location for that run, and
-the status names the reason, when:
+A copy that has been unverified for more than 24 hours since it was made is
+read again, up to three per location in each run, starting with the ones not
+tried for longest. If it matches, it counts as verified again. If it is damaged
+it is deleted, and if it is missing its entry is removed, but only when a newer
+copy that contains everything in it matches in the same run. Otherwise it stays
+and the result names it. The one exception is a copy that was read, is damaged
+or missing, and had something that the newer copies there lack: it only counts
+in the notice above. A copy that cannot be read is always a failure. A settings
+backup does not download a FULL again for this. It repeats what the last read
+found, and the next FULL backup or clean-up from Admin reads the copy again.
 
-- a kept copy cannot be read at all (`keeper-unreadable`,
-  `keeper-unverifiable` or `keeper-readback-failed`);
-- three kept copies of the same class and location in a row were missing or
-  did not match (`keeper-check-budget-exhausted`). Running out of reads never
-  allows a deletion;
-- there is not enough free space to stage a remote readback
-  (`keeper-scratch-capacity`, see below).
+Local copies are hashed in place. A remote copy is downloaded, up to its
+recorded size, and the remote folder is never listed. Besides the retries above,
+one run reads at most three copies per class and location. Nothing is remembered
+between runs, so every run with something to delete can download a large FULL
+again. The result names the location and one of these reasons when a check did
+not finish, and the copies that depend on it stay:
 
-Local copies are hashed in place. A remote kept copy is read back with the same
-streaming download an explicit verify uses, capped at the recorded size;
-grooming does not list the remote folder. A copy the target reports as not
-found is marked unverified, and any other download failure stops deletion at
-that location with `keeper-readback-failed`. A filesystem or NFS copy that is
-not a regular file (for example a FIFO) is refused without waiting on it.
+- `keeper-unreadable`, `keeper-unverifiable`, `keeper-readback-failed` or
+  `keeper-check-failed`: a copy could not be read;
+- `keeper-all-missing`: none of the copies tried was there;
+- `keeper-check-budget-exhausted`: three reads did not confirm enough copies;
+- `keeper-scratch-capacity`: no room for the download, see below.
 
-So on one grooming run, each class at a remote location with something to
-delete downloads one archive when its newest kept copy is good and at most
-three when it is not. Nothing is remembered between runs: every grooming run
-that deletes something reads its keeper again, and grooming also runs after
-configuration backups, so a large FULL keeper can be downloaded many times a
-day.
+One bad copy does not stop the clean-up of others. A failed connection or
+sign-in stops it for that location.
 
 The download is staged in one private `keeper-check-*` directory under the
 scheduler state directory and deleted as soon as it is hashed, so the extra
@@ -578,9 +602,6 @@ download without storing it. Before each remote readback grooming removes any
 `keeper-scratch-capacity` unless the state directory's filesystem has room for
 the archive plus 64 MiB. In the published Compose layout the state directory
 shares a filesystem with the local archives.
-
-A preview reads only the catalog, so applying it can delete fewer copies than
-it listed.
 
 ### Deploy
 
