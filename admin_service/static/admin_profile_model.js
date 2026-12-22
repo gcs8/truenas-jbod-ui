@@ -54,54 +54,65 @@
     return layout;
   }
 
-  function profileSlotNumberBase(profileOrBase, fallbackBase = 0) {
-    const fallback = Number(fallbackBase);
-    const defaultBase = Number.isInteger(fallback) ? fallback : 0;
-    const raw = profileOrBase && typeof profileOrBase === "object"
-      ? profileOrBase.slot_number_base
-      : profileOrBase;
-    if (raw === null || raw === undefined || raw === "") {
-      return defaultBase;
-    }
-    const base = Number(raw);
-    return Number.isInteger(base) ? base : defaultBase;
+  // The number printed on a chassis's first bay. Layouts store bays counted from
+  // 0; a layout without its own number uses the site-wide one.
+  function firstBayNumber(profile, siteFirstBay = 0) {
+    return Number.isInteger(profile?.slot_number_base) ? profile.slot_number_base : siteFirstBay;
   }
 
-  function formatProfileSlotLabel(slotValue, profileOrBase = null, width = 2, fallbackBase = 0) {
-    const number = Number(slotValue);
-    if (!Number.isInteger(number)) {
-      return String(slotValue).padStart(width, "0");
-    }
-    return String(number + profileSlotNumberBase(profileOrBase, fallbackBase)).padStart(width, "0");
+  function padBay(number, width) {
+    return number < 0 ? String(number) : String(number).padStart(width, "0");
   }
 
-  function serializeProfileLayoutText(layout, slotNumberBase = 0) {
+  // Adds to every number in typed layout text, so each bay keeps its place.
+  function shiftLayoutNumbers(text, difference) {
+    const bays = /(?<![^\s,])-?\d+(?![^\s,])/g;
+    const width = Math.max(2, ...(text.match(bays) || []).map((bay) => String(Number(bay) + difference).length));
+    return text.replace(bays, (bay) => padBay(Number(bay) + difference, width));
+  }
+
+  function describeHighestBay(layout, firstBay) {
+    const slots = layout.flat().filter((value) => Number.isInteger(value));
+    const highest = Math.max(...slots);
+    return highest < slots.length
+      ? ""
+      : `The highest bay is ${highest + firstBay}, but ${slots.length} bays counted from ${firstBay} end at ${slots.length - 1 + firstBay}. That is right for one part of a larger chassis or for skipped numbers.`;
+  }
+
+  // viewSlots is null when the view's layout is only guessed.
+  function describeBaysOutsideView(slots, viewSlots, firstBay) {
+    const list = (matches) => [...new Set(slots.map(Number))].filter(matches)
+      .sort((left, right) => left - right).map((slot) => slot + firstBay).join(", ");
+    const below = list((slot) => slot < 0);
+    const absent = list((slot) => slot >= 0 && viewSlots && !viewSlots.includes(slot));
+    return [
+      below && `Can't be saved, because bays here start at ${firstBay}: ${below}.`,
+      absent && `Saved but not shown, because this view has no such bay: ${absent}.`,
+    ].filter(Boolean).join(" ");
+  }
+
+  function serializeProfileLayoutText(layout, firstBay = 0) {
     const previewRows = Array.isArray(layout) ? layout : [];
-    const base = profileSlotNumberBase(slotNumberBase);
     const widestSlot = previewRows
       .flat()
       .filter((value) => Number.isInteger(value))
-      .reduce((widest, value) => Math.max(widest, String(value + base).length), 2);
+      .reduce((widest, value) => Math.max(widest, String(value + firstBay).length), 2);
     return previewRows
       .map((row) => (Array.isArray(row) ? row : [])
         .map((slotValue) => {
           if (slotValue === null || slotValue === undefined) {
             return "--";
           }
-          return formatProfileSlotLabel(slotValue, base, widestSlot);
+          return padBay(slotValue + firstBay, widestSlot);
         })
         .join(" "))
       .join("\n");
   }
 
-  function parseProfileLayoutText(value, rows, columns, slotCount, slotNumberBase = 0, maxSlot = null) {
+  function parseProfileLayoutText(value, rows, columns, slotCount, firstBay = 0) {
     const safeRows = Math.max(1, Number(rows) || 1);
     const safeColumns = Math.max(1, Number(columns) || 1);
     const safeSlotCount = Math.max(1, Number(slotCount) || 1);
-    const base = profileSlotNumberBase(slotNumberBase);
-    const lastSlot = Number.isInteger(maxSlot) && maxSlot >= safeSlotCount - 1 ? maxSlot : safeSlotCount - 1;
-    const lastBay = lastSlot + base;
-    const numericTokenPattern = base < 0 ? /^-?\d+$/ : /^\d+$/;
     const rawLines = String(value || "").split(/\r?\n/);
     while (rawLines.length > 1 && !rawLines[rawLines.length - 1].trim()) {
       rawLines.pop();
@@ -132,25 +143,15 @@
           normalizedRow.push(null);
           continue;
         }
-        if (!numericTokenPattern.test(token)) {
+        if (!/^-?\d+$/.test(token)) {
           return { layout: null, error: `Custom matrix token "${token}" is not a slot number or "--".` };
         }
-        const printedNumber = Number.parseInt(token, 10);
-        const slotNumber = printedNumber - base;
+        const slotNumber = Number.parseInt(token, 10) - firstBay;
         if (slotNumber < 0) {
-          return {
-            layout: null,
-            error: `Custom matrix bay ${printedNumber} is below the first bay number (${base}).`,
-          };
-        }
-        if (slotNumber > lastSlot) {
-          return {
-            layout: null,
-            error: `Custom matrix bay ${printedNumber} is past the last bay (${lastBay}).`,
-          };
+          return { layout: null, error: `Bay ${slotNumber + firstBay} is below the first bay number (${firstBay}). Set First bay number, then type the numbers.` };
         }
         if (seenSlots.has(slotNumber)) {
-          return { layout: null, error: `Custom matrix repeats slot ${printedNumber}.` };
+          return { layout: null, error: `Custom matrix repeats slot ${slotNumber + firstBay}.` };
         }
         seenSlots.add(slotNumber);
         normalizedRow.push(slotNumber);
@@ -254,7 +255,7 @@
     Object.entries(source).forEach(([rawKey, rawValue]) => {
       const slotNumber = Number.parseInt(rawKey, 10);
       const label = String(rawValue || "").trim();
-      if (!Number.isNaN(slotNumber) && slotNumber >= 0 && label) {
+      if (!Number.isNaN(slotNumber) && label) {
         normalized[slotNumber] = label;
       }
     });
@@ -269,131 +270,73 @@
     Object.entries(source).forEach(([rawKey, rawValue]) => {
       const slotNumber = Number.parseInt(rawKey, 10);
       const sizeLabel = String(rawValue || "").trim();
-      if (!Number.isNaN(slotNumber) && slotNumber >= 0 && ALLOWED_M2_SIZES.has(sizeLabel)) {
+      if (!Number.isNaN(slotNumber) && ALLOWED_M2_SIZES.has(sizeLabel)) {
         normalized[slotNumber] = sizeLabel;
       }
     });
     return normalized;
   }
 
-  function parseSlotLabelsText(value, slotNumberBase = 0, validSlots = null) {
-    const base = profileSlotNumberBase(slotNumberBase);
-    const pattern = base < 0 ? /^(-?\d+)\s*[:=]\s*(.+)$/ : /^(\d+)\s*[:=]\s*(.+)$/;
-    const validSet = Array.isArray(validSlots)
-      ? new Set(validSlots.filter((slot) => Number.isInteger(slot)))
-      : null;
+  function parseSlotLabelsText(value, firstBay = 0) {
     const parsed = {};
-    String(value || "")
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter(Boolean)
-      .forEach((line) => {
-        const match = line.match(pattern);
-        if (!match) {
-          return;
-        }
-        const slotNumber = Number.parseInt(match[1], 10) - base;
-        const label = String(match[2] || "").trim();
-        if (
-          !Number.isNaN(slotNumber)
-          && (validSet && validSet.size ? validSet.has(slotNumber) : slotNumber >= 0)
-          && label
-        ) {
-          parsed[slotNumber] = label;
-        }
-      });
-    return parsed;
-  }
-
-  function serializeSlotLabelsText(slotLabels, slotNumberBase = 0) {
-    const base = profileSlotNumberBase(slotNumberBase);
-    return Object.entries(normalizeSlotLabelMap(slotLabels))
-      .sort((left, right) => Number(left[0]) - Number(right[0]))
-      .map(([slotNumber, label]) => `${Number(slotNumber) + base}=${label}`)
-      .join("\n");
-  }
-
-  function describeUnknownSlotLabelBays(value, validSlots, slotNumberBase = 0) {
-    const base = profileSlotNumberBase(slotNumberBase);
-    const validSet = new Set(
-      (Array.isArray(validSlots) ? validSlots : []).filter((slot) => Number.isInteger(slot))
-    );
-    const unknown = [];
-    const seen = new Set();
     String(value || "")
       .split(/\r?\n/)
       .map((line) => line.trim())
       .filter(Boolean)
       .forEach((line) => {
         const match = line.match(/^(-?\d+)\s*[:=]\s*(.+)$/);
-        if (!match || !String(match[2] || "").trim()) {
+        if (!match) {
           return;
         }
-        const printedBay = Number.parseInt(match[1], 10);
-        const slotNumber = printedBay - base;
-        const missing = validSet.size ? !validSet.has(slotNumber) : slotNumber < 0;
-        if (missing && !seen.has(printedBay)) {
-          seen.add(printedBay);
-          unknown.push(printedBay);
+        const slotNumber = Number.parseInt(match[1], 10) - firstBay;
+        const label = String(match[2] || "").trim();
+        if (!Number.isNaN(slotNumber) && label) {
+          parsed[slotNumber] = label;
         }
       });
-    if (!unknown.length) {
-      return "";
-    }
-    const list = unknown.join(", ");
-    const subject = unknown.length === 1
-      ? `Bay ${list} does not exist`
-      : `Bays ${list} do not exist`;
-    if (!validSet.size) {
-      return `${subject} in this view.`;
-    }
-    const printedValid = [...validSet].map((slot) => slot + base).sort((left, right) => left - right);
-    const first = printedValid[0];
-    const last = printedValid[printedValid.length - 1];
-    const contiguous = last - first + 1 === printedValid.length;
-    const rangeText = first === last
-      ? `this view only has bay ${first}`
-      : (contiguous ? `bays are ${first} to ${last}` : `bays run from ${first} to ${last} with gaps`);
-    return `${subject} in this view (${rangeText}).`;
+    return parsed;
   }
 
-  function parseSlotSizesText(value, slotNumberBase = 0) {
-    const base = profileSlotNumberBase(slotNumberBase);
-    const pattern = base < 0 ? /^(-?\d+)\s*[:=]\s*(\d{4,5})$/ : /^(\d+)\s*[:=]\s*(\d{4,5})$/;
+  function serializeSlotLabelsText(slotLabels, firstBay = 0) {
+    return Object.entries(normalizeSlotLabelMap(slotLabels))
+      .sort((left, right) => Number(left[0]) - Number(right[0]))
+      .map(([slotNumber, label]) => `${Number(slotNumber) + firstBay}=${label}`)
+      .join("\n");
+  }
+
+  function parseSlotSizesText(value, firstBay = 0) {
     const parsed = {};
     String(value || "")
       .split(/\r?\n/)
       .map((line) => line.trim())
       .filter(Boolean)
       .forEach((line) => {
-        const match = line.match(pattern);
+        const match = line.match(/^(-?\d+)\s*[:=]\s*(\d{4,5})$/);
         if (!match) {
           return;
         }
-        const slotNumber = Number.parseInt(match[1], 10) - base;
+        const slotNumber = Number.parseInt(match[1], 10) - firstBay;
         const sizeLabel = String(match[2] || "").trim();
-        if (!Number.isNaN(slotNumber) && slotNumber >= 0 && ALLOWED_M2_SIZES.has(sizeLabel)) {
+        if (!Number.isNaN(slotNumber) && ALLOWED_M2_SIZES.has(sizeLabel)) {
           parsed[slotNumber] = sizeLabel;
         }
       });
     return parsed;
   }
 
-  function serializeSlotSizesText(slotSizes, slotNumberBase = 0) {
-    const base = profileSlotNumberBase(slotNumberBase);
+  function serializeSlotSizesText(slotSizes, firstBay = 0) {
     return Object.entries(normalizeSlotSizeMap(slotSizes))
       .sort((left, right) => Number(left[0]) - Number(right[0]))
-      .map(([slotNumber, sizeLabel]) => `${Number(slotNumber) + base}=${sizeLabel}`)
+      .map(([slotNumber, sizeLabel]) => `${Number(slotNumber) + firstBay}=${sizeLabel}`)
       .join("\n");
   }
 
   return {
-    countSlots, buildRectangularProfileLayout, profileSlotNumberBase, formatProfileSlotLabel,
-    serializeProfileLayoutText, parseProfileLayoutText,
+    firstBayNumber, shiftLayoutNumbers, describeHighestBay, describeBaysOutsideView,
+    countSlots, buildRectangularProfileLayout, serializeProfileLayoutText, parseProfileLayoutText,
     layoutsEqual, detectGeneratedLayoutOrdering, buildProfileRows, normalizeProfilePreviewRows,
     normalizeProfilePreviewRowGroups, inferProfilePreviewDriveScale, slugify, splitDelimitedLines,
     serializeDelimitedLines, normalizeSlotLabelMap, ALLOWED_M2_SIZES, normalizeSlotSizeMap,
-    parseSlotLabelsText, serializeSlotLabelsText, describeUnknownSlotLabelBays,
-    parseSlotSizesText, serializeSlotSizesText,
+    parseSlotLabelsText, serializeSlotLabelsText, parseSlotSizesText, serializeSlotSizesText,
   };
 });

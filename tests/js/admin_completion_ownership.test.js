@@ -24,7 +24,7 @@ const helpers = ["captureAdminEditorOperation", "retireAdminEditorControls", "re
   "validBootstrapResult", "validSystemDeleteResult", "validGeneratedKeyResult", "validHaNodesResult",
   "validProfileDeleteResult", "fetchBootstrapResult", "showPreflight", "isNonEmptyString", "requireMutationResult",
   "describeMutationFailure", "adminRequestError", "validProfileSaveResult", "renderProfileSetupDependencies",
-  "reconcileStorageViewProfilePins"];
+  "reconcileStorageViewProfilePins", "firstBayNumber", "firstBayOf"];
 const methods = ["saveCustomProfile", "bootstrapServiceAccount", "generateSshKey", "discoverQuantastorHaNodes", "deleteSelectedSystem", "deleteCustomProfile"];
 const transportHelpers = ["fetchJson", "fetchOrReportStopped", "sessionRemainingMs", "fetchWithTimeout", "requestTimeoutError", "readJsonResponse", "describeApiError", "validatedRequestId", "describeRequestFailure", "isMutatingRequest", "browserIsOffline", "classifyTransportFailure", "describeTransportFailure", "classifyResponseFailure", "describeResponseFailure"];
 function fixture(method, { realTransport = false, status = 200 } = {}) {
@@ -73,7 +73,7 @@ function fixture(method, { realTransport = false, status = 200 } = {}) {
     normalizeKeyName: value => value, suggestedKeyName: () => "key-a", renderSshKeyOptions() {}, syncKeyMode() {},
     applySelectedKey: () => { elements.setupSshExistingKey.value = state.sshKeys[0].name; },
     syncSshFields() {}, maybeLoadRecommendedCommands() {}, scheduleSudoersPreviewRefresh() {},
-    currentBuilderSourceProfile: () => ({ id: "base" }), readProfileBuilderDraft: draft,
+    currentBuilderSourceProfile: () => ({ id: "base" }), readProfileBuilderDraft: draft, inheritedFirstBay: () => 0,
     resolveBuilderDraftLayout: () => ({ slotLayoutForSave: [[0, 1]] }),
     getProfileById: id => ({ id, label: id, is_custom: true, reference_count: 0 }), profileReferenceCount: () => 0,
     getSystemById: id => state.systems.find(item => item.id === id), historyRowCountForSystem: () => 0,
@@ -521,7 +521,6 @@ function profileDeleteReadbackFixture() {
   p.context.currentStagedEsxiHostPrepPackages = () => [];
   p.context.renderRuntimeCards = () => {}; p.context.loadOrphanedHistory = () => {};
   const realHelpers = ["getProfileById", "profileReferenceCount", "describeProfileReferences",
-    "profileSlotNumberBase", "formatProfileSlotLabel", "setProfileBuilderSlotNumberBase",
     "renderProfileBuilder", "resetProfileBuilder", "lockActionsIfStopped", "escapeHtml",
     "buildProfilePreviewGeometry", "normalizeProfilePreviewRows", "normalizeProfilePreviewRowGroups",
     "inferProfilePreviewDriveScale", "inferProfilePreviewLayoutMode", "applyProfilePreviewGeometry",
