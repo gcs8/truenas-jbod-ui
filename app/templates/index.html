@@ -521,6 +521,10 @@
           </fieldset>
         </div>
       </div>
+      {% if not snapshot_mode %}
+      {# Repeats the status line where the light was tapped. The status line is the one that is announced. #}
+      <p id="detail-light-notice" class="status-text detail-light-notice"></p>
+      {% endif %}
 
       <div id="detail-empty" class="detail-empty">
         Click a bay to see its disk.

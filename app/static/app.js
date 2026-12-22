@@ -329,6 +329,7 @@
   const detailContent = document.getElementById("detail-content");
   const detailSecondary = document.getElementById("detail-secondary");
   const detailLedControls = document.getElementById("detail-led-controls");
+  const detailLightNotice = document.getElementById("detail-light-notice");
   const diskInventorySyncControls = document.getElementById("disk-inventory-sync-controls");
   const searchClearButton = document.getElementById("search-clear");
   const searchSummary = document.getElementById("search-summary");
@@ -2901,11 +2902,9 @@
   }
 
   function mutationContextIsCurrent(context) {
-    return Boolean(context && context.scope === currentUiScopeKey()
+    return Boolean(context && isSelectedBay(context)
       && context.epoch === (state.latestRefreshToken || 0)
       && context.selectionEpoch === (state.selectionEpoch || 0)
-      && context.slot === state.selectedSlot
-      && context.view === (state.selectedStorageViewRuntimeId || "")
       && context.draft === (state.mappingDraftRevision || 0));
   }
 
@@ -3124,6 +3123,18 @@
   function setStatus(message, tone = "info") {
     setTextIfChanged(statusText, message);
     statusText.dataset.tone = tone;
+  }
+
+  function isSelectedBay({ scope, view, slot }) {
+    return scope === currentUiScopeKey() && view === (state.selectedStorageViewRuntimeId || "") && slot === state.selectedSlot;
+  }
+
+  // The notice below the light buttons. It belongs to one bay and is separate from the status line.
+  function showLightNotice(notice = state.lightNotice) {
+    state.lightNotice = notice && isSelectedBay(notice) ? notice : null;
+    if (!detailLightNotice) return;
+    setTextIfChanged(detailLightNotice, state.lightNotice?.text || "");
+    detailLightNotice.dataset.tone = state.lightNotice?.tone || "info";
   }
 
   function noteServerAppVersion(serverVersion) {
@@ -9157,6 +9168,7 @@
   }
 
   function renderDetail() {
+    showLightNotice();
     const selectedStorageView = getSelectedStorageViewRuntime();
     const storageViewSlot = selectedStorageView ? getSelectedStorageViewRuntimeSlot(state.selectedSlot) : null;
     if (selectedStorageView) {
@@ -11131,11 +11143,21 @@
       originSnapshot?.selected_system_label || originSnapshot?.selected_system_id || mutation.systemId,
       originSnapshot?.selected_enclosure_label || originSnapshot?.selected_enclosure_id,
     ].filter(Boolean).join(" / ");
+    let notice = "";
     // Slot labels repeat across shelves. A result that lands after the
     // operator moved to another system or enclosure names where it came from.
     const reportLocate = (message, tone) => {
       const stillCurrent = mutation.scope === currentUiScopeKey() && inventoryScopeMatchesSelection();
-      setStatus(stillCurrent || !originLabel ? message : `${originLabel}: ${message}`, tone);
+      const text = notice ? `${message} ${notice}` : message;
+      const buttonTop = detailLedControls.getBoundingClientRect().top;
+      setStatus(stillCurrent || !originLabel ? text : `${originLabel}: ${text}`, notice ? "warning" : tone);
+      // A failed request says nothing new about the light, so an earlier warning stays.
+      if (!isSelectedBay(mutation) || (tone === "error" && state.lightNotice?.tone === "warning")) return;
+      showLightNotice(notice || tone ? { ...mutation, text: notice || message, tone: notice ? "warning" : tone } : null);
+      if (!state.lightNotice || buttonTop < 0 || buttonTop > window.innerHeight) return;
+      // The status line above can grow. Keep the tapped button still, and scroll only as far as the notice needs.
+      window.scrollBy({ top: detailLedControls.getBoundingClientRect().top - buttonTop, behavior: "instant" });
+      detailLightNotice.scrollIntoView({ block: "nearest", behavior: "instant" });
     };
     let retainedSnapshot = null;
     let succeeded = false;
@@ -11147,6 +11169,7 @@
         body: JSON.stringify({ action }),
       });
       succeeded = true;
+      notice = payload.warning || "";
       const patchResult = (snapshot) => {
         if (!snapshot || !Array.isArray(snapshot.slots) || typeof payload.identify_active !== "boolean") {
           return snapshot;
@@ -11600,11 +11623,15 @@
     // the notice of a failed host. A light warning is only in the write result.
     const beforeChange = result.snapshot?.warnings?.find((text) => text && result.warning?.endsWith(text));
     const stale = Boolean(beforeChange);
+    const light = (stale ? result.warning.slice(0, -beforeChange.length) : result.warning || "").trim();
+    // This save turned the light off, so the notice goes. Not if the light was tapped again since, or still reads as on.
+    if (mutation.clearsNotice && mutation.clearsNotice === state.lightNotice && !light
+      && (stale || !result.snapshot?.slots?.some((item) => item.slot === result.mapping?.slot && item.identify_active))) showLightNotice(null);
     if (!current || stale) {
       state.mappingReadback = {
         scope: mutation.scope,
         warning: stale ? result.warning : "Bay assignments changed. The bays are hidden until they are read again.",
-        light: (stale ? result.warning.slice(0, -beforeChange.length) : result.warning || "").trim(),
+        light,
       };
       state.storageViewsOutdated = true;
       state.storageViewsRuntimeRequestToken += 1;
@@ -11676,6 +11703,7 @@
 
     const mutation = captureMutationContext("saveMapping");
     if (!mutation) return;
+    if (payload.clear_identify_after_save) mutation.clearsNotice = state.lightNotice;
     let succeeded = false;
     try {
       setStatus(`Saving bay assignment for bay ${slot.slot_label}...`);
@@ -12157,6 +12185,7 @@
       setStatus("Refresh canceled. Your unsaved changes were kept.");
       return false;
     }
+    showLightNotice(null);
     await refreshSnapshot(true, "manual-refresh");
     return true;
   }

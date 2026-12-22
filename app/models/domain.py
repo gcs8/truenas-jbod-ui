@@ -406,6 +406,9 @@ class SlotView(BaseModel):
     led_supported: bool = False
     led_backend: str | None = None
     led_reason: str | None = None
+    # What to tell the person who turns this light on, by the reading behind the
+    # light. It names serial numbers, so it never leaves in a snapshot.
+    led_notices: dict[str, str] = Field(default_factory=dict, exclude=True, repr=False)
     ssh_ses_device: str | None = None
     ssh_ses_element_id: int | None = None
     ssh_ses_targets: list[dict[str, Any]] = Field(default_factory=list)
