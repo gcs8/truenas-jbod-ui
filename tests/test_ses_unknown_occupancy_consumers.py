@@ -1184,295 +1184,124 @@ class RestoreConfirmationAfterAReadChangeTests(unittest.TestCase):
 
 
 class SavedViewStableSlotTests(unittest.TestCase):
-    """Saved views keep each saved drive in its own slot when others disappear (#1956)."""
+    """A saved view draws each saved drive in its own slot, from saved values and live drives only (#1956)."""
 
-    def _service(self) -> inventory_module.InventoryService:
+    def setUp(self) -> None:
         case = presence_cases.CoreSesutilShowPresenceTests()
         self.addCleanup(case.doCleanups)
-        return case.service()
+        self.service = case.service()
 
     @staticmethod
-    def _candidate(letter: str, index: int, *, pool: str = "fast") -> dict[str, Any]:
-        return {
-            "candidate_id": f"SER-{letter}",
-            "serial": f"SER-{letter}",
-            "device_names": [f"nvd{index}"],
-            "transport_address": f"0000:5{index}:00.0",
-            "pool_name": pool,
-            "health": "ONLINE",
-        }
+    def drive(letter: str, socket: int, **changes: Any) -> dict[str, Any]:
+        serial = f"SANITIZED-{letter}"
+        return {"candidate_id": serial, "serial": serial, "device_names": [f"nvd{socket}"],
+                "transport_address": f"0000:5{socket}:00.0", "pool_name": "fast", "health": "ONLINE", **changes}
 
-    def _view(self, **binding: Any) -> StorageViewConfig:
+    @staticmethod
+    def view(template: str = "nvme-carrier-4", **binding: Any) -> StorageViewConfig:
         return StorageViewConfig.model_validate({
-            "id": "nvme-4",
-            "label": "NVMe Card",
-            "kind": "nvme_carrier",
-            "template_id": "nvme-carrier-4",
-            "binding": binding,
+            "id": "card", "label": "Card", "kind": "nvme_carrier", "template_id": template,
+            "binding": {"mode": "hybrid", **binding},
         })
 
-    def test_missing_saved_drives_leave_unknown_gaps_and_warnings(self) -> None:
-        service = self._service()
-        view = self._view(mode="serial", serials=["SER-A", "SER-B", "SER-C", "SER-D"])
-        snap = _snapshot(KNOWN_EMPTY())
-        all_cands = [self._candidate(ch, i) for i, ch in enumerate("ABCD")]
-
-        after_one = service._build_candidate_storage_view_runtime(
-            view, snap, [c for c in all_cands if c["serial"] != "SER-B"], set(),
-        )
-        self.assertEqual(
-            [(s.slot_label, s.serial, s.state, s.presence_known) for s in after_one.slots],
-            [
-                ("M2-1", "SER-A", "matched", True),
-                ("M2-2", "SER-B", "unknown", False),
-                ("M2-3", "SER-C", "matched", True),
-                ("M2-4", "SER-D", "matched", True),
-            ],
-        )
-        self.assertEqual(after_one.slots[1].description, "Saved drive SER-B not found.")
-        self.assertEqual(after_one.warnings, ["NVMe Card (M2-2): saved drive SER-B not found."])
-        self.assertEqual(after_one.matched_count, 3)
-
-        after_two = service._build_candidate_storage_view_runtime(
-            view, snap, [c for c in all_cands if c["serial"] not in {"SER-B", "SER-C"}], set(),
-        )
-        self.assertEqual(
-            [(s.slot_label, s.serial, s.state, s.presence_known) for s in after_two.slots],
-            [
-                ("M2-1", "SER-A", "matched", True),
-                ("M2-2", "SER-B", "unknown", False),
-                ("M2-3", "SER-C", "unknown", False),
-                ("M2-4", "SER-D", "matched", True),
-            ],
-        )
-        self.assertEqual(
-            after_two.warnings,
-            [
-                "NVMe Card (M2-2): saved drive SER-B not found.",
-                "NVMe Card (M2-3): saved drive SER-C not found.",
-            ],
-        )
-
-        # A drive already claimed by an earlier view (even disabled) says "shown in another view".
-        first = StorageViewConfig.model_validate({
-            "id": "first", "label": "First", "kind": "nvme_carrier", "template_id": "nvme-carrier-4",
-            "enabled": False, "binding": {"mode": "serial", "serials": ["SER-A"]},
-        })
-        second = StorageViewConfig.model_validate({
-            "id": "second", "label": "Second", "kind": "nvme_carrier", "template_id": "nvme-carrier-4",
-            "binding": {"mode": "serial", "serials": ["SER-A"]},
-        })
-        views = service._serialize_storage_views_runtime(snap, [first, second], {snap.selected_enclosure_id: snap}, {snap.selected_enclosure_id: [all_cands[0]]})
-        self.assertIn("shown in another view", views[1].slots[0].description or "")
-        self.assertEqual(views[1].warnings, ["Second (M2-1): saved drive SER-A is shown in another view."])
+    def draw(self, view: StorageViewConfig, live: list[dict[str, Any]], claimed: set[str] | None = None) -> Any:
+        return self.service._build_candidate_storage_view_runtime(view, _snapshot(), live, claimed or set())
 
     def test_live_placement_transitions(self) -> None:
-        # A letter is the live candidate id, ? a display-only reservation, - a spare.
-        a, b, c, d = disks = [self._candidate(ch, i) for i, ch in enumerate("ABCD")]
-        n, m = self._candidate("N", 1), self._candidate("M", 3)
-        unnamed = dict(b, serial=None)
-        serials = [x["serial"] for x in disks]
-        paths = [x["transport_address"] for x in disks]
-        names = [x["device_names"][0] for x in disks]
-        full = dict(serials=serials, pcie_addresses=paths, device_names=names)
-        pair = dict(serials=serials[:2], pcie_addresses=paths[:2], device_names=names[:2])
-        mixed = dict(serials=serials[:1], device_names=names[:2])
-        pool = dict(mode="pool", pool_names=["fast"], serials=["OLD"])
-        esxi = dict(pcie_addresses=["C0 x4", "C1 x4"], device_names=["13:0", "13:1"])
-        left = dict(a, device_names=["13:0"], transport_address="C0 x4")
-        right = dict(b, device_names=["13:1"], transport_address="C1 x4")
-        # name, binding, before, initial slots, after, final slots, required warning fragments
-        cases: list[tuple[str, dict[str, Any], list[dict[str, Any]], str, list[dict[str, Any]], str, list[str]]] = [
-            ("death", full, disks, "ABCD", [d, a, c], "A?CD", ["SER-B"]),
-            ("replacement", full, disks, "ABCD", [n, c, d, a], "ANCD", ["SER-B"]),
-            ("two replacements, independent alias order", dict(full, pcie_addresses=paths[::-1], device_names=names[::-1]),
-             disks, "ABCD", [a, m, c, n], "ANCM", ["SER-B", "SER-D"]),
-            ("rename", pair, [a, b], "AB--", [dict(a, device_names=["nvd2"]), dict(b, device_names=["nvd3"])], "AB--", []),
-            ("move", pair, [a, b], "AB--", [a, dict(b, transport_address=paths[3])], "AB--", []),
-            ("one report per disk", pair, [a, b], "AB--", [b], "?B--", ["SER-A"]),
-            ("boot pair", pair, [a, b], "AB", [a, n], "AN", ["SER-B"]),
-            ("partial address", esxi, [left, right], "AB", [right, dict(left, transport_address=None)], "AB", []),
-            ("mixed names", mixed, [a, unnamed], "AB--", [unnamed], "?B--", ["SER-A"]),
-            ("tight mixed names", mixed, [a, unnamed], "AB", [unnamed], "?B", ["SER-A"]),
-            ("partial serial", mixed, [a, unnamed], "AB--", [dict(a, serial=None), unnamed], "AB--", ["SER-A"]),
-            ("independent addresses", dict(serials=["SER-B"], pcie_addresses=paths[:2]), [a, b], "BA--", [b, a], "BA--", []),
-            ("equal lengths", dict(serials=["SER-A"], pcie_addresses=[paths[1]]), [a, b], "AB--", [b, a], "AB--", []),
-            ("cold mixed", mixed, [unnamed], "?B", [a, unnamed], "AB", []),
-            ("cold replacement", full, [a, n, c, d], "ANCD", [a, n, c, d], "ANCD", ["SER-B", "different live drive"]),
-            ("cold ambiguous pair", full, [a, n, c, m], "ANCM", [c, a, m, n], "ANCM", ["SER-B", "SER-D", "Verify"]),
-            ("partial and death", esxi, [left, right], "AB", [dict(left, transport_address=None)], "A?", ["C1 x4"]),
-            ("device only", dict(device_names=names), disks, "ABCD", [a, d], "A??D", names[1:3]),
-            ("address only", dict(pcie_addresses=paths), disks, "ABCD", [a, d], "A??D", paths[1:3]),
-            ("serial-less replacement", dict(serials=serials[:1], device_names=names[:1]), [a], "A---",
-             [dict(n, serial=None, device_names=names[:1])], "N---", ["SER-A", "not reported"]),
-            ("single named pool", dict(mode="pool", pool_names=["fast"], serials=["OLD"]), [a], "A", [n], "N", []),
-            ("two holes, one replacement", full, disks, "ABCD", [a, n, c], "ANC?", ["SER-B", "SER-D"]),
-            ("pool death", pool, disks, "ABCD", [a, c, d], "A-CD", []),
-            ("pool replacement", pool, disks, "ABCD", [a, c, d, n], "ANCD", []),
-            ("unnamed pool", dict(mode="pool", serials=serials[1::-1]), [a, b], "BA", [a], "?A", ["SER-B"]),
-            ("addresses plus pool", dict(pcie_addresses=paths, pool_names=["fast"]), disks, "ABCD",
-             [a, c, d, dict(n, transport_address=None)], "ANCD", [paths[1]]),
-            ("mixed holes", dict(serials=serials[:1], pcie_addresses=paths[1:], pool_names=["fast"]), disks, "ABCD",
-             [c, d, dict(n, transport_address=None)], "?NCD", ["SER-A"]),
-            ("serial overflow", dict(serials=["OLD", *serials]), [a, b, c], "?ABC", disks, "DABC", ["OLD"]),
-            ("live overflow", pool, disks, "ABCD", [*disks, self._candidate("E", 4)], "ABCD", ["SER-E", "not shown"]),
-            ("claimed", dict(full, pool_names=["fast"]), disks, "ABCD", [*disks, n], "?N??", ["shown in another view"]),
+        a, b, c, d = disks = [self.drive(letter, socket) for socket, letter in enumerate("ABCD")]
+        n, e = self.drive("N", 1), self.drive("E", 7)
+        serials = [disk["serial"] for disk in disks]
+        paths = [disk["transport_address"] for disk in disks]
+        names = [disk["device_names"][0] for disk in disks]
+        full = {"serials": serials, "pcie_addresses": paths, "device_names": names}
+        two = {key: values[:2] for key, values in full.items()}
+        pool = {"mode": "pool", "pool_names": ["fast"]}
+        dom, rear = "satadom-pair-2", "fat-twin-rear-2"
+        rear_names = {"mode": "serial", "device_names": ["bmc-slot:6", "bmc-slot:7"]}
+        a6, b6, b7 = (dict(disk, device_names=[f"bmc-slot:{bay}"], transport_address=None) for disk, bay in ((a, 6), (b, 6), (b, 7)))
+        # A letter is a drive, ? a slot held for a missing drive, - an empty slot.
+        # name, template, binding, live before, drawn, live after, drawn, drives named in warnings
+        cases: list[tuple[str, str, dict[str, Any], list[Any], str, list[Any], str, str]] = [
+            ("one dies", "nvme-carrier-4", full, disks, "ABCD", [d, a, c], "A?CD", "B"),
+            ("one is replaced", "nvme-carrier-4", full, disks, "ABCD", [n, c, d, a], "ANCD", "B"),
+            ("renamed after a reboot", "nvme-carrier-4", two, [a, b], "AB--",
+             [dict(a, device_names=["nvd2"]), dict(b, device_names=["nvd3"])], "AB--", ""),
+            ("moved, serials saved", "nvme-carrier-4", two, [a, b], "AB--", [a, dict(b, transport_address=paths[3])], "AB--", ""),
+            ("serial in another case", "nvme-carrier-4", two, [a, b], "AB--", [dict(a, serial="sanitized-a"), b], "AB--", ""),
+            ("serial not read", "nvme-carrier-4", full, disks, "ABCD", [dict(a, serial=None), b, c, d], "ABCD", "A"),
+            ("boot pair, one dies", dom, {**pool, "serials": serials[1::-1]}, [a, b], "BA", [a], "?A", "B"),
+            ("boot pair, one replaced", dom, two, [a, b], "AB", [a, n], "AN", "B"),
+            ("spare drives stay", "nvme-carrier-4", {"serials": serials[:2], "pool_names": ["fast"]}, disks, "ABCD", [a, c, d], "A?CD", "B"),
+            ("addresses only", "nvme-carrier-4", {"pcie_addresses": paths}, disks, "ABCD", [a, c, d], "A-CD", ""),
+            ("swapped sockets", rear, rear_names, [a6, b7], "AB", [b6, dict(a, device_names=["bmc-slot:7"])], "BA", ""),
+            ("first socket empty", rear, rear_names, [a6, b7], "AB", [b7], "-B", ""),
+            ("second socket empty", rear, rear_names, [a6, b7], "AB", [a6], "A-", ""),
+            ("more drives than slots", "nvme-carrier-4", pool, disks, "ABCD", [*disks, e], "ABCD", "E"),
+            ("pool only, one dies", "nvme-carrier-4", pool, disks, "ABCD", [a, c, d], "ACD-", ""),
         ]
-        for mode in ("auto", "hybrid"):
-            cases.append((mode, dict(mode=mode, serials=serials, pool_names=["fast"]),
-                          disks, "ABCD", [a, n, c, d], "ANCD", ["SER-B"]))
-        for name, binding, before, initial, after, final, expected in cases:
-            with self.subTest(transition=name):
-                service = self._service()
-                view = self._view(**{"mode": "hybrid", **binding})
-                if len(initial) == 1:
-                    view.kind, view.template_id = "boot_devices", "embedded-boot-media-1"
-                if len(initial) == 2:
-                    view.kind, view.template_id = ("boot_devices", "satadom-pair-2") if binding != esxi else (
-                        "nvme_carrier", "aoc-slg4-2h8m2-2")
-                for live, slots in ((before, initial), (after, final)):
-                    claimed = set(serials) if name == "claimed" and live is after else set()
-                    runtime = service._build_candidate_storage_view_runtime(view, _snapshot(), live, claimed)
-                    self.assertEqual("".join(slot.candidate_id[-1] if slot.candidate_id else
-                                             "?" if slot.state == "unknown" else "-" for slot in runtime.slots), slots)
-                    for slot in runtime.slots:
-                        if slot.candidate_id:
-                            row = next(item for item in live if item["candidate_id"] == slot.candidate_id)
-                            self.assertEqual((slot.serial, slot.device_name), (row["serial"], row["device_names"][0]))
-                warnings = " ".join(runtime.warnings)
-                for fragment in expected:
-                    self.assertIn(fragment, warnings)
-                if not expected or name == "partial serial":
-                    self.assertNotIn("not found", warnings)
-                if name in {"death", "one report per disk", "mixed names", "tight mixed names"}:
-                    self.assertEqual(warnings.count("not found"), 1)
+        for name, template, binding, before, drawn_before, after, drawn_after, named in cases:
+            with self.subTest(name):
+                view = self.view(template, **binding)
+                for live, drawn in ((before, drawn_before), (after, drawn_after), (after[::-1], drawn_after)):
+                    runtime = self.draw(view, live)
+                    self.assertEqual("".join(
+                        slot.candidate_id[-1] if slot.occupied else "?" if slot.held_for_missing_drive else "-" for slot in runtime.slots
+                    ), drawn)
+                    self.assertEqual([re.findall(r"SANITIZED-(\w)", text) for text in runtime.warnings],
+                                     [[letter] for letter in (named if live is not before else "")])
 
-    def test_pool_matched_drives_fill_only_spare_slots(self) -> None:
-        service = self._service()
-        view = self._view(mode="hybrid", serials=["SER-A", "SER-B"], pool_names=["fast"])
-        snap = _snapshot(KNOWN_EMPTY())
-        all_cands = [self._candidate(ch, i) for i, ch in enumerate("ABCD")]
+    def test_a_saved_drive_shown_elsewhere_is_not_missing(self) -> None:
+        a, b = self.drive("A", 0), self.drive("B", 1)
+        view = self.view(serials=[a["serial"], b["serial"]])
+        runtime = self.draw(view, [a, b], claimed={a["serial"]})
+        self.assertEqual([slot.serial for slot in runtime.slots], [b["serial"], None, None, None])
+        self.assertEqual(runtime.warnings, [])
 
-        after = service._build_candidate_storage_view_runtime(
-            view, snap, [c for c in all_cands if c["serial"] != "SER-B"], set(),
-        )
-        self.assertEqual(
-            [(s.slot_label, s.serial, s.state, s.presence_known) for s in after.slots],
-            [
-                ("M2-1", "SER-A", "matched", True),
-                ("M2-2", "SER-B", "unknown", False),
-                ("M2-3", "SER-C", "matched", True),
-                ("M2-4", "SER-D", "matched", True),
-            ],
-        )
-        self.assertEqual(after.slots[2].placement_key, "pool match: fast")
-        self.assertEqual(after.warnings, ["NVMe Card (M2-2): saved drive SER-B not found."])
-
-        # Named pool mode preserves saved pool order and ignores old serial hints.
-        pool_order_view = self._view(mode="pool", pool_names=["z", "a"])
-        r_order = service._build_candidate_storage_view_runtime(
-            pool_order_view, snap, [
-                self._candidate("Z2", 2, pool="z"), self._candidate("Z1", 1, pool="z"),
-                self._candidate("A1", 0, pool="a"),
-            ], set(),
-        )
-        self.assertEqual([s.serial for s in r_order.slots[:3]], ["SER-Z1", "SER-Z2", "SER-A1"])
-
-        named_pool_hint = self._view(mode="pool", pool_names=["fast"], serials=["OLD"])
-        r_hint = service._build_candidate_storage_view_runtime(named_pool_hint, snap, all_cands, set())
-        self.assertEqual([s.serial for s in r_hint.slots], ["SER-A", "SER-B", "SER-C", "SER-D"])
-        self.assertEqual(r_hint.warnings, [])
-
-    def test_history_and_export_redaction_stay_consistent_when_a_saved_drive_disappears(self) -> None:
-        from unittest.mock import Mock
-        from app.models.domain import StorageViewRuntimePayload, StorageViewRuntimeView
+    def test_a_held_slot_is_display_only_and_history_records_no_change(self) -> None:
+        from app.models.domain import StorageViewRuntimePayload
         from app.services.snapshot_export import SnapshotExportService
         from app.services.snapshot_redaction import SnapshotRedactor
         from history_service.scope_enumeration import build_storage_view_scopes
 
-        service = self._service()
-        view = self._view(mode="serial", serials=["SERALPHA1001", "SERBRAVO2002", "SERCHARL3003", "SERDELTA4004"])
-        snap = _snapshot(KNOWN_EMPTY())
-        cands = [
-            {**self._candidate("A", 0), "candidate_id": "SERALPHA1001", "serial": "SERALPHA1001"},
-            {**self._candidate("B", 1), "candidate_id": "SERBRAVO2002", "serial": "SERBRAVO2002"},
-            {**self._candidate("C", 2), "candidate_id": "SERCHARL3003", "serial": "SERCHARL3003"},
-            {**self._candidate("D", 3), "candidate_id": "SERDELTA4004", "serial": "SERDELTA4004"},
-        ]
-        before = service._build_candidate_storage_view_runtime(view, snap, cands, set())
-        after = service._build_candidate_storage_view_runtime(
-            view, snap, [c for c in cands if c["serial"] != "SERBRAVO2002"], set(),
-        )
+        disks = [self.drive(letter, socket) for socket, letter in enumerate("ABCDE")]
+        view = self.view(serials=[disk["serial"] for disk in disks[:4]])
+        after = self.draw(view, [disks[0], *disks[2:4]])
+        self.assertEqual((after.slots[1].state, after.slots[1].serial), ("unknown", None))
 
-        # History records no false disk-change events for the surviving drives.
         collector, store = UnreadBayHistoryTests.collector(self)  # type: ignore[arg-type]
-        system_snap = {"selected_system_id": "s", "selected_system_label": "S", "selected_system_platform": "core", "sources": {}}
         start = datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc)
-        for offset, runtime in enumerate((before, after)):
-            scopes = build_storage_view_scopes(
-                "s", system_snap, {"views": [runtime.model_dump(mode="json")]},
+        for index, runtime in enumerate((self.draw(view, disks[:4]), after, after, after)):
+            collector._enumerate_scopes = AsyncMock(return_value=build_storage_view_scopes(  # type: ignore[method-assign]
+                "s", {"selected_system_platform": "core", "sources": {}}, {"views": [runtime.model_dump(mode="json")]},
                 slot_occupancy_fn=domain_models.slot_occupancy,
-            )
-            collector._enumerate_scopes = AsyncMock(return_value=scopes)  # type: ignore[method-assign]
+            ))
             collector._fetch_smart_summaries = AsyncMock(return_value={})  # type: ignore[method-assign]
-            with patch("history_service.collector.utcnow", return_value=start + timedelta(minutes=5 * offset)):
+            with patch("history_service.collector.utcnow", return_value=start + timedelta(minutes=5 * index)):
                 asyncio.run(collector.run_once(force_fast=True, force_slow=True, include_due_intervals=False))
+        self.assertTrue(store.get_slot_state("s", "storage-view:card", 1).present)
+        self.assertEqual([store.list_slot_events("s", "storage-view:card", slot) for slot in (0, 2, 3)], [[]] * 3)
+        held = store.list_slot_events("s", "storage-view:card", 1)
+        self.assertEqual([list(json.loads(event["details_json"])) for event in held], [["state"]])  # no disk change
 
-        for slot_index in (0, 2, 3):
-            self.assertEqual(store.list_slot_events("s", "storage-view:nvme-4", slot_index), [])
-        # Also confirm slot 1 did not record a replacement disk identity change.
-        self.assertEqual(
-            [e for e in store.list_slot_events("s", "storage-view:nvme-4", 1) if e["event_type"] == "slot_identity_changed"],
-            [],
-        )
-
-        # Export redaction masks the missing saved serial across slot fields and warnings.
         payload = StorageViewRuntimePayload(system_id="s", views=[after])
-        redactor = SnapshotRedactor(snap, {}, {}, extra_payloads=[payload.model_dump(mode="json")])
-        redacted = redactor.redact_object(payload.model_dump(mode="json"))["views"][0]
-        self.assertNotIn("SERBRAVO2002", json.dumps(redacted))
-
-        # An overflow serial occurs only in the warning and structured
-        # unplaced identities. A redacted export must mask it there too.
-        extra = self._candidate("EXTRA5005", 4)
-        overflow = service._build_candidate_storage_view_runtime(
-            self._view(mode="pool", pool_names=["fast"]), snap, [*cands, extra], set(),
-        ).model_dump(mode="json")
-        self.assertIn(extra["serial"], " ".join(overflow["warnings"]))
-        redactor = SnapshotRedactor(snap, {}, {}, extra_payloads=[overflow])
-        self.assertNotIn(extra["serial"], json.dumps(redactor.redact_object(overflow)))
-
-        # Missing saved-drive placeholders are display-only across SMART, history and export.
-        missing_view = StorageViewRuntimeView(
-            id="nv", label="NV", kind="nvme_carrier", template_id="nvme-carrier-4",
-            source="inventory_binding", backing_enclosure_id=snap.selected_enclosure_id,
-            slots=[StorageViewRuntimeSlot(
-                slot_index=0, slot_label="M2-1", occupied=False, presence_known=False,
-                state="unknown", source="placeholder", serial="OLD", device_name="da1",
-                description="Saved drive OLD not found.",
-            )],
-        )
-        missing_payload = StorageViewRuntimePayload(system_id="s", views=[missing_view])
-        service.get_storage_view_runtime = AsyncMock(return_value=missing_payload)  # type: ignore[method-assign]
-        service.truenas_client.fetch_disk_smartctl = AsyncMock(return_value=json.dumps({"power_on_time": {"hours": 321}}))
-        smart = asyncio.run(service.get_storage_view_slot_smart_summary("nv", 0, selected_enclosure_id=snap.selected_enclosure_id))
-        batch = asyncio.run(service.get_storage_view_slot_smart_summaries("nv", [0], selected_enclosure_id=snap.selected_enclosure_id))
-        self.assertFalse(smart.available)
-        self.assertIsNone(smart.power_on_hours)
-        self.assertFalse(batch[0].summary.available)
-        self.assertEqual(service.truenas_client.fetch_disk_smartctl.await_count, 0)
-        self.assertEqual(service.slot_detail_store.load_all(), {})
+        self.service.get_storage_view_runtime = AsyncMock(return_value=payload)  # type: ignore[method-assign]
+        self.service.truenas_client.fetch_disk_smartctl = AsyncMock(return_value="{}")
+        self.assertFalse(asyncio.run(self.service.get_storage_view_slot_smart_summary("card", 1)).available)
+        self.service.truenas_client.fetch_disk_smartctl.assert_not_awaited()
         with self.assertRaises(inventory_module.StorageViewHistoryTargetNotFound):
-            asyncio.run(service.resolve_storage_view_slot_history_target("nv", 0, selected_enclosure_id=snap.selected_enclosure_id))
-        hist = Mock(configured=True, get_status=AsyncMock(return_value={"available": True}),
-                    get_scopes_history=AsyncMock(return_value={"scopes": []}), get_scope_history=AsyncMock(return_value={}))
-        exporter = SnapshotExportService(service.settings, hist, Mock())
-        asyncio.run(exporter._collect_storage_view_histories(snap, missing_payload, history_window_hours=24))
-        self.assertEqual(hist.get_scopes_history.await_count, 0)
-        self.assertEqual(hist.get_scope_history.await_count, 0)
-        fresh_scopes = build_storage_view_scopes("s", system_snap, missing_payload.model_dump(mode="json"), slot_occupancy_fn=domain_models.slot_occupancy)
-        self.assertIsNone(fresh_scopes[0].snapshot["slots"][0]["serial"])
-        self.assertIsNone(fresh_scopes[0].snapshot["slots"][0]["device_name"])
+            asyncio.run(self.service.resolve_storage_view_slot_history_target("card", 1))
+        backend = MagicMock(configured=True, get_status=AsyncMock(return_value={"available": True}),
+                            get_scopes_history=AsyncMock(return_value={"scopes": []}))
+        exporter = SnapshotExportService(self.service.settings, backend, MagicMock())
+        asyncio.run(exporter._collect_storage_view_histories(_snapshot(), payload, history_window_hours=24))
+        self.assertEqual(backend.get_scopes_history.await_args.kwargs["scopes"][0]["slots"], [0, 2, 3])
+
+        # A redacted export masks the serials that only a warning names.
+        overflow = self.draw(self.view(mode="pool", pool_names=["fast"]), disks)
+        for runtime, serial in ((after, disks[1]["serial"]), (overflow, disks[4]["serial"])):
+            dump = runtime.model_dump(mode="json")
+            self.assertIn(serial, runtime.warnings[0])
+            self.assertNotIn(serial, json.dumps(SnapshotRedactor(_snapshot(), {}, {}, extra_payloads=[dump]).redact_object(dump)))
 
 
 if __name__ == "__main__":

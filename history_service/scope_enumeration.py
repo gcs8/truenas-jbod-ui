@@ -129,7 +129,6 @@ def build_storage_view_scopes(
                 continue
             occupancy = slot_occupancy_fn(slot_payload)
             occupied = occupancy == "present"
-            display_only_missing = normalize_text(slot_payload.get("source")) == "placeholder" and occupancy == "unknown"
             slot_payloads.append(
                 {
                     "slot": slot_index,
@@ -140,16 +139,16 @@ def build_storage_view_scopes(
                     **({"presence_known": False} if occupancy == "unknown" else {}),
                     "state": normalize_text(slot_payload.get("state")) or ("matched" if occupied else "empty"),
                     "identify_active": False,
-                    "device_name": None if display_only_missing else normalize_text(slot_payload.get("device_name")),
-                    "serial": None if display_only_missing else normalize_text(slot_payload.get("serial")),
-                    "model": None if display_only_missing else normalize_text(slot_payload.get("model")),
-                    "gptid": None if display_only_missing else normalize_text(slot_payload.get("gptid")),
-                    "persistent_id_label": None if display_only_missing else normalize_text(slot_payload.get("persistent_id_label")),
-                    "logical_unit_id": None if display_only_missing else normalize_text(slot_payload.get("logical_unit_id")),
-                    "sas_address": None if display_only_missing else normalize_text(slot_payload.get("sas_address")),
-                    "pool_name": None if display_only_missing else normalize_text(slot_payload.get("pool_name")),
+                    "device_name": normalize_text(slot_payload.get("device_name")),
+                    "serial": normalize_text(slot_payload.get("serial")),
+                    "model": normalize_text(slot_payload.get("model")),
+                    "gptid": normalize_text(slot_payload.get("gptid")),
+                    "persistent_id_label": normalize_text(slot_payload.get("persistent_id_label")),
+                    "logical_unit_id": normalize_text(slot_payload.get("logical_unit_id")),
+                    "sas_address": normalize_text(slot_payload.get("sas_address")),
+                    "pool_name": normalize_text(slot_payload.get("pool_name")),
                     "vdev_name": None,
-                    "health": None if display_only_missing else normalize_text(slot_payload.get("health")),
+                    "health": normalize_text(slot_payload.get("health")),
                     "topology_label": normalize_text(slot_payload.get("description"))
                     or normalize_text(slot_payload.get("placement_key")),
                 }

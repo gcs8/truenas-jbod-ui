@@ -27,7 +27,7 @@ from app.metrics import (
     observe_snapshot_export_cache_request,
     observe_snapshot_export_cache_size,
 )
-from app.models.domain import InventorySnapshot, SasFabricSnapshot, StorageViewRuntimePayload, is_missing_saved_drive_slot
+from app.models.domain import InventorySnapshot, SasFabricSnapshot, StorageViewRuntimePayload
 from app.perf import add_perf_metadata, perf_stage
 from app.services.history_backend import HistoryBackendClient
 from app.services.snapshot_redaction import (
@@ -1712,6 +1712,10 @@ class SnapshotExportService:
             "window": history_window_hours if history_window_hours is not None else "all",
             "storage_view_runtime": self._dump_model_cached(storage_view_runtime, _dump_cache),
         }
+        storage_view_runtime = storage_view_runtime.model_copy(update={"views": [
+            view.model_copy(update={"slots": [slot for slot in view.slots if not slot.held_for_missing_drive]})
+            for view in storage_view_runtime.views
+        ]})
         history_cache_key = "storage-views|" + hashlib.sha1(
             json.dumps(cache_key_basis, sort_keys=True, separators=(",", ":")).encode("utf-8")
         ).hexdigest()
@@ -1735,8 +1739,6 @@ class SnapshotExportService:
                 payload: dict[str, dict[str, Any]] = {}
                 for runtime_view in storage_view_runtime.views:
                     for runtime_slot in runtime_view.slots:
-                        if is_missing_saved_drive_slot(runtime_slot):
-                            continue
                         history_slot, history_enclosure_id = self._storage_view_history_target(
                             runtime_view,
                             runtime_slot,
@@ -1757,8 +1759,6 @@ class SnapshotExportService:
         all_display_targets: dict[tuple[str | None, int], list[int]] = {}
         for runtime_view in storage_view_runtime.views:
             for runtime_slot in runtime_view.slots:
-                if is_missing_saved_drive_slot(runtime_slot):
-                    continue
                 history_slot, history_enclosure_id = self._storage_view_history_target(
                     runtime_view,
                     runtime_slot,
@@ -1804,8 +1804,6 @@ class SnapshotExportService:
             display_slot_by_target: dict[tuple[str | None, int], list[int]] = {}
             slots_by_enclosure: dict[str | None, set[int]] = {}
             for runtime_slot in runtime_view.slots:
-                if is_missing_saved_drive_slot(runtime_slot):
-                    continue
                 history_slot, history_enclosure_id = self._storage_view_history_target(
                     runtime_view,
                     runtime_slot,
@@ -1814,8 +1812,6 @@ class SnapshotExportService:
                 slots_by_enclosure.setdefault(history_enclosure_id, set()).add(history_slot)
                 display_slot_by_target.setdefault((history_enclosure_id, history_slot), []).append(runtime_slot.slot_index)
 
-            if not slots_by_enclosure:
-                continue
             for history_enclosure_id, history_slots in slots_by_enclosure.items():
                 scope_history = await self.history_backend.get_scope_history(
                     system_id=system_id,

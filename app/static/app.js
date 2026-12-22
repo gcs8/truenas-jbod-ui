@@ -3923,7 +3923,6 @@
     if (
       !isLiveStyledStorageView(view)
       || !slot
-      || slot.source === "placeholder"
       || storageViewSlotIsManualOnly(slot)
       || !Number.isInteger(slot.snapshot_slot)
     ) {
@@ -4239,7 +4238,7 @@
     const storageViewSlot = selectedStorageView ? getSelectedStorageViewRuntimeSlot(state.selectedSlot) : null;
     const windowHours = currentHistoryWindowHours();
     if (selectedStorageView && storageViewSlot) {
-      if (storageViewSlot.source === "placeholder" && slotOccupancy(storageViewSlot) === "unknown") return null;
+      if (selectedStorageView.source === "inventory_binding" && slotOccupancy(storageViewSlot) === "unknown") return null;
       const slot = buildStorageViewHistoryContextSlot(selectedStorageView, storageViewSlot);
       const params = storageViewHistoryParams(selectedStorageView);
       if (Number.isInteger(windowHours)) {
@@ -4257,8 +4256,7 @@
     if (!slot) {
       return null;
     }
-    const baseUrl = buildScopedUrl(`/api/slots/${slot.slot}/history`);
-    const url = new URL(baseUrl, window.location.origin);
+    const url = new URL(buildScopedUrl(`/api/slots/${slot.slot}/history`), window.location.origin);
     if (Number.isInteger(windowHours)) {
       url.searchParams.set("window_hours", String(windowHours));
     }
@@ -10170,7 +10168,7 @@
   }
 
   function renderWarnings() {
-    const warnings = [...new Set([...(state.snapshot.warnings || []), ...(getSelectedStorageViewRuntime()?.warnings || [])])];
+    const warnings = [...(state.snapshot.warnings || []), ...(getSelectedStorageViewRuntime()?.warnings || [])];
     warningList.innerHTML = warnings.length
       ? warnings.map((warning) => `<div class="warning-item">${escapeHtml(warning)}</div>`).join("")
       : '<div class="warning-item muted">No warnings.</div>';

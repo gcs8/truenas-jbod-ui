@@ -739,31 +739,19 @@ class InventoryHelpersTests(unittest.TestCase):
         self.assertEqual(storage_view_slot_label(storage_view, 7, selected_profile=profile(0)), "07")
 
     def test_ordered_storage_view_candidates_do_not_mutate_shared_payloads(self) -> None:
-        from app.config import SystemConfig, TrueNASConfig
-        from app.models.domain import InventorySnapshot
-        from app.services.profile_registry import ProfileRegistry
-
         service = object.__new__(InventoryService)
-        service.system = SystemConfig(id="s", truenas=TrueNASConfig(platform="core"))
-        service.profile_registry = ProfileRegistry(Settings())
         storage_view = StorageViewConfig.model_validate(
             {
                 "id": "boot-devices",
                 "label": "Boot devices",
                 "kind": "boot_devices",
-                "template_id": "satadom-pair-2",
+                "template_id": "boot-satadom-2",
                 "binding": {
                     "mode": "hybrid",
                     "device_names": ["ada1"],
                     "pool_names": ["boot-pool"],
                 },
             }
-        )
-        snapshot = InventorySnapshot(
-            selected_system_id="s",
-            selected_system_platform="core",
-            refresh_interval_seconds=60,
-            slots=[],
         )
         candidates = [
             {
@@ -780,11 +768,11 @@ class InventoryHelpersTests(unittest.TestCase):
             },
         ]
 
-        runtime = service._build_candidate_storage_view_runtime(storage_view, snapshot, candidates, set())
+        ordered = service._ordered_storage_view_candidates(storage_view, candidates, set())
 
-        self.assertEqual([slot.candidate_id for slot in runtime.slots], ["disk-b", "disk-a"])
-        self.assertEqual(runtime.slots[0].placement_key, "device match: ada1")
-        self.assertEqual(runtime.slots[1].placement_key, "pool match: boot-pool")
+        self.assertEqual([candidate["candidate_id"] for candidate in ordered], ["disk-b", "disk-a"])
+        self.assertEqual(ordered[0]["_placement_key"], "device match: ada1")
+        self.assertEqual(ordered[1]["_placement_key"], "pool match: boot-pool")
         self.assertTrue(all("_placement_key" not in candidate for candidate in candidates))
 
     def test_infer_slot_count_from_layout_counts_visible_slots_instead_of_max_id(self) -> None:

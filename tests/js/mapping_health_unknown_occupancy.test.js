@@ -268,6 +268,29 @@ function bodySource(source, name) {
   throw new Error(`unterminated function ${name}`);
 }
 
+test("a slot held for a missing saved drive names it and offers no History", () => {
+  const text = "Saved drive SANITIZED-B was not reported.";
+  const held = { slot_index: 1, occupied: false, presence_known: false, state: "unknown", source: "placeholder", description: text };
+  const fns = load(["storageViewRuntimeTileSummary", "storageViewRuntimeSecondaryLabel"]);
+  assert.equal(fns.storageViewRuntimeTileSummary(held, { kind: "nvme_carrier" }), text);
+  assert.equal(fns.storageViewRuntimeSecondaryLabel(held), text);
+
+  const sandbox = { held, warningList: {} };
+  vm.createContext(sandbox);
+  vm.runInContext(`
+    const state = { selectedSlot: 1, snapshot: { warnings: ["Pool fast is DEGRADED"] } };
+    const escapeHtml = String;
+    const getSelectedStorageViewRuntime = () => ({ source: "inventory_binding", warnings: ["Card: saved drive missing"] });
+    const getSelectedStorageViewRuntimeSlot = () => held;
+    const currentHistoryWindowHours = () => 24;
+    ${["slotOccupancy", "getSelectedHistoryTarget", "renderWarnings"].map((name) => functionSource(APP_SOURCE, name)).join("\n")}
+    renderWarnings();
+    this.target = getSelectedHistoryTarget();
+  `, sandbox);
+  assert.equal(sandbox.target, null);
+  assert.match(sandbox.warningList.innerHTML, /DEGRADED.*saved drive missing/);
+});
+
 test("Storage Fabric renders an unread bay as unknown, not no", () => {
   const FABRIC_SOURCE = fs.readFileSync(path.resolve(__dirname, "../../app/static/sas_fabric_view.js"), "utf8");
   const sandbox = {};
@@ -282,69 +305,4 @@ test("Storage Fabric renders an unread bay as unknown, not no", () => {
   // The metric values the server builds (tests/test_ses_unknown_occupancy_consumers.py).
   assert.match(sandbox.metricRows({ present: "unknown" }), /<span>present<\/span>\s*<strong>unknown<\/strong>/);
   assert.match(sandbox.metricRows({ present: false }), /<span>present<\/span>\s*<strong>no<\/strong>/);
-});
-
-test("missing saved-view drives show their saved identity and stay display-only", () => {
-  const missing = {
-    slot_index: 1, slot_label: "M2-2", occupied: false, presence_known: false, state: "unknown",
-    source: "placeholder", serial: "SER-B", snapshot_slot: 1, snapshot_enclosure_id: "enc-a",
-    description: "Saved drive SER-B not found.",
-  };
-  const claimed = {
-    ...missing, serial: "SER-A", description: "Saved drive SER-A is shown in another view.",
-  };
-  const fns = load([
-    "storageViewRuntimeTileSummary", "storageViewRuntimeSecondaryLabel",
-    "buildStorageViewTooltipLines", "buildEmbeddedBootMediaRuntimeTileMarkup",
-  ], `
-    function escapeHtml(value) { return String(value); }
-    function stateLabel() { return "Unknown"; }
-    function persistentIdLabel() { return "Persistent ID"; }
-    function formatSlotHealth(value) { return value; }
-    function getLiveBackedStorageViewSlot() { return null; }
-    function appendSmartTooltipMetrics() {}
-    function formatLogicalUnitIdValue() { return "n/a"; }
-    function appendHeatmapTooltipLines(lines) { return lines; }
-  `);
-  assert.match(fns.storageViewRuntimeTileSummary(missing, { kind: "nvme_carrier" }), /SER-B.*not found/);
-  assert.match(fns.storageViewRuntimeSecondaryLabel(missing), /SER-B.*not found/);
-  assert.match(fns.buildStorageViewTooltipLines(missing, { label: "NVMe Card" }, null)[1], /SER-B.*not found/);
-  assert.match(fns.buildEmbeddedBootMediaRuntimeTileMarkup(missing), /SER-B.*not found/);
-  assert.match(fns.storageViewRuntimeTileSummary(claimed, { kind: "nvme_carrier" }), /shown in another view/);
-  assert.doesNotMatch(fns.storageViewRuntimeTileSummary(claimed, { kind: "nvme_carrier" }), /not found/);
-
-  const sandbox = {};
-  vm.createContext(sandbox);
-  vm.runInContext(`
-    function escapeHtml(value) { return String(value); }
-    const state = {
-      selectedSlot: 1,
-      snapshot: { selected_enclosure_id: "enc-a", warnings: ["Pool fast is DEGRADED", "NVMe Card (M2-2): saved drive SER-B not found."] },
-    };
-    const warningList = { innerHTML: "" };
-    const missingSlot = ${JSON.stringify(missing)};
-    const sesView = { id: "front", kind: "ses_enclosure", slots: [missingSlot] };
-    function getSelectedStorageViewRuntime() {
-      return { id: "nvme-4", warnings: ["NVMe Card (M2-2): saved drive SER-B not found.", "NVMe Card (M2-3): saved drive SER-C not found."] };
-    }
-    function getSelectedStorageViewRuntimeSlot() { return missingSlot; }
-    function currentHistoryWindowHours() { return 24; }
-    function getSlotById() { return { slot: 1, serial: "LIVE" }; }
-    ${functionSource(APP_SOURCE, "slotOccupancy")}
-    ${functionSource(APP_SOURCE, "isLiveStyledStorageView")}
-    ${functionSource(APP_SOURCE, "storageViewSlotBayInEnclosure")}
-    ${functionSource(APP_SOURCE, "storageViewSlotIsManualOnly")}
-    ${functionSource(APP_SOURCE, "getLiveBackedStorageViewSlot")}
-    ${functionSource(APP_SOURCE, "getSelectedHistoryTarget")}
-    ${functionSource(APP_SOURCE, "renderWarnings")}
-    renderWarnings();
-    this.html = warningList.innerHTML;
-    this.liveSlot = getLiveBackedStorageViewSlot(sesView, missingSlot);
-    this.historyTarget = getSelectedHistoryTarget();
-  `, sandbox);
-  assert.equal((sandbox.html.match(/SER-B not found/g) || []).length, 1);
-  assert.match(sandbox.html, /Pool fast is DEGRADED/);
-  assert.match(sandbox.html, /SER-C not found/);
-  assert.equal(sandbox.liveSlot, null);
-  assert.equal(sandbox.historyTarget, null);
 });

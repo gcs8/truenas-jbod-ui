@@ -23569,8 +23569,6 @@ class InventoryDefaultRegressionTests(unittest.IsolatedAsyncioTestCase):
 
     def test_pool_bound_boot_view_without_a_pool_name_places_its_saved_drives(self) -> None:
         service = object.__new__(InventoryService)
-        service.system = SystemConfig(id="s", truenas=TrueNASConfig(platform="core"))
-        service.profile_registry = ProfileRegistry(Settings())
         storage_view = StorageViewConfig.model_validate({
             "id": "boot-doms",
             "label": "Boot SATADOMs",
@@ -23578,20 +23576,14 @@ class InventoryDefaultRegressionTests(unittest.IsolatedAsyncioTestCase):
             "template_id": "satadom-pair-2",
             "binding": {"mode": "pool", "serials": ["SER-B", "SER-A"], "device_names": ["ada1", "ada0"]},
         })
-        snapshot = InventorySnapshot(
-            selected_system_id="s",
-            selected_system_platform="core",
-            refresh_interval_seconds=60,
-            slots=[],
-        )
         candidates = [
             {"candidate_id": f"disk-{name[-1]}", "device_names": [name], "serial": serial, "pool_name": "boot-pool"}
             for name, serial in (("ada0", "SER-A"), ("ada1", "SER-B"), ("ada2", "SER-OTHER"))
         ]
 
-        runtime = service._build_candidate_storage_view_runtime(storage_view, snapshot, candidates, set())
+        ordered = service._ordered_storage_view_candidates(storage_view, candidates, set())
 
-        self.assertEqual([slot.candidate_id for slot in runtime.slots], ["disk-1", "disk-0"])
+        self.assertEqual([candidate["candidate_id"] for candidate in ordered], ["disk-1", "disk-0"])
 
 
 def _issue_949_flash_pool(status: str, member_states: tuple[str, ...]) -> dict:

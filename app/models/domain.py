@@ -46,12 +46,6 @@ def slot_occupancy(slot: Any) -> SlotOccupancy:
     return "present" if flag else "empty"
 
 
-def is_missing_saved_drive_slot(slot: Any) -> bool:
-    """True when a storage-view slot is a display-only placeholder for a missing or claimed saved drive."""
-    source = slot.get("source") if isinstance(slot, Mapping) else getattr(slot, "source", None)
-    return source == "placeholder" and slot_occupancy(slot) == "unknown"
-
-
 def trim_optional_text(value: str | None, *, max_length: int) -> str | None:
     if value is None:
         return None
@@ -1113,6 +1107,11 @@ class StorageViewRuntimeSlot(BaseModel):
     led_supported: bool = False
     slot_size: str | None = None
 
+    @property
+    def held_for_missing_drive(self) -> bool:
+        """A saved view keeps this slot for a drive that was not reported (#1956): display only."""
+        return self.source == "placeholder" and slot_occupancy(self) == "unknown" and not self.manual_mapping_only
+
 
 class StorageViewRuntimeView(BaseModel):
     id: str
@@ -1144,7 +1143,8 @@ class StorageViewRuntimeView(BaseModel):
     backing_enclosure_label: str | None = None
     notes: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list, exclude_if=lambda value: not value)
-    unplaced_drives: list[dict[str, str]] = Field(default_factory=list, exclude_if=lambda value: not value)
+    # Structured, so that a redacted export can mask the serials named in a warning.
+    unplaced_drives: list[dict[str, str | None]] = Field(default_factory=list, exclude_if=lambda value: not value)
     matched_count: int = 0
     slot_count: int = 0
     slots: list[StorageViewRuntimeSlot] = Field(default_factory=list)
