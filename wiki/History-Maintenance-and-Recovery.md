@@ -26,13 +26,13 @@ Segmented history operations fail closed because these delete, purge, and adopt 
 
 ## Purge orphaned data
 
-Use `Purge Orphaned Data` when a system no longer exists in `config.yaml` and you no longer need its history.
+Use `Preview Orphan Purge` when a system no longer exists in `config.yaml` and you no longer need its history.
 
 The action removes rows only for `system_id` values that are absent from the saved configuration. It does not remove rows for active saved systems.
 
 ## Adopt removed system history
 
-Use `Adopt Removed System History` after renaming a saved system or recreating the same appliance under a new ID.
+Use `Move history` after renaming a saved system or recreating the same appliance under a new ID.
 
 1. Select one orphaned source `system_id`.
 2. Select one current saved target `system_id`.
@@ -196,7 +196,7 @@ rolling back across such a change. Take the backup before upgrading; see
 
 1. Save the replacement system under the new `system_id`.
 2. Delete the old system with `Delete`. Leave `Also delete its history` unchecked.
-3. Run `Adopt Removed System History` from the old ID to the new ID.
+3. Run `Move history` from the old ID to the new ID.
 4. Verify the target system's history.
 
 ### Start with no old history
@@ -209,7 +209,7 @@ rolling back across such a change. Take the backup before upgrading; see
 ### Remove history from deleted test systems
 
 1. Delete the stale saved system entries without purging.
-2. Open `Purge Orphaned Data`.
+2. Select `Preview Orphan Purge`.
 3. Confirm that only the intended orphaned IDs appear.
 4. Run the purge and verify current systems still have history.
 

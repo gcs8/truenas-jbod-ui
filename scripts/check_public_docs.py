@@ -49,15 +49,18 @@ FIRST_INSTALL_DOCS = (
     "wiki/Quick-Start.md",
     "wiki/Docker-and-GHCR-Deployment.md",
 )
+IMAGE_REPO = "ghcr.io/gcs8/truenas-jbod-ui"
+DOCKER_REFERENCE_HEADING_PATTERN = re.compile(r"(?m)^## Pick an image reference\s*$")
 STABLE_WRAP_PATTERN = re.compile(r"^RELEASE_WRAP_(\d+)\.(\d+)\.(\d+)\.md$")
 COMPOSE_URL_VERSION_PATTERN = re.compile(
-    r"https://raw\.githubusercontent\.com/gcs8/truenas-jbod-ui/(v\d+\.\d+\.\d+)/docker-compose\.yml"
+    r"https://raw\.githubusercontent\.com/gcs8/truenas-jbod-ui/([^\s`'\"()<>]+)/docker-compose\.yml"
 )
-IMAGE_TAG_VERSION_PATTERN = re.compile(
-    r"JBOD_UI_IMAGE=ghcr\.io/gcs8/truenas-jbod-ui:(v\d+\.\d+\.\d+)"
+IMAGE_ASSIGNMENT_PATTERN = re.compile(
+    r"^\s*(?:export\s+)?JBOD_UI_IMAGE=(?P<value>[^\n#]*)",
+    re.MULTILINE,
 )
 HOME_INSTALL_VERSION_PATTERN = re.compile(
-    r"(?i)(?:new installations?|beginner installation)[^.]*?`(v\d+\.\d+\.\d+)`"
+    r"(?i)(?:new installations?|beginner installation)[^.`]*?`([^`]+)`"
 )
 RUNTIME_CREATED_PATHS = {".env", "compose.yaml"}
 UNSLOP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -212,6 +215,7 @@ def latest_published_release(root: Path) -> str | None:
             rows = [line.split("|") for line in text.splitlines() if line.startswith("| GHCR publish verification |")]
             if (
                 len(rows) == 1
+                and len(rows[0]) >= 5
                 and [cell.strip() for cell in rows[0][1:3]] == ["GHCR publish verification", "yes"]
                 and rows[0][4].strip() == "Pass"
             ):
@@ -234,10 +238,49 @@ def _read_setup_builder_tag(path: Path) -> str | None:
     return None
 
 
+def _extract_image_assignments(text: str) -> list[str]:
+    values: list[str] = []
+    for match in IMAGE_ASSIGNMENT_PATTERN.finditer(text):
+        value = match.group("value").strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+            value = value[1:-1].strip()
+        values.append(value)
+    return values
+
+
+def _validate_image_assignment(
+    relative_path: str,
+    value: str,
+    latest: str,
+    *,
+    allow_non_version_examples: bool = False,
+) -> str | None:
+    bare = latest.removeprefix("v")
+    expected_tags = {latest, bare}
+    if allow_non_version_examples and value in {
+        f"{IMAGE_REPO}:latest",
+        f"{IMAGE_REPO}@sha256:<64-hex-digest>",
+    }:
+        return None
+    if not value:
+        return f"{relative_path}: JBOD_UI_IMAGE is missing a version pin, expected {latest} or {bare}"
+    if not value.startswith(f"{IMAGE_REPO}:"):
+        return (
+            f"{relative_path}: JBOD_UI_IMAGE assignment {value!r} is missing a pinned "
+            f"{IMAGE_REPO} tag, expected {latest} or {bare}"
+        )
+    tag = value.removeprefix(f"{IMAGE_REPO}:")
+    if tag not in expected_tags:
+        return f"{relative_path}: JBOD_UI_IMAGE pins {tag!r}, expected {latest} or {bare}"
+    return None
+
+
 def check_install_versions(root: Path) -> list[str]:
     latest = latest_published_release(root)
     if latest is None:
         return ["no published stable release wrap found under docs/"]
+    bare = latest.removeprefix("v")
+    expected_versions = {latest, bare}
     errors: list[str] = []
     for relative_path in FIRST_INSTALL_DOCS:
         path = root / relative_path
@@ -251,12 +294,34 @@ def check_install_versions(root: Path) -> list[str]:
         for version in compose_versions:
             if version != latest:
                 errors.append(f"{relative_path}: docker-compose.yml URL pins {version}, expected {latest}")
-        image_versions = IMAGE_TAG_VERSION_PATTERN.findall(text)
-        if not image_versions:
-            errors.append(f"{relative_path}: missing pinned JBOD_UI_IMAGE tag")
-        for version in image_versions:
-            if version != latest:
-                errors.append(f"{relative_path}: JBOD_UI_IMAGE pins {version}, expected {latest}")
+        if relative_path == "wiki/Docker-and-GHCR-Deployment.md":
+            parts = DOCKER_REFERENCE_HEADING_PATTERN.split(text, maxsplit=1)
+            first_assignments = _extract_image_assignments(parts[0])
+            if not first_assignments:
+                errors.append(f"{relative_path}: missing first-install JBOD_UI_IMAGE assignment")
+            for value in first_assignments:
+                error = _validate_image_assignment(
+                    relative_path, value, latest, allow_non_version_examples=False
+                )
+                if error:
+                    errors.append(error)
+            if len(parts) == 2:
+                for value in _extract_image_assignments(parts[1]):
+                    error = _validate_image_assignment(
+                        relative_path, value, latest, allow_non_version_examples=True
+                    )
+                    if error:
+                        errors.append(error)
+        else:
+            assignments = _extract_image_assignments(text)
+            if not assignments:
+                errors.append(f"{relative_path}: missing pinned JBOD_UI_IMAGE assignment")
+            for value in assignments:
+                error = _validate_image_assignment(
+                    relative_path, value, latest, allow_non_version_examples=False
+                )
+                if error:
+                    errors.append(error)
 
     home_path = root / "wiki/Home.md"
     if not home_path.is_file():
@@ -267,8 +332,10 @@ def check_install_versions(root: Path) -> list[str]:
         if not home_versions:
             errors.append("wiki/Home.md: missing new-installation version pin")
         for version in home_versions:
-            if version != latest:
-                errors.append(f"wiki/Home.md: new installation pins {version}, expected {latest}")
+            if version not in expected_versions:
+                errors.append(
+                    f"wiki/Home.md: new installation pins {version}, expected {latest} or {bare}"
+                )
 
     builder_path = root / "scripts/build_setup_builder.py"
     if not builder_path.is_file():

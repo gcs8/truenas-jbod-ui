@@ -115,8 +115,9 @@ The common flow is:
 
 ### Existing systems
 
-Click a saved system (or pick it under **Selected system**) to load it into
-the editor.
+Click a saved system's button to load it into the editor, and check the
+**System ID** shown in the editor before saving. Choosing an entry in
+**Selected system** only updates the summary and **Delete** target.
 
 Use **New system** when you want to create a new system entry instead of
 editing an existing one.
@@ -446,7 +447,7 @@ separate pages so the setup walkthrough stays readable:
   explains full backups, encrypted secret-material exports, debug bundles, and
   safe restore patterns.
 - [[Demo and Offline Workflows|Demo-and-Offline-Workflows]] explains how the
-  local `Add Demo Builder System` seed differs from offline snapshots, debug
+  local `Add a sample system (fake data)` seed differs from offline snapshots, debug
   bundles, full backups, and the public demo site.
 
 The short rule: use the Admin service for real local maintenance, but keep

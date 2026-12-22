@@ -1228,7 +1228,12 @@ class PublicDocsContractTests(unittest.TestCase):
                     encoding="utf-8",
                 )
 
-            def write_pins(tag: str, overrides: dict[str, str] | None = None) -> None:
+            def write_pins(
+                tag: str,
+                overrides: dict[str, str] | None = None,
+                *,
+                docker_first_image: str | None = None,
+            ) -> None:
                 values = {
                     "README.md": tag,
                     "wiki/Quick-Start.md": tag,
@@ -1240,11 +1245,23 @@ class PublicDocsContractTests(unittest.TestCase):
                     values.update(overrides)
                 for rel in ("README.md", "wiki/Quick-Start.md", "wiki/Docker-and-GHCR-Deployment.md"):
                     v = values[rel]
-                    (root / rel).write_text(
-                        f"https://raw.githubusercontent.com/gcs8/truenas-jbod-ui/{v}/docker-compose.yml\n"
-                        f"JBOD_UI_IMAGE=ghcr.io/gcs8/truenas-jbod-ui:{v}\n",
-                        encoding="utf-8",
+                    first_image = (
+                        docker_first_image
+                        if rel == "wiki/Docker-and-GHCR-Deployment.md" and docker_first_image is not None
+                        else f"ghcr.io/gcs8/truenas-jbod-ui:{v}"
                     )
+                    content = (
+                        f"https://raw.githubusercontent.com/gcs8/truenas-jbod-ui/{v}/docker-compose.yml\n"
+                        f"JBOD_UI_IMAGE={first_image}\n"
+                    )
+                    if rel == "wiki/Docker-and-GHCR-Deployment.md":
+                        content += (
+                            "\n## Pick an image reference\n"
+                            "JBOD_UI_IMAGE=ghcr.io/gcs8/truenas-jbod-ui:latest\n"
+                            f"JBOD_UI_IMAGE=ghcr.io/gcs8/truenas-jbod-ui:{v}\n"
+                            "JBOD_UI_IMAGE=ghcr.io/gcs8/truenas-jbod-ui@sha256:<64-hex-digest>\n"
+                        )
+                    (root / rel).write_text(content, encoding="utf-8")
                 (root / "wiki/Home.md").write_text(
                     f"New installations use `{values['wiki/Home.md']}`; follow [[Quick Start|Quick-Start]].\n",
                     encoding="utf-8",
@@ -1263,17 +1280,44 @@ class PublicDocsContractTests(unittest.TestCase):
             self.assertEqual(latest_published_release(root), "v0.24.7")
             self.assertEqual(check_install_versions(root), [])
 
-            for stale_file in (
+            all_five = (
                 "README.md",
                 "wiki/Quick-Start.md",
                 "wiki/Docker-and-GHCR-Deployment.md",
                 "wiki/Home.md",
                 "scripts/build_setup_builder.py",
-            ):
+            )
+            for stale_file in all_five:
                 with self.subTest(stale_file=stale_file):
                     write_pins("v0.24.7", {stale_file: "v0.24.0"})
                     errors = check_install_versions(root)
                     self.assertTrue(errors)
+                    self.assertTrue(any(stale_file in err for err in errors), errors)
+
+            with self.subTest(case="unprefixed_current_accepted"):
+                write_pins("v0.24.7", docker_first_image="ghcr.io/gcs8/truenas-jbod-ui:0.24.7")
+                self.assertEqual(check_install_versions(root), [])
+
+            for label, bad_image in (
+                ("unprefixed_stale", "ghcr.io/gcs8/truenas-jbod-ui:0.24.0"),
+                ("prerelease", "ghcr.io/gcs8/truenas-jbod-ui:v0.24.7-beta.1"),
+                ("missing_tag", "ghcr.io/gcs8/truenas-jbod-ui"),
+                ("latest_in_first_install", "ghcr.io/gcs8/truenas-jbod-ui:latest"),
+            ):
+                with self.subTest(case=label):
+                    write_pins("v0.24.7", docker_first_image=bad_image)
+                    errors = check_install_versions(root)
+                    self.assertTrue(
+                        any("wiki/Docker-and-GHCR-Deployment.md" in err for err in errors),
+                        errors,
+                    )
+
+            with self.subTest(case="next_release_pass_flags_all_five"):
+                write_pins("v0.24.7")
+                write_wrap("docs/RELEASE_WRAP_0.24.8.md", "Pass")
+                self.assertEqual(latest_published_release(root), "v0.24.8")
+                errors = check_install_versions(root)
+                for stale_file in all_five:
                     self.assertTrue(any(stale_file in err for err in errors), errors)
 
 
