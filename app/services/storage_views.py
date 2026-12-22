@@ -202,6 +202,7 @@ def storage_view_slot_label(
     slot_value: int,
     *,
     selected_profile: "EnclosureProfileView | None" = None,
+    default_slot_number_base: int = 0,
 ) -> str:
     template = get_storage_view_template(storage_view.template_id)
     overrides = storage_view.layout_overrides.slot_labels if storage_view.layout_overrides else {}
@@ -216,7 +217,7 @@ def storage_view_slot_label(
         # the live 1-based ones (issue #186).
         label_base = selected_profile.slot_number_base
         if not isinstance(label_base, int):
-            label_base = 0
+            label_base = default_slot_number_base
         return f"{slot_value + label_base:02d}"
     return f"Slot {slot_value + 1}"
 

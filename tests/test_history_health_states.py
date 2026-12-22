@@ -9,15 +9,16 @@ import re
 import sqlite3
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 from history_service import main as history_main
-from history_service.collector import HistoryCollector
+from history_service.collector import HistoryCollector, ScopeSnapshot
 from history_service.config import HistorySettings
-from history_service.diagnostics import RETENTION_FAILURE_SENTENCES
+from history_service.diagnostics import RETENTION_FAILURE_SENTENCES, HistorySourceError
+from history_service.domain import isoformat_utc
 from history_service.segment_catalog import MIGRATION_PENDING_MARKER
 from history_service.store import HistoryStore
 
@@ -32,6 +33,235 @@ def _collector(**settings: Any) -> HistoryCollector:
 class DegradedDefinitionTests(unittest.TestCase):
     def test_a_healthy_collector_is_not_degraded(self) -> None:
         self.assertIsNone(_collector().degraded_reason())
+
+    def test_missing_storcli_with_failed_bmc_reports_bmc_untrusted(self) -> None:
+        snapshot = {
+            "selected_system_platform": "esxi",
+            "sources": {
+                "ssh": {"enabled": True, "ok": False, "required_ok": False, "unavailable_reason": "storcli_missing"},
+                "bmc": {"enabled": True, "ok": False, "message": "BMC timeout"},
+            },
+        }
+        self.assertEqual(HistoryCollector._scope_skip_reason(snapshot), "bmc_untrusted")
+
+    def test_only_missing_storcli_scopes_explain_why_no_bays_were_read(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        path = str(Path(temp.name) / "history.db")
+        collector = HistoryCollector(HistorySettings(sqlite_path=path), HistoryStore(path))
+        scope = ScopeSnapshot("esx", None, None, None, {
+            "selected_system_platform": "esxi",
+            "sources": {"ssh": {"enabled": True, "ok": False, "required_ok": False,
+                                "unavailable_reason": "storcli_missing"}},
+        })
+        with patch.object(collector, "_enumerate_scopes", return_value=[scope]):
+            asyncio.run(collector.run_once(include_due_intervals=False))
+        self.assertRegex(collector.degraded_reason() or "", "No bays.*StorCLI")
+
+    def test_quick_refresh_on_missing_storcli_root_keeps_fleet_healthy(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        path = str(Path(temp.name) / "history.db")
+        collector = HistoryCollector(HistorySettings(sqlite_path=path), HistoryStore(path))
+        esx = ScopeSnapshot("esx", None, None, None, {
+            "selected_system_platform": "esxi",
+            "sources": {"ssh": {"enabled": True, "ok": False, "required_ok": False,
+                                "unavailable_reason": "storcli_missing"}},
+        })
+        nvr = ScopeSnapshot("nvr", None, "nvr-bay", None, {
+            "selected_system_id": "nvr", "selected_system_platform": "linux",
+            "selected_enclosure_id": "nvr-bay",
+            "sources": {"ssh": {"enabled": True, "ok": True, "required_ok": True}},
+            "slots": [{"slot": 0, "present": True, "serial": "SYN-NVR-0", "state": "healthy"}],
+        })
+        with patch.object(collector, "_enumerate_scopes", return_value=[esx, nvr]):
+            asyncio.run(collector.run_once(include_due_intervals=False))
+        self.assertIsNone(collector.degraded_reason())
+        with patch.object(collector, "_enumerate_scopes", return_value=[esx]):
+            asyncio.run(collector.run_once(include_due_intervals=False, cached_root_only=True))
+        self.assertIsNone(collector.degraded_reason())
+
+    def test_restart_with_recorded_missing_storcli_disk_stays_degraded_with_empty_evidence_time(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        path = str(Path(temp.name) / "history.db")
+        store = HistoryStore(path)
+        esx_ok = ScopeSnapshot("esx", None, "esx-bay", None, {
+            "selected_system_id": "esx", "selected_system_platform": "esxi",
+            "selected_enclosure_id": "esx-bay",
+            "sources": {"ssh": {"enabled": True, "ok": True, "required_ok": True}},
+            "slots": [{"slot": 0, "present": True, "serial": "SYN-ESX-0", "state": "fault"}],
+        })
+        esx_missing = ScopeSnapshot("esx", None, "esx-bay", None, {
+            "selected_system_id": "esx", "selected_system_platform": "esxi",
+            "selected_enclosure_id": "esx-bay",
+            "sources": {"ssh": {"enabled": True, "ok": False, "required_ok": False,
+                                "unavailable_reason": "storcli_missing"}},
+        })
+        nvr = ScopeSnapshot("nvr", None, "nvr-bay", None, {
+            "selected_system_id": "nvr", "selected_system_platform": "linux",
+            "selected_enclosure_id": "nvr-bay",
+            "sources": {"ssh": {"enabled": True, "ok": True, "required_ok": True}},
+            "slots": [{"slot": 0, "present": True, "serial": "SYN-NVR-0", "state": "healthy"}],
+        })
+
+        async def smart(scope, _slots, **_kwargs):
+            status = ("FAILED", 60) if scope.system_id == "esx" else ("PASSED", 30)
+            return {0: {"available": True, "smart_health_status": status[0], "temperature_c": status[1]}}
+
+        first = HistoryCollector(HistorySettings(sqlite_path=path), store)
+        with (patch.object(first, "_enumerate_scopes", return_value=[esx_ok, nvr]),
+              patch.object(first, "_fetch_smart_summaries", side_effect=smart)):
+            asyncio.run(first.run_once(force_fast=True, include_due_intervals=False))
+        self.assertEqual(first.last_smart_failure_evidence_disks, 1)
+
+        restarted = HistoryCollector(HistorySettings(sqlite_path=path), store)
+        with (patch.object(restarted, "_enumerate_scopes", return_value=[esx_missing, nvr]),
+              patch.object(restarted, "_fetch_smart_summaries", side_effect=smart)):
+            asyncio.run(restarted.run_once(force_fast=True, include_due_intervals=False))
+        self.assertEqual(restarted.degraded_reason(), "Some history inventory scopes were unavailable; collection was partial.")
+        self.assertIsNone(restarted.last_smart_evidence_at)
+        self.assertIsNone(restarted.last_smart_failure_evidence_at)
+        self.assertIsNone(restarted.last_temperature_evidence_at)
+
+        with patch.object(restarted, "_enumerate_scopes", return_value=[esx_missing, nvr]):
+            asyncio.run(restarted.run_once(include_due_intervals=False))
+        self.assertEqual(restarted.degraded_reason(), "Some history inventory scopes were unavailable; collection was partial.")
+
+        with (patch.object(restarted, "_enumerate_scopes", return_value=[esx_ok, nvr]),
+              patch.object(restarted, "_fetch_smart_summaries", side_effect=smart)):
+            asyncio.run(restarted.run_once(force_fast=True, include_due_intervals=False))
+        self.assertIsNone(restarted.degraded_reason())
+        self.assertEqual(restarted.last_smart_failure_evidence_disks, 1)
+        self.assertIsNotNone(restarted.last_smart_evidence_at)
+
+    def test_restart_with_non_esxi_unread_bay_still_counts_other_host_failure(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        path = str(Path(temp.name) / "history.db")
+        store = HistoryStore(path)
+        lin_ok = ScopeSnapshot("lin", None, "lin-bay", None, {
+            "selected_system_id": "lin", "selected_system_platform": "linux",
+            "selected_enclosure_id": "lin-bay",
+            "sources": {"ssh": {"enabled": True, "ok": True, "required_ok": True}},
+            "slots": [
+                {"slot": 0, "present": True, "serial": "SYN-LIN-0", "state": "healthy"},
+                {"slot": 1, "present": True, "serial": "SYN-LIN-1", "state": "healthy"},
+            ],
+        })
+        lin_unread = ScopeSnapshot("lin", None, "lin-bay", None, {
+            "selected_system_id": "lin", "selected_system_platform": "linux",
+            "selected_enclosure_id": "lin-bay",
+            "sources": {"ssh": {"enabled": True, "ok": True, "required_ok": True}},
+            "slots": [
+                {"slot": 0, "present": True, "serial": "SYN-LIN-0", "state": "healthy"},
+                {"slot": 1, "present": False, "presence_known": False, "state": "unknown"},
+            ],
+        })
+        lin2 = ScopeSnapshot("lin2", None, "lin2-bay", None, {
+            "selected_system_id": "lin2", "selected_system_platform": "linux",
+            "selected_enclosure_id": "lin2-bay",
+            "sources": {"ssh": {"enabled": True, "ok": True, "required_ok": True}},
+            "slots": [{"slot": 0, "present": True, "serial": "SYN-LIN2-0", "state": "healthy"}],
+        })
+
+        async def smart_ok(scope, _slots, **_kwargs):
+            if scope.system_id == "lin":
+                return {
+                    0: {"available": True, "smart_health_status": "PASSED", "temperature_c": 30},
+                    1: {"available": True, "smart_health_status": "PASSED", "temperature_c": 30},
+                }
+            return {0: {"available": True, "smart_health_status": "PASSED", "temperature_c": 30}}
+
+        async def smart_fail(scope, _slots, **_kwargs):
+            if scope.system_id == "lin":
+                return {0: {"available": True, "smart_health_status": "PASSED", "temperature_c": 30}}
+            return {0: {"available": True, "smart_health_status": "FAILED", "temperature_c": 71}}
+
+        first = HistoryCollector(HistorySettings(sqlite_path=path), store)
+        with (patch.object(first, "_enumerate_scopes", return_value=[lin_ok, lin2]),
+              patch.object(first, "_fetch_smart_summaries", side_effect=smart_ok)):
+            asyncio.run(first.run_once(force_fast=True, include_due_intervals=False))
+        self.assertEqual(first.last_smart_failure_evidence_disks, 0)
+        self.assertEqual(first.last_max_temperature_celsius, 30)
+        self.assertIsNone(first.degraded_reason())
+
+        with (patch.object(first, "_enumerate_scopes", return_value=[lin_unread, lin2]),
+              patch.object(first, "_fetch_smart_summaries", side_effect=smart_fail)):
+            asyncio.run(first.run_once(force_fast=True, include_due_intervals=False))
+        self.assertEqual(first.last_smart_failure_evidence_disks, 1)
+        self.assertEqual(first.last_max_temperature_celsius, 71)
+        self.assertIsNone(first.degraded_reason())
+
+        restarted = HistoryCollector(HistorySettings(sqlite_path=path), store)
+        with (patch.object(restarted, "_enumerate_scopes", return_value=[lin_unread, lin2]),
+              patch.object(restarted, "_fetch_smart_summaries", side_effect=smart_fail)):
+            asyncio.run(restarted.run_once(force_fast=True, include_due_intervals=False))
+        self.assertEqual(restarted.last_smart_failure_evidence_disks, 1)
+        self.assertEqual(restarted.last_max_temperature_celsius, 71)
+        self.assertIsNotNone(restarted.last_smart_failure_evidence_at)
+        self.assertIsNotNone(restarted.last_temperature_evidence_at)
+        self.assertIsNotNone(restarted.last_smart_evidence_at)
+        self.assertIsNone(restarted.degraded_reason())
+
+    def test_missing_storcli_disk_without_temperature_degrades_instead_of_freezing_max_temp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        path = str(Path(temp.name) / "history.db")
+        store = HistoryStore(path)
+        esx_ok = ScopeSnapshot("esx", None, "esx-bay", None, {
+            "selected_system_id": "esx", "selected_system_platform": "esxi",
+            "selected_enclosure_id": "esx-bay",
+            "sources": {"ssh": {"enabled": True, "ok": True, "required_ok": True}},
+            "slots": [{"slot": 0, "present": True, "serial": "SYN-ESX-0", "state": "healthy"}],
+        })
+        esx_missing = ScopeSnapshot("esx", None, "esx-bay", None, {
+            "selected_system_id": "esx", "selected_system_platform": "esxi",
+            "selected_enclosure_id": "esx-bay",
+            "sources": {"ssh": {"enabled": True, "ok": False, "required_ok": False,
+                                "unavailable_reason": "storcli_missing"}},
+        })
+        nvr = ScopeSnapshot("nvr", None, "nvr-bay", None, {
+            "selected_system_id": "nvr", "selected_system_platform": "linux",
+            "selected_enclosure_id": "nvr-bay",
+            "sources": {"ssh": {"enabled": True, "ok": True, "required_ok": True}},
+            "slots": [{"slot": 0, "present": True, "serial": "SYN-NVR-0", "state": "healthy"}],
+        })
+
+        async def smart_no_temp(scope, _slots, **_kwargs):
+            if scope.system_id == "esx":
+                return {0: {"available": True, "smart_health_status": "PASSED"}}
+            return {0: {"available": True, "smart_health_status": "PASSED", "temperature_c": 30}}
+
+        async def smart_hot(scope, _slots, **_kwargs):
+            if scope.system_id == "esx":
+                return {0: {"available": True, "smart_health_status": "PASSED", "temperature_c": 40}}
+            return {0: {"available": True, "smart_health_status": "PASSED", "temperature_c": 71}}
+
+        collector = HistoryCollector(HistorySettings(sqlite_path=path), store)
+        with (patch.object(collector, "_enumerate_scopes", return_value=[esx_ok, nvr]),
+              patch.object(collector, "_fetch_smart_summaries", side_effect=smart_no_temp)):
+            asyncio.run(collector.run_once(force_fast=True, include_due_intervals=False))
+
+        with (patch.object(collector, "_enumerate_scopes", return_value=[esx_missing, nvr]),
+              patch.object(collector, "_fetch_smart_summaries", side_effect=smart_hot)):
+            asyncio.run(collector.run_once(force_fast=True, include_due_intervals=False))
+        self.assertEqual(collector.degraded_reason(), "Some history inventory scopes were unavailable; collection was partial.")
+        self.assertIsNone(collector.last_max_temperature_celsius)
+        self.assertIsNone(collector.last_temperature_evidence_at)
+        self.assertIsNone(collector.last_smart_evidence_at)
+
+        with patch.object(collector, "_enumerate_scopes", return_value=[esx_missing, nvr]):
+            asyncio.run(collector.run_once(include_due_intervals=False))
+        self.assertEqual(collector.degraded_reason(), "Some history inventory scopes were unavailable; collection was partial.")
+
+        with (patch.object(collector, "_enumerate_scopes", return_value=[esx_ok, nvr]),
+              patch.object(collector, "_fetch_smart_summaries", side_effect=smart_hot)):
+            asyncio.run(collector.run_once(force_fast=True, include_due_intervals=False))
+        self.assertIsNone(collector.degraded_reason())
+        self.assertEqual(collector.last_max_temperature_celsius, 71)
+        self.assertIsNotNone(collector.last_temperature_evidence_at)
+        self.assertIsNotNone(collector.last_smart_evidence_at)
 
     def test_a_failed_manual_refresh_alone_is_not_degraded(self) -> None:
         collector = _collector()
@@ -420,6 +650,108 @@ class UnsafeStatusFileTests(unittest.TestCase):
             os.chmod(status_path, 0o640)
             collector._segmented_backup_at_for_retention(datetime(2026, 7, 1, tzinfo=timezone.utc))
             self.assertIsNone(collector.status()["last_retention_error_kind"])
+
+
+class MissingStorCLISkippedScopeTests(unittest.IsolatedAsyncioTestCase):
+    """Moved from HistorySkippedScopeVisibilityTests to keep test_history_service.py at main's size."""
+
+    LABELS = {"nvr": ("Synthetic NVR", "Front"), "esx": ("Synthetic ESXi", "Carrier")}
+    PLATFORMS = {"nvr": "linux", "esx": "esxi"}
+    PARTIAL = "Some history inventory scopes were unavailable; collection was partial."
+
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        self.store = HistoryStore(str(root / "history.db"))
+        self.collector = HistoryCollector(
+            HistorySettings(sqlite_path=str(root / "history.db"),
+                            backup_dir=str(root / "backups"), startup_grace_seconds=0),
+            self.store,
+        )
+        self.now = datetime(2030, 1, 1, tzinfo=timezone.utc)
+        self.ssh = {
+            "nvr": {"enabled": True, "ok": False, "required_ok": True,
+                    "message": "SSH finished with some failed commands."},
+            "esx": {"enabled": True, "ok": False, "required_ok": False,
+                    "message": "StorCLI commands unavailable."},
+        }
+        self.slot_overrides: dict[str, list[dict[str, Any]]] = {}
+        self.unreachable: set[tuple[str, str | None]] = set()
+        self.extra_enclosures: dict[str, str] = {}
+        self.no_enclosure: set[str] = set()
+        self.storage_views_fail: set[str] = set()
+        self.smart_summary = {"available": True, "smart_health_status": "PASSED", "temperature_c": 30}
+        transport = patch.object(self.collector, "_fetch_json_sync", side_effect=self._source)
+        transport.start()
+        self.addCleanup(transport.stop)
+
+    def _source(self, path, params, method, body, headers, timeout):
+        if path == "/api/inventory":
+            system = params.get("system_id") or "nvr"
+            if (system, params.get("enclosure_id")) in self.unreachable:
+                raise HistorySourceError.unreachable("Synthetic host.example.test unavailable")
+            system_label, enclosure_label = self.LABELS[system]
+            extra = self.extra_enclosures.get(system)
+            bayless = system in self.no_enclosure
+            selected_enclosure = params.get("enclosure_id") or f"{system}-bay"
+            return {
+                "systems": [{"id": "nvr"}, {"id": "esx"}],
+                "selected_system_id": system,
+                "selected_system_label": system_label,
+                "selected_system_platform": self.PLATFORMS[system],
+                "selected_enclosure_id": None if bayless else selected_enclosure,
+                "selected_enclosure_label": None if bayless else enclosure_label,
+                "enclosures": [] if bayless else [{"id": f"{system}-bay"}, *([{"id": extra}] if extra else [])],
+                "sources": {
+                    "api": {"enabled": False, "ok": True},
+                    "ssh": dict(self.ssh[system]),
+                    "bmc": {"enabled": False, "ok": True},
+                },
+                "slots": self.slot_overrides.get(selected_enclosure, self.slot_overrides.get(system, [
+                    {"slot": 0, "present": True, "serial": f"TESTSER-{system}", "state": "healthy"},
+                ])),
+            }
+        if path == "/api/storage-views":
+            if params.get("system_id") in self.storage_views_fail:
+                raise HistorySourceError.unreachable("Synthetic host.example.test storage views unavailable")
+            return {"views": []}
+        if path.endswith("smart-batch"):
+            return {"summaries": [{"slot": 0, "summary": dict(self.smart_summary)}]}
+        raise AssertionError(f"Unexpected synthetic request: {path}")
+
+    async def _pass(self, **kwargs):
+        options = {"force_fast": True, "force_slow": True, "include_due_intervals": False, **kwargs}
+        with patch("history_service.collector.utcnow", return_value=self.now):
+            await self.collector.run_once(**options)
+        return self.collector.status()
+
+    def _recorded(self, system):
+        return self.store.get_slot_state(system, f"{system}-bay", 0)
+
+    async def test_missing_storcli_skips_capture_without_masking_other_failures(self):
+        self.ssh["esx"].update(ok=True, required_ok=True)
+        await self._pass()
+        previous = self._recorded("esx")
+        self.slot_overrides["esx"] = [{"slot": 0, "present": False, "state": "unknown"}]
+        self.ssh["esx"].update(ok=False, required_ok=False, unavailable_reason="storcli_missing")
+        self.smart_summary.update(smart_health_status="FAILED", temperature_c=71)
+        first_read = isoformat_utc(self.now)
+        self.now += timedelta(minutes=5)
+        status = await self._pass()
+        self.assertEqual(status["last_smart_failure_evidence_disks"], 1)
+        self.assertEqual(status["last_max_temperature_celsius"], 71)
+        self.assertEqual(status["last_smart_failure_evidence_at"], first_read)
+        self.assertEqual(status["last_temperature_evidence_at"], first_read)
+        self.assertEqual(self._recorded("esx"), previous)
+        self.assertIsNone(self.collector.degraded_reason())
+        self.assertEqual(status["last_skipped_scopes"][0]["reason"], "storcli_missing")
+
+        self.extra_enclosures["nvr"] = "nvr-rear"
+        self.unreachable.add(("nvr", "nvr-rear"))
+        self.now += timedelta(minutes=5)
+        await self._pass()
+        self.assertEqual(self.collector.degraded_reason(), self.PARTIAL)
 
 
 if __name__ == "__main__":

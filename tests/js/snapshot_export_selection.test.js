@@ -305,6 +305,7 @@ function exportEstimateContext(state, overrides = {}) {
     buildScopedUrl: (url) => url,
     currentHistoryWindowHours: () => 24,
     exportSnapshotDialog: null,
+    resetSasFabricData() {},
     noteServerAppVersion: () => {},
     syncWritePolicyFromSnapshot: () => {},
     getSelectedStorageViewRuntimeSlot: () => null,

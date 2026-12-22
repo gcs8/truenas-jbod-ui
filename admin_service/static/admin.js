@@ -1,6 +1,7 @@
 (function () {
   // The profile and layout model is admin_profile_model.js, which the page loads first.
   const {
+    firstBayNumber, shiftLayoutNumbers, describeHighestBay, describeBaysOutsideView,
     countSlots, buildRectangularProfileLayout, serializeProfileLayoutText, parseProfileLayoutText,
     layoutsEqual, detectGeneratedLayoutOrdering, buildProfileRows, normalizeProfilePreviewRows,
     normalizeProfilePreviewRowGroups, inferProfilePreviewDriveScale, slugify, splitDelimitedLines,
@@ -10,6 +11,10 @@
 
   const bootstrap = window.ADMIN_BOOTSTRAP || {};
   const PRESERVE_SECRET_SENTINEL = "__TRUENAS_JBOD_KEEP_EXISTING_VALUE__";
+  const UNPAUSED_RESTORE_NOTE =
+    "Admin can't pause or check the main UI and History here. Restore stays available with an extra confirmation.";
+  const UNPAUSED_RESTORE_RISK =
+    "Admin can't pause the main UI and History here. If they write during the restore, recent readings can be lost or the restore can fail.";
   const state = {
     admin: bootstrap.admin || {},
     appVersion: bootstrap.app_version || "",
@@ -17,6 +22,11 @@
     systems: Array.isArray(bootstrap.systems) ? bootstrap.systems : [],
     defaultSystemId: bootstrap.default_system_id || null,
     profiles: Array.isArray(bootstrap.profiles) ? bootstrap.profiles : [],
+    siteFirstBay: Number(bootstrap.layout_slot_number_base) || 0,
+    // First bay number of the numbers in the layout editor. Only Load and the
+    // person change it; null until then, while the selected card's one applies.
+    profileBuilderFirstBay: null,
+    profileBuilderFirstBayTyped: false,
     configurationWarnings: Array.isArray(bootstrap.configuration_warnings) ? bootstrap.configuration_warnings : [],
     storageViewTemplates: Array.isArray(bootstrap.storage_view_templates) ? bootstrap.storage_view_templates : [],
     platformDefaults: bootstrap.setup_platform_defaults || {},
@@ -24,6 +34,9 @@
     sshKeyWarnings: bootstrap.ssh_key_warnings || [],
     esxiHostPrep: bootstrap.esxi_host_prep || { temp_dir: "", staged_packages: [] },
     runtime: bootstrap.runtime || { available: false, detail: null, containers: [] },
+    get restoreWithoutDocker() {
+      return !this.runtime?.available;
+    },
     runtimeBehavior: bootstrap.runtime_behavior || { fields: [] },
     backupDefaults: bootstrap.backup_defaults || {},
     selectedBackupPaths: Array.isArray(bootstrap.backup_defaults?.included_paths)
@@ -159,6 +172,13 @@
     debugExportRestartToggle: document.getElementById("debug-export-restart-toggle"),
     debugExportButton: document.getElementById("debug-export-button"),
     debugExportResult: document.getElementById("debug-export-result"),
+    backupImportPauseControls: document.getElementById("backup-import-pause-controls"),
+    backupImportNote: document.getElementById("backup-import-note"),
+    backupLibraryRestoreNote: document.getElementById("backup-library-restore-note"),
+    backupUnpausedRestoreDialog: document.getElementById("backup-unpaused-restore-dialog"),
+    backupUnpausedRestoreRisk: document.getElementById("backup-unpaused-restore-risk"),
+    backupUnpausedRestoreConfirm: document.getElementById("backup-unpaused-restore-confirm"),
+    backupUnpausedRestoreCancel: document.getElementById("backup-unpaused-restore-cancel"),
     backupImportFile: document.getElementById("backup-import-file"),
     backupImportPickButton: document.getElementById("backup-import-pick-button"),
     backupImportFileLabel: document.getElementById("backup-import-file-label"),
@@ -308,6 +328,7 @@
     setupStorageViewDeviceNames: document.getElementById("setup-storage-view-device-names"),
     setupStorageViewSlotLabels: document.getElementById("setup-storage-view-slot-labels"),
     setupStorageViewSlotSizes: document.getElementById("setup-storage-view-slot-sizes"),
+    setupStorageViewBaysNote: document.getElementById("setup-storage-view-bays-note"),
     setupStorageViewCandidatesRefreshButton: document.getElementById("setup-storage-view-candidates-refresh-button"),
     setupStorageViewCandidatesAddAllButton: document.getElementById("setup-storage-view-candidates-add-all-button"),
     setupStorageViewCandidatesHelp: document.getElementById("setup-storage-view-candidates-help"),
@@ -358,9 +379,11 @@
     profileBuilderColumns: document.getElementById("profile-builder-columns"),
     profileBuilderSlotCount: document.getElementById("profile-builder-slot-count"),
     profileBuilderOrdering: document.getElementById("profile-builder-ordering"),
+    profileBuilderFirstBay: document.getElementById("profile-builder-slot-number-base"),
     profileBuilderRowGroups: document.getElementById("profile-builder-row-groups"),
     profileBuilderLayoutEditor: document.getElementById("profile-builder-layout-editor"),
     profileBuilderLayoutText: document.getElementById("profile-builder-layout-text"),
+    profileBuilderLayoutNote: document.getElementById("profile-builder-layout-note"),
     profileBuilderResult: document.getElementById("profile-builder-result"),
     profileBuilderPreviewBadge: document.getElementById("profile-builder-preview-badge"),
     profileBuilderPreviewSummary: document.getElementById("profile-builder-preview-summary"),
@@ -2254,11 +2277,22 @@
     return columns.join(" ");
   }
 
-  function defaultProfilePreviewCell(slotValue) {
+  function firstBayOf(profile) {
+    return firstBayNumber(profile, state.siteFirstBay);
+  }
+
+  function setNote(element, text) {
+    if (element) {
+      element.textContent = text;
+      element.classList.toggle("hidden", !text);
+    }
+  }
+
+  function defaultProfilePreviewCell(slotValue, firstBay = 0) {
     if (slotValue === null || slotValue === undefined) {
       return '<div class="profile-preview-cell is-gap">Gap</div>';
     }
-    return `<div class="profile-preview-cell">${escapeHtml(String(slotValue).padStart(2, "0"))}</div>`;
+    return `<div class="profile-preview-cell">${escapeHtml(String(slotValue + firstBay).padStart(2, "0"))}</div>`;
   }
 
   function renderProfilePreviewCells(previewRows, columnCount, { profile = null, cellRenderer = defaultProfilePreviewCell } = {}) {
@@ -2277,7 +2311,7 @@
             const divider = isFlatTopLoaderGrouping && breakpoints.includes(index + 1)
               ? '<span class="profile-preview-divider" aria-hidden="true"></span>'
               : "";
-            return `${cellRenderer(slotValue)}${divider}`;
+            return `${cellRenderer(slotValue, firstBayOf(profile))}${divider}`;
           })
           .join("");
         const template = isFlatTopLoaderGrouping
@@ -2313,7 +2347,6 @@
   }
 
   function resolveBuilderDraftLayout(draft, sourceProfile) {
-    const sourceLayout = sourceProfile ? buildProfileRows(sourceProfile) : [];
     const ordering = String(draft?.ordering_preset || "source-layout");
     const usesSourceLayout = ordering === "source-layout" && builderDraftUsesSourceLayout(draft, sourceProfile);
 
@@ -2332,7 +2365,7 @@
     }
 
     if (ordering === "custom-layout") {
-      const parsed = parseProfileLayoutText(draft.layout_text, draft.rows, draft.columns, draft.slot_count);
+      const parsed = parseProfileLayoutText(draft.layout_text, draft.rows, draft.columns, draft.slot_count, draft.slot_number_base);
       if (parsed.error) {
         return {
           previewRows: [],
@@ -2355,11 +2388,12 @@
     }
 
     if (usesSourceLayout) {
+      const shownProfile = keptBuilderLayout(draft, sourceProfile) || sourceProfile;
       return {
-        previewRows: sourceLayout,
+        previewRows: buildProfileRows(shownProfile),
         slotLayoutForSave: null,
         badge: "Source Layout",
-        summary: `Same layout as ${sourceProfile.label}. Change rows, columns or visible bays to renumber it.`,
+        summary: `Same layout as ${shownProfile.label}. Change rows, columns or visible bays to renumber it.`,
         error: null,
         orderingLabel: builderOrderingLabel(ordering),
       };
@@ -2403,6 +2437,31 @@
     return current || state.profiles[0] || null;
   }
 
+  function builderFirstBay() {
+    return state.profileBuilderFirstBay ?? firstBayOf(currentBuilderSourceProfile());
+  }
+
+  // Saving without a first bay number keeps the one of the layout that has this
+  // ID, or else the source's (ProfileBuilderService.save_profile).
+  function inheritedFirstBay(draft, sourceProfile) {
+    return firstBayOf(existingBuilderLayout(draft) || sourceProfile);
+  }
+
+  function existingBuilderLayout(draft) {
+    const id = draft.id.replace(/[^a-z0-9_-]+/gi, "-").replace(/^[-_]+|[-_]+$/g, "").toLowerCase();
+    const existing = getProfileById(id);
+    return existing?.is_custom ? existing : null;
+  }
+
+  // "Same as the source layout" saved over a layout of the same size keeps that
+  // layout's bays, not the source's (ProfileBuilderService.save_profile).
+  function keptBuilderLayout(draft, sourceProfile) {
+    const existing = existingBuilderLayout(draft);
+    return draft.ordering_preset === "source-layout"
+      && builderDraftUsesSourceLayout(draft, sourceProfile)
+      && builderDraftUsesSourceLayout(draft, existing) ? existing : null;
+  }
+
   function readProfileBuilderDraft({ allowFallback = false } = {}) {
     const sourceProfile = currentBuilderSourceProfile();
     const rawLabel = elements.profileBuilderLabel?.value?.trim() || "";
@@ -2427,7 +2486,7 @@
     }
 
     const fallbackLayoutText = allowFallback && sourceProfile
-      ? serializeProfileLayoutText(buildProfileRows(sourceProfile))
+      ? serializeProfileLayoutText(buildProfileRows(sourceProfile), builderFirstBay())
       : "";
 
     const draft = {
@@ -2445,9 +2504,14 @@
       columns: resolvedColumns,
       slot_count: resolvedSlotCount,
       ordering_preset: currentBuilderOrdering(sourceProfile, resolvedRows, resolvedColumns, resolvedSlotCount, { allowFallback }),
+      slot_number_base: builderFirstBay(),
       layout_text: elements.profileBuilderLayoutText?.value || fallbackLayoutText,
       row_groups: parseRowGroupsText(elements.profileBuilderRowGroups?.value || (allowFallback ? profileRowGroupsText(sourceProfile) : "")),
     };
+    const keptLayout = keptBuilderLayout(draft, sourceProfile);
+    if (keptLayout && !state.profileBuilderFirstBayTyped) {
+      draft.slot_number_base = firstBayOf(keptLayout);
+    }
     return draft;
   }
 
@@ -2465,6 +2529,8 @@
     state.profileBuilderGeneration = (state.profileBuilderGeneration || 0) + 1;
     retireAdminEditorControls({ builderOnly: true });
     state.loadedBuilderProfileId = "";
+    state.profileBuilderFirstBay = null;
+    state.profileBuilderFirstBayTyped = false;
     if (elements.profileBuilderId) {
       elements.profileBuilderId.value = "";
     }
@@ -2522,6 +2588,8 @@
       return;
     }
     state.loadedBuilderProfileId = profile.is_custom ? profile.id : "";
+    state.profileBuilderFirstBay = firstBayOf(profile);
+    state.profileBuilderFirstBayTyped = false;
     state.profileBuilderGeneration = (state.profileBuilderGeneration || 0) + 1;
     retireAdminEditorControls({ builderOnly: true });
     if (elements.profileBuilderId) {
@@ -2571,7 +2639,7 @@
       elements.profileBuilderRowGroups.value = profileRowGroupsText(profile);
     }
     if (elements.profileBuilderLayoutText) {
-      elements.profileBuilderLayoutText.value = serializeProfileLayoutText(profileRows);
+      elements.profileBuilderLayoutText.value = serializeProfileLayoutText(profileRows, firstBayOf(profile));
     }
     if (elements.profileBuilderResult) {
       elements.profileBuilderResult.textContent = profile.is_custom
@@ -2626,6 +2694,13 @@
     elements.profileBuilderPreviewGrid.innerHTML = renderProfilePreviewCells(previewRows, columnCount, { profile: draft });
     elements.profileBuilderOrdering.dataset.previousValue = draft.ordering_preset;
     elements.profileBuilderLayoutEditor.classList.toggle("hidden", draft.ordering_preset !== "custom-layout");
+    if (elements.profileBuilderFirstBay) {
+      elements.profileBuilderFirstBay.value = state.profileBuilderFirstBay ?? "";
+      elements.profileBuilderFirstBay.placeholder = String(draft.slot_number_base);
+      setNote(elements.profileBuilderLayoutNote, draft.ordering_preset === "custom-layout"
+        ? describeHighestBay(previewRows, draft.slot_number_base)
+        : "");
+    }
     const chips = [
       `${draft.rows} rows`,
       `${draft.columns} columns`,
@@ -3141,9 +3216,14 @@
       return templateLabels[slotValue] || templateLabels[String(slotValue)];
     }
     if (storageView?.kind === "ses_enclosure" && selectedProfile) {
-      return String(slotValue).padStart(2, "0");
+      return String(Number(slotValue) + firstBayOf(selectedProfile)).padStart(2, "0");
     }
     return `Slot ${Number(slotValue) + 1}`;
+  }
+
+  function storageViewFirstBay(storageView) {
+    const profile = storageView?.kind === "ses_enclosure" ? storageViewProfile(storageView) : null;
+    return profile ? firstBayOf(profile) : 1;
   }
 
   function storageViewSlotSize(storageView, slotValue) {
@@ -3215,6 +3295,7 @@
     const slotLabel = storageViewSlotLabel(storageView, slotValue);
     const slotSize = storageViewSlotSize(storageView, slotValue);
     const bindingValue = storageViewPreviewBindingValue(storageView, slotValue);
+    const printedNumber = Number(slotValue) + storageViewFirstBay(storageView);
     if (storageView?.kind === "nvme_carrier") {
       return `
         <div class="profile-preview-cell">
@@ -3239,7 +3320,7 @@
               <div class="storage-view-device-content storage-view-device-content--boot-media">
                 <div class="storage-view-device-label-plate storage-view-device-label-plate--boot-media">
                   <span class="storage-view-preview-slot-label">${escapeHtml(slotLabel)}</span>
-                  <span class="storage-view-preview-slot-index">slot ${escapeHtml(String(slotValue))}</span>
+                  <span class="storage-view-preview-slot-index">slot ${escapeHtml(String(printedNumber))}</span>
                 </div>
                 <span class="storage-view-binding-summary">${escapeHtml(bindingValue || "/dev/boot")}</span>
               </div>
@@ -3256,7 +3337,7 @@
             <div class="storage-view-device-content storage-view-device-content--satadom">
               <div class="storage-view-device-label-plate">
                 <span class="storage-view-preview-slot-label">${escapeHtml(slotLabel)}</span>
-                <span class="storage-view-preview-slot-index">slot ${escapeHtml(String(slotValue))}</span>
+                <span class="storage-view-preview-slot-index">slot ${escapeHtml(String(printedNumber))}</span>
               </div>
               <span class="storage-view-binding-summary">${escapeHtml(bindingValue || "Unbound preview slot")}</span>
             </div>
@@ -3267,7 +3348,7 @@
     return `
       <div class="profile-preview-cell">
         <span class="storage-view-preview-slot-label">${escapeHtml(slotLabel)}</span>
-        <span class="storage-view-preview-slot-index">slot ${escapeHtml(String(slotValue))}</span>
+        <span class="storage-view-preview-slot-index">slot ${escapeHtml(String(printedNumber))}</span>
         ${bindingValue ? `<span class="storage-view-binding-summary">${escapeHtml(bindingValue)}</span>` : ""}
       </div>
     `;
@@ -3507,13 +3588,23 @@
     if (elements.setupStorageViewDeviceNames) {
       elements.setupStorageViewDeviceNames.value = serializeDelimitedLines(storageView.binding?.device_names);
     }
+    const firstBay = storageViewFirstBay(storageView);
+    state.storageViewEditorFirstBay = firstBay;
     if (elements.setupStorageViewSlotLabels) {
-      elements.setupStorageViewSlotLabels.value = serializeSlotLabelsText(storageView.layout_overrides?.slot_labels);
+      elements.setupStorageViewSlotLabels.value = serializeSlotLabelsText(storageView.layout_overrides?.slot_labels, firstBay);
     }
     if (elements.setupStorageViewSlotSizes) {
-      elements.setupStorageViewSlotSizes.value = serializeSlotSizesText(storageView.layout_overrides?.slot_sizes);
+      elements.setupStorageViewSlotSizes.value = serializeSlotSizesText(storageView.layout_overrides?.slot_sizes, firstBay);
       elements.setupStorageViewSlotSizes.disabled = storageView.kind !== "nvme_carrier";
     }
+    setNote(elements.setupStorageViewBaysNote, describeBaysOutsideView(
+      [
+        ...Object.keys(storageView.layout_overrides?.slot_labels || {}),
+        ...Object.keys((storageView.kind === "nvme_carrier" && storageView.layout_overrides?.slot_sizes) || {}),
+      ],
+      storageView.kind === "ses_enclosure" && !selectedProfile ? null : orderedStorageViewSlotIndices(storageView),
+      firstBay
+    ));
     if (elements.setupStorageViewHelp) {
       elements.setupStorageViewHelp.textContent = storageViewAddHelpText();
     }
@@ -3709,9 +3800,15 @@
       ([field, value]) => state.storageViewEditorValues?.has(field)
         && state.storageViewEditorValues.get(field) !== value
     ) : [];
+    const typedFirstBay = state.storageViewEditorFirstBay;
     flushStorageViewRender();
+    // The pending paint can bring another first bay number; the typed lines follow it.
+    const moved = state.storageViewEditorFirstBay - typedFirstBay;
     edits.forEach(([field, value]) => {
       if (field.type === "checkbox") field.checked = value;
+      else if (moved && [elements.setupStorageViewSlotLabels, elements.setupStorageViewSlotSizes].includes(field)) {
+        field.value = value.replace(/^\s*-?\d+/gm, (bay) => String(Number(bay) + moved));
+      }
       else field.value = value;
     });
     updateSelectedStorageView((storageView) => {
@@ -3745,8 +3842,8 @@
         pcie_addresses: splitDelimitedLines(elements.setupStorageViewPcieAddresses?.value),
         device_names: splitDelimitedLines(elements.setupStorageViewDeviceNames?.value),
       };
-      const slotLabels = parseSlotLabelsText(elements.setupStorageViewSlotLabels?.value);
-      const slotSizes = parseSlotSizesText(elements.setupStorageViewSlotSizes?.value);
+      const slotLabels = parseSlotLabelsText(elements.setupStorageViewSlotLabels?.value, state.storageViewEditorFirstBay);
+      const slotSizes = parseSlotSizesText(elements.setupStorageViewSlotSizes?.value, state.storageViewEditorFirstBay);
       storageView.layout_overrides =
         Object.keys(slotLabels).length || Object.keys(slotSizes).length
           ? { slot_labels: slotLabels, slot_sizes: slotSizes }
@@ -5271,6 +5368,23 @@
     });
     const debugPolicy = getDebugExportPolicy();
     const backupPolicy = getBackupExportPolicy();
+    const withoutDocker = Boolean(state.restoreWithoutDocker);
+    elements.backupImportPauseControls?.classList.toggle("hidden", withoutDocker);
+    if (elements.backupImportNote) {
+      const importNotice = withoutDocker ? UNPAUSED_RESTORE_NOTE : "";
+      elements.backupImportNote.textContent = importNotice;
+      elements.backupImportNote.hidden = !importNotice;
+    }
+    if (elements.backupLibraryRestoreNote) {
+      const baseLibraryNote = "Have a backup file that isn't listed? Use Restore on the Setup + Maintenance page to upload it.";
+      const note = withoutDocker ? `${UNPAUSED_RESTORE_NOTE} ${baseLibraryNote}` : baseLibraryNote;
+      const modeChanged = state.lastBackupLibraryWithoutDocker !== withoutDocker;
+      state.lastBackupLibraryWithoutDocker = withoutDocker;
+      if (elements.backupLibraryRestoreNote.textContent !== note || modeChanged) {
+        elements.backupLibraryRestoreNote.textContent = note;
+        if (backupLibrary?.state.data) backupLibrary.render();
+      }
+    }
     if (elements.backupImportButton) {
       elements.backupImportButton.disabled = Boolean(state.operationPromises?.importBackup);
     }
@@ -6030,6 +6144,7 @@
     }
     return {
       platform: setupPayload.platform,
+      system_id: setupPayload.replace_existing ? setupPayload.system_id : null,
       host: bootstrapHost,
       port: setupPayload.ssh_port || 22,
       bootstrap_user: elements.setupBootstrapUser?.value?.trim() || "root",
@@ -6564,7 +6679,9 @@
     try {
       const payload = await fetchJson(url, options);
       requireMutationResult(validBackupRestoreResult(payload), "backup restore");
-      return payload;
+      const kept = Array.isArray(payload.set_aside_history_files) ? payload.set_aside_history_files.filter(Boolean) : [];
+      const detail = kept.length ? ` Set aside damaged history files: ${kept.join(", ")}.` : "";
+      return { ...payload, restoreDetail: detail };
     } catch (error) {
       // An ok:false 2xx is not the route's documented pre-apply refusal.
       if ((error.status >= 200 && error.status < 300)
@@ -7133,6 +7250,7 @@
       state.systems = Array.isArray(payload.systems) ? payload.systems : [];
       state.defaultSystemId = payload.default_system_id || null;
       state.profiles = Array.isArray(payload.profiles) ? payload.profiles : [];
+      state.siteFirstBay = Number(payload.layout_slot_number_base) || 0;
       state.configurationWarnings = Array.isArray(payload.configuration_warnings) ? payload.configuration_warnings : [];
       state.storageViewTemplates = Array.isArray(payload.storage_view_templates) ? payload.storage_view_templates : [];
       state.platformDefaults = payload.setup_platform_defaults || {};
@@ -7626,6 +7744,50 @@
       "Restoring replaces all current settings, mappings and history with this backup. Continue?";
   }
 
+  function confirmUnpausedRestore() {
+    const dialog = elements.backupUnpausedRestoreDialog;
+    const confirmBtn = elements.backupUnpausedRestoreConfirm;
+    const cancelBtn = elements.backupUnpausedRestoreCancel;
+    if (!dialog || !confirmBtn || !cancelBtn) {
+      return Promise.resolve(false);
+    }
+    if (elements.backupUnpausedRestoreRisk) {
+      elements.backupUnpausedRestoreRisk.textContent = UNPAUSED_RESTORE_RISK;
+    }
+    const returnFocus = document.activeElement || elements.backupImportButton || null;
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (accepted) => {
+        if (settled) return;
+        settled = true;
+        confirmBtn.removeEventListener("click", onConfirm);
+        cancelBtn.removeEventListener("click", onCancel);
+        dialog.removeEventListener("cancel", onDialogCancel);
+        if (typeof dialog.close === "function" && dialog.open) {
+          dialog.close();
+        } else {
+          dialog.removeAttribute("open");
+        }
+        returnFocus?.focus?.();
+        resolve(accepted);
+      };
+      const onConfirm = () => finish(true);
+      const onCancel = () => finish(false);
+      const onDialogCancel = (event) => {
+        event.preventDefault?.();
+        finish(false);
+      };
+      confirmBtn.addEventListener("click", onConfirm);
+      cancelBtn.addEventListener("click", onCancel);
+      dialog.addEventListener("cancel", onDialogCancel);
+      if (!dialog.open) {
+        if (typeof dialog.showModal === "function") dialog.showModal();
+        else dialog.setAttribute("open", "");
+      }
+      cancelBtn.focus?.();
+    });
+  }
+
   function importBackup() {
     return runBackupOperation("importBackup", runImportBackup);
   }
@@ -7675,11 +7837,24 @@
       if (!confirmed) {
         return;
       }
+      const withoutDocker = Boolean(state.restoreWithoutDocker);
+      if (withoutDocker) {
+        const confirmedUnpaused = await confirmUnpausedRestore();
+        if (!confirmedUnpaused) {
+          if (elements.backupImportResult) {
+            elements.backupImportResult.textContent = "Restore cancelled.";
+          }
+          return;
+        }
+      }
       if (elements.backupImportResult) {
         elements.backupImportResult.textContent = `Importing inspected ${file.name}...`;
       }
+      const importQuery = withoutDocker
+        ? "stop_services=false&restart_services=false&confirm_unpaused=true"
+        : `stop_services=${String(stopServices)}&restart_services=${String(restartServices)}`;
       const payload = await fetchBackupRestore(
-        `/api/admin/backup/import?stop_services=${String(stopServices)}&restart_services=${String(restartServices)}`,
+        `/api/admin/backup/import?${importQuery}`,
         {
           timeoutMs: BACKUP_TRANSFER_TIMEOUT_MS,
           method: "POST",
@@ -7705,21 +7880,22 @@
       const preservedAbsentDetail = preservedAbsentGroups.length
         ? ` Preserved live data for source-absent groups: ${preservedAbsentGroups.join(", ")}.`
         : "";
+      const extraDetail = preservedAbsentDetail + payload.restoreDetail;
       renderMaintenanceResult(elements.backupImportResult, `Imported ${file.name}`, outcome);
-      if (elements.backupImportResult && preservedAbsentDetail) {
-        elements.backupImportResult.append(preservedAbsentDetail);
+      if (elements.backupImportResult && extraDetail) {
+        elements.backupImportResult.append(extraDetail);
       }
       if (!outcome.ok) {
-        setBanner(`Full backup imported from ${file.name}, but ${outcome.sentence} Use the Start button in the import result.${preservedAbsentDetail}`, "error");
-      } else if (preservedAbsentGroups.length) {
-        setBanner(`Full backup imported from ${file.name}.${preservedAbsentDetail}`, "info");
+        setBanner(`Full backup imported from ${file.name}, but ${outcome.sentence} Use the Start button in the import result.${extraDetail}`, "error");
+      } else if (extraDetail) {
+        setBanner(`Full backup imported from ${file.name}.${extraDetail}`, "info");
       } else {
         setBanner(`Full backup imported from ${file.name}.`, "success");
       }
       try {
         await refreshState({ quiet: true });
       } catch (_) {
-        setBanner(`Full backup imported from ${file.name}, but the page could not refresh. Refresh to check the current settings and service status.`, "error");
+        setBanner(`Full backup imported from ${file.name}, but the page could not refresh. Refresh to check the current settings and service status.${extraDetail}`, "error");
       }
     } catch (error) {
       const message = describeBackupRestoreFailure(error, file.name);
@@ -7727,6 +7903,10 @@
         elements.backupImportResult.textContent = message;
       }
       setBanner(message, "error");
+      if (error?.status && !error.outcomeUnknown) {
+        // Docker control may have come or gone; offer what the server accepts now.
+        await refreshState({ quiet: true, failureMessage: message });
+      }
     } finally {
       if (elements.backupImportButton) {
         elements.backupImportButton.disabled = Boolean(state.sessionStopped);
@@ -8192,7 +8372,7 @@
           elements.setupBootstrapCleanupHint.hidden = false;
         }
         if (shown && report.ok === false && row.code === "host_key_rejected") {
-          offerHostKeyReview(owner, row, payload.port, payload.ssh_commands_source_system_id);
+          offerHostKeyReview(owner, row, payload.port, payload.system_id);
         }
         if (elements.setupBootstrapResult) {
           let message = "Checks complete. No changes made.";
@@ -8255,7 +8435,7 @@
       }
       if (result.key_restricted) {
         if (elements.setupResult) elements.setupResult.textContent = "Review SSH key restrictions before saving.";
-        setBanner("Service login is restricted. Review SSH key options before saving.", "warning");
+        setBanner("Service login may be restricted. Review SSH key options before saving.", "warning");
         return;
       }
       if (elements.setupResult) {
@@ -8520,6 +8700,9 @@
       row_groups: draft.row_groups,
       slot_layout: layoutResolution.slotLayoutForSave,
     };
+    if (draft.slot_number_base !== inheritedFirstBay(draft, sourceProfile)) {
+      payloadBody.slot_number_base = draft.slot_number_base;
+    }
 
     const owner = captureAdminEditorOperation("profile-save", { builder: true });
     if (elements.profileBuilderSaveButton) {
@@ -9011,9 +9194,23 @@
           const layoutResolution = resolveBuilderDraftLayout(previousDraft, sourceProfile);
           const fallbackRows = sourceProfile ? buildProfileRows(sourceProfile) : buildRectangularProfileLayout(1, 1, 1, "row-major-bottom");
           elements.profileBuilderLayoutText.value = serializeProfileLayoutText(
-            layoutResolution.previewRows?.length ? layoutResolution.previewRows : fallbackRows
+            layoutResolution.previewRows?.length ? layoutResolution.previewRows : fallbackRows,
+            previousDraft.slot_number_base
           );
+          state.profileBuilderFirstBay = previousDraft.slot_number_base;
         }
+      }
+      renderProfileBuilder();
+    });
+    elements.profileBuilderFirstBay?.addEventListener("change", () => {
+      const typed = elements.profileBuilderFirstBay.value.trim();
+      if (typed && Number.isInteger(Number(typed))) {
+        state.profileBuilderRevision = (state.profileBuilderRevision || 0) + 1;
+        retireAdminEditorControls({ builderOnly: true });
+        const text = elements.profileBuilderLayoutText;
+        text.value = shiftLayoutNumbers(text.value, Number(typed) - builderFirstBay());
+        state.profileBuilderFirstBay = Number(typed);
+        state.profileBuilderFirstBayTyped = true;
       }
       renderProfileBuilder();
     });
@@ -9394,6 +9591,7 @@
     describeMaintenanceOutcome,
     renderMaintenanceResult,
     refreshAdminState: (options = {}) => refreshState({ ...options, quiet: true }),
+    restoreWithoutDocker: () => state.restoreWithoutDocker,
     isStopped: () => state.sessionStopped,
     isVisible: () => state.currentAdminView === "backups" && document.visibilityState !== "hidden",
     setTimeout: (callback, ms) => window.setTimeout(callback, ms),

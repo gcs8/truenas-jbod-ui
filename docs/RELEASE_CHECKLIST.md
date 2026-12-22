@@ -719,6 +719,12 @@ owner-approved `workflow_dispatch`.
   - `ghcr.io/gcs8/truenas-jbod-ui:X.Y.Z`
   - `ghcr.io/gcs8/truenas-jbod-ui:latest` for a stable release, or `:dev` for a
     prerelease
+- for a stable release, the change that records `GHCR publish verification` as
+  `Pass` in `docs/RELEASE_WRAP_<version>.md` must also update the five
+  first-install files to the new release tag (`README.md`,
+  `wiki/Quick-Start.md`, `wiki/Docker-and-GHCR-Deployment.md`, `wiki/Home.md`,
+  and `scripts/build_setup_builder.py`), or `scripts/check_public_docs.py` will
+  fail CI; keep the pre-tag wrap row `Blocked` until the image is published
 - a manual `Publish GHCR Image` run publishes branch, sha or custom tags from
   any ref for QA; it refuses `latest` unless it runs from `main` or a stable
   release tag, `dev` unless it runs from `main` or a complete `vX.Y.Z` release

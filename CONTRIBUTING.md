@@ -35,6 +35,9 @@ At the start of a work session:
    - what was intentionally deferred, with a tracked follow-up issue rather
      than only a closure comment
 
+Read `docs/DESIGN_RULES.md` for how the app is meant to behave before you write
+code, a review or an issue.
+
 For release or release-adjacent work, review `docs/RELEASE_CHECKLIST.md` before
 changes. Older cycle plans and release records under `docs/archive/` are
 historical records, not active scope.
@@ -979,6 +982,43 @@ Live data is evidence, not universal truth.
 - Do not use live-only data to make tests pass in a clean checkout.
 - If a live behavior matters, convert it into a sanitized fixture or document it
   as a live/integration validation step.
+
+## House rules
+
+These rules apply across the main UI, Admin, and History. API fields, setting
+names, and metrics keep their existing names. See "Operator-Facing Wording
+Guidance" below for source-labeling and platform-specific wording.
+
+1. **Colour.** Red means a fault or failed action. Yellow means partial, stale,
+   or needs attention. Blue means unknown, selected, or standby, always paired
+   with the word. Green means checked and good. Grey means empty, not used or
+   not supported. A lit Locate light keeps its own colour and symbol; it is not
+   a warning.
+2. **Words.** In operator-facing text, use `bay` (not `slot`), `disk` (not
+   `drive`), `enclosure`, `system`, `Locate light`, `bay assignment`, `Admin`,
+   `offline copy`, `Full backup`, and `Settings backup`.
+   - Good: "Turn on the Locate light for Bay 04 to find the failed disk."
+   - Bad: "Activate the locator LED on Slot 04 to find the failed drive."
+3. **Not known.** Say `not read` when the app could not look, `not reported`
+   when the device did not return a value, and `none` only when the app looked
+   and found zero.
+   - Good: "SMART errors: not read (SSH timed out)."
+   - Bad: "SMART errors: none" (when the SSH check timed out).
+4. **Risky actions.** Use the danger style, require a confirmation that names
+   what is affected, and focus `Cancel` by default.
+5. **Messages.** Say what happened, what it affects, and what to do next. After
+   a timeout on a change, say `result unknown`, not `failed`.
+   - Good: "Locate light request timed out for Bay 04. Result unknown; the bay
+     light may have changed. Refresh the enclosure or check the chassis before
+     pulling a disk."
+   - Bad: "Identify failed (request timed out)."
+6. **Times and units.** Show the reader's local time with the time zone named,
+   one relative-time style, and one byte format.
+7. **Look.** Match the main UI's visual style from one shared stylesheet used
+   by all three UIs.
+8. **Code.** Use one error shape, one meaning per HTTP status code, one default
+   per setting, and one shared helper per job across all three services, unless
+   a comment, a test, or a closed issue says why they differ.
 
 ## Operator-Facing Wording Guidance
 

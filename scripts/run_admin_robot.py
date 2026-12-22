@@ -282,8 +282,8 @@ def exercise(profile, directory, cid, ssh_port, password, admin):
                 assert result["sudo_mode"] == mode
                 if mode == "exact":
                     assert result["sudo_version"].startswith("1.9.9")
-            create = platform == "core" and iteration == 1
-            assert result["status"] == ("warn" if create or (mode and iteration == 1) else "pass")
+            create = platform in {"core", "linux"} and iteration == 1
+            assert result["status"] == ("warn" if create else "pass")
             installed = request(admin, SETUP + "/bootstrap", payload)
             writes = row["status"] == "available"
             assert installed["ok"] and installed["sudo_rules_installed"] and installed["account_created"] == create

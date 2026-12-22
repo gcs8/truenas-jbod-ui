@@ -831,11 +831,8 @@ test("Storage Fabric sets both header select titles and their room after the val
   assert.ok(systemValue >= 0 && systemTitle > systemValue, "System title after its value");
   assert.ok(enclosureValue >= 0 && enclosureTitle > enclosureValue, "Enclosure title after its value");
   assert.ok(room > enclosureValue && room > systemValue, "room measured after both values");
-  for (const name of ["systemSelect", "enclosureSelect"]) {
-    const handler = handlerSource(FABRIC_SOURCE, `elements.${name}.addEventListener("change"`);
-    assert.match(handler, new RegExp(`syncSelectTitle\\(elements\\.${name}\\)`));
-    assert.match(handler, /syncHeaderSelectRoom\(\)/);
-  }
+  // The change handlers keep the displayed selection until both reads agree.
+  // fabric_render_state.test.js checks both titles after each kind of switch.
 });
 
 test("the main page sets both header select titles after the values are set, and on change", () => {

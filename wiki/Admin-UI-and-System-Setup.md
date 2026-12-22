@@ -115,13 +115,15 @@ The common flow is:
 
 ### Existing systems
 
-Use `Load Into Form` to pull one saved system into the editor.
+Click a saved system's button to load it into the editor, and check the
+**System ID** shown in the editor before saving. Choosing an entry in
+**Selected system** only updates the summary and **Delete** target.
 
-Use `Start Fresh` when you want to create a new system entry instead of
+Use **New system** when you want to create a new system entry instead of
 editing an existing one.
 
-Use `Delete System` when you want to remove the saved config entry. Pair it
-with the `Delete + Purge History` checkbox when you really want a clean break
+Use **Delete** when you want to remove the saved config entry. Pair it
+with the **Also delete its history** checkbox when you really want a clean break
 instead of keeping the old sidecar rows around for later adoption or orphan
 cleanup.
 
@@ -276,7 +278,7 @@ unreadable sysfs or a survey limit leaves the existing SES-only map available.
 For VMware ESXi, the Admin service now keeps the setup intentionally narrower:
 
 - the recommended saved SSH user stays `root`
-- `Password Only / No Key` is a first-class option when the host is using
+- **Password only (no key)** is a first-class option when the host is using
   direct root password auth instead of a mounted key
 - the path stays read-only and SSH-only
 - the Linux one-time bootstrap and sudoers preview flow stay disabled because
@@ -285,8 +287,17 @@ For VMware ESXi, the Admin service now keeps the setup intentionally narrower:
 ### Check one-time account setup
 
 On Linux and QuantaStor, **Check setup** summarizes `sudo -l -U` for the
-service account. Admin refuses users with effective `ALL` grants or membership
-in `sudo`, `wheel` or `admin`. Check the listed files and unsafe arguments.
+service account. Admin refuses `ALL`, directory and wildcard command grants
+and membership in `sudo`, `wheel` or `admin`. A command with the separate word
+`ALL` as an argument is refused too, because the listing does not reliably show
+where one command ends and the next begins.
+Global `Defaults requiretty` can block this check even as root
+because setup uses SSH without a terminal. If the listing fails, setup stops.
+
+Check the listed files and unsafe arguments. Setup reports deny rules separately
+and shows a fresh command summary after installation. If the listing includes
+`SETENV:`, Admin leaves other fragments in place: removing a later rule could
+restore the earlier permission to set environment variables.
 **Remove other sudo grants for this user** is off by default. It archives only
 dedicated fragments with single-command `ALL=(root) NOPASSWD:` lines and an
 optional `!requiretty` default. Admin reports the backup directory, validates
@@ -315,7 +326,12 @@ the SSH port. For an unknown host, compare the presented SHA256 fingerprint
 with a trusted channel before choosing **Trust this host key**. A changed key
 blocks setup. Verify the rotation independently before choosing **Replace the
 saved host key**. The action checks the key again without logging in and
-updates only this endpoint in the app's trust file. Run **Check setup** again.
+updates only this endpoint in the selected system's trust file. For hashed
+entries, the hostname must match the configured spelling or its lowercase
+form, including the brackets and port for a nondefault port. Setup can read
+linked trust files, but Trust and Replace refuse symlinks, shared hard links
+and files larger than 4 MiB. They also refuse updates that would remove group
+read access. Run **Check setup** again.
 Restore any temporary SSH settings after setup.
 
 | Code | What to do |
@@ -327,8 +343,15 @@ Restore any temporary SSH settings after setup.
 | `auth_publickey_disabled` | Check `PubkeyAuthentication` or use another setup account. |
 | `auth_failed_credentials` | Verify the username and password or key. For root, also check the platform settings above even if SSH offered password login. |
 | `platform_mismatch` | Verify the target and switch Platform to the detected system. |
+| `freebsd_unsupported` | Plain FreeBSD is not supported by Linux setup. For TrueNAS CORE, check the `midclt` installation. |
 | `scale_midclt_missing`, `core_midclt_missing` | Check Platform and the setup user's PATH for `midclt`. |
 | `scale_account_required` | Create or correct the local service account in Credentials > Users with a home under `/mnt` or `/home`. |
+| `scale_root_uid` | The account has UID 0, so it is a root account. Use a dedicated service account. |
+| `core_account_required` | Use a dedicated local account in Accounts > Users, not a built-in or directory account. |
+| `scale_account_unverified`, `core_account_unverified` | Admin could not read the service account from TrueNAS. Check the account in Credentials > Users on SCALE or Accounts > Users on CORE and the setup user's middleware access, then retry. |
+| `scale_admin_group` | Use a dedicated local service account without `builtin_administrators` membership, an effective `FULL_ADMIN` role or group sudo grants. |
+| `scale_roles_unverified` | Admin could not read the `roles` field returned by TrueNAS SCALE `user.query`. Nothing was changed on the host. |
+| `scale_groups_unverified` | Admin could not verify `builtin_administrators` or the service user's local group sudo grants from TrueNAS SCALE middleware. Nothing was changed on the host. |
 | `core_account_missing`, `core_home_invalid`, `core_home_outside_mnt` | Provide a Home directory under `/mnt` on a pool for creation or correct the account in Accounts > Users. |
 | `sudo_password_required` | Use root or a setup user with passwordless sudo for `sudo -n true` and `sudo -n /bin/sh -s`. |
 | `sudo_visudo_required`, `sudo_includedir_missing`, `sudo_includedir_unwritable` | On Linux or QuantaStor check `visudo`, the active includedir in `/etc/sudoers` and root write access to that directory. CORE and SCALE use middleware instead. |
@@ -457,6 +480,17 @@ show a **Restart main UI now** button next to the save result.
 
 ## Backup, restore, debug, and demo data
 
+Admin has Docker control only when it can read the containers. With Docker
+control, Admin stops the main UI and History in any non-stopped state and
+verifies from Docker that they stopped before replacing data; a missing
+container does not block a restore. Whenever Admin cannot read the containers
+(Kubernetes, no Docker socket, denied or unresponsive socket, a folder at that
+path, or none of the configured containers found), both uploaded and library
+restores stay available after one extra confirmation naming the risk, and the
+server requires that confirmation too. No cluster permissions are needed by
+Admin. Issue #2054 will let Admin pause its own parts before a restore. See
+[[Backup, Restore, and Debug Bundles|Backup-Restore-and-Debug-Bundles#pause-writers-before-restoring]].
+
 The setup page exposes these tools, but the detailed guidance now lives on
 separate pages so the setup walkthrough stays readable:
 
@@ -464,7 +498,7 @@ separate pages so the setup walkthrough stays readable:
   explains full backups, encrypted secret-material exports, debug bundles, and
   safe restore patterns.
 - [[Demo and Offline Workflows|Demo-and-Offline-Workflows]] explains how the
-  local `Add Demo Builder System` seed differs from offline snapshots, debug
+  local `Add a sample system (fake data)` seed differs from offline snapshots, debug
   bundles, full backups, and the public demo site.
 
 The short rule: use the Admin service for real local maintenance, but keep
