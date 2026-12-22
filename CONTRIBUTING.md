@@ -967,8 +967,9 @@ Guidance" below for source-labeling and platform-specific wording.
 
 1. **Colour.** Red means a fault or failed action. Yellow means partial, stale,
    or needs attention. Blue means unknown, selected, or standby, always paired
-   with the word. Green means checked and good. Grey means not used or not
-   supported.
+   with the word. Green means checked and good. Grey means empty, not used or
+   not supported. A lit Locate light keeps its own colour and symbol; it is not
+   a warning.
 2. **Words.** In operator-facing text, use `bay` (not `slot`), `disk` (not
    `drive`), `enclosure`, `system`, `Locate light`, `bay assignment`, `Admin`,
    `offline copy`, `Full backup`, and `Settings backup`.
@@ -992,7 +993,8 @@ Guidance" below for source-labeling and platform-specific wording.
 7. **Look.** Match the main UI's visual style from one shared stylesheet used
    by all three UIs.
 8. **Code.** Use one error shape, one meaning per HTTP status code, one default
-   per setting, and one shared helper per job across all three services.
+   per setting, and one shared helper per job across all three services, unless
+   a comment, a test, or a closed issue says why they differ.
 
 ## Operator-Facing Wording Guidance
 
