@@ -339,6 +339,7 @@ class InventorySourceCollectionMixin:
       ``_optional_ssh_backoff_key``, ``_fetch_quantastor_cli_overlay``, ``_fetch_quantastor_ses_overlay``,
       ``_fetch_scale_ses_overlay``, ``_quantastor_reported_host_warnings``,
       ``_scale_expected_ses_missing_failure``, ``_should_probe_unifi_gpio_debug``,
+      ``_int_like``, ``_run_ssh_commands``,
       and on the class ``_local_failure_sentence``;
     - Proxmox read admission: ``_source_bundle`` and ``_source_bundle_published_sequence``
       from the host, and the per-instance ``_proxmox_read_window`` set after each cluster read;
