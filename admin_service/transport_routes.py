@@ -27,6 +27,7 @@ from fastapi import (
 from fastapi.responses import JSONResponse
 
 from app.services.ssh_key_manager import list_keys_with_warnings
+from app.services.ssh_probe import TrustGroupReadError
 from app.models.domain import (
     SSHHostKeyTrustRequest,
     SSHKeyGenerateRequest,
@@ -65,6 +66,11 @@ def add_transport_routes(router: APIRouter, routes: ModuleType) -> None:
         try:
             await asyncio.to_thread(service.trust_host_key, host, payload.port,
                                     payload.fingerprint, payload.previous_fingerprint)
+        except TrustGroupReadError:
+            raise HTTPException(status_code=409, detail=(
+                "Admin cannot preserve group read access to the trust file. "
+                "Add Admin to the file's group before retrying."
+            )) from None
         except Exception:
             # Transport and file errors can contain key material and private paths.
             raise HTTPException(status_code=409, detail=(
@@ -115,14 +121,46 @@ def add_transport_routes(router: APIRouter, routes: ModuleType) -> None:
     async def trust_remote_tls_certificate(payload: TLSRemoteCertificateTrustRequest) -> JSONResponse:
         settings = routes.reload_app_settings()
         trust_service = routes.TLSTrustStoreService(settings.config_file)
+        existing_bundle_path: str | None = None
+        if payload.mode == "add":
+            saved = next(
+                (item.truenas for item in settings.systems if payload.system_id and item.id == payload.system_id),
+                None,
+            )
+            saved_pin = (
+                str(saved.tls_ca_bundle_path or "").strip()
+                if saved is not None and saved.tls_pin_leaf
+                else ""
+            )
+            requested = str(payload.existing_bundle_path or "").strip() or saved_pin
+            if not requested:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Add requires an existing pinned certificate file.",
+                )
+            if bool(saved_pin) and requested == saved_pin:
+                existing_bundle_path = saved_pin
+            elif trust_service.trust_dir.is_dir():
+                for entry in trust_service.trust_dir.iterdir():
+                    if entry.suffix == ".pem" and not entry.is_symlink() and (requested == str(entry) or requested == str(entry.resolve())):
+                        existing_bundle_path = str(entry)
+                        break
+            if not existing_bundle_path:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Add requires the saved pin file or a certificate in the local trust store.",
+                )
         try:
             trusted = await asyncio.to_thread(
                 trust_service.trust_remote_certificate,
                 payload.host,
+                expected_fingerprint=payload.expected_fingerprint,
                 timeout_seconds=payload.timeout_seconds,
                 bundle_name=payload.bundle_name,
                 system_id=payload.system_id,
                 tls_server_name=payload.tls_server_name,
+                mode=payload.mode,
+                existing_bundle_path=existing_bundle_path,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -149,6 +187,7 @@ def add_transport_routes(router: APIRouter, routes: ModuleType) -> None:
                 bundle_path,
                 timeout_seconds=min(int(truenas.timeout_seconds or 10), 10),
                 tls_server_name=truenas.tls_server_name,
+                tls_pin_leaf=truenas.tls_pin_leaf,
             )
         except ValueError:
             # Fixed wording only: the exception text is not echoed (CodeQL

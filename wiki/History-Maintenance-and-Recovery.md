@@ -74,6 +74,21 @@ service logs.
 | `Cleanup resumes by` | The deadline after which retention prunes anyway. |
 | `Full refresh available` | When the next manual full refresh is allowed, instead of a refusal after the fact. |
 
+On ESXi, `storcli_missing` means History skipped the bay map because StorCLI
+is not installed. History keeps the last known disks and their SMART readings
+at the original observation time. Other systems still update the failed-disk
+count and maximum temperature. This skip alone does not degrade health if
+History can record another scope and already holds both failure and temperature
+evidence for those disks. If every scope has this skip on a full pass,
+`/healthz` reports `degraded` and explains why no bays could be read; a Quick
+refresh does not overwrite fleet health with that message. If History restarts
+or lacks carried-forward failure or temperature evidence while previously
+recorded ESXi disks cannot be read, it leaves the affected fleet SMART evidence
+time empty and reports `degraded` until those disks are read again. A failed
+BMC read on the same host also degrades health (`bmc_untrusted`). To restore
+the map, install the matching Broadcom StorCLI VIB and, on ESXi 8, reboot the
+host.
+
 The collector waits `HISTORY_REQUEST_TIMEOUT_SECONDS` (default 45) for
 ordinary reads from the main UI. Fresh SMART reads and forced inventory or
 storage-view reads wait on the appliance itself and get their own deadline,
@@ -131,6 +146,22 @@ restart does not resume writing.
 The same state is used when startup had to quarantine an unreadable database
 and start an empty one (`Recovery required: yes`). The original file is kept
 next to the database as `*.broken-*` and is never deleted automatically.
+
+A FULL restore of **unsegmented** History first checks a private copy of the
+live database. If SQLite can read or recover it, the restore replaces it as
+usual; a leftover journal or log does not stop that. If the database is
+damaged, Admin sets it aside with its journal, WAL and SHM files as
+`*.damaged-before-restore-*`, and the restore goes on. It does the same with a
+journal or log whose database is missing, and with a database that has an
+unfinished journal or a log when there is no space for the private copy. Both restore screens list the paths.
+These files are never deleted automatically. Keep each set together, and
+delete it only when you have checked the restored data and a fresh backup and
+need nothing more from the old files.
+
+If such a restore is interrupted, a `.pending` file stays next to the database
+and History does not start. Restore the backup again in Admin. That works in
+this state, keeps and lists the earlier files, and removes the `.pending` file.
+Do not delete it by hand: History could then start with an empty database.
 
 To recover:
 

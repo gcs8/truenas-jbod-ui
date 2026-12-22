@@ -689,6 +689,7 @@ async def build_admin_state_payload(request: Request) -> dict[str, Any]:
         "systems": serialize_systems(settings),
         "default_system_id": settings.default_system_id,
         "profiles": serialize_profiles(settings),
+        "layout_slot_number_base": settings.layout.slot_number_base,
         "configuration_warnings": [
             *build_unknown_config_key_warnings(settings),
             *build_profile_reference_warnings(settings),
@@ -890,6 +891,7 @@ def serialize_systems(settings: Settings) -> list[dict[str, Any]]:
             "api_password_configured": bool(system.truenas.api_password),
             "verify_ssl": bool(system.truenas.verify_ssl),
             "tls_ca_bundle_path": system.truenas.tls_ca_bundle_path,
+            "tls_pin_leaf": system.truenas.tls_pin_leaf,
             "tls_server_name": system.truenas.tls_server_name,
             "enclosure_filter": system.truenas.enclosure_filter,
             "timeout_seconds": system.truenas.timeout_seconds,

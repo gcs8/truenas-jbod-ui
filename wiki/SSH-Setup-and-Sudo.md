@@ -203,7 +203,9 @@ StorCLI call and installs Broadcom's ESXi 8 package under `/opt/storcli`,
 so the app re-runs each read as its `esxcli storcli` equivalent (for
 example `esxcli storcli physicaldrive show all --eid=all --id=0 --json
 --nolog --sid=all`). It remembers which form the host answered and tries that
-one first on the next refresh. ESXi 8 adds the `esxcli storcli` commands
+one first on the next refresh. If the package list later shows StorCLI is
+gone, the app reports it as missing and forgets the remembered form so a
+reinstalled package is found again. ESXi 8 adds the `esxcli storcli` commands
 only after the host reboots following the install. ESXi 7 support is
 best effort.
 

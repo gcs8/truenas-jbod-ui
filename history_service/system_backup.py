@@ -37,8 +37,8 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
-from history_service import backup_7z, backup_capacity, backup_known_hosts, backup_tar
-from history_service.backup_archive import stream_envelope
+from history_service import backup_7z, backup_capacity, backup_known_hosts, backup_tar, store_backup
+from history_service.backup_archive import contents as backup_contents, stream_envelope
 from history_service.backup_archive.documents import MAX_STRUCTURED_YAML_MEMBER_BYTES
 # The six JSON limits are re-exported so existing imports keep working. The
 # reader and the duplicate-key tracker read them in history_service.backup_json;
@@ -98,14 +98,16 @@ from history_service.segment_catalog import (
     require_unchanged,
     validate_segmented_manifest,
 )
-from history_service.migration_lock import history_write_lock
+from history_service.migration_lock import HistoryWriteLockBusy, history_snapshot_lock, history_write_lock
 from history_service.segment_reader import SegmentedHistoryReader
 from history_service.segment_sealer import SEGMENT_DIRECTORY_MODE, SEGMENT_FILE_MODE
 from history_service.segmented_restore import (
     IMPORT_SEAL_PURPOSE,
     WHOLE_IMPORT_JOURNAL_VERSION,
+    ImportRollbackIncompleteError,
     file_matches as restore_file_matches,
     import_seal_path,
+    journaled_restore_integrity_message as _journaled_restore_integrity_message,
     record_file as record_restore_file,
     record_optional_file as record_optional_restore_file,
     record_optional_tree as record_optional_restore_tree,
@@ -113,9 +115,11 @@ from history_service.segmented_restore import (
     remove_recorded_file as remove_recorded_restore_file,
     remove_recorded_tree as remove_recorded_restore_tree,
     replace_restore_journal,
+    segmented_integrity_message as _segmented_integrity_message,
     tree_matches as restore_tree_matches,
     write_restore_journal,
 )
+from history_service.restore_damaged_history import DamagedHistory, rollback_copy
 from history_service.startup import HistorySchemaVersionError
 from history_service.store import (
     SQLITE_CONNECT_TIMEOUT_SECONDS,
@@ -380,22 +384,6 @@ V1_HISTORY_ON_SEGMENTED_MESSAGE = (
     "This history backup is in the old single-file format. This deployment uses "
     "segmented history; restore a segmented backup, or turn segmented history off first."
 )
-
-
-def _segmented_integrity_message(stage: str) -> str:
-    logger.error("Segmented history restore integrity check failed at stage: %s.", stage)
-    return (
-        "The restore was stopped because a history file changed while it was being "
-        "copied or swapped into place."
-    )
-
-
-def _journaled_restore_integrity_message(stage: str) -> str:
-    logger.error("Journaled restore integrity check failed at stage: %s.", stage)
-    return (
-        "The restore was stopped because a restored file changed while it was being "
-        "copied or swapped into place."
-    )
 
 
 class _StreamingJSONReader(_BackupJSONStreamingReader):
@@ -758,6 +746,7 @@ class _ImportActivationTransaction:
         self._journal_order: list[str] = []
         self._created_parents: list[Path] = []
         self._sibling_artifacts: dict[Path, Literal["file", "directory"]] = {}
+        self.damage: DamagedHistory | None = None
         self._protected_history_keys = (
             self._history_artifact_keys(history_store) if history_store is not None else frozenset()
         )
@@ -811,6 +800,10 @@ class _ImportActivationTransaction:
         return self
 
     def __exit__(self, exc_type, exc, traceback) -> Literal[False]:
+        with self.damage.locks if self.damage else nullcontext():
+            return self._finish_transaction(exc)
+
+    def _finish_transaction(self, exc: BaseException | None) -> Literal[False]:
         if exc is not None and self._preserve_segmented_evidence:
             raise RuntimeError(
                 "The history restore was stopped by an integrity check. Nothing was "
@@ -825,14 +818,14 @@ class _ImportActivationTransaction:
             try:
                 self.rollback()
             except Exception as rollback_error:
-                raise RuntimeError(
+                raise ImportRollbackIncompleteError(
                     "Import activation rollback is incomplete; recovery material was "
                     f"preserved at {self.root}: {rollback_error}"
                 ) from exc
             try:
                 self._cleanup_root()
             except Exception as cleanup_error:
-                raise RuntimeError(
+                raise ImportRollbackIncompleteError(
                     "Import activation rollback cleanup is incomplete; recovery material "
                     f"was preserved at {self.root}: {cleanup_error}"
                 ) from exc
@@ -855,6 +848,8 @@ class _ImportActivationTransaction:
     def commit(self) -> None:
         if self._anchor_folder is not None:
             self._record_import_decision("commit")
+        if self.damage is not None:
+            self.damage.commit()
         self._committed = True
 
     def bind_activation_journal(
@@ -1695,6 +1690,13 @@ class _ImportActivationTransaction:
         entry = self._record_history(store)
         self._ensure_parent_hierarchy(entry.target_path.parent)
         entry.mutated = True
+        try:
+            self._install_history(store, entry, member_key)
+        except HistoryWriteLockBusy:
+            entry.mutated = False  # Refused before anything was replaced (#1861).
+            raise
+
+    def _install_history(self, store: HistoryStore, entry: _ImportRollbackEntry, member_key: str) -> None:
         # Install exactly the validated member: the store copies the staged
         # member into a private file, refuses a copy whose size or SHA-256
         # differs from the validated ones, checks that copy again and
@@ -1706,9 +1708,11 @@ class _ImportActivationTransaction:
             sha256=content.sha256,
             import_seeds=content.import_seeds,
             member_check=SystemBackupService._check_history_structure,
+            damaged=self.damage,
         )
-        self._fsync_file(entry.target_path)
-        self._fsync_directory(entry.target_path.parent)
+        if self.damage is None:
+            self._fsync_file(entry.target_path)
+            self._fsync_directory(entry.target_path.parent)
 
     def rollback(self) -> None:
         failures: list[tuple[str, Exception]] = []
@@ -1815,39 +1819,15 @@ class _ImportActivationTransaction:
         return entry
 
     def _record_history(self, store: HistoryStore) -> _ImportRollbackEntry:
-        target_path = store.file_path
-        target_kind = self._validate_target_path(target_path, expected_kind="file")
-        journal_key = self._journal_key(target_path)
-        for existing_key in self._journal:
-            if self._journal_paths_overlap(journal_key, existing_key):
-                raise ValueError(
-                    f"Live restore target {target_path} collides with the history database."
-                )
-        if target_kind == "file":
-            backup_dir = self.rollback_root / f"history-{len(self._journal_order):04d}"
-            backup_path = store._create_rollback_snapshot(backup_dir)
-            if backup_path is None:
-                raise ValueError("Unable to create rollback snapshot for the live history database.")
-            backup_path = Path(backup_path)
-            self._fsync_file(backup_path)
-            self._fsync_directory(backup_path.parent)
+        backup_dir = self.rollback_root / f"history-{len(self._journal_order):04d}"
+        entry = self._record_target(store.file_path, expected_kind="file", allow_history=True)
+        entry.kind = "history"
+        entry.history_store = store
+        entry.backup_path, self.damage = rollback_copy(store, backup_dir)
+        if entry.backup_path is not None:
+            self._fsync_file(entry.backup_path)
+            self._fsync_directory(backup_dir)
             self._fsync_directory(self.rollback_root)
-            entry = _ImportRollbackEntry(
-                target_path=target_path,
-                kind="history",
-                expected_kind="file",
-                backup_path=backup_path,
-                history_store=store,
-            )
-        else:
-            entry = _ImportRollbackEntry(
-                target_path=target_path,
-                kind="history",
-                expected_kind="file",
-                history_store=store,
-            )
-        self._journal[journal_key] = entry
-        self._journal_order.append(journal_key)
         return entry
 
     def _restore_target(self, entry: _ImportRollbackEntry) -> None:
@@ -1917,7 +1897,9 @@ class _ImportActivationTransaction:
             return
         if entry.history_store is None:
             raise RuntimeError("Rollback history store is missing.")
-        if entry.backup_path is None:
+        if self.damage is not None:
+            self.damage.rollback()
+        elif entry.backup_path is None:
             failures: list[tuple[str, Exception]] = []
             for suffix in ("", "-shm", "-wal"):
                 sidecar_path = Path(f"{entry.target_path}{suffix}")
@@ -2601,7 +2583,7 @@ class SystemBackupService:
             segmented_snapshot: _SegmentedExportSnapshot | None = None
             history_snapshot_path: Path | None = None
             if HISTORY_DB_KEY in selected_groups:
-                if self.store.segment_catalog_path is not None:
+                if self.store.segment_catalog_path is not None and store_backup.has_history(self.store):
                     segmented_snapshot = self._build_segmented_history_snapshot_to_directory(
                         workspace / "history-snapshot"
                     )
@@ -3174,8 +3156,11 @@ class SystemBackupService:
         archive_path: str | Path,
         *,
         passphrase: str,
-        expected_groups: list[str],
+        expected_groups: list[str] | None,
+        archived_at: datetime | None = None,
     ) -> dict[str, Any]:
+        """Check a scheduled archive as a restore would. An older one, with
+        ``archived_at``, passes None as ``expected_groups``: it had its own selection."""
         manifest, extracted, _packaging, archive_meta = self._read_archive_file(
             Path(archive_path),
             passphrase=passphrase,
@@ -3191,17 +3176,25 @@ class SystemBackupService:
                 for key, entry in group_entries.items()
                 if self._manifest_group_selected(entry)
             ]
+            if expected_groups is None:
+                expected_groups = selected_groups
             if set(selected_groups) != set(expected_groups) or len(selected_groups) != len(expected_groups):
                 raise ValueError("Scheduled backup selected groups do not match its configuration.")
             self._validate_manifest_member_metadata(manifest, extracted)
             self._preflight_selected_group_members(manifest, group_entries, extracted)
-            self._preflight_import_members(manifest, group_entries, extracted)
-            absent_groups = [
-                key
-                for key in expected_groups
-                if not self._manifest_group_present(group_entries.get(key))
-            ]
+            try:
+                self._preflight_import_members(manifest, group_entries, extracted)
+            except store_backup.HistoryBackupError as exc:
+                raise store_backup.HistoryBackupError(store_backup.HISTORY_UNUSABLE) from exc
+            absent_groups = [key for key in expected_groups if not self._manifest_group_present(group_entries.get(key))]
+            history = extracted.get((self._first_group_member(manifest, HISTORY_DB_KEY) or {}).get("key", ""))
+            present = set(selected_groups) - set(absent_groups)
             return {
+                "contents": sorted(backup_contents.archived_contents(present, history, self.store, archived_at)),
+                # Only used History is ever segmented.
+                "history_empty": history is not None and backup_contents.history_is_empty(history)
+                and manifest.get("schema_version") != SEGMENTED_BACKUP_SCHEMA_VERSION,
+                "sha256": archive_meta.get("_archive_sha256"),
                 "manifest": manifest,
                 "selected_groups": selected_groups,
                 "absent_groups": absent_groups,
@@ -3331,7 +3324,7 @@ class SystemBackupService:
             history_snapshot_path: Path | None = None
             history_segment_paths: tuple[Path, ...] = ()
             if HISTORY_DB_KEY in selected_groups:
-                if self.store.segment_catalog_path is not None:
+                if self.store.segment_catalog_path is not None and store_backup.has_history(self.store):
                     segmented_snapshot = self._build_segmented_history_snapshot_to_directory(
                         workspace / "history-snapshot"
                     )
@@ -4075,6 +4068,7 @@ class SystemBackupService:
             "restored_history_database": history_restored,
             "restored_paths": restored_paths,
             "preserved_absent_groups": preserved_absent_groups,
+            "set_aside_history_files": transaction.damage.kept if transaction.damage else [],
         }
 
     def _load_app_settings(self) -> Settings:
@@ -4207,9 +4201,8 @@ class SystemBackupService:
                     "would not load it after a restore."
                 ) from exc
             except (UnicodeError, yaml.YAMLError, json.JSONDecodeError, sqlite3.Error, TypeError, ValueError) as exc:
-                raise ValueError(
-                    f"Backup bundle selected {group_key} member is invalid."
-                ) from exc
+                error = store_backup.HistoryBackupError if group_key == HISTORY_DB_KEY else ValueError
+                raise error(f"Backup bundle selected {group_key} member is invalid.") from exc
         return validated
 
     def _preflight_selected_group_members(
@@ -4772,7 +4765,7 @@ class SystemBackupService:
         segment_digests: dict[Path, tuple[int, str]] = {}
         catalog: dict[str, Any]
         catalog_record: dict[str, Any]
-        with history_write_lock(self.store.file_path, blocking=False):
+        with history_snapshot_lock(self.store.file_path):
             with self.store._lock:
                 catalog_record = record_restore_file(catalog_path)
                 raw_catalog, catalog_segments, _ = SegmentedHistoryReader.load_catalog_metadata(
@@ -4780,12 +4773,7 @@ class SystemBackupService:
                     catalog_path=catalog_path,
                     enforce_segment_limit=True,
                 )
-                with closing(self.store._connect(migration_lock_held=True)) as source_connection, closing(
-                    sqlite3.connect(hot_path)
-                ) as snapshot_connection:
-                    snapshot_connection.execute("PRAGMA journal_mode=DELETE")
-                    source_connection.backup(snapshot_connection)
-                    snapshot_connection.commit()
+                store_backup.copy_snapshot(self.store, hot_path, lock_held=True)
                 os.chmod(hot_path, 0o600)
                 with hot_path.open("rb", buffering=0) as stream:
                     os.fsync(stream.fileno())
@@ -7471,7 +7459,7 @@ class SystemBackupService:
                 for system in app_settings.systems
             ],
             "paths": describe_bundle_groups(app_settings, self.history_settings),
-            "history_counts": self.store.counts(),
+            "history_counts": self.store.counts() if self.store.file_path.is_file() else None,
             "runtime": runtime_payload,
             "maintenance": maintenance_payload,
         }

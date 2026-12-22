@@ -1,6 +1,7 @@
 (function () {
   // The profile and layout model is admin_profile_model.js, which the page loads first.
   const {
+    firstBayNumber, shiftLayoutNumbers, describeHighestBay, describeBaysOutsideView,
     countSlots, buildRectangularProfileLayout, serializeProfileLayoutText, parseProfileLayoutText,
     layoutsEqual, detectGeneratedLayoutOrdering, buildProfileRows, normalizeProfilePreviewRows,
     normalizeProfilePreviewRowGroups, inferProfilePreviewDriveScale, slugify, splitDelimitedLines,
@@ -10,6 +11,10 @@
 
   const bootstrap = window.ADMIN_BOOTSTRAP || {};
   const PRESERVE_SECRET_SENTINEL = "__TRUENAS_JBOD_KEEP_EXISTING_VALUE__";
+  const UNPAUSED_RESTORE_NOTE =
+    "Admin can't pause or check the main UI and History here. Restore stays available with an extra confirmation.";
+  const UNPAUSED_RESTORE_RISK =
+    "Admin can't pause the main UI and History here. If they write during the restore, recent readings can be lost or the restore can fail.";
   const state = {
     admin: bootstrap.admin || {},
     appVersion: bootstrap.app_version || "",
@@ -17,6 +22,11 @@
     systems: Array.isArray(bootstrap.systems) ? bootstrap.systems : [],
     defaultSystemId: bootstrap.default_system_id || null,
     profiles: Array.isArray(bootstrap.profiles) ? bootstrap.profiles : [],
+    siteFirstBay: Number(bootstrap.layout_slot_number_base) || 0,
+    // First bay number of the numbers in the layout editor. Only Load and the
+    // person change it; null until then, while the selected card's one applies.
+    profileBuilderFirstBay: null,
+    profileBuilderFirstBayTyped: false,
     configurationWarnings: Array.isArray(bootstrap.configuration_warnings) ? bootstrap.configuration_warnings : [],
     storageViewTemplates: Array.isArray(bootstrap.storage_view_templates) ? bootstrap.storage_view_templates : [],
     platformDefaults: bootstrap.setup_platform_defaults || {},
@@ -24,6 +34,9 @@
     sshKeyWarnings: bootstrap.ssh_key_warnings || [],
     esxiHostPrep: bootstrap.esxi_host_prep || { temp_dir: "", staged_packages: [] },
     runtime: bootstrap.runtime || { available: false, detail: null, containers: [] },
+    get restoreWithoutDocker() {
+      return !this.runtime?.available;
+    },
     runtimeBehavior: bootstrap.runtime_behavior || { fields: [] },
     backupDefaults: bootstrap.backup_defaults || {},
     selectedBackupPaths: Array.isArray(bootstrap.backup_defaults?.included_paths)
@@ -159,6 +172,13 @@
     debugExportRestartToggle: document.getElementById("debug-export-restart-toggle"),
     debugExportButton: document.getElementById("debug-export-button"),
     debugExportResult: document.getElementById("debug-export-result"),
+    backupImportPauseControls: document.getElementById("backup-import-pause-controls"),
+    backupImportNote: document.getElementById("backup-import-note"),
+    backupLibraryRestoreNote: document.getElementById("backup-library-restore-note"),
+    backupUnpausedRestoreDialog: document.getElementById("backup-unpaused-restore-dialog"),
+    backupUnpausedRestoreRisk: document.getElementById("backup-unpaused-restore-risk"),
+    backupUnpausedRestoreConfirm: document.getElementById("backup-unpaused-restore-confirm"),
+    backupUnpausedRestoreCancel: document.getElementById("backup-unpaused-restore-cancel"),
     backupImportFile: document.getElementById("backup-import-file"),
     backupImportPickButton: document.getElementById("backup-import-pick-button"),
     backupImportFileLabel: document.getElementById("backup-import-file-label"),
@@ -181,6 +201,7 @@
     setupProfile: document.getElementById("setup-profile"),
     setupMakeDefault: document.getElementById("setup-make-default"),
     setupPlatformHelp: document.getElementById("setup-platform-help"),
+    setupPinStatus: document.getElementById("setup-pin-status"),
     setupPlatformRequirements: document.getElementById("setup-platform-requirements"),
     setupTruenasHost: document.getElementById("setup-truenas-host"),
     setupVerifySsl: document.getElementById("setup-verify-ssl"),
@@ -203,6 +224,7 @@
     setupBmcHelp: document.getElementById("setup-bmc-help"),
     setupInspectTlsButton: document.getElementById("setup-inspect-tls-button"),
     setupTrustRemoteTlsButton: document.getElementById("setup-trust-remote-tls-button"),
+    setupAddPinnedTlsButton: document.getElementById("setup-add-pinned-tls-button"),
     setupTlsTrustPill: document.getElementById("setup-tls-trust-pill"),
     setupTlsTrustDetail: document.getElementById("setup-tls-trust-detail"),
     setupTlsInspectionMeta: document.getElementById("setup-tls-inspection-meta"),
@@ -216,6 +238,7 @@
     setupSshEnabled: document.getElementById("setup-ssh-enabled"),
     setupSshHostLabel: document.getElementById("setup-ssh-host-label"),
     setupSshHost: document.getElementById("setup-ssh-host"),
+    setupSshHostBmcWarning: document.getElementById("setup-ssh-host-bmc-warning"),
     setupSshHostHelp: document.getElementById("setup-ssh-host-help"),
     setupHaToggle: document.getElementById("setup-ha-toggle"),
     setupHaEnabled: document.getElementById("setup-ha-enabled"),
@@ -307,6 +330,7 @@
     setupStorageViewDeviceNames: document.getElementById("setup-storage-view-device-names"),
     setupStorageViewSlotLabels: document.getElementById("setup-storage-view-slot-labels"),
     setupStorageViewSlotSizes: document.getElementById("setup-storage-view-slot-sizes"),
+    setupStorageViewBaysNote: document.getElementById("setup-storage-view-bays-note"),
     setupStorageViewCandidatesRefreshButton: document.getElementById("setup-storage-view-candidates-refresh-button"),
     setupStorageViewCandidatesAddAllButton: document.getElementById("setup-storage-view-candidates-add-all-button"),
     setupStorageViewCandidatesHelp: document.getElementById("setup-storage-view-candidates-help"),
@@ -357,9 +381,11 @@
     profileBuilderColumns: document.getElementById("profile-builder-columns"),
     profileBuilderSlotCount: document.getElementById("profile-builder-slot-count"),
     profileBuilderOrdering: document.getElementById("profile-builder-ordering"),
+    profileBuilderFirstBay: document.getElementById("profile-builder-slot-number-base"),
     profileBuilderRowGroups: document.getElementById("profile-builder-row-groups"),
     profileBuilderLayoutEditor: document.getElementById("profile-builder-layout-editor"),
     profileBuilderLayoutText: document.getElementById("profile-builder-layout-text"),
+    profileBuilderLayoutNote: document.getElementById("profile-builder-layout-note"),
     profileBuilderResult: document.getElementById("profile-builder-result"),
     profileBuilderPreviewBadge: document.getElementById("profile-builder-preview-badge"),
     profileBuilderPreviewSummary: document.getElementById("profile-builder-preview-summary"),
@@ -1714,7 +1740,10 @@
     if (systemLabel) {
       return systemLabel;
     }
-    return suggestedConnectionHost() || "trusted-remote";
+    return suggestedConnectionHost()
+      || normalizeConnectionHost(elements.setupTruenasHost?.value)
+      || (setupPlatformUsesBmcOnlyHost() ? normalizeConnectionHost(elements.setupBmcHost?.value) : "")
+      || "trusted-remote";
   }
 
   function formatTlsValidityDate(value) {
@@ -1848,6 +1877,23 @@
   }
 
   function syncVerifySslHelp() {
+    const saved = getSystemById(state.loadedSystemId);
+    const pinned = draftPinsLeaf();
+    const inspected = Boolean(state.tlsInspection?.leaf?.sha256_fingerprint);
+    if (elements.setupPinStatus) {
+      elements.setupPinStatus.textContent = saved?.tls_pin_leaf
+        ? (pinned ? "Certificate pinning is on. Only certificates in the pin file are accepted. Use Show certificate to replace it or add another controller."
+          : "Certificate pinning is on now. Saving these changes will turn it off.")
+        : (pinned ? "Saving will pin this server's certificate. Compare its SHA-256 fingerprint on the box itself first."
+          : ["core", "scale", "quantastor"].includes(currentSetupPlatform()) ? "Certificate pinning is off." : "");
+    }
+    if (elements.setupTrustRemoteTlsButton) {
+      elements.setupTrustRemoteTlsButton.textContent = pinned ? "Replace saved certificate" : "Pin this certificate";
+      elements.setupTrustRemoteTlsButton.classList.toggle("hidden", pinned && !inspected);
+    }
+    if (elements.setupAddPinnedTlsButton) {
+      elements.setupAddPinnedTlsButton.classList.toggle("hidden", !(pinned && inspected));
+    }
     if (!elements.setupVerifySslHelp) {
       return;
     }
@@ -1856,7 +1902,7 @@
     if (elements.setupVerifySsl?.checked) {
       elements.setupVerifySslHelp.textContent = customBundlePath
         ? `Certificate checks are on, using ${customBundlePath}.${serverName ? ` The certificate must be issued for ${serverName}.` : ""}`
-        : `Certificate checks are on.${serverName ? ` The certificate must be issued for ${serverName}.` : ""} If your NAS uses a self-signed certificate, use 'Trust this server's certificate' below.`;
+        : `Certificate checks are on.${serverName ? ` The certificate must be issued for ${serverName}.` : ""} If your NAS uses a self-signed certificate, use 'Pin this certificate' below.`;
       return;
     }
     elements.setupVerifySslHelp.textContent = "Certificate checks are off. Anyone on the network could impersonate this server.";
@@ -1958,7 +2004,8 @@
             selectedSystem.ha_enabled ? `${Array.isArray(selectedSystem.ha_nodes) ? selectedSystem.ha_nodes.length : 0} HA nodes` : null,
             selectedSystem.verify_ssl ? "TLS verify on" : "TLS verify off",
             selectedSystem.tls_server_name ? `Verify as: ${selectedSystem.tls_server_name}` : null,
-            selectedSystem.tls_ca_bundle_path ? "Custom TLS trust bundle" : "System/public trust only",
+            selectedSystem.tls_pin_leaf ? "Server certificate pinned"
+              : selectedSystem.tls_ca_bundle_path ? "Custom TLS trust bundle" : "System/public trust only",
             selectedSystem.ssh_enabled ? "SSH enabled" : "SSH optional",
           ].filter(Boolean)
         : [];
@@ -2250,11 +2297,22 @@
     return columns.join(" ");
   }
 
-  function defaultProfilePreviewCell(slotValue) {
+  function firstBayOf(profile) {
+    return firstBayNumber(profile, state.siteFirstBay);
+  }
+
+  function setNote(element, text) {
+    if (element) {
+      element.textContent = text;
+      element.classList.toggle("hidden", !text);
+    }
+  }
+
+  function defaultProfilePreviewCell(slotValue, firstBay = 0) {
     if (slotValue === null || slotValue === undefined) {
       return '<div class="profile-preview-cell is-gap">Gap</div>';
     }
-    return `<div class="profile-preview-cell">${escapeHtml(String(slotValue).padStart(2, "0"))}</div>`;
+    return `<div class="profile-preview-cell">${escapeHtml(String(slotValue + firstBay).padStart(2, "0"))}</div>`;
   }
 
   function renderProfilePreviewCells(previewRows, columnCount, { profile = null, cellRenderer = defaultProfilePreviewCell } = {}) {
@@ -2273,7 +2331,7 @@
             const divider = isFlatTopLoaderGrouping && breakpoints.includes(index + 1)
               ? '<span class="profile-preview-divider" aria-hidden="true"></span>'
               : "";
-            return `${cellRenderer(slotValue)}${divider}`;
+            return `${cellRenderer(slotValue, firstBayOf(profile))}${divider}`;
           })
           .join("");
         const template = isFlatTopLoaderGrouping
@@ -2309,7 +2367,6 @@
   }
 
   function resolveBuilderDraftLayout(draft, sourceProfile) {
-    const sourceLayout = sourceProfile ? buildProfileRows(sourceProfile) : [];
     const ordering = String(draft?.ordering_preset || "source-layout");
     const usesSourceLayout = ordering === "source-layout" && builderDraftUsesSourceLayout(draft, sourceProfile);
 
@@ -2328,7 +2385,7 @@
     }
 
     if (ordering === "custom-layout") {
-      const parsed = parseProfileLayoutText(draft.layout_text, draft.rows, draft.columns, draft.slot_count);
+      const parsed = parseProfileLayoutText(draft.layout_text, draft.rows, draft.columns, draft.slot_count, draft.slot_number_base);
       if (parsed.error) {
         return {
           previewRows: [],
@@ -2351,11 +2408,12 @@
     }
 
     if (usesSourceLayout) {
+      const shownProfile = keptBuilderLayout(draft, sourceProfile) || sourceProfile;
       return {
-        previewRows: sourceLayout,
+        previewRows: buildProfileRows(shownProfile),
         slotLayoutForSave: null,
         badge: "Source Layout",
-        summary: `Same layout as ${sourceProfile.label}. Change rows, columns or visible bays to renumber it.`,
+        summary: `Same layout as ${shownProfile.label}. Change rows, columns or visible bays to renumber it.`,
         error: null,
         orderingLabel: builderOrderingLabel(ordering),
       };
@@ -2399,6 +2457,31 @@
     return current || state.profiles[0] || null;
   }
 
+  function builderFirstBay() {
+    return state.profileBuilderFirstBay ?? firstBayOf(currentBuilderSourceProfile());
+  }
+
+  // Saving without a first bay number keeps the one of the layout that has this
+  // ID, or else the source's (ProfileBuilderService.save_profile).
+  function inheritedFirstBay(draft, sourceProfile) {
+    return firstBayOf(existingBuilderLayout(draft) || sourceProfile);
+  }
+
+  function existingBuilderLayout(draft) {
+    const id = draft.id.replace(/[^a-z0-9_-]+/gi, "-").replace(/^[-_]+|[-_]+$/g, "").toLowerCase();
+    const existing = getProfileById(id);
+    return existing?.is_custom ? existing : null;
+  }
+
+  // "Same as the source layout" saved over a layout of the same size keeps that
+  // layout's bays, not the source's (ProfileBuilderService.save_profile).
+  function keptBuilderLayout(draft, sourceProfile) {
+    const existing = existingBuilderLayout(draft);
+    return draft.ordering_preset === "source-layout"
+      && builderDraftUsesSourceLayout(draft, sourceProfile)
+      && builderDraftUsesSourceLayout(draft, existing) ? existing : null;
+  }
+
   function readProfileBuilderDraft({ allowFallback = false } = {}) {
     const sourceProfile = currentBuilderSourceProfile();
     const rawLabel = elements.profileBuilderLabel?.value?.trim() || "";
@@ -2423,7 +2506,7 @@
     }
 
     const fallbackLayoutText = allowFallback && sourceProfile
-      ? serializeProfileLayoutText(buildProfileRows(sourceProfile))
+      ? serializeProfileLayoutText(buildProfileRows(sourceProfile), builderFirstBay())
       : "";
 
     const draft = {
@@ -2441,9 +2524,14 @@
       columns: resolvedColumns,
       slot_count: resolvedSlotCount,
       ordering_preset: currentBuilderOrdering(sourceProfile, resolvedRows, resolvedColumns, resolvedSlotCount, { allowFallback }),
+      slot_number_base: builderFirstBay(),
       layout_text: elements.profileBuilderLayoutText?.value || fallbackLayoutText,
       row_groups: parseRowGroupsText(elements.profileBuilderRowGroups?.value || (allowFallback ? profileRowGroupsText(sourceProfile) : "")),
     };
+    const keptLayout = keptBuilderLayout(draft, sourceProfile);
+    if (keptLayout && !state.profileBuilderFirstBayTyped) {
+      draft.slot_number_base = firstBayOf(keptLayout);
+    }
     return draft;
   }
 
@@ -2461,6 +2549,8 @@
     state.profileBuilderGeneration = (state.profileBuilderGeneration || 0) + 1;
     retireAdminEditorControls({ builderOnly: true });
     state.loadedBuilderProfileId = "";
+    state.profileBuilderFirstBay = null;
+    state.profileBuilderFirstBayTyped = false;
     if (elements.profileBuilderId) {
       elements.profileBuilderId.value = "";
     }
@@ -2518,6 +2608,8 @@
       return;
     }
     state.loadedBuilderProfileId = profile.is_custom ? profile.id : "";
+    state.profileBuilderFirstBay = firstBayOf(profile);
+    state.profileBuilderFirstBayTyped = false;
     state.profileBuilderGeneration = (state.profileBuilderGeneration || 0) + 1;
     retireAdminEditorControls({ builderOnly: true });
     if (elements.profileBuilderId) {
@@ -2567,7 +2659,7 @@
       elements.profileBuilderRowGroups.value = profileRowGroupsText(profile);
     }
     if (elements.profileBuilderLayoutText) {
-      elements.profileBuilderLayoutText.value = serializeProfileLayoutText(profileRows);
+      elements.profileBuilderLayoutText.value = serializeProfileLayoutText(profileRows, firstBayOf(profile));
     }
     if (elements.profileBuilderResult) {
       elements.profileBuilderResult.textContent = profile.is_custom
@@ -2622,6 +2714,13 @@
     elements.profileBuilderPreviewGrid.innerHTML = renderProfilePreviewCells(previewRows, columnCount, { profile: draft });
     elements.profileBuilderOrdering.dataset.previousValue = draft.ordering_preset;
     elements.profileBuilderLayoutEditor.classList.toggle("hidden", draft.ordering_preset !== "custom-layout");
+    if (elements.profileBuilderFirstBay) {
+      elements.profileBuilderFirstBay.value = state.profileBuilderFirstBay ?? "";
+      elements.profileBuilderFirstBay.placeholder = String(draft.slot_number_base);
+      setNote(elements.profileBuilderLayoutNote, draft.ordering_preset === "custom-layout"
+        ? describeHighestBay(previewRows, draft.slot_number_base)
+        : "");
+    }
     const chips = [
       `${draft.rows} rows`,
       `${draft.columns} columns`,
@@ -3137,9 +3236,14 @@
       return templateLabels[slotValue] || templateLabels[String(slotValue)];
     }
     if (storageView?.kind === "ses_enclosure" && selectedProfile) {
-      return String(slotValue).padStart(2, "0");
+      return String(Number(slotValue) + firstBayOf(selectedProfile)).padStart(2, "0");
     }
     return `Slot ${Number(slotValue) + 1}`;
+  }
+
+  function storageViewFirstBay(storageView) {
+    const profile = storageView?.kind === "ses_enclosure" ? storageViewProfile(storageView) : null;
+    return profile ? firstBayOf(profile) : 1;
   }
 
   function storageViewSlotSize(storageView, slotValue) {
@@ -3211,6 +3315,7 @@
     const slotLabel = storageViewSlotLabel(storageView, slotValue);
     const slotSize = storageViewSlotSize(storageView, slotValue);
     const bindingValue = storageViewPreviewBindingValue(storageView, slotValue);
+    const printedNumber = Number(slotValue) + storageViewFirstBay(storageView);
     if (storageView?.kind === "nvme_carrier") {
       return `
         <div class="profile-preview-cell">
@@ -3235,7 +3340,7 @@
               <div class="storage-view-device-content storage-view-device-content--boot-media">
                 <div class="storage-view-device-label-plate storage-view-device-label-plate--boot-media">
                   <span class="storage-view-preview-slot-label">${escapeHtml(slotLabel)}</span>
-                  <span class="storage-view-preview-slot-index">slot ${escapeHtml(String(slotValue))}</span>
+                  <span class="storage-view-preview-slot-index">slot ${escapeHtml(String(printedNumber))}</span>
                 </div>
                 <span class="storage-view-binding-summary">${escapeHtml(bindingValue || "/dev/boot")}</span>
               </div>
@@ -3252,7 +3357,7 @@
             <div class="storage-view-device-content storage-view-device-content--satadom">
               <div class="storage-view-device-label-plate">
                 <span class="storage-view-preview-slot-label">${escapeHtml(slotLabel)}</span>
-                <span class="storage-view-preview-slot-index">slot ${escapeHtml(String(slotValue))}</span>
+                <span class="storage-view-preview-slot-index">slot ${escapeHtml(String(printedNumber))}</span>
               </div>
               <span class="storage-view-binding-summary">${escapeHtml(bindingValue || "Unbound preview slot")}</span>
             </div>
@@ -3263,7 +3368,7 @@
     return `
       <div class="profile-preview-cell">
         <span class="storage-view-preview-slot-label">${escapeHtml(slotLabel)}</span>
-        <span class="storage-view-preview-slot-index">slot ${escapeHtml(String(slotValue))}</span>
+        <span class="storage-view-preview-slot-index">slot ${escapeHtml(String(printedNumber))}</span>
         ${bindingValue ? `<span class="storage-view-binding-summary">${escapeHtml(bindingValue)}</span>` : ""}
       </div>
     `;
@@ -3503,13 +3608,23 @@
     if (elements.setupStorageViewDeviceNames) {
       elements.setupStorageViewDeviceNames.value = serializeDelimitedLines(storageView.binding?.device_names);
     }
+    const firstBay = storageViewFirstBay(storageView);
+    state.storageViewEditorFirstBay = firstBay;
     if (elements.setupStorageViewSlotLabels) {
-      elements.setupStorageViewSlotLabels.value = serializeSlotLabelsText(storageView.layout_overrides?.slot_labels);
+      elements.setupStorageViewSlotLabels.value = serializeSlotLabelsText(storageView.layout_overrides?.slot_labels, firstBay);
     }
     if (elements.setupStorageViewSlotSizes) {
-      elements.setupStorageViewSlotSizes.value = serializeSlotSizesText(storageView.layout_overrides?.slot_sizes);
+      elements.setupStorageViewSlotSizes.value = serializeSlotSizesText(storageView.layout_overrides?.slot_sizes, firstBay);
       elements.setupStorageViewSlotSizes.disabled = storageView.kind !== "nvme_carrier";
     }
+    setNote(elements.setupStorageViewBaysNote, describeBaysOutsideView(
+      [
+        ...Object.keys(storageView.layout_overrides?.slot_labels || {}),
+        ...Object.keys((storageView.kind === "nvme_carrier" && storageView.layout_overrides?.slot_sizes) || {}),
+      ],
+      storageView.kind === "ses_enclosure" && !selectedProfile ? null : orderedStorageViewSlotIndices(storageView),
+      firstBay
+    ));
     if (elements.setupStorageViewHelp) {
       elements.setupStorageViewHelp.textContent = storageViewAddHelpText();
     }
@@ -3705,9 +3820,15 @@
       ([field, value]) => state.storageViewEditorValues?.has(field)
         && state.storageViewEditorValues.get(field) !== value
     ) : [];
+    const typedFirstBay = state.storageViewEditorFirstBay;
     flushStorageViewRender();
+    // The pending paint can bring another first bay number; the typed lines follow it.
+    const moved = state.storageViewEditorFirstBay - typedFirstBay;
     edits.forEach(([field, value]) => {
       if (field.type === "checkbox") field.checked = value;
+      else if (moved && [elements.setupStorageViewSlotLabels, elements.setupStorageViewSlotSizes].includes(field)) {
+        field.value = value.replace(/^\s*-?\d+/gm, (bay) => String(Number(bay) + moved));
+      }
       else field.value = value;
     });
     updateSelectedStorageView((storageView) => {
@@ -3741,8 +3862,8 @@
         pcie_addresses: splitDelimitedLines(elements.setupStorageViewPcieAddresses?.value),
         device_names: splitDelimitedLines(elements.setupStorageViewDeviceNames?.value),
       };
-      const slotLabels = parseSlotLabelsText(elements.setupStorageViewSlotLabels?.value);
-      const slotSizes = parseSlotSizesText(elements.setupStorageViewSlotSizes?.value);
+      const slotLabels = parseSlotLabelsText(elements.setupStorageViewSlotLabels?.value, state.storageViewEditorFirstBay);
+      const slotSizes = parseSlotSizesText(elements.setupStorageViewSlotSizes?.value, state.storageViewEditorFirstBay);
       storageView.layout_overrides =
         Object.keys(slotLabels).length || Object.keys(slotSizes).length
           ? { slot_labels: slotLabels, slot_sizes: slotSizes }
@@ -4375,6 +4496,9 @@
         elements.setupBmcHelp.textContent = "";
       }
     }
+    if (elements.setupSshHostBmcWarning) {
+      syncSshHostBmcWarning();
+    }
   }
 
   function maybeLoadRecommendedCommands(force = false) {
@@ -4580,8 +4704,8 @@
     if (!rawValue) {
       return "";
     }
-    let normalized = rawValue.replace(/^(https?|ssh):\/\//i, "");
-    normalized = normalized.split("/")[0];
+    let normalized = rawValue.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "");
+    normalized = normalized.split(/[/?#]/)[0];
     if (normalized.startsWith("[") && normalized.includes("]")) {
       return normalized.slice(1, normalized.indexOf("]"));
     }
@@ -4592,16 +4716,58 @@
     return normalized;
   }
 
+  function comparableConnectionHost(value) {
+    return normalizeConnectionHost(value).replace(/\.+$/, "").toLowerCase();
+  }
+
+  function sameConnectionHost(left, right) {
+    const normalizedLeft = comparableConnectionHost(left);
+    return Boolean(normalizedLeft && normalizedLeft === comparableConnectionHost(right));
+  }
+
   function suggestedConnectionHost() {
-    const explicitBmcHost = normalizeConnectionHost(elements.setupBmcHost?.value);
-    if (explicitBmcHost) {
-      return explicitBmcHost;
-    }
     const explicitSshHost = normalizeConnectionHost(elements.setupSshHost?.value);
     if (explicitSshHost) {
       return explicitSshHost;
     }
-    return normalizeConnectionHost(elements.setupTruenasHost?.value);
+    if (setupPlatformUsesBmcOnlyHost()) {
+      return "";
+    }
+    const primaryHost = normalizeConnectionHost(elements.setupTruenasHost?.value);
+    if (sameConnectionHost(primaryHost, elements.setupBmcHost?.value)) {
+      return "";
+    }
+    return primaryHost;
+  }
+
+  const autoBootstrapHosts = new WeakMap();
+
+  function syncBootstrapHost(suggestedHost = suggestedConnectionHost()) {
+    const field = elements.setupBootstrapHost;
+    if (!field) {
+      return;
+    }
+    const current = field.value.trim();
+    const autoValue = autoBootstrapHosts.get(field) || "";
+    if (!current || current.toLowerCase() === autoValue.toLowerCase()) {
+      field.value = suggestedHost;
+      if (suggestedHost) {
+        autoBootstrapHosts.set(field, suggestedHost);
+      } else {
+        autoBootstrapHosts.delete(field);
+      }
+    }
+  }
+
+  function syncSshHostBmcWarning() {
+    const warning = elements.setupSshHostBmcWarning;
+    if (!warning) {
+      return;
+    }
+    const matchesBmc = Boolean(elements.setupSshEnabled?.checked)
+      && sameConnectionHost(elements.setupSshHost?.value, elements.setupBmcHost?.value);
+    warning.textContent = matchesBmc ? "This is also the BMC's address." : "";
+    warning.classList.toggle("hidden", !matchesBmc);
   }
 
   function collectTlsServerName() {
@@ -4862,8 +5028,11 @@
     if (enabled) {
       maybeLoadRecommendedSshUser();
     }
-    if (enabled && elements.setupBootstrapHost && !elements.setupBootstrapHost.value.trim()) {
-      elements.setupBootstrapHost.value = suggestedConnectionHost();
+    if (enabled && elements.setupBootstrapHost) {
+      syncBootstrapHost();
+    }
+    if (elements.setupSshHostBmcWarning) {
+      syncSshHostBmcWarning();
     }
     syncPlatformSpecificSetupFields();
     syncBootstrapFields();
@@ -5219,6 +5388,23 @@
     });
     const debugPolicy = getDebugExportPolicy();
     const backupPolicy = getBackupExportPolicy();
+    const withoutDocker = Boolean(state.restoreWithoutDocker);
+    elements.backupImportPauseControls?.classList.toggle("hidden", withoutDocker);
+    if (elements.backupImportNote) {
+      const importNotice = withoutDocker ? UNPAUSED_RESTORE_NOTE : "";
+      elements.backupImportNote.textContent = importNotice;
+      elements.backupImportNote.hidden = !importNotice;
+    }
+    if (elements.backupLibraryRestoreNote) {
+      const baseLibraryNote = "Have a backup file that isn't listed? Use Restore on the Setup + Maintenance page to upload it.";
+      const note = withoutDocker ? `${UNPAUSED_RESTORE_NOTE} ${baseLibraryNote}` : baseLibraryNote;
+      const modeChanged = state.lastBackupLibraryWithoutDocker !== withoutDocker;
+      state.lastBackupLibraryWithoutDocker = withoutDocker;
+      if (elements.backupLibraryRestoreNote.textContent !== note || modeChanged) {
+        elements.backupLibraryRestoreNote.textContent = note;
+        if (backupLibrary?.state.data) backupLibrary.render();
+      }
+    }
     if (elements.backupImportButton) {
       elements.backupImportButton.disabled = Boolean(state.operationPromises?.importBackup);
     }
@@ -5271,6 +5457,7 @@
     retireAdminEditorControls();
     state.setupEditorGeneration = (state.setupEditorGeneration || 0) + 1;
     state.loadedSystemId = null;
+    state.trustedLeafPath = null;
     state.selectedProfileId = "";
     state.tlsInspection = null;
     state.lastTlsValidation = null;
@@ -5364,6 +5551,7 @@
     }
     if (elements.setupBootstrapHost) {
       elements.setupBootstrapHost.value = "";
+      if (typeof autoBootstrapHosts !== "undefined") autoBootstrapHosts.delete(elements.setupBootstrapHost);
       if (elements.setupBootstrapCleanup) elements.setupBootstrapCleanup.checked = false;
     }
     if (elements.setupBootstrapEnabled) {
@@ -5442,6 +5630,7 @@
     state.setupEditorGeneration = (state.setupEditorGeneration || 0) + 1;
     state.setupDirty = false;
     state.loadedSystemId = system.id || null;
+    state.trustedLeafPath = null;
     state.selectedExistingSystemId = system.id || state.selectedExistingSystemId;
     state.selectedProfileId = system.default_profile_id || "";
     state.haNodes = normalizeHaNodes(system.ha_nodes || []);
@@ -5557,6 +5746,7 @@
     }
     if (elements.setupBootstrapHost) {
       elements.setupBootstrapHost.value = "";
+      if (typeof autoBootstrapHosts !== "undefined") autoBootstrapHosts.delete(elements.setupBootstrapHost);
       if (elements.setupBootstrapCleanup) elements.setupBootstrapCleanup.checked = false;
     }
     if (elements.setupBootstrapEnabled) {
@@ -5658,6 +5848,7 @@
       }),
       verify_ssl: Boolean(elements.setupVerifySsl?.checked),
       tls_ca_bundle_path: elements.setupTlsCaBundlePath?.value?.trim() || null,
+      tls_pin_leaf: draftPinsLeaf(),
       tls_server_name: collectTlsServerName() || null,
       enclosure_filter: elements.setupEnclosureFilter?.value?.trim() || null,
       ssh_enabled: sshEnabled,
@@ -5752,6 +5943,18 @@
     };
   }
 
+  function draftPinsLeaf() {
+    const platform = elements.setupPlatform?.value || "core";
+    const saved = state.loadedSystemId ? getSystemById(state.loadedSystemId) : null;
+    const savedPath = saved?.tls_ca_bundle_path?.trim();
+    const path = elements.setupTlsCaBundlePath?.value?.trim() || savedPath;
+    return Boolean(path && elements.setupVerifySsl?.checked
+      && ["core", "scale", "quantastor"].includes(platform)
+      && (!saved || saved.platform === platform)
+      && !/^http:\/\//i.test(elements.setupTruenasHost?.value?.trim())
+      && (path === state.trustedLeafPath || (saved?.tls_pin_leaf && path === savedPath)));
+  }
+
   // Programmatic edits do not emit input/change. Compare only submitted values,
   // synchronously around each mutation, so same-value suggestions remain no-ops.
   // Never retain this snapshot across an await or use it to replace visit/revision
@@ -5825,6 +6028,7 @@
       for (const control of [
         elements.setupInspectTlsButton,
         elements.setupTrustRemoteTlsButton,
+        elements.setupAddPinnedTlsButton,
         elements.setupTlsImportCaButton,
       ]) {
         if (control) control.disabled = Boolean(state.sessionStopped);
@@ -5878,6 +6082,7 @@
           api_password: setupPayload.api_password,
           verify_ssl: setupPayload.verify_ssl,
           tls_ca_bundle_path: setupPayload.tls_ca_bundle_path,
+          tls_pin_leaf: setupPayload.tls_pin_leaf,
           tls_server_name: setupPayload.tls_server_name,
           ssh_enabled: setupPayload.ssh_enabled,
           ssh_host: setupPayload.ssh_host,
@@ -5976,6 +6181,7 @@
     }
     return {
       platform: setupPayload.platform,
+      system_id: setupPayload.replace_existing ? setupPayload.system_id : null,
       host: bootstrapHost,
       port: setupPayload.ssh_port || 22,
       bootstrap_user: elements.setupBootstrapUser?.value?.trim() || "root",
@@ -6510,7 +6716,9 @@
     try {
       const payload = await fetchJson(url, options);
       requireMutationResult(validBackupRestoreResult(payload), "backup restore");
-      return payload;
+      const kept = Array.isArray(payload.set_aside_history_files) ? payload.set_aside_history_files.filter(Boolean) : [];
+      const detail = kept.length ? ` Set aside damaged history files: ${kept.join(", ")}.` : "";
+      return { ...payload, restoreDetail: detail };
     } catch (error) {
       // An ok:false 2xx is not the route's documented pre-apply refusal.
       if ((error.status >= 200 && error.status < 300)
@@ -6801,6 +7009,7 @@
       if (!owner.owns()) return;
       state.tlsInspection = payload.inspection || null;
       renderTlsInspection();
+      syncVerifySslHelp();
       syncTlsServerNameHelp();
       renderTlsServerNameSuggestions();
       const validityWarning = tlsLeafValidityWarning(payload.inspection?.leaf);
@@ -6830,15 +7039,24 @@
     }
   }
 
-  async function trustRemoteTlsCertificate() {
+  async function trustRemoteTlsCertificate(mode = "replace") {
+    const addMode = mode === "add";
     const host = collectTlsTargetHost();
     if (!host) {
       setBanner("Enter the HTTPS host first.", "error");
       return;
     }
+    const existingPath = addMode
+      ? (elements.setupTlsCaBundlePath?.value?.trim()
+        || (typeof getSystemById === "function" ? getSystemById(state.loadedSystemId)?.tls_ca_bundle_path?.trim() : "")
+        || null)
+      : null;
     const owner = captureTlsEditorOperation("tls-trust-remote", host);
     if (elements.setupTrustRemoteTlsButton) {
       elements.setupTrustRemoteTlsButton.disabled = true;
+    }
+    if (elements.setupAddPinnedTlsButton) {
+      elements.setupAddPinnedTlsButton.disabled = true;
     }
     if (elements.setupTlsImportResult) {
       elements.setupTlsImportResult.textContent = `Saving the presented remote certificate material for ${host}...`;
@@ -6852,6 +7070,8 @@
           timeout_seconds: 10,
           system_id: elements.setupSystemId?.value?.trim() || null,
           bundle_name: suggestedTlsBundleName(),
+          ...(state.tlsInspection?.leaf?.sha256_fingerprint ? { expected_fingerprint: state.tlsInspection.leaf.sha256_fingerprint } : {}),
+          ...(addMode ? { mode: "add", existing_bundle_path: existingPath } : {}),
           tls_server_name: owner.serverName || null,
         }),
       });
@@ -6859,6 +7079,12 @@
       // verify-SSL state into the form that is open now.
       if (!owner.owns()) return;
       const draftBefore = setupDraftSnapshot();
+      if (payload.tls_pin_leaf && !payload.validation?.validated) {
+        throw new Error(buildTlsValidationSuggestion(payload.validation) || "The certificate could not be verified.");
+      }
+      if (payload.tls_pin_leaf === true) {
+        state.trustedLeafPath = payload.bundle_path;
+      }
       state.tlsInspection = payload.inspection || state.tlsInspection;
       if (elements.setupTlsCaBundlePath) {
         elements.setupTlsCaBundlePath.value = payload.bundle_path || "";
@@ -6880,7 +7106,11 @@
       const validationDetail = buildTlsValidationSuggestion(payload.validation);
       if (elements.setupTlsImportResult) {
         elements.setupTlsImportResult.textContent = trusted
-          ? `Saved the presented remote certificate material to ${payload.bundle_path} and verified it for ${payload.validation?.host || host}.`
+          ? (addMode
+            ? (payload.added === false
+              ? `This server certificate is already in the pin file (${payload.certificate_count} pinned). Save changes to keep any other edits.`
+              : `Added this server certificate to the pin file (${payload.certificate_count} of 4 pinned). Compare its SHA-256 fingerprint on the box itself before saving.`)
+            : `Verified the server certificate for ${payload.validation?.host || host}. Compare its SHA-256 fingerprint on the box itself before saving.`)
           : `Saved the presented remote certificate material to ${payload.bundle_path}, but the validation check still needs attention. ${validationDetail || ""}${leftOff ? " Certificate checks were left off." : " Certificate checks are still on, so refreshes will fail until this passes."}`.trim();
       }
       setBanner(
@@ -6896,8 +7126,13 @@
       }
       setBanner(`Saving the remote certificate material failed: ${error.message || error}`, "error");
     } finally {
-      if (owner.latest() && elements.setupTrustRemoteTlsButton) {
-        elements.setupTrustRemoteTlsButton.disabled = Boolean(state.sessionStopped);
+      if (owner.latest()) {
+        if (elements.setupTrustRemoteTlsButton) {
+          elements.setupTrustRemoteTlsButton.disabled = Boolean(state.sessionStopped);
+        }
+        if (elements.setupAddPinnedTlsButton) {
+          elements.setupAddPinnedTlsButton.disabled = Boolean(state.sessionStopped);
+        }
       }
     }
   }
@@ -6971,6 +7206,7 @@
         return;
       }
       const draftBefore = setupDraftSnapshot();
+      state.trustedLeafPath = null;
       if (elements.setupTlsCaBundlePath) {
         elements.setupTlsCaBundlePath.value = payload.bundle_path || "";
       }
@@ -7079,6 +7315,7 @@
       state.systems = Array.isArray(payload.systems) ? payload.systems : [];
       state.defaultSystemId = payload.default_system_id || null;
       state.profiles = Array.isArray(payload.profiles) ? payload.profiles : [];
+      state.siteFirstBay = Number(payload.layout_slot_number_base) || 0;
       state.configurationWarnings = Array.isArray(payload.configuration_warnings) ? payload.configuration_warnings : [];
       state.storageViewTemplates = Array.isArray(payload.storage_view_templates) ? payload.storage_view_templates : [];
       state.platformDefaults = payload.setup_platform_defaults || {};
@@ -7572,6 +7809,50 @@
       "Restoring replaces all current settings, mappings and history with this backup. Continue?";
   }
 
+  function confirmUnpausedRestore() {
+    const dialog = elements.backupUnpausedRestoreDialog;
+    const confirmBtn = elements.backupUnpausedRestoreConfirm;
+    const cancelBtn = elements.backupUnpausedRestoreCancel;
+    if (!dialog || !confirmBtn || !cancelBtn) {
+      return Promise.resolve(false);
+    }
+    if (elements.backupUnpausedRestoreRisk) {
+      elements.backupUnpausedRestoreRisk.textContent = UNPAUSED_RESTORE_RISK;
+    }
+    const returnFocus = document.activeElement || elements.backupImportButton || null;
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (accepted) => {
+        if (settled) return;
+        settled = true;
+        confirmBtn.removeEventListener("click", onConfirm);
+        cancelBtn.removeEventListener("click", onCancel);
+        dialog.removeEventListener("cancel", onDialogCancel);
+        if (typeof dialog.close === "function" && dialog.open) {
+          dialog.close();
+        } else {
+          dialog.removeAttribute("open");
+        }
+        returnFocus?.focus?.();
+        resolve(accepted);
+      };
+      const onConfirm = () => finish(true);
+      const onCancel = () => finish(false);
+      const onDialogCancel = (event) => {
+        event.preventDefault?.();
+        finish(false);
+      };
+      confirmBtn.addEventListener("click", onConfirm);
+      cancelBtn.addEventListener("click", onCancel);
+      dialog.addEventListener("cancel", onDialogCancel);
+      if (!dialog.open) {
+        if (typeof dialog.showModal === "function") dialog.showModal();
+        else dialog.setAttribute("open", "");
+      }
+      cancelBtn.focus?.();
+    });
+  }
+
   function importBackup() {
     return runBackupOperation("importBackup", runImportBackup);
   }
@@ -7621,11 +7902,24 @@
       if (!confirmed) {
         return;
       }
+      const withoutDocker = Boolean(state.restoreWithoutDocker);
+      if (withoutDocker) {
+        const confirmedUnpaused = await confirmUnpausedRestore();
+        if (!confirmedUnpaused) {
+          if (elements.backupImportResult) {
+            elements.backupImportResult.textContent = "Restore cancelled.";
+          }
+          return;
+        }
+      }
       if (elements.backupImportResult) {
         elements.backupImportResult.textContent = `Importing inspected ${file.name}...`;
       }
+      const importQuery = withoutDocker
+        ? "stop_services=false&restart_services=false&confirm_unpaused=true"
+        : `stop_services=${String(stopServices)}&restart_services=${String(restartServices)}`;
       const payload = await fetchBackupRestore(
-        `/api/admin/backup/import?stop_services=${String(stopServices)}&restart_services=${String(restartServices)}`,
+        `/api/admin/backup/import?${importQuery}`,
         {
           timeoutMs: BACKUP_TRANSFER_TIMEOUT_MS,
           method: "POST",
@@ -7651,21 +7945,22 @@
       const preservedAbsentDetail = preservedAbsentGroups.length
         ? ` Preserved live data for source-absent groups: ${preservedAbsentGroups.join(", ")}.`
         : "";
+      const extraDetail = preservedAbsentDetail + payload.restoreDetail;
       renderMaintenanceResult(elements.backupImportResult, `Imported ${file.name}`, outcome);
-      if (elements.backupImportResult && preservedAbsentDetail) {
-        elements.backupImportResult.append(preservedAbsentDetail);
+      if (elements.backupImportResult && extraDetail) {
+        elements.backupImportResult.append(extraDetail);
       }
       if (!outcome.ok) {
-        setBanner(`Full backup imported from ${file.name}, but ${outcome.sentence} Use the Start button in the import result.${preservedAbsentDetail}`, "error");
-      } else if (preservedAbsentGroups.length) {
-        setBanner(`Full backup imported from ${file.name}.${preservedAbsentDetail}`, "info");
+        setBanner(`Full backup imported from ${file.name}, but ${outcome.sentence} Use the Start button in the import result.${extraDetail}`, "error");
+      } else if (extraDetail) {
+        setBanner(`Full backup imported from ${file.name}.${extraDetail}`, "info");
       } else {
         setBanner(`Full backup imported from ${file.name}.`, "success");
       }
       try {
         await refreshState({ quiet: true });
       } catch (_) {
-        setBanner(`Full backup imported from ${file.name}, but the page could not refresh. Refresh to check the current settings and service status.`, "error");
+        setBanner(`Full backup imported from ${file.name}, but the page could not refresh. Refresh to check the current settings and service status.${extraDetail}`, "error");
       }
     } catch (error) {
       const message = describeBackupRestoreFailure(error, file.name);
@@ -7673,6 +7968,10 @@
         elements.backupImportResult.textContent = message;
       }
       setBanner(message, "error");
+      if (error?.status && !error.outcomeUnknown) {
+        // Docker control may have come or gone; offer what the server accepts now.
+        await refreshState({ quiet: true, failureMessage: message });
+      }
     } finally {
       if (elements.backupImportButton) {
         elements.backupImportButton.disabled = Boolean(state.sessionStopped);
@@ -8138,7 +8437,7 @@
           elements.setupBootstrapCleanupHint.hidden = false;
         }
         if (shown && report.ok === false && row.code === "host_key_rejected") {
-          offerHostKeyReview(owner, row, payload.port, payload.ssh_commands_source_system_id);
+          offerHostKeyReview(owner, row, payload.port, payload.system_id);
         }
         if (elements.setupBootstrapResult) {
           let message = "Checks complete. No changes made.";
@@ -8270,6 +8569,7 @@
       if (ownsDraft()) {
         state.setupDirty = false;
         state.loadedSystemId = result.system?.id || state.loadedSystemId;
+        state.trustedLeafPath = null;
         if (state.selectedExistingSystemId === selectedSystemId) {
           state.selectedExistingSystemId = result.system?.id || state.selectedExistingSystemId;
         }
@@ -8466,6 +8766,9 @@
       row_groups: draft.row_groups,
       slot_layout: layoutResolution.slotLayoutForSave,
     };
+    if (draft.slot_number_base !== inheritedFirstBay(draft, sourceProfile)) {
+      payloadBody.slot_number_base = draft.slot_number_base;
+    }
 
     const owner = captureAdminEditorOperation("profile-save", { builder: true });
     if (elements.profileBuilderSaveButton) {
@@ -8823,8 +9126,15 @@
         syncApiSecretReentry();
       });
     });
+    elements.setupTruenasHost?.addEventListener("input", () => {
+      state.tlsInspection = null;
+      renderTlsInspection();
+      syncVerifySslHelp();
+      syncApiSecretReentry();
+    });
     // The platform is part of the API credential authority too.
     elements.setupPlatform?.addEventListener("change", () => {
+      syncVerifySslHelp();
       syncApiSecretReentry();
     });
     elements.setupTlsServerNameSuggestions?.addEventListener("click", (event) => {
@@ -8845,7 +9155,10 @@
       void inspectTlsCertificate();
     });
     elements.setupTrustRemoteTlsButton?.addEventListener("click", () => {
-      void trustRemoteTlsCertificate();
+      void trustRemoteTlsCertificate("replace");
+    });
+    elements.setupAddPinnedTlsButton?.addEventListener("click", () => {
+      void trustRemoteTlsCertificate("add");
     });
     elements.setupTlsCaPickButton?.addEventListener("click", () => {
       elements.setupTlsCaFile?.click();
@@ -8957,9 +9270,23 @@
           const layoutResolution = resolveBuilderDraftLayout(previousDraft, sourceProfile);
           const fallbackRows = sourceProfile ? buildProfileRows(sourceProfile) : buildRectangularProfileLayout(1, 1, 1, "row-major-bottom");
           elements.profileBuilderLayoutText.value = serializeProfileLayoutText(
-            layoutResolution.previewRows?.length ? layoutResolution.previewRows : fallbackRows
+            layoutResolution.previewRows?.length ? layoutResolution.previewRows : fallbackRows,
+            previousDraft.slot_number_base
           );
+          state.profileBuilderFirstBay = previousDraft.slot_number_base;
         }
+      }
+      renderProfileBuilder();
+    });
+    elements.profileBuilderFirstBay?.addEventListener("change", () => {
+      const typed = elements.profileBuilderFirstBay.value.trim();
+      if (typed && Number.isInteger(Number(typed))) {
+        state.profileBuilderRevision = (state.profileBuilderRevision || 0) + 1;
+        retireAdminEditorControls({ builderOnly: true });
+        const text = elements.profileBuilderLayoutText;
+        text.value = shiftLayoutNumbers(text.value, Number(typed) - builderFirstBay());
+        state.profileBuilderFirstBay = Number(typed);
+        state.profileBuilderFirstBayTyped = true;
       }
       renderProfileBuilder();
     });
@@ -9184,18 +9511,29 @@
       if (elements.setupSshEnabled?.checked && elements.setupSshHost && !elements.setupSshHost.value.trim()) {
         elements.setupSshHost.value = suggestedHost;
       }
-      if (elements.setupBootstrapHost && !elements.setupBootstrapHost.value.trim()) {
-        elements.setupBootstrapHost.value = suggestedHost;
+      if (elements.setupSshEnabled?.checked && elements.setupBootstrapHost) {
+        syncBootstrapHost(suggestedHost);
+      }
+      if (elements.setupSshHostBmcWarning) {
+        syncSshHostBmcWarning();
       }
       if (elements.setupSshKeyMode?.value === "generate" && elements.setupGenerateKeyName && !normalizeKeyName(elements.setupGenerateKeyName.value)) {
         elements.setupGenerateKeyName.value = suggestedKeyName();
       }
       syncKeyHelp();
     });
-    elements.setupSshHost?.addEventListener("change", () => {
-      if (elements.setupBootstrapHost && !elements.setupBootstrapHost.value.trim()) {
-        elements.setupBootstrapHost.value = suggestedConnectionHost();
+    const handleSshHostEdit = () => {
+      if (elements.setupSshEnabled?.checked && elements.setupBootstrapHost) {
+        syncBootstrapHost();
       }
+      if (elements.setupSshHostBmcWarning) {
+        syncSshHostBmcWarning();
+      }
+    };
+    elements.setupSshHost?.addEventListener("input", handleSshHostEdit);
+    elements.setupSshHost?.addEventListener("change", handleSshHostEdit);
+    elements.setupBootstrapHost?.addEventListener("input", () => {
+      autoBootstrapHosts.delete(elements.setupBootstrapHost);
     });
     [elements.setupSystemLabel, elements.setupSystemId].forEach((field) => {
       field?.addEventListener("input", () => {
@@ -9329,6 +9667,7 @@
     describeMaintenanceOutcome,
     renderMaintenanceResult,
     refreshAdminState: (options = {}) => refreshState({ ...options, quiet: true }),
+    restoreWithoutDocker: () => state.restoreWithoutDocker,
     isStopped: () => state.sessionStopped,
     isVisible: () => state.currentAdminView === "backups" && document.visibilityState !== "hidden",
     setTimeout: (callback, ms) => window.setTimeout(callback, ms),

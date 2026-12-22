@@ -22,6 +22,7 @@ from history_service.config import HistorySettings
 from history_service.operation_bounds import MAX_RESPONSE_BYTES
 from history_service.metric_observations import DISK_IDENTITY_FIELDS, build_metric_samples
 from history_service.scope_enumeration import (
+    SCOPE_SKIP_REASONS,
     EnumerationRead as _EnumerationRead,
     ScopeSnapshot,
     SystemEnumerationResult as _SystemEnumerationResult,
@@ -29,6 +30,8 @@ from history_service.scope_enumeration import (
     can_reuse_root_snapshot,
     fresh_read_key,
     scope_skip_reason,
+    skip_entry,
+    skipped_scope_entry,
 )
 from history_service.diagnostics import (
     COLLECTION_FAILURE_CONTEXT_ATTRIBUTE,
@@ -64,6 +67,7 @@ from history_service.domain import (
     utcnow,
 )
 from history_service.backup_scheduler.service import read_archive_status
+from history_service.migration_lock import HistoryWriteLockBusy
 from history_service.scheduled_backup import read_scheduled_backup_status
 from history_service.store import (
     HistoryIndexBuildCancelled,
@@ -110,17 +114,6 @@ TOPOLOGY_FIELDS = ("pool_name", "vdev_name", "topology_label")
 TOPOLOGY_CHANGE_CONFIRMATION_COUNT = 2
 MASS_TOPOLOGY_DEGRADATION_MIN_SLOTS = 4
 MASS_TOPOLOGY_DEGRADATION_RATIO = 0.25
-# Why a scan read a scope's inventory but did not record it (#927). The codes
-# and sentences are the only skip text /healthz and the dashboard publish.
-SCOPE_SKIP_REASONS: dict[str, str] = {
-    "api_untrusted": "The platform API was unreachable or returned degraded data.",
-    "ssh_required_failed": "SSH commands needed for the bay map failed.",
-    "bmc_untrusted": "The BMC could not be read.",
-    "topology_incomplete": "The storage topology was incomplete.",
-    "inventory_unavailable": "The inventory could not be read.",
-    "storage_views_unavailable": "The storage views could not be read.",
-    "untrusted": "The inventory was degraded or untrusted.",
-}
 SMART_FAILURE_STATUSES = {
     "BAD",
     "CRITICAL",
@@ -457,8 +450,7 @@ class HistoryCollector:
         smart_failure_evidence: set[str] = set()
         smart_temperatures: dict[str, float] = {}
         smart_evidence_unread: set[str] = set()
-        trusted_smart_scope_observed = False
-        smart_scope_unavailable = False
+        storcli_unread: set[str] = set()
         smart_scopes_succeeded = 0
         smart_scopes_failed = 0
         force_inventory = self._should_force_inventory_for_collection(
@@ -480,14 +472,21 @@ class HistoryCollector:
         # tiers alone cannot prove that a degraded SSH bay map kept its disks.
         skip_reasons = [self._scope_history_skip_reason(scope) for scope in scopes]
         untrusted_scopes = [scope for scope, reason in zip(scopes, skip_reasons, strict=True) if reason is not None]
-        self._publish_skipped_scopes(
-            scopes, skip_reasons, root_only=bool(enumerate_kwargs.get("cached_root_only"))
-        )
+        root_only = bool(enumerate_kwargs.get("cached_root_only"))
+        self._publish_skipped_scopes(scopes, skip_reasons, root_only=root_only)
         for scope in untrusted_scopes:
             self._clear_pending_topology_changes_for_scope(scope.system_id, scope.enclosure_id)
+        # Missing StorCLI leaves a known scope unread. Other failures and
+        # root-only scans still cannot establish fleet-wide SMART evidence.
+        enumeration_failed = any(reason not in (None, "storcli_missing") for reason in skip_reasons) or (
+            not self._scope_enumeration_complete and not root_only
+        )
+        has_trusted_scopes = len(untrusted_scopes) < len(scopes)
+        update_smart_evidence = (
+            (collect_fast or collect_slow) and has_trusted_scopes and not enumeration_failed and not root_only
+        )
         if untrusted_scopes:
             self._scope_enumeration_complete = False
-        smart_scope_unavailable = not self._scope_enumeration_complete
         self._raise_if_stopping()
         self._record_collection_stage(
             "enumerate.scopes",
@@ -496,12 +495,8 @@ class HistoryCollector:
             scope_count=len(scopes),
         )
         self.last_scope_count = len(scopes)
-        # A deliberately selected cached root is not a failed fleet census.
-        enumeration_failed = bool(untrusted_scopes) or (
-            not self._scope_enumeration_complete and not enumerate_kwargs.get("cached_root_only")
-        )
         if enumeration_failed:
-            if len(untrusted_scopes) == len(scopes):
+            if not has_trusted_scopes:
                 self._scope_collection_degraded_reason = "No trusted history inventory scopes were available."
                 raise HistorySourceError.error_reply(self._scope_collection_degraded_reason)
             self._scope_collection_degraded_reason = (
@@ -516,9 +511,15 @@ class HistoryCollector:
             self._set_collection_activity(f"recording {scope_label} ({scope_index}/{len(scopes)})")
             skip_reason = skip_reasons[scope_index - 1]
             if skip_reason is not None:
-                smart_scope_unavailable = True
-                logger.warning(
-                    "Skipping history capture for %s%s because the inventory snapshot is degraded or untrusted: %s",
+                if skip_reason == "storcli_missing" and not root_only:
+                    recorded = self.store.get_slot_states(scope.system_id, scope.enclosure_id)
+                    storcli_unread.update(
+                        self._smart_evidence_disk_key(disk)
+                        for disk in recorded.values() if slot_occupancy(disk) == "present"
+                    )
+                logger.log(
+                    logging.INFO if skip_reason == "storcli_missing" else logging.WARNING,
+                    "Skipping history capture for %s%s: %s",
                     scope.system_id,
                     f" enclosure {scope.enclosure_id}" if scope.enclosure_id else "",
                     SCOPE_SKIP_REASONS[skip_reason],
@@ -534,7 +535,6 @@ class HistoryCollector:
                     reason=skip_reason,
                 )
                 continue
-            trusted_smart_scope_observed = True
             slot_records = [
                 SlotStateRecord.from_snapshot_slot(scope.snapshot, slot_payload)
                 for slot_payload in scope.snapshot.get("slots", [])
@@ -705,7 +705,7 @@ class HistoryCollector:
                 },
             )
 
-        if not enumeration_failed and not enumerate_kwargs.get("cached_root_only"):
+        if self._scope_enumeration_complete and not root_only:
             # A complete census is authoritative: a scope that left it owes nothing.
             census_keys = {(scope.system_id, scope.enclosure_id) for scope in scopes}
             for pending_key in list(self._pending_smart_metric_bays):
@@ -723,16 +723,12 @@ class HistoryCollector:
         elif smart_scopes_succeeded or collect_fast or collect_slow:
             self._smart_metric_degraded_reason = SMART_METRICS_PARTIAL_REASON
 
-        if (
-            (collect_fast or collect_slow)
-            and trusted_smart_scope_observed
-            and not smart_scope_unavailable
-        ):
+        if update_smart_evidence:
             # Failure and temperature are separate readings with their own
             # times: a summary may carry one without the other.
             failure_at = dict.fromkeys(smart_failure_health_observed, observed_at)
             temperature_at = dict.fromkeys(smart_temperature_observed, observed_at)
-            for key in smart_evidence_unread - smart_evidence_expected:
+            for key in (smart_evidence_unread | storcli_unread) - smart_evidence_expected:
                 if (failure := self._smart_failure_by_disk.get(key)) is not None:
                     smart_failure_health_observed.add(key)
                     if failure[0]:
@@ -742,7 +738,8 @@ class HistoryCollector:
                     smart_temperature_observed.add(key)
                     smart_temperatures[key] = temperature[0]
                     temperature_at[key] = temperature[1]
-            if smart_evidence_expected.issubset(smart_failure_health_observed):
+            evidence_disks = smart_evidence_expected | storcli_unread
+            if evidence_disks.issubset(smart_failure_health_observed):
                 self._smart_failure_by_disk = {
                     key: (key in smart_failure_evidence, failure_at[key]) for key in smart_failure_health_observed
                 }
@@ -750,7 +747,7 @@ class HistoryCollector:
                 self.last_smart_failure_evidence_at = min(
                     [observed_at, *(at for _failed, at in self._smart_failure_by_disk.values())]
                 )
-            if smart_evidence_expected.issubset(smart_temperature_observed):
+            if evidence_disks.issubset(smart_temperature_observed):
                 self._smart_temperature_by_disk = {
                     key: (value, temperature_at[key])
                     for key, value in smart_temperatures.items()
@@ -866,9 +863,16 @@ class HistoryCollector:
                 backup_at=retention_backup_at,
             )
         self._enter_failure_stage("completion")
+        if not root_only:
+            if not has_trusted_scopes and untrusted_scopes:
+                self._scope_collection_degraded_reason = "No bays could be read because StorCLI is not installed on ESXi."
+            elif storcli_unread - (self._smart_failure_by_disk.keys() & self._smart_temperature_by_disk.keys()):
+                self._scope_collection_degraded_reason = (
+                    "Some history inventory scopes were unavailable; collection was partial."
+                )
+            elif not enumeration_failed:
+                self._scope_collection_degraded_reason = None
         self.last_success_at = observed_at
-        if not enumeration_failed and not enumerate_kwargs.get("cached_root_only"):
-            self._scope_collection_degraded_reason = None
         self.clear_failure_diagnostics()
         self._set_collection_activity("collection completed")
         self._clear_background_failure_backoff()
@@ -1628,12 +1632,12 @@ class HistoryCollector:
             if not backup_succeeded or backup_at is None:
                 # This deadline grades health only. Unlike the unsegmented
                 # guard, expiry never permits pruning without a backup.
+                self.last_retention_skip_reason = (
+                    "No recent FULL backup of history_db verified. Check SCHEDULED_BACKUP_STATUS_FILE."
+                    if self.settings.scheduled_backup_status_file
+                    else "History cleanup needs a FULL backup. SCHEDULED_BACKUP_STATUS_FILE is not set."
+                )
                 if self.last_retention_skip_until is None:
-                    self.last_retention_skip_reason = (
-                        "No recent FULL backup of history_db verified. Check SCHEDULED_BACKUP_STATUS_FILE."
-                        if self.settings.scheduled_backup_status_file
-                        else "History cleanup needs a FULL backup. SCHEDULED_BACKUP_STATUS_FILE is not set."
-                    )
                     deadline = now + timedelta(seconds=2 * self.settings.retention_interval_seconds)
                     self.last_retention_skip_until = isoformat_utc(deadline)
                     logger.warning(
@@ -1641,6 +1645,7 @@ class HistoryCollector:
                     )
                 self._record_collection_stage("db.retention.skipped", 0.0, reason="waiting_for_full_backup")
                 return
+            prior_deadline = self.last_retention_skip_until
             self.last_retention_skip_reason = None
             self.last_retention_skip_until = None
             self.last_retention_ran_without_backup = False
@@ -1669,10 +1674,14 @@ class HistoryCollector:
         try:
             if segmented:
                 assert backup_at is not None
-                result = self.store.run_segmented_retention(
-                    backup_at,
-                    maintain_retention,
-                )
+                try:
+                    result = self.store.run_segmented_retention(backup_at, maintain_retention)
+                except HistoryWriteLockBusy:
+                    self.last_retention_skip_reason = "History write lock busy. Retrying on the next slow collection."
+                    deadline = now + timedelta(seconds=2 * self.settings.retention_interval_seconds)
+                    self.last_retention_skip_until = prior_deadline or isoformat_utc(deadline)
+                    self._record_collection_stage("db.retention.skipped", 0.0, reason="history_lock_busy")
+                    return
                 if result is None:
                     return
             else:
@@ -2234,34 +2243,8 @@ class HistoryCollector:
         ]
         self.last_skipped_scopes = [*kept, *skipped]
 
-    @staticmethod
-    def _skipped_scope_entry(scope: ScopeSnapshot, reason: str) -> dict[str, Any]:
-        return HistoryCollector._skip_entry(
-            reason,
-            system_id=scope.system_id,
-            system_label=scope.system_label,
-            enclosure_id=scope.enclosure_id,
-            enclosure_label=scope.enclosure_label,
-        )
-
-    @staticmethod
-    def _skip_entry(
-        reason: str,
-        *,
-        system_id: str,
-        system_label: str | None = None,
-        enclosure_id: str | None = None,
-        enclosure_label: str | None = None,
-    ) -> dict[str, Any]:
-        # The fixed sentence, never the exception text: that can name hosts.
-        return {
-            "system_id": system_id,
-            "system_label": system_label,
-            "enclosure_id": enclosure_id,
-            "enclosure_label": enclosure_label,
-            "reason": reason,
-            "detail": SCOPE_SKIP_REASONS[reason],
-        }
+    _skipped_scope_entry = staticmethod(skipped_scope_entry)
+    _skip_entry = staticmethod(skip_entry)
 
     def _unread_bay_recorded_disks(self, slot_records: list[SlotStateRecord]) -> list[SlotStateRecord]:
         """Recorded occupied rows for the bays whose occupancy was not read."""
@@ -2511,6 +2494,8 @@ class HistoryCollector:
 
         system_label = normalize_text(system_snapshot.get("selected_system_label"))
         primary_skip_reason = self._scope_skip_reason(system_snapshot)
+        if primary_skip_reason == "storcli_missing":  # Assess sibling views on their own evidence.
+            primary_skip_reason = None
         enclosures = system_snapshot.get("enclosures") or []
         if not enclosures:
             seen.add((system_id, None))

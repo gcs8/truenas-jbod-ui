@@ -4,11 +4,13 @@ import logging
 import os
 
 from app.logging_config import configure_service_logging
+from history_service.backup_archive.errors import describe_error
 from history_service.config import get_history_settings
 from history_service.scheduled_backup import (
     ScheduledBackupRunner,
     ScheduledBackupSettings,
 )
+from history_service.scheduled_rotation import OneShotRotation
 from history_service.store import HistoryStore
 from history_service.system_backup import SystemBackupService
 
@@ -35,6 +37,8 @@ def main() -> int:
             history_settings,
             HistoryStore(
                 history_settings.sqlite_path,
+                recover_unreadable_database=False,
+                initialize=False,
                 segment_catalog_path=history_settings.segment_catalog_path,
             ),
         )
@@ -47,6 +51,7 @@ def main() -> int:
             retention_count=settings.retention_count,
             app_gid=settings.app_gid,
             archive_format=settings.archive_format,
+            rotation=OneShotRotation,
         )
         result = runner.run_once()
         logger.info(
@@ -56,7 +61,7 @@ def main() -> int:
         )
         return 0
     except Exception as exc:  # noqa: BLE001 - CLI must return a bounded failure status
-        logger.error("Scheduled state backup failed with %s.", type(exc).__name__)
+        logger.error("Scheduled state backup failed: %s", describe_error(exc))
         return 1
 
 

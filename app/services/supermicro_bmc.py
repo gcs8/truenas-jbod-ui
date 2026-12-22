@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import http.cookiejar
+import ipaddress
 import json
 import logging
 import re
@@ -9,11 +10,11 @@ import ssl
 import xml.etree.ElementTree as ET
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from http.client import HTTPException
+from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
-from urllib.request import HTTPCookieProcessor, HTTPSHandler, Request, build_opener
+from urllib.request import HTTPCookieProcessor, HTTPHandler, HTTPSHandler, Request, build_opener
 
 from app.config import BMCConfig, normalize_text, normalize_value_text
 from app.services.tls_context import SameOriginRedirectHandler
@@ -122,6 +123,42 @@ def _normalize_bmc_host(host: str) -> str:
     if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", trimmed):
         return trimmed.rstrip("/")
     return f"https://{trimmed.rstrip('/')}"
+
+
+def _validate_bmc_base_url(base_url: str, *, method: str | None = None) -> str:
+    if not base_url:
+        raise LocalServiceError("BMC host is not configured.", method=method)
+    if not all(0x21 <= ord(ch) <= 0x7E or 0xA1 <= ord(ch) <= 0xFF for ch in base_url):
+        raise LocalServiceError("BMC host URL is invalid.", method=method)
+    try:
+        parsed = urlsplit(base_url)
+        port = parsed.port
+    except ValueError as exc:
+        raise LocalServiceError("BMC host URL is invalid.", method=method) from exc
+    if parsed.scheme.lower() not in {"http", "https"}:
+        raise LocalServiceError("BMC host URL is invalid.", method=method)
+    host = parsed.hostname
+    if not host:
+        raise LocalServiceError("BMC host URL is invalid.", method=method)
+    if port is not None and not 1 <= port <= 65535:
+        raise LocalServiceError("BMC host URL is invalid.", method=method)
+    userinfo, _sep, hostport = parsed.netloc.rpartition("@")
+    if not all(part.isascii() for part in (userinfo, parsed.path, parsed.query, parsed.fragment)):
+        raise LocalServiceError("BMC host URL is invalid.", method=method)
+    if "[" in hostport or "]" in hostport:
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError as exc:
+            raise LocalServiceError("BMC host URL is invalid.", method=method) from exc
+    else:
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            try:
+                host.encode("idna")
+            except UnicodeError as exc:
+                raise LocalServiceError("BMC host URL is invalid.", method=method) from exc
+    return base_url
 
 
 def bmc_request_url(base_url: str, path: str) -> str:
@@ -258,6 +295,38 @@ def _bmc_warning(exc: TrueNASAPIError, operation: str, fixed_text: str) -> str:
     return fixed_text
 
 
+class _InvalidContentLengthError(HTTPException):
+    """The BMC reply's Content-Length is a decimal too long for ``int()``."""
+
+
+class _BMCConnectionMixin:
+    def getresponse(self):
+        try:
+            return super().getresponse()
+        except ValueError as exc:
+            # Since python/cpython#150751 (3.14.11), int()'s digit-limit error
+            # leaves getresponse() on an oversized Content-Length.
+            raise _InvalidContentLengthError(str(exc)) from exc
+
+
+class _BMCHTTPConnection(_BMCConnectionMixin, HTTPConnection):
+    pass
+
+
+class _BMCHTTPSConnection(_BMCConnectionMixin, HTTPSConnection):
+    pass
+
+
+class _BMCHTTPHandler(HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_BMCHTTPConnection, req)
+
+
+class _BMCHTTPSHandler(HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_BMCHTTPSConnection, req, context=self._context)
+
+
 class SupermicroBMCService:
     def __init__(self, config: BMCConfig) -> None:
         self.config = config
@@ -267,12 +336,14 @@ class SupermicroBMCService:
             + base64.b64encode(f"{config.username}:{config.password}".encode("utf-8")).decode("ascii")
         }
 
+    def _require_base_url(self, method: str | None = None) -> str:
+        return _validate_bmc_base_url(self.base_url, method=method)
+
     def fetch_inventory(self) -> BMCInventory:
         inventory = BMCInventory()
         if not self.config.enabled:
             return inventory
-        if not self.base_url:
-            raise LocalServiceError("BMC host is not configured.")
+        self._require_base_url()
 
         try:
             self._populate_redfish_inventory(inventory)
@@ -597,10 +668,9 @@ class SupermicroBMCService:
         )
 
     def _redfish_get_json(self, path: str) -> dict[str, Any]:
-        if not self.base_url:
-            raise LocalServiceError("BMC host is not configured.")
+        base_url = self._require_base_url(path)
         request = Request(
-            bmc_request_url(self.base_url, path),
+            bmc_request_url(base_url, path),
             headers={
                 "Accept": "application/json",
                 **self._basic_auth_header,
@@ -635,7 +705,7 @@ class SupermicroBMCService:
                 category="response_invalid",
                 method=path,
             ) from exc
-        except (URLError, OSError) as exc:
+        except (URLError, OSError, HTTPException) as exc:
             category, _code = classify_remote_failure(exc)
             raise TrueNASAPIError(
                 "Redfish request failed.",
@@ -653,28 +723,16 @@ class SupermicroBMCService:
         return payload
 
     def _open_web_session(self):
-        if not self.base_url:
-            raise LocalServiceError("BMC host is not configured.")
+        base_url = self._require_base_url(SUPER_MICRO_LOGIN_PATH)
         cookie_jar = http.cookiejar.CookieJar()
         opener = self._build_https_opener(cookie_jar)
         login_body = urlencode({"name": self.config.username, "pwd": self.config.password}).encode("utf-8")
         request = Request(
-            bmc_request_url(self.base_url, SUPER_MICRO_LOGIN_PATH),
+            bmc_request_url(base_url, SUPER_MICRO_LOGIN_PATH),
             data=login_body,
             headers={"Content-Type": "application/x-www-form-urlencoded"},
         )
-        try:
-            with opener.open(request, timeout=self.config.timeout_seconds) as response:
-                body = _read_reply(response, SUPER_MICRO_LOGIN_PATH).decode("utf-8", "replace")
-        except (HTTPError, URLError, OSError) as exc:
-            category, code = classify_remote_failure(exc)
-            raise TrueNASAPIError(
-                "Supermicro BMC web login failed.",
-                code=code,
-                category=category,
-                method=SUPER_MICRO_LOGIN_PATH,
-                reason=str(exc),
-            ) from exc
+        body = self._open_web_text(opener, request, SUPER_MICRO_LOGIN_PATH, "Supermicro BMC web login failed.")
         if not list(cookie_jar):
             raise LocalServiceError(
                 "Supermicro BMC web login did not establish a session cookie.",
@@ -687,7 +745,7 @@ class SupermicroBMCService:
                 category="authentication_failed",
                 method=SUPER_MICRO_LOGIN_PATH,
             )
-        page = self._fetch_web_text(opener, bmc_request_url(self.base_url, SUPER_MICRO_STORAGE_PAGE))
+        page = self._fetch_web_text(opener, bmc_request_url(base_url, SUPER_MICRO_STORAGE_PAGE))
         csrf_match = re.search(r'SmcCsrfInsert\s*\(\s*"CSRF-TOKEN"\s*,\s*"([^"]+)"', page)
         if not csrf_match:
             raise LocalServiceError("Supermicro BMC storage page did not expose a CSRF token.", category="response_invalid")
@@ -713,8 +771,9 @@ class SupermicroBMCService:
         csrf: str,
         referer: str,
     ) -> str:
+        base_url = self._require_base_url(path)
         request = Request(
-            bmc_request_url(self.base_url, path),
+            bmc_request_url(base_url, path),
             data=urlencode(params).encode("utf-8"),
             headers={
                 "Content-Type": "application/x-www-form-urlencoded",
@@ -723,30 +782,23 @@ class SupermicroBMCService:
                 "X-Requested-With": "XMLHttpRequest",
             },
         )
+        return self._open_web_text(opener, request, path, "Supermicro BMC request failed.")
+
+    def _fetch_web_text(self, opener, url: str) -> str:
+        self._require_base_url()
+        return self._open_web_text(opener, url, urlsplit(url).path, "Supermicro BMC request failed.")
+
+    def _open_web_text(self, opener, target: Request | str, path: str, failure_message: str) -> str:
         try:
-            with opener.open(request, timeout=self.config.timeout_seconds) as response:
+            with opener.open(target, timeout=self.config.timeout_seconds) as response:
                 return _read_reply(response, path).decode("utf-8", "replace")
-        except (HTTPError, URLError, OSError) as exc:
+        except (HTTPError, URLError, OSError, HTTPException) as exc:
             category, code = classify_remote_failure(exc)
             raise TrueNASAPIError(
-                "Supermicro BMC request failed.",
+                failure_message,
                 code=code,
                 category=category,
                 method=path,
-                reason=str(exc),
-            ) from exc
-
-    def _fetch_web_text(self, opener, url: str) -> str:
-        try:
-            with opener.open(url, timeout=self.config.timeout_seconds) as response:
-                return _read_reply(response, urlsplit(url).path).decode("utf-8", "replace")
-        except (HTTPError, URLError, OSError) as exc:
-            category, code = classify_remote_failure(exc)
-            raise TrueNASAPIError(
-                "Supermicro BMC request failed.",
-                code=code,
-                category=category,
-                method=urlsplit(url).path,
                 reason=str(exc),
             ) from exc
 
@@ -754,7 +806,7 @@ class SupermicroBMCService:
         context = ssl.create_default_context() if self.config.verify_ssl else ssl._create_unverified_context()
         # Basic auth, the session cookie and the CSRF token follow same-origin
         # redirects only (#737).
-        handlers: list[Any] = [HTTPSHandler(context=context), SameOriginRedirectHandler()]
+        handlers: list[Any] = [_BMCHTTPHandler(), _BMCHTTPSHandler(context=context), SameOriginRedirectHandler()]
         if cookie_jar is not None:
             handlers.insert(0, HTTPCookieProcessor(cookie_jar))
         return build_opener(*handlers)
