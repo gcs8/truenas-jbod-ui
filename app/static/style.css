@@ -958,6 +958,17 @@ textarea {
   color: var(--muted);
 }
 
+.status-text[data-tone="warning"] {
+  color: #ffe49b;
+}
+
+/* Takes the free space beside the chips. Two lines still fit their height, so
+   the page does not move when the notice comes and goes. */
+#inventory-stale-notice {
+  flex: 1 1 20rem;
+  line-height: 1.05;
+}
+
 .status-text[data-tone="error"] {
   color: #ffadad;
 }

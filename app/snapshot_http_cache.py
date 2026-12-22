@@ -19,6 +19,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel
 
 from app.http_compression import accepts_gzip, compress_body
+from app.models.domain import utcnow
 
 _MAX_INVENTORY_RESPONSE_ENTRIES = 64
 _GZIP_MIN_BYTES = 512
@@ -47,7 +48,9 @@ async def _build_cached_response(
     etag: str,
     cache_slot: list[Any] | None = None,
 ) -> Response:
-    headers = {"ETag": etag, "Cache-Control": "no-cache", "Vary": "Accept-Encoding"}
+    # The page measures age with the app's own clock, not a proxy's ``Date``. The
+    # time stays out of the body, so the ETag and 304 answers work as before.
+    headers = {"ETag": etag, "Cache-Control": "no-cache", "Vary": "Accept-Encoding", "X-Server-Time": utcnow().isoformat()}
     if _etag_matches(request.headers.get("if-none-match"), etag):
         return Response(status_code=304, headers=headers)
     if len(raw_bytes) >= _GZIP_MIN_BYTES and accepts_gzip(request.headers):
