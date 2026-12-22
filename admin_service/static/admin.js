@@ -1063,6 +1063,11 @@
       return;
     }
     const runtime = state.runtime || {};
+    const containers = Array.isArray(runtime.containers) ? runtime.containers : [];
+    const canControl = runtime.available === true && runtime.mode !== "kubernetes";
+    for (const toggle of [elements.backupExportStopToggle, elements.debugExportStopToggle]) {
+      toggle?.closest(".toggle-group")?.classList.toggle("hidden", !canControl);
+    }
     let detail;
     if (runtime.mode === "kubernetes") {
       const pod = runtime.pod || {};
@@ -1073,14 +1078,16 @@
       ].filter(Boolean).join(" · ");
       detail = "Managed by Kubernetes. Restart or update services through your deployment.";
       if (identity) detail += ` ${identity}`;
-    } else if (runtime.available) {
+    } else if (canControl) {
       detail = `Container controls are available.${runtime.version_detail ? ` ${runtime.version_detail}` : ""}`;
     } else {
-      detail = "Start, stop and restart are unavailable here. Health checks show which services respond.";
-      if (runtime.mode === "docker" && runtime.detail) detail = `${runtime.detail} ${detail}`;
+      const reason = runtime.mode === "docker" && runtime.detail
+        ? runtime.detail
+        : "Admin could not detect the container runtime. The Docker socket is not mounted or is inaccessible.";
+      detail = `${reason} Start, stop and restart are unavailable here.`;
+      if (containers.length) detail += " Health checks show which services respond.";
     }
     if (elements.runtimeDetail.textContent !== detail) elements.runtimeDetail.textContent = detail;
-    const containers = Array.isArray(runtime.containers) ? runtime.containers : [];
     elements.runtimeCards.replaceChildren(...containers.map((container) => renderRuntimeCardElement(container)));
   }
 
@@ -7275,7 +7282,7 @@
     const containers = Array.isArray(state.runtime?.containers) ? state.runtime.containers : [];
     const label = containers.find((container) => container?.key === containerKey)?.label || containerKey;
     throw new Error(
-      `Timed out waiting for ${label} to ${verb} (still: ${lastState}).${pollError} Check \`docker compose ps\` or try again.`
+      `Timed out waiting for ${label} to ${verb} (still: ${lastState}).${pollError} Check the service status in your deployment or try again.`
     );
   }
 
@@ -7416,7 +7423,8 @@
       elements.backupExportResult.textContent = "Preparing backup bundle...";
     }
     try {
-      const stopServices = Boolean(elements.backupExportStopToggle?.checked);
+      const stopServices = state.runtime?.available === true && state.runtime.mode !== "kubernetes"
+        && Boolean(elements.backupExportStopToggle?.checked);
       const restartServices = stopServices && Boolean(elements.backupExportRestartToggle?.checked);
       const { response, body: download } = await fetchWithTimeout(
         `/api/admin/backup/export?stop_services=${String(stopServices)}&restart_services=${String(restartServices)}`,
@@ -7494,7 +7502,8 @@
       elements.debugExportResult.textContent = "Preparing debug bundle...";
     }
     try {
-      const stopServices = Boolean(elements.debugExportStopToggle?.checked);
+      const stopServices = state.runtime?.available === true && state.runtime.mode !== "kubernetes"
+        && Boolean(elements.debugExportStopToggle?.checked);
       const restartServices = stopServices && Boolean(elements.debugExportRestartToggle?.checked);
       const { response, body: download } = await fetchWithTimeout(
         `/api/admin/debug/export?stop_services=${String(stopServices)}&restart_services=${String(restartServices)}`,

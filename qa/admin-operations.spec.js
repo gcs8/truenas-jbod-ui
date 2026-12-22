@@ -251,6 +251,7 @@ test.describe("admin sidecar smoke", () => {
   test("restart choices and failed timing drafts survive refresh", async ({ page }) => {
     await gotoAdmin(page);
     await showDockerControls(page);
+    await expect(page.locator("#runtime-detail")).toContainText("Container controls are available.");
     for (const prefix of ["backup-export", "backup-import", "debug-export"]) {
       const stop = page.locator(`#${prefix}-stop-toggle`);
       const restart = page.locator(`#${prefix}-restart-toggle`);

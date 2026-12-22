@@ -313,6 +313,24 @@ class AdminMaintenanceService:
                 restart_services=restart_services,
             )
 
+    def _debug_runtime_snapshot(self) -> dict[str, Any]:
+        runtime = self.runtime_service.status_payload()
+        if runtime.get("available"):
+            return runtime
+        # A health response cannot tell support whether a container stopped.
+        reason = "Unknown (no runtime control)."
+        return {
+            "available": False, "mode": runtime.get("mode"), "detail": reason,
+            "containers": [
+                {
+                    "key": card["key"], "label": card["label"], "running": None,
+                    "status": "unknown", "status_text": reason,
+                    "lifecycle_state": "unknown", "lifecycle_label": "Unknown",
+                }
+                for card in runtime.get("containers", [])
+            ],
+        }
+
     def export_debug_bundle(
         self,
         payload: DebugBundleExportRequest,
@@ -322,10 +340,10 @@ class AdminMaintenanceService:
     ) -> tuple[Any, MaintenanceOutcome]:
         with reserve_runtime_targets(self._reservation_targets):
             include_debug_state = not payload.included_paths or DEBUG_STATE_KEY in payload.included_paths
-            runtime_before = self.runtime_service.status_payload() if include_debug_state else None
+            runtime_before = self._debug_runtime_snapshot() if include_debug_state else None
 
             def operation(stopped_containers: list[str]) -> Any:
-                runtime_after_stop = self.runtime_service.status_payload() if include_debug_state else None
+                runtime_after_stop = self._debug_runtime_snapshot() if include_debug_state else None
                 return self.backup_service.export_debug_bundle_to_file(
                     encrypt=payload.encrypt,
                     passphrase=payload.passphrase,
