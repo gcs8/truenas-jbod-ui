@@ -41,7 +41,7 @@ function detailHarness(storageSlot = null, snapshotMode = false, grant) {
   const ledGroup = node();
   const ledButtons = ["IDENTIFY", "CLEAR"].map(ledAction => ({dataset: {ledAction}}));
   const view = storageSlot ? { id: "synthetic-view", label: "Synthetic view" } : null;
-  const names = ["bootstrapWriteReason", "ledBootstrapWriteReason", "renderLiveSlotDetail", "renderDetail", "kvRow", "kvRowIfMeaningful", "isEmptyBay"];
+  const names = ["bootstrapWriteReason", "ledBootstrapWriteReason", "mappingClearOnly", "renderLiveSlotDetail", "renderDetail", "kvRow", "kvRowIfMeaningful", "isEmptyBay"];
   const api = load(names, {
     state: { snapshotMode, snapshot: { selected_system_id: "a", capabilities: { write_rules_installed: grant } }, selectedSystemId: "a", selectedSlot: 0, history: { panelOpen: false } },
     detailEmpty: node(), detailContent: node(), detailSecondary: node(), detailLedControls: ledGroup,
@@ -67,6 +67,16 @@ test("only sudo locate-on controls require the bootstrap grant", () => {
       assert.equal(on.disabled, needsGrant && grant?.status !== "available");
       if (on.disabled) assert.match(on.title, /bootstrap/i);
     }
+  }
+});
+
+test("disputes and corrected assignments leave only the original light's off action available", () => {
+  const { api, ledGroup, ledButtons: [on, off] } = detailHarness();
+  let hidden;
+  ledGroup.classList.toggle = (name, value) => { if (name === "hidden") hidden = value; };
+  for (const flag of ["mapping_disputed", "mapping_displaced", "mapping_override"]) {
+    api.renderLiveSlotDetail({ ...unknown, raw_status: { [flag]: true }, led_supported: false, led_backend: "api" });
+    assert.deepEqual([hidden, on.disabled, off.disabled], [false, true, false], flag);
   }
 });
 

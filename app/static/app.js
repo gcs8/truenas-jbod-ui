@@ -9575,20 +9575,25 @@
     }
   }
 
+  function mappingClearOnly(slot) {
+    const raw = slot.raw_status;
+    return Boolean(slot.led_backend && (raw?.mapping_disputed || raw?.mapping_displaced || raw?.mapping_override));
+  }
+
   function renderLiveSlotDetail(slot, options = {}) {
-    const detailTitle = options.detailTitle || slotLocationLabel(slot);
     const smartEntry = options.smartEntry || getSmartSummaryEntry(slot);
     const showSasTransportFields = shouldShowSasTransportFields(slot, smartEntry);
     const showLinkRate = showSasTransportFields || formatLinkRateValue(smartEntry) !== "n/a";
     const showQuantastorContext = currentPlatform() === "quantastor";
-    const showLedControls = !state.snapshotMode && (slot.led_supported || slot.identify_active || (slot.led_backend && slot.raw_status?.mapping_disputed));
+    const clearOnly = mappingClearOnly(slot);
+    const showLedControls = !state.snapshotMode && (slot.led_supported || slot.identify_active || clearOnly);
 
     detailEmpty.classList.add("hidden");
     detailContent.classList.remove("hidden");
     detailSecondary.classList.remove("hidden");
     detailLedControls.classList.toggle("hidden", !showLedControls);
     renderMappingEditorForSlot(slot);
-    detailSlotTitle.textContent = detailTitle;
+    detailSlotTitle.textContent = options.detailTitle || slotLocationLabel(slot);
     detailStatePill.textContent = stateLabel(slot);
     detailStatePill.className = `state-pill state-${slot.state}`;
     detailKvGrid.innerHTML = isEmptyBay(slot)
@@ -9681,8 +9686,8 @@
     syncMappingFormForSlot(slot);
     ledButtons.forEach((button) => {
       const reason = ledBootstrapWriteReason(slot, button.dataset.ledAction);
-      const clearOnly = button.dataset.ledAction === "CLEAR" && slot.led_backend && (slot.raw_status?.mapping_disputed || slot.raw_status?.mapping_displaced);
-      button.disabled = state.snapshotMode || (!slot.led_supported && !clearOnly) || Boolean(reason);
+      const allowed = clearOnly ? button.dataset.ledAction === "CLEAR" : slot.led_supported;
+      button.disabled = state.snapshotMode || !allowed || Boolean(reason);
       button.title = reason;
     });
     syncWritePolicyControls();
@@ -9690,10 +9695,7 @@
     if (state.history.panelOpen && isHistoryAvailable()) {
       void loadHistoryForSelectedSlot(false);
     }
-    if (typeof options.ensureSmart === "function") {
-      void options.ensureSmart();
-      return;
-    }
+    if (typeof options.ensureSmart === "function") return void options.ensureSmart();
     void ensureSmartSummary(slot);
   }
 
@@ -11627,9 +11629,7 @@
       setStatus("Locate lights cannot be changed in an offline copy.", "error");
       return;
     }
-    if (writeBlockedByPolicy()) {
-      return;
-    }
+    if (writeBlockedByPolicy()) return;
     const slot = state.selectedStorageViewRuntimeId
       ? getLiveBackedStorageViewSlot(
           getSelectedStorageViewRuntime(),
@@ -11641,11 +11641,8 @@
       return;
     }
     const grantReason = ledBootstrapWriteReason(slot, action);
-    if (grantReason) {
-      setStatus(grantReason, "error");
-      return;
-    }
-    if (!slot.led_supported && !(action === "CLEAR" && slot.led_backend && (slot.raw_status?.mapping_disputed || slot.raw_status?.mapping_displaced))) {
+    if (grantReason) return setStatus(grantReason, "error");
+    if (!slot.led_supported && !(action === "CLEAR" && mappingClearOnly(slot))) {
       setStatus(slot.led_reason || `LED control is unavailable for slot ${slot.slot_label}.`, "error");
       return;
     }

@@ -75,11 +75,13 @@ class DiskResolution:
             target["saved_assignment"] = mapping_fields(self.mapping)
         target.update(self.status)
         if self.status.get("mapping_override"):
-            # A different disk supplied the original controller coordinates and
-            # evidence. Keep only the view and the explicit override pair.
-            for name in list(target):
-                if name not in {"enclosure_id", "enclosure_label", "enclosure_name", "mapping_resolution_source"} and name not in self.status:
-                    del target[name]
+            # Preserve physical controls for CLEAR, not the old disk's facts.
+            # Identify stays disabled, even if these coordinates are valid.
+            keep = {"enclosure_id", "enclosure_label", "enclosure_name", "mapping_resolution_source",
+                    "ses_targets", "ses_device", "ses_element_id", "ses_slot_number", "identify_active",
+                    "bmc_controller_id", "bmc_physical_index", "bmc_slot_number", "vendor_slot_number"}
+            for name in target.keys() - keep - self.status.keys():
+                del target[name]
             target["present"] = True
 
 
