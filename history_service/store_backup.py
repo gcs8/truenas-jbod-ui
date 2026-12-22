@@ -29,11 +29,17 @@ def has_history(store: HistoryStore) -> bool:
     from history_service.migration_lock import history_write_lock
 
     db, catalog = store.file_path, store.segment_catalog_path
+
+    def complete() -> bool:
+        return all(path_entry_exists(path) and path.lstat().st_size for path in (db, catalog) if path is not None)
+
+    if complete():
+        return True  # The copy takes the lock itself, with its own wait.
     with history_write_lock(db, blocking=True):
         store._require_no_pending_quarantine_intent()
         store._require_no_pending_lifecycle_markers()
-        if all(path_entry_exists(path) and path.lstat().st_size for path in (db, catalog) if path is not None):
-            return True
+        if complete():
+            return True  # Another process was replacing it.
         # A log, a set-aside copy, a pause marker or a segment outlives a lost database.
         left = [name for name in os.listdir(db.parent) if name.startswith(db.name)]
         if catalog is not None and catalog.parent.is_dir():
