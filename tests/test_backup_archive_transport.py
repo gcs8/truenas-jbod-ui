@@ -910,17 +910,25 @@ class FtpTargetTests(_TempCase):
         for use_tls in (False, True):
             with self.subTest(use_tls=use_tls):
                 FakeFTP.instances = []
-                with open_target(self.settings(use_tls=use_tls)) as target:
-                    target.put(self.source(b"x" * 100), "full/oversized.tar.zst")
-                    with self.assertRaises(transport.ArchiveDownloadTooLargeError):
-                        target.get("full/oversized.tar.zst", self.tmp / "out.bin", limit=10)
-                    target.delete("full/oversized.tar.zst")
+                shared_files: dict[str, bytes] = {}
+                real_init = FakeFTP.__init__
+
+                def init_shared(self_ftp, *args, **kwargs):
+                    real_init(self_ftp, *args, **kwargs)
+                    self_ftp.files = shared_files
+
+                with mock.patch.object(FakeFTP, "__init__", init_shared):
+                    with open_target(self.settings(use_tls=use_tls)) as target:
+                        target.put(self.source(b"x" * 100), "full/oversized.tar.zst")
+                        with self.assertRaises(transport.ArchiveDownloadTooLargeError):
+                            target.get("full/oversized.tar.zst", self.tmp / "out.bin", limit=10)
+                        target.delete("full/oversized.tar.zst")
                 self.assertEqual(len(FakeFTP.instances), 2)
                 self.assertNotIn("quit", FakeFTP.instances[0].log)
                 if use_tls:
                     self.assertIn("prot_p", FakeFTP.instances[1].log)
                 self.assertEqual(FakeFTP.instances[1].log[-1], "quit")
-                self.assertEqual(FakeFTP.instances[1].files, {})
+                self.assertEqual(shared_files, {})
 
 
 # --------------------------------------------------------------------------

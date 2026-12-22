@@ -27,12 +27,14 @@ candidate, oldest first. The guarantees, in order:
 * A (class, location) pair without a rule is left alone entirely.
 * Before deleting in a (class, location) pair, ``apply`` recomputes
   eligibility from the catalog (never widening the preview) and checks kept
-  copies (#1188). Count-driven deletions and ordinary one-copy age rotation
-  require one match (up to ``KEEPER_READS_PER_GROUP`` reads). Deleting more
-  than one copy by age requires all ``MIN_AGE_KEEP_COUNT`` floor copies to
-  match. Missing keepers are held back until another copy in the pair matches;
-  if every checked copy is missing at once, only that pair is refused with
-  ``keeper-all-missing`` and no copy is downgraded.
+  copies (#1188). For count-driven deletions and ordinary one-copy age
+  rotation, ``apply`` reads back the newest kept copy with the ``verified``
+  flag set and compares size and SHA-256 with the catalog (up to
+  ``KEEPER_READS_PER_GROUP`` reads). Deleting more than one copy by age
+  requires all ``MIN_AGE_KEEP_COUNT`` floor copies to match. Missing keepers
+  are held back until another copy in the pair matches; if every checked copy
+  is missing at once, only that pair is refused with ``keeper-all-missing``
+  and no copy is downgraded.
 
 ``LifecycleManager.plan(now)`` is a dry run that reads only the catalog.
 ``apply(plan, resolver)`` deletes at most the planned items, tombstoning each
@@ -397,15 +399,10 @@ class LifecycleManager:
             return "missing"
         return "match" if size == record.size and sha256 == record.sha256 else "mismatch"
 
-    def _verified_candidates(
-        self, backup_class: str, location: str, exclude_ids: set[str]
-    ) -> list[ArtifactRecord]:
+    def _verified_candidates(self, backup_class: str, location: str, exclude_ids: set[str]) -> list[ArtifactRecord]:
         return sorted(
-            (
-                r
-                for r in self.catalog.list(backup_class=backup_class, location=location)
-                if r.verified and r.artifact_id not in exclude_ids and not self.catalog.is_deletion_claimed(r.artifact_id)
-            ),
+            (r for r in self.catalog.list(backup_class=backup_class, location=location)
+             if r.verified and r.artifact_id not in exclude_ids and not self.catalog.is_deletion_claimed(r.artifact_id)),
             key=lambda r: (r.created_at, r.artifact_id),
             reverse=True,
         )
@@ -467,25 +464,29 @@ class LifecycleManager:
         def live_state() -> tuple[list[ArtifactRecord], list[ArtifactRecord], set[str], set[str], set[str]]:
             raw = self.catalog.list(backup_class=backup_class, location=location)
             current = self._with_unverified(raw, held_unverified)
-            counted, count_due, age_due, _newest = self._retention_sets(rule, current, planned_at)
+            counted, count_due, age_due, newest = self._retention_sets(rule, current, planned_at)
             by_id = {r.artifact_id: r for r in raw}
             changed = {aid for aid in pending if by_id.get(aid) != planned_by_id[aid]}
+            if (
+                rule.keep_count is not None
+                and newest is not None
+                and newest.artifact_id in pending
+                and self._newest_keeper(current, pending) is not None
+            ):
+                count_due.add(newest.artifact_id)
             return current, counted, pending & count_due, pending & age_due, changed
 
         current, counted, count_due, age_due, changed = live_state()
         age_only = age_due - count_due
         if not (count_due or age_only or changed):
             return set()
-
         if len(age_only) > 1:
             floor = [r for r in counted if r.artifact_id not in (count_due | age_only)][:MIN_AGE_KEEP_COUNT]
             matched_floor = 0
             for candidate in floor:
-                status = state.read_keeper(group, candidate, target)
-                if status is None:
+                if (status := state.read_keeper(group, candidate, target)) is None:
                     break
-                if status == "match":
-                    matched_floor += 1
+                matched_floor += status == "match"
                 record_result(candidate, status)
             if not saw_any_present:
                 raise KeeperCheckUnavailable(KEEPER_ALL_MISSING)
@@ -493,8 +494,7 @@ class LifecycleManager:
             if matched_floor == MIN_AGE_KEEP_COUNT:
                 return count_due | age_due | changed
             age_floor_notes.append(
-                f"Age clean-up skipped for {backup_class} at {location}: "
-                f"only {matched_floor} of {MIN_AGE_KEEP_COUNT} floor copies matched."
+                f"Age clean-up skipped for {backup_class} at {location}: only {matched_floor} of {MIN_AGE_KEEP_COUNT} floor copies matched."
             )
             if count_due and matched_floor == 0:
                 raise KeeperCheckUnavailable(KEEPER_BUDGET_EXHAUSTED)
@@ -588,13 +588,10 @@ class LifecycleManager:
             item.record.artifact_id for entries in unverified_by_loc.values() for item in entries
         ) if unverified_by_loc else {}
         selected_unverified = {
-            loc: {
-                e.record.artifact_id
-                for e in sorted(
-                    entries,
-                    key=lambda e: (e.record.artifact_id in attempts, attempts.get(e.record.artifact_id, 0), e.record.created_at, e.record.artifact_id),
-                )[:UNVERIFIED_READS_PER_LOCATION]
-            }
+            loc: {e.record.artifact_id for e in sorted(
+                entries,
+                key=lambda e: (e.record.artifact_id in attempts, attempts.get(e.record.artifact_id, 0), e.record.created_at, e.record.artifact_id),
+            )[:UNVERIFIED_READS_PER_LOCATION]}
             for loc, entries in unverified_by_loc.items()
         }
 

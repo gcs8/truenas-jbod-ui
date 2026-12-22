@@ -1272,21 +1272,21 @@ class _StubS3Client:
     def upload_fileobj(self, fileobj, _bucket, key, **_kwargs) -> None:
         self.objects[key] = fileobj.read()
 
-    def head_object(self, _bucket, key) -> dict[str, object]:
-        if key not in self.objects:
+    def head_object(self, Bucket, Key) -> dict[str, object]:
+        if Key not in self.objects:
             raise _FakeS3NoSuchKey()
-        data = self.objects[key]
+        data = self.objects[Key]
         return {"ContentLength": len(data), "ETag": f'"{hashlib.md5(data, usedforsecurity=False).hexdigest()}"', "Metadata": {}}
 
-    def get_object(self, _bucket, key) -> dict[str, object]:
+    def get_object(self, Bucket, Key) -> dict[str, object]:
         import io
 
-        if key not in self.objects:
+        if Key not in self.objects:
             raise _FakeS3NoSuchKey()
-        return {"Body": io.BytesIO(self.objects[key])}
+        return {"Body": io.BytesIO(self.objects[Key])}
 
-    def delete_object(self, _bucket, key) -> dict[str, object]:
-        self.objects.pop(key, None)
+    def delete_object(self, Bucket, Key) -> dict[str, object]:
+        self.objects.pop(Key, None)
         return {}
 
 
