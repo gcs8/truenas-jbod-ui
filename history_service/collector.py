@@ -155,12 +155,8 @@ class HistoryCollectionAlreadyRunning(RuntimeError):
     pass
 
 
-class HistoryCollectionYielded(RuntimeError):
-    pass
-
-
-HISTORY_SHARED_FOLDER_NOTICE = (
-    "Another copy of History is using the history folder, so this copy is skipping collection."
+HISTORY_COLLECTOR_STANDBY_NOTICE = (
+    "This copy of History is not collecting because another one is."
 )
 
 
@@ -294,10 +290,12 @@ class HistoryCollector:
             tuple[tuple[str | None, str | None, str | None], int],
         ] = {}
         self._run_lock = threading.Lock()
-        self._collector_lock = FolderPresenceLock(".tnj-history-collector.lock")
-        self._collector_lock_dir = (
-            None if self.settings.sqlite_path == ":memory:" else Path(self.settings.sqlite_path).parent
+        collector_lock_path = (
+            None
+            if self.settings.sqlite_path == ":memory:"
+            else Path(self.settings.sqlite_path).with_name(f".{Path(self.settings.sqlite_path).name}.collector.lock")
         )
+        self._collector_lock = FolderPresenceLock(collector_lock_path)
         self._collection_yielded_logged = False
         # Fresh/forced reads that timed out here but that the main UI may still
         # be working on, keyed by request scope: (abandoned_at, hold_until) on
@@ -369,44 +367,39 @@ class HistoryCollector:
     ) -> None:
         if not self._run_lock.acquire(blocking=False):
             raise HistoryCollectionAlreadyRunning("History collection already running.")
-        persist = bool(self._task and not self._task.done())
+        if self.collection_pause()[0]:
+            self._run_lock.release()
+            raise HistoryCollectionPaused(COLLECTION_PAUSED_REASON)
+        collection_started_monotonic = time.perf_counter()
+        self.current_collection_started_at = isoformat_utc()
+        self.current_collection_kind = collection_kind
+        self.current_collection_activity = "starting collection"
+        self.current_collection_inventory_forced = None
+        self.current_collection_stage_timings = []
+        self._enter_failure_stage("pass_start")
         try:
-            with self._collector_lock.pass_lock(self._collector_lock_dir, persist=persist) as acquired:
-                if not acquired:
-                    raise HistoryCollectionYielded(HISTORY_SHARED_FOLDER_NOTICE)
-                if self.collection_pause()[0]:
-                    raise HistoryCollectionPaused(COLLECTION_PAUSED_REASON)
-                collection_started_monotonic = time.perf_counter()
-                self.current_collection_started_at = isoformat_utc()
-                self.current_collection_kind = collection_kind
-                self.current_collection_activity = "starting collection"
-                self.current_collection_inventory_forced = None
-                self.current_collection_stage_timings = []
-                self._enter_failure_stage("pass_start")
-                try:
-                    asyncio.run(
-                        self._run_once_unlocked(
-                            force_fast=force_fast,
-                            force_slow=force_slow,
-                            include_due_intervals=include_due_intervals,
-                            cached_root_only=cached_root_only,
-                        )
-                    )
-                except Exception as exc:
-                    self._attach_failure_context(exc)
-                    if is_database_corruption_error(exc):
-                        self._pause_for_damage(exc)
-                    raise
-                finally:
-                    self.last_collection_duration_seconds = round(time.perf_counter() - collection_started_monotonic, 3)
-                    self.last_collection_inventory_forced = self.current_collection_inventory_forced
-                    self.last_collection_stage_timings = list(self.current_collection_stage_timings)
-                    self.current_collection_started_at = None
-                    self.current_collection_kind = None
-                    self.current_collection_activity = None
-                    self.current_collection_inventory_forced = None
-                    self.current_collection_stage_timings = []
+            asyncio.run(
+                self._run_once_unlocked(
+                    force_fast=force_fast,
+                    force_slow=force_slow,
+                    include_due_intervals=include_due_intervals,
+                    cached_root_only=cached_root_only,
+                )
+            )
+        except Exception as exc:
+            self._attach_failure_context(exc)
+            if is_database_corruption_error(exc):
+                self._pause_for_damage(exc)
+            raise
         finally:
+            self.last_collection_duration_seconds = round(time.perf_counter() - collection_started_monotonic, 3)
+            self.last_collection_inventory_forced = self.current_collection_inventory_forced
+            self.last_collection_stage_timings = list(self.current_collection_stage_timings)
+            self.current_collection_started_at = None
+            self.current_collection_kind = None
+            self.current_collection_activity = None
+            self.current_collection_inventory_forced = None
+            self.current_collection_stage_timings = []
             self._run_lock.release()
 
     async def _run_once_unlocked(
@@ -981,9 +974,9 @@ class HistoryCollector:
             "last_skipped_scopes": None if self.last_skipped_scopes is None else list(self.last_skipped_scopes),
             "source_base_url": self.settings.source_base_url,
             "sqlite_path": self.settings.sqlite_path,
-            "shared_folder_notice": (
-                HISTORY_SHARED_FOLDER_NOTICE
-                if self._collector_lock.is_contested(self._collector_lock_dir)
+            "collector_standby_notice": (
+                HISTORY_COLLECTOR_STANDBY_NOTICE
+                if self._collector_lock.contested
                 else None
             ),
             # Quarantine recovery is durable state, not collector state: a fresh
@@ -1188,6 +1181,12 @@ class HistoryCollector:
             pass
 
     async def _run_loop(self) -> None:
+        try:
+            await self._run_loop_body()
+        finally:
+            self._collector_lock.close()
+
+    async def _run_loop_body(self) -> None:
         if self.settings.startup_grace_seconds > 0:
             self._starting = True
             try:
@@ -1195,112 +1194,106 @@ class HistoryCollector:
             finally:
                 self._starting = False
 
-        try:
-            while not self._stopping.is_set():
-                if self._collector_lock_dir is not None and await asyncio.to_thread(
-                    self._collector_lock.check, (self._collector_lock_dir,)
-                ):
-                    if not self._collection_yielded_logged:
-                        logger.info("%s", HISTORY_SHARED_FOLDER_NOTICE)
-                        self._collection_yielded_logged = True
-                    await self._wait_stopping(self._poll_interval())
-                    continue
-                if self._collection_yielded_logged:
-                    logger.info("Acquired the history collector lock; starting collection.")
-                    self._collection_yielded_logged = False
-                # A space-refused build is retried on its own slower schedule while
-                # collection continues (#1093); _index_build_due() says when.
-                if not (self._index_build_due() and await self._build_pending_indexes()):
-                    if self._stopping.is_set():
-                        break
-                    if self._index_build_failures > 0 and not self._index_build_waiting_for_space:
-                        # Never write a scheduled pass to a database that just
-                        # failed an index build (#910); retry the build instead.
-                        # A refusal for lack of disk space is not a failure of the
-                        # database, so collection goes on after one (#1093).
-                        retry_in = (
-                            INDEX_BUILD_RETRY_SECONDS
-                            if self._index_build_failures <= INDEX_BUILD_QUICK_RETRIES
-                            else INDEX_BUILD_SLOW_RETRY_SECONDS
-                        )
-                        await self._wait_stopping(retry_in)
-                        continue
-                if self.collection_running:
-                    logger.info("Skipping scheduled history collection because another collection pass is already running.")
-                    await self._wait_stopping(self._poll_interval())
-                    continue
-                if self.background_backoff_seconds_remaining > 0:
-                    await self._wait_stopping(min(max(1.0, self.background_backoff_seconds_remaining), 30.0))
-                    continue
-                started_monotonic = time.perf_counter()
-                pass_finished = False
-                try:
-                    force_startup_collection = (
-                        self.last_success_at is None and not self._startup_collection_attempted
-                    )
-                    self.next_collection_at = None
-                    run_kwargs = (
-                        {
-                            "force_fast": True,
-                            "force_slow": False,
-                            "include_due_intervals": False,
-                            "cached_root_only": True,
-                        }
-                        if force_startup_collection
-                        else {
-                            "force_fast": False,
-                            "force_slow": False,
-                            "include_due_intervals": True,
-                            "cached_root_only": False,
-                        }
-                    )
-                    await self.run_once(
-                        **run_kwargs,
-                        collection_kind="background",
-                    )
-                    pass_finished = True
-                    observe_history_collection_run(
-                        service_name=HISTORY_METRICS_SERVICE_NAME,
-                        result="success",
-                        duration_seconds=time.perf_counter() - started_monotonic,
-                        status=await asyncio.to_thread(self.status),
-                        counts=await asyncio.to_thread(self.store.estimated_counts),
-                    )
-                except HistoryCollectionAlreadyRunning:
-                    logger.info("Skipping scheduled history collection because another collection pass is already running.")
-                except HistoryCollectionYielded:
-                    logger.info("%s", HISTORY_SHARED_FOLDER_NOTICE)
-                except HistoryCollectionPaused:
-                    logger.debug("Skipping scheduled history collection: the database is damaged and collection is paused.")
-                except HistoryCollectionStopping:
-                    logger.info("Stopping the scheduled history collection at a safe stage boundary.")
+        while not self._stopping.is_set():
+            if self.background_backoff_seconds_remaining > 0:
+                await self._wait_stopping(min(max(1.0, self.background_backoff_seconds_remaining), 30.0))
+                continue
+            if await asyncio.to_thread(self._collector_lock.check):
+                if not self._collection_yielded_logged:
+                    logger.info("%s", HISTORY_COLLECTOR_STANDBY_NOTICE)
+                    self._collection_yielded_logged = True
+                await self._wait_stopping(self._poll_interval())
+                continue
+            if self._collection_yielded_logged:
+                logger.info("Acquired the history collector lock; starting collection.")
+                self._collection_yielded_logged = False
+            # A space-refused build is retried on its own slower schedule while
+            # collection continues (#1093); _index_build_due() says when.
+            if not (self._index_build_due() and await self._build_pending_indexes()):
+                if self._stopping.is_set():
                     break
-                except Exception as exc:  # noqa: BLE001 - keep the collector alive across transient appliance errors.
-                    logger.exception(
-                        "History collection pass failed",
-                        extra=self._collection_failure_log_fields(exc, pass_finished=pass_finished),
+                if self._index_build_failures > 0 and not self._index_build_waiting_for_space:
+                    # Never write a scheduled pass to a database that just
+                    # failed an index build (#910); retry the build instead.
+                    # A refusal for lack of disk space is not a failure of the
+                    # database, so collection goes on after one (#1093).
+                    retry_in = (
+                        INDEX_BUILD_RETRY_SECONDS
+                        if self._index_build_failures <= INDEX_BUILD_QUICK_RETRIES
+                        else INDEX_BUILD_SLOW_RETRY_SECONDS
                     )
-                    self.last_error = str(exc)
-                    self.record_failure_diagnostics(exc)
-                    self._record_background_failure(utcnow())
-                    observe_history_collection_run(
-                        service_name=HISTORY_METRICS_SERVICE_NAME,
-                        result="error",
-                        duration_seconds=time.perf_counter() - started_monotonic,
-                        status=await asyncio.to_thread(self.status),
-                        counts=None,
-                    )
+                    await self._wait_stopping(retry_in)
+                    continue
+            if self.collection_running:
+                logger.info("Skipping scheduled history collection because another collection pass is already running.")
+                await self._wait_stopping(self._poll_interval())
+                continue
+            started_monotonic = time.perf_counter()
+            pass_finished = False
+            try:
+                force_startup_collection = (
+                    self.last_success_at is None and not self._startup_collection_attempted
+                )
+                self.next_collection_at = None
+                run_kwargs = (
+                    {
+                        "force_fast": True,
+                        "force_slow": False,
+                        "include_due_intervals": False,
+                        "cached_root_only": True,
+                    }
+                    if force_startup_collection
+                    else {
+                        "force_fast": False,
+                        "force_slow": False,
+                        "include_due_intervals": True,
+                        "cached_root_only": False,
+                    }
+                )
+                await self.run_once(
+                    **run_kwargs,
+                    collection_kind="background",
+                )
+                pass_finished = True
+                observe_history_collection_run(
+                    service_name=HISTORY_METRICS_SERVICE_NAME,
+                    result="success",
+                    duration_seconds=time.perf_counter() - started_monotonic,
+                    status=await asyncio.to_thread(self.status),
+                    counts=await asyncio.to_thread(self.store.estimated_counts),
+                )
+            except HistoryCollectionAlreadyRunning:
+                logger.info("Skipping scheduled history collection because another collection pass is already running.")
+            except HistoryCollectionPaused:
+                logger.debug("Skipping scheduled history collection: the database is damaged and collection is paused.")
+            except HistoryCollectionStopping:
+                logger.info("Stopping the scheduled history collection at a safe stage boundary.")
+                break
+            except Exception as exc:  # noqa: BLE001 - keep the collector alive across transient appliance errors.
+                logger.exception(
+                    "History collection pass failed",
+                    extra=self._collection_failure_log_fields(exc, pass_finished=pass_finished),
+                )
+                self.last_error = str(exc)
+                self.record_failure_diagnostics(exc)
+                self._record_background_failure(utcnow())
+                self._collector_lock.close()
+                observe_history_collection_run(
+                    service_name=HISTORY_METRICS_SERVICE_NAME,
+                    result="error",
+                    duration_seconds=time.perf_counter() - started_monotonic,
+                    status=await asyncio.to_thread(self.status),
+                    counts=None,
+                )
 
-                if self.background_backoff_seconds_remaining > 0:
-                    sleep_for = min(max(1.0, self.background_backoff_seconds_remaining), 30.0)
-                else:
-                    sleep_for = self._schedule_next_background_collection(
-                        started_monotonic=started_monotonic,
-                        target_interval=self._poll_interval(),
-                    )
-                await self._wait_stopping(sleep_for)
-        finally:
-            self._collector_lock.close()
+            if self.background_backoff_seconds_remaining > 0:
+                sleep_for = min(max(1.0, self.background_backoff_seconds_remaining), 30.0)
+            else:
+                sleep_for = self._schedule_next_background_collection(
+                    started_monotonic=started_monotonic,
+                    target_interval=self._poll_interval(),
+                )
+            await self._wait_stopping(sleep_for)
 
     @staticmethod
     def _collection_failure_log_fields(exc: BaseException, *, pass_finished: bool) -> dict[str, str | int]:

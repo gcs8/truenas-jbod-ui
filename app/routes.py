@@ -100,7 +100,6 @@ from app.route_support import (
     resolve_read_layout_slots,
     resolve_read_ui_write_policy,
     runtime_warnings_for,
-    shared_folder_notices_for,
     storage_probe_is_fresh,
     known_hosts_warnings_for,
     ssh_key_warnings_for,
@@ -1886,11 +1885,10 @@ def build_router() -> APIRouter:
         registry = get_inventory_registry()
         service = registry.get_service(None)
         default_system = registry.get_system(None)
-        storage_problems, history_problem, backup_problems, shared_folder_notices = await asyncio.gather(
+        storage_problems, history_problem, backup_problems = await asyncio.gather(
             asyncio.to_thread(refresh_storage_problems, request),
             asyncio.to_thread(history_service_problem, get_settings()),
             asyncio.to_thread(backup_archive_problems),
-            asyncio.to_thread(shared_folder_notices_for, request),
         )
         default_snapshot = service.peek_cached_snapshot()
         payload = build_health_payload(
@@ -1903,7 +1901,6 @@ def build_router() -> APIRouter:
                 *([history_problem] if history_problem and history_problem != HISTORY_OFF_DETAIL else []),
                 *backup_problems,
             ],
-            notices=shared_folder_notices,
         )
         systems = []
         for system in registry.settings.systems:

@@ -32,7 +32,6 @@ from history_service.collector import (
     SCOPE_SKIP_REASONS,
     HistoryCollectionAlreadyRunning,
     HistoryCollectionPaused,
-    HistoryCollectionYielded,
     HistoryCollector,
 )
 from history_service.config import HistorySettings, get_history_settings
@@ -206,7 +205,7 @@ HISTORY_DIAGNOSTIC_STATUS_FIELDS = (
     "last_backup_error_kind",
     "collector_starting",
     "retention_consecutive_failures",
-    "shared_folder_notice",
+    "collector_standby_notice",
 )
 SLOT_HISTORY_METRIC_LIMITS: dict[str, int] = {
     "temperature_c": 96,
@@ -724,11 +723,11 @@ async def healthz() -> JSONResponse:
         logger.warning("History health could not size the database: %s", exc)
         database_size_bytes = None
         degraded_reason = degraded_reason or SEGMENT_CATALOG_UNREADABLE_REASON
-    shared_folder_notice = collector_status.get("shared_folder_notice")
+    standby_notice = collector_status.get("collector_standby_notice")
     detail = (
-        f"{degraded_reason} {shared_folder_notice}"
-        if degraded_reason and shared_folder_notice
-        else (degraded_reason or shared_folder_notice)
+        f"{degraded_reason} {standby_notice}"
+        if degraded_reason and standby_notice
+        else (degraded_reason or standby_notice)
     )
     payload = {
         "status": "degraded" if degraded_reason else "ok",
@@ -837,15 +836,6 @@ async def refresh_history(request: Request) -> dict[str, object] | JSONResponse:
                 "ok": False,
                 "mode": normalized_mode,
                 "detail": "History collection already running.",
-            },
-            status_code=409,
-        )
-    except HistoryCollectionYielded as exc:
-        return JSONResponse(
-            {
-                "ok": False,
-                "mode": normalized_mode,
-                "detail": str(exc),
             },
             status_code=409,
         )
@@ -1183,9 +1173,9 @@ def dashboard_activity_labels(status: dict[str, object]) -> tuple[str, str]:
             "History background collection is backed off for "
             f"{format_duration(backoff_seconds)} after repeated failures.",
         )
-    shared_notice = status.get("shared_folder_notice")
-    if isinstance(shared_notice, str) and shared_notice:
-        return current_collection, shared_notice
+    standby_notice = status.get("collector_standby_notice")
+    if isinstance(standby_notice, str) and standby_notice:
+        return current_collection, standby_notice
     return current_collection, ""
 
 

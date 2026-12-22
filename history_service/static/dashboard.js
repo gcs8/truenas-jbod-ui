@@ -386,8 +386,8 @@
       collectorBanner.hidden = false;
       return;
     }
-    if (typeof collector.shared_folder_notice === "string" && collector.shared_folder_notice) {
-      collectorBanner.textContent = collector.shared_folder_notice;
+    if (typeof collector.collector_standby_notice === "string" && collector.collector_standby_notice) {
+      collectorBanner.textContent = collector.collector_standby_notice;
       collectorBanner.hidden = false;
       return;
     }

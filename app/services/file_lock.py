@@ -9,7 +9,7 @@ import stat
 import threading
 import time
 import weakref
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -27,8 +27,20 @@ except ImportError:  # pragma: no cover - Windows is best effort; containers are
     fcntl = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
+
+# The filesystem has no flock (for example NFS without a lock manager).
 UNSUPPORTED_LOCK_ERRNOS = frozenset({errno.ENOLCK, errno.EOPNOTSUPP, errno.ENOSYS})
+# Opening the lock path found a directory (EISDIR), a socket or a device with
+# no reader (ENXIO), or a symlink (ELOOP with O_NOFOLLOW). A link loop higher
+# in the path also gives ELOOP, so these show only that the lock path could
+# not be opened as a regular file, not what sits at its name.
 NOT_REGULAR_LOCK_ERRNOS = frozenset({errno.ELOOP, errno.EISDIR, errno.ENXIO})
+
+# Every store on one file shares one in-process writer lock, so two owners in
+# one process serialize exactly as one shared store does (#1228). Readers take
+# no lock: replacement is atomic, so a reader that finds the file changed under
+# it has met a newer version and reads again. Entries go away with the last
+# store that uses them.
 _PATH_LOCKS: weakref.WeakValueDictionary[str, Any] = weakref.WeakValueDictionary()
 _PATH_LOCKS_GUARD = threading.Lock()
 
@@ -55,14 +67,15 @@ class FileLockUnavailable(RuntimeError):
         super().__init__(f"{lock_path}: {reason}")
 
 
-def acquire_file_lock(
+def _try_acquire_file_lock(
     lock_path: Path,
     *,
     deadline: float | None = None,
     poll_seconds: float = 0.02,
-    allow_unsupported: bool = False,
 ) -> int | None:
     if fcntl is None:
+        # No flock on this platform (Windows, best effort): only the
+        # shared in-process lock applies.
         return None
     flags = (
         os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0)
@@ -75,9 +88,13 @@ def acquire_file_lock(
         if exc.errno in NOT_REGULAR_LOCK_ERRNOS:
             raise FileLockUnavailable(lock_path, "not_regular") from exc
         if existed and exc.errno in (errno.EACCES, errno.EPERM):
+            # The folder may be writable; this lock file is not.
             raise FileLockUnavailable(lock_path, "unwritable") from exc
         raise
     try:
+        # os.stat and os.chmod on the descriptor (fstat/fchmod underneath) keep
+        # this separate from the temp file's os.fstat/os.fchmod proofs, whose
+        # fault-injection tests patch those two names.
         if not stat.S_ISREG(os.stat(descriptor).st_mode):
             raise FileLockUnavailable(lock_path, "not_regular")
         if not existed:
@@ -92,13 +109,27 @@ def acquire_file_lock(
                 time.sleep(poll_seconds)
             except OSError as exc:
                 if exc.errno in UNSUPPORTED_LOCK_ERRNOS:
-                    if allow_unsupported:
-                        os.close(descriptor)
-                        return None
                     raise FileLockUnavailable(lock_path, "unsupported") from exc
                 raise
     except BaseException:
         os.close(descriptor)
+        raise
+
+
+def acquire_file_lock(
+    lock_path: Path,
+    *,
+    deadline: float | None = None,
+    poll_seconds: float = 0.02,
+    allow_unlocked: bool = False,
+) -> int | None:
+    try:
+        return _try_acquire_file_lock(lock_path, deadline=deadline, poll_seconds=poll_seconds)
+    except FileLockUnavailable as exc:
+        if allow_unlocked and exc.reason != "busy":
+            if exc.reason != "unsupported":
+                logger.warning("Proceeding without lock %s (%s).", lock_path, exc.reason)
+            return None
         raise
 
 
@@ -109,27 +140,27 @@ def writer_lock(
     *,
     timeout: float,
     poll_seconds: float = 0.02,
-    allow_unsupported: bool = False,
+    bound_thread_lock: bool = True,
+    allow_unlocked: bool = False,
     lock_error: Callable[[Path, str], Exception] | None = None,
     unwritable_error: type[StorageDirectoryUnwritable] | None = None,
-    skip_unavailable: bool = False,
+    skip_busy: bool = False,
 ) -> Iterator[bool]:
-    deadline = time.monotonic() + timeout
-    if not process_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
-        if skip_unavailable:
-            logger.debug("Skipping write for %s: lock busy.", lock_path)
-            yield False
-            return
-        raise (lock_error or FileLockUnavailable)(lock_path, "busy")
+    if bound_thread_lock:
+        deadline = time.monotonic() + timeout
+        if not process_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            raise (lock_error or FileLockUnavailable)(lock_path, "busy")
+    else:
+        process_lock.acquire()
+        deadline = time.monotonic() + timeout
     try:
         try:
             descriptor = acquire_file_lock(
-                lock_path, deadline=deadline, poll_seconds=poll_seconds, allow_unsupported=allow_unsupported
+                lock_path, deadline=deadline, poll_seconds=poll_seconds, allow_unlocked=allow_unlocked
             )
         except FileLockUnavailable as exc:
-            if skip_unavailable:
-                log = logger.debug if exc.reason == "busy" else logger.warning
-                log("Skipping write for %s: lock %s.", lock_path, exc.reason)
+            if skip_busy and exc.reason == "busy":
+                logger.warning("Skipping write for %s: writer lock busy.", lock_path)
                 yield False
                 return
             if lock_error is not None:
@@ -153,92 +184,41 @@ def writer_lock(
 
 
 class FolderPresenceLock:
-    """Best-effort advisory lock held on one or more folders to notice other copies."""
+    """Best-effort advisory lock held on one path to coordinate copies."""
 
-    def __init__(self, lock_name: str) -> None:
-        self.lock_name = lock_name
+    def __init__(self, lock_path: Path | None) -> None:
+        self.lock_path = lock_path
         self._lock = threading.Lock()
-        self._fds: dict[Path, int] = {}
+        self._fd: int | None = None
+        self._contested = False
 
-    def _try_open(self, directory: Path) -> tuple[bool, int | None]:
-        try:
-            return True, acquire_file_lock(directory / self.lock_name, deadline=None, allow_unsupported=True)
-        except FileLockUnavailable as exc:
-            return exc.reason != "busy", None
-        except OSError:
-            return True, None
-
-    def check(self, directories: Iterable[Path]) -> bool:
-        targets = tuple(dict.fromkeys(directories))
-        contested = False
+    @property
+    def contested(self) -> bool:
         with self._lock:
-            for directory in tuple(self._fds):
-                if directory not in targets:
-                    os.close(self._fds.pop(directory))
-            for directory in targets:
-                if directory in self._fds or not directory.is_dir():
-                    continue
-                ok, fd = self._try_open(directory)
-                if not ok:
-                    contested = True
-                elif fd is not None:
-                    self._fds[directory] = fd
-        return contested
+            return self._contested
 
-    @contextmanager
-    def pass_lock(self, directory: Path | None, *, persist: bool = True) -> Iterator[bool]:
-        transient_fd: int | None = None
-        if directory is None or not directory.is_dir():
-            yield True
-            return
+    def check(self) -> bool:
         with self._lock:
-            if directory in self._fds:
-                acquired = True
-            else:
-                acquired, fd = self._try_open(directory)
-                if acquired and fd is not None:
-                    if persist:
-                        self._fds[directory] = fd
-                    else:
-                        transient_fd = fd
-        try:
-            yield acquired
-        finally:
-            if transient_fd is not None:
-                os.close(transient_fd)
-
-    def is_contested(self, directory: Path | None) -> bool:
-        if fcntl is None or directory is None:
-            return False
-        with self._lock:
-            if directory in self._fds:
+            if self.lock_path is None or not self.lock_path.parent.is_dir():
+                self._contested = False
                 return False
-        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-        try:
-            fd = os.open(directory / self.lock_name, flags)
-        except OSError:
-            return False
-        try:
-            if not stat.S_ISREG(os.stat(fd).st_mode):
+            if self._fd is not None:
                 return False
             try:
-                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return True
+                self._fd = acquire_file_lock(self.lock_path, deadline=None, allow_unlocked=True)
+                self._contested = False
+            except FileLockUnavailable as exc:
+                self._contested = exc.reason == "busy"
             except OSError:
-                return False
-            return False
-        finally:
-            os.close(fd)
+                self._contested = False
+            return self._contested
 
     def close(self) -> None:
         with self._lock:
-            for fd in self._fds.values():
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-            self._fds.clear()
-
-    def __del__(self) -> None:
-        self.close()
+            self._contested = False
+            fd, self._fd = self._fd, None
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass

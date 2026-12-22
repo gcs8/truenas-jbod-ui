@@ -37,14 +37,6 @@ class SasFabricAliasWriterLockUnavailable(StorageDirectoryUnwritable):
             "Could not save: another friendly name save is in progress. "
             "The friendly names were not changed. Try again."
         ),
-        "not_regular": (
-            "Could not save: the friendly name lock file could not be opened as a regular file. "
-            "The friendly names were not changed. See Troubleshooting: saving bay mappings."
-        ),
-        "unwritable": (
-            "Could not save: the friendly name lock file cannot be opened for writing. "
-            "The friendly names were not changed. See Troubleshooting: saving bay mappings."
-        ),
     }
 
     def __init__(self, lock_path: Path, reason: str) -> None:
@@ -81,7 +73,7 @@ class SasFabricAliasStore:
             self._lock,
             timeout=self.writer_lock_timeout_seconds,
             poll_seconds=self._WRITER_LOCK_POLL_SECONDS,
-            allow_unsupported=True,
+            allow_unlocked=True,
             lock_error=SasFabricAliasWriterLockUnavailable,
             unwritable_error=SasFabricAliasStorageUnwritable,
         ):

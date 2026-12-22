@@ -107,7 +107,7 @@ _FileIdentityKey = tuple[int, int, int, int]
 class SlotDetailStore:
     """Persist stable slot and SMART detail fields in a small local JSON file."""
 
-    writer_lock_timeout_seconds = 0.25
+    writer_lock_timeout_seconds = 2.0
     _WRITER_LOCK_POLL_SECONDS = 0.02
 
     def __init__(self, file_path: str) -> None:
@@ -133,8 +133,9 @@ class SlotDetailStore:
             self._lock,
             timeout=self.writer_lock_timeout_seconds,
             poll_seconds=self._WRITER_LOCK_POLL_SECONDS,
-            allow_unsupported=True,
-            skip_unavailable=True,
+            bound_thread_lock=False,
+            allow_unlocked=True,
+            skip_busy=True,
         ) as acquired:
             yield acquired
 
@@ -259,17 +260,17 @@ class SlotDetailStore:
         self, entries: list[SlotDetailCacheEntry], *,
         expected_entries: Mapping[str, SlotDetailCacheEntry] | None = None,
         commit_guard: Callable[[], AbstractContextManager[bool]] | None = None,
-    ) -> None:
+    ) -> bool:
         if not entries:
-            return
+            return True
         if commit_guard is not None:
             with commit_guard() as valid:
                 if not valid:
-                    return
+                    return False
 
         with self._writer_transaction() as acquired:
             if not acquired:
-                return
+                return False
             current = self._load_all_internal()
             with self._cache_lock:
                 cached_entries = self._cached_entries if self._cached_stat is not None else {}
@@ -345,13 +346,14 @@ class SlotDetailStore:
                 )
                 for key, entry in merged.items()
             ):
-                return
+                return True
             self._write_context = (local_dumped, local_content_json)
             try:
                 if commit_guard is None:
-                    self._write(merged)
+                    written = self._write(merged)
                 else:
-                    self._write(merged, commit_guard=commit_guard)
+                    written = self._write(merged, commit_guard=commit_guard)
+                return True if written is None else written
             finally:
                 self._write_context = None
 
@@ -401,13 +403,14 @@ class SlotDetailStore:
             }
             removed = len(current) - len(retained)
             if removed or legacy_fields:
-                self._write(retained)
+                if not self._write(retained):
+                    return 0
             return removed
 
     def _write(
         self, entries: dict[str, SlotDetailCacheEntry], *,
         commit_guard: Callable[[], AbstractContextManager[bool]] | None = None,
-    ) -> None:
+    ) -> bool:
         local_dumped, local_content_json = self._write_context or ({}, {})
         with self._cache_lock:
             cached_entries = self._cached_entries if self._cached_stat is not None else {}
@@ -455,7 +458,7 @@ class SlotDetailStore:
             commit_guard=commit_guard,
         )
         if not committed:
-            return
+            return False
 
         _exists, post_stat = self._current_stat_key()
         # rename(2) advances st_ctime_ns on POSIX, so match the published inode
@@ -480,3 +483,4 @@ class SlotDetailStore:
                 self._cached_content_json = next_content_json
         else:
             self._invalidate_cache()
+        return True

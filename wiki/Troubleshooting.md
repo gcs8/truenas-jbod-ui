@@ -332,10 +332,14 @@ There is no setting that saves without it. The app log line starting
 
 Friendly names (`data/sas_fabric_aliases.json.lock`) and the saved disk detail
 cache (`data/slot_detail_cache.json.lock`) use the same sibling lock file
-pattern when the storage supports file locks. If locks are not supported, those
-two files keep working as before without a lock. A disk detail cache write that
-cannot get its lock quickly is skipped and retried on a later refresh so page
-loads never wait; a friendly name save that cannot get its lock answers HTTP
+pattern when the storage supports file locks. If locks are not supported, or if
+the lock file cannot be opened (for example because it has another owner or is
+not a regular file), those two files log a warning (for unopenable lock files)
+and carry on without the lock; bay mapping saves still require a valid lock.
+Between threads of one process, saved disk details wait without a time limit,
+as before; if another process holds the disk detail lock past the 2 s wait, the
+write is skipped with a warning and returns `False` instead of reporting it as
+saved. A friendly name save that cannot get its lock within 2 s answers HTTP
 503 with a "try again" message.
 
 | The page says | What it means |
@@ -404,18 +408,25 @@ folder, including during a Kubernetes rolling update or with multiple web
 workers. Nothing is refused:
 
 - **Main UI:** bay mappings, friendly names, and the saved disk detail cache
-  coordinate writes across processes through sibling lock files. When another
-  copy holds the data folder's lock, `/healthz` stays HTTP 200 and includes a
-  one-sentence notice in `warnings` (and in the page warnings) naming the data
-  folder.
-- **History:** every copy keeps answering reads and `/healthz` (HTTP 200), but
-  only one copy collects readings at a time. While another copy holds the
-  history folder's collection lock, the second copy skips collection and shows a
-  one-sentence notice in `/healthz` (`detail` and
-  `collector.shared_folder_notice`) and on the dashboard. When the first copy
-  stops or is killed, the second takes over on its next pass without a restart.
-- **Storage without file locks:** friendly names, the disk detail cache, and
-  History continue as before; bay mapping saves still require a lock.
+  coordinate writes across processes through sibling lock files. There is no
+  shared-folder notice in the main UI.
+- **History:** every copy keeps answering reads, `/healthz` (HTTP 200), and
+  manual refreshes on any copy, including extra web workers. Only one copy
+  collects readings per database at a time using a lock file named after the
+  database (`.<database-name>.collector.lock`), so two Histories with separate
+  databases in the same folder both collect. While another copy holds the
+  database's lock, the standby copy skips scheduled collection and shows one
+  plain sentence in `/healthz` (`detail` and
+  `collector.collector_standby_notice`) and on the dashboard:
+  `This copy of History is not collecting because another one is.` When the
+  collecting copy stops, is killed, or finishes a failed collection pass, it
+  releases the lock so another copy can try on its next pass without a restart.
+  A collecting copy that hangs keeps its lock until that hung copy is stopped
+  or killed. Do not delete a running History's lock file: deleting it while
+  held allows two copies to collect at the same time.
+- **Storage without file locks (or unopenable lock files):** friendly names,
+  the disk detail cache, and History continue without the lock; bay mapping
+  saves still require a valid lock.
 
 ## SCALE shows a generic runtime profile
 

@@ -410,7 +410,7 @@ class MappingStore:
             self._lock,
             timeout=self.writer_lock_timeout_seconds,
             poll_seconds=self._WRITER_LOCK_POLL_SECONDS,
-            allow_unsupported=False,
+            allow_unlocked=False,
             lock_error=MappingWriterLockUnavailable,
             unwritable_error=MappingStorageUnwritable,
         ):

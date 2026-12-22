@@ -82,12 +82,14 @@ for `HISTORY_READINESS_BUSY_GRACE_SECONDS` (default 900). Shorter lock waits,
 collection failures and cleanup failures are `degraded` with HTTP 200.
 Admin `/healthz` is `ok` while the process runs.
 
-If another copy of the main UI or History uses the same data or history folder
-(for example during a rolling update or with more than one worker), `/healthz`
-stays HTTP 200 and carries a one-sentence notice naming the folder's role
-(`warnings` on the main UI; `detail` and `collector.shared_folder_notice` on
-History). Only one History copy collects readings at a time, and another copy
-takes over on its next pass once the first stops.
+Only one History copy collects readings per database at a time (locked by
+`.<database-name>.collector.lock`, so separate databases in one folder both
+collect). While another copy or worker holds that lock, `/healthz` stays HTTP
+200 and carries one sentence in `detail` and `collector.collector_standby_notice`:
+`This copy of History is not collecting because another one is.` Manual
+refreshes run on any copy. Another copy takes over on its next pass once the
+collecting copy stops, is killed, or fails a collection pass; a hung copy keeps
+the lock until stopped.
 
 ## Read local logs
 
