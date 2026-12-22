@@ -2965,15 +2965,16 @@ class SystemBackupServiceTests(unittest.TestCase):
         )
         try:
             real_connect = sqlite3.connect
-            pragmas: list[str] = []
+            checks_on_live: list[bool] = []
 
             class CountingConnection:
-                def __init__(self, connection: sqlite3.Connection) -> None:
+                def __init__(self, connection: sqlite3.Connection, live: bool) -> None:
                     self._connection = connection
+                    self._live = live
 
                 def execute(self, sql: str, *args: Any):
                     if "quick_check" in sql:
-                        pragmas.append(sql)
+                        checks_on_live.append(self._live)
                     return self._connection.execute(sql, *args)
 
                 def __getattr__(self, name: str) -> Any:
@@ -2982,7 +2983,7 @@ class SystemBackupServiceTests(unittest.TestCase):
             def counting_connect(database: Any, *args: Any, **kwargs: Any) -> Any:
                 connection = real_connect(database, *args, **kwargs)
                 if isinstance(database, str) and "mode=ro" in database:
-                    return CountingConnection(connection)
+                    return CountingConnection(connection, database.partition("?")[0] == self.history_db_path.as_uri())
                 return connection
 
             digest = self.backup_service.preflight_import_bundle_file(artifact.path)
@@ -2993,17 +2994,16 @@ class SystemBackupServiceTests(unittest.TestCase):
                     artifact.path,
                     preflighted_archive_sha256=digest,
                 )
-            # Both readers are now read-only. Activation always checks its own
-            # private copy; only the archive's preflight check may be skipped.
-            self.assertEqual(len(pragmas), 1, "only the private copy needs quick_check")
-            pragmas.clear()
+            # Always check live History and the private copy; only archive preflight is reusable.
+            self.assertCountEqual(checks_on_live, [True, False])
+            checks_on_live.clear()
 
             with patch("history_service.system_backup.sqlite3.connect", side_effect=counting_connect):
                 self.backup_service.import_bundle_from_file(
                     artifact.path,
                     preflighted_archive_sha256="0" * 64,
                 )
-            self.assertEqual(len(pragmas), 2, "a different digest must check both copies")
+            self.assertCountEqual(checks_on_live, [True, False, False])
         finally:
             artifact.cleanup()
 

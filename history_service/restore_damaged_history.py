@@ -114,14 +114,21 @@ def _identity(info: os.stat_result) -> tuple[int, ...]:
     )
 
 
+def _refuse_journal(main: Path) -> None:
+    journal = Path(f"{main}-journal")
+    if path_entry_exists(journal):
+        raise ValueError(f"SQLite rollback journal {journal.name} blocks this History restore.")
+
+
 def require_no_orphan_sidecars(main: Path) -> None:
-    if any(path_entry_exists(f"{main}{suffix}") for suffix in (*_SIDECARS, "-journal")):
-        raise ValueError("Recover the history sidecars before restoring over a missing database.")
+    _refuse_journal(main)
+    for suffix in _SIDECARS:
+        if path_entry_exists(f"{main}{suffix}"):
+            raise ValueError(f"History restore blocked by orphaned sidecars: {main.name}{suffix} has no database.")
 
 
 def _generation(main: Path) -> dict[Path, os.stat_result]:
-    if path_entry_exists(f"{main}-journal"):
-        raise ValueError("Recover the history rollback journal before restoring.")
+    _refuse_journal(main)
     files = {main: _regular(main)}
     for suffix in _SIDECARS:
         path = Path(f"{main}{suffix}")

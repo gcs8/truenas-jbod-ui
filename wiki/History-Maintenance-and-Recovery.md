@@ -151,7 +151,11 @@ only that restore's `.pending` file and restarting. Do not delete the marker
 just to clear the warning. If rollback was interrupted, keep any `.rollback`
 file separate from the old log until you have identified its contents.
 This repair does not support filesystems without no-overwrite rename.
-If a `-journal` exists, recover it before attempting a restore.
+If a rollback journal such as `history.db-journal` is present, Admin names
+it and refuses the restore without changing the database or journal. SQLite
+can roll back an interrupted write when healthy History starts. With damage,
+startup can consume the journal and still leave a corrupt database or move
+it to quarantine. A restart is not a safe general repair for this case.
 
 To recover:
 

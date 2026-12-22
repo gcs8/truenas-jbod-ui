@@ -571,8 +571,24 @@ class ImportPublicationBindingTests(refusal._ImportRootCleanup):
         self.assertEqual(refusal._dump(self.live), self.original_dump)
         self.assertEqual(refusal._metric_rows(self.live), self.original_rows)
 
-    def test_absent_live_file_rewritten_after_rename_is_removed(self) -> None:
+    def _remove_live_generation(self) -> None:
+        # Read-only fixture inspection can leave an empty WAL and its SHM.
+        # These tests must reach first publication, not orphan protection.
         self.live.unlink()
+        for suffix in ("-wal", "-shm"):
+            Path(f"{self.live}{suffix}").unlink(missing_ok=True)
+
+    def test_first_restore_refuses_orphaned_sidecars_without_deleting_them(self) -> None:
+        self._remove_live_generation()
+        wal = Path(f"{self.live}-wal")
+        wal.write_bytes(b"prior generation")
+        with self.assertRaisesRegex(ValueError, "sidecars"):
+            self._import(None)
+        self.assertFalse(self.publication_seen)
+        self.assertEqual(wal.read_bytes(), b"prior generation")
+
+    def test_absent_live_file_rewritten_after_rename_is_removed(self) -> None:
+        self._remove_live_generation()
         real_rename = HistoryStore._rename_at2
         changed = False
 
@@ -592,7 +608,7 @@ class ImportPublicationBindingTests(refusal._ImportRootCleanup):
         self._assert_refused_absent(refused.exception)
 
     def test_absent_live_file_linked_after_rename_is_removed(self) -> None:
-        self.live.unlink()
+        self._remove_live_generation()
         real_rename = HistoryStore._rename_at2
         alias = self.root / "absent-published-copy-alias.sqlite3"
         linked = False
