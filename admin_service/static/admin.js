@@ -7648,7 +7648,8 @@
       const setAsideDetail = setAsideHistoryFiles.length
         ? ` Set aside damaged history files: ${setAsideHistoryFiles.join(", ")}.`
         : "";
-      const extraDetail = `${preservedAbsentDetail}${setAsideDetail}`;
+      const cleanupDetail = payload.cleanup_warning ? ` ${payload.cleanup_warning}` : "";
+      const extraDetail = `${preservedAbsentDetail}${setAsideDetail}${cleanupDetail}`;
       renderMaintenanceResult(elements.backupImportResult, `Imported ${file.name}`, outcome);
       if (elements.backupImportResult && extraDetail) {
         elements.backupImportResult.append(extraDetail);
@@ -7656,14 +7657,14 @@
       if (!outcome.ok) {
         setBanner(`Full backup imported from ${file.name}, but ${outcome.sentence} Use the Start button in the import result.${extraDetail}`, "error");
       } else if (extraDetail) {
-        setBanner(`Full backup imported from ${file.name}.${extraDetail}`, "info");
+        setBanner(`Full backup imported from ${file.name}.${extraDetail}`, cleanupDetail ? "error" : "info");
       } else {
         setBanner(`Full backup imported from ${file.name}.`, "success");
       }
       try {
         await refreshState({ quiet: true });
       } catch (_) {
-        setBanner(`Full backup imported from ${file.name}, but the page could not refresh. Refresh to check the current settings and service status.`, "error");
+        setBanner(`Full backup imported from ${file.name}, but the page could not refresh. Refresh to check the current settings and service status.${extraDetail}`, "error");
       }
     } catch (error) {
       const message = describeBackupRestoreFailure(error, file.name);

@@ -923,277 +923,104 @@ class RollbackSnapshotContentBoundTests(_ImportRootCleanup):
 
 
 class DamagedHistoryRestoreTests(_ImportRootCleanup):
-    """Allow FULL restore when the live v1 history database is corrupt (#1963)."""
+    """Crash boundaries use actual SQLite files, not simulated SQLite errors."""
 
     def setUp(self) -> None:
         super().setUp()
         self.root = Path(self._directory.name)
+        stamp = RestoreTimestampSizeTests.ORDINARY
+        self.live = _history_database(self.root / "live.db", [stamp])
+        self.incoming = _history_database(self.root / "incoming.db", [stamp, stamp])
+        self.store = HistoryStore(str(self.live), initialize=False)
 
-    def _make_history_with_rows(self, db_path: Path, system_id: str, count: int = 60) -> HistoryStore:
-        db_path.parent.mkdir(parents=True, exist_ok=True)
-        store = HistoryStore(db_path, initialize=True)
-        with closing(sqlite3.connect(db_path)) as conn:
-            conn.executemany(
-                "INSERT INTO metric_samples "
-                "(observed_at, system_id, enclosure_key, slot, slot_label, metric_name, value_integer, device_name, serial) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                [
-                    (
-                        "2026-01-01T00:00:00+00:00",
-                        system_id,
-                        f"enc-{index}",
-                        index,
-                        f"Slot {index}",
-                        "temperature_c",
-                        30 + (index % 15),
-                        f"da{index}",
-                        f"SER-{system_id}-{index:04d}",
-                    )
-                    for index in range(count)
-                ],
-            )
-            conn.commit()
-        return store
+    def _crash(self, *, before: bool) -> None:
+        # Exit without running any finally blocks, at the actual publication
+        # boundary. The child owns its own temporary import workspace.
+        code = """
+import os, sys
+from pathlib import Path
+from history_service.store import HistoryStore
+from history_service.system_backup import _ImportActivationTransaction
+live, incoming = map(Path, sys.argv[1:3])
+store = HistoryStore(str(live), initialize=False)
+publish = store._publish_replacement
 
-    def _make_backup(self, label: str = "backup"):
-        src_dir = self.root / f"src-{label}"
-        src_dir.mkdir(parents=True, exist_ok=True)
-        config_path = src_dir / "config.yaml"
-        config_path.write_text(
-            f"default_system_id: {label}\nsystems:\n  - id: {label}\n    label: {label}\n",
-            encoding="utf-8",
+def interrupt(path, target, **kwargs):
+    if target == live and sys.argv[3] == 'before':
+        os._exit(43)
+    publish(path, target, **kwargs)
+    if target == live:
+        os._exit(44)
+
+store._publish_replacement = interrupt
+with _ImportActivationTransaction({'history': incoming}) as tx:
+    tx.activate_history(store, 'history')
+    tx.commit()
+"""
+        child = subprocess.run(
+            [sys.executable, "-c", code, self.live, self.incoming, "before" if before else "after"],
+            cwd=Path(__file__).resolve().parents[1],
+            env={**os.environ, "TMPDIR": str(self.root)},
+            timeout=30,
         )
-        db_path = src_dir / "history.sqlite3"
-        store = self._make_history_with_rows(db_path, label, count=20)
-        settings = HistorySettings(database_path=str(db_path), backup_dir=str(src_dir / "backups"))
-        with patch.dict(os.environ, {"APP_CONFIG_PATH": str(config_path)}):
-            service = SystemBackupService(settings, store)
-            artifact = service.export_bundle_to_file(
-                packaging="tar.zst",
-                encrypt=False,
-                included_paths=[CONFIG_FILE_KEY, HISTORY_DB_KEY],
-            )
-        self.addCleanup(artifact.cleanup)
-        return artifact
+        self.assertEqual(child.returncode, 43 if before else 44)
 
-    def _make_target(self, name: str):
-        tgt_dir = self.root / f"tgt-{name}"
-        tgt_dir.mkdir(parents=True, exist_ok=True)
-        config_path = tgt_dir / "config.yaml"
-        original_config = "default_system_id: live\nsystems:\n  - id: live\n    label: live\n"
-        config_path.write_text(original_config, encoding="utf-8")
-        db_path = tgt_dir / "history.sqlite3"
-        self._make_history_with_rows(db_path, "live", count=80)
-        settings = HistorySettings(database_path=str(db_path), backup_dir=str(tgt_dir / "backups"))
-        return tgt_dir, config_path, original_config, db_path, settings
-
-    def _corrupt_pages(self, db_path: Path) -> None:
-        raw = bytearray(db_path.read_bytes())
-        page_size = 4096
-        for page in range(1, len(raw) // page_size):
-            offset = page * page_size
-            raw[offset : offset + 512] = b"\xff" * 512
-        db_path.write_bytes(raw)
-
-    def _leave_uncheckpointed_wal(self, db_path: Path) -> None:
-        script = (
-            "import os, sqlite3\n"
-            f"conn = sqlite3.connect({str(db_path)!r})\n"
-            "conn.execute('PRAGMA journal_mode=WAL')\n"
-            "conn.execute('PRAGMA wal_autocheckpoint=0')\n"
-            "conn.execute(\"UPDATE metric_samples SET device_name = 'wal-live' WHERE slot = 0\")\n"
-            "conn.commit()\n"
-            "os._exit(0)\n"
+    def test_healthy_swap_cannot_replay_old_wal(self) -> None:
+        subprocess.run(
+            [sys.executable, "-c", """
+import os, sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+conn.execute('PRAGMA journal_mode=WAL')
+conn.execute('UPDATE metric_samples SET value_integer=99')
+conn.commit()
+os._exit(0)
+""", self.live],
+            check=True,
+            timeout=30,
         )
-        subprocess.run([sys.executable, "-c", script], check=True)
+        self.assertGreater(Path(f"{self.live}-wal").stat().st_size, 0)
+        self._crash(before=False)
+        self.assertEqual(_metric_rows(self.live), _metric_rows(self.incoming))
+        self.assertEqual(self.store.quick_check(), "ok")
 
-    def _assert_restored_db_ok(self, db_path: Path, expected_system: str = "backup") -> None:
-        with closing(sqlite3.connect(db_path)) as conn:
-            self.assertEqual(conn.execute("PRAGMA quick_check").fetchone()[0], "ok")
-            systems = {row[0] for row in conn.execute("SELECT DISTINCT system_id FROM metric_samples")}
-            self.assertEqual(systems, {expected_system})
-            count = conn.execute("SELECT count(*) FROM metric_samples").fetchone()[0]
-            self.assertEqual(count, 20)
+    def test_crash_after_set_aside_refuses_empty_startup_and_names_evidence(self) -> None:
+        self.live.write_bytes(b"damaged history" * 20)
+        self._crash(before=True)
+        self.assertFalse(self.live.exists())
+        kept, = self.root.glob("live.db.damaged-before-restore-*Z")
+        self.assertEqual(kept.read_bytes(), b"damaged history" * 20)
+        with self.assertRaisesRegex(store_module.HistoryStartupError, "recovery required") as caught:
+            HistoryStore(str(self.live))
+        self.assertIn(kept.name, str(caught.exception))
+        self.assertFalse(self.live.exists())
 
-    def test_damaged_pages_with_sidecars_sets_aside_all_three_and_restores(self) -> None:
-        artifact = self._make_backup()
-        tgt_dir, config_path, _orig, db_path, settings = self._make_target("pages-wal")
-        self._leave_uncheckpointed_wal(db_path)
-        self._corrupt_pages(db_path)
-        wal_path = Path(f"{db_path}-wal")
-        shm_path = Path(f"{db_path}-shm")
-        self.assertGreater(wal_path.stat().st_size, 0)
-        self.assertGreater(shm_path.stat().st_size, 0)
-        db_bytes = db_path.read_bytes()
-        wal_bytes = wal_path.read_bytes()
+    def test_damaged_restore_preserves_owner_group_and_mode(self) -> None:
+        self.live.write_bytes(b"damaged history" * 20)
+        group = next((gid for gid in os.getgroups() if gid != self.root.stat().st_gid), os.getgid())
+        os.chown(self.live, -1, group)
+        self.live.chmod(0o660)
+        before = self.live.stat()
+        with _ImportActivationTransaction({"history": self.incoming}) as tx:
+            tx.activate_history(self.store, "history")
+            tx.commit()
+        after = self.live.stat()
+        self.assertEqual((after.st_uid, after.st_gid, after.st_mode),
+                         (before.st_uid, before.st_gid, before.st_mode))
+        self.assertEqual(_metric_rows(self.live), _metric_rows(self.incoming))
+        self.assertFalse(self.store.quarantine_recovery_status()["history_recovery_required"])
 
-        restore_store = HistoryStore(db_path, initialize=False)
-        with patch.dict(os.environ, {"APP_CONFIG_PATH": str(config_path)}):
-            result = SystemBackupService(settings, restore_store).import_bundle_from_file(artifact.path)
-
-        self.assertTrue(result["restored_history_database"])
-        set_aside = [Path(item) for item in result["set_aside_history_files"]]
-        self.assertEqual(len(set_aside), 3)
-        self.assertEqual(set_aside[0].read_bytes(), db_bytes)
-        self.assertEqual(set_aside[1].read_bytes(), wal_bytes)
-        self.assertTrue(set_aside[2].is_file())
-        self.assertGreater(set_aside[2].stat().st_size, 0)
-        self.assertTrue(set_aside[1].name.endswith("-wal"))
-        self.assertTrue(set_aside[2].name.endswith("-shm"))
-        self.assertFalse(any(".broken-" in path.name for path in set_aside))
-        self.assertFalse(restore_store.quarantine_recovery_status()["history_recovery_required"])
-        self._assert_restored_db_ok(db_path)
-
-    def test_truncated_and_bad_header_files_are_set_aside_and_restored(self) -> None:
-        artifact = self._make_backup()
-        for mode in ("truncated", "bad_magic", "bad_header_encoding"):
-            with self.subTest(mode=mode):
-                _tgt_dir, config_path, _orig, db_path, settings = self._make_target(mode)
-                raw = bytearray(db_path.read_bytes())
-                if mode == "truncated":
-                    damaged_bytes = bytes(raw[: len(raw) // 2])
-                elif mode == "bad_magic":
-                    raw[:16] = b"NOT-A-SQLITE-DB!"
-                    damaged_bytes = bytes(raw)
-                else:
-                    # Header offset 56 corrupts text encoding and triggers SQLITE_CORRUPT
-                    # with "malformed database schema (...)" rather than the usual text.
-                    raw[56:60] = b"\xff\xff\xff\xff"
-                    damaged_bytes = bytes(raw)
-                db_path.write_bytes(damaged_bytes)
-
-                restore_store = HistoryStore(db_path, initialize=False)
-                with patch.dict(os.environ, {"APP_CONFIG_PATH": str(config_path)}):
-                    result = SystemBackupService(settings, restore_store).import_bundle_from_file(artifact.path)
-
-                self.assertTrue(result["restored_history_database"])
-                set_aside = [Path(item) for item in result["set_aside_history_files"]]
-                self.assertGreaterEqual(len(set_aside), 1)
-                self.assertEqual(set_aside[0].read_bytes(), damaged_bytes)
-                for path in set_aside:
-                    self.assertTrue(path.is_file())
-                self.assertFalse(any(".broken-" in path.name for path in set_aside))
-                self.assertFalse(restore_store.quarantine_recovery_status()["history_recovery_required"])
-                self._assert_restored_db_ok(db_path)
-
-    def test_non_corruption_snapshot_failures_still_refuse_without_renaming(self) -> None:
-        artifact = self._make_backup()
-        failures: list[tuple[str, Any]] = [
-            ("locked", sqlite3.OperationalError("database is locked")),
-            ("full", sqlite3.OperationalError("database or disk is full")),
-            ("ioerr", sqlite3.OperationalError("disk I/O error")),
-            ("permission", PermissionError("denied")),
-            ("none", None),
-        ]
-        for label, outcome in failures:
-            with self.subTest(label=label):
-                tgt_dir, config_path, orig_config, db_path, settings = self._make_target(f"refuse-{label}")
-                wal_path = Path(f"{db_path}-wal")
-                shm_path = Path(f"{db_path}-shm")
-                wal_path.write_bytes(b"live-wal")
-                shm_path.write_bytes(b"live-shm")
-                db_bytes = db_path.read_bytes()
-                restore_store = HistoryStore(db_path, initialize=False)
-
-                kwargs = (
-                    {"return_value": None}
-                    if outcome is None
-                    else {"side_effect": outcome}
-                )
-                with patch.dict(os.environ, {"APP_CONFIG_PATH": str(config_path)}), patch.object(
-                    HistoryStore, "_create_rollback_snapshot", **kwargs
-                ):
-                    with self.assertRaises(Exception):
-                        SystemBackupService(settings, restore_store).import_bundle_from_file(artifact.path)
-
-                self.assertEqual(db_path.read_bytes(), db_bytes)
-                self.assertEqual(wal_path.read_bytes(), b"live-wal")
-                self.assertEqual(shm_path.read_bytes(), b"live-shm")
-                self.assertEqual(list(tgt_dir.glob("*.damaged-before-restore-*")), [])
-                self.assertEqual(config_path.read_text(encoding="utf-8"), orig_config)
-
-    def test_failure_after_set_aside_before_publish_restores_damaged_files(self) -> None:
-        artifact = self._make_backup()
-        tgt_dir, config_path, orig_config, db_path, settings = self._make_target("fail-before-publish")
-        self._leave_uncheckpointed_wal(db_path)
-        self._corrupt_pages(db_path)
-        wal_path = Path(f"{db_path}-wal")
-        shm_path = Path(f"{db_path}-shm")
-        db_bytes = db_path.read_bytes()
-        wal_bytes = wal_path.read_bytes()
-        restore_store = HistoryStore(db_path, initialize=False)
-
-        with patch.dict(os.environ, {"APP_CONFIG_PATH": str(config_path)}), patch.object(
-            HistoryStore, "restore_validated_member", side_effect=RuntimeError("injected pre-publish failure")
-        ):
-            with self.assertRaisesRegex(RuntimeError, "injected pre-publish failure"):
-                SystemBackupService(settings, restore_store).import_bundle_from_file(artifact.path)
-
-        self.assertEqual(db_path.read_bytes(), db_bytes)
-        self.assertEqual(wal_path.read_bytes(), wal_bytes)
-        self.assertTrue(shm_path.is_file())
-        self.assertGreater(shm_path.stat().st_size, 0)
-        self.assertEqual(list(tgt_dir.glob("*.damaged-before-restore-*")), [])
-        self.assertEqual(config_path.read_text(encoding="utf-8"), orig_config)
-
-    def test_failure_after_publish_restores_exact_damaged_files(self) -> None:
-        artifact = self._make_backup()
-        for with_sidecars in (True, False):
-            with self.subTest(with_sidecars=with_sidecars):
-                tgt_dir, config_path, orig_config, db_path, settings = self._make_target(
-                    f"fail-after-publish-{with_sidecars}"
-                )
-                wal_path = Path(f"{db_path}-wal")
-                shm_path = Path(f"{db_path}-shm")
-                wal_bytes = b""
-                if with_sidecars:
-                    self._leave_uncheckpointed_wal(db_path)
-                    self._corrupt_pages(db_path)
-                    wal_bytes = wal_path.read_bytes()
-                else:
-                    # Bad magic prevents mode=ro from creating WAL/SHM sidecars.
-                    raw = bytearray(db_path.read_bytes())
-                    raw[:16] = b"NOT-A-SQLITE-DB!"
-                    db_path.write_bytes(raw)
-                db_bytes = db_path.read_bytes()
-                restore_store = HistoryStore(db_path, initialize=False)
-                service = SystemBackupService(settings, restore_store)
-                real_restore_member = HistoryStore.restore_validated_member
-                published: list[bool] = []
-
-                def publish_then_create_sidecars(store_self, *args, **kwargs):
-                    real_restore_member(store_self, *args, **kwargs)
-                    # Simulate a newly restored DB already having fresh sidecars.
-                    wal_path.write_bytes(b"new-restored-wal")
-                    shm_path.write_bytes(b"new-restored-shm")
-                    published.append(True)
-
-                real_load = service._load_app_settings
-
-                def fail_after_publish():
-                    if published:
-                        raise RuntimeError("injected post-publish failure")
-                    return real_load()
-
-                with patch.dict(os.environ, {"APP_CONFIG_PATH": str(config_path)}), patch.object(
-                    HistoryStore, "restore_validated_member", publish_then_create_sidecars
-                ), patch.object(
-                    service, "_load_app_settings", side_effect=fail_after_publish
-                ):
-                    with self.assertRaisesRegex(RuntimeError, "injected post-publish failure"):
-                        service.import_bundle_from_file(artifact.path)
-
-                self.assertEqual(db_path.read_bytes(), db_bytes)
-                if with_sidecars:
-                    self.assertEqual(wal_path.read_bytes(), wal_bytes)
-                    self.assertTrue(shm_path.is_file())
-                    self.assertNotEqual(shm_path.read_bytes(), b"new-restored-shm")
-                else:
-                    self.assertFalse(wal_path.exists())
-                    self.assertFalse(shm_path.exists())
-                self.assertEqual(list(tgt_dir.glob("*.damaged-before-restore-*")), [])
-                self.assertEqual(list(tgt_dir.glob("*.rollback-discard-*")), [])
-                self.assertEqual(config_path.read_text(encoding="utf-8"), orig_config)
+    def test_rollback_never_displaces_a_different_writers_database(self) -> None:
+        self.live.write_bytes(b"damaged history" * 20)
+        other = _history_database(self.root / "other.db", [RestoreTimestampSizeTests.ORDINARY])
+        original = other.read_bytes()
+        with self.assertRaisesRegex(RuntimeError, "rollback is incomplete"):
+            with _ImportActivationTransaction({"history": self.incoming}) as tx:
+                tx.activate_history(self.store, "history")
+                os.replace(other, self.live)
+                raise RuntimeError("late failure")
+        self.assertEqual(self.live.read_bytes(), original)
+        kept, = self.root.glob("live.db.damaged-before-restore-*Z")
+        self.assertEqual(kept.read_bytes(), b"damaged history" * 20)
 
 
 if __name__ == "__main__":

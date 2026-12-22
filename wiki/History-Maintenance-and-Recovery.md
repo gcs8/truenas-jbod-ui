@@ -132,6 +132,26 @@ The same state is used when startup had to quarantine an unreadable database
 and start an empty one (`Recovery required: yes`). The original file is kept
 next to the database as `*.broken-*` and is never deleted automatically.
 
+A FULL restore of **unsegmented** History first tries to make a rollback
+snapshot. If that fails and a separate check confirms live SQLite corruption,
+Admin prepares the replacement and sets the damaged database and any WAL/SHM
+files aside together as `*.damaged-before-restore-*`. Both restore screens
+list their paths, including when the restore committed but cleanup failed.
+These files are not cleaned up automatically. Keep the set together until you
+have verified the restored data and a fresh backup, checked that collection
+resumed and decided you no longer need to recover anything from the old files.
+Only then delete the retained set manually.
+
+A matching `.pending` file means the swap may have been interrupted. History
+refuses to start and names the files to check. Stop all writers, preserve the
+whole folder, and check the live and set-aside files against the intended
+backup. Never mix one database with another's WAL or SHM. Put a complete,
+verified generation in place and check the configuration before removing
+only that restore's `.pending` file and restarting. Do not delete the marker
+just to clear the warning. If the filesystem cannot rename without overwriting,
+stop the stack, move the database and both sidecars together to safe storage,
+then retry the restore with the History writers still stopped.
+
 To recover:
 
 1. Restore a full backup that includes the history database from the admin

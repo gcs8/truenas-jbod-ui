@@ -62,7 +62,7 @@ from history_service.segment_reader import (
 from history_service.sqlite_temp import effective_sqlite_temporary_directory
 from history_service import store_retention, store_retention_pass
 from history_service.restore_timestamps import require_orderable_restored_timestamps
-from history_service import store_schema
+from history_service import restore_damaged_history, store_schema
 from history_service.startup import HistorySchemaVersionError, HistoryStartupError
 
 logger = logging.getLogger(__name__)
@@ -177,14 +177,14 @@ def is_database_corruption_error(exc: BaseException | None) -> bool:
     Only SQLite's own corruption results count. A locked, read-only or full
     database is an ordinary failure and never pauses collection.
     """
-    seen, current = set(), exc
+
+    seen: set[int] = set()
+    current = exc
     while current is not None and id(current) not in seen:
         seen.add(id(current))
         if isinstance(current, sqlite3.DatabaseError):
-            code = (getattr(current, "sqlite_errorcode", None) or 0) & 0xFF
-            if code in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
-                return True
-            if any(fragment in str(current).lower() for fragment in DATABASE_CORRUPTION_FRAGMENTS):
+            message = str(current).lower()
+            if any(fragment in message for fragment in DATABASE_CORRUPTION_FRAGMENTS):
                 return True
         current = current.__cause__ or current.__context__
     return False
@@ -1492,6 +1492,7 @@ class HistoryStore:
                             errno.E2BIG,
                             "History quarantine evidence directory exceeds the inspection bound.",
                         )
+                    restore_damaged_history.check_restore_intent(self.file_path, entry.name)
                     if not entry.name.startswith(prefix) or not entry.name.endswith(QUARANTINE_INTENT_SUFFIX):
                         continue
                     encoded = entry.name[len(prefix) : -len(QUARANTINE_INTENT_SUFFIX)]
@@ -1672,6 +1673,8 @@ class HistoryStore:
         `readonly=True` reads through a `mode=ro` connection (recovery CLI).
         """
 
+        if readonly and not probe:
+            self._require_no_pending_quarantine_intent()
         if probe:
             reader = self._probe_recovery_connection()
         else:
@@ -1915,7 +1918,7 @@ class HistoryStore:
         with closing(self._connect()) as owned_connection:
             yield owned_connection
 
-    def _connect_locked(self) -> sqlite3.Connection:
+    def _connect_locked(self, *, rollback: bool = False) -> sqlite3.Connection:
         """Open and fully configure a connection while the lifecycle lock is held."""
 
         self._require_no_pending_quarantine_intent()
@@ -1929,8 +1932,10 @@ class HistoryStore:
             connection.execute(f"PRAGMA temp_store={SQLITE_TEMP_STORE}")
             connection.execute(f"PRAGMA cache_size=-{SQLITE_CACHE_SIZE_KIB}")
             self._ensure_journal_mode_locked(connection)
-        except BaseException:
-            connection.close()
+        except BaseException as error:
+            with closing(connection):
+                if rollback and isinstance(error, sqlite3.DatabaseError) and restore_damaged_history.corruption(error):
+                    connection.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
             raise
         return connection
 
@@ -2522,7 +2527,7 @@ class HistoryStore:
             return broken_path, quarantined_at
         raise FileExistsError("Could not allocate a unique history quarantine evidence name.")
 
-    def _publish_quarantine_intent(self, intent_path: Path) -> None:
+    def _publish_quarantine_intent(self, intent_path: Path, payload: bytes = QUARANTINE_INTENT_BYTES) -> None:
         flags = (
             os.O_WRONLY
             | os.O_CREAT
@@ -2532,8 +2537,8 @@ class HistoryStore:
         )
         descriptor = os.open(intent_path, flags, 0o600)
         try:
-            written = os.write(descriptor, QUARANTINE_INTENT_BYTES)
-            if written != len(QUARANTINE_INTENT_BYTES):
+            written = os.write(descriptor, payload)
+            if written != len(payload):
                 raise OSError(errno.EIO, "History quarantine intent write was incomplete.")
             os.fsync(descriptor)
         finally:
@@ -2709,18 +2714,9 @@ class HistoryStore:
             # re-checked under the publication lock; a copy of a replaced file is
             # discarded instead of published as a current backup.
             source_identity = self._database_file_identity()
-            if count_oversized_timestamps:
-                with history_write_lock(self.file_path, blocking=True):
-                    self._require_no_pending_quarantine_intent()
-                    self._require_no_pending_lifecycle_markers()
-                source_ctx = self._readonly_connection()
-            else:
-                source_ctx = closing(self._connect())
-            with source_ctx as source_connection, closing(sqlite3.connect(f"/proc/self/fd/{temp_fd}")) as backup_connection:
-                backup_connection.execute("PRAGMA journal_mode=MEMORY")
-                source_connection.backup(backup_connection)
-                backup_connection.commit()
-                oversized_timestamps = count_oversized_restored_timestamps(backup_connection) if count_oversized_timestamps else None
+            oversized_timestamps = restore_damaged_history.copy_snapshot(
+                self, temp_fd, rollback=count_oversized_timestamps
+            )
             with history_write_lock(self.file_path, blocking=True):
                 with self._lock:
                     if source_identity is None or self._database_file_identity() != source_identity:
@@ -2728,8 +2724,13 @@ class HistoryStore:
                             "The history database was replaced while the backup copy ran; "
                             "the copy was discarded and the next backup pass will retry."
                         )
-                    publish_descriptor, temp_fd = temp_fd, None
-                    self._publish_replacement(temp_path, final_path, temp_descriptor=publish_descriptor)
+                    publish_descriptor = temp_fd
+                    temp_fd = None
+                    self._publish_replacement(
+                        temp_path,
+                        final_path,
+                        temp_descriptor=publish_descriptor,
+                    )
                     self._prune_backup_snapshots(backup_root, retention_count)
                     try:
                         self._promote_long_term_backups(
@@ -2894,6 +2895,7 @@ class HistoryStore:
         member_check: Callable[[sqlite3.Connection], None] | None = None,
         validated_content: tuple[int, str] | None = None,
         import_seeds: tuple[tuple[str, int], ...] | None = None,
+        damaged: restore_damaged_history.DamagedHistory | None = None,
     ) -> None:
         source = Path(source_path)
         if not source.exists():
@@ -2979,6 +2981,9 @@ class HistoryStore:
                         self._recount_restored_table_counts(restore_connection)
                         restore_connection.commit()
 
+                if damaged is not None and validated_content is not None:
+                    damaged.publish(temp_path, temp_fd, validated_content, import_seeds)
+                    return
                 os.fchown(temp_fd, ownership_metadata.st_uid, ownership_metadata.st_gid)
                 publish_descriptor = temp_fd
                 temp_fd = None
@@ -2993,17 +2998,9 @@ class HistoryStore:
                     Path(f"{self.file_path}{suffix}").unlink(missing_ok=True)
                 self._normalize_database_permissions()
                 self._journal_mode_identity = None
-                if self._initialize_enabled:
-                    self._initialize_schema(migration_lock_held=True, import_seeds=import_seeds)
-                elif validated_content is not None or import_seeds:
-                    # Admin skips schema startup. Install count triggers (and any
-                    # verified seeds) so mutations keep counters exact before restart.
-                    with closing(self._connect(migration_lock_held=True)) as connection, connection:
-                        if import_seeds:
-                            connection.execute(f"CREATE TABLE IF NOT EXISTS history_table_counts {_COUNT_TABLE_COLUMNS}")
-                        self._ensure_table_count_triggers(connection)
-                        if import_seeds:
-                            self._seed_import_counts(connection, import_seeds)
+                restore_damaged_history.finish_restore(
+                    self, import_seeds, initialize=self._initialize_enabled, validated=validated_content is not None
+                )
         finally:
             if temp_fd is not None:
                 os.close(temp_fd)
@@ -3025,6 +3022,7 @@ class HistoryStore:
         sha256: str,
         member_check: Callable[[sqlite3.Connection], None],
         import_seeds: tuple[tuple[str, int], ...] | None = None,
+        damaged: restore_damaged_history.DamagedHistory | None = None,
     ) -> None:
         """Install an import's staged history member exactly as it was validated.
 
@@ -3038,11 +3036,12 @@ class HistoryStore:
         """
         self._require_unsegmented_operation("v1 restore")
         try:
-            with history_write_lock(self.file_path, blocking=False):
+            with damaged.hold_for_decision(self) if damaged else history_write_lock(self.file_path, blocking=False):
                 self._restore_backup_locked(
                     source_path,
                     member_check=member_check,
                     validated_content=(size_bytes, sha256),
+                    damaged=damaged,
                     import_seeds=import_seeds,
                 )
         finally:
@@ -4961,6 +4960,7 @@ class HistoryStore:
         *,
         temp_descriptor: int | None = None,
         expected_content: tuple[int, str] | None = None,
+        require_absent: bool = False,
     ) -> None:
         with ExitStack() as descriptor_stack:
             if temp_descriptor is None:
@@ -4985,6 +4985,8 @@ class HistoryStore:
             target_descriptor: int | None = None
             target_metadata: os.stat_result | None = None
             if initial_target_metadata is not None:
+                if require_absent:
+                    raise ValueError("A database appeared during history restore.")
                 if not stat.S_ISREG(initial_target_metadata.st_mode):
                     raise ValueError(f"History replacement refuses non-regular target path {target_path}.")
                 try:
@@ -5001,7 +5003,7 @@ class HistoryStore:
                 ):
                     raise ValueError(f"History replacement refuses changed target path {target_path}.")
 
-            target_mode = self.shared_file_mode if self.permission_repair_enabled else None
+            target_mode = self.shared_file_mode if self.permission_repair_enabled and not require_absent else None
             if target_metadata is not None and not self.permission_repair_enabled:
                 target_mode = stat.S_IMODE(target_metadata.st_mode)
             if target_mode is not None and stat.S_IMODE(temp_metadata.st_mode) != target_mode:

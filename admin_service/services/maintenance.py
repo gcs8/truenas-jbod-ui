@@ -367,6 +367,7 @@ class AdminMaintenanceService:
     ) -> tuple[dict[str, Any], MaintenanceOutcome]:
         with reserve_runtime_targets(self._reservation_targets):
             snapshot, workspace = self._stage_archive_snapshot(archive_path)
+            completed = None
             primary_error: Exception | None = None
             try:
                 preflight = getattr(
@@ -392,11 +393,12 @@ class AdminMaintenanceService:
                         preflighted_archive_sha256=preflighted_digest,
                     )
 
-                return self._run_with_quiesced_services(
+                completed = self._run_with_quiesced_services(
                     operation,
                     stop_services=stop_services,
                     restart_services=restart_services,
                 )
+                return completed
             except Exception as exc:
                 primary_error = exc
                 raise
@@ -412,4 +414,9 @@ class AdminMaintenanceService:
                         raise RuntimeError(
                             f"{primary_error} Backup admission snapshot cleanup also failed."
                         ) from primary_error
-                    raise RuntimeError("Backup admission snapshot cleanup failed.")
+                    if not completed or not completed[0].get("set_aside_history_files"):
+                        raise RuntimeError("Backup admission snapshot cleanup failed.")
+                    result = completed[0]
+                    result["cleanup_warning"] = (
+                        result.get("cleanup_warning", "") + f" Backup staging cleanup failed; inspect {workspace}."
+                    ).strip()

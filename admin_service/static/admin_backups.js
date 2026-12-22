@@ -1059,18 +1059,20 @@
             const setAsideDetail = setAsideHistoryFiles.length
               ? ` Set aside damaged history files: ${setAsideHistoryFiles.join(", ")}.`
               : "";
+            const cleanupDetail = payload.cleanup_warning ? ` ${payload.cleanup_warning}` : "";
+            const detail = `${setAsideDetail}${cleanupDetail}`;
             const node = scope.result("");
             if (node) {
               deps.renderMaintenanceResult(node, "Restored", outcome);
-              if (setAsideDetail) {
-                if (typeof node.append === "function") node.append(setAsideDetail);
-                else node.textContent = `${node.textContent || ""}${setAsideDetail}`;
+              if (detail) {
+                if (typeof node.append === "function") node.append(detail);
+                else node.textContent = `${node.textContent || ""}${detail}`;
               }
             }
             if (!outcome.ok) {
-              setBanner(`Backup restored, but ${outcome.sentence}${setAsideDetail}`, "error");
-            } else if (setAsideDetail) {
-              setBanner(`Backup restored.${setAsideDetail}`, "info");
+              setBanner(`Backup restored, but ${outcome.sentence}${detail}`, "error");
+            } else if (detail) {
+              setBanner(`Backup restored.${detail}`, cleanupDetail ? "error" : "info");
             } else {
               setBanner("Backup restored.", "success");
             }
