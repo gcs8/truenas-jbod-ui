@@ -35,6 +35,9 @@ At the start of a work session:
    - what was intentionally deferred, with a tracked follow-up issue rather
      than only a closure comment
 
+Read `docs/DESIGN_RULES.md` for how the app is meant to behave before you write
+code, a review or an issue.
+
 For release or release-adjacent work, review `docs/RELEASE_CHECKLIST.md` before
 changes. Older cycle plans and release records under `docs/archive/` are
 historical records, not active scope.
