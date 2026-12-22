@@ -2601,7 +2601,7 @@ class SystemBackupService:
             segmented_snapshot: _SegmentedExportSnapshot | None = None
             history_snapshot_path: Path | None = None
             if HISTORY_DB_KEY in selected_groups:
-                if self.store.segment_catalog_path is not None:
+                if self.store.segment_catalog_path is not None and self.store._has_history_source():
                     segmented_snapshot = self._build_segmented_history_snapshot_to_directory(
                         workspace / "history-snapshot"
                     )
@@ -4780,7 +4780,7 @@ class SystemBackupService:
                     catalog_path=catalog_path,
                     enforce_segment_limit=True,
                 )
-                with closing(self.store._connect(migration_lock_held=True)) as source_connection, closing(
+                with closing(self.store._open_backup_source(migration_lock_held=True)) as source_connection, closing(
                     sqlite3.connect(hot_path)
                 ) as snapshot_connection:
                     snapshot_connection.execute("PRAGMA journal_mode=DELETE")

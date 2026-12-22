@@ -60,9 +60,8 @@ from history_service.segment_reader import (
     metric_sample_identity,
 )
 from history_service.sqlite_temp import effective_sqlite_temporary_directory
-from history_service import store_retention, store_retention_pass
+from history_service import store_backup, store_retention, store_retention_pass, store_schema
 from history_service.restore_timestamps import require_orderable_restored_timestamps
-from history_service import store_schema
 from history_service.startup import HistorySchemaVersionError, HistoryStartupError
 
 logger = logging.getLogger(__name__)
@@ -2671,6 +2670,12 @@ class HistoryStore:
         )
         return final_path
 
+    def _open_backup_source(self, *, migration_lock_held: bool = False) -> sqlite3.Connection:
+        return store_backup.open_backup_source(_STORE_MODULE, self, migration_lock_held=migration_lock_held)
+
+    def _has_history_source(self) -> bool:
+        return store_backup.has_history_source(self)
+
     def _write_backup(
         self,
         backup_dir: str | Path,
@@ -2681,76 +2686,18 @@ class HistoryStore:
         weekly_retention_count: int,
         monthly_retention_count: int,
         count_oversized_timestamps: bool,
-    ) -> tuple[Path, Counter[tuple[str, str, str]] | None]:
-        """Copy, publish and rotate one backup.
-
-        With ``count_oversized_timestamps`` the over-long timestamp fields are
-        counted on the private copy before it is published (#1292).
-        """
-        self._require_unsegmented_operation("v1 backup")
-        backup_root = Path(backup_dir)
-        self._ensure_backup_directory(backup_root)
-        self._normalize_shared_path_permissions(backup_root, is_dir=True)
-        backup_name = f"{self.file_path.stem}-{self._backup_stamp(snapshot_label)}.sqlite3"
-        final_path = backup_root / backup_name
-        temp_fd, temp_path = self._create_private_replacement_file(
-            backup_root,
-            prefix=f".{backup_name}.",
-            suffix=".tmp",
+    ) -> tuple[Path | None, Counter[tuple[str, str, str]] | None]:
+        return store_backup.write_backup(
+            _STORE_MODULE,
+            self,
+            backup_dir,
+            snapshot_label=snapshot_label,
+            retention_count=retention_count,
+            long_term_backup_dir=long_term_backup_dir,
+            weekly_retention_count=weekly_retention_count,
+            monthly_retention_count=monthly_retention_count,
+            count_oversized_timestamps=count_oversized_timestamps,
         )
-        temp_metadata = os.fstat(temp_fd)
-
-        try:
-            # The copy is an ordinary WAL read: it needs neither the cross-process
-            # lifecycle lock nor the in-process write lock, so readers in other
-            # containers and this collector's own writes keep going while it runs.
-            # A restore, quarantine or segmented lifecycle step may replace the
-            # hot file meanwhile, so the source identity is recorded first and
-            # re-checked under the publication lock; a copy of a replaced file is
-            # discarded instead of published as a current backup.
-            source_identity = self._database_file_identity()
-            with closing(self._connect()) as source_connection, closing(
-                sqlite3.connect(f"/proc/self/fd/{temp_fd}")
-            ) as backup_connection:
-                backup_connection.execute("PRAGMA journal_mode=MEMORY")
-                source_connection.backup(backup_connection)
-                backup_connection.commit()
-                oversized_timestamps = (
-                    count_oversized_restored_timestamps(backup_connection)
-                    if count_oversized_timestamps
-                    else None
-                )
-            with history_write_lock(self.file_path, blocking=True):
-                with self._lock:
-                    if source_identity is None or self._database_file_identity() != source_identity:
-                        raise HistoryBackupSourceReplacedError(
-                            "The history database was replaced while the backup copy ran; "
-                            "the copy was discarded and the next backup pass will retry."
-                        )
-                    publish_descriptor = temp_fd
-                    temp_fd = None
-                    self._publish_replacement(
-                        temp_path,
-                        final_path,
-                        temp_descriptor=publish_descriptor,
-                    )
-                    self._prune_backup_snapshots(backup_root, retention_count)
-                    try:
-                        self._promote_long_term_backups(
-                            final_path,
-                            snapshot_label=snapshot_label,
-                            long_term_backup_dir=long_term_backup_dir,
-                            weekly_retention_count=weekly_retention_count,
-                            monthly_retention_count=monthly_retention_count,
-                        )
-                    except Exception as exc:  # noqa: BLE001 - best-effort archival path should not break local backup rotation.
-                        logger.warning("History long-term backup promotion failed for %s: %s", final_path, exc)
-        finally:
-            if temp_fd is not None:
-                os.close(temp_fd)
-            self._discard_owned_path(temp_path, temp_metadata)
-
-        return final_path, oversized_timestamps
 
     def _database_file_identity(self) -> tuple[int, int] | None:
         try:

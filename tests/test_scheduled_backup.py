@@ -762,7 +762,9 @@ class ScheduledBackupDeploymentContractTests(unittest.TestCase):
 
         history_store.assert_called_once_with(
             "/tmp/hot.db",
+            recover_unreadable_database=False,
             segment_catalog_path="/tmp/segments/catalog.json",
+            initialize=False,
         )
         self.assertEqual(runner_factory.call_args.kwargs["app_gid"], 10001)
         # #397: the one-shot job defaults to the fast FULL format.
@@ -786,6 +788,253 @@ class ScheduledBackupDeploymentContractTests(unittest.TestCase):
         self.assertNotIn("docker", source.lower())
         self.assertNotIn("admin_service", source)
         self.assertRegex(source, re.compile(r"def main\("))
+
+
+class BackupJobsReadOnlyHistoryTests(unittest.TestCase):
+    """Backup jobs open history read-only without creating, upgrading, or moving it (#1965)."""
+
+    def setUp(self) -> None:
+        from history_service.config import get_history_settings
+
+        get_history_settings.cache_clear()
+        self.addCleanup(get_history_settings.cache_clear)
+        self._temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._temp.cleanup)
+        self.root = Path(self._temp.name)
+        self.config_dir = self.root / "config"
+        self.config_dir.mkdir(parents=True)
+        self.config_file = self.config_dir / "config.yaml"
+        self.config_file.write_text(
+            "systems:\n  - id: primary\n    label: Primary\n    truenas:\n      host: 127.0.0.1\n"
+            "backups:\n  full:\n    enabled: true\n",
+            encoding="utf-8",
+        )
+        (self.config_dir / "mappings.json").write_text('{"enclosures": {}}\n', encoding="utf-8")
+        self.db_path = self.root / "history" / "history.db"
+        self.backup_dir = self.root / "history" / "backups"
+        self.status_dir = self.root / "status"
+        self.status_dir.mkdir()
+        os.chmod(self.status_dir, 0o2750)
+        self.passphrase_file = self.root / "passphrase"
+        self.passphrase_file.write_text("synthetic-passphrase\n", encoding="utf-8")
+        self.passphrase_file.chmod(0o600)
+
+    def _seed_history(self, *, remove_wal_sidecars: bool = False) -> None:
+        import sqlite3
+        from contextlib import closing
+
+        from history_service.store import HistoryStore
+
+        HistoryStore(str(self.db_path))
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute(
+                "INSERT INTO slot_events (observed_at, system_id, enclosure_key, slot, slot_label, event_type, details_json) "
+                "VALUES ('2026-09-01T00:00:00+00:00', 'primary', 'enc1', 1, '1', 'state_change', '{}')"
+            )
+            conn.commit()
+            if remove_wal_sidecars:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        if remove_wal_sidecars:
+            for suffix in ("-wal", "-shm"):
+                self.db_path.with_name(self.db_path.name + suffix).unlink(missing_ok=True)
+
+    def _oneshot_env(self, *, extra: dict[str, str] | None = None) -> dict[str, str]:
+        from history_service.system_backup import DEFAULT_BACKUP_GROUP_KEYS
+
+        env = {
+            "APP_CONFIG_PATH": str(self.config_file),
+            "HISTORY_SQLITE_PATH": str(self.db_path),
+            "HISTORY_BACKUP_DIR": str(self.backup_dir),
+            "SCHEDULED_BACKUP_ENABLED": "true",
+            "SCHEDULED_BACKUP_DIR": str(self.root / "dest"),
+            "SCHEDULED_BACKUP_STATUS_FILE": str(self.status_dir / "scheduled-backup.json"),
+            "SCHEDULED_BACKUP_RETENTION_COUNT": "3",
+            "SCHEDULED_BACKUP_INCLUDED_GROUPS_JSON": json.dumps(list(DEFAULT_BACKUP_GROUP_KEYS)),
+            "SCHEDULED_BACKUP_PASSPHRASE_FILE": str(self.passphrase_file),
+            "APP_GID": str(os.getegid()),
+        }
+        if extra:
+            env.update(extra)
+        return env
+
+    def _scheduler_env(self, *, extra: dict[str, str] | None = None) -> dict[str, str]:
+        env = {
+            "APP_CONFIG_PATH": str(self.config_file),
+            "HISTORY_SQLITE_PATH": str(self.db_path),
+            "HISTORY_BACKUP_DIR": str(self.backup_dir),
+            "BACKUP_ARCHIVE_DIR": str(self.root / "local"),
+            "BACKUP_ARCHIVE_STATE_DIR": str(self.root / "state"),
+            "BACKUP_JOURNAL_PATH": str(self.root / "journal.jsonl"),
+            "BACKUP_ARCHIVE_STATUS_FILE": str(self.status_dir / "backup-archive.json"),
+            "BACKUP_ARCHIVE_PASSPHRASE_FILE": str(self.passphrase_file),
+            "APP_GID": str(os.getegid()),
+        }
+        if extra:
+            env.update(extra)
+        return env
+
+    def _run_scheduler(self, env: dict[str, str]) -> tuple[dict[str, object] | None, Exception | None]:
+        from history_service.backup_archive.policy import load_backup_policy
+        from history_service.backup_scheduler import main as scheduler_main
+        from history_service.backup_scheduler.service import read_archive_status
+        from history_service.config import get_history_settings
+
+        get_history_settings.cache_clear()
+        with patch.dict(os.environ, env):
+            policy = load_backup_policy(self.config_file, env)
+            scheduler = scheduler_main.build_scheduler(policy)
+            try:
+                scheduler.run_now("full")
+                error: Exception | None = None
+            except Exception as exc:  # noqa: BLE001
+                error = exc
+            finally:
+                scheduler.close()
+        return read_archive_status(env["BACKUP_ARCHIVE_STATUS_FILE"]), error
+
+    def test_damaged_database_fails_and_stays_untouched_in_both_jobs(self) -> None:
+        from history_service import scheduled_backup_main
+        from history_service.config import get_history_settings
+
+        cases = {
+            "damaged_header": b"damaged header!" * 50,
+            "damaged_page1": None,
+            "zero_bytes": b"",
+        }
+        for label, payload in cases.items():
+            with self.subTest(label):
+                self._seed_history(remove_wal_sidecars=True)
+                raw = bytearray(self.db_path.read_bytes())
+                if label == "damaged_page1":
+                    # Preserve SQLite header magic so schema read passes, corrupt b-tree page 1 header.
+                    raw[100:200] = b"\xff" * 100
+                    payload = bytes(raw)
+                assert payload is not None
+                self.db_path.write_bytes(payload)
+                before_names = sorted(p.name for p in self.db_path.parent.iterdir())
+
+                oneshot_env = self._oneshot_env()
+                Path(oneshot_env["SCHEDULED_BACKUP_STATUS_FILE"]).unlink(missing_ok=True)
+                get_history_settings.cache_clear()
+                with patch.dict(os.environ, oneshot_env):
+                    rc = scheduled_backup_main.main()
+                self.assertEqual(rc, 1)
+                self.assertEqual(self.db_path.read_bytes(), payload)
+                oneshot_status = read_scheduled_backup_status(oneshot_env["SCHEDULED_BACKUP_STATUS_FILE"])
+                assert oneshot_status is not None
+                self.assertEqual(oneshot_status["failure_count"], 1)
+                self.assertEqual(oneshot_status["success_count"], 0)
+                self.assertEqual(sorted(p.name for p in self.db_path.parent.iterdir()), before_names)
+
+                sched_env = self._scheduler_env()
+                Path(sched_env["BACKUP_ARCHIVE_STATUS_FILE"]).unlink(missing_ok=True)
+                status, error = self._run_scheduler(sched_env)
+                self.assertIsNotNone(error)
+                self.assertEqual(self.db_path.read_bytes(), payload)
+                self.assertIsNotNone(status)
+                self.assertFalse(status["classes"]["full"]["ok"])
+                self.assertEqual(sorted(p.name for p in self.db_path.parent.iterdir()), before_names)
+                self.assertEqual(list(self.db_path.parent.glob("*.broken-*")), [])
+
+    def test_busy_history_lock_waits_or_records_failure(self) -> None:
+        from contextlib import ExitStack
+
+        from history_service import scheduled_backup_main
+        from history_service.config import get_history_settings
+        from history_service.migration_lock import history_write_lock
+
+        self._seed_history()
+        oneshot_env = self._oneshot_env()
+        get_history_settings.cache_clear()
+        # Released inside the timeout -> succeeds cleanly.
+        with ExitStack() as lock_stack, patch("history_service.store.time") as clock:
+            lock_stack.enter_context(history_write_lock(self.db_path, blocking=False))
+            clock.monotonic.return_value = 0.0
+            clock.sleep.side_effect = lambda _: lock_stack.close()
+            with patch.dict(os.environ, oneshot_env):
+                self.assertEqual(scheduled_backup_main.main(), 0)
+        status = read_scheduled_backup_status(oneshot_env["SCHEDULED_BACKUP_STATUS_FILE"])
+        assert status is not None
+        self.assertEqual(status["success_count"], 1)
+        self.assertEqual(status["failure_count"], 0)
+
+        # Held past the timeout -> records failure in both jobs.
+        import itertools
+
+        with history_write_lock(self.db_path, blocking=False), patch("history_service.store.time") as clock:
+            clock.monotonic.side_effect = itertools.count(0.0, 10.0)
+            get_history_settings.cache_clear()
+            with patch.dict(os.environ, oneshot_env):
+                self.assertEqual(scheduled_backup_main.main(), 1)
+            sched_status, error = self._run_scheduler(self._scheduler_env())
+        status = read_scheduled_backup_status(oneshot_env["SCHEDULED_BACKUP_STATUS_FILE"])
+        assert status is not None
+        self.assertEqual(status["failure_count"], 1)
+        self.assertEqual(status["last_error_code"], "OperationalError")
+        self.assertIsNotNone(error)
+        self.assertIsNotNone(sched_status)
+        self.assertFalse(sched_status["classes"]["full"]["ok"])
+
+    def test_install_without_history_backs_up_other_groups_without_creating_db(self) -> None:
+        from history_service import scheduled_backup_main
+        from history_service.config import get_history_settings
+
+        for mode, extra in (
+            ("unsegmented", {}),
+            ("segmented", {"HISTORY_SEGMENT_CATALOG_PATH": str(self.root / "history" / "segments" / "catalog.json")}),
+        ):
+            with self.subTest(mode):
+                oneshot_env = self._oneshot_env(extra=extra)
+                get_history_settings.cache_clear()
+                with patch.dict(os.environ, oneshot_env):
+                    self.assertEqual(scheduled_backup_main.main(), 0)
+                self.assertFalse(self.db_path.exists())
+                status = read_scheduled_backup_status(oneshot_env["SCHEDULED_BACKUP_STATUS_FILE"])
+                assert status is not None
+                self.assertIn("history_db", status["last_absent_groups"])
+                self.assertNotIn("config_file", status["last_absent_groups"])
+
+                sched_status, error = self._run_scheduler(self._scheduler_env(extra=extra))
+                self.assertIsNone(error)
+                self.assertFalse(self.db_path.exists())
+                self.assertIsNotNone(sched_status)
+                self.assertTrue(sched_status["classes"]["full"]["ok"])
+
+    def test_healthy_history_backup_preserves_wal_rows(self) -> None:
+        import sqlite3
+        from contextlib import closing
+
+        from history_service import scheduled_backup_main
+        from history_service.config import get_history_settings
+        from history_service.store import HistoryStore
+        from history_service.system_backup import SystemBackupService
+
+        self._seed_history()
+        oneshot_env = self._oneshot_env()
+        get_history_settings.cache_clear()
+        with patch.dict(os.environ, oneshot_env):
+            self.assertEqual(scheduled_backup_main.main(), 0)
+        status = read_scheduled_backup_status(oneshot_env["SCHEDULED_BACKUP_STATUS_FILE"])
+        assert status is not None
+        self.assertEqual(status["last_absent_groups"], [])
+
+        dest = Path(oneshot_env["SCHEDULED_BACKUP_DIR"])
+        archive = dest / status["last_artifact_name"]
+        history_settings = get_history_settings()
+        service = SystemBackupService(
+            history_settings,
+            HistoryStore(history_settings.sqlite_path, initialize=False, recover_unreadable_database=False),
+        )
+        manifest, extracted, _pkg, meta = service._read_archive_file(
+            archive, passphrase=self.passphrase_file.read_text(encoding="utf-8").strip()
+        )
+        try:
+            self.assertEqual(manifest["format"], "truenas-jbod-ui-backup")
+            with closing(sqlite3.connect(f"file:{extracted['history_db']}?mode=ro&immutable=1", uri=True)) as conn:
+                rows = conn.execute("SELECT system_id, enclosure_key, slot FROM slot_events").fetchall()
+            self.assertEqual(rows, [("primary", "enc1", 1)])
+        finally:
+            service._cleanup_extracted_archive(meta.get("_cleanup_root"))
 
 
 if __name__ == "__main__":

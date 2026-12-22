@@ -35,7 +35,9 @@ def main() -> int:
             history_settings,
             HistoryStore(
                 history_settings.sqlite_path,
+                recover_unreadable_database=False,
                 segment_catalog_path=history_settings.segment_catalog_path,
+                initialize=False,
             ),
         )
         runner = ScheduledBackupRunner(
