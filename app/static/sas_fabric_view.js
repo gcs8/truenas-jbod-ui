@@ -2059,18 +2059,9 @@
     `;
   }
 
+  // Worst first, by the Topology view's own words for a path state.
   function pathSeverity(path) {
-    const stateName = classToken(path.state || "");
-    if (["fail", "failed", "degraded", "missing", "offline"].includes(stateName)) {
-      return 0;
-    }
-    if (["passive", "standby"].includes(stateName)) {
-      return 1;
-    }
-    if (["active", "online"].includes(stateName)) {
-      return 2;
-    }
-    return 3;
+    return { fault: 0, missing: 0, standby: 1, active: 2 }[window.SasFabricTopology?.pathTone?.(path.state)] ?? 3;
   }
 
   function renderImpactMode(fabric) {
@@ -3171,13 +3162,13 @@
     )));
     const pathNodeId = pathNode?.id && nodes.has(pathNode.id) ? pathNode.id : "";
     const pathTraceId = !pathNodeId && pathId && traceById(pathId, fabric) ? pathId : "";
-    const expanderId = list(mprDevice?.expander_ids)[0];
     // A named path without its own MPR row borrows no sibling port's expander
     // or controller enclosure; its port detail is not read.
     const portNotRead = !linuxSes && !storageFabric && branchPortNotRead(seed, mprDevice, trace);
-    const expanderNode = nodes.get(expanderId) || (ownDirectPath(seed, trace) ? null : seed.expanderNode) || (portNotRead || ownDirectPath(seed, trace) ? null : firstTraceNode(trace, fabric, (node) => (
-      node?.kind === "expander" && (!controllerId || node.controller_id === controllerId)
-    )));
+    const portOwner = window.SasFabricTransport?.portOwner?.(fabric, seed.pathState, mprDevice);
+    const traceExpanders = portOwner || portNotRead || ownDirectPath(seed, trace) ? [] : list(trace.node_ids).map((id) => nodes.get(id))
+      .filter((node) => node?.kind === "expander" && (!controllerId || node.controller_id === controllerId));
+    const expanderNode = portOwner ? portOwner.expander : (ownDirectPath(seed, trace) ? null : seed.expanderNode) || (traceExpanders.length === 1 ? traceExpanders[0] : null);
     const enclosureNode = nodes.get(mprDevice?.enclosure_id) || firstTraceNode(trace, fabric, (node) => (
       ["enclosure", "mpr-enclosure", "ses-enclosure", "storage-enclosure"].includes(node?.kind)
       && !(portNotRead && node.kind === "mpr-enclosure")
@@ -3332,6 +3323,7 @@
           sesNodes.map(displayLabel).join(" + "),
         ].filter(Boolean).join(" / "),
         facts: [
+          ["Expander", portOwner?.text && !ownDirectPath(seed, trace) ? portOwner.text : null],
           [linuxSes ? "SG device" : storageFabric ? "Evidence" : "WWN", linuxSes ? enclosureNode?.raw_id || seed.pathState?.ses_device : storageFabric ? enclosureNode?.raw?.source : expanderNode?.raw_id || enclosureNode?.raw_id],
           ["PHY", linuxSes || storageFabric ? null : phyFact(expanderNode?.metrics?.linked_phys, expanderNode?.metrics?.num_phys, metricNotRead(expanderNode, "linked_phys"))],
           ["Enclosure", linuxSes ? enclosureNode?.raw?.enclosure_label : mprDevice?.enclosure_handle || enclosureNode?.raw?.enc_handle],
@@ -4158,7 +4150,7 @@
 
     return {
       chipTone: "ok",
-      suffix: "OK",
+      suffix: "DATA LOADED",
       statusTone: "info",
       refreshing: revalidating,
       // Seconds until this young evidence leaves the window and must be
@@ -4220,10 +4212,12 @@
       elements.statusText.dataset.tone = "error";
     } else if (fabric) {
       const trustStatus = fabricTrustStatus(fabric, copy.statusBase, fabricEvidenceContext());
-      className += ` ${trustStatus.chipTone}`;
-      text = `${copy.statusBase} ${trustStatus.suffix}`;
-      elements.statusText.textContent = trustStatus.message;
-      elements.statusText.dataset.tone = trustStatus.statusTone;
+      // Loaded data is not healthy storage: a critical Topology check says so here on every tab.
+      const critical = window.SasFabricTopology?.criticalChecks?.(fabric, state.snapshot) || [];
+      className += ` ${critical.length ? "error" : trustStatus.chipTone}`;
+      text = `${copy.statusBase} ${trustStatus.suffix}${critical.length ? ` · ${critical.length} CRITICAL` : ""}`;
+      elements.statusText.textContent = `${trustStatus.message}${critical.map((check) => ` Critical: ${check.lines.join("; ")}.`).join("")}`;
+      elements.statusText.dataset.tone = critical.length ? "error" : trustStatus.statusTone;
       if (trustStatus.refreshing) {
         scheduleStaleAgeCheck(trustStatus.refreshingForSeconds);
       }

@@ -127,26 +127,6 @@ function transportNote(model) {
     return { measured, open };
   }
 
-function unmatchedTargets(model) {
-    const matched = new Set();
-    for (const port of model.portByKey.values()) {
-      if (port.phy) matched.add(`${context.chipOfNode(model, port.expanderId)?.id}|${port.phy.phy}`);
-    }
-    for (const entry of model.nodes) {
-      const record = entry.chipOf && !entry.mergedInto ? model.sas.expanders.get(entry.id) : null;
-      if (!record) continue;
-      entry.unmatched = record.phys.filter((row) => /^(SAS|SATA) Target$/.test(row.device) && row.handle && !matched.has(`${entry.id}|${row.phy}`));
-      if (!entry.unmatched.length) continue;
-      entry.unmatchedText = `${targetCount(entry.unmatched)} on PHY ${context.phyRanges(entry.unmatched.map((row) => row.phy))}`;
-      entry.facts.push(entry.unmatchedText, "not matched to a bay");
-    }
-  }
-
-function targetCount(rows) {
-    const kinds = [...new Set(rows.map((row) => row.device.replace(/ Target$/, "")))];
-    return context.plural(rows.length, `${kinds.length === 1 ? kinds[0] : "disk"} target`);
-  }
-
 function wiringChecks(model, fabric) {
     const { physical, sas } = model;
     if (!physical) return;
@@ -320,8 +300,16 @@ function wiringChecks(model, fabric) {
       const owners = [...controllers.map((entry) => entry.id), ""];
       const byOwner = new Map(owners.map((id) => [id, []]));
       const mapped = new Map();
+      // A source that reports each disk's own health says nothing of its path:
+      // memberHealth below shows it, and the path is not read.
+      const healthOnly = new Map();
       for (const bay of model.bays) {
         const states = bay.pathStates.filter((state) => {
+          if (state.basis === context.MEMBER_HEALTH) {
+            const name = state.controller || "a source not read";
+            if (bay.occupancy !== "no") healthOnly.set(name, (healthOnly.get(name) || new Set()).add(bay));
+            return false;
+          }
           const tone = context.pathTone(state.state, state.basis);
           if (!["mapped", "unmapped"].includes(tone)) return true;
           // Each slot counted as what it is: mapped with a disk, mapped and
@@ -346,7 +334,8 @@ function wiringChecks(model, fabric) {
           const size = Number.isSafeInteger(bay.notReadCounts?.path_states) ? bay.notReadCounts.path_states : null;
           cover.gap(["path", "paths"], `${bay.label} (past the producer's path limit)`, size);
         }
-        if (!states.length && bay.occupancy !== "no" && !bay.notRead.includes("path_states")) {
+        const health = bay.pathStates.some((state) => state.basis === context.MEMBER_HEALTH);
+        if (!states.length && !health && bay.occupancy !== "no" && !bay.notRead.includes("path_states")) {
           cover.gap(["path", "paths"], bay.occupancy === "yes" ? `${bay.label} (holds a disk; no path state is read for it)` : `${bay.label} (whether it holds a disk is not read)`, null);
         }
       }
@@ -365,6 +354,7 @@ function wiringChecks(model, fabric) {
         ].filter(Boolean);
         unread.push(`${name}: ${parts.join(", ")}; a slot mapping says where a disk is, not the state of its path, so the path state is not read`);
       }
+      for (const [name, bays] of healthOnly) unread.push(`${name}: reports the health of ${context.plural(bays.size, "disk")}, not the state of ${bays.size === 1 ? "its path" : "their paths"}, so the path state is not read`);
       if (context.readState(fabric, "paths") === "partial") unread.push("The path read was not reported complete, so a path may be unread rather than absent.");
       let read = 0;
       for (const [owner, items] of byOwner) {
@@ -378,13 +368,15 @@ function wiringChecks(model, fabric) {
         const blind = items.length - known.length;
         if (blind) unread.push(known.length ? `${label}: ${blind} of ${context.plural(items.length, "path")}: active or standby is not read` : `${label}: ${context.plural(items.length, "path")} present; active or standby is not read`);
         if (!known.length) continue;
-        const bad = known.filter((item) => ["fault", "missing"].includes(context.pathTone(item.state.state, item.state.basis)));
-        for (const item of known) (bad.includes(item) ? cover.bad : cover.ok)(item.key);
-        const text = `${label}: ${stateCounts(known.map((item) => item.state.state))}`;
+        const bad = known.filter((item) => context.pathGrade(item.state) === "bad");
+        const ungraded = known.filter((item) => context.pathGrade(item.state) === "ungraded");
+        for (const item of known) (bad.includes(item) ? cover.bad : ungraded.includes(item) ? cover.unread : cover.ok)(item.key);
+        if (ungraded.length) unread.push(`${label}: ${context.statesWithBays(model, ungraded, () => true)}: whether such a path works is not known, so it is not graded`);
+        const text = `${label}: ${context.statesWithBays(model, known, (item) => bad.includes(item))}`;
         lines.push(text);
         if (!bad.length) continue;
         flags.push(tiered(text, "critical"));
-        if (owner) flag("node", owner, `${context.plural(bad.length, "disk path")} failed or missing via ${labelOf(owner)}`, "critical");
+        if (owner) flag("node", owner, `${context.plural(bad.length, "disk path")} failed or missing via ${labelOf(owner)}: ${context.bayNames(model, bad.map((item) => item.bay))}`, "critical");
         else for (const item of bad) flag("bay", item.bay.bayId, `${item.bay.label}: a path whose HBA is not read is ${item.state.state}`, "critical");
       }
       const title = model.core ? "Disk path states per HBA side" : model.shared ? "Disk states per head end" : "Disk path states per source";
@@ -392,6 +384,21 @@ function wiringChecks(model, fabric) {
       if (!cover.total() && !unread.length && !cover.gaps().length) unread.push("no path state is in the payload");
       if ((unread.length || cover.gaps().length) && !flags.length && lines.length) unread.push(`Read: ${lines.join("; ")}`);
       check("path-states", title, flags, unread, lines.join("; "), notes, cover, { empty: true });
+      if (healthOnly.size) memberHealth();
+    };
+
+    // A disk its own source calls faulty is a sick disk: named by its bay,
+    // and never counted as a failed path or cable.
+    const memberHealth = () => {
+      checking = "disk health";
+      const found = context.diskHealth(model);
+      const cover = coverage("disk");
+      for (const { bay, key, grade } of found.items) {
+        cover.expect(key, bay.label);
+        cover[{ good: "ok", ungraded: "unread" }[grade] || "bad"](key);
+      }
+      for (const { bay, text, tier } of found.flags) flag("bay", bay.bayId, text, tier);
+      check("disk-health", "Disk health as its source reports it (not a path or cable check)", found.lines.map(({ text, tier }) => tiered(text, tier)), found.unread, stateCounts(found.items.map((item) => item.state.state)), [], cover);
     };
 
     // Two head ends on one backplane: what the two say of each bay is checked
@@ -2900,8 +2907,6 @@ function attach(container, searchInput, searchStatus, hooks = {}) {
     slowLanes: { configurable: true, get: () => slowLanes },
     stateCounts: { configurable: true, get: () => stateCounts },
     transportNote: { configurable: true, get: () => transportNote },
-    unmatchedTargets: { configurable: true, get: () => unmatchedTargets },
-    targetCount: { configurable: true, get: () => targetCount },
     wiringChecks: { configurable: true, get: () => wiringChecks },
     flagTier: { configurable: true, get: () => flagTier },
     flagRows: { configurable: true, get: () => flagRows },

@@ -173,7 +173,7 @@ test("ordinary evidence-scope notes do not turn a healthy map partial", () => {
     warnings: ["Storage Fabric is built from Linux SES slot evidence."],
   }, "STORAGE");
 
-  assert.equal(status.suffix, "OK");
+  assert.equal(status.suffix, "DATA LOADED");
   assert.equal(status.chipTone, "ok");
   assert.equal(status.statusTone, "info");
 });
@@ -264,7 +264,7 @@ test("renderStatus delegates available payload wording to fabricTrustStatus with
 
 test("a fresh cache hit reports OK without a refreshing note", () => {
   const status = loadTrustStatus()(cachedFabric("hit", "hit"), "STORAGE", evidence(5));
-  assert.equal(status.suffix, "OK");
+  assert.equal(status.suffix, "DATA LOADED");
   assert.equal(status.chipTone, "ok");
   assert.equal(status.statusTone, "info");
   assert.equal(status.message, "Loaded 63 traces for current selection.");
@@ -273,7 +273,7 @@ test("a fresh cache hit reports OK without a refreshing note", () => {
 for (const [snapshotState, sourceState] of [["stale-hit", "stale-hit"], ["stale-hit", "hit"], ["hit", "stale-hit"]]) {
   test(`a stale-hit (${snapshotState}/${sourceState}) just past the cache TTL reads as refreshing, not an error`, () => {
     const status = loadTrustStatus()(cachedFabric(snapshotState, sourceState), "STORAGE", evidence(180));
-    assert.equal(status.suffix, "OK");
+    assert.equal(status.suffix, "DATA LOADED");
     assert.equal(status.chipTone, "ok");
     assert.equal(status.statusTone, "info");
     assert.equal(status.refreshing, true);

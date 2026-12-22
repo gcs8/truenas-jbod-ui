@@ -210,7 +210,7 @@ for (const completeness of ["one-domain-absent", "one-domain-null", "domain-abse
     assert.match(page.map, new RegExp(UNREPORTED_BAYS_NOTICE.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")));
     assert.doesNotMatch(page.map, /Some controller data was not read/);
     assert.match(page.map, /1 bay\b/);
-    assert.notEqual(page.chip, "STORAGE OK");
+    assert.notEqual(page.chip, "STORAGE DATA LOADED");
     assert.equal(page.chip, "STORAGE PARTIAL");
     assert.ok(page.status.includes(UNREPORTED_STATUS), page.status);
     assert.doesNotMatch(page.status, /was not read/);
@@ -219,7 +219,7 @@ for (const completeness of ["one-domain-absent", "one-domain-null", "domain-abse
 
 test("control: counts reported complete stay OK and draw no inventory group", () => {
   const page = render("complete", {}, "lanes");
-  assert.equal(page.chip, "STORAGE OK");
+  assert.equal(page.chip, "STORAGE DATA LOADED");
   assert.ok(!page.html.includes(BAY));
   assert.doesNotMatch(page.status, /not reported|not read/);
 });
@@ -247,5 +247,5 @@ test("payloads outside the CORE controller-read contract keep their OK status", 
   fabric.platform = "linux";
   delete fabric.raw.fabric_kind;
   const page = loadPage(fabric, "lanes", CASES.complete.slots);
-  assert.equal(page.chip.endsWith(" OK"), true, page.chip);
+  assert.equal(page.chip.endsWith(" DATA LOADED"), true, page.chip);
 });
