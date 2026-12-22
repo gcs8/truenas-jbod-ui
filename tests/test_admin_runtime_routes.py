@@ -94,7 +94,7 @@ class RuntimeHealthTests(unittest.TestCase):
                 ):
                     payload = annotate_runtime_versions(service.status_payload(), {})
                     self.assertFalse(payload["available"])
-                    self.assertEqual([c["lifecycle_label"] for c in payload["containers"]], ["Unknown"] * 3)
+                    self.assertEqual([c["lifecycle_label"] for c in payload["containers"]], ["Unknown"] * 4)
                     self.assertNotIn("stopped", json.dumps(payload).lower())
                     self.assertNotIn("private path", json.dumps(payload))
 
@@ -213,7 +213,7 @@ class RuntimeHealthTests(unittest.TestCase):
                     started = time.monotonic()
                     cards = service.status_payload()["containers"]
                     self.assertLess(time.monotonic() - started, 0.8)
-                    self.assertEqual([c["status"] for c in cards], ["up", "unknown", "up"])
+                    self.assertEqual([c["status"] for c in cards], ["up", "unknown", "up", "unknown"])
                 self.assertEqual(len(workers), 2)
                 self.assertTrue(all(t.daemon for t in workers))
                 self.assertIn("progress", cards[1]["status_text"])
@@ -230,7 +230,7 @@ class RuntimeHealthTests(unittest.TestCase):
                 for _ in range(2):
                     self.assertTrue(slot.acquire(blocking=False))
                     self.addCleanup(slot.release)
-            self.assertEqual([c["status"] for c in service.status_payload()["containers"]], ["unknown"] * 3)
+            self.assertEqual([c["status"] for c in service.status_payload()["containers"]], ["unknown"] * 4)
             dial.assert_not_called()
 
     def test_rejects_unsafe_urls_and_untrustworthy_responses(self) -> None:
@@ -290,7 +290,8 @@ class RuntimeHealthTests(unittest.TestCase):
                 service = self._runtime()
                 service.managed_containers = {"ui": service.managed_containers["ui"]}
                 runtime = project_runtime_observation(annotate_runtime_versions(service.status_payload(), {}))
-                card, = runtime["containers"]
+                card, scheduler = runtime["containers"]
+                self.assertEqual(scheduler["key"], "backup-scheduler")
                 self.assertEqual(card["lifecycle_label"], expected)
                 self.assertEqual(card["running_version"], "1.2.3" if expected == "Up" else None)
                 self.assertGreaterEqual(card["response_ms"], 0)

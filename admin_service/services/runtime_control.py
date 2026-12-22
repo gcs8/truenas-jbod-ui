@@ -3,7 +3,6 @@ from __future__ import annotations
 import http.client
 import json
 import logging
-import os
 import socket
 import threading
 from collections.abc import Iterable, Iterator
@@ -16,6 +15,7 @@ from typing import Any
 
 from admin_service.config import AdminSettings
 from admin_service.services.runtime_health import health_payload
+from app.compose_profiles import kubernetes_runtime
 from app.request_context import request_id_headers
 
 
@@ -25,6 +25,8 @@ DOCKER_UNAVAILABLE = "Docker did not respond. Check the socket and its permissio
 DOCKER_ERROR = "Docker returned an error."
 DOCKER_DENIED = "Docker denied access to the socket. Check its permissions."
 DOCKER_NOT_FOUND = "Docker did not find any of the configured containers. Check their names."
+# Docker reports these states only for a container that isn't running.
+_STOPPED_STATES = ("created", "exited", "dead", "removing")
 DOCKER_FAILURES = (DOCKER_UNAVAILABLE, DOCKER_DENIED, DOCKER_NOT_FOUND, DOCKER_ERROR)
 
 
@@ -108,9 +110,7 @@ class DockerRuntimeService:
 
     @property
     def mode(self) -> str:
-        override = os.getenv("ADMIN_RUNTIME", "").strip().lower()
-        in_cluster = bool(os.getenv("KUBERNETES_SERVICE_HOST", "").strip())
-        if override == "kubernetes" or (in_cluster and override != "docker"):
+        if kubernetes_runtime():
             return "kubernetes"
         try:
             if self.socket_path and Path(self.socket_path).exists():
@@ -188,6 +188,45 @@ class DockerRuntimeService:
             if key in requested and str(by_name.get(meta["name"], {}).get("State")).lower() == "running"
         ]
 
+    def unstopped_container_keys(self, keys: list[str] | tuple[str, ...] | None = None) -> list[str]:
+        by_name = self._docker_inventory()
+        requested = set(self.managed_containers if keys is None else keys)
+        return [
+            key for key, meta in self.managed_containers.items()
+            if key in requested
+            and (container := by_name.get(meta["name"])) is not None
+            and str(container.get("State") or "").lower() not in _STOPPED_STATES
+        ]
+
+    def require_restore_quiescence(
+        self,
+        stopped: list[str],
+        *,
+        confirm_unpaused: bool = False,
+    ) -> None:
+        # Admin has Docker control only when it can read the containers.
+        try:
+            by_name = self._docker_inventory()
+        except DockerRuntimeError as exc:
+            if not stopped:
+                if confirm_unpaused:
+                    return
+                raise DockerRuntimeError(
+                    "Restore refused: Admin can't pause or verify that the main UI and History "
+                    "are stopped without Docker control. Confirm the unpaused restore to continue."
+                ) from exc
+            raise
+        for key in ("ui", "history"):
+            meta = self.managed_containers[key]
+            container = by_name.get(meta["name"])
+            if container is None and key not in stopped:
+                continue
+            if not container or str(container.get("State") or "").lower() not in _STOPPED_STATES:
+                raise DockerRuntimeError(
+                    f"Restore refused: could not verify that {meta['label']} is stopped. "
+                    "Check the configured container names and pause services before restoring."
+                )
+
     @property
     def _stop_grace_seconds(self) -> int:
         return max(0, int(self.settings.container_control_timeout_seconds))
@@ -259,7 +298,10 @@ class DockerRuntimeService:
         connection = UnixSocketHTTPConnection(self.socket_path, timeout=effective_timeout)
         try:
             connection.request(method, path, body=body, headers={"Content-Type": "application/json"})
-            response = connection.getresponse()
+            try:
+                response = connection.getresponse()
+            except ValueError as exc:
+                raise DockerRuntimeError("Docker runtime returned an invalid Content-Length.", status=502) from exc
             payload = response.read()
         except (OSError, http.client.HTTPException) as exc:
             raise DockerRuntimeError(f"Unable to talk to the Docker runtime: {exc}.") from exc

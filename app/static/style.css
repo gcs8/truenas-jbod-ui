@@ -958,6 +958,17 @@ textarea {
   color: var(--muted);
 }
 
+.status-text[data-tone="warning"] {
+  color: #ffe49b;
+}
+
+/* Takes the free space beside the chips. Two lines still fit their height, so
+   the page does not move when the notice comes and goes. */
+#inventory-stale-notice {
+  flex: 1 1 20rem;
+  line-height: 1.05;
+}
+
 .status-text[data-tone="error"] {
   color: #ffadad;
 }
@@ -1199,6 +1210,10 @@ textarea {
   border-radius: 999px;
   background: linear-gradient(90deg, #2f6ebb, #2cab67 30%, #d7b62b 68%, #d24a4a);
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12);
+}
+
+.heatmap-legend.heatmap-legend-reversed .heatmap-legend-bar {
+  background: linear-gradient(270deg, #2f6ebb, #2cab67 30%, #d7b62b 68%, #d24a4a);
 }
 
 /* #1103: bands replace the min-max gradient. */
@@ -3583,6 +3598,13 @@ button.fabric-trace-crumb:hover {
 
 .slot-scroll-hint {
   display: none;
+  margin: 0 0 10px;
+  color: var(--muted);
+  font-size: 0.86rem;
+}
+
+.slot-scroll-hint.is-visible {
+  display: block;
 }
 
 .enclosure-face {
@@ -3606,6 +3628,8 @@ button.fabric-trace-crumb:hover {
   --slot-bay-aspect: 0.8 / 1;
   --chassis-min-height: auto;
   --slot-grid-justify: flex-start;
+  scrollbar-color: rgba(188, 199, 212, 0.55) rgba(12, 17, 22, 0.6);
+  scrollbar-width: thin;
   position: relative;
   flex: 0 0 auto;
   display: flex;
@@ -3640,7 +3664,7 @@ button.fabric-trace-crumb:hover {
 }
 
 .chassis-shell[data-face-style="top-loader"] {
-  --slot-track-min-width: 76px;
+  --slot-track-min-width: 58px;
 }
 
 .chassis-shell[data-face-style="front-drive"] .service-zone,
@@ -3824,7 +3848,7 @@ button.fabric-trace-crumb:hover {
   --slot-grid-justify: flex-start;
   --slot-grid-gap: 8px;
   --slot-bay-width: 172px;
-  --slot-bay-height-fixed: 116px;
+  --slot-bay-height-fixed: 128px;
   --service-zone-min-height: 72px;
   --service-zone-margin-bottom: 10px;
   padding: 14px 12px 12px;
@@ -4186,6 +4210,7 @@ button.fabric-trace-crumb:hover {
   height: auto;
   min-height: var(--slot-bay-height-fixed);
   aspect-ratio: auto;
+  gap: 3px;
   padding: 5px 4px 15px;
   border-radius: 2px;
   border-color: rgba(198, 208, 219, 0.24);
@@ -7045,13 +7070,6 @@ button.fabric-trace-crumb:hover {
     grid-template-columns: 1fr 1fr;
   }
 
-  .slot-scroll-hint {
-    display: block;
-    margin: 0 0 10px;
-    color: var(--muted);
-    font-size: 0.86rem;
-  }
-
   /* #1114, #1115: faces scroll inside the shell; bays never overlap. */
   .chassis-shell {
     --group-min: min-content;
@@ -7128,6 +7146,33 @@ button.fabric-trace-crumb:hover {
     justify-content: flex-start;
   }
 
+}
+
+@media (max-width: 640px) {
+  /* Wrapped labels can outgrow the fixed spacing between board connectors.
+     Stack the cards in slot order instead of drawing them over the photo. */
+  .chassis-shell .nvme-carrier-canvas {
+    display: grid;
+    gap: 12px;
+    padding: 6px;
+    min-width: 0;
+    width: 100%;
+    aspect-ratio: auto;
+    background: none;
+  }
+
+  .nvme-carrier-board-image,
+  .nvme-carrier-edge-note {
+    display: none;
+  }
+
+  .chassis-shell .nvme-carrier-canvas .slot-tile.storage-view-slot-nvme-absolute {
+    position: relative;
+    /* Override the inline board coordinates from nvmeCarrierSlotMetrics. */
+    inset: auto !important;
+    width: 100% !important;
+    min-height: 0 !important;
+  }
 }
 
 /* Printing: browsers drop page backgrounds, so switch the dark theme to black

@@ -18,15 +18,16 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import shlex
 import time
 from collections import Counter
 from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from types import ModuleType
-from typing import Any, Iterable
+from typing import Any, Iterable, Literal
 
-from app.models.domain import SourceStatus
+from app.models.domain import SlotView, SmartSummaryView, SourceStatus
 from app.perf import perf_stage
 from app.services.core_expander_counters import (
     CAPABILITY_DENIED,
@@ -59,7 +60,9 @@ from app.services.parsers import (
     esxi_storcli_fallback_command,
     fixed_device_sg_ses_note,
     fixed_device_sg_ses_reads,
+    normalize_device_name,
     normalize_text,
+    parse_esxcli_smart_get,
 )
 from app.services.proxmox_api import MIN_CLUSTER_REFRESH_SECONDS, Cluster, ReadFailure
 from app.services.sas_fabric import (
@@ -336,6 +339,7 @@ class InventorySourceCollectionMixin:
       ``_optional_ssh_backoff_key``, ``_fetch_quantastor_cli_overlay``, ``_fetch_quantastor_ses_overlay``,
       ``_fetch_scale_ses_overlay``, ``_quantastor_reported_host_warnings``,
       ``_scale_expected_ses_missing_failure``, ``_should_probe_unifi_gpio_debug``,
+      ``_int_like``, ``_run_ssh_commands``,
       and on the class ``_local_failure_sentence``;
     - Proxmox read admission: ``_source_bundle`` and ``_source_bundle_published_sequence``
       from the host, and the per-instance ``_proxmox_read_window`` set after each cluster read;
@@ -554,6 +558,104 @@ class InventorySourceCollectionMixin:
         )
         return merged
 
+    @staticmethod
+    def _annotate_esxi_smart_availability(slots: Iterable[SlotView], ssh: SourceStatus | None) -> None:
+        # BMC occupancy says nothing about the controller data needed for SMART.
+        if ssh is not None and ssh.unavailable_reason == "storcli_missing":
+            for slot in slots:
+                if not isinstance(slot.raw_status.get("storcli_physical_drive"), dict):
+                    slot.raw_status["storcli_missing"] = True
+
+    async def _fetch_esxi_host_smart_summary(self, slot_view: SlotView) -> SmartSummaryView | None:
+        if self.system.truenas.platform != "esxi" or not self.system.ssh.enabled:
+            return None
+
+        raw_drive = slot_view.raw_status.get("storcli_physical_drive") if isinstance(slot_view.raw_status, dict) else None
+        if not isinstance(raw_drive, dict):
+            return None
+
+        drive_type = normalize_text(raw_drive.get("esxi_drive_type"))
+        raid_level = normalize_text(raw_drive.get("esxi_raid_level"))
+        if drive_type and drive_type.lower() != "physical":
+            return None
+        if raid_level and raid_level.upper() not in {"NA", "NONE"}:
+            return None
+
+        logical_block_size = slot_view.logical_block_size or self._int_like(raw_drive.get("logical_block_size"))
+        device_commands = [
+            (
+                device_name,
+                shlex.join(["esxcli", "storage", "core", "device", "smart", "get", "-d", device_name]),
+            )
+            for device_name in self._esxi_host_smart_device_candidates(slot_view, raw_drive)
+        ]
+        results = {
+            result.command: result
+            for result in await self._run_ssh_commands(
+                [command for _device_name, command in device_commands]
+            )
+        }
+        for _device_name, command in device_commands:
+            result = results.get(command)
+            if result is None:
+                continue
+            if not result.stdout.strip():
+                continue
+            summary = SmartSummaryView.model_validate(
+                parse_esxcli_smart_get(result.stdout, logical_block_size)
+            )
+            if summary.available:
+                return summary
+        return None
+
+    @staticmethod
+    def _esxi_host_smart_device_candidates(slot_view: SlotView, raw_drive: dict[str, Any]) -> list[str]:
+        candidates: list[str] = []
+        seen: set[str] = set()
+
+        def append(value: str | None) -> None:
+            normalized = normalize_device_name(value)
+            if not normalized:
+                return
+            lowered = normalized.lower()
+            if lowered in seen:
+                return
+            seen.add(lowered)
+            candidates.append(normalized)
+
+        append(normalize_text(raw_drive.get("esxi_device_id")))
+        other_uids = normalize_text(raw_drive.get("esxi_other_uids"))
+        if other_uids:
+            for token in re.split(r"[\s,]+", other_uids):
+                append(token)
+        for device_name in slot_view.smart_device_names or []:
+            append(device_name)
+        return candidates
+
+    @staticmethod
+    def _storcli_absence(
+        command_results: list[SSHCommandResult], outputs: dict[str, str],
+    ) -> Literal["confirmed", "perccli_installed", "unconfirmed"] | None:
+        """Exit 127 alone cannot distinguish a missing package from a failed invocation."""
+        failures = [item for item in command_results if not item.ok]
+        if not failures:
+            return None
+        normalized = {canonicalize_ssh_command(command): output for command, output in outputs.items()}
+        packages = (normalized.get("esxcli software vib list") or "").lower()
+        if "storcli" in packages or any(key.startswith("storcli ") for key in normalized):
+            return None
+        vib_read = "esxcli software vib list" in normalized
+        for item in failures:
+            fallback = esxi_storcli_fallback_command(item.command)
+            if item.local_failure is not None or not fallback:
+                return None
+            plugin = not fallback.startswith("esxcli ")
+            if item.exit_code != 127 and not (plugin and vib_read and item.exit_code == 1):
+                return None
+        if any(driver in packages for driver in ("lsi-mr3", "megaraid", "lsuv2-lsiv2-drivers-plugin")):
+            return "perccli_installed" if "perccli" in packages else "confirmed"
+        return "unconfirmed"
+
     @classmethod
     def _summarize_ssh_failures(
         cls,
@@ -574,7 +676,6 @@ class InventorySourceCollectionMixin:
             local_failure.reason if isinstance(local_failure, SSHLocalFailure) else None
             for local_failure in local_failures
         }
-        unique_exit_codes = {failure.exit_code for failure in failures}
         transport_level_failure = (
             not outputs
             and len(failures) == len(command_results)
@@ -603,34 +704,9 @@ class InventorySourceCollectionMixin:
                     f"SSH login failed ({reason}).",
                 )
 
-        normalized_outputs = {
-            canonicalize_ssh_command(command): output
-            for command, output in outputs.items()
-        }
-        failed_canonical_commands = [canonicalize_ssh_command(failure.command) for failure in failures]
-        storcli_command_failures = [
-            command
-            for command in failed_canonical_commands
-            if command.startswith("storcli ")
-        ]
-        storcli_commands_missing = (
-            storcli_command_failures
-            and len(storcli_command_failures) == len(failures)
-            and unique_exit_codes == {127}
-        )
-        if storcli_commands_missing:
-            vib_output = (normalized_outputs.get("esxcli software vib list") or "").lower()
-            broadcom_stack_detected = any(
-                token in vib_output
-                for token in (
-                    "lsi-mr3",
-                    "megaraid",
-                    "lsuv2-lsiv2-drivers-plugin",
-                    "avago_bootbank_lsi-mr3",
-                    "bcm_bootbank_vmware-storcli64",
-                )
-            )
-            if broadcom_stack_detected:
+        absence = cls._storcli_absence(command_results, outputs)
+        if absence:
+            if absence in {"confirmed", "perccli_installed"}:
                 warning = (
                     "StorCLI is not installed on this ESXi host, so drive details behind the RAID "
                     "controller are missing. The Broadcom driver packages alone (lsi-mr3, "
@@ -641,7 +717,8 @@ class InventorySourceCollectionMixin:
                     "StorCLI is not available on this ESXi host, so drive details behind the RAID "
                     "controller are missing for this refresh."
                 )
-            esxi_major = re.search(r"\bESXi (\d+)\.", normalized_outputs.get("vmware -v") or "")
+            version = next((text for cmd, text in outputs.items() if canonicalize_ssh_command(cmd) == "vmware -v"), "")
+            esxi_major = re.search(r"\bESXi (\d+)\.", version or "")
             if esxi_major and int(esxi_major.group(1)) >= 8:
                 warning = (
                     f"{warning} ESXi 8 needs Broadcom's ESXi 8 StorCLI package and a host reboot "
@@ -1011,6 +1088,15 @@ class InventorySourceCollectionMixin:
             dropped.update(id(result) for result in attempts if result is not keep)
             if self._storcli_answered(keep):
                 self._esxi_storcli_swapped = keep.command not in self.system.ssh.commands
+        if self._esxi_storcli_swapped and not any(
+            self._storcli_answered(result) for attempts in reads.values() for result in attempts
+        ) and any(
+            result.ok
+            and canonicalize_ssh_command(result.command) == "esxcli software vib list"
+            and "storcli" not in result.stdout.lower()
+            for result in command_results
+        ):
+            self._esxi_storcli_swapped = False
         return [result for result in command_results if id(result) not in dropped]
 
     @staticmethod
@@ -1560,6 +1646,12 @@ class InventorySourceCollectionMixin:
                     ok=not failure_messages,
                     message=status_message,
                     required_ok=required_ok,
+                    unavailable_reason=(
+                        "storcli_missing"
+                        if self.system.truenas.platform == "esxi"
+                        and self._storcli_absence(command_results, outputs) == "confirmed"
+                        else None
+                    ),
                 ),
             )
 

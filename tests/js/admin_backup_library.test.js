@@ -229,9 +229,9 @@ function fakeApi(overrides = {}) {
     "POST /api/admin/backups/full-new/restore/inspect": () => ({ ok: true, encryption_mode: "plaintext", inspection_receipt: "receipt-1", aggregate_counts: { systems: 2, profiles: 1 }, exported_at: "2026-09-21T03:00:00Z" }),
     "POST /api/admin/backups/full-new/restore/import": () => restoreResult({ stopped_containers: ["ui"], restarted_containers: ["ui"] }),
     "GET /api/admin/backups/lifecycle/plan": () => ({ plan_token: "plan-token-1", expires_at: "2026-09-24T12:00:00Z", items: [
-      { id: "cfg-old", location: "offsite-sftp", backup_class: "config", reason: "beyond keep_count 1 (newest #2)", kind: "retention" },
+      { id: "cfg-old", location: "offsite-sftp", backup_class: "config", reason: "covered by keep_count 1", kind: "retention" },
       { id: "full-part", location: "local", backup_class: "full", reason: "unverified for longer than grace 1d (age 2d)", kind: "unverified" },
-    ], guarded: [{ id: "full-new", location: "local", backup_class: "full", reason: "beyond keep_count 0 (newest #1)" }] }),
+    ], guarded: [{ id: "full-new", location: "local", backup_class: "full", reason: "too few newer copies contain everything in it" }] }),
     "POST /api/admin/backups/lifecycle/apply": () => ({ ok: true, deleted: ["cfg-old"], already_missing: ["full-part"], failed: null, not_attempted: [] }),
     ...overrides,
   };
@@ -1095,6 +1095,47 @@ test("restore is not offered for a non-restorable copy even if called directly",
   assert.equal(elements.dialog.open, false);
 });
 
+test("library restore without Docker omits pause toggles, focuses Cancel, and sends confirm_unpaused", async () => {
+  const { doc, elements, library, api } = mount({ deps: { restoreWithoutDocker: () => true } });
+  await library.load();
+  assert.equal(action(rowFor(elements, "full-new"), "restore").disabled, false);
+  action(rowFor(elements, "full-new"), "restore").click();
+  assert.equal(elements.dialog.querySelector("#backup-restore-stop"), null);
+  assert.equal(elements.dialog.querySelector("#backup-restore-restart"), null);
+  elements.dialog.querySelector("#backup-restore-passphrase").value = " two words ";
+  await library.actions.restoreInspect();
+  const stepOne = action(elements.dialog, "restore-confirm-unpaused");
+  assert.equal(stepOne.textContent, "Restore");
+  stepOne.click();
+  assert.match(elements.dialog.textContent, /Admin can't pause the main UI and History here\. If they write during the restore, recent readings can be lost or the restore can fail\./);
+  assert.equal(doc.activeElement.dataset.backupAction, "dialog-cancel");
+  assert.equal(api.calls.some((call) => call.url.includes("/restore/import")), false);
+  await library.actions.restoreImport({ confirmUnpaused: true });
+  const imported = api.calls.find((call) => call.url.includes("/restore/import"));
+  assert.equal(imported.url, "/api/admin/backups/full-new/restore/import?stop_services=false&restart_services=false&confirm_unpaused=true");
+  assert.equal(Buffer.from(imported.options.headers["X-Backup-Passphrase-Base64"], "base64").toString("utf8"), " two words ");
+});
+
+for (const before of [true, false]) {
+  test(`a refused library restore offers the choice for the new state (without Docker before: ${before})`, async () => {
+    let withoutDocker = before;
+    const { elements, library } = mount({ deps: {
+      restoreWithoutDocker: () => withoutDocker,
+      fetchBackupRestore: async () => { throw Object.assign(new Error("Synthetic refusal"), { status: 400 }); },
+      describeBackupRestoreFailure: (error) => `Import failed: ${error.message}`,
+      refreshAdminState: async () => { withoutDocker = !before; },
+    } });
+    await library.load();
+    library.actions.openRestore("full-new");
+    assert.equal(Boolean(elements.dialog.querySelector("#backup-restore-stop")), !before);
+    await library.actions.restoreInspect();
+    await library.actions.restoreImport({ confirmUnpaused: before });
+    assert.equal(Boolean(elements.dialog.querySelector("#backup-restore-stop")), before);
+    assert.match(elements.dialog.querySelector(".backup-dialog-result").textContent, /Synthetic refusal/);
+    assert.ok(action(elements.dialog, "restore-inspect"), "the backup is checked again first");
+  });
+}
+
 test("clean up shows the dry-run plan and applies exactly its token", async () => {
   const { elements, library, api, banners } = mount();
   await library.load();
@@ -1103,12 +1144,12 @@ test("clean up shows the dry-run plan and applies exactly its token", async () =
   assert.deepEqual(items.map((item) => item.dataset.artifactId), ["cfg-old", "full-part"]);
   const text = elements.dialog.textContent;
   assert.match(text, /These 2 copies will be deleted/);
-  assert.match(text, /only 1 copies are kept and this is number 2/);
+  assert.match(text, /: a newer copy contains everything in it/);
   assert.match(text, /never verified, and older than 1 day \(it is 2 days old\)/);
   // The plan knows only the catalogue's check result, which can be a size
   // check at upload, so it promises no more than that (#1202).
-  assert.match(text, /These 2 copies will be deleted\. Kept copies and the newest copy in each place that passed its last completed check are never deleted\./);
-  assert.match(text, /1 more is over a limit but kept, because it is the newest copy in its place that passed its last completed check\. That check may have been by size only; the Verified column says which\./);
+  assert.match(text, /These 2 copies will be deleted, if newer copies that contain everything in them pass a fresh check\. Kept copies are never deleted\./);
+  assert.match(text, /1 more is over a limit but kept, because too few newer copies contain everything in it\./);
   assert.doesNotMatch(text, /newest verified copy/);
   assert.equal(action(elements.dialog, "cleanup-apply").textContent, "Delete 2");
   await library.actions.applyCleanup();
@@ -1145,7 +1186,7 @@ test("clean up that kept copies after a failed keeper check says so, not plain s
   assert.match(elements.dialog.textContent, /These 2 copies will be deleted/);
   await library.actions.applyCleanup();
   const text = "Deleted 0 copies. 1 of the copies it kept failed the size and SHA-256 check and was marked unverified. "
-    + "2 planned deletions were not carried out, because the copies that would have stayed could not be confirmed good. "
+    + "2 planned deletions were not carried out, because those copies are still needed or were not checked this time. "
     + "Run Verify on the copy marked unverified: if it passes, clean up again; if not, back up again to replace it.";
   assert.ok(elements.dialog.textContent.includes(text), elements.dialog.textContent);
   assert.deepEqual(banners.at(-1), [text, "error"]);
@@ -1180,7 +1221,7 @@ test("several kept copies that failed the check read in the plural, with no copy
   await library.actions.openCleanup();
   await library.actions.applyCleanup();
   const text = "Deleted 1 copy. 3 of the copies it kept failed the size and SHA-256 check and were marked unverified. "
-    + "1 planned deletion was not carried out, because the copies that would have stayed could not be confirmed good. "
+    + "1 planned deletion was not carried out, because that copy is still needed or was not checked this time. "
     + "Run Verify on the copies marked unverified: if they pass, clean up again; if not, back up again to replace them.";
   assert.ok(elements.dialog.textContent.includes(text), elements.dialog.textContent);
   assert.doesNotMatch(LIBRARY_SOURCE, /copy\/copies|deletion\/deletions/);
@@ -1491,7 +1532,7 @@ test("a one-copy plan reads in the singular before and after Delete (#1188)", as
   await library.load();
   await library.actions.openCleanup();
   const intro = elements.dialog.querySelector(".backup-cleanup-intro");
-  assert.match(intro.textContent, /^This copy will be deleted\. /);
+  assert.match(intro.textContent, /^This copy will be deleted, if newer copies that contain everything in it pass/);
   assert.doesNotMatch(elements.dialog.textContent, /These 1 cop/);
   await library.actions.applyCleanup();
   assert.equal(elements.dialog.querySelector(".backup-cleanup-intro").textContent, "This copy was in the clean-up plan.");
@@ -1736,7 +1777,7 @@ for (const status of [400, 403, 409, 422]) {
     const message = fixture.banners.at(-1)[0];
     assert.match(message, /Import failed:.*Synthetic admission refused.*\[path\]/);
     assert.doesNotMatch(message, /unknown|may or may not|\/srv\//);
-    assert.equal(fixture.refreshCount, 0);
+    assert.equal(fixture.refreshCount, 1, "a refusal reads the runtime state again");
     assert.equal(fixture.library.state.restoreInspection, null);
     assert.equal(fixture.applies().length, 1);
   });
@@ -1752,6 +1793,19 @@ test("library restore attempts reachable local apply despite offline hint", asyn
   assert.match(fixture.banners.at(-1)[0], /Backup restored/i);
   assert.doesNotMatch(fixture.banners.at(-1)[0], /unknown|may or may not/i);
   assert.equal(fixture.library.state.restoreInspection, null);
+});
+
+test("library restore names the damaged history file it set aside", async () => {
+  const fixture = restoreFixture({ imported: () => jsonResponse(200, restoreResult({
+    restored_history_database: true,
+    set_aside_history_files: ["history.db.damaged-before-restore-test"],
+  })) });
+  await fixture.prepare();
+  await fixture.library.actions.restoreImport();
+  assert.match(fixture.elements.dialog.querySelector(".backup-dialog-result").textContent,
+    /Restored.*damaged-before-restore-test/s);
+  assert.match(fixture.banners.at(-1)[0], /damaged-before-restore-test/);
+  assert.equal(fixture.banners.at(-1)[1], "info");
 });
 
 test("library restore deliberate retry requires a fresh inspection and confirmation", async () => {
@@ -2154,6 +2208,24 @@ test("in a page the library uses the model script loaded before it", () => {
   assert.deepEqual(ids, ["../x"]);
   const modelAt = BASE.indexOf("path='admin_backup_model.js'");
   assert.ok(modelAt > 0 && modelAt < BASE.indexOf("path='admin_backups.js'"), "base.html must load the model before the library");
+});
+
+test("the page says why older copies stay, without the problem colour, and drops the note once it is settled (#1965)", async () => {
+  const payload = syntheticLibrary();
+  payload.notices = [
+    "Office: the newest full backup does not contain Mappings. Older copies that do are kept for that reason.",
+    "2 older copies stay because newer ones are not known to contain everything in them.",
+  ];
+  const { elements, library } = mount({ api: fakeApi({ "GET /api/admin/backups": () => payload }) });
+  await library.load();
+  for (const text of payload.notices) {
+    const node = Array.from(elements.status.children).find((child) => child.textContent === text);
+    assert.ok(node, text);
+    assert.doesNotMatch(node.className || "", /is-bad/);
+  }
+  payload.notices = [];
+  await library.load();
+  assert.doesNotMatch(elements.status.textContent, /older copies|Older copies/);
 });
 
 test("the model script keeps the library's source rules", () => {

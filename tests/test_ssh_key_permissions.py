@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import stat
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -247,6 +248,41 @@ class SSHKeyPermissionTests(unittest.TestCase):
             self.assertEqual([k["name"] for k in listed["keys"]], ["one", "two"])
             self.assertEqual(len(listed["ssh_key_warnings"]), 5)
 
+    def test_manual_key_reader_limits_regular_files(self):
+        for public in ("", str(self.root / "public")):
+            with self.subTest(public=public), patch.dict(os.environ, KEY_LIBRARY_EXTERNAL_DIR=public,
+                                                         KEY_LIBRARY_EXTERNAL_RUNTIME_DIR=""):
+                if public and sys.platform != "linux":
+                    continue  # Descriptor paths require /proc/self/fd.
+                external = SSHKeyManager(self.settings.config_file).external
+                self.key.write_bytes(b"x" * 65536)
+                self.assertEqual(len(external.read_manual(self.key)), 65536)
+                self.key.write_bytes(b"x" * 65537)
+                with self.subTest(case="oversize"), self.assertRaisesRegex(ValueError, "64 KiB"):
+                    external.read_manual(self.key)
+                self.key.unlink()
+                with self.subTest(case="missing"), self.assertRaisesRegex(ValueError, "Cannot verify"):
+                    external.read_manual(self.key)
+                os.mkfifo(self.key)
+                # Fail rather than hang if the reader tries to open a known FIFO.
+                with patch("os.open", side_effect=AssertionError), self.assertRaisesRegex(ValueError, "Cannot verify"):
+                    external.read_manual(self.key)
+                self.key.unlink()
+
+    @unittest.skipUnless(sys.platform == "linux", "Requires /proc/self/fd")
+    def test_manual_key_rechecks_open_descriptor(self):
+        public = self.root / "public"
+        public.mkdir()
+        (public / "bare").write_bytes(b"fixture")
+        with patch.dict(os.environ, KEY_LIBRARY_EXTERNAL_DIR=str(public)):
+            # Even after the pathname check, the opened file must be outside both mounts.
+            external = SSHKeyManager(self.settings.config_file).external
+            external.check_path(str(self.key))
+            self.key.unlink()
+            self.key.symlink_to(public / "bare")
+            with self.assertRaisesRegex(ValueError, "Platform keys"):
+                external.read_manual(self.key)
+
     def test_admin_http_installs_only_validated_external_public_keys(self):
         from tests.test_admin_auth import ADMIN_TEST_PUBLIC_ORIGIN, create_app, invoke_asgi
         from tests.account_bootstrap_fixture import FakeProbe
@@ -295,13 +331,6 @@ class SSHKeyPermissionTests(unittest.TestCase):
             alias.symlink_to(public, target_is_directory=True)
             login = dict(platform="linux", host="example.test", bootstrap_user="root", bootstrap_password="fixture",
                          install_sudo_rules=False)
-            # Even after the pathname check, the opened file must be outside both mounts.
-            external = SSHKeyManager(self.settings.config_file).external
-            external.check_path(str(self.key))
-            self.key.unlink()
-            self.key.symlink_to(public / "bare")
-            with self.assertRaisesRegex(ValueError, "Platform keys"):
-                external.read_manual(self.key)
             sidecar = self.root / "manual"
             sidecar.mkdir()
             sidecar.with_suffix(".pub").symlink_to(public / "bare")
