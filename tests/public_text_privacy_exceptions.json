@@ -750,6 +750,14 @@
     },
     "reason": "Synthetic or adversarial test literal; exact detector counts are pinned."
   },
+  "tests/test_setup_leftovers.py": {
+    "findings": {
+      "private_posix_host_path": {
+        "sha256:4416ac89f72a0a4675b9f1ee157a7271e660377c429f3f5f1aacf177cad0bfbf": 2
+      }
+    },
+    "reason": "Made-up service home on the pretend setup host (#2064)."
+  },
   "tests/test_slot_bounds_routes.py": {
     "findings": {
       "sas_wwn_identifier": {

@@ -239,11 +239,11 @@ class CheckMatchesSetupTests(PretendHost):
         core = bootstrap.BootstrapRemoteExecTests("test_bare_version_number_on_linux_is_not_mistaken_for_scale")
         core.setUp()
         self.addCleanup(core.doCleanups)
-        done, _, _ = core.run_core_script("[]", service_home="/mnt/tank/reader",
-                                          created_output=json.dumps([{"id": 61, "home": "/mnt/tank/reader", "uid": 0}]))
+        done, _, _ = core.run_core_script("[]", service_home=bootstrap.SYNTHETIC_CORE_HOME,
+                                          created_output=json.dumps([{"id": 61, "home": bootstrap.SYNTHETIC_CORE_HOME, "uid": 0}]))
         self.assertIn("core_account_unsafe", done.stderr)
-        notes = setup_notes(done.stdout, "core", "jbodmap", refused=True, home="/mnt/tank/reader")
-        self.assertIn("The account jbodmap and its home folder /mnt/tank/reader, made by this run.", notes)
+        notes = setup_notes(done.stdout, "core", "jbodmap", refused=True, home=bootstrap.SYNTHETIC_CORE_HOME)
+        self.assertIn(f"The account jbodmap and its home folder {bootstrap.SYNTHETIC_CORE_HOME}, made by this run.", notes)
         self.assertNotIn("Nothing from this run", notes)
 
     def test_scale_says_what_an_unverified_setup_already_saved(self):
