@@ -268,24 +268,28 @@ class AdminLifecycleOwnershipTests(unittest.TestCase):
         stack.enter_context(patch("admin_service.routes.build_runtime_payload", new=AsyncMock(return_value={})))
         return stack
 
-    async def _maintenance(self, kind, receipts, *, stop=True):
+    async def _maintenance(self, kind, receipts, *, stop=True, confirm_unpaused=False, content=b"synthetic lifecycle archive"):
         if kind in ("export", "debug"):
             from app.models.domain import DebugBundleExportRequest
             payload = (DebugBundleExportRequest() if kind == "debug" else
                        SystemBackupExportRequest(encrypt=True, passphrase="synthetic-passphrase"))
             path = "/api/admin/debug/export" if kind == "debug" else "/api/admin/backup/export"
             return await self._endpoint(path)(payload, stop_services=stop, restart_services=True)
-        request, _ = make_streaming_request([b"synthetic lifecycle archive"])
+        request, _ = make_streaming_request([content])
         issued = receipts.issue_digest(
-            hashlib.sha256(b"synthetic lifecycle archive").hexdigest(),
+            hashlib.sha256(content).hexdigest(),
             observed_encryption_mode="plaintext",
         )
         request.scope["headers"].extend([
             (b"x-backup-expected-encryption", b"plaintext"),
             (b"x-backup-inspection-receipt", issued["receipt"].encode()),
         ])
+        if kind == "catalog":
+            return await self._endpoint("/api/admin/backups/{artifact_id}/restore/import")(
+                "a" * 32, request, stop_services=stop, restart_services=True, confirm_unpaused=confirm_unpaused,
+            )
         return await self._endpoint("/api/admin/backup/import")(
-            request, stop_services=stop, restart_services=True,
+            request, stop_services=stop, restart_services=True, confirm_unpaused=confirm_unpaused,
         )
 
     async def _busy(self, operation):

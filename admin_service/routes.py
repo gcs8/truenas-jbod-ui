@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import errno
 import json
+import logging
 import os
 import secrets
+import sqlite3
 import sys
 import tempfile
 import time
@@ -125,6 +127,8 @@ from app.services.quantastor_api import QuantastorRESTClient
 from app.services.ssh_key_manager import SSHKeyManager  # noqa: F401  (kept importable here)
 from app.services.system_setup import _CONFIG_WRITE_LOCK, SystemSetupService
 from app.services.tls_context import host_uses_tls  # noqa: F401  (kept importable here)
+from history_service.migration_lock import HistoryWriteLockBusy
+from history_service.segmented_restore import ImportRollbackIncompleteError
 from history_service import backup_capacity
 from history_service.startup import HistoryStartupError
 
@@ -235,6 +239,16 @@ async def _check_admin_key(settings: Settings, path: str | None, *, saving: bool
             await asyncio.to_thread(SSHKeyManager(settings.config_file).external.check_path, path, saving=saving)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _is_history_busy_error(exc: BaseException | None) -> bool:
+    if isinstance(exc, HistoryWriteLockBusy):
+        return True
+    code = getattr(exc, "sqlite_errorcode", None)
+    if isinstance(code, int) and code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+        return True
+    message = str(exc).lower()
+    return "database is locked" in message or "database table is locked" in message
 
 
 def build_router(admin_settings: Any) -> APIRouter:
@@ -566,14 +580,23 @@ def build_router(admin_settings: Any) -> APIRouter:
         request: Request,
         stop_services: bool = Query(default=True),
         restart_services: bool = Query(default=True),
+        confirm_unpaused: bool = Query(default=False),
     ) -> JSONResponse:
-        return await import_archive(request, upload_archive_source, stop_services, restart_services)
+        return await import_archive(
+            request,
+            upload_archive_source,
+            stop_services,
+            restart_services,
+            confirm_unpaused=confirm_unpaused,
+        )
 
     async def import_archive(
         request: Request,
         archive_source: Any,
         stop_services: bool,
         restart_services: bool,
+        *,
+        confirm_unpaused: bool = False,
     ) -> JSONResponse:
         admission_started_at = int(time.time())
         expected_mode = expected_backup_encryption_mode(request)
@@ -628,6 +651,7 @@ def build_router(admin_settings: Any) -> APIRouter:
                         expected_encrypted=expected_mode == "encrypted",
                         stop_services=stop_services,
                         restart_services=restart_services,
+                        confirm_unpaused=confirm_unpaused,
                         admission_callback=consume_admission,
                     )
 
@@ -635,6 +659,28 @@ def build_router(admin_settings: Any) -> APIRouter:
                     result, maintenance = await run_retained_thread_worker(
                         admitted_import,
                     )
+                except sqlite3.OperationalError as exc:
+                    if not _is_history_busy_error(exc):
+                        raise
+                    # A held lock refuses before History is touched. SQLite can also be busy
+                    # after the swap; then the copy made just before it was put back.
+                    detail = "History was busy, nothing was changed. Try again."
+                    if not isinstance(exc, HistoryWriteLockBusy):
+                        detail = (
+                            "History was busy and the restore was undone. "
+                            "Readings saved while it ran can be missing. Try again."
+                        )
+                    raise HTTPException(status_code=409, detail=detail) from exc
+                except ImportRollbackIncompleteError as exc:
+                    # Log formats leave out exception text, and only this names the folder with the earlier files.
+                    logging.getLogger(__name__).error("Restore could not be fully undone. %s", exc, exc_info=exc)
+                    if not _is_history_busy_error(exc.__cause__):
+                        raise
+                    detail = (
+                        "History was busy and the restore could not be fully undone. "
+                        f"Check the settings and history before you continue. {exc}"
+                    )
+                    raise HTTPException(status_code=409, detail=detail) from exc
                 except RuntimeBusyError as exc:
                     raise HTTPException(status_code=409, detail=str(exc)) from exc
                 except (ValueError, DockerRuntimeError, HistoryStartupError) as exc:
@@ -1754,12 +1800,14 @@ def build_router(admin_settings: Any) -> APIRouter:
         request: Request,
         stop_services: bool = Query(default=True),
         restart_services: bool = Query(default=True),
+        confirm_unpaused: bool = Query(default=False),
     ) -> JSONResponse:
         return await import_archive(
             request,
             catalog_archive_source(backup_id_or_404(artifact_id)),
             stop_services,
             restart_services,
+            confirm_unpaused=confirm_unpaused,
         )
 
     @router.get("/healthz")

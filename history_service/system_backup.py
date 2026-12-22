@@ -38,7 +38,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
 from history_service import backup_7z, backup_capacity, backup_known_hosts, backup_tar
-from history_service.backup_archive import stream_envelope
+from history_service.backup_archive import contents as backup_contents, stream_envelope
 from history_service.backup_archive.documents import MAX_STRUCTURED_YAML_MEMBER_BYTES
 # The six JSON limits are re-exported so existing imports keep working. The
 # reader and the duplicate-key tracker read them in history_service.backup_json;
@@ -98,14 +98,16 @@ from history_service.segment_catalog import (
     require_unchanged,
     validate_segmented_manifest,
 )
-from history_service.migration_lock import history_write_lock
+from history_service.migration_lock import HistoryWriteLockBusy, history_snapshot_lock, history_write_lock
 from history_service.segment_reader import SegmentedHistoryReader
 from history_service.segment_sealer import SEGMENT_DIRECTORY_MODE, SEGMENT_FILE_MODE
 from history_service.segmented_restore import (
     IMPORT_SEAL_PURPOSE,
     WHOLE_IMPORT_JOURNAL_VERSION,
+    ImportRollbackIncompleteError,
     file_matches as restore_file_matches,
     import_seal_path,
+    journaled_restore_integrity_message as _journaled_restore_integrity_message,
     record_file as record_restore_file,
     record_optional_file as record_optional_restore_file,
     record_optional_tree as record_optional_restore_tree,
@@ -113,6 +115,7 @@ from history_service.segmented_restore import (
     remove_recorded_file as remove_recorded_restore_file,
     remove_recorded_tree as remove_recorded_restore_tree,
     replace_restore_journal,
+    segmented_integrity_message as _segmented_integrity_message,
     tree_matches as restore_tree_matches,
     write_restore_journal,
 )
@@ -381,22 +384,6 @@ V1_HISTORY_ON_SEGMENTED_MESSAGE = (
     "This history backup is in the old single-file format. This deployment uses "
     "segmented history; restore a segmented backup, or turn segmented history off first."
 )
-
-
-def _segmented_integrity_message(stage: str) -> str:
-    logger.error("Segmented history restore integrity check failed at stage: %s.", stage)
-    return (
-        "The restore was stopped because a history file changed while it was being "
-        "copied or swapped into place."
-    )
-
-
-def _journaled_restore_integrity_message(stage: str) -> str:
-    logger.error("Journaled restore integrity check failed at stage: %s.", stage)
-    return (
-        "The restore was stopped because a restored file changed while it was being "
-        "copied or swapped into place."
-    )
 
 
 class _StreamingJSONReader(_BackupJSONStreamingReader):
@@ -831,14 +818,14 @@ class _ImportActivationTransaction:
             try:
                 self.rollback()
             except Exception as rollback_error:
-                raise RuntimeError(
+                raise ImportRollbackIncompleteError(
                     "Import activation rollback is incomplete; recovery material was "
                     f"preserved at {self.root}: {rollback_error}"
                 ) from exc
             try:
                 self._cleanup_root()
             except Exception as cleanup_error:
-                raise RuntimeError(
+                raise ImportRollbackIncompleteError(
                     "Import activation rollback cleanup is incomplete; recovery material "
                     f"was preserved at {self.root}: {cleanup_error}"
                 ) from exc
@@ -1703,6 +1690,13 @@ class _ImportActivationTransaction:
         entry = self._record_history(store)
         self._ensure_parent_hierarchy(entry.target_path.parent)
         entry.mutated = True
+        try:
+            self._install_history(store, entry, member_key)
+        except HistoryWriteLockBusy:
+            entry.mutated = False  # Refused before anything was replaced (#1861).
+            raise
+
+    def _install_history(self, store: HistoryStore, entry: _ImportRollbackEntry, member_key: str) -> None:
         # Install exactly the validated member: the store copies the staged
         # member into a private file, refuses a copy whose size or SHA-256
         # differs from the validated ones, checks that copy again and
@@ -3184,12 +3178,11 @@ class SystemBackupService:
             self._validate_manifest_member_metadata(manifest, extracted)
             self._preflight_selected_group_members(manifest, group_entries, extracted)
             self._preflight_import_members(manifest, group_entries, extracted)
-            absent_groups = [
-                key
-                for key in expected_groups
-                if not self._manifest_group_present(group_entries.get(key))
-            ]
+            absent_groups = [key for key in expected_groups if not self._manifest_group_present(group_entries.get(key))]
+            history = extracted.get((self._first_group_member(manifest, HISTORY_DB_KEY) or {}).get("key", ""))
+            present = set(selected_groups) - set(absent_groups)
             return {
+                "contents": sorted(backup_contents.archived_contents(present, history, self.store)),
                 "manifest": manifest,
                 "selected_groups": selected_groups,
                 "absent_groups": absent_groups,
@@ -4761,7 +4754,7 @@ class SystemBackupService:
         segment_digests: dict[Path, tuple[int, str]] = {}
         catalog: dict[str, Any]
         catalog_record: dict[str, Any]
-        with history_write_lock(self.store.file_path, blocking=False):
+        with history_snapshot_lock(self.store.file_path):
             with self.store._lock:
                 catalog_record = record_restore_file(catalog_path)
                 raw_catalog, catalog_segments, _ = SegmentedHistoryReader.load_catalog_metadata(

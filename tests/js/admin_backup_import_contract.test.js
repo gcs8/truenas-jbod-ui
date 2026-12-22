@@ -174,7 +174,7 @@ for (const status of [400, 403, 409, 422]) {
     await fixture.api.runImportBackup();
     assert.match(fixture.elements.backupImportResult.textContent, /Import failed:.*Synthetic admission refused/);
     assert.doesNotMatch(fixture.banners.at(-1).message, /unknown|may or may not/);
-    assert.equal(fixture.refreshes, 0);
+    assert.equal(fixture.refreshes, 1, "a refusal reads the runtime state again");
     assert.equal(fixture.calls.length, 2);
   });
 }
@@ -275,4 +275,100 @@ test("restore form explains mandatory inspection and observed encryption confirm
   assert.match(TEMPLATE, /<h1>Admin<\/h1>/);
   assert.match(TEMPLATE, /Support archive for offline inspection, not restorable/i);
   assert.match(TEMPLATE, /LAN.*auto-stops/i);
+});
+
+function unpausedDialogFixture(clickAction) {
+  let focused = null;
+  const makeButton = (id) => ({
+    id, listeners: {},
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); },
+    removeEventListener(type, fn) { this.listeners[type] = (this.listeners[type] || []).filter((f) => f !== fn); },
+    focus() { focused = id; },
+  });
+  const confirmBtn = makeButton("confirm");
+  const cancelBtn = makeButton("cancel");
+  const dialog = {
+    open: false, listeners: {},
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); },
+    removeEventListener(type, fn) { this.listeners[type] = (this.listeners[type] || []).filter((f) => f !== fn); },
+    showModal() {
+      this.open = true;
+      setImmediate(() => {
+        assert.equal(focused, "cancel", "Cancel must have initial focus");
+        const target = clickAction === "confirm" ? confirmBtn : cancelBtn;
+        for (const fn of [...(target.listeners.click || [])]) fn();
+      });
+    },
+    close() { this.open = false; },
+  };
+  return { dialog, confirmBtn, cancelBtn, risk: { textContent: "" }, getFocused: () => focused };
+}
+
+for (const runtime of [
+  { mode: "kubernetes", available: false, containers: [] },
+  { mode: "docker", available: false, detail: "Docker denied access to the socket. Check its permissions.", containers: [] },
+]) {
+  for (const choice of ["cancel", "confirm"]) {
+    test(`upload restore without Docker control requires extra confirmation (${runtime.mode}, ${choice})`, async () => {
+      const dlg = unpausedDialogFixture(choice);
+      const calls = [];
+      const banners = [];
+      const state = {
+        admin: {}, systems: [{ id: "original" }], defaultSystemId: "original",
+        runtime,
+        get restoreWithoutDocker() { return !this.runtime?.available; },
+      };
+      const elements = {
+        backupImportButton: { focus() {} },
+        backupImportResult: { textContent: "", append(text) { this.textContent += text; } },
+        backupImportPassphrase: { value: "" },
+        backupImportStopToggle: { checked: true },
+        backupImportRestartToggle: { checked: true },
+        backupUnpausedRestoreDialog: dlg.dialog,
+        backupUnpausedRestoreRisk: dlg.risk,
+        backupUnpausedRestoreConfirm: dlg.confirmBtn,
+        backupUnpausedRestoreCancel: dlg.cancelBtn,
+      };
+      const api = loadAdminFunctions([
+        ...transportNames, ...restoreNames, "confirmUnpausedRestore", "runImportBackup", "readOptionalSecretValue",
+        "restartFailureKeys", "describeMaintenanceOutcome", "maintenanceKeys", "describeServices", "serviceName",
+      ], {
+        state, elements, navigator: { onLine: true }, document: { activeElement: elements.backupImportButton },
+        UNPAUSED_RESTORE_RISK: "Admin can't pause the main UI and History here. If they write during the restore, recent readings can be lost or the restore can fail.",
+        setTimeout: (cb) => setTimeout(cb, 0), clearTimeout,
+        readSelectedImportFile: () => ({ name: "synthetic.tar.zst" }),
+        encodeUtf8Base64: (text) => Buffer.from(text).toString("base64"),
+        describeBackupRestoreConfirmation: () => "Restore synthetic backup?",
+        window: { confirm: () => true },
+        fetch: async (url, options) => {
+          calls.push({ url, options });
+          if (url === "/api/admin/backup/inspect") {
+            return jsonResponse(200, { ok: true, encryption_mode: "plaintext", inspection_receipt: "receipt-k8s" });
+          }
+          return jsonResponse(200, restoreResult());
+        },
+        renderMaintenanceResult: (node, lead) => { node.textContent = `${lead}.`; },
+        setBanner: (message, tone) => banners.push({ message, tone }),
+        refreshState: async () => {},
+      });
+      await api.runImportBackup();
+      assert.equal(dlg.risk.textContent, "Admin can't pause the main UI and History here. If they write during the restore, recent readings can be lost or the restore can fail.");
+      if (choice === "cancel") {
+        assert.equal(calls.length, 1);
+        assert.equal(calls[0].url, "/api/admin/backup/inspect");
+        assert.equal(elements.backupImportResult.textContent, "Restore cancelled.");
+      } else {
+        assert.equal(calls.length, 2);
+        assert.equal(calls[1].url, "/api/admin/backup/import?stop_services=false&restart_services=false&confirm_unpaused=true");
+        assert.equal(banners.at(-1).tone, "success");
+      }
+    });
+  }
+}
+
+test("admin.js treats any unavailable runtime as unpaused restore and never hides restore controls", () => {
+  assert.match(SOURCE, /get restoreWithoutDocker\(\)\s*\{\s*return !this\.runtime\?\.available;\s*\}/);
+  assert.doesNotMatch(SOURCE, /restoreUnavailable/);
+  assert.doesNotMatch(TEMPLATE, /backup-import-controls|backup-import-unavailable/);
+  assert.match(TEMPLATE, /id="backup-import-note"/);
 });
