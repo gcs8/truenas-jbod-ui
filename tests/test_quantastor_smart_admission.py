@@ -203,6 +203,7 @@ class QuantastorSmartIdentityTests(unittest.TestCase):
             ({"wwn": "N/A", "scsiId": scsi}, scsi, scsi),
             ({"wwn": "N/A", "scsiId": scsi, "devicePath": None}, scsi, scsi),
             ({"wwn": "N/A", "scsiId": scsi, "devicePath": "/dev/sdb"}, scsi, scsi),
+            ({"wwn": "N/A", "scsiId": scsi, "devicePath": f"/dev/disk/by-id/scsi-{scsi}"}, f"scsi-{scsi}", scsi),
             ({"eui64": "unknown", "scsiId": scsi}, scsi, scsi),
             ({"wwn": f" {opaque} ", "scsiId": "t10.ATA   SYNTHETIC"}, opaque, opaque),
             ({"wwn": "N/A", "scsiId": "x" * 256}, "x" * 256, "x" * 256),

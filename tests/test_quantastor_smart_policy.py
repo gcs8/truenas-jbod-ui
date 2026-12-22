@@ -332,7 +332,7 @@ class MultipathPolicyTests(unittest.IsolatedAsyncioTestCase):
         _, error = await self.service._fetch_smart_summary_over_ssh(["dm-0"], slot_view=bay)
         self.assertEqual(getattr(error, "kind", None), "unverified_dm")
 
-    def test_maps_cost_no_rules_and_only_installed_binaries_count(self):
+    def test_base_rules_survive_map_overflow_and_only_installed_binaries_count(self):
         def layout(root):
             for i in range(3):
                 device(root, f"dm-{i}", f"mpath-lun{i}")

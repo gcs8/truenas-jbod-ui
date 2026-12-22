@@ -10429,9 +10429,11 @@ class InventoryService(
             path = normalize_text(disk.get("devicePath"))
             reported = reported_lun(wwn), reported_lun(eui)
             identifier, _ = resolve_persistent_id(*reported, path, disk_id)
-            # A discarded placeholder must fall back consistently, even when
-            # devicePath disappears. Preserve path IDs for genuinely empty fields.
-            if not any(reported) and any(isinstance(v, str) and v.strip() for v in (wwn, eui)):
+            # Keep stable by-id names. Only replace a placeholder when the
+            # remaining path is a plain device path or is missing.
+            if (not path or identifier == path) and not any(reported) and any(
+                isinstance(v, str) and v.strip() for v in (wwn, eui)
+            ):
                 identifier = lunid or disk_id
             if identifier and is_placeholder_lun(identifier):
                 identifier = None
