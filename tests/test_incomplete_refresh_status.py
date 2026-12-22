@@ -236,6 +236,31 @@ class IncompleteRefreshStatusTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(reply.stale_notice)
             self.assertNotIn("synthetic detail", reply.model_dump_json())
 
+    async def test_good_build_clears_a_failed_build_but_not_a_failed_source_read(self) -> None:
+        def bundle():
+            return InventorySourceBundle(TrueNASRawData([], [], [], {}, []), {}, False, [], {}, ParsedSSHData(), ParsedSSHData())
+
+        for name, collect, build, recovers in (
+            ("build", AsyncMock(side_effect=lambda: bundle()), [RuntimeError("synthetic detail")], True),
+            ("source", AsyncMock(side_effect=[bundle(), OSError("synthetic detail")]), [], False),
+        ):
+            with self.subTest(failed=name), tempfile.TemporaryDirectory() as temp_dir:
+                service = build_service(temp_dir, "core")
+                trusted = trusted_snapshot(service)
+                seed_expired(service, trusted)
+                service._collect_inventory_source_bundle = collect
+                if not recovers:
+                    await service._get_inventory_source_bundle()  # A bundle from before the failed read.
+                service._build_snapshot = AsyncMock(side_effect=[*build, trusted.model_copy()])
+                await service._background_snapshot_refresh(SHELF)
+                self.assertEqual(build_health_payload(health_snapshot(service))["status"], "degraded")
+
+                reads = collect.await_count
+                good = await service.get_snapshot(force_refresh=True, selected_enclosure_id=SHELF, force_source_refresh=False)
+                self.assertEqual(collect.await_count, reads, "the same source read is used")
+                self.assertEqual(build_health_payload(health_snapshot(service))["status"], "ok" if recovers else "degraded")
+                self.assertEqual(inventory_reply(service, good).stale_notice is None, recovers)
+
     async def test_slow_refresh_warns_without_marking_the_host_stale(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             service = build_service(temp_dir, "core")

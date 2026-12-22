@@ -5430,8 +5430,7 @@ class InventoryService(
             try:
                 bundle = await self._collect_inventory_source_bundle()
             except Exception:
-                # The background source worker reports at its own boundary.
-                if generation == self._source_bundle_generation and not _in_background_refresh():
+                if generation == self._source_bundle_generation and not _background_refresh_abandoned():
                     self._record_interrupted_read("The inventory source read failed.")
                 raise
             if generation != self._source_bundle_generation or _background_refresh_abandoned():
@@ -5499,6 +5498,7 @@ class InventoryService(
         work: Awaitable[RetainedResultT],
         *,
         unregister: Callable[[asyncio.Task[Any]], None],
+        cache_key: str | None = None,
     ) -> asyncio.Task[RetainedResultT]:
         """Start one background refresh with an overall deadline (#1125).
 
@@ -5530,7 +5530,7 @@ class InventoryService(
                 ticket.abandoned = True
             task.cancel()
             self._background_refresh_abandoned_at = utcnow()
-            self._record_interrupted_read("The inventory refresh did not finish before its deadline.")
+            self._record_interrupted_read("The inventory refresh did not finish before its deadline.", cache_key)
             logger.warning(
                 "Background inventory %s refresh for system %s did not finish within %g seconds; "
                 "abandoned it so the next refresh can start. Its late result will not be used.",
@@ -5563,8 +5563,6 @@ class InventoryService(
                 logger.info("Discarded the late result of an abandoned inventory source refresh.")
             return None
         except Exception as exc:  # noqa: BLE001 - background refreshes should stay best-effort.
-            if not _background_refresh_abandoned():
-                self._record_interrupted_read("The inventory source read failed.")
             log_failure(logger, "Background inventory source refresh", exc, level=logging.ERROR)
             return None
 
@@ -5596,7 +5594,7 @@ class InventoryService(
         task = self._start_background_refresh(
             # The label reaches the abandonment warning: the key only through the strict formatter.
             f"snapshot {log_identifier(cache_key)}", work,
-            unregister=_unregister,
+            unregister=_unregister, cache_key=cache_key,
         )
         self._snapshot_refresh_tasks[cache_key] = task
 
@@ -5680,7 +5678,7 @@ class InventoryService(
             return SnapshotRefreshOutcome.FAILED
         except Exception as exc:  # noqa: BLE001 - background refreshes should stay best-effort.
             if not _background_refresh_abandoned():
-                self._record_interrupted_read("The inventory refresh failed.")
+                self._record_interrupted_read("The inventory refresh failed.", cache_key)
             log_failure(logger, "Background snapshot refresh", exc, level=logging.ERROR)
             self._observe_background_snapshot_refresh("failed", "unexpected")
             return SnapshotRefreshOutcome.FAILED

@@ -9,7 +9,7 @@
   let serverAtStart = Date.parse(notice.dataset.serverTime) - performance.now();
   let timer;
   let redraw;
-  let retriedRead;
+  let earlyRetry = "ready";
 
   function recheck() {
     if (!document.hidden) redraw?.();
@@ -22,12 +22,11 @@
     if (Number.isFinite(sample)) serverAtStart = sample;
   };
 
-  // An old read is retried sooner once. After that the normal interval applies,
-  // so a slow host is not asked more often.
+  // An old read is retried sooner once. Only a failed read that recovers allows
+  // another, so no clock can make the page ask a host more often.
   globalThis.inventoryRefreshDelay = (state, interval) => {
-    const readAt = state.snapshot.last_updated;
-    if (!state.inventoryStale || state.snapshot.stale_notice || interval <= 15000 || readAt === retriedRead) return interval;
-    retriedRead = readAt;
+    if (!state.inventoryStale || interval <= 15000 || earlyRetry !== "ready") return interval;
+    earlyRetry = "used";
     return 15000;
   };
 
@@ -62,6 +61,10 @@
   globalThis.renderInventoryAge = ({ snapshot, refreshIntervalSeconds }, apiName, renderStatus) => {
     window.clearTimeout(timer);
     redraw = renderStatus;
+    if (snapshot.stale_notice) earlyRetry = "failed";
+    else if (earlyRetry === "failed") earlyRetry = "ready";
+    // Without a server time, count from the read itself.
+    if (!Number.isFinite(serverAtStart)) serverAtStart = Date.parse(snapshot.last_updated) - performance.now();
     const age = serverAtStart + performance.now() - Date.parse(snapshot.last_updated);
     // Three intervals, between 5 and 15 minutes as on Storage Fabric, and
     // always room for two long custom intervals.

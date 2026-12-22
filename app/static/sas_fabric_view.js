@@ -1100,7 +1100,7 @@
       failure.retryAfterSeconds = /^\s*\d+\s*$/.test(retryAfter ?? "") ? Number(retryAfter) : null;
       throw failure;
     }
-    globalThis.noteServerTime?.(response.headers?.get?.("Date"));
+    globalThis.noteServerTime?.(response.headers?.get?.("X-Server-Time"));
     return payload;
   }
 

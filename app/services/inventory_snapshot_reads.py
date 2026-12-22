@@ -129,17 +129,23 @@ class InventorySnapshotReadMixin:
             self._host_read = read
         return read
 
-    def _record_interrupted_read(self, message: str) -> None:
+    def _record_interrupted_read(self, message: str, cache_key: str | None = None) -> None:
         cached = self.peek_cached_snapshot()
         if cached is None:
             return
-        # A subsequent rebuild from the existing bundle is not a recovery.
-        self._host_read = InventoryReadOutcome(
-            self._source_bundle_published_sequence + 1, utcnow(),
-            self._host_read.read_at if self._host_read else cached.last_updated,
+        host = self._host_read
+        # A source read holds this lock, so only a newer source read clears its
+        # failure. A failed build is cleared by a good one from the same read.
+        read = InventoryReadOutcome(
+            self._source_bundle_published_sequence + int(self._source_bundle_lock.locked()), utcnow(),
+            host.read_at if host else cached.last_updated,
             {name: SourceStatus(enabled=True, ok=False, message=message) if status.enabled else status
              for name, status in cached.sources.items()}, (), message,
         )
+        if cache_key in self._cache:
+            self._retained_reads[cache_key] = read  # Another shelf's good build does not clear this one.
+        if host is None or not host.failure or read.sequence >= host.sequence:
+            self._host_read = read
 
     def _read_failure(self, snapshot: InventorySnapshot) -> InventoryReadOutcome | None:
         key = snapshot.selected_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY

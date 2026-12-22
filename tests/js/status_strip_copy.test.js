@@ -240,14 +240,18 @@ test("a displayed read gets old without another request, keeps a Locate error, a
   assert.equal(ssh.className, "status-chip ok");
 });
 
-test("a wrong browser clock causes no notice and no extra request", () => {
+test("a wrong browser or proxy clock causes no notice and no extra request", async () => {
   for (const [skew, seconds] of [[-180000, 300], [360000, 30], [960000, 300]]) {
     const now = Date.parse("2026-01-02T03:04:05Z");
     const page = livePage(new Date(now).toISOString());
     page.clock.skew = now + skew;
     page.state.refreshIntervalSeconds = seconds;
     page.render();
-    page.noteServerTime(new Date(now).toUTCString());
+    const headers = new Map([["Date", new Date(now + 600000).toUTCString()], ["X-Server-Time", new Date(now).toISOString()]]);
+    const start = APP_SOURCE.indexOf("  async function fetchJson(");
+    await vm.runInNewContext(`(${APP_SOURCE.slice(start, APP_SOURCE.indexOf("\n  }\n", start) + 4).trim()})`, {
+      noteServerTime: page.noteServerTime, fetch: async () => ({ ok: true, headers, json: async () => ({}) }),
+    })("/api/inventory");
     page.render();
     assert.equal(page.elements["inventory-stale-notice"].textContent, "");
     assert.equal(page.nextRefresh(seconds * 1000), seconds * 1000);
