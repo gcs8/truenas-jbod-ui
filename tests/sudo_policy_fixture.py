@@ -100,6 +100,10 @@ def review_matrix(case):
         "L": (RULE + "ALL", "(ALL) ALL"),
         "M": (r"jbodmap ALL=(root) CWD=/a\ b NOPASSWD: ALL", "(root) CWD=/a b NOPASSWD: ALL"),
         "N": (r"jbodmap ALL=(root) CHROOT=/a\,b ALL", "(root) CHROOT=/a,b ALL"),
+        "O": (r"jbodmap ALL=(root) CWD=/a\ /b NOPASSWD: ALL", "(root) CWD=/a /b NOPASSWD: ALL"),
+        "P": (r"jbodmap ALL=(root) CWD=/a\ /b ALL", "(root) CWD=/a /b ALL"),
+        "Q": (r"jbodmap ALL=(root) CHROOT=/a\,/b ALL", "(root) CHROOT=/a,/b ALL"),
+        "R": (r"jbodmap ALL=(root) CWD=/a\ !b ALL", "(root) CWD=/a !b ALL"),
     }
     for label, (source, listing) in all_commands.items():
         with case.subTest(label=label):

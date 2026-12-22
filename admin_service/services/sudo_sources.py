@@ -21,6 +21,13 @@ function commands(spec,    i,n,parts,name,args,risky,negative) {
     gsub(/\(,\[/, "(\034[", spec)
     # Protect commas inside later runas lists before splitting compact lists.
     gsub(/,[ \t]*\([^)]*\)/, ", ()", spec)
+    # Sudo prints CWD/CHROOT paths unescaped. Refuse even a literal ALL
+    # argument here rather than guess where the path ends. Wrapped lines indent by eight.
+    if (active) {
+        if ($0 !~ /^        /) path_option=0
+        if (spec ~ /(^|[ \t,])(CWD|CHROOT)=/) path_option=1
+        if (path_option && spec ~ /(^|[^[:alnum:]_!])ALL([^[:alnum:]_]|$)/) spec="ALL"
+    }
     n=split(spec,parts,/,[ \t]*/)
     for (i=1;i<=n;i++) {
         name=parts[i]; sub(/^[ \t]*/, "", name)
@@ -35,8 +42,6 @@ function commands(spec,    i,n,parts,name,args,risky,negative) {
         args=name; sub(/^[^ \t]+[ \t]*/, "", args)
         risky=(!length(args) || (args ~ /^\^.*\$$/ ? (mode != "regex" || !(name in known)) : args ~ /[*?\[]/))
         sub(/[ \t].*/, "", name)
-        # A space or comma in a displayed CWD/CHROOT can split the option before ALL.
-        if (!negative && name !~ /^\// && args ~ /(^|[ \t])ALL([ \t]|$)/) name="ALL"
         if (!negative && (name == "ALL" || name ~ /^\^/ || (name ~ /^\// && name ~ /\/$|[*?\[]/))) admin=1
         if (name !~ /^\// && name != "ALL") name="other"
         sub(/^.*\//, "", name)
