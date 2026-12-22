@@ -1622,7 +1622,7 @@ function portBrief(port, model = null) {
     // A PHY that is not this path's own is named with why, never measured.
     const own = reading ? context.portPhyOwner(model, port) : null;
     const seen = phy && own && !own.ok ? `PHY ${phy.phy} · ${own.why || `owner ${context.NOT_READ}`}`
-      : phy ? `PHY ${phy.phy} · ${context.rateText(phy.rate)} · ${reading?.tier ? context.counterText(reading.worst) : !(reading ? reading.read : phy.measured) ? `errors ${context.NOT_READ}` : "no PHY errors"}`
+      : phy ? `PHY ${phy.phy} · ${context.rateText(phy.rate)} · ${reading?.tier ? `${context.counterText(reading.worst)}${context.disagreement(reading)}` : !(reading ? reading.read : phy.measured) ? `errors ${context.NOT_READ}` : "no PHY errors"}`
       : port.fromPath ? `expander ${port.attached} PHY ${port.pathPhy} (from the device path)` : port.attached ? `expander PHY ${context.NOT_READ}` : `transport ${context.NOT_READ}`;
     return [`${port.basis === context.MEMBER_HEALTH ? "member health " : ""}${port.state}`, port.sasAddress && !phy ? `port ${port.sasAddress}` : "", port.attached && !port.fromPath && !phy ? `attached to ${port.attached}` : "", seen, port.hctl ? `SCSI ${port.hctl}` : ""].filter(Boolean).join(" · ");
   }
@@ -1647,7 +1647,7 @@ function cardFor(model, ref) {
         // The device is named where it tells two paths of one source apart, or is short.
         label: `via ${port.controller || "?"}${port.device && (context.deviceShort(port.device).length <= 12 || bay.ports.filter((other) => other.controllerId === port.controllerId && other.controller === port.controller).length > 1) ? ` (${context.deviceShort(port.device)})` : ""}`,
         value: `${{ active: "active head · ", standby: "standby head · " }[(model.roleOf?.get(port.controllerId) || model.roleOf?.get(port.controller))?.role] || ""}${portBrief(port, model)}`,
-        warn: ["fault", "missing"].includes(context.pathTone(port.state, port.basis)) ? "critical" : port.phy && port.expanderId && !context.portPhyOwner(model, port).ok ? "" : context.phyTier(port.phy),
+        warn: ["fault", "missing"].includes(context.pathTone(port.state, port.basis)) ? "critical" : port.phy && port.expanderId && !context.portPhyOwner(model, port).ok ? "" : port.phy && port.expanderId ? context.phyReading(model, port.expanderId, port.phy.phy).tier : context.phyTier(port.phy),
       }));
       if (!rows.length) rows.push({ label: "Paths", value: bay.occupancy === "yes" ? "none reported for this disk" : bay.occupancy === "no" ? "none: no disk" : context.NOT_READ });
       card = { title: `${bay.label}${bay.deviceName ? ` · ${model.shared ? context.deviceShort(bay.deviceName) : bay.deviceName}` : ` · ${{ yes: "disk present", no: "empty", unknown: "occupancy not read" }[bay.occupancy]}`}${bay.protocol === "SATA" ? " · SATA: one port" : bay.protocol ? ` · ${bay.protocol}` : ""}`, rows };
@@ -1710,10 +1710,17 @@ function otherReading(model, reading, ownId) {
     return `; via ${via} this PHY reads ${context.counterText(worst.row)}`;
   }
 
-function phyLine(row) {
+// A counter not read is named, never taken as 0, and hides none that was read.
+function phyCounters(row) {
+    if (row.measured) return row.errors ? context.counterText(row) : "no errors";
+    if (!Object.values(row.counters || {}).some((value) => value !== null)) return `counters ${context.NOT_READ}`;
+    return `${row.errors ? "" : "no errors read, "}${context.counterText(row)}`;
+  }
+
+function phyLine(row, counted = row) {
     const disk = /^(SAS|SATA) Target$|^End device \(disk/.test(row.device);
     const range = disk ? " (drive maximum not read)" : row.min !== null && row.max !== null ? ` (PHY ${row.min}–${row.max})` : "";
-    return `${context.rateText(row.rate)}${range} · ${!row.measured ? `counters ${context.NOT_READ}` : row.errors ? context.counterText(row) : "no errors"}`;
+    return `${context.rateText(row.rate)}${range} · ${phyCounters(counted)}`;
   }
 
 function detailFor(model, ref) {
@@ -1775,7 +1782,7 @@ function detailFor(model, ref) {
           // Another HBA's observation of the same PHY is said as that, never
           // in its place.
           const row = owner.reading.observations.find((item2) => item2.owner === item.id)?.row || item.row;
-          rows.push(kvRow(`${end} PHY ${item.phy}`, row ? `${context.rateText(row.rate)}${row.max !== null ? ` (max ${row.max})` : ""} · ${!row.measured ? `counters ${context.NOT_READ}` : row.errors ? context.counterText(row) : "no errors"}${otherReading(model, owner.reading, item.id)}` : context.NOT_READ,
+          rows.push(kvRow(`${end} PHY ${item.phy}`, row ? `${context.rateText(row.rate)}${row.max !== null ? ` (max ${row.max})` : ""} · ${phyCounters(row)}${otherReading(model, owner.reading, item.id)}` : context.NOT_READ,
             below(item) ? "critical" : owner.reading.tier));
         }
         for (const lane of link.lanes.rows) {
@@ -1784,7 +1791,7 @@ function detailFor(model, ref) {
           const far = owner.known && owner.link?.id === link.id ? owner.reading.observations.find((item) => item.owner === link.target)?.row || null : null;
           const slow = membership.read && lane.rate !== null && cap !== null && lane.rate < cap;
           // A maximum is stated only for a lane whose membership is read.
-          rows.push(kvRow(`Lane PHY ${lane.source} ↔ ${lane.target}`, `${context.rateText(lane.rate)}${!membership.read ? `; membership ${context.NOT_READ}` : cap !== null ? ` (both ends ${cap})` : " (a maximum not read)"} · target PHY: ${far ? `${!far.measured ? `counters ${context.NOT_READ}` : far.errors ? context.counterText(far) : "no errors"}${otherReading(model, owner.reading, link.target)}` : owner.text || `not this cable's: membership ${context.NOT_READ}`}`,
+          rows.push(kvRow(`Lane PHY ${lane.source} ↔ ${lane.target}`, `${context.rateText(lane.rate)}${!membership.read ? `; membership ${context.NOT_READ}` : cap !== null ? ` (both ends ${cap})` : " (a maximum not read)"} · target PHY: ${far ? `${phyCounters(far)}${otherReading(model, owner.reading, link.target)}` : owner.text || `not this cable's: membership ${context.NOT_READ}`}`,
             slow ? "critical" : far ? owner.reading.tier : ""));
         }
       } else {
@@ -1809,9 +1816,15 @@ function detailFor(model, ref) {
         }
       } else if (entry.kind === "expander" && model.sas.expanders.has(entry.id)) {
         title = "Expander SAS detail";
-        for (const row of model.sas.expanders.get(entry.id).phys) {
-          const linked = row.rate !== null || row.handle;
-          rows.push(kvRow(`PHY ${row.phy}`, linked ? `${phyPeer(model, entry.id, row)} · ${phyLine(row)}` : `${row.device || "no device"}${row.errors ? ` · ${context.counterText(row)}` : ""}`, context.phyTier(row)));
+        // Counters as the summary reads them, the worst observation of the
+        // chip; the device and rate stay this expander's own.
+        for (const phy of context.chipPhyNumbers(model, entry.id)) {
+          const reading = context.phyReading(model, entry.id, phy);
+          const row = (reading.observations.find((item) => item.owner === entry.id) || reading.observations[0])?.row;
+          const value = !row ? context.NOT_READ : row.rate !== null || row.handle ? `${phyPeer(model, entry.id, row)} · ${phyLine(row, reading.worst)}`
+            : `${row.device || "no device"}${reading.worst.errors ? ` · ${context.counterText(reading.worst)}` : ""}`;
+          const missing = reading.missing.map((id) => model.nodeById.get(model.nodeById.get(id)?.controllerId)?.label || id);
+          rows.push(kvRow(`PHY ${phy}`, `${value}${context.disagreement(reading)}${row && missing.length ? `; ${context.NOT_READ} via ${missing.join(", ")}` : ""}`, reading.tier));
         }
       } else if (entry.kind === "controller" && model.sas.controllers.has(entry.id)) {
         title = "HBA SAS detail";

@@ -56,6 +56,7 @@ def new_mpr_event_summary() -> dict[str, Any]:
     return {
         "event_count": 0,
         "error_count": 0,
+        "warning_count": 0,
         "retry_count": 0,
         "sense_count": 0,
         "ioc_terminated_count": 0,
@@ -233,6 +234,8 @@ def record_mpr_event_summary(summary: dict[str, Any], event: dict[str, Any], rec
     summary["event_count"] += 1
     if record.get("severity") == "error":
         summary["error_count"] += 1
+    elif record.get("severity") == "warning":
+        summary["warning_count"] += 1
     event_type = str(event.get("event_type") or "message")
     if event_type == "retry":
         summary["retry_count"] += 1
@@ -300,6 +303,7 @@ def finalize_mpr_event_summary(summary: dict[str, Any]) -> dict[str, Any]:
     return {
         "event_count": summary["event_count"],
         "error_count": summary["error_count"],
+        "warning_count": summary["warning_count"],
         "retry_count": summary["retry_count"],
         "sense_count": summary["sense_count"],
         "ioc_terminated_count": summary["ioc_terminated_count"],
@@ -517,4 +521,6 @@ def _mpr_operator_summary(summary: dict[str, Any], primary_fault: dict[str, Any]
             scope += f" +{len(targets) - 4}"
     if primary_fault:
         return f"{primary_fault['label']}{scope}: {summary['error_count']} errors, {summary['retry_count']} retries"
-    return f"Kernel reported {summary['event_count']} MPR/CAM events{scope}"
+    errors = summary["error_count"]
+    faults = f": {errors} error{'' if errors == 1 else 's'}" if errors else ""
+    return f"Kernel reported {summary['event_count']} MPR/CAM events{scope}{faults}"

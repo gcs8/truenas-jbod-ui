@@ -484,6 +484,7 @@
   }
 
   function buildFabricViewCopy(fabric, platformLabel) {
+    const modeLabels = { lanes: "Storage Lanes", impact: "Impact Map", trace: "Physical Trace", disk: "Disk Path" };
     const kind = fabricKind(fabric);
     const linuxSes = kind === "linux_ses";
     const linuxSas = linuxSes && fabric?.raw?.sas_transport_available === true;
@@ -496,12 +497,7 @@
         refresh: "Refresh Storage Fabric",
         statusBase: "STORAGE",
         unavailableMap: "No Linux SES-backed Storage Fabric map is available for this selection yet.",
-        modeLabels: {
-          lanes: "Storage Lanes",
-          impact: "Impact Map",
-          trace: "Physical Trace",
-          disk: "Disk Path",
-        },
+        modeLabels,
         modes: {
           lanes: {
             title: "Storage Lanes",
@@ -635,12 +631,7 @@
         refresh: "Refresh Storage Fabric",
         statusBase: "STORAGE",
         unavailableMap: details.unavailableMap,
-        modeLabels: {
-          lanes: "Storage Lanes",
-          impact: "Impact Map",
-          trace: "Physical Trace",
-          disk: "Disk Path",
-        },
+        modeLabels,
         modes: details.modes || modeCopy,
         diskLabels: details.diskLabels || null,
         summary: {
@@ -668,12 +659,7 @@
         refresh: "Refresh Storage Fabric",
         statusBase: "STORAGE",
         unavailableMap: `No Storage Fabric map is available for ${platformLabel}.`,
-        modeLabels: {
-          lanes: "Storage Lanes",
-          impact: "Impact Map",
-          trace: "Physical Trace",
-          disk: "Disk Path",
-        },
+        modeLabels,
         modes: modeCopy,
         summary: {
           controllers: ["Sources", "none found"],
@@ -698,12 +684,7 @@
       refresh: "Refresh Storage Fabric",
       statusBase: "STORAGE",
       unavailableMap: "No Storage Fabric map is available for this platform yet.",
-      modeLabels: {
-        lanes: "Storage Lanes",
-        impact: "Impact Map",
-        trace: "Physical Trace",
-        disk: "Disk Path",
-      },
+      modeLabels,
       modes: coreModeCopy,
       diskLabels: {
         host: "Host",
@@ -1172,6 +1153,8 @@
     if (!diagnostics || typeof diagnostics !== "object") {
       return 0;
     }
+    // Only normal messages: nothing to look at. Older payloads carry no warning count.
+    if (diagnostics.warning_count === 0 && !Number(diagnostics.error_count || 0)) return 0;
     const severityWeight = {
       critical: 600,
       error: 420,
@@ -1216,6 +1199,15 @@
       }
     });
     return devices;
+  }
+
+  function diagnosticDiskNames(diagnostics, fabric) {
+    const names = list(diagnostics?.devices).map((device) => {
+      const bay = list(fabric?.traces).find((trace) => trace.kind === "bay" && traceTouchesDevice(trace, new Set([device])));
+      return bay ? `${diskLocation(sortedSlots(bay.slots)[0], bay).label} (${device})` : device;
+    });
+    const more = names.length > 12 ? `, +${names.length - 12}` : "";
+    return `${names.slice(0, 12).join(", ") || "none named"}${more}`;
   }
 
   function traceTouchesDevice(trace, devices) {
@@ -1327,18 +1319,7 @@
     } else if (pushTrail) {
       pushCurrentSelectionToTrail();
     }
-    if (ref.kind === "trace") {
-      state.selectedTraceId = ref.id;
-      state.selectedNodeId = null;
-      rememberDiskTrace(ref.id);
-      return true;
-    }
-    if (ref.kind === "node") {
-      state.selectedNodeId = ref.id;
-      state.selectedTraceId = null;
-      return true;
-    }
-    return false;
+    return setSelectionDirect(ref);
   }
 
   function defaultTraceId(fabric = state.fabric) {
@@ -2799,7 +2780,8 @@
     return true;
   }
 
-  function renderDiagnosticEvidencePanel(diagnostics, scopeLabel = "", panelInstanceIdentity = "") {
+  // shared: the events are the whole controller's, not this disk's.
+  function renderDiagnosticEvidencePanel(diagnostics, scopeLabel = "", panelInstanceIdentity = "", shared = null) {
     if (!diagnostics || typeof diagnostics !== "object" || !Number(diagnostics.event_count || 0)) {
       return "";
     }
@@ -2813,21 +2795,21 @@
     state.diagnosticPayloads[tableKey] = diagnostics;
     const layers = diagnosticLikelyLayers(diagnostics);
     const summary = diagnostics.operator_summary || diagnosticSummary(diagnostics);
-    const panelImpact = diagnosticPanelImpact(eventRows);
+    const panelImpact = shared ? "info" : diagnosticPanelImpact(eventRows);
     const rawRows = [
-      ["Targets", formatSlots(diagnostics.targets, 999)],
+      ["Targets", list(diagnostics.targets).join(", ")],
       ["Devices", list(diagnostics.devices).join(", ")],
       ["Sense", diagnosticSenseSummary(diagnostics)],
       ["Loginfo", diagnosticLoginfoSummary(diagnostics)],
       ["Operations", formatCountMap(diagnostics.operation_counts)],
     ].filter(([, value]) => value);
     const rawKey = `${tableKey}:raw`;
-    return `
+    return `${shared ? `<div class="warning-item muted compact">${escapeHtml(shared.note)}</div>` : ""}
       <details class="fabric-diagnostic-evidence impact-${escapeHtml(panelImpact)}"${state.openEvidencePanels.has(tableKey) ? " open" : ""} data-fabric-evidence-key="${escapeHtml(tableKey)}">
         <summary class="fabric-diagnostic-evidence-head">
-          <span class="fabric-stage-title">Fault Evidence</span>
+          <span class="fabric-stage-title">${shared ? `Controller events: ${escapeHtml(shared.controller)}` : "Fault Evidence"}</span>
           <strong>${escapeHtml(summary || `${diagnostics.event_count} kernel events`)}</strong>
-          ${scopeLabel ? `<small>Path leg: ${escapeHtml(scopeLabel)}</small>` : ""}
+          ${shared ? `<small>Affected disks: ${escapeHtml(shared.disks)}</small>` : scopeLabel ? `<small>Path leg: ${escapeHtml(scopeLabel)}</small>` : ""}
           ${layers ? `<small>Likely layer: ${escapeHtml(layers)}</small>` : ""}
         </summary>
         <div class="fabric-diagnostic-evidence-body">
@@ -2868,15 +2850,19 @@
   function expanderPhyErrorText(phy) {
     const counterState = phy?.counter_state;
     if (!counterState) return null;
-    if (counterState !== "measured") {
+    // A row read in part names the counters it did not read; the others count.
+    const partlyRead = Array.isArray(phy.not_read) ? phy.not_read : null;
+    const counters = [
+      ["invalid dword", "invalid_dword_count"],
+      ["disparity", "running_disparity_error_count"],
+      ["loss of sync", "loss_of_dword_synchronization_count"],
+      ["reset problem", "phy_reset_problem_count"],
+    ].map(([label, key]) => [label, Number.isSafeInteger(phy[key]) && phy[key] >= 0
+      && (counterState === "measured" || (partlyRead && !partlyRead.includes(key))) ? phy[key] : null]);
+    if (counters.every(([, value]) => value === null)) {
       return counterState === "permission_denied" ? "Not available (permission not granted)" : "Unknown";
     }
-    return [
-      ["invalid dword", phy.invalid_dword_count],
-      ["disparity", phy.running_disparity_error_count],
-      ["loss of sync", phy.loss_of_dword_synchronization_count],
-      ["reset problem", phy.phy_reset_problem_count],
-    ].map(([label, value]) => `${label} ${value === 4294967295 ? "saturated" : value ?? "unknown"}`).join(", ");
+    return counters.map(([label, value]) => `${label} ${value === 4294967295 ? "saturated" : value ?? "not read"}`).join(", ");
   }
 
   function expanderPhyForDevice(expanderNode, mprDevice) {
@@ -3127,25 +3113,35 @@
     `;
   }
 
-  function diskPathBranchEvidence(seed, trace, fabric) {
-    const mprDevice = branchMprDevice(seed, trace);
-    const controller = branchControllerContext(seed, mprDevice, trace, fabric);
-    const controllerName = controller.name;
-    const stateName = seed.state || seed.pathState?.state || seed.pathNode?.status || mprDevice?.state || "unknown";
-    const controllerId = controller.id;
-    const controllerNode = controller.node;
-    const controllerDiagnostics = controllerNode?.metrics?.kernel_diagnostics || controllerNode?.raw?.kernel_diagnostics;
-    const linkDiagnostics = mprDevice?.diagnostics;
-    const diagnostics = Number(linkDiagnostics?.event_count || 0) ? linkDiagnostics : controllerDiagnostics;
-    const scopeLabel = [
-      controllerName || "not read",
-      stateName,
-      mprDevice?.member_device_name || seed.device_name,
-    ].filter(Boolean).join(" ");
-    return renderDiagnosticEvidencePanel(diagnostics, scopeLabel, seed.expanderNode?.id || "");
+  // The disk's own kernel events, or that it has none. With events on its
+  // controller the log was read; without its port row the disk's were not.
+  function linkEventText(mprDevice, controllerDiagnostics) {
+    return diagnosticSummary(mprDevice?.diagnostics)
+      || (!Number(controllerDiagnostics?.event_count || 0) ? null : mprDevice?.diagnostics ? "none logged" : "not read");
   }
 
-  function renderDiskPathBranch(seed, trace, fabric, slotNumber, options = {}) {
+  function diskPathBranchEvidence(seed, trace, fabric) {
+    const mprDevice = branchMprDevice(seed, trace);
+    const { name, node } = branchControllerContext(seed, mprDevice, trace, fabric);
+    const controllerDiagnostics = node?.metrics?.kernel_diagnostics || node?.raw?.kernel_diagnostics;
+    const scopeLabel = [
+      name || "not read",
+      seed.state || seed.pathState?.state || seed.pathNode?.status || mprDevice?.state || "unknown",
+      mprDevice?.member_device_name || seed.device_name,
+    ].filter(Boolean).join(" ");
+    const panelIdentity = seed.expanderNode?.id || "";
+    if (Number(mprDevice?.diagnostics?.event_count || 0)) {
+      return renderDiagnosticEvidencePanel(mprDevice.diagnostics, scopeLabel, panelIdentity);
+    }
+    if (!diagnosticScore(controllerDiagnostics)) return "";
+    return renderDiagnosticEvidencePanel(controllerDiagnostics, scopeLabel, panelIdentity, {
+      note: `Kernel events for this disk on ${scopeLabel}: ${linkEventText(mprDevice, controllerDiagnostics)}.`,
+      controller: displayLabel(node) || name,
+      disks: diagnosticDiskNames(controllerDiagnostics, fabric),
+    });
+  }
+
+  function renderDiskPathBranch(seed, trace, fabric, slotNumber) {
     const copy = fabricViewCopy(fabric);
     const linuxSes = copy.kind === "linux_ses";
     const storageFabric = copy.storageFabric && !linuxSes && copy.kind !== "core_sas";
@@ -3216,7 +3212,6 @@
     const iocFacts = controllerNode?.raw?.iocfacts || {};
     const controllerDiagnostics = controllerNode?.metrics?.kernel_diagnostics || controllerNode?.raw?.kernel_diagnostics;
     const linkDiagnostics = mprDevice?.diagnostics;
-    const branchDiagnostics = Number(linkDiagnostics?.event_count || 0) ? linkDiagnostics : controllerDiagnostics;
     const poolTitle = displayLabel(poolNode) || slot?.pool_name || trace.metrics?.pool_name;
     const vdevTitle = displayLabel(vdevNode) || slot?.vdev_name || trace.metrics?.vdev_name;
     const sourceTitle = displayLabel(controllerNode) || controllerName || "not read";
@@ -3269,7 +3264,7 @@
           ["Chip", controllerNode?.raw?.chip],
           ["Path counts", formatCountMap(controllerNode?.metrics?.path_counts || controllerNode?.raw?.path_counts)],
           ["Kernel devices", list(controllerDiagnostics?.devices).join(", ")],
-          ["Kernel targets", formatSlots(controllerDiagnostics?.targets, 999)],
+          ["Kernel targets", list(controllerDiagnostics?.targets).join(", ")],
           ["Kernel sense", diagnosticSenseSummary(controllerDiagnostics)],
           ["Kernel loginfo", diagnosticLoginfoSummary(controllerDiagnostics)],
           ["IOC log", iocFacts.iocloginfo],
@@ -3293,7 +3288,7 @@
           [linuxSes ? "Transport" : "Handle", linuxSes ? [seed.pathState?.transport_protocol, seed.pathState?.target_port_protocol].filter(Boolean).join(" / ") : storageFabric ? null : mprDevice?.handle],
           ["Parent", linuxSes || storageFabric ? null : mprDevice?.parent],
           ["HBA slot", linuxSes || storageFabric ? null : mprDevice?.mpr_slot],
-          ["Events", linuxSes || storageFabric ? null : diagnosticSummary(linkDiagnostics)],
+          ["Events", linuxSes || storageFabric ? null : linkEventText(mprDevice, controllerDiagnostics)],
         ],
         hoverFacts: [
           ["Path state", stateName],
@@ -3309,7 +3304,7 @@
           ["MPR device", mprDevice?.mpr_device || expanderPhy?.device],
           ["SAS address", mprDevice?.sas_address],
           ["Enclosure handle", mprDevice?.enclosure_handle],
-          ["Kernel targets", formatSlots(linkDiagnostics?.targets, 999)],
+          ["Kernel targets", list(linkDiagnostics?.targets).join(", ")],
           ["Kernel sense", diagnosticSenseSummary(linkDiagnostics)],
           ["Kernel loginfo", diagnosticLoginfoSummary(linkDiagnostics)],
           ["Recent kernel events", diagnosticRecentSummary(linkDiagnostics)],
@@ -3405,7 +3400,7 @@
           ["SAS / LUN", mprDevice?.sas_address || diskSasAddress || diskLun],
           ["SMART", smartSummaryLine(smartSummary)],
           ["Member", mprDevice?.member_device_name || seed.device_name],
-          ["Events", diagnosticSummary(linkDiagnostics)],
+          ["Events", linkEventText(mprDevice, controllerDiagnostics)],
         ],
         hoverFacts: [
           ["Serial", diskSerial],
@@ -3438,7 +3433,6 @@
         <div class="disk-path-flow">
           ${cards.filter(Boolean).map((card, index) => `${index ? '<span class="disk-path-arrow">-&gt;</span>' : ""}${card}`).join("")}
         </div>
-        ${options.includeEvidence === false ? "" : renderDiagnosticEvidencePanel(branchDiagnostics)}
       </section>
     `;
   }
@@ -3480,7 +3474,7 @@
           </div>
         </div>
         <div class="disk-path-board">
-          ${branches.map((seed) => renderDiskPathBranch(seed, trace, fabric, slotNumber, { includeEvidence: false })).join("")}
+          ${branches.map((seed) => renderDiskPathBranch(seed, trace, fabric, slotNumber)).join("")}
         </div>
         ${evidencePanels.length ? `
           <div class="disk-path-evidence-stack">
@@ -4296,8 +4290,9 @@
     const defaultPathId = defaultTraceId(fabric);
     const defaultPath = traceById(defaultPathId, fabric);
     const defaultPathRecord = list(fabric.paths).find((path) => path.id === defaultPathId);
-    const diskTraceId = defaultDiskTraceId(fabric);
-    const diskTrace = traceById(diskTraceId, fabric);
+    // An open bay is the one the shortcut names; else the default bay.
+    const bayOpen = state.mode === "disk" || [selectedTrace()?.kind, selectedNode()?.kind].includes("bay");
+    const diskTrace = bayOpen ? selectedDiskTrace(fabric) : traceById(defaultDiskTraceId(fabric), fabric);
     const diskSlot = sortedSlots(diskTrace?.slots)[0];
     const diskSlotRecord = Number.isInteger(diskSlot) ? slotByNumber(diskSlot) : null;
     const items = [
@@ -4307,7 +4302,7 @@
         meta: diagnosticSummary(diagnostics) || "Most kernel errors",
         ref: { kind: "node", id: diagnosticNode.id },
         mode: "trace",
-        tone: "error",
+        tone: diagnostics?.error_count === 0 ? "warning" : "error",
       }) : "",
       defaultPath ? focusButton({
         label: "Path focus",

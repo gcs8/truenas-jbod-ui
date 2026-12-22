@@ -1034,8 +1034,8 @@
   "to": "const sources = group.map((item) => [item.mpr_lists || listed[text(item.name)]].filter(isRecord));"
  },
  "HV2": {
-  "from": "\"critical\" : port.phy && port.expanderId && !context.portPhyOwner(model, port).ok ? \"\" : context.phyTier(port.phy),",
-  "to": "\"critical\" : context.phyTier(port.phy),"
+  "from": "\"critical\" : port.phy && port.expanderId && !context.portPhyOwner(model, port).ok ? \"\" : port.phy && port.expanderId",
+  "to": "\"critical\" : port.phy && port.expanderId"
  },
  "PATH1": {
   "from": "${port.expanderId && !context.portPhyOwner(model, port).ok ? ` (not read as this path's: ${context.portPhyOwner(model, port).why})` : \"\"}",
