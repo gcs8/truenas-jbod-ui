@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any
 
 from app.config import (
     StorageViewBindingConfig,
@@ -9,6 +10,7 @@ from app.config import (
     StorageViewRenderConfig,
     SystemConfig,
 )
+from app.models.domain import EnclosureOption
 from app.services.profile_registry import (
     ESXI_AOC_SLG4_2H8M2_PROFILE_ID,
     SUPERMICRO_FATTWIN_FRONT_6_PROFILE_ID,
@@ -197,6 +199,43 @@ def ordered_storage_view_slot_indices(
     return sorted(set(visible_slots))
 
 
+def printed_bay_number(slot: int, layout_first_number: Any, site_first_number: int) -> str:
+    """The number a person reads on a bay (#2061). Every printed bay number comes from here.
+
+    A layout can say what its first bay is printed as (the Dell MD1280 prints 1
+    while SES counts from 0). Otherwise the site-wide setting applies. The slot
+    itself never changes.
+    """
+    first = layout_first_number if isinstance(layout_first_number, int) else site_first_number
+    return f"{slot + first:02d}"
+
+
+def printed_bay_of_shelf(
+    profile_registry: "ProfileRegistry",
+    system: SystemConfig,
+    slot: int,
+    enclosure_id: str | None,
+    options: Mapping[str, EnclosureOption],
+    *,
+    guess: bool = False,
+) -> str | None:
+    """The printed number of a bay of a shelf that isn't the one being drawn.
+
+    Without ``guess``, None when neither a reported shelf nor the config says
+    which layout the shelf has. With it, such a shelf gets the system's default.
+    """
+    key = enclosure_id or ""
+    option = options.get(key)
+    if option is None and (guess or key in (system.enclosure_profiles or {})):
+        option = EnclosureOption(id=key, label=key)
+    if option is None or option.kind != "physical":
+        return None
+    profile = profile_registry.resolve_for_enclosure(system, option)
+    return printed_bay_number(
+        slot, profile.slot_number_base if profile else None, profile_registry.settings.layout.slot_number_base
+    )
+
+
 def storage_view_slot_label(
     storage_view: StorageViewConfig,
     slot_value: int,
@@ -211,14 +250,7 @@ def storage_view_slot_label(
     if template and slot_value in template.default_slot_labels:
         return template.default_slot_labels[slot_value]
     if storage_view.kind == "ses_enclosure" and selected_profile:
-        # Live SES slots label as `slot + slot_number_base` (the Dell MD1280
-        # silk-screens bays 1-based while SES stays 0-based). The storage-view
-        # fallback used to ignore the base and print 0-based labels next to
-        # the live 1-based ones (issue #186).
-        label_base = selected_profile.slot_number_base
-        if not isinstance(label_base, int):
-            label_base = default_slot_number_base
-        return f"{slot_value + label_base:02d}"
+        return printed_bay_number(slot_value, selected_profile.slot_number_base, default_slot_number_base)
     return f"Slot {slot_value + 1}"
 
 

@@ -15,7 +15,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Collection, Literal
+from typing import Any, Callable, Collection, Literal
 
 from fastapi import HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -882,9 +882,16 @@ def build_index_context(
     }
 
 
-def check_slot_bounds(slot: int, layout_slots: Collection[int]) -> None:
-    if slot < 0 or slot not in layout_slots:
-        raise HTTPException(status_code=404, detail=f"Slot {slot} is not part of this enclosure.")
+def check_slot_bounds(
+    slot: int, layout_slots: Collection[int], printed_bay: Callable[[], str | None] | None = None,
+) -> None:
+    if slot >= 0 and slot in layout_slots:
+        return
+    # A press on a bay the layout no longer has names the number that bay printed (#2061).
+    printed = printed_bay() if printed_bay is not None and slot >= 0 else None
+    raise HTTPException(
+        status_code=404, detail=f"Slot {slot if printed is None else int(printed)} is not part of this enclosure.",
+    )
 
 
 def snapshot_layout_slots(snapshot: Any) -> frozenset[int]:
@@ -993,7 +1000,8 @@ async def ensure_slot_bounds(
 ) -> None:
     if slot < 0:
         raise HTTPException(status_code=404, detail=f"Slot {slot} is not part of this enclosure.")
-    check_slot_bounds(slot, await resolve_layout_slots(service, selected_enclosure_id))
+    layout_slots = await resolve_layout_slots(service, selected_enclosure_id)
+    check_slot_bounds(slot, layout_slots, lambda: service.printed_bay(slot, selected_enclosure_id, guess=True))
 
 
 async def resolve_read_layout_slots(
@@ -1020,7 +1028,7 @@ async def ensure_read_slot_bounds(
         raise HTTPException(status_code=404, detail=f"Slot {slot} is not part of this enclosure.")
     layout_slots, layout_bounds = await resolve_read_layout_slots(service, selected_enclosure_id)
     if layout_slots is not None:
-        check_slot_bounds(slot, layout_slots)
+        check_slot_bounds(slot, layout_slots, lambda: service.printed_bay(slot, selected_enclosure_id, guess=True))
     return layout_bounds
 
 

@@ -50,6 +50,7 @@ def _service(
     service.system.id = "system-a"
     service.system.truenas.platform = "scale"
     service.slot_detail_store = None
+    service.printed_bay = lambda slot, enclosure_id, *, guess: f"{slot + 1:02d}"
     if layout_slot_count is None:
         service.get_snapshot = AsyncMock(side_effect=RuntimeError("collector down"))
     else:
@@ -140,7 +141,7 @@ class SlotBoundsFollowSelectedEnclosureTests(unittest.TestCase):
         with self.assertRaises(HTTPException) as raised:
             asyncio.run(app_route_support.ensure_slot_bounds(40, service, "small-shelf"))
         self.assertEqual(raised.exception.status_code, 404)
-        self.assertIn("Slot 40", raised.exception.detail)
+        self.assertIn("Slot 41", raised.exception.detail)
 
     def test_negative_slot_never_touches_the_service(self) -> None:
         service = _service(layout_slot_count=84)
@@ -359,7 +360,7 @@ class SlotBoundsFollowRenderedSlotsTests(unittest.TestCase):
             with self.subTest(slot=slot), self.assertRaises(HTTPException) as raised:
                 asyncio.run(app_route_support.ensure_slot_bounds(slot, service, BOTTOM_DRAWER_ID))
             self.assertEqual(raised.exception.status_code, 404)
-            self.assertIn(f"Slot {slot}", raised.exception.detail)
+            self.assertIn(f"Slot {slot + 1} ", raised.exception.detail)
 
     def test_layout_rows_bound_the_view_when_no_slot_views_are_rendered_yet(self) -> None:
         service = _drawer_service(layout_rows_in_snapshot=True)

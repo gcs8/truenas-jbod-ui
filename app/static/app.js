@@ -468,7 +468,11 @@
     if (/^\d+$/.test(label)) {
       return label;
     }
-    const base = Number(state.snapshot?.selected_profile?.slot_number_base);
+    // A bay without a row counts like the bays that have one.
+    const numbered = (state.snapshot?.slots || []).find((slot) => /^\d+$/.test(String(slot.slot_label ?? "")));
+    const base = numbered
+      ? Number(numbered.slot_label) - numbered.slot
+      : Number(state.snapshot?.selected_profile?.slot_number_base);
     return String(number + (Number.isInteger(base) ? base : 0)).padStart(2, "0");
   }
 
@@ -11831,7 +11835,8 @@
       if (!Array.isArray(entries) || entries.length === 0) return "none";
       return entries
         .map((entry) => {
-          const identity = `${entry.enclosure_id || "default enclosure"} slot ${entry.slot}`;
+          // The file counts bays from 0. The question names the number on the bay (#2061).
+          const identity = `${entry.enclosure_id || "default enclosure"} slot ${Number(formatSlotLabel(entry.slot))}`;
           const renderedDetail = detail(entry);
           return renderedDetail ? `${identity} [${renderedDetail}]` : identity;
         })
