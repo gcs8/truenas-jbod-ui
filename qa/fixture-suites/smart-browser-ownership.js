@@ -55,7 +55,7 @@ async function open(page, { fabric = false, strategy = "single" } = {}) {
     const url = new URL(route.request().url());
     if (url.origin !== "https://synthetic.invalid") throw new Error(`Unexpected external request ${url.origin}`);
     if (url.pathname === "/") return route.fulfill({ contentType: "text/html", body: fabric ? fixture.fabricHtml : fixture.html });
-    if (url.pathname === "/static/app.js") return route.fulfill({ contentType: "text/javascript", body: exposed("app/static/app.js", "state, ensureSmartSummary, ensureStorageViewSmartSummary, ensureSmartSummaryOnInteraction, runSmartPrefetch, scheduleSmartPrefetch, refreshSnapshot, applySnapshot, applyStorageViewRuntime, getSmartCacheKey, getStorageViewSmartCacheKey, getSmartSummaryEntry, getStorageViewSmartSummaryEntry, renderAll") });
+    if (url.pathname === "/static/app.js") return route.fulfill({ contentType: "text/javascript", body: exposed("app/static/app.js", "state, ensureSmartSummary, ensureStorageViewSmartSummary, ensureSmartSummaryOnInteraction, runSmartPrefetch, scheduleSmartPrefetch, refreshSnapshot, applySnapshot, applyStorageViewRuntime, getSmartCacheKey, getStorageViewSmartCacheKey, getSmartSummaryEntry, getStorageViewSmartSummaryEntry, getSelectedHistoryTarget, renderAll") });
     if (url.pathname === "/static/sas_fabric_view.js") return route.fulfill({ contentType: "text/javascript", body: exposed("app/static/sas_fabric_view.js", "state, render, applySnapshot, refreshFabric, ensureSelectedSmartSummary, smartSummaryForSlot") });
     if (url.pathname.startsWith("/static/")) {
       const file = path.join(root, "app", url.pathname);
@@ -116,6 +116,116 @@ async function selectSavedTile(page) {
   expect(await page.evaluate(() => smartTest.state.selectedStorageViewRuntimeId)).toBe("saved-chassis");
   expect(await page.evaluate(() => smartTest.state.selectedSlot)).toBe(0);
 }
+
+// Exercise the real mapping handlers, renderers and read owners together. Only
+// HTTP is simulated. The two disks deliberately reuse a physical bay.
+async function openBay(page, manual = false) {
+  const http = await open(page);
+  await page.waitForFunction(() => !smartTest.state.storageViewsRuntimeLoading);
+  const view = http.runtime.views[0];
+  Object.assign(view, { kind: "ses_enclosure", backing_enclosure_id: "enc-a" });
+  Object.assign(view.slots[0], manual ? { manual_mapping_only: true } : {
+    snapshot_slot: 0, snapshot_enclosure_id: "enc-a",
+  });
+  Object.assign(http.snapshot.slots[0], { mapping_revision: "one", mapping_clear_revision: "one" });
+  await page.evaluate(({ snapshot, runtime }) => {
+    smartTest.state.writePolicy = { enabled: true, mode: "network" };
+    smartTest.applySnapshot(snapshot);
+    smartTest.applyStorageViewRuntime(runtime);
+    smartTest.renderAll();
+  }, { snapshot: http.snapshot, runtime: http.runtime });
+  await selectSavedTile(page);
+  await expect.poll(() => http.pending.length).toBe(1);
+  await page.locator("#sas-fabric-toggle-button").click();
+  await page.waitForFunction(() => smartTest.state.sasFabric.data && !smartTest.state.sasFabric.loading);
+  for (const slot of [http.snapshot.slots[0], view.slots[0]]) {
+    Object.assign(slot, { serial: "SANITIZED-OWNER-B", device_name: "sdy" });
+  }
+  http.maps = 0;
+  await page.route("**/api/sas-fabric?**", route => {
+    http.maps++;
+    return route.fulfill({ json: fixture.fabric });
+  });
+  return http;
+}
+
+const saveButton = '#mapping-form button[type="submit"]';
+const bayHistory = page => page.evaluate(() => smartTest.getSelectedHistoryTarget()?.slot.serial ?? null);
+async function restoreBays(page, http) {
+  await page.route("**/api/mappings/import/**", route => route.fulfill({ json: { revision: "one", import_digest: "test" } }));
+  await page.route("**/api/mappings/import?**", route => route.fulfill({ json: { snapshot: http.snapshot, imported: 1 } }));
+  page.once("dialog", dialog => dialog.accept());
+  await page.locator("#mapping-import-file").setInputFiles({ name: "test.json", mimeType: "application/json", buffer: Buffer.from("{}") });
+}
+
+test("bay save retires older inventory and keeps one SMART owner and keyboard focus", async ({ page }) => {
+  const http = await openBay(page);
+  let previous, reload;
+  await page.route("**/api/inventory?**", route => { previous = route; });
+  await page.route("**/api/storage-views?**", route => { reload = route; });
+  await page.route("**/api/slots/0/mapping?**", route => route.fulfill({ json: { snapshot: http.snapshot } }));
+  await page.evaluate(() => { window.previousRefresh = smartTest.refreshSnapshot(false); });
+  await expect.poll(() => Boolean(previous)).toBe(true);
+  const save = page.locator(saveButton);
+  await save.focus();
+  await page.keyboard.press("Enter");
+  await expect.poll(() => Boolean(reload)).toBe(true);
+  await expect(page.locator("#detail-kv-grid")).toContainText("SANITIZED-OWNER-B");
+  await expect.poll(() => http.pending.length).toBe(2);
+  await reload.fulfill({ json: http.runtime });
+  await previous.fulfill({ json: fixture.snapshot });
+  await page.evaluate(() => window.previousRefresh);
+  await expect(save).toBeFocused();
+  await settle(http.pending[0], 71);
+  await settle(http.pending[1], 38);
+  await expect.poll(() => cachedTemperatures(page)).toEqual([38]);
+  await page.locator('.slot-tile[data-slot="0"]').focus();
+  await expect(page.locator("#slot-tooltip")).toContainText("SANITIZED-OWNER-B");
+  expect(await bayHistory(page)).toBe("SANITIZED-OWNER-B");
+  expect(http.maps).toBe(1);
+  expect(http.calls).toHaveLength(2);
+  expect(http.errors).toEqual([]);
+});
+
+test("bay save refused for a disk change replaces Connections even if the view read fails", async ({ page }) => {
+  const http = await openBay(page);
+  await page.route("**/api/slots/0/mapping?**", route => route.fulfill({
+    status: 409, json: { error: "mapping_disk_changed", detail: "The disk changed." },
+  }));
+  await page.route("**/api/storage-views?**", route => route.fulfill({ status: 500, json: { detail: "Unavailable" } }));
+  await page.locator(saveButton).click();
+  await expect(page.locator("#storage-view-runtime-retry")).toBeVisible();
+  await expect.poll(() => http.maps).toBe(1);
+  await expect(page.locator("#detail-kv-grid")).toContainText("SANITIZED-OWNER-B");
+  expect(await bayHistory(page)).toBe("SANITIZED-OWNER-B");
+  expect(http.errors).toEqual([]);
+});
+
+test("manual-only bay keeps its reading after an ordinary refresh failure", async ({ page }) => {
+  const http = await openBay(page, true);
+  await page.route("**/api/storage-views?**", route => route.fulfill({ status: 500, json: { detail: "Unavailable" } }));
+  await page.route("**/api/inventory?**", route => route.fulfill({ json: fixture.snapshot }));
+  await page.evaluate(() => smartTest.refreshSnapshot(false));
+  await expect(page.locator("#storage-view-runtime-retry")).toBeVisible();
+  expect(await bayHistory(page)).toBe("SANITIZED-OWNER-A");
+  await expect(page.locator("#detail-kv-grid")).toContainText("SANITIZED-OWNER-A");
+  expect(http.errors).toEqual([]);
+});
+
+test("manual-only bay withholds the old reading after restore and failed reload", async ({ page }) => {
+  const http = await openBay(page, true);
+  await page.route("**/api/storage-views?**", route => route.fulfill({ status: 500, json: { detail: "Unavailable" } }));
+  await restoreBays(page, http);
+  await expect(page.locator("#storage-view-runtime-retry")).toBeVisible();
+  await page.waitForFunction(() => !smartTest.state.sasFabric.loading);
+  await settle(http.pending[0]);
+  await expect(page.locator("#sas-fabric-inspector-body")).not.toContainText("sdx");
+  await expect(page.locator('.slot-tile[data-slot="0"]')).not.toContainText(/sdx|sdy|SANITIZED/);
+  await expect(page.locator("#detail-content")).toBeHidden();
+  expect(await bayHistory(page)).toBeNull();
+  expect(http.errors).toEqual([]);
+});
+
 const knownLiveIdentity = {
   serial: "SANITIZED-OWNER-A", logical_unit_id: "SANITIZED-LUID", gptid: "synthetic-gptid-0",
 };

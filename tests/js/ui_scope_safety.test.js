@@ -35,12 +35,24 @@ for (const action of ["saveMapping", "clearMapping", "importMappingsFromFile"]) 
     test(`${action} completion respects ${transition}`, async () => {
       const pending = deferred();
       const state = { snapshotMode:false, snapshot:{selected_system_id:"a",selected_enclosure_id:"one"}, selectedSystemId:"a", selectedEnclosureId:"one", selectedSlot:0, latestRefreshToken:1, mappingDraftRevision:0, snapshotReuseCache:{}, mappingFormScopeKey:"a|one||0", mappingFormBaseRevision:"r" };
-      let applied=0, requests=0;
-      const context = {state, URLSearchParams, mappingForm:{}, FormData:class { get() { return "draft"; } }, window:{confirm:()=>true}, mappingImportFile:{value:""}, mappingImportUnavailableReason:()=>"", mappingImportPreviewMessage:()=>"confirm", writeBlockedByPolicy:()=>false, getSlotById:()=>({slot:0,slot_label:"00",led_supported:true,mapping_revision:"r",mapping_clear_revision:"r"}), setStatus(){}, sendScopedRequest:async url=>{requests++; return url.endsWith("preview") ? {revision:"r"} : pending.promise;}, applySnapshot(){applied++;}, invalidateHistoryCaches(){}, resetSasFabricData(){}, fetchStorageViewRuntime(){}, fetchSasFabric(){}, renderAll(){}, scheduleSmartPrefetch(){}, locateLightSourceLabel:()=>"synthetic", handleWriteRejection(){} };
-      // Before the fix the handlers have no completion guard. Load new helpers only once present.
-      const available = [...guardNames, "selectedLiveActionSlot", "reportStorageViewActionMismatch", "applyMappingChangeSnapshot"]
-        .filter(n => source.includes(`function ${n}(`));
-      const c=load([...available, "mappingFormScopeKey", action],context);
+      let applied = 0, requests = 0, reloads = 0;
+      const context = {
+        state, URLSearchParams, mappingForm: {}, FormData: class { get() { return "draft"; } },
+        window: { confirm: () => true }, mappingImportFile: { value: "" },
+        mappingImportUnavailableReason: () => "", mappingImportPreviewMessage: () => "confirm",
+        writeBlockedByPolicy: () => false,
+        getSlotById: () => ({ slot: 0, slot_label: "00", mapping_revision: "r", mapping_clear_revision: "r" }),
+        setStatus() {}, handleWriteRejection() {},
+        async sendScopedRequest(url) {
+          requests++;
+          return url.endsWith("preview") ? { revision: "r" } : pending.promise;
+        },
+        applySnapshot() { applied++; }, refreshSnapshot() { reloads++; },
+        invalidateHistoryCaches() {}, invalidateSmartRequests() {}, resetSasFabricData() {},
+        fetchStorageViewRuntime() {}, fetchSasFabric() {}, renderScopeAvailability() {},
+        renderAll() {}, scheduleSmartPrefetch() {},
+      };
+      const c = load([...guardNames, "applyMappingChangeSnapshot", "mappingFormScopeKey", action], context);
       const args = action === "saveMapping" ? [{preventDefault(){}}] : action === "importMappingsFromFile" ? [{name:"synthetic.json",text:async()=>"{}"}] : ["IDENTIFY"];
       const run=c[action](...args);
       await new Promise(resolve=>setImmediate(resolve));
@@ -53,6 +65,7 @@ for (const action of ["saveMapping", "clearMapping", "importMappingsFromFile"]) 
       await run;
       assert.ok(requests > 0);
       assert.equal(applied, transition === "same" ? 1 : 0);
+      assert.equal(reloads, ["refresh-epoch", "slot", "draft"].includes(transition) ? 1 : 0);
       if (transition !== "same") assert.equal(state.mappingFormScopeKey,"a|one||0");
     });
   }
@@ -593,7 +606,7 @@ function importFixture() {
   const state = {snapshotMode:false, snapshot:{selected_system_id:"a",selected_enclosure_id:"one"}, selectedSystemId:"a",selectedEnclosureId:"one",selectedSlot:0,latestRefreshToken:1,mappingDraftRevision:0};
   const input = {value:"",files:[]};
   const requests = [], applied = [], errors = [];
-  const c = load([...guardNames, "applyMappingChangeSnapshot", "importMappingsFromFile"].filter(n => source.includes(`function ${n}(`)), {
+  const c = load([...guardNames, "applyMappingChangeSnapshot", "importMappingsFromFile"], {
     state, mappingImportFile:input, window:{confirm:()=>true},
     mappingImportUnavailableReason:()=>"", mappingImportPreviewMessage:()=>"confirm",
     writeBlockedByPolicy:()=>false, setStatus(){},
