@@ -1102,12 +1102,12 @@ test("clean up shows the dry-run plan and applies exactly its token", async () =
   const items = elements.dialog.querySelectorAll("li[data-artifact-id]");
   assert.deepEqual(items.map((item) => item.dataset.artifactId), ["cfg-old", "full-part"]);
   const text = elements.dialog.textContent;
-  assert.match(text, /These 2 copies will be deleted/);
+  assert.match(text, /These 2 copies may be deleted after checking replacements/);
   assert.match(text, /only 1 copies are kept and this is number 2/);
   assert.match(text, /never verified, and older than 1 day \(it is 2 days old\)/);
   // The plan knows only the catalogue's check result, which can be a size
   // check at upload, so it promises no more than that (#1202).
-  assert.match(text, /These 2 copies will be deleted\. Kept copies and the newest copy in each place that passed its last completed check are never deleted\./);
+  assert.match(text, /These 2 copies may be deleted after checking replacements\. Kept copies and the newest copy in each place that passed its last completed check are never deleted\./);
   assert.match(text, /1 more is over a limit but kept, because it is the newest copy in its place that passed its last completed check\. That check may have been by size only; the Verified column says which\./);
   assert.doesNotMatch(text, /newest verified copy/);
   assert.equal(action(elements.dialog, "cleanup-apply").textContent, "Delete 2");
@@ -1142,7 +1142,7 @@ test("clean up that kept copies after a failed keeper check says so, not plain s
   const { elements, library, banners } = mount({ api });
   await library.load();
   await library.actions.openCleanup();
-  assert.match(elements.dialog.textContent, /These 2 copies will be deleted/);
+  assert.match(elements.dialog.textContent, /These 2 copies may be deleted after checking replacements/);
   await library.actions.applyCleanup();
   const text = "Deleted 0 copies. 1 of the copies it kept failed the size and SHA-256 check and was marked unverified. "
     + "2 planned deletions were not carried out, because the copies that would have stayed could not be confirmed good. "
@@ -1150,7 +1150,7 @@ test("clean up that kept copies after a failed keeper check says so, not plain s
   assert.ok(elements.dialog.textContent.includes(text), elements.dialog.textContent);
   assert.deepEqual(banners.at(-1), [text, "error"]);
   // Once a result is shown, the plan's introduction no longer promises deletions.
-  assert.doesNotMatch(elements.dialog.textContent, /will be deleted/);
+  assert.doesNotMatch(elements.dialog.textContent, /may be deleted after checking replacements/);
   assert.match(elements.dialog.textContent, /These 2 copies were in the clean-up plan\./);
   assert.doesNotMatch(elements.dialog.textContent, /The result is below/);
   // The result carries the same problem tone as the banner, not the muted note colour.
@@ -1166,7 +1166,7 @@ test("a plain clean-up result keeps the muted tone and the past-tense introducti
   await library.actions.applyCleanup();
   assert.deepEqual(banners.at(-1), ["Deleted 2 copies.", "success"]);
   assert.doesNotMatch(elements.dialog.querySelector(".backup-dialog-result").className, /is-bad/);
-  assert.doesNotMatch(elements.dialog.textContent, /will be deleted/);
+  assert.doesNotMatch(elements.dialog.textContent, /may be deleted after checking replacements/);
   assert.match(elements.dialog.textContent, /These 2 copies were in the clean-up plan\./);
   assert.doesNotMatch(elements.dialog.textContent, /The result is below/);
 });
@@ -1491,7 +1491,7 @@ test("a one-copy plan reads in the singular before and after Delete (#1188)", as
   await library.load();
   await library.actions.openCleanup();
   const intro = elements.dialog.querySelector(".backup-cleanup-intro");
-  assert.match(intro.textContent, /^This copy will be deleted\. /);
+  assert.match(intro.textContent, /^This copy may be deleted after checking replacements\. /);
   assert.doesNotMatch(elements.dialog.textContent, /These 1 cop/);
   await library.actions.applyCleanup();
   assert.equal(elements.dialog.querySelector(".backup-cleanup-intro").textContent, "This copy was in the clean-up plan.");
@@ -2154,6 +2154,17 @@ test("in a page the library uses the model script loaded before it", () => {
   assert.deepEqual(ids, ["../x"]);
   const modelAt = BASE.indexOf("path='admin_backup_model.js'");
   assert.ok(modelAt > 0 && modelAt < BASE.indexOf("path='admin_backups.js'"), "base.html must load the model before the library");
+});
+
+test("the same page reports and clears a missing FULL group at a named location", async () => {
+  const payload = syntheticLibrary();
+  payload.full_warnings = ["Office: newest FULL lacks Mappings.", "Local: newest FULL lacks History."];
+  const { elements, library } = mount({ api: fakeApi({ "GET /api/admin/backups": () => payload }) });
+  await library.load();
+  for (const text of payload.full_warnings) assert.ok(elements.status.textContent.includes(text));
+  payload.full_warnings = [];
+  await library.load();
+  assert.doesNotMatch(elements.status.textContent, /newest FULL lacks/);
 });
 
 test("the model script keeps the library's source rules", () => {

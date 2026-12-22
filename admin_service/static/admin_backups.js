@@ -246,6 +246,11 @@
           setStatus(parts.join(" "));
           const cleanup = state.data.available ? cleanupSummary(payload.grooming, state.data.targets, fmtTime) : null;
           if (cleanup && els.status) els.status.append(" ", el("span", { className: `backup-run-status ${cleanup.tone}`, text: cleanup.text }));
+          if (state.data.available && els.status && Array.isArray(payload.full_warnings)) {
+            for (const warning of payload.full_warnings) {
+              if (typeof warning === "string") els.status.append(" ", el("span", { className: "backup-run-status is-bad", text: scrubText(warning) }));
+            }
+          }
           scheduleRunningPoll();
         } catch (error) {
           state.loadError = error?.status === 404
@@ -1105,7 +1110,7 @@
             throw new Error("The plan came back without a token, so it can't be applied safely.");
           }
           body?.replaceChildren(
-            el("p", { className: "backup-cleanup-intro", text: `${plan.items.length === 1 ? "This copy" : `These ${plan.items.length} copies`} will be deleted. Kept copies and the newest copy in each place that passed its last completed check are never deleted.` }),
+            el("p", { className: "backup-cleanup-intro", text: `${plan.items.length === 1 ? "This copy" : `These ${plan.items.length} copies`} may be deleted after checking replacements. Kept copies and the newest copy in each place that passed its last completed check are never deleted.` }),
             el("ul", { className: "backup-change-list backup-cleanup-list" }, plan.items.map((item) => {
               const artifact = findArtifact(item.id);
               const what = artifact

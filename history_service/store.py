@@ -1671,27 +1671,26 @@ class HistoryStore:
         here; the caller fails closed on it rather than reporting health.
         `readonly=True` reads through a `mode=ro` connection (recovery CLI).
         """
-
         if probe:
             reader = self._probe_recovery_connection()
         else:
             reader = self._readonly_connection() if readonly else self._read_connection()
         with reader as connection:
-            row = connection.execute(
-                """
-                SELECT backup_at, state
-                FROM history_maintenance_state
-                WHERE name = ?
-                """,
-                (QUARANTINE_RECOVERY_STATE_NAME,),
-            ).fetchone()
+            return self.quarantine_marker(connection)
+
+    def quarantine_marker(self, connection: sqlite3.Connection) -> datetime | None:
+        """The supplied generation (including an immutable archive), never a fresh live DB read."""
+        row = connection.execute(
+            "SELECT backup_at, state FROM history_maintenance_state WHERE name = ?",
+            (QUARANTINE_RECOVERY_STATE_NAME,),
+        ).fetchone()
         evidence = self._quarantine_evidence_timestamps()
         if row is None:
             return evidence[0] if evidence else None
-        state = str(row["state"])
+        state = str(row[1])
         if state not in QUARANTINE_RECOVERY_STATES:
             raise ValueError("History quarantine recovery state is invalid.")
-        marked_at, _ = self._normalize_retention_backup_at(str(row["backup_at"]))
+        marked_at, _ = self._normalize_retention_backup_at(str(row[0]))
         if state == QUARANTINE_RECOVERY_REQUIRED_STATE:
             return marked_at
         later_evidence = [timestamp for timestamp in evidence if timestamp > marked_at]

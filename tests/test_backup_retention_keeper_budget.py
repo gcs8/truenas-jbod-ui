@@ -31,7 +31,7 @@ from history_service.backup_archive.lifecycle import (
 from history_service.backup_archive.transport import ArchiveTransportError, LocalDirectoryTarget
 from history_service.backup_scheduler import service as scheduler_service
 from tests.test_backup_archive_lifecycle import NOW, CatalogCase
-from tests.test_backup_integration import TARGET, SchedulerTestBase, asgi_call
+from tests.test_backup_integration import TARGET, FakeRunner, SchedulerTestBase, asgi_call
 from tests.wait_bounds import HANG_TIMEOUT_SECONDS
 
 BUDGET_REASON = "keeper-check-budget-exhausted"
@@ -60,6 +60,7 @@ class KeeperReadScopeTests(CatalogCase):
             size=len(content),
             sha256=hashlib.sha256(content).hexdigest(),
             verified=True,
+            contents=frozenset({"history_db"}),
         )
         return self.catalog.add(record, now=NOW), path
 
@@ -228,6 +229,47 @@ class SchedulerKeeperCheckTests(SchedulerTestBase):
         self.assertEqual(len(reads), scheduler_service.HISTORY_REPLACEMENT_COPIES)
         self.assertEqual(credit, 0, "credit counts only copies inside the attempt cap")
         self.assertTrue(scheduler.catalog.get(records[0].artifact_id).verified, "the unread copy keeps its flag")
+
+    def test_sidecar_credit_check_on_empty_dir_does_not_downgrade_fulls(self) -> None:
+        scheduler = self.make({"full": {"enabled": True, "local_keep": 100}})
+        records = []
+        for _ in range(3):
+            records.append(scheduler.run_now("full"))
+            self.now += timedelta(days=1)
+        oldest, middle, newest = records
+
+        # Remove files after _artifact_state runs so the FileNotFoundError path executes.
+        def missing_digest(record, _target):
+            raise FileNotFoundError(record.name)
+
+        with patch.object(scheduler_service, "local_payload_digest", side_effect=missing_digest):
+            self.assertEqual(scheduler._verified_local_full_count(), 0)
+        self.assertTrue(all(scheduler.catalog.get(r.artifact_id).verified for r in records))
+
+        # A corrupt copy alone does not authorize downgrading missing copies.
+        (self._paths.local_dir / newest.name).write_bytes(b"X" * newest.size)
+
+        def corrupt_and_missing(record, target):
+            if record.artifact_id == newest.artifact_id:
+                return local_payload_digest(record, target)
+            raise FileNotFoundError(record.name)
+
+        with patch.object(scheduler_service, "local_payload_digest", side_effect=corrupt_and_missing):
+            self.assertEqual(scheduler._verified_local_full_count(), 0)
+        self.assertFalse(scheduler.catalog.get(newest.artifact_id).verified)
+        self.assertTrue(scheduler.catalog.get(middle.artifact_id).verified)
+        self.assertTrue(scheduler.catalog.get(oldest.artifact_id).verified)
+
+        # Control: an intact matching copy authorizes downgrading a missing copy.
+        def match_and_missing(record, target):
+            if record.artifact_id == middle.artifact_id:
+                return local_payload_digest(record, target)
+            raise FileNotFoundError(record.name)
+
+        with patch.object(scheduler_service, "local_payload_digest", side_effect=match_and_missing):
+            self.assertEqual(scheduler._verified_local_full_count(), 1)
+        self.assertTrue(scheduler.catalog.get(middle.artifact_id).verified)
+        self.assertFalse(scheduler.catalog.get(oldest.artifact_id).verified)
 
     def test_credit_check_downgrade_unpublishes_the_full_receipt(self) -> None:
         scheduler = self.make({"full": {"enabled": True, "local_keep": 100}})
@@ -1216,6 +1258,560 @@ class SchedulerClientUnreadableLengthTests(unittest.TestCase):
         self.assertEqual(outcome, ValueError)
         destination.write.assert_called_once_with(b"data")
         self.connection.close.assert_called_once_with()
+
+
+class CoverageSchedulerTests(SchedulerTestBase):
+    def policy(self, keep=1):
+        return {"full": {"enabled": True, "local_keep": keep, "remote_keep": keep}, "targets": [TARGET]}
+
+    def night(self, scheduler, *absent, kind="full"):
+        FakeRunner.absent_groups = list(absent)
+        self.now += timedelta(days=1)
+        return scheduler.run_now(kind).name
+
+    def survivors(self, scheduler, names, *, locations=("local", "nas"), kind="full"):
+        for location in locations:
+            root = self._paths.local_dir if location == "local" else self.remote_root / location
+            files = [p.relative_to(root).as_posix() for p in (root / kind).iterdir() if p.is_file()]
+            self.assertCountEqual(files, names, location)
+            rows = scheduler.catalog.list(location=location, backup_class=kind)
+            self.assertCountEqual([r.name for r in rows], names, location)
+
+    def test_alternating_contents_and_last_group_stay_bounded(self):
+        from app.services.backup_health import backup_archive_problems
+
+        scheduler = self.make(self.policy())
+        for _ in range(15):
+            mapping = self.night(scheduler, "config_file")
+            config = self.night(scheduler, "mapping_file")
+            self.survivors(scheduler, [mapping, config])
+        self.assertEqual(len(scheduler._metadata_snapshot()), 4)
+        warnings = scheduler.library()["full_warnings"]
+        self.assertCountEqual(warnings, ["Local: newest FULL lacks Mappings.", "Office NAS: newest FULL lacks Mappings."])
+        self.assertCountEqual(backup_archive_problems(self._paths.status_file), warnings)
+        scheduler.close()
+        local = self.make({"full": {"enabled": True, "local_keep": 1}})
+        newest = self.night(local, "mapping_file")
+        self.survivors(local, [mapping, newest], locations=("local",))
+        self.assertEqual(backup_archive_problems(self._paths.status_file), ["Local: newest FULL lacks Mappings."])
+        complete = self.night(local)
+        self.survivors(local, [complete], locations=("local",))
+        self.assertEqual(local.library()["full_warnings"], [])
+
+    def test_settings_backups_do_not_rotate_out_the_last_mapping(self):
+        scheduler = self.make({"config": {"enabled": True, "local_keep": 1, "remote_keep": 1}, "targets": [TARGET]})
+        good = self.night(scheduler, kind="config")
+        for _ in range(8):
+            newest = self.night(scheduler, "mapping_file", kind="config")
+        self.survivors(scheduler, [good, newest], kind="config")
+
+    def test_crash_after_catalog_insert_and_loss_of_all_details(self):
+        scheduler = self.make(self.policy())
+        good = self.night(scheduler)
+        for location in ("local", "nas"):
+            add = scheduler.catalog.add
+
+            def interrupt(record, **kwargs):
+                stored = add(record, **kwargs)
+                if record.location == location:
+                    self.assertNotIn("history_db", scheduler.catalog.get(record.artifact_id).contents)
+                    raise SystemExit
+                return stored
+
+            with patch.object(scheduler.catalog, "add", side_effect=interrupt), self.assertRaises(SystemExit):
+                self.night(scheduler, "history_db")
+            scheduler.close()
+            scheduler = self.make(self.policy())
+            newest = self.night(scheduler, "history_db")
+            self.survivors(scheduler, [good, newest])
+        scheduler.close()
+        (self._paths.state_dir / "artifact-meta.json").unlink()
+        scheduler = self.make(self.policy())
+        newest = self.night(scheduler, "history_db")
+        self.survivors(scheduler, [good, newest])
+        self.assertEqual(scheduler._verified_local_full_count(), 1)
+
+    def test_legacy_only_upgrade_protects_config_and_history_not_optional_selections(self):
+        import sqlite3
+
+        scheduler = self.make(self.policy(3))
+        old = [self.night(scheduler) for _ in range(3)]
+        scheduler.close()
+        # Recreate the old schema. Only legacy selection and replacement metadata remain.
+        with contextlib.closing(sqlite3.connect(self._paths.state_dir / "catalog.sqlite3")) as db, db:
+            db.execute("ALTER TABLE artifacts DROP COLUMN contents")
+            db.execute("ALTER TABLE artifacts DROP COLUMN probe_order")
+            db.execute("ALTER TABLE tombstones DROP COLUMN contents")
+        scheduler = self.make(self.policy(3))
+        without_history = [self.night(scheduler, "history_db") for _ in range(3)]
+        without_config = [self.night(scheduler, "config_file") for _ in range(3)]
+        self.survivors(scheduler, old + without_history + without_config)
+        recovered = [self.night(scheduler, "mapping_file") for _ in range(3)]
+        self.survivors(scheduler, recovered + without_history + without_config)
+
+    def test_stale_preview_after_pin_or_interrupted_claim_never_spends_the_same_slot(self):
+        scheduler = self.make(self.policy(3))
+        names = [self.night(scheduler) for _ in range(3)]
+        scheduler.close()
+        scheduler = self.make(self.policy(2))
+        token, _, plan = scheduler.plan()
+        self.assertEqual([i.record.name for i in plan.items], [names[0], names[0]])
+        scheduler.preserve(scheduler.catalog.list(location="local")[1].artifact_id, reason="hold", actor="test")
+        scheduler.catalog.claim_deletion(scheduler.catalog.list(location="nas")[1], actor="test")
+        self.assertEqual(scheduler.apply(token).deleted, ())
+        self.survivors(scheduler, names)
+
+    def test_one_ten_and_twenty_empty_nights_then_a_year_ahead_and_back(self):
+        scheduler = self.make({"full": {"enabled": True, "local_keep": 3, "remote_max_age_days": 90},
+                               "targets": [TARGET]})
+        names = [self.night(scheduler) for _ in range(8)]
+        remote = self.remote_root / "nas"
+        for nights in (1, 10, 20):
+            # The files are briefly invisible when already past their age limit.
+            self.now += timedelta(days=100)
+            remote.rename(self.root / "offline")
+            remote.mkdir()
+            for _ in range(nights):
+                self.now += timedelta(days=1)
+                result = scheduler.apply(scheduler.plan()[0])
+                self.assertEqual((result.deleted, result.downgraded), ((), ()))
+                self.assertIn("keeper-all-missing", result.failed_locations["nas"])
+            remote.rmdir()
+            (self.root / "offline").rename(remote)
+            self.survivors(scheduler, names, locations=("nas",))
+            scheduler.apply(scheduler.plan()[0])
+            self.survivors(scheduler, names[-3:], locations=("nas",))
+            names = [self.night(scheduler) for _ in range(5)]
+        self.now += timedelta(days=365)
+        future = self.night(scheduler)
+        self.survivors(scheduler, names[-2:] + [future], locations=("nas",))
+        self.now -= timedelta(days=365)
+        back = self.night(scheduler)
+        self.survivors(scheduler, names[-2:] + [future, back], locations=("nas",))
+
+    def test_archived_recovery_marker_wins_over_live_acknowledgement(self):
+        from history_service.backup_archive.policy import policy_from_section
+        from history_service.config import HistorySettings
+        from history_service.store import HistoryStore
+        from history_service.system_backup import SystemBackupService
+
+        path = self.root / "history.db"
+        store = HistoryStore(str(path))
+        service = SystemBackupService(HistorySettings(sqlite_path=str(path), backup_dir=str(self.root / "side")), store)
+        config = self.root / "config.yaml"
+        config.write_text("systems: []\n")
+        self._paths.passphrase_file.write_text("synthetic-capture-test")
+        self._paths.passphrase_file.chmod(0o600)
+        scheduler = self._BackupScheduler(policy_from_section(self.policy(), source="synthetic", environ={}),
+            service, self._paths, app_gid=os.getegid(), config_groups=["config_file"],
+            full_groups=["config_file", "mapping_file", "history_db"], snapshot_config=lambda: {},
+            open_target_fn=self.open_target, clock=lambda: self.now)
+        self.addCleanup(scheduler.close)
+        with patch.dict(os.environ, {"APP_CONFIG_PATH": str(config)}):
+            good = self.night(scheduler)
+            store.record_quarantine_recovery(self.now)
+            original = scheduler._remember_publication
+
+            def acknowledge(*args):
+                self.assertTrue(store.acknowledge_quarantine_recovery())
+                original(*args)
+
+            with patch.object(scheduler, "_remember_publication", side_effect=acknowledge):
+                reset = self.night(scheduler)
+            self.survivors(scheduler, [good, reset])
+            self.assertEqual(scheduler.catalog.list(location="local")[-1].contents, {"config_file"})
+            self.assertEqual(scheduler._verified_local_full_count(), 1)
+            self.assertIn("Local: newest FULL lacks History.", scheduler.library()["full_warnings"])
+            self.survivors(scheduler, [self.night(scheduler)])
+
+
+class _FakeS3NoSuchKey(Exception):
+    def __init__(self, code: str = "NoSuchKey") -> None:
+        super().__init__(code)
+        self.response = {"Error": {"Code": code}}
+
+
+class _StubS3Client:
+    def __init__(self) -> None:
+        self.objects: dict[str, bytes] = {}
+
+    def upload_fileobj(self, fileobj, _bucket, key, **_kwargs) -> None:
+        self.objects[key] = fileobj.read()
+
+    def head_object(self, Bucket, Key) -> dict[str, object]:
+        if Key not in self.objects:
+            raise _FakeS3NoSuchKey()
+        data = self.objects[Key]
+        return {"ContentLength": len(data), "ETag": f'"{hashlib.md5(data, usedforsecurity=False).hexdigest()}"', "Metadata": {}}
+
+    def get_object(self, Bucket, Key) -> dict[str, object]:
+        import io
+
+        if Key not in self.objects:
+            raise _FakeS3NoSuchKey()
+        return {"Body": io.BytesIO(self.objects[Key])}
+
+    def delete_object(self, Bucket, Key) -> dict[str, object]:
+        self.objects.pop(Key, None)
+        return {}
+
+
+class _MiniFtpServer:
+    """Minimal loopback FTP server for end-to-end readback and rotation."""
+
+    def __init__(self, root: Path) -> None:
+        import posixpath
+        import socket
+        import socketserver
+
+        self.root = root
+        self.root.mkdir(parents=True, exist_ok=True)
+        server_ref = self
+
+        class Handler(socketserver.StreamRequestHandler):
+            def handle(self) -> None:
+                cwd, rnfr, pasv = "/", None, None
+                self.wfile.write(b"220 ready\r\n")
+                self.wfile.flush()
+
+                def real(path: str) -> Path:
+                    rel = posixpath.normpath(path if path.startswith("/") else posixpath.join(cwd, path)).lstrip("/")
+                    return server_ref.root / rel if rel else server_ref.root
+
+                def accept_data():
+                    nonlocal pasv
+                    conn, _ = pasv.accept()
+                    pasv.close()
+                    pasv = None
+                    return conn
+
+                while line := self.rfile.readline():
+                    cmd, _, arg = line.decode("utf-8", "replace").strip().partition(" ")
+                    cmd = cmd.upper()
+                    if cmd in ("USER", "PASS", "TYPE", "SYST", "NOOP"):
+                        reply = "331 ok" if cmd == "USER" else ("230 ok" if cmd == "PASS" else "200 ok")
+                    elif cmd == "PWD":
+                        reply = f'257 "{cwd}"'
+                    elif cmd == "CWD":
+                        p = real(arg)
+                        if p.is_dir():
+                            rel = posixpath.relpath(str(p), str(server_ref.root))
+                            cwd = "/" if rel == "." else "/" + rel
+                            reply = "250 ok"
+                        else:
+                            reply = "550 missing"
+                    elif cmd == "MKD":
+                        p = real(arg)
+                        if p.exists():
+                            reply = "550 exists"
+                        else:
+                            p.mkdir(parents=True, exist_ok=True)
+                            reply = f'257 "{arg}"'
+                    elif cmd == "PASV":
+                        if pasv is not None:
+                            pasv.close()
+                        pasv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                        pasv.bind(("127.0.0.1", 0))
+                        pasv.listen(1)
+                        port = pasv.getsockname()[1]
+                        reply = f"227 Entering Passive Mode (127,0,0,1,{port // 256},{port % 256})."
+                    elif cmd == "STOR":
+                        p = real(arg)
+                        p.parent.mkdir(parents=True, exist_ok=True)
+                        self.wfile.write(b"150 ok\r\n")
+                        self.wfile.flush()
+                        data = bytearray()
+                        with accept_data() as conn:
+                            while chunk := conn.recv(65536):
+                                data.extend(chunk)
+                        p.write_bytes(bytes(data))
+                        reply = "226 done"
+                    elif cmd == "SIZE":
+                        p = real(arg)
+                        reply = f"213 {p.stat().st_size}" if p.is_file() else "550 missing"
+                    elif cmd == "RNFR":
+                        rnfr, reply = real(arg), "350 ready"
+                    elif cmd == "RNTO":
+                        rnfr.rename(real(arg))
+                        rnfr, reply = None, "250 renamed"
+                    elif cmd == "RETR":
+                        p = real(arg)
+                        if not p.is_file():
+                            reply = "550 missing"
+                        else:
+                            self.wfile.write(b"150 opening\r\n")
+                            self.wfile.flush()
+                            aborted = False
+                            with accept_data() as conn:
+                                data = p.read_bytes()
+                                try:
+                                    for off in range(0, len(data), 16384):
+                                        conn.sendall(data[off : off + 16384])
+                                except OSError:
+                                    aborted = True
+                            reply = "426 aborted" if aborted else "226 done"
+                    elif cmd == "DELE":
+                        p = real(arg)
+                        if p.is_file():
+                            p.unlink()
+                            reply = "250 deleted"
+                        else:
+                            reply = "550 missing"
+                    elif cmd == "MLSD":
+                        p = real(arg)
+                        if not p.is_dir():
+                            reply = "550 missing"
+                        else:
+                            self.wfile.write(b"150 listing\r\n")
+                            self.wfile.flush()
+                            rows = [
+                                f"type={'dir' if c.is_dir() else 'file'};size={c.stat().st_size};modify=20260924120000; {c.name}\r\n"
+                                for c in sorted(p.iterdir())
+                            ]
+                            with accept_data() as conn:
+                                conn.sendall("".join(rows).encode())
+                            reply = "226 done"
+                    elif cmd == "QUIT":
+                        self.wfile.write(b"221 bye\r\n")
+                        self.wfile.flush()
+                        break
+                    else:
+                        reply = "502 unsupported"
+                    self.wfile.write(f"{reply}\r\n".encode())
+                    self.wfile.flush()
+                if pasv is not None:
+                    pasv.close()
+
+        class Server(socketserver.ThreadingTCPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        self.server = Server(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=HANG_TIMEOUT_SECONDS)
+
+
+class SchedulerRetentionRecoveryTests(SchedulerTestBase):
+    """End-to-end retention recovery sequences through the real BackupScheduler."""
+
+    def _make_with_opener(self, backups, opener):
+        with patch.object(self, "open_target", opener):
+            return self.make(backups)
+
+    def test_s3_missing_unverified_copy_does_not_block_keep_5(self) -> None:
+        from history_service.backup_archive.transport import S3Target
+
+        s3 = _StubS3Client()
+        target_cfg = {
+            "target_id": "s3t", "label": "S3", "provider": "s3", "bucket": "bkt",
+            "region": "us-east-1", "root": "jbod", "access_key_id_file": "/unused/id", "secret_access_key_file": "/unused/key",
+        }
+
+        @contextlib.contextmanager
+        def opener(settings):
+            yield S3Target(s3, settings.bucket, "jbod", transfer_config=object(), encrypted=True, connection_errors=())
+
+        sch = self._make_with_opener({"full": {"enabled": True, "local_keep": 10, "remote_keep": 5}, "targets": [target_cfg]}, opener)
+        sch.run_now("full")
+        self.now += timedelta(days=1)
+        bad = sch.run_now("full")
+        bad_remote = next(r for r in sch.catalog.list(backup_class="full", location="s3t") if r.name == bad.name)
+        s3.objects.pop(f"jbod/{bad_remote.name}")
+        sch.catalog.mark_unverified(bad_remote.artifact_id)
+        for _ in range(12):
+            self.now += timedelta(days=1)
+            sch.run_now("full")
+        expected = [f"jbod/{r.name}" for r in sch.catalog.list(backup_class="full", location="s3t") if r.verified]
+        self.assertEqual(sorted(s3.objects), sorted(expected))
+        self.assertEqual(len(s3.objects), 5)
+        self.assertIn(bad_remote.name, sch.library()["grooming"]["failed_locations"]["s3t"])
+
+    def test_ftp_corrupt_unverified_copy_keeps_5(self) -> None:
+        from history_service.backup_archive.transport import open_target
+
+        ftp_root = self.root / "ftp-root"
+        server = _MiniFtpServer(ftp_root)
+        self.addCleanup(server.close)
+        target_cfg = {
+            "target_id": "ftpt", "label": "FTP", "provider": "ftp", "hostname": "127.0.0.1",
+            "port": server.port, "username": "u", "root": "/backups",
+        }
+        sch = self._make_with_opener({"full": {"enabled": True, "local_keep": 10, "remote_keep": 5}, "targets": [target_cfg]}, open_target)
+        sch.run_now("full")
+        self.now += timedelta(days=1)
+        bad = sch.run_now("full")
+        bad_remote = next(r for r in sch.catalog.list(backup_class="full", location="ftpt") if r.name == bad.name)
+        (ftp_root / "backups" / bad_remote.name).write_bytes(b"X" * bad_remote.size)
+        sch.catalog.mark_unverified(bad_remote.artifact_id)
+        for _ in range(12):
+            self.now += timedelta(days=1)
+            sch.run_now("full")
+        files = sorted(p.relative_to(ftp_root / "backups").as_posix() for p in (ftp_root / "backups").rglob("*") if p.is_file())
+        expected = sorted(r.name for r in sch.catalog.list(backup_class="full", location="ftpt"))
+        self.assertEqual(files, expected)
+        self.assertEqual(len(files), 5)
+        self.assertTrue(sch.library()["grooming"]["ok"])
+
+    def test_replaced_disk_config_all_missing_does_not_block_full(self) -> None:
+        import shutil
+
+        sch = self.make({
+            "config": {"enabled": True, "local_keep": 5, "remote_max_age_days": 10},
+            "full": {"enabled": True, "local_keep": 5, "remote_max_age_days": 10},
+            "targets": [TARGET],
+        })
+        for _ in range(5):
+            sch.run_now("config")
+            self.now += timedelta(hours=1)
+        shutil.rmtree(self.remote_root / "nas")
+        (self.remote_root / "nas").mkdir(parents=True)
+        for _ in range(40):
+            self.now += timedelta(days=1)
+            sch.run_now("full")
+        files = sorted(p.relative_to(self.remote_root / "nas").as_posix() for p in (self.remote_root / "nas" / "full").rglob("*") if p.is_file())
+        expected = sorted(r.name for r in sch.catalog.list(backup_class="full", location="nas"))
+        self.assertEqual(files, expected)
+        self.assertEqual(len(files), 11)
+        self.assertIn("keeper-all-missing", sch.library()["grooming"]["failed_locations"]["nas"])
+        self.assertEqual(len(sch.catalog.list(backup_class="config", location="nas")), 5)
+
+    def test_mixed_order_unverified_recovers_and_corrupt_never_drops_missing(self) -> None:
+        # 1. Oldest unverified missing + 13 intact, 0 verified -> bounded convergence across reopen.
+        sch = self.make({"full": {"enabled": True, "local_keep": 20, "remote_keep": 20}, "targets": [TARGET]})
+        for _ in range(14):
+            sch.run_now("full")
+            self.now += timedelta(days=1)
+        rows = sch.catalog.list(backup_class="full", location="nas")
+        for r in rows:
+            sch.catalog.mark_unverified(r.artifact_id)
+        (self.remote_root / "nas" / rows[0].name).unlink()
+        self.now += timedelta(days=3)
+        sch.close()
+        all_restored: list[str] = []
+        for _ in range(6):
+            sch = self.make({"full": {"enabled": True, "local_keep": 20, "remote_keep": 20}, "targets": [TARGET]})
+            plan = sch.plan()[0]
+            res = sch.apply(plan)
+            all_restored.extend(r.name for r in res.restored)
+            sch.close()
+        sch = self.make({"full": {"enabled": True, "local_keep": 20, "remote_keep": 20}, "targets": [TARGET]})
+        self.assertEqual(sorted(all_restored), sorted(r.name for r in rows[1:]))
+        self.assertEqual(
+            sorted(r.name for r in sch.catalog.list(backup_class="full", location="nas") if r.verified),
+            sorted(r.name for r in rows[1:]),
+        )
+        self.assertIsNone(sch.catalog.get(rows[0].artifact_id))
+
+        # 2. Corrupt copy alone never authorizes tombstoning a missing unverified copy.
+        for r in sch.catalog.list(backup_class="full", location="nas"):
+            sch.catalog.record_deletion(r.artifact_id, reason="reset", actor="test", now=self.now)
+        pair = []
+        for _ in range(2):
+            sch.run_now("full")
+            self.now += timedelta(days=1)
+        pair = sch.catalog.list(backup_class="full", location="nas")
+        for r in pair:
+            sch.catalog.mark_unverified(r.artifact_id)
+        (self.remote_root / "nas" / pair[0].name).write_bytes(b"Z" * pair[0].size)
+        (self.remote_root / "nas" / pair[1].name).unlink()
+        self.now += timedelta(days=3)
+        res = sch.apply(sch.plan()[0])
+        self.assertEqual(res.deleted, ())
+        self.assertTrue((self.remote_root / "nas" / pair[0].name).exists())
+        self.assertEqual(res.already_missing, ())
+        self.assertIsNotNone(sch.catalog.get(pair[1].artifact_id))
+        self.assertIn("no confirmed replacement", res.failed_locations["nas"])
+
+    def test_age_floor_multi_delete_stale_preview_and_single_rotation(self) -> None:
+        sch = self.make({"full": {"enabled": True, "local_keep": 10, "remote_max_age_days": 90}, "targets": [TARGET]})
+        for _ in range(5):
+            sch.run_now("full")
+            self.now += timedelta(days=1)
+        a, b, c, d, e = sch.catalog.list(backup_class="full", location="nas")
+        self.now += timedelta(days=120)
+
+        # (a) C and D missing -> nothing deleted by age; A, B, E survive by name.
+        (self.remote_root / "nas" / c.name).unlink()
+        (self.remote_root / "nas" / d.name).unlink()
+        res = sch.apply(sch.plan()[0])
+        self.assertEqual(res.deleted, ())
+        surviving = sorted(p.relative_to(self.remote_root / "nas").as_posix() for p in (self.remote_root / "nas" / "full").rglob("*") if p.is_file())
+        self.assertEqual(surviving, sorted([a.name, b.name, e.name]))
+        self.assertFalse(sch.catalog.get(c.artifact_id).verified)
+        self.assertFalse(sch.catalog.get(d.artifact_id).verified)
+
+        # Restore C and D for (b) stale preview after unverify/pin/claim.
+        for rec in (c, d):
+            (self.remote_root / "nas" / rec.name).write_bytes((self._paths.local_dir / rec.name).read_bytes())
+            sch.catalog.mark_verified(rec.artifact_id, sha256=rec.sha256, size=rec.size, now=self.now)
+        token = sch.plan()[0]
+        sch.catalog.mark_unverified(c.artifact_id)
+        sch.catalog.mark_unverified(d.artifact_id)
+        res_stale = sch.apply(token)
+        self.assertEqual(res_stale.deleted, ())
+        self.assertEqual(
+            sorted(p.relative_to(self.remote_root / "nas").as_posix() for p in (self.remote_root / "nas" / "full").rglob("*") if p.is_file()),
+            sorted([a.name, b.name, c.name, d.name, e.name]),
+        )
+
+        # (c) 5-intact control -> C, D, E survive by name.
+        for rec in (c, d):
+            sch.catalog.mark_verified(rec.artifact_id, sha256=rec.sha256, size=rec.size, now=self.now)
+        res_ok = sch.apply(sch.plan()[0])
+        self.assertTrue(res_ok.complete)
+        self.assertEqual(
+            sorted(p.relative_to(self.remote_root / "nas").as_posix() for p in (self.remote_root / "nas" / "full").rglob("*") if p.is_file()),
+            sorted([c.name, d.name, e.name]),
+        )
+
+        # (d) Ordinary 1-copy age rotation reads only the newest copy.
+        self.now += timedelta(days=1)
+        reads: list[str] = []
+        orig_get = LocalDirectoryTarget.get
+
+        def counting_get(self_t, name, dest, *, limit=None):
+            reads.append(name)
+            return orig_get(self_t, name, dest, limit=limit)
+
+        with patch.object(LocalDirectoryTarget, "get", counting_get):
+            sch.run_now("full")
+        newest = sch.catalog.list(backup_class="full", location="nas")[-1]
+        self.assertEqual(reads, [newest.name])
+        self.assertEqual(
+            sorted(p.relative_to(self.remote_root / "nas").as_posix() for p in (self.remote_root / "nas" / "full").rglob("*") if p.is_file()),
+            sorted([d.name, e.name, newest.name]),
+        )
+
+    def test_sixteen_unverified_fulls_respect_remote_and_local_budgets(self) -> None:
+        sch = self.make({"full": {"enabled": True, "local_keep": 20, "remote_keep": 20}, "targets": [TARGET]})
+        for _ in range(16):
+            sch.run_now("full")
+            self.now += timedelta(days=1)
+        for r in sch.catalog.list(backup_class="full", location="nas"):
+            sch.catalog.mark_unverified(r.artifact_id)
+        self.now += timedelta(days=3)
+        reads: list[str] = []
+        orig_get = LocalDirectoryTarget.get
+
+        def counting_get(self_t, name, dest, *, limit=None):
+            reads.append(name)
+            return orig_get(self_t, name, dest, limit=limit)
+
+        with patch.object(LocalDirectoryTarget, "get", counting_get):
+            res = sch.apply(sch.plan()[0])
+        self.assertEqual(len(reads), 3)
+        self.assertEqual(len(res.restored), 3)
+        self.assertEqual(len(sch.plan()[2].unverified_items), 13)
+        local_rows = sch.catalog.list(backup_class="full", location="local")
+        prior = {r.artifact_id: (r.size, r.sha256) for r in local_rows}
+        self.assertEqual(len(sch._verify_local_full_candidates(prior)), scheduler_service.HISTORY_REPLACEMENT_COPIES)
+
 
 
 if __name__ == "__main__":

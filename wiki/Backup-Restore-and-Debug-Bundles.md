@@ -474,10 +474,25 @@ targets still get their copy and the local copy is kept.
 
 ### Retention and preserve
 
-Retention applies per class and per location. `local_keep` keeps the newest N
-local copies. Remote copies keep the newest `remote_keep` and/or those younger
-than `remote_max_age_days`. Grooming runs after every backup, and you can
-preview and apply it from the admin API.
+Clean-up runs after every backup. You can also preview and apply it from
+Admin. Settings and FULL backups are separate. Each location must keep its
+own replacements. A copy can replace an older one only if it contains every
+group the older one holds. Two backups that each contain half do not count.
+
+- For `local_keep` or `remote_keep` set to N, N newer copies must cover the
+  old one. For `remote_max_age_days`, three newer copies must cover it.
+  Either rule can apply. With a count limit, each combination of groups
+  needs at most N ordinary copies. Pins and unresolved checks can add more.
+- The scheduler records the groups in the checked archive, not just the
+  selections. History counts only if that snapshot did not need recovery.
+  Only FULLs with History can replace History's own daily and weekly copies.
+- On upgrade, old details can establish Config from the selection and
+  History from the replacement flag, not optional groups. Unknown contents
+  give no credit. To remove an unknown copy, its replacements must each
+  contain every group seen there for that class.
+- If the newest FULL lacks a group held by an older copy, Admin and health
+  name the location and group. Removing a group on purpose can leave this
+  warning in place. Disabled locations are ignored.
 
 Some copies are never deleted:
 
@@ -490,14 +505,13 @@ Some copies are never deleted:
 - Only catalogued copies are deleted. Files you put in the archive folder
   yourself are left alone.
 
-Before grooming deletes a copy of a class at a location, it makes sure at
-least one copy it is keeping is still good. Of the copies that stay, it reads
-back the newest one that passed its last completed check, and checks its size
-and SHA-256 against the catalog. If that copy matches, the check ends and the
-deletions go ahead. If it is missing or no longer matches, it is marked
-unverified, the plan is worked out again (which can only remove deletions,
-never add one), and the next newest such copy is read. The check stops as soon
-as nothing is left to delete. The clean-up result
+Applying a preview checks the rules again under the job reservation. It can
+remove fewer copies but never add a deletion. Copies already claimed for
+deletion do not count. Before deleting, the scheduler compares a covering
+copy's size and SHA-256 with the catalogue. For more than one removal by age
+in a class at a location, all three covering copies must match in this run.
+A missing file says nothing about other files. If no copy matches, nothing
+is removed. The clean-up result
 and the backup page's "Last clean-up" status line both say how many copies were
 marked unverified, even when the clean-up otherwise finished, in the same words
 ("3 of the copies it kept failed the size and SHA-256 check and were marked
@@ -537,30 +551,20 @@ A clean-up started while a backup or another clean-up is running does not
 start and deletes nothing; the dialog says so and asks you to open Clean up
 again after it finishes.
 
-Grooming refuses to delete anything more at that location for that run, and
-the status names the reason, when:
+After the 24-hour grace period, clean-up retries up to three unverified
+copies per location, least recently tried first. A match restores the flag.
+A mismatch may be removed, or a confirmed absence forgotten without sending
+a delete, only after another covering copy matches in the same run. A corrupt
+copy alone does not prove a replacement exists. One bad object does not stop
+checks of other backups. Connection and sign-in failures stop that location.
 
-- a kept copy cannot be read at all (`keeper-unreadable`,
-  `keeper-unverifiable` or `keeper-readback-failed`);
-- three kept copies of the same class and location in a row were missing or
-  did not match (`keeper-check-budget-exhausted`). Running out of reads never
-  allows a deletion;
-- there is not enough free space to stage a remote readback
-  (`keeper-scratch-capacity`, see below).
-
-Local copies are hashed in place. A remote kept copy is read back with the same
-streaming download an explicit verify uses, capped at the recorded size;
-grooming does not list the remote folder. A copy the target reports as not
-found is marked unverified, and any other download failure stops deletion at
-that location with `keeper-readback-failed`. A filesystem or NFS copy that is
-not a regular file (for example a FIFO) is refused without waiting on it.
-
-So on one grooming run, each class at a remote location with something to
-delete downloads one archive when its newest kept copy is good and at most
-three when it is not. Nothing is remembered between runs: every grooming run
-that deletes something reads its keeper again, and grooming also runs after
-configuration backups, so a large FULL keeper can be downloaded many times a
-day.
+Local copies are hashed in place. Remote readback streams at most the
+recorded size into scratch and never lists the folder. In addition to the
+retries, each class at each location has at most three keeper reads per run.
+No check reads a file twice. An empty location (`keeper-all-missing`), an
+unreadable file (`keeper-unreadable`, `keeper-unverifiable` or
+`keeper-readback-failed`) or a spent budget (`keeper-check-budget-exhausted`)
+never grants permission to delete. A new run must check its keepers again.
 
 The download is staged in one private `keeper-check-*` directory under the
 scheduler state directory and deleted as soon as it is hashed, so the extra

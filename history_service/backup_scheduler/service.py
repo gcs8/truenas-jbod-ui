@@ -582,7 +582,7 @@ class BackupScheduler:
             verified_full = self._validated_verified_full_receipt(persisted_receipt)
             if verified_full is not None:
                 self._status["verified_full"] = verified_full
-            elif "verified_full" in payload:
+            if ("verified_full" in payload and verified_full is None) or payload.get("full_warnings", []) != self._full_warnings():
                 # The shared receipt is consumed independently by history. Keep
                 # its on-disk view synchronized with the catalog during startup
                 # instead of merely rejecting stale evidence in memory.
@@ -612,7 +612,7 @@ class BackupScheduler:
             or not record.verified
             or self.catalog.is_deletion_claimed(artifact_id)
             or self._artifact_state(record, meta) != "ok"
-            or meta.get("history_replacement") is not True
+            or HISTORY_GROUP not in (_contents(record, meta) or ())
             or _iso(record.created_at) != created_at
         ):
             return None
@@ -629,6 +629,7 @@ class BackupScheduler:
         with self._state_lock:
             payload = {
                 "schema_version": STATUS_SCHEMA_VERSION,
+                "full_warnings": self._full_warnings(),
                 "updated_at": _iso(self._clock()),
                 "classes": self._status["classes"],
                 "targets": {
@@ -889,14 +890,13 @@ class BackupScheduler:
                 size=int(status["last_size_bytes"]),
                 sha256=str(status["last_sha256"]),
                 verified=True,  # the runner preflighted and hashed the published file
+                contents=runner.last_contents,
                 change_ids=tuple(change_ids),
             )
             self.catalog.add(record, now=started)
-            can_replace_history = self._full_can_replace_history_snapshots(
-                backup_class, status
-            )
-            manifest = getattr(runner, "last_manifest", None) or {}
-            artifact_meta = _manifest_meta(manifest, self.groups[backup_class])
+            groups = sorted(record.contents or ())
+            can_replace_history = backup_class == "full" and HISTORY_GROUP in groups
+            artifact_meta = _manifest_meta(runner.last_manifest or {}, groups)
             artifact_meta["history_replacement"] = can_replace_history
             with self._state_lock:
                 self._meta[record.artifact_id] = artifact_meta
@@ -906,7 +906,7 @@ class BackupScheduler:
                     self._status["verified_full"] = {
                         "artifact_id": record.artifact_id,
                         "created_at": _iso(record.created_at),
-                        "included_groups": list(self.groups[backup_class]),
+                        "included_groups": groups,
                     }
         except Exception as exc:
             self._record_class(backup_class, RunRecord(at=_iso(started) or "", ok=False, detail=describe_error(exc)))
@@ -917,6 +917,10 @@ class BackupScheduler:
             backup_class,
             RunRecord(at=_iso(started) or "", ok=True, detail=detail, artifact_id=record.artifact_id),
         )
+        self._clean_up_after_backup(record, can_replace_history)
+        return record
+
+    def _clean_up_after_backup(self, record: ArtifactRecord, can_replace_history: bool) -> None:
         grooming_succeeded = False
         # Local FULL payload reads made by grooming's keeper check in this run
         # (None when the read did not complete). The sidecar credit below
@@ -926,7 +930,7 @@ class BackupScheduler:
             grooming = self._groom_locked(local_digests)
             grooming_succeeded = grooming is None or grooming.location_complete(LOCAL_LOCATION)
         except Exception as exc:  # noqa: BLE001 - grooming failure never fails the backup
-            logger.warning("Backup grooming failed after %s backup (%s).", backup_class, type(exc).__name__)
+            logger.warning("Backup grooming failed after %s backup (%s).", record.backup_class, type(exc).__name__)
         if can_replace_history and grooming_succeeded:
             try:
                 verified_fulls = self._verify_local_full_candidates(local_digests)
@@ -951,23 +955,6 @@ class BackupScheduler:
                         full_copy_count,
                         "copy remains" if full_copy_count == 1 else "copies remain",
                     )
-        return record
-
-    def _full_can_replace_history_snapshots(
-        self,
-        backup_class: str,
-        runner_status: Mapping[str, Any],
-    ) -> bool:
-        included = runner_status.get("included_groups")
-        absent = runner_status.get("last_absent_groups")
-        return (
-            backup_class == "full"
-            and isinstance(included, list)
-            and isinstance(absent, list)
-            and HISTORY_GROUP in included
-            and HISTORY_GROUP not in absent
-            and set(included) == set(self.groups["full"])
-        )
 
     def _history_snapshot_specs(self) -> tuple[tuple[Path, re.Pattern[str]], ...]:
         backup_dir = self.paths.history_backup_dir
@@ -1033,7 +1020,10 @@ class BackupScheduler:
         verified: list[ArtifactRecord] = []
         attempts = len(prior)
         downgraded = False
+        missing = []
         for artifact in reversed(self.catalog.list(backup_class="full", location=LOCAL_LOCATION)):
+            if len(verified) >= HISTORY_REPLACEMENT_COPIES:
+                break
             reused = artifact.artifact_id in prior
             unused.discard(artifact.artifact_id)
             if not reused and attempts >= HISTORY_REPLACEMENT_COPIES:
@@ -1043,7 +1033,7 @@ class BackupScheduler:
             if self.catalog.is_deletion_claimed(artifact.artifact_id):
                 continue
             meta = metadata.get(artifact.artifact_id) or {}
-            if meta.get("history_replacement") is not True or self._artifact_state(artifact, meta) != "ok":
+            if HISTORY_GROUP not in (_contents(artifact, meta) or ()) or self._artifact_state(artifact, meta) != "ok":
                 continue
             if reused:
                 observed = prior[artifact.artifact_id]
@@ -1054,7 +1044,8 @@ class BackupScheduler:
                 try:
                     observed = local_payload_digest(artifact, local)
                 except FileNotFoundError:
-                    observed = (-1, "")
+                    missing.append(artifact)
+                    continue
                 except KeeperCheckUnavailable as exc:
                     logger.warning("A local FULL earned no history sidecar credit (%s).", exc.reason)
                     continue
@@ -1067,6 +1058,11 @@ class BackupScheduler:
                 downgraded = True
                 continue
             verified.append(artifact)
+        if verified:
+            for artifact in missing:
+                with contextlib.suppress(CatalogError):
+                    self.catalog.mark_unverified(artifact.artifact_id)
+                    downgraded = True
         if downgraded:
             self._write_status()
         return verified
@@ -1224,6 +1220,7 @@ class BackupScheduler:
             sha256=stored.sha256,
             verified=bool(stored.verified),
             change_ids=source.change_ids,
+            contents=source.contents,
             preserved=preserved,
             preserve_reason=(
                 "Remote publication has uncertain directory durability; verify before releasing preservation."
@@ -1337,9 +1334,35 @@ class BackupScheduler:
                 )
         return rules
 
+    def _legacy_contents(self) -> dict[str, frozenset[str]]:
+        with self._state_lock:
+            return {r.artifact_id: groups for r in self.catalog.list() if r.contents is None
+                    and (groups := _contents(r, self._meta.get(r.artifact_id, {}))) is not None}
+
+    def _full_warnings(self) -> list[str]:
+        labels = {LOCAL_LOCATION: "Local", **{t.target_id: t.label for t in self.policy.enabled_targets()}}
+        warnings = []
+        with self._state_lock:
+            claimed = {r.artifact_id for r, _, _ in self.catalog.claimed_deletions()}
+            for location, label in labels.items():
+                copies = [_contents(r, self._meta.get(r.artifact_id, {}))
+                          for r in self.catalog.list(backup_class="full", location=location)
+                          if r.artifact_id not in claimed]
+                if not copies:
+                    continue
+                newest = copies.pop()
+                seen = set().union(*(g for g in copies if g is not None))
+                if newest is None:
+                    warnings.append(f"{label}: newest FULL contents unknown.")
+                elif missing := seen - newest:
+                    names = [_GROUP_NAMES.get(k, k) for k in sorted(missing)]
+                    warnings.append(f"{label}: newest FULL lacks {', '.join(names)}.")
+        return warnings
+
     def _manager(self, local_digests: _LocalReads | None = None) -> LifecycleManager:
         return LifecycleManager(
-            self.catalog, self.retention_rules(), payload_digest=self._keeper_digest(local_digests)
+            self.catalog, self.retention_rules(), payload_digest=self._keeper_digest(local_digests),
+            legacy_contents=self._legacy_contents(),
         )
 
     def _keeper_digest(self, local_digests: _LocalReads | None = None) -> PayloadDigest:
@@ -1434,6 +1457,11 @@ class BackupScheduler:
         return result
 
     def _record_grooming_result(self, result: Any) -> None:
+        with self._state_lock:
+            for item in (*result.deleted, *result.already_missing):
+                self._meta.pop(item.record.artifact_id, None)
+            if result.deleted or result.already_missing:
+                self._save_meta()
         failed_locations = dict(result.failed_locations)
         if result.failed is not None and result.error and result.failed.record.location not in failed_locations:
             # A location that opened but then failed a deletion or claim stopped the run.
@@ -1600,7 +1628,7 @@ class BackupScheduler:
         ]
         payload["inspect"] = (
             {
-                "groups": meta.get("groups") or [],
+                "groups": sorted(record.contents) if record.contents is not None else meta.get("groups") or [],
                 "encrypted": True,
                 "schema_version": meta.get("schema_version"),
                 "app_version": meta.get("app_version"),
@@ -1694,6 +1722,7 @@ class BackupScheduler:
                 for record in reversed(records)
             ],
             "storage": storage,
+            "full_warnings": self._full_warnings(),
             "grooming": grooming,
         }
 
@@ -1992,6 +2021,25 @@ def _verify_result(value: Mapping[str, Any]) -> tuple[bool, str | None]:
 
 
 _VERIFY_OUTCOMES = frozenset({"matched", "mismatch", "not_read"})
+
+
+_GROUP_NAMES = {"config_file": "Config", "mapping_file": "Mappings", "history_db": "History",
+                "profile_file": "Profiles", "runtime_overrides_file": "Runtime overrides",
+                "slot_detail_file": "Slot details", "sas_fabric_alias_file": "SAS aliases"}
+
+
+def _contents(record: ArtifactRecord, meta: Mapping[str, Any]) -> frozenset[str] | None:
+    if record.contents is not None:
+        return record.contents
+    # Legacy details listed selections, not presence. Never infer optional files.
+    groups = meta.get("groups")
+    history = meta.get("history_replacement") is True
+    if not isinstance(groups, list) and not history:
+        return None
+    known = {HISTORY_GROUP} if history else set()
+    if isinstance(groups, list) and "config_file" in groups:
+        known.add("config_file")
+    return frozenset(known)
 
 
 # Metadata that describes the archive content and so holds for every copy of it.

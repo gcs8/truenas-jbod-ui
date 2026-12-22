@@ -26,6 +26,7 @@ from history_service.backup_archive.lifecycle import (
     RetentionRule,
     local_target_resolver,
     reconcile,
+    deletion_plan,
 )
 
 NOW = datetime(2026, 9, 24, 12, 0, tzinfo=timezone.utc)
@@ -86,6 +87,7 @@ def make_record(
         size=100 + index,
         sha256=hashlib.sha256(name.encode()).hexdigest(),
         verified=verified,
+        contents=frozenset({"config_file"}),
         **extra,
     )
 
@@ -369,6 +371,53 @@ class LifecyclePlanTests(CatalogCase):
     def planned_ids(self, plan: GroomingPlan) -> list[str]:
         return [item.record.artifact_id for item in plan.items]
 
+    def test_covering_copies_table(self):
+        # Newest to oldest. '?' is unknown; a and b together cannot replace ab.
+        for series, keep, age, expected in [
+            (["a", "b", "ab"], 1, None, []), (["ab", "a", "b"], 1, None, [1, 2]),
+            (["?", "a", "a"], 1, None, [2]), (["a", "b", "?"], 1, None, []),
+            (["ab", "?", "b"], 1, None, [1, 2]), (["a", "a", "b", "a"], 2, None, [3]),
+            (["a", "ab", "a", "a", "b"], None, 1, [3]),
+        ]:
+            with self.subTest(series=series, keep=keep):
+                records = [make_record(i) for i in range(len(series))]
+                groups = {r.artifact_id: frozenset(g) for r, g in zip(records, series) if g != "?"}
+                rule = RetentionRule("config", "local", keep, timedelta(days=age) if age else None)
+                plan = deletion_plan(records, groups, rule, NOW)
+                self.assertCountEqual([i.record for i in plan.items], [records[i] for i in expected])
+
+    def test_random_rotations_against_brute_force(self):
+        import random
+
+        rng = random.Random(1965)
+        for _ in range(100):
+            keep = rng.choice([None, 1, 2, 4])
+            age = timedelta(days=rng.randrange(1, 6)) if not keep or rng.randrange(2) else None
+            rule = RetentionRule("config", "local", keep, age)
+            live, contents, claimed = [], {}, set()
+            for day in range(30, 0, -1):
+                r = make_record(day, preserved=rng.random() < .1)
+                live.append(r)
+                if rng.random() < .1:
+                    claimed.add(r.artifact_id)
+                if rng.random() < .9:
+                    contents[r.artifact_id] = frozenset(g for g in "abc" if rng.randrange(2))
+                now = r.created_at
+                plan = deletion_plan(live, contents, rule, now, claimed=claimed)
+                victims = {i.record for i in plan.items}
+                active = [x for x in live if x.artifact_id not in claimed]
+                seen = set().union(*(contents.get(x.artifact_id, ()) for x in active))
+                for x in active:
+                    need = contents.get(x.artifact_id, seen)
+                    newer = [k for k in active if k.created_at > x.created_at and not k.preserved
+                             and k.artifact_id in contents and need <= contents[k.artifact_id]]
+                    required = min(keep or 99, 3 if age and now - x.created_at > age else 99)
+                    self.assertEqual(x in victims, not x.preserved and len(newer) >= required)
+                    if x in victims:
+                        self.assertGreaterEqual(len(set(newer) - victims), required)
+                self.assertTrue(victims <= set(active))
+                live = [x for x in live if x not in victims]
+
     def test_keep_30_local_and_90_remote(self) -> None:
         local = self.add_series(40, location="local")
         remote = self.add_series(100, location="nas-1")
@@ -396,8 +445,8 @@ class LifecyclePlanTests(CatalogCase):
         self.assertNotIn(oldest.artifact_id, ids)
         self.assertNotIn(records[0].artifact_id, ids)
         # Pinned copies do not use keep_count slots: records 1..3 are kept, 4..8 go.
-        # Record 3 is 3 days old, past max_age 2d, so it goes too; 1 and 2 are within age.
-        self.assertEqual(ids, [r.artifact_id for r in reversed(records[3:9])])
+        # Record 3 is past the limit but still inside the three-copy age floor.
+        self.assertEqual(ids, [r.artifact_id for r in reversed(records[4:9])])
 
     def test_unpreserve_returns_to_grooming(self) -> None:
         records = self.add_series(5)
@@ -414,7 +463,8 @@ class LifecyclePlanTests(CatalogCase):
         # Age removes 5..9 (> 4.5 days); count alone would remove 7..9.
         self.assertEqual(set(self.planned_ids(plan)), {r.artifact_id for r in records[5:]})
         by_id = {item.record.artifact_id: item.reason for item in plan.items}
-        self.assertIn("keep_count", by_id[records[9].artifact_id])
+        # Only five stay. The age rule, not seven survivors, justifies these deletions.
+        self.assertNotIn("keep_count", by_id[records[9].artifact_id])
         self.assertIn("max_age", by_id[records[9].artifact_id])
         self.assertNotIn("keep_count", by_id[records[5].artifact_id])
         count_only = self.manager(RetentionRule("config", "nas-1", keep_count=7)).plan(NOW)
@@ -423,12 +473,11 @@ class LifecyclePlanTests(CatalogCase):
         self.assertEqual(age_only.items, ())
 
     def test_newest_verified_copy_is_guarded(self) -> None:
-        records = self.add_series(3, age=None)
+        records = self.add_series(5)
         plan = self.manager(RetentionRule("config", "local", max_age=timedelta(hours=1))).plan(NOW + timedelta(days=30))
-        self.assertEqual(self.planned_ids(plan), [records[2].artifact_id, records[1].artifact_id])
-        self.assertEqual([item.record.artifact_id for item in plan.guarded], [records[0].artifact_id])
+        self.assertEqual(self.planned_ids(plan), [records[4].artifact_id, records[3].artifact_id])
         zero = self.manager(RetentionRule("config", "local", keep_count=0)).plan(NOW)
-        self.assertNotIn(records[0].artifact_id, self.planned_ids(zero))
+        self.assertEqual([i.record for i in zero.guarded], [records[0]])
 
     def test_guard_skips_unverified_newer_copies(self) -> None:
         verified = self.catalog.add(make_record(5), now=NOW)
@@ -538,11 +587,18 @@ class LifecycleApplyTests(CatalogCase):
     def test_apply_stops_on_first_unexpected_error(self) -> None:
         plan = self.manager.plan(NOW)
         failing = self.remote_records[6]
-        self.remote.fail_on.add(failing.name)
+        original = self.remote.delete
+
+        def unexpected(name):
+            if name == failing.name:
+                raise RuntimeError("unexpected target failure")
+            original(name)
+
+        self.remote.delete = unexpected
         result = self.manager.apply(plan, self.resolver)
         self.assertFalse(result.complete)
         self.assertEqual(result.failed.record.artifact_id, failing.artifact_id)
-        self.assertIn("PermissionError", result.error)
+        self.assertIn("RuntimeError", result.error)
         index = [i.record.artifact_id for i in plan.items].index(failing.artifact_id)
         self.assertEqual(result.deleted, plan.items[:index])
         self.assertEqual(result.not_attempted, plan.items[index + 1:])
@@ -710,7 +766,8 @@ class LifecycleApplyTests(CatalogCase):
         plan = self.manager.plan(NOW)
         failing = self.remote_records[6]
         self.remote.fail_on.add(failing.name)
-        self.manager.apply(plan, self.resolver)
+        result = self.manager.apply(plan, self.resolver)
+        self.assertEqual([i for i in plan.items if i.record != failing], list(result.deleted))
         self.assertFalse(self.catalog.is_deletion_claimed(failing.artifact_id))
         pinned = self.catalog.set_preserve(failing.artifact_id, reason="keep", actor="admin")
         self.assertTrue(pinned.preserved)
@@ -882,6 +939,7 @@ class KeeperPayloadCheckTests(CatalogCase):
             size=len(content),
             sha256=hashlib.sha256(content).hexdigest(),
             verified=True,
+            contents=frozenset({"history_db"}),
         )
         return self.catalog.add(record, now=NOW), path
 
