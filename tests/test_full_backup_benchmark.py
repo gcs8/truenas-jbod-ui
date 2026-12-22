@@ -608,6 +608,7 @@ class BenchmarkSourceProvenanceTests(unittest.TestCase):
         "history_service/backup_tar.py",
         "history_service/backup_json.py",
         "history_service/backup_known_hosts.py",
+        "history_service/backup_archive/contents.py",
         "history_service/backup_archive/documents.py",
         "history_service/backup_archive/stream_envelope.py",
     )
