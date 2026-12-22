@@ -269,7 +269,7 @@ function bodySource(source, name) {
 }
 
 test("a slot held for a missing saved drive names it and offers no History", () => {
-  const text = "Saved drive SANITIZED-B was not reported.";
+  const text = "No drive with the saved serial SANITIZED-B was found for this view.";
   const held = { slot_index: 1, occupied: false, presence_known: false, state: "unknown", source: "placeholder", description: text };
   const fns = load(["storageViewRuntimeTileSummary", "storageViewRuntimeSecondaryLabel"]);
   assert.equal(fns.storageViewRuntimeTileSummary(held, { kind: "nvme_carrier" }), text);

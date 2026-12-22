@@ -48,16 +48,27 @@ def place_candidates(
     waiting = [row for row in rows[slot_count:] if isinstance(row, dict)]
     waiting += [candidate for group in matched.values() for candidate in group]
     slots = (rows + [None] * slot_count)[:slot_count]
-    # Empty slots first, then the slots held for a missing drive.
-    free = sorted((i for i, row in enumerate(slots) if not isinstance(row, dict)), key=lambda i: slots[i] is not None)
-    for index, candidate in zip(free, waiting):
+    open_slots = [index for index, row in enumerate(slots) if not isinstance(row, dict)]
+    # When every open slot fills anyway, keep slot order: a stale saved serial then moves no drive.
+    fills_view = len(waiting) >= len(open_slots)
+    while waiting and open_slots:
+        candidate = waiting.pop(0)
+        # A drive that matches a saved value takes a held slot first, a pool-only match an empty one.
+        pool_only = candidate["_placement_key"].startswith("pool match")
+        index = open_slots[0] if fills_view else min(open_slots, key=lambda i: (slots[i] is None) != pool_only)
+        open_slots.remove(index)
         slots[index] = candidate
-    return slots, [row for row in rows if isinstance(row, str)], waiting[len(free):]
+    return slots, [row for row in rows if isinstance(row, str)], waiting
+
+
+def missing_drive_text(serial: str) -> str:
+    """Only what is known: another drive may sit in the slot, or this one may not report its serial."""
+    return f"No drive with the saved serial {serial} was found for this view."
 
 
 def placement_warnings(label: str, missing: list[str], unplaced: list[Candidate]) -> tuple[list[str], list[dict[str, str | None]]]:
     """What the page says about a view, and the unplaced drives as data that an export can mask."""
-    warnings = [f"{label}: saved drive {serial} was not reported." for serial in missing]
+    warnings = [f"{label}: {missing_drive_text(serial)}" for serial in missing]
     drives = [
         {"serial": item.get("serial"), "device_name": (item.get("device_names") or [item["candidate_id"]])[0]}
         for item in unplaced

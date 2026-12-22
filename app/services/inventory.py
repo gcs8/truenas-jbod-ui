@@ -140,7 +140,7 @@ from app.services.profile_registry import (
     UNIFI_UNVR_FRONT_4_PROFILE_ID,
     UNIFI_UNVR_PRO_FRONT_7_PROFILE_ID,
 )
-from app.services.storage_view_placement import place_candidates, placement_warnings, saved_values
+from app.services.storage_view_placement import missing_drive_text, place_candidates, placement_warnings, saved_values
 from app.services.storage_view_templates import get_storage_view_template
 from app.services.storage_views import (
     build_storage_view_rows,
@@ -4861,7 +4861,7 @@ class InventoryService(
                 occupied=False,
                 presence_known=candidate is None,
                 state="unknown" if candidate else "empty",
-                description=f"Saved drive {candidate} was not reported." if candidate else None,
+                description=missing_drive_text(candidate) if candidate else None,
                 source="placeholder",
                 assignment_rank=assignment_rank,
                 placement_key=f"layout slot {assignment_rank}",

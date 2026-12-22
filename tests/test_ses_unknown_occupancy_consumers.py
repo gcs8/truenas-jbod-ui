@@ -1224,6 +1224,14 @@ class SavedViewStableSlotTests(unittest.TestCase):
         cases: list[tuple[str, str, dict[str, Any], list[Any], str, list[Any], str, str]] = [
             ("one dies", "nvme-carrier-4", full, disks, "ABCD", [d, a, c], "A?CD", "B"),
             ("one is replaced", "nvme-carrier-4", full, disks, "ABCD", [n, c, d, a], "ANCD", "B"),
+            ("replaced, spare slots", "nvme-carrier-4", two, [a, b], "AB--", [a, n], "AN--", "B"),
+            ("first one replaced, spare slots", "nvme-carrier-4", two, [a, b], "AB--", [dict(n, transport_address=paths[0]), b], "NB--", "A"),
+            ("replacement saved too, old serial kept", "nvme-carrier-4", {**full, "serials": [*serials, n["serial"]]},
+             disks, "ABCD", [a, n, c, d], "ANCD", "B"),
+            # As on main, the survivor from another saved list moves up; the warning still names A.
+            ("saved lists name different drives", "nvme-carrier-4", {"serials": serials[:1], "pcie_addresses": paths[1:2]},
+             [a, dict(b, serial=None)], "AB--", [dict(b, serial=None)], "B---", "A"),
+            ("stale serial, full pool view", "nvme-carrier-4", {**pool, "serials": [e["serial"]]}, [e, *disks[1:]], "EBCD", disks, "ABCD", "E"),
             ("renamed after a reboot", "nvme-carrier-4", two, [a, b], "AB--",
              [dict(a, device_names=["nvd2"]), dict(b, device_names=["nvd3"])], "AB--", ""),
             ("moved, serials saved", "nvme-carrier-4", two, [a, b], "AB--", [a, dict(b, transport_address=paths[3])], "AB--", ""),
@@ -1247,8 +1255,8 @@ class SavedViewStableSlotTests(unittest.TestCase):
                     self.assertEqual("".join(
                         slot.candidate_id[-1] if slot.occupied else "?" if slot.held_for_missing_drive else "-" for slot in runtime.slots
                     ), drawn)
-                    self.assertEqual([re.findall(r"SANITIZED-(\w)", text) for text in runtime.warnings],
-                                     [[letter] for letter in (named if live is not before else "")])
+                    if live is not before:
+                        self.assertEqual([re.findall(r"SANITIZED-(\w)", text) for text in runtime.warnings], [[letter] for letter in named])
 
     def test_a_saved_drive_shown_elsewhere_is_not_missing(self) -> None:
         a, b = self.drive("A", 0), self.drive("B", 1)

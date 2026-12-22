@@ -1109,7 +1109,7 @@ class StorageViewRuntimeSlot(BaseModel):
 
     @property
     def held_for_missing_drive(self) -> bool:
-        """A saved view keeps this slot for a drive that was not reported (#1956): display only."""
+        """A saved view keeps this slot for a drive that was not found (#1956): display only."""
         return self.source == "placeholder" and slot_occupancy(self) == "unknown" and not self.manual_mapping_only
 
 
