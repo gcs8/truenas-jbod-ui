@@ -47,11 +47,12 @@ from history_service.diagnostics import (
 )
 from app.models.domain import slot_occupancy
 from app.request_context import request_id_headers
-from app.services.file_lock import FolderPresenceLock
+from app.services.file_lock import HeldFileLock
 from app.metrics import (
     observe_history_collection_run,
     observe_history_retention_run,
     set_history_collection_schedule_overrun,
+    set_history_collection_status,
     set_history_collector_running,
 )
 from history_service.domain import (
@@ -157,6 +158,22 @@ class HistoryCollectionAlreadyRunning(RuntimeError):
 
 HISTORY_COLLECTOR_STANDBY_NOTICE = (
     "This copy of History is not collecting because another one is."
+)
+HISTORY_NOT_COLLECTED_REASON = (
+    "Another copy of History should be collecting, but has not finished a collection for too long."
+)
+# What a waiting copy repeats from the copy that collects, so that its status,
+# its metrics and the alerts on them follow the readings in the database.
+SHARED_PASS_FIELDS = (
+    "last_success_at",
+    "last_inventory_at",
+    "last_fast_metrics_at",
+    "last_slow_metrics_at",
+    "last_smart_failure_evidence_disks",
+    "last_smart_failure_evidence_at",
+    "last_max_temperature_celsius",
+    "last_temperature_evidence_at",
+    "last_smart_evidence_at",
 )
 
 
@@ -295,7 +312,9 @@ class HistoryCollector:
             if self.settings.sqlite_path == ":memory:"
             else Path(self.settings.sqlite_path).with_name(f".{Path(self.settings.sqlite_path).name}.collector.lock")
         )
-        self._collector_lock = FolderPresenceLock(collector_lock_path)
+        self._collector_lock = HeldFileLock(collector_lock_path)
+        # The collecting copy's note this copy last took over; see _follow_collecting_copy.
+        self._collector_note = self._collector_lock.read_note()
         self._collection_yielded_logged = False
         # Fresh/forced reads that timed out here but that the main UI may still
         # be working on, keyed by request scope: (abandoned_at, hold_until) on
@@ -336,7 +355,6 @@ class HistoryCollector:
         if task:
             if self._task is task:
                 self._task = None
-        self._collector_lock.close()
         set_history_collector_running(HISTORY_METRICS_SERVICE_NAME, False)
 
     async def run_once(
@@ -854,6 +872,7 @@ class HistoryCollector:
         self.clear_failure_diagnostics()
         self._set_collection_activity("collection completed")
         self._clear_background_failure_backoff()
+        self._collector_lock.write_note(json.dumps({name: getattr(self, name) for name in SHARED_PASS_FIELDS}))
 
     @property
     def _pending_smart_metric_scopes(self) -> dict[tuple[str, str | None], frozenset[str]]:
@@ -882,6 +901,11 @@ class HistoryCollector:
             return COLLECTION_PAUSED_REASON
         if self.background_consecutive_failures > 0:
             return "The last background collection failed."
+        if self._collector_lock.held_elsewhere:
+            # Two missed intervals plus the longest pause after failures.
+            limit = 2 * self.settings.poll_interval_seconds + self.settings.failure_backoff_max_seconds
+            if utcnow() - datetime.fromisoformat(self.last_success_at or self.started_at) > timedelta(seconds=limit):
+                return HISTORY_NOT_COLLECTED_REASON
         if self.last_retention_error_kind == "database_read_only":
             return "The history database is read-only."
         if self.retention_consecutive_failures >= 2:
@@ -976,7 +1000,7 @@ class HistoryCollector:
             "sqlite_path": self.settings.sqlite_path,
             "collector_standby_notice": (
                 HISTORY_COLLECTOR_STANDBY_NOTICE
-                if self._collector_lock.contested
+                if self._collector_lock.held_elsewhere
                 else None
             ),
             # Quarantine recovery is durable state, not collector state: a fresh
@@ -1184,7 +1208,34 @@ class HistoryCollector:
         try:
             await self._run_loop_body()
         finally:
-            self._collector_lock.close()
+            self._collector_lock.release()
+
+    def _follow_collecting_copy(self) -> None:
+        """Repeat what the collecting copy last read, and drop this copy's own old failures.
+
+        Only once another copy has finished a pass since: while none of them can
+        collect, each keeps its failure, so health and the alerts still say so.
+        """
+        note = self._collector_lock.read_note()
+        if note != self._collector_note and not self.collection_running:
+            try:
+                values = {name: json.loads(note).get(name) for name in SHARED_PASS_FIELDS}
+            except (ValueError, AttributeError):
+                return  # Half written; the next check reads it again.
+            self._collector_note = note
+            for name, value in values.items():
+                setattr(self, name, value)
+            self.clear_failure_diagnostics()
+            self._clear_background_failure_backoff()
+            self.next_collection_at = None
+            self._scope_collection_degraded_reason = self._smart_metric_degraded_reason = None
+            self._pending_smart_metric_bays = {}
+            self.last_retention_error = self.last_retention_error_kind = self.last_retention_skip_until = None
+            self.retention_consecutive_failures = self._index_build_failures = 0
+            self._index_build_waiting_for_space = False
+        elif not self._collector_lock.held_elsewhere:
+            return
+        set_history_collection_status(HISTORY_METRICS_SERVICE_NAME, self.status())
 
     async def _run_loop_body(self) -> None:
         if self.settings.startup_grace_seconds > 0:
@@ -1197,12 +1248,14 @@ class HistoryCollector:
         while not self._stopping.is_set():
             if self.background_backoff_seconds_remaining > 0:
                 await self._wait_stopping(min(max(1.0, self.background_backoff_seconds_remaining), 30.0))
+                await asyncio.to_thread(self._follow_collecting_copy)
                 continue
-            if await asyncio.to_thread(self._collector_lock.check):
+            if not await asyncio.to_thread(self._collector_lock.acquire):
                 if not self._collection_yielded_logged:
                     logger.info("%s", HISTORY_COLLECTOR_STANDBY_NOTICE)
                     self._collection_yielded_logged = True
-                await self._wait_stopping(self._poll_interval())
+                await asyncio.to_thread(self._follow_collecting_copy)
+                await self._wait_stopping(min(self._poll_interval(), 30.0))
                 continue
             if self._collection_yielded_logged:
                 logger.info("Acquired the history collector lock; starting collection.")
@@ -1277,7 +1330,8 @@ class HistoryCollector:
                 self.last_error = str(exc)
                 self.record_failure_diagnostics(exc)
                 self._record_background_failure(utcnow())
-                self._collector_lock.close()
+                self._collector_note = self._collector_lock.read_note()
+                self._collector_lock.release()
                 observe_history_collection_run(
                     service_name=HISTORY_METRICS_SERVICE_NAME,
                     result="error",

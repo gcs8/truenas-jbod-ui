@@ -723,15 +723,9 @@ async def healthz() -> JSONResponse:
         logger.warning("History health could not size the database: %s", exc)
         database_size_bytes = None
         degraded_reason = degraded_reason or SEGMENT_CATALOG_UNREADABLE_REASON
-    standby_notice = collector_status.get("collector_standby_notice")
-    detail = (
-        f"{degraded_reason} {standby_notice}"
-        if degraded_reason and standby_notice
-        else (degraded_reason or standby_notice)
-    )
     payload = {
         "status": "degraded" if degraded_reason else "ok",
-        "detail": detail,
+        "detail": degraded_reason or collector_status.get("collector_standby_notice"),
         "collector": collector_status,
         "database_size_bytes": database_size_bytes,
         # Informational only; it never changes status above (#864).

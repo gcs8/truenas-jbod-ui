@@ -5,8 +5,8 @@ import logging
 import os
 import stat
 import threading
-from collections.abc import Callable, Iterator, Mapping
-from contextlib import AbstractContextManager, contextmanager
+from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any, Literal
 
@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field, PrivateAttr, ValidationError, field_valid
 
 from app.models.domain import SmartSummaryView, utcnow
 from app.services.atomic_write import write_atomically
-from app.services.file_lock import shared_path_lock, writer_lock
+from app.services.file_lock import SAVE_LOCK_SECONDS, FileLockBusy, acquire_file_lock
 from app.services.json_state_budget import BudgetedJsonSource, JsonStateFileRefused
 
 logger = logging.getLogger(__name__)
@@ -107,13 +107,10 @@ _FileIdentityKey = tuple[int, int, int, int]
 class SlotDetailStore:
     """Persist stable slot and SMART detail fields in a small local JSON file."""
 
-    writer_lock_timeout_seconds = 2.0
-    _WRITER_LOCK_POLL_SECONDS = 0.02
-
     def __init__(self, file_path: str) -> None:
         self.file_path = Path(file_path)
         self.file_path.parent.mkdir(parents=True, exist_ok=True)
-        self._lock = shared_path_lock(self.file_path)
+        self._lock = threading.Lock()
         self._cache_lock = threading.Lock()
         self._cached_stat: _StatKey | None = None
         self._cached_entries: dict[str, SlotDetailCacheEntry] = {}
@@ -121,23 +118,6 @@ class SlotDetailStore:
         self._cached_content_json: dict[str, str] = {}
         self._internal_read_thread: int | None = None
         self._write_context: tuple[dict[int, dict[str, Any]], dict[int, str]] | None = None
-
-    @property
-    def writer_lock_path(self) -> Path:
-        return self.file_path.with_name(self.file_path.name + ".lock")
-
-    @contextmanager
-    def _writer_transaction(self) -> Iterator[bool]:
-        with writer_lock(
-            self.writer_lock_path,
-            self._lock,
-            timeout=self.writer_lock_timeout_seconds,
-            poll_seconds=self._WRITER_LOCK_POLL_SECONDS,
-            bound_thread_lock=False,
-            allow_unlocked=True,
-            skip_busy=True,
-        ) as acquired:
-            yield acquired
 
     @staticmethod
     def _stat_key_from_result(stat_result: os.stat_result) -> _StatKey | None:
@@ -260,17 +240,15 @@ class SlotDetailStore:
         self, entries: list[SlotDetailCacheEntry], *,
         expected_entries: Mapping[str, SlotDetailCacheEntry] | None = None,
         commit_guard: Callable[[], AbstractContextManager[bool]] | None = None,
-    ) -> bool:
+    ) -> None:
         if not entries:
-            return True
+            return
         if commit_guard is not None:
             with commit_guard() as valid:
                 if not valid:
-                    return False
+                    return
 
-        with self._writer_transaction() as acquired:
-            if not acquired:
-                return False
+        def merge() -> dict[str, SlotDetailCacheEntry] | None:
             current = self._load_all_internal()
             with self._cache_lock:
                 cached_entries = self._cached_entries if self._cached_stat is not None else {}
@@ -346,16 +324,39 @@ class SlotDetailStore:
                 )
                 for key, entry in merged.items()
             ):
-                return True
+                return None
             self._write_context = (local_dumped, local_content_json)
+            return merged
+
+        self._save_if_changed(merge, **({} if commit_guard is None else {"commit_guard": commit_guard}))
+
+    def _save_if_changed(
+        self, build: Callable[[], dict[str, SlotDetailCacheEntry] | None], **write_options: Any,
+    ) -> bool:
+        """Write what ``build`` makes of the file; None means nothing to save, and takes no file lock."""
+        with self._lock:
+            before = self._current_stat_key()
+            entries = build()
+            if entries is None:
+                return False
             try:
-                if commit_guard is None:
-                    written = self._write(merged)
-                else:
-                    written = self._write(merged, commit_guard=commit_guard)
-                return True if written is None else written
+                descriptor = acquire_file_lock(
+                    self.file_path.with_name(self.file_path.name + ".lock"), SAVE_LOCK_SECONDS)
+            except FileLockBusy:
+                logger.warning("Disk details not saved: another process is still writing %s.", self.file_path)
+                self._write_context = None
+                return False
+            try:
+                if self._current_stat_key() != before:
+                    # Another process saved in the meantime: start from its file.
+                    entries = build()
+                if entries is not None:
+                    self._write(entries, **write_options)
+                return entries is not None
             finally:
                 self._write_context = None
+                if descriptor is not None:
+                    os.close(descriptor)
 
     @staticmethod
     def _dump_entry(entry: SlotDetailCacheEntry) -> dict[str, Any]:
@@ -379,22 +380,14 @@ class SlotDetailStore:
         The registry calls this at startup, so a pre-#909 cache loses its
         stored notes even for bays whose entries are never rebuilt.
         """
-        try:
-            initial = self._load_all_internal()
-        except (AttributeError, TypeError, ValidationError):
-            return 0
-        if (
-            not any(entry.system_id not in valid_system_ids for entry in initial.values())
-            and not self._holds_mapping_owned_fields(initial)
-        ):
-            return 0
-        with self._writer_transaction() as acquired:
-            if not acquired:
-                return 0
+        removed = 0
+
+        def retain() -> dict[str, SlotDetailCacheEntry] | None:
+            nonlocal removed
             try:
                 current = self._load_all_internal()
             except (AttributeError, TypeError, ValidationError):
-                return 0
+                return None
             legacy_fields = self._holds_mapping_owned_fields(current)
             retained = {
                 key: entry
@@ -402,15 +395,14 @@ class SlotDetailStore:
                 if entry.system_id in valid_system_ids
             }
             removed = len(current) - len(retained)
-            if removed or legacy_fields:
-                if not self._write(retained):
-                    return 0
-            return removed
+            return retained if removed or legacy_fields else None
+
+        return removed if self._save_if_changed(retain) else 0
 
     def _write(
         self, entries: dict[str, SlotDetailCacheEntry], *,
         commit_guard: Callable[[], AbstractContextManager[bool]] | None = None,
-    ) -> bool:
+    ) -> None:
         local_dumped, local_content_json = self._write_context or ({}, {})
         with self._cache_lock:
             cached_entries = self._cached_entries if self._cached_stat is not None else {}
@@ -450,7 +442,7 @@ class SlotDetailStore:
 
         # The store lock still owns the reload/merge/write. A caller's generation
         # guard serializes just publication with invalidation, not JSON I/O.
-        # Separate store instances share no lock, so each write stages into its
+        # Separate store instances may share no lock, so each write stages into its
         # own temporary file rather than one fixed ``.tmp`` sibling (#1063).
         committed = write_atomically(
             self.file_path,
@@ -458,7 +450,7 @@ class SlotDetailStore:
             commit_guard=commit_guard,
         )
         if not committed:
-            return False
+            return
 
         _exists, post_stat = self._current_stat_key()
         # rename(2) advances st_ctime_ns on POSIX, so match the published inode
@@ -483,4 +475,3 @@ class SlotDetailStore:
                 self._cached_content_json = next_content_json
         else:
             self._invalidate_cache()
-        return True

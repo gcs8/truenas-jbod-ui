@@ -7,6 +7,9 @@ import logging
 import os
 import secrets
 import stat
+import threading
+import time
+import weakref
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field as dataclass_field
@@ -21,7 +24,6 @@ from pydantic import ValidationError
 from app.models.domain import ManualMapping
 from app.services.profile_registry import ENCLOSURE_SUB_VIEW_PROFILE_IDS
 from app.services.config_change_journal import record_config_change
-from app.services.file_lock import shared_path_lock, writer_lock
 from app.services.json_state_budget import (
     JsonStateFileChanged,
     JsonStateFileRefused,
@@ -50,6 +52,23 @@ _DRAWER_SUB_PROFILE_IDS = frozenset(
 Identity: TypeAlias = tuple[str | None, str | None, int]
 ScopeIdentity: TypeAlias = tuple[str | None, int]
 
+# Every MappingStore on one file shares one in-process writer lock, so two
+# owners in one process serialize exactly as one shared store does (#1228).
+# Readers take no lock: replacement is atomic, so a reader that finds the file
+# changed under it has met a newer version and reads again. Entries go away
+# with the last store that uses them.
+_PATH_LOCKS: weakref.WeakValueDictionary[str, Any] = weakref.WeakValueDictionary()
+_PATH_LOCKS_GUARD = threading.Lock()
+
+# The filesystem has no flock (for example NFS without a lock manager).
+_UNSUPPORTED_LOCK_ERRNOS = frozenset({errno.ENOLCK, errno.EOPNOTSUPP, errno.ENOSYS})
+# Opening the lock path found a directory (EISDIR), a socket or a device with
+# no reader (ENXIO), or a symlink (ELOOP with O_NOFOLLOW). A link loop higher
+# in the path also gives ELOOP, so these show only that the lock path could
+# not be opened as a regular file, not what sits at its name.
+_NOT_REGULAR_LOCK_ERRNOS = frozenset({errno.ELOOP, errno.EISDIR, errno.ENXIO})
+
+
 # A read that finds the file replaced between its checks reads again, at most
 # this many times, then refuses by name rather than wait for writers to stop.
 _SOURCE_REREADS = 3
@@ -60,7 +79,17 @@ _STALE_SOURCE_ERRNOS = frozenset(
 )
 
 
-_shared_path_lock = shared_path_lock
+def _shared_path_lock(file_path: Path) -> Any:
+    key = os.path.join(
+        os.path.normcase(os.path.realpath(file_path.parent)),
+        os.path.normcase(file_path.name),
+    )
+    with _PATH_LOCKS_GUARD:
+        lock = _PATH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _PATH_LOCKS[key] = lock
+        return lock
 
 
 def resolve_physical_mapping_scope(enclosure_id: str | None) -> str | None:
@@ -405,20 +434,71 @@ class MappingStore:
         the wait for both. Reads never take the writer lock: replacement is
         atomic and every mutator rechecks its revision here.
         """
-        with writer_lock(
-            self.writer_lock_path,
-            self._lock,
-            timeout=self.writer_lock_timeout_seconds,
-            poll_seconds=self._WRITER_LOCK_POLL_SECONDS,
-            allow_unlocked=False,
-            lock_error=MappingWriterLockUnavailable,
-            unwritable_error=MappingStorageUnwritable,
-        ):
-            self._writer_thread.active = True
+        deadline = time.monotonic() + self.writer_lock_timeout_seconds
+        if not self._lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            raise MappingWriterLockUnavailable(self.writer_lock_path, "busy")
+        try:
+            descriptor = self._acquire_writer_lock(deadline)
             try:
-                yield
+                self._writer_thread.active = True
+                try:
+                    yield
+                finally:
+                    self._writer_thread.active = False
             finally:
-                self._writer_thread.active = False
+                if descriptor is not None:
+                    os.close(descriptor)
+        finally:
+            self._lock.release()
+
+    def _acquire_writer_lock(self, deadline: float) -> int | None:
+        if fcntl is None:
+            # No flock on this platform (Windows, best effort): only the
+            # shared in-process lock applies.
+            return None
+        lock_path = self.writer_lock_path
+        flags = os.O_RDWR | os.O_CREAT
+        flags |= getattr(os, "O_CLOEXEC", 0)
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+        flags |= getattr(os, "O_NONBLOCK", 0)
+        existed = os.path.lexists(lock_path)
+        try:
+            descriptor = os.open(lock_path, flags, 0o660)
+        except OSError as exc:
+            if exc.errno in _NOT_REGULAR_LOCK_ERRNOS:
+                raise MappingWriterLockUnavailable(lock_path, "not_regular") from exc
+            if existed and exc.errno in (errno.EACCES, errno.EPERM):
+                # The folder may be writable; this lock file is not.
+                raise MappingWriterLockUnavailable(lock_path, "unwritable") from exc
+            capacity_reason = describe_capacity_failure(exc, self.file_path.parent)
+            if capacity_reason is not None:
+                raise StorageDirectoryCapacityExhausted(self.file_path.parent, capacity_reason) from exc
+            if is_unwritable_error(exc):
+                raise MappingStorageUnwritable(self.file_path.parent) from exc
+            raise
+        try:
+            # os.stat and os.chmod on the descriptor (fstat/fchmod underneath)
+            # keep this separate from the temp file's os.fstat/os.fchmod
+            # proofs, whose fault-injection tests patch those two names.
+            if not stat.S_ISREG(os.stat(descriptor).st_mode):
+                raise MappingWriterLockUnavailable(lock_path, "not_regular")
+            if not existed:
+                os.chmod(descriptor, 0o660)
+            while True:
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return descriptor
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise MappingWriterLockUnavailable(lock_path, "busy") from None
+                    time.sleep(self._WRITER_LOCK_POLL_SECONDS)
+                except OSError as exc:
+                    if exc.errno in _UNSUPPORTED_LOCK_ERRNOS:
+                        raise MappingWriterLockUnavailable(lock_path, "unsupported") from exc
+                    raise
+        except BaseException:
+            os.close(descriptor)
+            raise
 
     # Kept as the exact version-1 encoder for historical fixtures and validation.
     def _slot_key(self, system_id: str | None, enclosure_id: str | None, slot: int) -> str:

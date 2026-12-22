@@ -330,18 +330,6 @@ and the mappings are not changed. Reading mappings does not need the lock.
 There is no setting that saves without it. The app log line starting
 `Mapping change refused` names the lock file and the cause.
 
-Friendly names (`data/sas_fabric_aliases.json.lock`) and the saved disk detail
-cache (`data/slot_detail_cache.json.lock`) use the same sibling lock file
-pattern when the storage supports file locks. If locks are not supported, or if
-the lock file cannot be opened (for example because it has another owner or is
-not a regular file), those two files log a warning (for unopenable lock files)
-and carry on without the lock; bay mapping saves still require a valid lock.
-Between threads of one process, saved disk details wait without a time limit,
-as before; if another process holds the disk detail lock past the 2 s wait, the
-write is skipped with a warning and returns `False` instead of reporting it as
-saved. A friendly name save that cannot get its lock within 2 s answers HTTP
-503 with a "try again" message.
-
 | The page says | What it means |
 | --- | --- |
 | `another bay mapping save is in progress` | Another save, clear or import of the same mapping file, from this or another app process, held the lock past the 2 s wait. Save again when it finishes. If it never clears, look for a stuck process using the same data folder. |
@@ -403,30 +391,29 @@ file there.
 
 ## Running more than one copy on the same folder
 
-The main UI and History still allow more than one copy to run against the same
-folder, including during a Kubernetes rolling update or with multiple web
-workers. Nothing is refused:
+Two copies may use one folder at the same time, for example during a Kubernetes
+rolling update or with several web workers.
 
-- **Main UI:** bay mappings, friendly names, and the saved disk detail cache
-  coordinate writes across processes through sibling lock files. There is no
-  shared-folder notice in the main UI.
-- **History:** every copy keeps answering reads, `/healthz` (HTTP 200), and
-  manual refreshes on any copy, including extra web workers. Only one copy
-  collects readings per database at a time using a lock file named after the
-  database (`.<database-name>.collector.lock`), so two Histories with separate
-  databases in the same folder both collect. While another copy holds the
-  database's lock, the standby copy skips scheduled collection and shows one
-  plain sentence in `/healthz` (`detail` and
-  `collector.collector_standby_notice`) and on the dashboard:
-  `This copy of History is not collecting because another one is.` When the
-  collecting copy stops, is killed, or finishes a failed collection pass, it
-  releases the lock so another copy can try on its next pass without a restart.
-  A collecting copy that hangs keeps its lock until that hung copy is stopped
-  or killed. Do not delete a running History's lock file: deleting it while
-  held allows two copies to collect at the same time.
-- **Storage without file locks (or unopenable lock files):** friendly names,
-  the disk detail cache, and History continue without the lock; bay mapping
-  saves still require a valid lock.
+- **Main UI:** bay assignments, friendly names and saved disk details are each
+  saved by one process at a time, using a lock file next to the data file
+  (`sas_fabric_aliases.json.lock`, `slot_detail_cache.json.lock`). If another
+  process keeps one for more than 2 s, a friendly name save asks you to try
+  again. A disk detail save is skipped with a warning in the log, and the next
+  reading saves it.
+- **History:** every copy answers and accepts a manual refresh, and one copy per
+  database collects. The others say `This copy of History is not collecting
+  because another one is.` and show the time of its last collection. When the
+  collecting copy stops, is killed or fails a collection, another one takes over
+  within 30 seconds.
+- **A copy that hangs** keeps the collector lock, so the others can't take over.
+  After two missed intervals plus the longest retry delay (25 minutes with the
+  defaults) they report `degraded`. Stop or restart the copy that hangs.
+- **The History lock file** is `.<database-name>.collector.lock`, next to the
+  database. Don't delete it while History runs, or two copies may collect.
+- **If a lock can't be used,** because the storage has no file locks or the lock
+  file can't be opened, names, disk details and History go on without it and the
+  log says so once. Run only one copy there. Bay assignments are refused without
+  their lock, as described above.
 
 ## SCALE shows a generic runtime profile
 
