@@ -583,6 +583,9 @@ class HistoryBackendClient:
         try:
             with urllib.request.urlopen(request, timeout=self.config.timeout_seconds) as response:
                 return response.read(), dict(response.headers.items())
+        except ValueError as exc:
+            # urlopen propagates getresponse()'s integer digit-limit error.
+            raise HistoryBackendResponseError(502, "History backend returned an invalid response.") from exc
         except urllib.error.HTTPError as exc:
             if exc.code == 503:
                 raise HistoryBackendBusyError() from exc
