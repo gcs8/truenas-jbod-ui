@@ -63,17 +63,26 @@ A live SES empty result is checked before a stored manual mapping. The mapping r
 Compare the saved serial only with a reported serial or, for older assignments,
 the disk's LUN ID. A device name, model or GPTID is not a fallback for a
 missing serial. A missing serial, or a LUN ID shown in its place, is not a
-contradiction, unless the saved serial is live on a different device. Two readings naming
-the same device describe one disk, even if their serial text differs.
+contradiction, unless the saved serial is live on a different device. Two
+readings naming the same device describe one disk, even if their serial text
+differs. An assignment by device name alone is disputed when that device is
+gone and the bay holds another disk.
 
 Resolve hardware for the whole shelf before drawing a drawer. An exact API
 slot or SES device takes precedence over bare slots and weaker hints. A
-different serial here, or the saved disk reported elsewhere on this system,
+different serial here, or the saved disk reported in another bay of this shelf,
 marks an assignment disputed. Show the unique hardware disk with its own
 health, SMART and History, not the saved disk or its note. If location or
 identity is ambiguous, show Unknown and explain why. An unread poll cannot
 reinstate a contradicted assignment. This memory lasts until agreement, a
 changed assignment or service restart. Explicit absence still means empty.
+
+A bay's own reading always wins over reports about other shelves. Those count
+only for an assigned bay without a reading of its own, and only when one source
+(SES, the API's enclosure list or its disk list) names both shelves. Shelf IDs
+are compared without `0x` and letter case. A shelf entry that shares a disk with
+this shelf may be a second view of it and is ignored, as are empty bays and
+degraded SAS addresses there.
 
 If the enclosure numbers bays incorrectly, verify the physical serial and use
 **Keep my assignment** in the dispute notice. Saving a note does not confirm.

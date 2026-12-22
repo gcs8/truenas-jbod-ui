@@ -2676,6 +2676,8 @@ class SavedMappingDisputeTests(unittest.TestCase):
                         if case == "disputed":
                             save(serial)  # An ordinary note save cannot confirm an assignment.
                             self.assertEqual(snapshot().slots[0].serial, "SER-A")
+                            with self.assertRaisesRegex(TrueNASAPIError, "Cannot confirm"):
+                                asyncio.run(service.save_mapping(0, dict(serial=serial, keep_assignment=True), shelf))
                             self.assertIsNone(slot.notes)
                             self.assertEqual(SlotStateRecord.from_snapshot_slot({}, slot.model_dump()).serial, "SER-A")
                             entry = service._build_slot_detail_entry(slot, smart_summary=SmartSummaryView(
@@ -2732,7 +2734,7 @@ class SavedMappingDisputeTests(unittest.TestCase):
         lun_a, lun_b = "aaaaaaaaaaaaaa40", "aaaaaaaaaaaaaa41"  # Neighbours share shifted lookup keys.
         for disks, devices, saved, expected, disputed in [
             # An older release saved the LUN ID; the disk now reports its serial.
-            ([("da0", "SER-A", lun_a), ("da1", "SER-B", lun_b)], ["da0", "da1"], {0: lun_a, 1: lun_b}, ["SER-A", "SER-B"], False),
+            ([("da0", "SER-A", lun_a), ("da1", "SER-B", lun_b)], ["da0", "da1"], {0: "naa." + lun_a, 1: "0x" + lun_b}, ["SER-A", "SER-B"], False),
             # A failing disk stops reporting its serial, with and without a LUN ID.
             ([("da0", "", lun_a)], ["da0"], {0: "SER-A"}, [lun_a], False),
             ([("da0", "", None)], ["da0"], {0: "SER-A"}, ["SER-A"], False),
@@ -2758,3 +2760,50 @@ class SavedMappingDisputeTests(unittest.TestCase):
             slots = service._correlate(raw, ssh, [], "enc")[0]
             self.assertEqual([slot.serial for slot in slots[:3]], ["SER-C", "SER-B", None])
             self.assertFalse(slots[1].raw_status["mapping_override_allowed"])
+
+    def test_other_shelves_only_matter_to_an_assigned_bay_without_its_own_reading(self):
+        def shelf(name, *bays):
+            return SESMapEnclosure(ses_device=f"/dev/{name}", enclosure_id=name, slots={
+                n: SESMapSlot(slot_number=n, present=True, **bay) for n, bay in enumerate(bays)})
+
+        a, b, unread = dict(device_names=["sda"]), dict(device_names=["sdb"]), {}
+        api_row = dict(elements=[dict(slot=1, dev="sda", status="OK"), dict(slot=2, dev="sdb", status="OK")])
+        for case, saved, shelves, rows, expected in [
+            ("same shelf, 0x and case", "SER-A", [shelf("ab01", a, b)], [dict(api_row, id="0xAB01")], ["SER-A", "SER-B"]),
+            ("same shelf, mapped name", "SER-A", [shelf("ab01", unread, b)], [dict(api_row, id="mapped_enclosure_0")], ["SER-A", "SER-B"]),
+            ("own reading wins", "SER-A", [shelf("ab01", a, b), shelf("ab02", a, b)], [], ["SER-A", "SER-B"]),
+            ("reported on another shelf", "SER-A", [shelf("ab01", unread, b), shelf("0xAB02", a)], [], [None, "SER-B"]),
+            ("shared SATA address there", "SER-A", [shelf("ab01", unread, b), shelf(
+                "ab02", dict(sas_address="aaaa", sas_address_degraded=True))], [], ["SER-A", "SER-B"]),
+        ]:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as root:
+                service = self._make_service("scale", root)
+                service.mapping_store.save_mapping(ManualMapping(
+                    system_id=service.system.id, enclosure_id="ab01", slot=0, serial=saved))
+                raw = TrueNASRawData(disks=[dict(name="sda", serial="SER-A", lunid="aaaa"), dict(name="sdb", serial="SER-B")],
+                                     enclosures=rows, pools=[], disk_temperatures={}, smart_test_results=[])
+                slots = service._correlate(raw, ParsedSSHData(ses_enclosures=shelves), [], "ab01")[0]
+                self.assertEqual([slot.serial for slot in slots[:2]], expected)
+
+    def test_a_reading_with_another_serial_spelling_still_finds_its_device(self):
+        with tempfile.TemporaryDirectory() as root:
+            service = self._make_service("scale", root)
+            raw = TrueNASRawData(disks=[dict(name="sda", serial="SER-A", lunid="aaaa")], enclosures=[], pools=[],
+                                 disk_temperatures={}, smart_test_results=[])
+            ssh = ParsedSSHData(ses_enclosures=[SESMapEnclosure(ses_device="/dev/sg0", enclosure_id="ab01", slots={
+                0: SESMapSlot(slot_number=0, present=True, serial="SER_A", sas_address="0xaaaa")})])
+            slot = service._correlate(raw, ssh, [], "ab01")[0][0]
+            self.assertEqual((slot.serial, slot.device_name, slot.mapping_source), ("SER-A", "sda", "sas-address"))
+
+    def test_a_note_for_a_departed_device_is_not_shown_for_the_new_disk(self):
+        with tempfile.TemporaryDirectory() as root:
+            service = self._make_service("core", root)
+            service.mapping_store.save_mapping(ManualMapping(
+                system_id=service.system.id, enclosure_id="enc", slot=0, device_name="da0", notes="old"))
+            raw = TrueNASRawData(disks=[dict(name="da1", serial="SER-B")], enclosures=[dict(id="enc", elements=[])],
+                                 pools=[], disk_temperatures={}, smart_test_results=[])
+            warnings = []
+            slot = service._correlate(raw, ParsedSSHData(ses_slot_candidates={0: dict(present=True, device_names=["da1"])}),
+                                      warnings, "enc")[0][0]
+            self.assertEqual((slot.serial, slot.notes), ("SER-B", None))
+            self.assertIn("da0", " ".join(warnings))

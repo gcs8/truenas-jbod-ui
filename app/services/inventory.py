@@ -17,7 +17,7 @@ import time
 import threading
 import weakref
 from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
-from collections import Counter, OrderedDict, deque
+from collections import Counter, OrderedDict, defaultdict, deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar, copy_context
 from dataclasses import asdict, dataclass, field, replace
@@ -91,7 +91,8 @@ from app.services.disk_sync_status import (
 )
 from app.services.inventory_accounting import DiskRetentionAccounting, build_disk_retention_accounting
 from app.services.mapping_disputes import (
-    DiskResolution, confirmation, decide_shelf, disk_key, match_manual_mapping, other_shelves, serial_key,
+    DiskResolution, api_shelves, confirmation, decide_shelf, disk_key, match_manual_mapping,
+    other_shelves, serial_key, ses_shelves, shelf_id,
 )
 from app.services.inventory_led_dispatch import InventoryLedDispatchMixin
 from app.services.inventory_ssh_failures import (
@@ -6774,8 +6775,8 @@ class InventoryService(
         keep = payload.get("keep_assignment") is True
         if expected_revision and slot_view and expected_revision == slot_view.mapping_revision:
             mapping.overrides_serial = confirmation(slot_view, mapping, requested=keep)
-            if keep and not mapping.overrides_serial:
-                raise TrueNASAPIError("Cannot confirm this assignment. Refresh and verify the disk in this bay.")
+        if keep and not mapping.overrides_serial:
+            raise TrueNASAPIError("Cannot confirm this assignment. Refresh and verify the disk in this bay.")
         # The editor's revision is bound to the disk it showed; the bay's disk
         # as the pre-write read found it is bound here, so a write prepared
         # against another disk is refused before anything is stored (#1141).
@@ -8812,7 +8813,7 @@ class InventoryService(
         bmc_inventory: BMCInventory | None = None,
     ) -> tuple[list[SlotView], list[EnclosureOption], dict[str, Any], list[list[int | None]], int, int]:
         if self.system.truenas.platform == "linux":
-            return self._correlate_linux_host(ssh_data, warnings, selected_enclosure_id, getattr(raw_data, "enclosures", ()))
+            return self._correlate_linux_host(ssh_data, warnings, selected_enclosure_id)
         if self.system.truenas.platform == "esxi":
             return self._correlate_esxi_host(ssh_data, warnings, selected_enclosure_id, bmc_inventory)
         if self.system.truenas.platform == "ipmi":
@@ -8971,20 +8972,22 @@ class InventoryService(
             bays[slot] = (raw, self._resolve_disk_for_slot(
                 slot, enclosure_id, mapping, by_key, by_slot, by_sas, raw, ssh_data, manual_only=manual_only,
             ))
-        foreign = set()
-        if scope and not manual_only and any(b.mapping for _, b in bays.values()):
-            foreign = other_shelves(scope, ssh_data, enclosures, by_key, by_sas, self.settings.layout.api_slot_number_base)
-            foreign.update(disk_key(disk) for (shelf, n), disk in by_slot.items() if shelf and n >= 0
-                           and resolve_physical_mapping_scope(shelf) not in scope.split("+"))
+        foreign = []
+        if scope and not manual_only and any(b.mapping and not b.claims for _, b in bays.values()):
+            placed = defaultdict(set)
+            for (shelf, _), disk in by_slot.items():
+                placed[shelf_id(resolve_physical_mapping_scope(shelf) or "")].add(disk_key(disk))
+            foreign = other_shelves({shelf_id(part) for part in scope.split("+")}, placed, ses_shelves(ssh_data, by_key, by_sas),
+                                    api_shelves(enclosures, by_key, self.settings.layout.api_slot_number_base))
         self._decide_bays(bays, warnings, meta, foreign)
         return bays
 
-    def _decide_bays(self, bays, warnings, meta, foreign=None):
+    def _decide_bays(self, bays, warnings, meta, foreign=()):
         base = meta.get("slot_number_base")
         decide_shelf(
             {slot: resolution for slot, (_, resolution) in bays.items()}, warnings,
             label_base=base if isinstance(base, int) else self.settings.layout.slot_number_base,
-            scope=resolve_physical_mapping_scope(meta.get("id")), foreign=foreign or set(),
+            scope=resolve_physical_mapping_scope(meta.get("id")), foreign=foreign,
             conflicts=getattr(self, "_mapping_conflicts", {}),
         )
         for raw, resolution in bays.values():
@@ -9356,7 +9359,6 @@ class InventoryService(
         ssh_data: ParsedSSHData,
         warnings: list[str],
         selected_enclosure_id: str | None,
-        enclosures=(),
     ) -> tuple[list[SlotView], list[EnclosureOption], dict[str, str | None], list[list[int | None]], int, int]:
         available_enclosures = self._build_linux_enclosure_options()
         frame = self._resolve_layout_frame(
@@ -9444,9 +9446,7 @@ class InventoryService(
                 slot, selected_option.id, mapping, disks_by_key, disks_by_slot, {}, raw_slot_status, ssh_data,
                 manual_only=_profile_is_manual_only(frame.selected_profile),
             )
-        foreign = other_shelves(selected_option.id, ssh_data, enclosures, disks_by_key, {},
-                                self.settings.layout.api_slot_number_base) if not layout_only else set()
-        self._decide_bays(bays, warnings, selected_meta, foreign)
+        self._decide_bays(bays, warnings, selected_meta)
         slot_views: list[SlotView] = []
         for slot, (raw_slot_status, resolution) in bays.items():
             disk, mapping = resolution.disk, resolution.mapping
@@ -9980,28 +9980,23 @@ class InventoryService(
                 "enclosure_name": selected_option.name,
             }
             self._merge_quantastor_ses_candidate(slot_hints, ses_candidate)
-            if ses_candidate.get("serial_hint"):
+            if mapping and ses_candidate.get("serial_hint"):
                 slot_hints["serial_hint"] = ses_candidate["serial_hint"]
             bays[slot] = slot_hints, self._resolve_disk_for_slot(
                 slot, selected_option.id, mapping, disks_by_key, disks_by_slot, disks_by_sas, slot_hints, empty_ssh,
                 manual_only=_profile_is_manual_only(frame.selected_profile),
             )
-        foreign = set()
-        if selected_hw_enclosure_id and any(b.mapping for _, b in bays.values()):
+        foreign = []
+        if selected_hw_enclosure_id and any(b.mapping and not b.claims for _, b in bays.values()):
             # Peer nodes can reuse a path. Only other shelves of this node count.
-            siblings = {shelf for shelf, owner in enclosure_owner_ids.items()
-                        if owner == selected_system_id and shelf != selected_hw_enclosure_id}
+            rows = enclosure_rows_by_owner.get(selected_system_id, {})
             records = self._build_quantastor_disk_records(raw_data, selected_system_id)
-            foreign = {disk_key(d) for d in records if d.enclosure_id in siblings and d.slot is not None}
-            aliases = set(siblings)
-            for shelf in siblings:
-                row = enclosure_rows_by_owner[selected_system_id][shelf]
-                aliases.update(str(row[k]) for k in ("id", "logicalId", "sasAddress", "wwn") if row.get(k))
-            owner_keys = {k: d for d in records for k in d.lookup_keys}
-            owner_sas = index_disks_by_sas((d, *self._disk_sas_alias_tiers(d)) for d in records)
-            foreign.update(other_shelves(selected_hw_enclosure_id, quantastor_ses_data,
-                                          [r for r in raw_data.enclosures if r.get("id") in aliases],
-                                          owner_keys, owner_sas, self.settings.layout.api_slot_number_base, allowed=aliases))
+            placed = {shelf: {disk_key(d) for d in records if d.enclosure_id == shelf} for shelf in rows}
+            seen = ses_shelves(quantastor_ses_data, {k: d for d in records for k in d.lookup_keys},
+                               index_disks_by_sas((d, *self._disk_sas_alias_tiers(d)) for d in records))
+            ses = {shelf: seen[name] for shelf, row in rows.items()
+                   for key in ("wwn", "sasAddress", "logicalId", "id") if (name := shelf_id(str(row.get(key) or ""))) in seen}
+            foreign = other_shelves({selected_hw_enclosure_id}, placed, ses)
         self._decide_bays(bays, warnings, selected_meta, foreign)
         slot_views: list[SlotView] = []
         for slot, (slot_hints, resolution) in bays.items():
@@ -15834,13 +15829,6 @@ class InventoryService(
         ):
             if not candidate:
                 continue
-            if source == "serial-hint":
-                hinted = disks_by_key.get(serial_key(candidate))
-                if hinted and serial_key(hinted.serial) == serial_key(candidate):
-                    admit(hinted, source)
-                else:
-                    result.claims[serial_key(candidate)] = candidate
-                return result
             for key in normalize_lookup_keys(str(candidate)):
                 if hinted := disks_by_key.get(key):
                     admit(hinted, source)
@@ -15849,6 +15837,8 @@ class InventoryService(
             admit(disks_by_sas.get(sas), "sas-address")
         if not result.hardware and (name := ssh_data.ses_slot_to_device.get(slot)):
             admit(disks_by_key.get(name.lower()), "ses-slot-map")
+        if not result.hardware and (serial := raw_slot_status.get("serial_hint")):
+            result.claims[serial_key(serial)] = serial
         return result
 
     @staticmethod

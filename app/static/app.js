@@ -911,7 +911,7 @@
             <span class="slot-status-led" aria-hidden="true"></span>
             <span class="slot-number">${escapeHtml(slot.slot_label)}</span>
             <span class="slot-device">${escapeHtml(storageViewRuntimeShortLabel(slot))}</span>
-            <span class="slot-pool">${escapeHtml(slot.mapping_disputed ? stateLabel(slot) : storageViewRuntimeSecondaryLabel(slot) || storageViewRuntimeTertiaryLabel(slot) || stateLabel(slot))}</span>
+            <span class="slot-pool">${escapeHtml(slot.mapping_disputed ? `Disputed · ${slot.state}` : storageViewRuntimeSecondaryLabel(slot) || storageViewRuntimeTertiaryLabel(slot) || stateLabel(slot))}</span>
             <span class="slot-tertiary">${escapeHtml(storageViewRuntimeTertiaryLabel(slot))}</span>
             <span class="slot-latch" aria-hidden="true"></span>
           `;
@@ -7428,7 +7428,7 @@
       };
       const tile = document.createElement("button");
       tile.type = "button";
-      tile.className = `slot-tile state-${slot.raw_status?.mapping_disputed ? "unmapped" : slot.state}`;
+      tile.className = `slot-tile state-${slot.raw_status?.mapping_disputed && !slot.identify_active ? "unmapped" : slot.state}`;
       if (!passesFilter(slot)) {
         tile.classList.add("filtered-out");
       }

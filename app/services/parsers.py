@@ -3341,7 +3341,10 @@ def extract_enclosure_slot_candidates(
                     stripped
                     and not any(ch.isspace() for ch in stripped)
                     and (is_geom_label_path(stripped) or is_persistent_device_path(stripped))
-                ) or (key in ("dev", "device") and DEVICE_NAME_REGEX.fullmatch(stripped)):
+                ):
+                    device_hint = normalize_device_name(stripped)
+                    break
+                if key in ("dev", "device") and DEVICE_NAME_REGEX.fullmatch(stripped):
                     device_hint = normalize_device_name(stripped)
                     break
                 matched = DEVICE_REGEX.search(value)
@@ -3357,8 +3360,6 @@ def extract_enclosure_slot_candidates(
                     "value": candidate.get("value"),
                     "value_raw": candidate.get("value_raw"),
                     "device_hint": device_hint,
-                    **({"serial_hint": candidate["serial"].strip()} if isinstance(candidate.get("serial"), str)
-                       and candidate["serial"].strip() else {}),
                     "ancestry": list(ancestry),
                     "enclosure_id": enclosure_id,
                 },

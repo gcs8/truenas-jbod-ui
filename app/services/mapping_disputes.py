@@ -2,14 +2,14 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from app.models.domain import ManualMapping, SlotView, slot_occupancy
 from app.services.parsers import (
     extract_enclosure_slot_candidates, extract_enclosure_slot_count, normalize_device_name,
-    normalize_lookup_keys, normalize_text,
+    normalize_hex_identifier, normalize_lookup_keys, normalize_text,
 )
 from app.services.quantastor_smart import canonical_lun
 
@@ -40,7 +40,7 @@ def match_manual_mapping(mapping: ManualMapping | None, records: Mapping[str, Re
         # Never interpret a device-looking serial (or a substring of it) as a
         # path or model.
         record = records.get(mapping.serial.lower())
-        if record is None or serial_key(record.serial) == serial_key(mapping.serial):
+        if record and serial_key(record.serial) == serial_key(mapping.serial):
             return record
         # Older releases stored a LUN ID in the serial field. Neighbouring LUNs
         # share shifted lookup keys, so find the disk with exactly this one.
@@ -54,31 +54,46 @@ def match_manual_mapping(mapping: ManualMapping | None, records: Mapping[str, Re
     return None
 
 
-def other_shelves(scope, ssh, enclosures, by_key, by_sas, api_base, *, allowed=None):
-    """Use shelf identities, not a second view or path to this same shelf."""
-    foreign = set()
-    local = set((scope or "").split("+"))
+def shelf_id(value: str) -> str:
+    return value.strip().casefold().removeprefix("0x")
 
-    def collect(names, serial=None, sas=None):
-        records = [by_key.get(serial_key(normalize_device_name(name))) for name in names if name]
-        if sas and sas in by_sas:
-            records.append(by_sas[sas])
-        foreign.update(disk_key(disk) for disk in records if disk)
-        if serial and not any(records):
-            foreign.add(serial_key(serial))
 
+def ses_shelves(ssh, by_key, by_sas) -> dict[str, set[str]]:
+    named = defaultdict(set)
     for shelf in ssh.ses_enclosures:
-        if not shelf.enclosure_id or shelf.enclosure_id in local or (allowed is not None and shelf.enclosure_id not in allowed):
-            continue
+        disks = named[shelf_id(shelf.enclosure_id or "")]
         for bay in shelf.slots.values():
             if slot_occupancy(bay) != "empty":
-                collect(bay.device_names, bay.serial, bay.sas_address)
-    for row in enclosures:
-        if row.get("id") and str(row["id"]) not in local:
-            count = extract_enclosure_slot_count(row, api_base) or 0
-            candidates, _ = extract_enclosure_slot_candidates([row], None, count, api_base)
-            for bay in candidates.values():
-                collect([bay.get("device_hint")], bay.get("serial_hint"))
+                # SATA disks behind one expander can share a degraded address.
+                sas = None if bay.sas_address_degraded else normalize_hex_identifier(bay.sas_address)
+                records = [by_key.get(serial_key(normalize_device_name(name))) for name in bay.device_names]
+                disks.update(disk_key(disk) for disk in [*records, by_sas.get(sas)] if disk)
+    return named
+
+
+def api_shelves(rows, by_key, api_base) -> dict[str, set[str]]:
+    named = defaultdict(set)
+    for row in rows:
+        disks = named[shelf_id(str(row.get("id") or ""))]
+        count = extract_enclosure_slot_count(row, api_base) or 0
+        for bay in extract_enclosure_slot_candidates([row], None, count, api_base)[0].values():
+            status = f"{bay['status']} {bay['value']} {bay['value_raw']}".lower()
+            disk = by_key.get(serial_key(bay["device_hint"]))
+            if disk and not any(word in status for word in ("not installed", "empty", "absent")):
+                disks.add(disk_key(disk))
+    return named
+
+
+def other_shelves(here: set[str], *sources: Mapping[str, set[str]]) -> list[set[str]]:
+    """Only a source that also names this shelf can say that another one is different.
+
+    An entry that shares a disk with this shelf can be a second view of it.
+    """
+    foreign = []
+    for named in sources:
+        mine = {key for shelf in here & named.keys() for key in named[shelf]}
+        if here & named.keys():
+            foreign += [disks for shelf, disks in named.items() if shelf and shelf not in here and mine.isdisjoint(disks)]
     return foreign
 
 
@@ -98,7 +113,10 @@ class DiskResolution:
     def assigned(self) -> str:
         if self.manual:
             return disk_key(self.manual)
-        return serial_key(self.mapping.serial) if self.mapping else ""
+        if not self.mapping or self.mapping.serial or self.mapping.gptid:
+            return serial_key(self.mapping.serial) if self.mapping else ""
+        # A device name that is gone cannot describe the disk now in this bay.
+        return "device:" + serial_key(self.mapping.device_name) if self.mapping.device_name and self.claims else ""
 
     @property
     def disputed_manual_mapping(self) -> bool:
@@ -124,10 +142,13 @@ class DiskResolution:
 
 
 def decide_shelf(bays: dict[int, DiskResolution], warnings: list[str], *, label_base: int,
-                 scope: str | None, conflicts: dict, foreign: set[str]) -> None:
+                 scope: str | None, conflicts: dict, foreign: Iterable[set[str]] = ()) -> None:
     # A weak bare slot may be offset from the actual shelf numbering. Do not
     # let it create a second location for an already placed disk.
     placed = {k for b in bays.values() if not b.unscoped for k in b.claims}
+    # If it shares a disk with this shelf, it can be a second view of it.
+    own = {k for b in bays.values() for k in b.claims}
+    elsewhere = {k for disks in foreign if disks.isdisjoint(own) for k in disks}
     locations = defaultdict(set)
     assignments = defaultdict(set)
     corrections = defaultdict(set)
@@ -150,8 +171,8 @@ def decide_shelf(bays: dict[int, DiskResolution], warnings: list[str], *, label_
               and serial_key(mapping.overrides_serial) in bay.claims):
             corrections[key].add(n)
     corrected = {k: next(iter(ns)) for k, ns in corrections.items()
-                 if len(ns) == 1 and k not in agreed and k not in foreign
-                 and all(len(locations[t]) == 1 and t not in foreign for n in ns for t in bays[n].claims)}
+                 if len(ns) == 1 and k not in agreed
+                 and all(len(locations[t]) == 1 for n in ns for t in bays[n].claims)}
 
     for n, bay in bays.items():
         mapping, key = bay.mapping, bay.assigned
@@ -162,11 +183,13 @@ def decide_shelf(bays: dict[int, DiskResolution], warnings: list[str], *, label_
         if bay.stale_manual_mapping:
             continue
         observed = next(iter(bay.claims), None) if len(bay.claims) == 1 else None
-        unique = bool(observed and len(locations[observed]) == 1 and observed not in foreign)
+        unique = bool(observed and len(locations[observed]) == 1)
         # The saved serial is live on one device and this bay names another.
-        elsewhere = bool(bay.manual and bay.hardware and bay.manual is not bay.hardware and key not in bay.claims
-                         and not (canonical_lun(bay.manual.lunid)
-                                  and canonical_lun(bay.manual.lunid) == canonical_lun(bay.hardware.lunid)))
+        # Also when an assignment by device name alone names one that is gone.
+        manual = bay.manual
+        other_device = bool(bay.hardware and key not in bay.claims and (
+            key.startswith("device:") if manual is None else manual is not bay.hardware and not (
+                canonical_lun(manual.lunid) and canonical_lun(manual.lunid) == canonical_lun(bay.hardware.lunid))))
         if not unique:
             bay.hardware = None  # Ambiguous serials cannot select a BMC position, either.
         here = bay.claims.get(observed) if observed and not observed.startswith("device:") else None
@@ -182,11 +205,11 @@ def decide_shelf(bays: dict[int, DiskResolution], warnings: list[str], *, label_
         if saved and key:
             if any(k != key and not k.startswith("device:") for k in bay.claims):
                 evidence.append(f"{', '.join(bay.claims.values())} reported here")
-            elif elsewhere:
+            elif other_device:
                 evidence.append("A different disk, without a serial, reported here")
             if key not in bay.claims and other:
                 evidence.append(f"{saved} reported in bay {', '.join(f'{s + label_base:02d}' for s in sorted(other))}")
-            if key in foreign:
+            if not bay.claims and key in elsewhere:
                 evidence.append(f"{saved} reported on another shelf")
             if evidence:
                 conflicts[address] = saved
@@ -196,7 +219,7 @@ def decide_shelf(bays: dict[int, DiskResolution], warnings: list[str], *, label_
             bay.source = "disputed"
             bay.disk = bay.hardware if unique and here and not moved else None
             bay.status.update(mapping_disputed=True, observed_disk={"serial": here}, mapping_override_allowed=bool(
-                bay.disk and mapping.serial and bay.manual and key not in agreed and key not in foreign
+                bay.disk and mapping.serial and bay.manual and key not in agreed
                 and key != observed and corrections[key] <= {n}))
             reason = f"Saved assignment: {saved}. {'; '.join(evidence)}."
             if mapping.notes:
