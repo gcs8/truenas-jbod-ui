@@ -1327,6 +1327,8 @@ def build_router() -> APIRouter:
             "gptid": payload.gptid,
             "notes": payload.notes,
         }
+        if payload.keep_assignment:
+            mapping_payload["keep_assignment"] = True
         try:
             mapping = await service.save_mapping(
                 slot,

@@ -594,6 +594,7 @@ class MappingStore:
             "enclosure_id": mapping.enclosure_id,
             "slot": mapping.slot,
             "serial": mapping.serial,
+            **({"overrides_serial": mapping.overrides_serial} if mapping.overrides_serial else {}),
             "device_name": mapping.device_name,
             "gptid": mapping.gptid,
             "notes": mapping.notes,

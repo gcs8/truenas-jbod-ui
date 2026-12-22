@@ -4962,7 +4962,7 @@ class InventoryStorageViewCandidateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             system = SystemConfig(id="nvr", label="NVR", truenas=TrueNASConfig(platform="linux"))
             service = build_inventory_service(Settings(), system, AsyncMock(), AsyncMock(), temp_dir)
-            disk = MagicMock()
+            disk = MagicMock(serial="sanitized-key", enclosure_id="enc")
             disks_by_key = {"sda": disk, "sanitized-key": disk}
             disks_by_slot = {("enc", 0): disk, (None, 0): disk}
             disks_by_sas = {"5abc": disk}
@@ -5063,7 +5063,7 @@ class InventoryStorageViewCandidateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             system = SystemConfig(id="nvr", label="NVR", truenas=TrueNASConfig(platform="linux"))
             service = build_inventory_service(Settings(), system, AsyncMock(), AsyncMock(), temp_dir)
-            disk = MagicMock()
+            disk = MagicMock(serial="k")
             raw = {"present": False, "status": "Not Installed", "value": "Not Installed"}
             empty = service._resolve_disk_for_slot(0, "enc", None, {"k": disk}, {}, {}, raw, ParsedSSHData(), manual_only=True)
             self.assertEqual(empty.source, "unknown", "slot-order empty evidence is not used either")
@@ -19394,11 +19394,16 @@ class MappingCorrelationCostTests(unittest.TestCase):
             service = self.make_fixture(root, 24, 24, 1)
             first = self.snapshot(service)
             store = service.mapping_store
+            # Clear slot 1 first so moving SYNTHETIC-1 to slot 0 is not a duplicate bay assignment (#1957).
+            store.clear_mapping(service.system.id, "synthetic-shelf", 1,
+                                expected_revision=first.slots[1].mapping_clear_revision,
+                                revision_binding=service._slot_disk_binding(first.slots[1]))
+            after_clear = self.snapshot(service)
             store.save_mapping(ManualMapping(system_id=service.system.id,
                                              enclosure_id="synthetic-shelf", slot=0,
                                              serial="SYNTHETIC-1"),
-                               expected_revision=first.slots[0].mapping_revision,
-                               revision_binding=service._slot_disk_binding(first.slots[0]))
+                               expected_revision=after_clear.slots[0].mapping_revision,
+                               revision_binding=service._slot_disk_binding(after_clear.slots[0]))
             second = self.snapshot(service)
             self.assertEqual(first.slots[0].serial, "SYNTHETIC-0")
             self.assertEqual(second.slots[0].serial, "SYNTHETIC-1")
@@ -23475,7 +23480,7 @@ class InventoryDefaultRegressionTests(unittest.IsolatedAsyncioTestCase):
                 if isinstance(node, ast.Call):
                     func = node.func.id if isinstance(node.func, ast.Name) else getattr(node.func, "attr", "")
                     for keyword in node.keywords:
-                        if keyword.arg in {"mapping_source", "resolution_source"} or (
+                        if keyword.arg in {"mapping_source", "resolution_source", "direct_source"} or (
                             func in {"DiskResolution", "ManualMapping"} and keyword.arg == "source"
                         ):
                             values |= leaves(keyword.value)
@@ -23491,6 +23496,8 @@ class InventoryDefaultRegressionTests(unittest.IsolatedAsyncioTestCase):
                             values |= leaves(value)
                 elif isinstance(node, ast.Assign):
                     for target in node.targets:
+                        if isinstance(target, ast.Attribute) and target.attr == "source" and path.name == "mapping_disputes.py":
+                            values |= leaves(node.value)
                         if (
                             isinstance(target, ast.Subscript)
                             and isinstance(target.slice, ast.Constant)
@@ -23499,6 +23506,9 @@ class InventoryDefaultRegressionTests(unittest.IsolatedAsyncioTestCase):
                             values |= leaves(node.value)
                 elif isinstance(node, ast.FunctionDef) and node.name == "_resolve_disk_for_slot":
                     for inner in ast.walk(node):
+                        if (isinstance(inner, ast.Call) and isinstance(inner.func, ast.Name)
+                                and inner.func.id == "admit" and len(inner.args) == 2):
+                            values |= leaves(inner.args[1])
                         if isinstance(inner, ast.Assign) and any(
                             isinstance(target, ast.Name) and target.id == "source" for target in inner.targets
                         ):
@@ -23519,13 +23529,14 @@ class InventoryDefaultRegressionTests(unittest.IsolatedAsyncioTestCase):
         backend = (
             emitted(root / "app/services/inventory.py")
             | emitted(root / "app/services/inventory_projection.py")
+            | emitted(root / "app/services/mapping_disputes.py")
             | emitted(root / "app/services/public_demo_fixture.py")
         )
         backend.add(ManualMapping.model_fields["source"].default)
         backend |= set(typing.get_args(StorageViewRuntimeSlot.model_fields["source"].annotation))
         # The walk must keep finding the values the issue names.
         self.assertTrue(
-            {"device-name", "ses-empty", "api-slot", "device-hint", "snapshot_slot", "import"} <= backend,
+            {"device-name", "ses-empty", "api-slot", "device-hint", "snapshot_slot", "import", "disputed"} <= backend,
             backend,
         )
 

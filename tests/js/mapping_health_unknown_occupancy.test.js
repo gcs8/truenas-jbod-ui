@@ -306,3 +306,47 @@ test("Storage Fabric renders an unread bay as unknown, not no", () => {
   assert.match(sandbox.metricRows({ present: "unknown" }), /<span>present<\/span>\s*<strong>unknown<\/strong>/);
   assert.match(sandbox.metricRows({ present: false }), /<span>present<\/span>\s*<strong>no<\/strong>/);
 });
+
+test("mapping health reports disputed bays, duplicates, and unplaced disks", () => {
+  const { summarizeMappingHealth, stateLabel, liveSlotSecondaryLabel, mappingSourceLabel } = load([
+    "summarizeMappingHealth",
+    "stateLabel",
+    "liveSlotSecondaryLabel",
+    "mappingSourceLabel",
+    "platformMappingSourceLabel",
+  ]);
+  const disputedSlot = {
+    slot: 0,
+    state: "unmapped",
+    present: true,
+    mapping_source: "disputed",
+    raw_status: { mapping_disputed: true },
+  };
+  const result = summarizeMappingHealth([disputedSlot, { slot: 1, state: "healthy", present: true }], 2, {
+    enclosure_count: 1,
+    duplicate_disk_view_count: 1,
+    unplaced_bay_disk_count: 1,
+  });
+  assert.equal(result.tone, "warning");
+  assert.equal(result.disputed, 1);
+  assert.equal(
+    result.headline,
+    "1 bay has a disputed assignment. 1 disk is shown in two bays. 1 disk is not shown in any bay.",
+  );
+  // Multi-enclosure snapshots must not warn on enclosure-local unplaced_disk_count.
+  const multi = summarizeMappingHealth(
+    [{ slot: 0, state: "healthy", present: true }, { slot: 1, state: "healthy", present: true }],
+    2,
+    { enclosure_count: 2, duplicate_disk_view_count: 0, unplaced_disk_count: 5 },
+  );
+  assert.equal(multi.tone, "ok");
+  assert.equal(multi.headline, "All 2 disks are in known bays.");
+  assert.equal(stateLabel(disputedSlot), "Disputed");
+  assert.match(liveSlotSecondaryLabel({ ...disputedSlot, state: "healthy", pool_name: "fast" }), /Disputed.*healthy/);
+  assert.equal(summarizeMappingHealth([], 0, { unplaced_bay_disk_count: 1 }).tone, "warning");
+  assert.equal(mappingSourceLabel("disputed"), "disputed assignment");
+  const unread = { state: "unknown", presence_known: false };
+  const mixed = summarizeMappingHealth([unread], 1, { duplicate_disk_view_count: 1 });
+  assert.match(mixed.headline, /two bays/);
+  assert.equal(summarizeMappingHealth([{ state: "healthy", present: true }], 1, { unplaced_disk_count: 1 }).tone, "ok");
+});

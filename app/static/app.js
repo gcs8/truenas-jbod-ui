@@ -873,8 +873,8 @@
       const tile = document.createElement("button");
       tile.type = "button";
       tile.className = liveSlot
-        ? `slot-tile state-${liveSlot.state || "unknown"}`
-        : `slot-tile state-${visualState} storage-view-slot`;
+        ? `slot-tile state-${liveSlot.raw_status?.mapping_disputed && !liveSlot.identify_active ? "unmapped" : liveSlot.state || "unknown"}`
+        : `slot-tile state-${slot.mapping_disputed ? "unmapped" : visualState} storage-view-slot`;
       if (selectedView.kind === "boot_devices") {
         tile.classList.add("storage-view-slot-boot");
       }
@@ -911,7 +911,7 @@
             <span class="slot-status-led" aria-hidden="true"></span>
             <span class="slot-number">${escapeHtml(slot.slot_label)}</span>
             <span class="slot-device">${escapeHtml(storageViewRuntimeShortLabel(slot))}</span>
-            <span class="slot-pool">${escapeHtml(storageViewRuntimeSecondaryLabel(slot) || storageViewRuntimeTertiaryLabel(slot) || stateLabel(slot))}</span>
+            <span class="slot-pool">${escapeHtml(slot.mapping_disputed ? `Disputed · ${slot.state}` : storageViewRuntimeSecondaryLabel(slot) || storageViewRuntimeTertiaryLabel(slot) || stateLabel(slot))}</span>
             <span class="slot-tertiary">${escapeHtml(storageViewRuntimeTertiaryLabel(slot))}</span>
             <span class="slot-latch" aria-hidden="true"></span>
           `;
@@ -3215,7 +3215,7 @@
       enclosureAliasClear,
     ];
     if (mappingForm && typeof mappingForm.querySelector === "function") {
-      controls.push(mappingForm.querySelector('button[type="submit"]'));
+      controls.push(mappingForm.querySelector('button[type="submit"]'), mappingForm.querySelector("#keep-assignment"));
     }
     if (enclosureAliasForm && typeof enclosureAliasForm.querySelector === "function") {
       controls.push(enclosureAliasForm.querySelector('button[type="submit"]'));
@@ -3859,6 +3859,7 @@
   }
 
   function stateLabel(slot) {
+    if (slot?.mapping_disputed || slot?.raw_status?.mapping_disputed) return "Disputed";
     return (slot.state || "unknown").replace("_", " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
   }
 
@@ -3896,6 +3897,7 @@
   }
 
   function liveSlotSecondaryLabel(slot, sharedMount = null) {
+    if (slot.raw_status?.mapping_disputed) return `Disputed · ${slot.non_identify_state || slot.state}`;
     if (sharedMount && slot.pool_name === sharedMount) {
       const serial = String(slot.serial || "").trim();
       if (serial) return serial.length > 8 ? `S/N …${serial.slice(-6)}` : `S/N ${serial}`;
@@ -7426,7 +7428,7 @@
       };
       const tile = document.createElement("button");
       tile.type = "button";
-      tile.className = `slot-tile state-${slot.state}`;
+      tile.className = `slot-tile state-${slot.raw_status?.mapping_disputed && !slot.identify_active ? "unmapped" : slot.state}`;
       if (!passesFilter(slot)) {
         tile.classList.add("filtered-out");
       }
@@ -9059,14 +9061,11 @@
       return;
     }
     const wasDirty = state.mappingFormDirty;
-    const valuesKey = JSON.stringify([
-      slot.serial || "", slot.device_name || "", slot.gptid || "", slot.notes || "",
-    ]);
+    const saved = slot.raw_status?.saved_assignment || slot;
+    const fields = ["serial", "device_name", "gptid", "notes"];
+    const valuesKey = JSON.stringify(fields.map((key) => saved[key] || ""));
     if (!sameScope || state.mappingFormValuesKey !== valuesKey) {
-      mappingForm.serial.value = slot.serial || "";
-      mappingForm.device_name.value = slot.device_name || "";
-      mappingForm.gptid.value = slot.gptid || "";
-      mappingForm.notes.value = slot.notes || "";
+      fields.forEach((key) => { mappingForm[key].value = saved[key] || ""; });
     }
     state.mappingFormScopeKey = scopeKey;
     state.mappingFormValuesKey = valuesKey;
@@ -9085,6 +9084,12 @@
         : (slot.mapping_reason
           || "This disk has no fixed bay, so it cannot be assigned.");
       mappingEmpty.classList.toggle("hidden", mappingSupported);
+    }
+    const notice = mappingForm.querySelector?.("#assignment-notice");
+    if (notice) {
+      notice.classList.toggle("hidden", !slot?.raw_status?.mapping_dispute_reason);
+      notice.querySelector("p").textContent = slot?.raw_status?.mapping_dispute_reason || "";
+      notice.querySelector("button").classList.toggle("hidden", state.snapshotMode || !slot?.raw_status?.mapping_override_allowed);
     }
     mappingForm.classList.toggle("hidden", !mappingSupported);
     setMappingFormEnabled(mappingSupported && !state.snapshotMode);
@@ -9119,7 +9124,6 @@
   }
 
   function renderLiveSlotDetail(slot, options = {}) {
-    const detailTitle = options.detailTitle || slotLocationLabel(slot);
     const smartEntry = options.smartEntry || getSmartSummaryEntry(slot);
     const showSasTransportFields = shouldShowSasTransportFields(slot, smartEntry);
     const showLinkRate = showSasTransportFields || formatLinkRateValue(smartEntry) !== "n/a";
@@ -9131,9 +9135,9 @@
     detailSecondary.classList.remove("hidden");
     detailLedControls.classList.toggle("hidden", !showLedControls);
     renderMappingEditorForSlot(slot);
-    detailSlotTitle.textContent = detailTitle;
+    detailSlotTitle.textContent = options.detailTitle || slotLocationLabel(slot);
     detailStatePill.textContent = stateLabel(slot);
-    detailStatePill.className = `state-pill state-${slot.state}`;
+    detailStatePill.className = `state-pill state-${slot.raw_status?.mapping_disputed ? "unmapped" : slot.state}`;
     detailKvGrid.innerHTML = isEmptyBay(slot)
       ? '<p class="detail-empty-bay">This bay is empty.</p>'
       : [
@@ -9231,10 +9235,7 @@
     if (state.history.panelOpen && isHistoryAvailable()) {
       void loadHistoryForSelectedSlot(false);
     }
-    if (typeof options.ensureSmart === "function") {
-      void options.ensureSmart();
-      return;
-    }
+    if (typeof options.ensureSmart === "function") return void options.ensureSmart();
     void ensureSmartSummary(slot);
   }
 
@@ -9882,7 +9883,7 @@
           state: slot.state || ({ present: "matched", empty: "empty" }[occupancy] || "unknown"),
           present: occupancy === "present",
           presence_known: occupancy !== "unknown",
-          mapping_source: slot.source || "unknown",
+          mapping_source: slot.mapping_disputed ? "disputed" : slot.source || "unknown",
         };
       });
       const layoutCount = (Array.isArray(selectedView.slot_layout) ? selectedView.slot_layout : [])
@@ -9903,50 +9904,35 @@
     };
   }
 
-  function summarizeMappingHealth(slots, layoutSlotCount) {
-    const counts = { matched: 0, empty: 0, unmatched: 0, unverified: 0, unknown: 0 };
-    (Array.isArray(slots) ? slots : []).forEach((slot) => {
-      const slotState = String(slot?.state || "unknown").toLowerCase();
-      // Occupancy decides before the state does: a locate or fault light on a
-      // bay nobody read is not a disk, and a bay read as empty holds none (#1218).
-      const occupancy = slotOccupancy(slot);
-      if (slotState === "unmapped") {
-        // A saved assignment whose disk was not found is a disk only when the
-        // bay was read as occupied; otherwise nothing was observed.
-        if (occupancy === "present") {
-          counts.unmatched += 1;
-        } else {
-          counts.unverified += 1;
-        }
-      } else if (occupancy === "unknown" || slotState === "unknown") {
-        counts.unknown += 1;
-      } else if (slotState === "empty" || occupancy === "empty") {
-        counts.empty += 1;
-      } else {
-        counts.matched += 1;
-      }
-    });
-    const counted = counts.matched + counts.empty + counts.unmatched + counts.unverified + counts.unknown;
-    const total = Math.max(Number(layoutSlotCount) || 0, counted);
-    counts.unknown += Math.max(0, total - counted);
-    const populated = counts.matched + counts.unmatched;
-    let headline;
-    if (counts.unmatched > 0) {
-      headline = counts.unmatched === 1
-        ? "1 disk is not matched to a bay. Click it to assign one."
-        : `${counts.unmatched} disks are not matched to a bay. Click them to assign one.`;
-    } else if (counts.unverified > 0) {
-      headline = counts.unverified === 1
-        ? "1 saved bay assignment cannot be verified right now."
-        : `${counts.unverified} saved bay assignments cannot be verified right now.`;
-    } else if (counts.unknown > 0) {
-      headline = `${counts.unknown} bay${counts.unknown === 1 ? " has" : "s have"} an unknown state.`;
-    } else if (populated > 0) {
-      headline = populated === 1 ? "The only disk is in a known bay." : `All ${populated} disks are in known bays.`;
-    } else {
-      headline = "No disks are reported in this view.";
+  function summarizeMappingHealth(slots, layoutSlotCount, summary = null) {
+    const counts = { matched: 0, empty: 0, unmatched: 0, unverified: 0, unknown: 0, disputed: 0 };
+    const rows = Array.isArray(slots) ? slots : [];
+    for (const slot of rows) {
+      const state = String(slot?.state || "unknown").toLowerCase();
+      const occupancy = slotOccupancy(slot); // A light alone does not mean a disk is present (#1218).
+      if (slot?.raw_status?.mapping_disputed || slot?.mapping_source === "disputed") counts.disputed++;
+      else if (state === "unmapped") counts[occupancy === "present" ? "unmatched" : "unverified"]++;
+      else if (occupancy === "unknown" || state === "unknown") counts.unknown++;
+      else if (occupancy === "empty" || state === "empty") counts.empty++;
+      else counts.matched++;
     }
-    const tone = counts.unmatched > 0 ? "warning" : counts.unverified + counts.unknown > 0 ? "unknown" : "ok";
+    const total = Math.max(Number(layoutSlotCount) || 0, rows.length);
+    counts.unknown += total - rows.length;
+    const { matched, unmatched, unverified, unknown, disputed } = counts;
+    const populated = matched + unmatched;
+    const dup = Number(summary?.duplicate_disk_view_count) || 0;
+    const unplaced = Number(summary?.unplaced_bay_disk_count) || 0;
+    const messages = [];
+    if (disputed) messages.push(`${disputed} bay${disputed === 1 ? " has" : "s have"} a disputed assignment.`);
+    else if (unmatched) messages.push(unmatched === 1 ? "1 disk is not matched to a bay. Click it to assign one."
+      : `${unmatched} disks are not matched to a bay. Click them to assign one.`);
+    else if (unverified) messages.push(`${unverified} saved bay assignment${unverified === 1 ? "" : "s"} cannot be verified right now.`);
+    else if (unknown) messages.push(`${unknown} bay${unknown === 1 ? " has" : "s have"} an unknown state.`);
+    if (dup) messages.push(dup === 1 ? "1 disk is shown in two bays." : `${dup} duplicate disk views are shown across bays.`);
+    if (unplaced) messages.push(`${unplaced} disk${unplaced === 1 ? " is" : "s are"} not shown in any bay.`);
+    const headline = messages.join(" ") || (!populated ? "No disks are reported in this view."
+      : populated === 1 ? "The only disk is in a known bay." : `All ${populated} disks are in known bays.`);
+    const tone = disputed || unmatched || dup || unplaced ? "warning" : unverified || unknown ? "unknown" : "ok";
     return { ...counts, populated, total, headline, tone };
   }
 
@@ -9990,6 +9976,7 @@
       synthetic_fixture: "demo data",
       hardware_mirror: "hardware mirror",
       manual: "saved assignment",
+      disputed: "disputed assignment",
       import: "imported assignment",
       modeled: "modeled layout",
       inventory_candidate: "inventory match",
@@ -10118,7 +10105,7 @@
     summaryManualMappingCount.textContent = String(summary.manual_mapping_count ?? 0);
     summarySshSlotHintCount.textContent = String(summary.ssh_slot_hint_count ?? 0);
     const healthScope = mappingHealthScope(state.snapshot, getSelectedStorageViewRuntime());
-    const health = summarizeMappingHealth(healthScope.slots, healthScope.layoutSlotCount);
+    const health = summarizeMappingHealth(healthScope.slots, healthScope.layoutSlotCount, getSelectedStorageViewRuntime() ? null : summary);
     if (mappingHealthSummary) {
       setTextIfChanged(mappingHealthSummary, `${healthScope.label}: ${health.headline}`);
       mappingHealthSummary.dataset.tone = health.tone;
@@ -11664,6 +11651,7 @@
     const formData = new FormData(mappingForm);
     const payload = {
       expected_revision: state.mappingFormBaseRevision,
+      ...(event.currentTarget?.id === "keep-assignment" ? { keep_assignment: true } : {}),
       serial: formData.get("serial") || null,
       device_name: formData.get("device_name") || null,
       gptid: formData.get("gptid") || null,
@@ -12422,6 +12410,7 @@
     });
   }
   mappingForm.addEventListener("submit", saveMapping);
+  mappingForm.querySelector("#keep-assignment")?.addEventListener("click", saveMapping);
   mappingForm.addEventListener("input", markMappingFormDirty);
   mappingForm.addEventListener("change", markMappingFormDirty);
   clearMappingButton.addEventListener("click", clearMapping);
