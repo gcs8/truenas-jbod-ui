@@ -407,7 +407,9 @@ rolling update or with several web workers.
   within 30 seconds.
 - **A copy that hangs** keeps the collector lock, so the others can't take over.
   After two missed intervals plus the longest retry delay (25 minutes with the
-  defaults) they report `degraded`. Stop or restart the copy that hangs.
+  defaults) they report `degraded`. Stop or restart the copy that hangs. A
+  collection or index build that takes longer than that shows the same message
+  until it ends.
 - **The History lock file** is `.<database-name>.collector.lock`, next to the
   database. Don't delete it while History runs, or two copies may collect.
 - **If a lock can't be used,** because the storage has no file locks or the lock

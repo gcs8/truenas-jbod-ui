@@ -314,7 +314,7 @@ class HistoryCollector:
         )
         self._collector_lock = HeldFileLock(collector_lock_path)
         # The collecting copy's note this copy last took over; see _follow_collecting_copy.
-        self._collector_note = self._collector_lock.read_note()
+        self._collector_note = ""
         self._collection_yielded_logged = False
         # Fresh/forced reads that timed out here but that the main UI may still
         # be working on, keyed by request scope: (abandoned_at, hold_until) on
@@ -901,11 +901,11 @@ class HistoryCollector:
             return COLLECTION_PAUSED_REASON
         if self.background_consecutive_failures > 0:
             return "The last background collection failed."
-        if self._collector_lock.held_elsewhere:
-            # Two missed intervals plus the longest pause after failures.
-            limit = 2 * self.settings.poll_interval_seconds + self.settings.failure_backoff_max_seconds
-            if utcnow() - datetime.fromisoformat(self.last_success_at or self.started_at) > timedelta(seconds=limit):
-                return HISTORY_NOT_COLLECTED_REASON
+        waiting_since = self._collector_lock.waiting_since
+        # Two missed intervals plus the longest pause after failures.
+        limit = 2 * self.settings.poll_interval_seconds + self.settings.failure_backoff_max_seconds
+        if waiting_since is not None and time.monotonic() - waiting_since > limit:
+            return HISTORY_NOT_COLLECTED_REASON
         if self.last_retention_error_kind == "database_read_only":
             return "The history database is read-only."
         if self.retention_consecutive_failures >= 2:
@@ -1217,12 +1217,14 @@ class HistoryCollector:
         collect, each keeps its failure, so health and the alerts still say so.
         """
         note = self._collector_lock.read_note()
-        if note != self._collector_note and not self.collection_running:
+        if note not in ("", self._collector_note) and not self.collection_running:
             try:
                 values = {name: json.loads(note).get(name) for name in SHARED_PASS_FIELDS}
             except (ValueError, AttributeError):
                 return  # Half written; the next check reads it again.
             self._collector_note = note
+            if self._collector_lock.held_elsewhere:
+                self._collector_lock.waiting_since = time.monotonic()
             for name, value in values.items():
                 setattr(self, name, value)
             self.clear_failure_diagnostics()
@@ -1247,8 +1249,8 @@ class HistoryCollector:
 
         while not self._stopping.is_set():
             if self.background_backoff_seconds_remaining > 0:
-                await self._wait_stopping(min(max(1.0, self.background_backoff_seconds_remaining), 30.0))
                 await asyncio.to_thread(self._follow_collecting_copy)
+                await self._wait_stopping(min(max(1.0, self.background_backoff_seconds_remaining), 30.0))
                 continue
             if not await asyncio.to_thread(self._collector_lock.acquire):
                 if not self._collection_yielded_logged:
@@ -1260,6 +1262,7 @@ class HistoryCollector:
             if self._collection_yielded_logged:
                 logger.info("Acquired the history collector lock; starting collection.")
                 self._collection_yielded_logged = False
+                set_history_collection_status(HISTORY_METRICS_SERVICE_NAME, await asyncio.to_thread(self.status))
             # A space-refused build is retried on its own slower schedule while
             # collection continues (#1093); _index_build_due() says when.
             if not (self._index_build_due() and await self._build_pending_indexes()):

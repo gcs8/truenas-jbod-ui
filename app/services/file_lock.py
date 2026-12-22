@@ -67,9 +67,15 @@ class HeldFileLock:
 
     def __init__(self, lock_path: Path | None) -> None:
         self.lock_path = lock_path
-        self.held_elsewhere = False
+        # time.monotonic() of the last sign of the process that holds the lock:
+        # the start of the wait, or its last note. None while nobody else holds it.
+        self.waiting_since: float | None = None
         self._descriptor: int | None = None
         self._guard = threading.Lock()
+
+    @property
+    def held_elsewhere(self) -> bool:
+        return self.waiting_since is not None
 
     def acquire(self) -> bool:
         """False only while another process holds the lock."""
@@ -77,15 +83,19 @@ class HeldFileLock:
             try:
                 if self.lock_path is not None and self._descriptor is None:
                     self._descriptor = acquire_file_lock(self.lock_path)
-                self.held_elsewhere = False
+                    if self._descriptor is not None:
+                        with suppress(OSError):
+                            os.ftruncate(self._descriptor, 0)  # The note of an earlier holder is not news.
+                self.waiting_since = None
             except FileLockBusy:
-                self.held_elsewhere = True
+                if self.waiting_since is None:
+                    self.waiting_since = time.monotonic()
             return not self.held_elsewhere
 
     def release(self) -> None:
         with self._guard:
             descriptor, self._descriptor = self._descriptor, None
-            self.held_elsewhere = False
+            self.waiting_since = None
             if descriptor is not None:
                 os.close(descriptor)
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import http.server
 import json
@@ -15,13 +16,22 @@ import time
 import unittest
 from collections import Counter, defaultdict
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from app.models.domain import SasFabricAlias
+from app.services.file_lock import HeldFileLock
 from app.services.sas_fabric_alias_store import SasFabricAliasStore, SasFabricAliasStoreBusy
 from app.services.slot_detail_store import SlotDetailCacheEntry, SlotDetailStore
-from history_service.collector import HISTORY_COLLECTOR_STANDBY_NOTICE
+from history_service.collector import (
+    HISTORY_COLLECTOR_STANDBY_NOTICE,
+    HISTORY_NOT_COLLECTED_REASON,
+    HistoryCollectionPaused,
+    HistoryCollector,
+)
+from history_service.config import HistorySettings
+from history_service.store import HistoryStore
 
 try:
     import fcntl
@@ -358,6 +368,126 @@ class SharedFolderCoordinationTests(unittest.TestCase):
             return defaultdict(lambda: None, json.loads((self.folder / f"{who}.json").read_text()))
         except FileNotFoundError:
             return defaultdict(lambda: None)
+
+    def waiting_history(self) -> tuple[HistoryCollector, HeldFileLock]:
+        """A History with default times, and the lock of the copy that collects."""
+        path = str(self.folder / "history.db")
+        history = HistoryCollector(HistorySettings(
+            sqlite_path=path, backup_dir=str(self.folder / "backups"), long_term_backup_dir=None,
+            startup_grace_seconds=0,
+        ), HistoryStore(path))
+        self.addCleanup(history._collector_lock.release)
+        other = HeldFileLock(history._collector_lock.lock_path)
+        self.addCleanup(other.release)
+        return history, other
+
+    def test_health_of_a_waiting_history_follows_elapsed_time_and_news(self) -> None:
+        minute, limit = 60.0, 25 * 60.0
+        # Each step: seconds that pass, extra seconds the clock on the wall jumps,
+        # what the collecting copy does, and whether health then complains.
+        rows = {
+            "sleep or a clock jump forward": [(10, 30 * minute, "", False)],
+            "a clock jump back": [(10, -30 * minute, "", False)],
+            "a hang": [(limit, 0, "", False), (1, 0, "", True)],
+            "a hang after a clock jump back": [(limit + 1, -120 * minute, "", True)],
+            "a slow pass that finishes": [
+                (limit + 1, 0, "", True), (minute, 0, "note", False), (limit, 0, "", False), (1, 0, "", True)],
+            "a broken note is no news": [(limit + 1, 0, "broken", True)],
+            "the lock is free, then taken again": [(limit + 1, 0, "restart", False), (limit + 1, 0, "", True)],
+        }
+        for case, steps in rows.items():
+            with self.subTest(case):
+                history, other = self.waiting_history()
+                elapsed, wall = 1000.0, datetime(2026, 1, 1, tzinfo=timezone.utc)
+                with (
+                    patch("time.monotonic", lambda: elapsed),
+                    patch("history_service.collector.utcnow", lambda: wall),
+                ):
+                    def note() -> str:  # a pass is named after its start, here 40 minutes ago
+                        return json.dumps({"last_success_at": (wall - timedelta(minutes=40)).isoformat()})
+
+                    self.assertTrue(other.acquire())
+                    other.write_note(note())
+                    self.assertFalse(history._collector_lock.acquire())
+                    history._follow_collecting_copy()
+                    self.assertIsNone(history.degraded_reason())
+                    for seconds, jump, action, complains in steps:
+                        elapsed += seconds
+                        wall += timedelta(seconds=seconds + jump)
+                        if action == "restart":
+                            other.release()
+                            self.assertTrue(history._collector_lock.acquire())
+                            self.assertIsNone(history.degraded_reason())
+                            history._collector_lock.release()
+                            other.acquire()
+                        elif action:
+                            other.write_note(note() if action == "note" else "{")
+                        self.assertFalse(history._collector_lock.acquire())
+                        history._follow_collecting_copy()
+                        self.assertEqual(history.degraded_reason(), HISTORY_NOT_COLLECTED_REASON if complains else None)
+                other.release()
+
+    def test_a_new_waiting_history_shows_the_last_collection_of_the_copy_that_collects(self) -> None:
+        history, other = self.waiting_history()
+        other.acquire()
+        other.write_note(json.dumps({"last_success_at": "2026-01-01T00:00:00+00:00"}))
+        other.release()
+        other.acquire()  # a later run, which has not collected yet
+        self.assertFalse(history._collector_lock.acquire())
+        history._follow_collecting_copy()
+        self.assertIsNone(history.last_success_at)
+
+        other.write_note(json.dumps({"last_success_at": "2026-01-02T00:00:00+00:00"}))
+        history._follow_collecting_copy()
+        self.assertEqual(history.last_success_at, "2026-01-02T00:00:00+00:00")
+
+    def run_loop(self, history: HistoryCollector, on_wait) -> list[float]:
+        """Run the collection loop without waiting; ``on_wait`` returns True to end it."""
+        waits: list[float] = []
+
+        async def wait(timeout: float) -> None:
+            waits.append(timeout)
+            if on_wait(len(waits)):
+                history._stopping.set()
+
+        with patch.object(history, "_wait_stopping", wait):
+            asyncio.run(asyncio.wait_for(history._run_loop(), WAIT_SECONDS))
+        return waits
+
+    def test_the_standby_metric_ends_with_the_takeover(self) -> None:
+        history, other = self.waiting_history()
+        other.acquire()
+
+        def on_wait(count: int) -> bool:
+            other.release()
+            return count == 2
+
+        with (
+            patch("history_service.collector.set_history_collection_status") as status,
+            patch.object(history, "run_once", AsyncMock(side_effect=HistoryCollectionPaused)),
+        ):
+            self.run_loop(history, on_wait)
+        notices = [call.args[1]["collector_standby_notice"] for call in status.call_args_list]
+        self.assertEqual(notices, [HISTORY_COLLECTOR_STANDBY_NOTICE, None])
+
+    def test_a_failed_history_sees_another_copys_success_after_one_wait(self) -> None:
+        history, other = self.waiting_history()
+        history.background_consecutive_failures = 5  # the next pause is the longest, 15 minutes
+
+        def on_wait(count: int) -> bool:
+            if count == 1:
+                self.assertIsNotNone(history.degraded_reason())
+                other.acquire()
+                other.write_note(json.dumps({"last_success_at": "2026-01-02T00:00:00+00:00"}))
+                return False
+            self.assertIsNone(history.degraded_reason())
+            return True
+
+        with (
+            self.assertLogs("history_service.collector", "ERROR"),
+            patch.object(history, "run_once", AsyncMock(side_effect=RuntimeError("synthetic"))),
+        ):
+            self.assertEqual(self.run_loop(history, on_wait), [30.0, 1.0])
 
     def test_histories_with_their_own_databases_both_collect(self) -> None:
         ui = self.start_main_ui()
