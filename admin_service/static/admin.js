@@ -4586,15 +4586,19 @@
   }
 
   function suggestedConnectionHost() {
-    const explicitBmcHost = normalizeConnectionHost(elements.setupBmcHost?.value);
-    if (explicitBmcHost) {
-      return explicitBmcHost;
-    }
     const explicitSshHost = normalizeConnectionHost(elements.setupSshHost?.value);
     if (explicitSshHost) {
       return explicitSshHost;
     }
-    return normalizeConnectionHost(elements.setupTruenasHost?.value);
+    if (setupPlatformUsesBmcOnlyHost()) {
+      return "";
+    }
+    const primaryHost = normalizeConnectionHost(elements.setupTruenasHost?.value);
+    const bmcHost = normalizeConnectionHost(elements.setupBmcHost?.value);
+    if (bmcHost && primaryHost.toLowerCase() === bmcHost.toLowerCase()) {
+      return "";
+    }
+    return primaryHost;
   }
 
   function collectTlsServerName() {
@@ -9175,7 +9179,7 @@
       if (elements.setupSshEnabled?.checked && elements.setupSshHost && !elements.setupSshHost.value.trim()) {
         elements.setupSshHost.value = suggestedHost;
       }
-      if (elements.setupBootstrapHost && !elements.setupBootstrapHost.value.trim()) {
+      if (elements.setupSshEnabled?.checked && elements.setupBootstrapHost && !elements.setupBootstrapHost.value.trim()) {
         elements.setupBootstrapHost.value = suggestedHost;
       }
       if (elements.setupSshKeyMode?.value === "generate" && elements.setupGenerateKeyName && !normalizeKeyName(elements.setupGenerateKeyName.value)) {

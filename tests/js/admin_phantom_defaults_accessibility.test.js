@@ -303,3 +303,143 @@ test("missing admin expiry renders Stays running", () => {
 
   assert.equal(formatCountdown(), "Stays running");
 });
+
+test("SSH and bootstrap host suggestions default to saved SSH host or primary host, never BMC", () => {
+  const bmcOnlySource = sourceBetween("  function setupPlatformUsesBmcOnlyHost(", "\n  function platformRequirements");
+  const tlsBundleSource = sourceBetween("  function suggestedTlsBundleName()", "\n  function formatTlsValidityDate");
+  const syncBmcSource = sourceBetween("  function syncBmcFields()", "\n  function maybeLoadRecommendedCommands");
+  const connectionHostSource = sourceBetween("  function normalizeConnectionHost(", "\n  function collectTlsServerName");
+  const syncSshSource = sourceBetween("  function syncSshFields()", "\n  function bootstrapEnabledForSession");
+  const collectBootstrapSource = sourceBetween("  function collectBootstrapPayload()", "\n  function collectEsxiHostPrepInstallPayload");
+
+  function buildHarness(init = {}) {
+    const elements = sparseElements({
+      setupSystemId: { value: init.systemId || "" },
+      setupSystemLabel: { value: init.systemLabel || "" },
+      setupPlatform: { value: init.platform || "core" },
+      setupTruenasHost: { value: init.truenasHost || "" },
+      setupBmcEnabled: { checked: Boolean(init.bmcHost), disabled: false },
+      setupBmcHost: { value: init.bmcHost || "" },
+      setupBmcHelp: { textContent: "" },
+      setupSshEnabled: { checked: Boolean(init.sshEnabled) },
+      setupSshHost: { value: init.sshHost || "" },
+      setupBootstrapEnabled: { checked: true },
+      setupBootstrapHost: { value: init.bootstrapHost || "" },
+      setupBootstrapUser: { value: "root" },
+      setupBootstrapInstallSudo: { checked: true },
+      setupBootstrapAllowWrites: { checked: false },
+    });
+    const currentSetupPlatform = () => elements.setupPlatform.value;
+    const tested = loadFunctions(
+      ["let sshFieldNodes = null; let sshBodyNodes = null;", bmcOnlySource, tlsBundleSource, syncBmcSource, connectionHostSource, syncSshSource, collectBootstrapSource],
+      ["suggestedConnectionHost", "suggestedTlsBundleName", "syncBmcFields", "syncSshFields", "collectBootstrapPayload"],
+      {
+        BMC_ONLY_BOOTSTRAP_NOTE: "bmc only",
+        bootstrapEnabledForSession: () => Boolean(elements.setupSshEnabled.checked && elements.setupBootstrapEnabled.checked),
+        collectBootstrapSudoCommandPayload: () => ({ sudo_commands: [], ssh_commands_source_system_id: null }),
+        collectSetupPayload: () => ({
+          platform: elements.setupPlatform.value, ssh_enabled: elements.setupSshEnabled.checked,
+          ssh_host: elements.setupSshHost.value.trim() || null, ssh_port: 22,
+          ssh_user: "jbodmap", ssh_strict_host_key_checking: true,
+        }),
+        currentSetupPlatform, document: { querySelectorAll: () => [] }, elements,
+        maybeLoadRecommendedSshUser: () => {},
+        platformSupportsBootstrap: (p = currentSetupPlatform()) => !["esxi", "ipmi", "proxmox"].includes(String(p || "").toLowerCase()),
+        resolveBootstrapServiceKey: () => ({ service_key_name: "id_test", service_key_path: null, service_public_key: null }),
+        syncBootstrapFields: () => {}, syncEsxiHostPrepFields: () => {}, syncKeyMode: () => {}, syncPlatformSpecificSetupFields: () => {},
+      }
+    );
+    return { ...tested, elements };
+  }
+
+  // Load order: existing SSH system with distinct API, SSH, and BMC hosts.
+  const loaded = buildHarness({ truenasHost: "https://nas.example.test", sshEnabled: true, sshHost: "ssh.example.test", bmcHost: "bmc.example.test" });
+  loaded.syncSshFields();
+  assert.equal(loaded.elements.setupSshHost.value, "ssh.example.test");
+  assert.equal(loaded.elements.setupBootstrapHost.value, "ssh.example.test");
+  assert.equal(loaded.collectBootstrapPayload().host, "ssh.example.test");
+
+  // Enable order: new form with API and BMC hosts, blank SSH and bootstrap hosts.
+  const enabled = buildHarness({ truenasHost: "https://nas.example.test", sshEnabled: true, bmcHost: "bmc.example.test" });
+  enabled.syncSshFields();
+  assert.equal(enabled.elements.setupSshHost.value, "nas.example.test");
+  assert.equal(enabled.elements.setupBootstrapHost.value, "nas.example.test");
+  assert.equal(enabled.collectBootstrapPayload().host, "nas.example.test");
+  enabled.elements.setupBmcHost.value = "bmc-updated.example.test";
+  enabled.syncBmcFields();
+  enabled.syncSshFields();
+  assert.equal(enabled.elements.setupSshHost.value, "nas.example.test");
+  assert.equal(enabled.elements.setupBootstrapHost.value, "nas.example.test");
+
+  // Explicit setup override is preserved across BMC and SSH syncs.
+  enabled.elements.setupBootstrapHost.value = "override.example.test";
+  enabled.elements.setupBmcHost.value = "bmc.example.test";
+  enabled.syncBmcFields();
+  enabled.syncSshFields();
+  assert.equal(enabled.elements.setupBootstrapHost.value, "override.example.test");
+  assert.equal(enabled.collectBootstrapPayload().host, "override.example.test");
+
+  // BMC-only / no primary host on linux and ipmi never suggests the BMC address.
+  const bmcOnlyLinux = buildHarness({ platform: "linux", sshEnabled: true, bmcHost: "bmc.example.test" });
+  bmcOnlyLinux.syncSshFields();
+  assert.equal(bmcOnlyLinux.elements.setupSshHost.value, "");
+  assert.equal(bmcOnlyLinux.elements.setupBootstrapHost.value, "");
+  assert.throws(() => bmcOnlyLinux.collectBootstrapPayload(), /Enter an SSH host/i);
+
+  const loadedIpmi = buildHarness({ platform: "ipmi", truenasHost: "bmc.example.test", sshEnabled: true, bmcHost: "bmc.example.test" });
+  loadedIpmi.syncSshFields();
+  assert.equal(loadedIpmi.elements.setupSshHost.value, "");
+  assert.equal(loadedIpmi.elements.setupBootstrapHost.value, "");
+
+  // TLS bundle name fallback uses the primary host, never the BMC.
+  assert.equal(buildHarness({ truenasHost: "https://nas.example.test", bmcHost: "bmc.example.test" }).suggestedTlsBundleName(), "nas.example.test");
+});
+
+test("host change listeners keep user overrides and ignore BMC or disabled SSH", () => {
+  const bmcOnlySource = sourceBetween("  function setupPlatformUsesBmcOnlyHost(", "\n  function platformRequirements");
+  const connectionHostSource = sourceBetween("  function normalizeConnectionHost(", "\n  function collectTlsServerName");
+  const listenerSource = sourceBetween("    elements.setupTruenasHost?.addEventListener(", "\n    [elements.setupSystemLabel");
+  const spyField = (value = "") => {
+    const handlers = {};
+    return { value, addEventListener(type, fn) { handlers[type] = fn; }, dispatch(type) { handlers[type]?.(); } };
+  };
+  const elements = sparseElements({
+    setupPlatform: { value: "core" }, setupTruenasHost: spyField(""), setupBmcHost: { value: "bmc.example.test" },
+    setupSshEnabled: { checked: false }, setupSshHost: spyField(""), setupBootstrapHost: { value: "" },
+    setupSshKeyMode: { value: "reuse" }, setupGenerateKeyName: { value: "" }, setupTlsInspectionResult: { textContent: "" },
+  });
+  loadFunctions([bmcOnlySource, connectionHostSource, listenerSource], ["suggestedConnectionHost"], {
+    currentSetupPlatform: () => elements.setupPlatform.value, elements,
+    normalizeKeyName: (value) => String(value || "").trim(),
+    renderTlsInspection: () => {}, renderTlsServerNameSuggestions: () => {},
+    state: { tlsInspection: null }, suggestedKeyName: () => "id_test",
+    syncApiSecretReentry: () => {}, syncKeyHelp: () => {}, syncTlsServerNameHelp: () => {}, syncTlsTrustStatus: () => {},
+  });
+
+  // SSH off: editing the primary host must not prefill the hidden bootstrap host.
+  elements.setupTruenasHost.value = "https://typo.example.test";
+  elements.setupTruenasHost.dispatch("change");
+  assert.equal(elements.setupSshHost.value, "");
+  assert.equal(elements.setupBootstrapHost.value, "");
+
+  // SSH on with BMC present: primary host change fills both blank fields with primary host.
+  elements.setupSshEnabled.checked = true;
+  elements.setupTruenasHost.value = "https://nas.example.test";
+  elements.setupTruenasHost.dispatch("change");
+  assert.equal(elements.setupSshHost.value, "nas.example.test");
+  assert.equal(elements.setupBootstrapHost.value, "nas.example.test");
+
+  // SSH host change fills blank bootstrap host with the SSH host, not BMC.
+  elements.setupBootstrapHost.value = "";
+  elements.setupSshHost.value = "ssh.example.test";
+  elements.setupSshHost.dispatch("change");
+  assert.equal(elements.setupBootstrapHost.value, "ssh.example.test");
+
+  // User-typed bootstrap host is preserved when primary or SSH host changes.
+  elements.setupBootstrapHost.value = "override.example.test";
+  elements.setupTruenasHost.value = "https://other.example.test";
+  elements.setupTruenasHost.dispatch("change");
+  elements.setupSshHost.value = "other-ssh.example.test";
+  elements.setupSshHost.dispatch("change");
+  assert.equal(elements.setupBootstrapHost.value, "override.example.test");
+});
