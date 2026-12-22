@@ -49,7 +49,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -663,14 +663,49 @@ def _ftp_modified(value: str | None) -> datetime | None:
         return None
 
 
+class _FtpDownload:
+    def __init__(self, target: BinaryIO, limit: int | None):
+        self.target = target
+        self.limit = limit
+        self.digest = hashlib.sha256()
+        self.size = 0
+
+    def write(self, chunk: bytes) -> None:
+        self.size += len(chunk)
+        _check_download_limit(self.size, self.limit)
+        self.digest.update(chunk)
+        self.target.write(chunk)
+
+
 class FtpTarget(_TargetBase):
     provider = "ftp"
 
-    def __init__(self, ftp: ftplib.FTP, root: str, *, encrypted: bool) -> None:
+    def __init__(
+        self, ftp: ftplib.FTP, root: str, *, encrypted: bool, reconnect: Callable[[], ftplib.FTP] | None = None
+    ) -> None:
         self._ftp = ftp
         self._root = root
         self._encrypted = encrypted
+        self._reconnect = reconnect
+        self._needs_reconnect = False
         self._known_dirs: set[str] = set()
+
+    def _invalidate_connection(self) -> None:
+        if self._reconnect is None:
+            return
+        self._needs_reconnect = True
+        self._known_dirs.clear()
+        with suppress(*ftplib.all_errors, OSError, AttributeError):
+            self._ftp.close()
+
+    def _ensure_connected(self) -> None:
+        if not self._needs_reconnect or self._reconnect is None:
+            return
+        try:
+            self._ftp = self._reconnect()
+        except ftplib.all_errors as exc:
+            raise ConnectionError(f"FTP archive reconnect failed: {describe_error(exc)}") from exc
+        self._needs_reconnect = False
 
     @property
     def transport_encrypted(self) -> bool:
@@ -708,6 +743,7 @@ class FtpTarget(_TargetBase):
             self._known_dirs.add(current)
 
     def put(self, local_path: Path, name: str) -> StoredObject:
+        self._ensure_connected()
         parts = validate_object_name(name)
         final = self._path(*parts)
         partial = final + PARTIAL_SUFFIX
@@ -733,6 +769,7 @@ class FtpTarget(_TargetBase):
         return StoredObject(name=name, size=size, sha256=sha, verified=True, upload_check="size")
 
     def list(self, prefix: str = "") -> list[RemoteObject]:
+        self._ensure_connected()
         prefix = _validate_prefix(prefix)
         results: list[RemoteObject] = []
         self._walk("", results)
@@ -763,21 +800,22 @@ class FtpTarget(_TargetBase):
                 )
 
     def get(self, name: str, local_path: DownloadDestination, *, limit: int | None = None) -> tuple[int, str]:
+        self._ensure_connected()
         path = self._path(*validate_object_name(name))
-        digest = hashlib.sha256()
-        size = 0
         with _download_destination(local_path) as target:
-            def write(chunk: bytes) -> None:
-                nonlocal size
-                size += len(chunk)
-                _check_download_limit(size, limit)
-                digest.update(chunk)
-                target.write(chunk)
-
-            self._ftp.retrbinary(f"RETR {path}", write, blocksize=CHUNK_SIZE)
-        return size, digest.hexdigest()
+            download = _FtpDownload(target, limit)
+            try:
+                self._ftp.retrbinary(f"RETR {path}", download.write, blocksize=CHUNK_SIZE)
+            except (ftplib.error_temp, ftplib.error_perm):
+                raise
+            except BaseException:
+                # Any other failure may leave RETR's reply pending or the socket unusable.
+                self._invalidate_connection()
+                raise
+        return download.size, download.digest.hexdigest()
 
     def delete(self, name: str) -> None:
+        self._ensure_connected()
         parts = validate_object_name(name)
         path = self._path(*parts)
         try:
@@ -797,26 +835,35 @@ class FtpTarget(_TargetBase):
 @contextmanager
 def _open_ftp(settings: ArchiveTargetSettings) -> Iterator[FtpTarget]:
     password = read_secret_file(settings.password_file, "FTP password") if settings.password_file else ""
-    if settings.use_tls:
-        ftp: ftplib.FTP = ftplib.FTP_TLS(context=ssl.create_default_context(), timeout=settings.timeout_seconds)
-    else:
-        ftp = ftplib.FTP(timeout=settings.timeout_seconds)
+
+    def connect() -> ftplib.FTP:
+        if settings.use_tls:
+            ftp: ftplib.FTP = ftplib.FTP_TLS(context=ssl.create_default_context(), timeout=settings.timeout_seconds)
+        else:
+            ftp = ftplib.FTP(timeout=settings.timeout_seconds)
+        try:
+            ftp.connect(settings.hostname, settings.effective_port or 21, timeout=settings.timeout_seconds)
+            ftp.login(settings.username or "anonymous", password)
+            if isinstance(ftp, ftplib.FTP_TLS):
+                ftp.prot_p()
+        except BaseException:
+            ftp.close()
+            raise
+        return ftp
+
+    root = "/".join(normalized_root_parts(settings.root))
+    if settings.root.startswith("/"):
+        root = "/" + root
+    target = FtpTarget(connect(), root, encrypted=settings.use_tls, reconnect=connect)
     try:
-        ftp.connect(settings.hostname, settings.effective_port or 21, timeout=settings.timeout_seconds)
-        ftp.login(settings.username or "anonymous", password)
-        if isinstance(ftp, ftplib.FTP_TLS):
-            ftp.prot_p()
-        root = "/".join(normalized_root_parts(settings.root))
-        if settings.root.startswith("/"):
-            root = "/" + root
-        target = FtpTarget(ftp, root, encrypted=settings.use_tls)
         target._ensure_dir(root)
         yield target
     finally:
-        try:
-            ftp.quit()
-        except (*ftplib.all_errors, AttributeError):
-            ftp.close()
+        if not target._needs_reconnect:
+            try:
+                target._ftp.quit()
+            except (*ftplib.all_errors, OSError, AttributeError):
+                target._ftp.close()
 
 
 # --------------------------------------------------------------------------
@@ -1380,6 +1427,7 @@ def _import_boto3() -> tuple[Any, Any, Any, tuple[type[BaseException], ...]]:
         botocore_exceptions.ReadTimeoutError,
         botocore_exceptions.ConnectionClosedError,
         botocore_exceptions.HTTPClientError,
+        botocore_exceptions.IncompleteReadError,
         botocore_exceptions.ProxyConnectionError,
         botocore_exceptions.SSLError,
     )
@@ -1393,6 +1441,19 @@ def _s3_expected_etag(md5_parts: list[bytes], whole_md5: str, *, multipart: bool
         return whole_md5
     combined = hashlib.md5(b"".join(md5_parts), usedforsecurity=False).hexdigest()
     return f"{combined}-{len(md5_parts)}"
+
+
+_S3_SIGNIN_ERROR_CODES = frozenset(
+    {
+        "InvalidAccessKeyId",
+        "SignatureDoesNotMatch",
+        "ExpiredToken",
+        "ExpiredTokenException",
+        "InvalidToken",
+        "InvalidClientTokenId",
+        "RequestTimeTooSkewed",
+    }
+)
 
 
 class S3Target(_TargetBase):
@@ -1533,10 +1594,20 @@ class S3Target(_TargetBase):
 
     def get(self, name: str, local_path: DownloadDestination, *, limit: int | None = None) -> tuple[int, str]:
         validate_object_name(name)
-        body = self._client.get_object(Bucket=self._bucket, Key=self._key(name))["Body"]
+        try:
+            body = self._client.get_object(Bucket=self._bucket, Key=self._key(name))["Body"]
+        except self._connection_errors as exc:
+            raise ConnectionError("S3 archive location is unavailable.") from exc
+        except Exception as exc:
+            code = (getattr(exc, "response", None) or {}).get("Error", {}).get("Code")
+            if code in _S3_SIGNIN_ERROR_CODES:
+                raise ConnectionError("S3 archive sign-in failed.") from exc
+            raise
         try:
             with _download_destination(local_path) as target:
                 return _copy_stream(body, target.write, limit)
+        except self._connection_errors as exc:
+            raise ConnectionError("S3 archive location is unavailable.") from exc
         finally:
             close = getattr(body, "close", None)
             if callable(close):

@@ -284,22 +284,29 @@ test("Connections names no disk for a card slot whose old bay holds another disk
   expect(http.errors).toEqual([]);
 });
 
-test("a before-change answer is read again until the server is done and keeps the light warning", async ({ page }) => {
+for (const failed of [false, true]) {
+test(`a before-change answer is read again until the server is done and ${failed ? "an old reading is not called up to date" : "keeps the light warning"}`, async ({ page }) => {
   const http = await openBay(page);
   const stale = "Saved. The bays shown are from before this change.";
+  // inventory_reply puts the notice of a failed host before the other warnings.
+  const notice = failed ? "The host could not be read." : null;
+  Object.assign(http.snapshot, { stale_notice: notice, warnings: notice ? [notice] : [] });
   let reads = 0;
   await page.route("**/api/inventory?**", route => (++reads > 4 ? route.fulfill({ json: http.snapshot })
     : route.fulfill({ status: 503, headers: { "Retry-After": "1" }, json: { detail: "Still refreshing." } })));
   await page.route("**/api/slots/0/mapping?**", route => route.fulfill({ json: {
-    snapshot: { ...fixture.snapshot, warnings: [stale] }, warning: `The light is still on. ${stale}`,
+    snapshot: { ...fixture.snapshot, stale_notice: notice, warnings: [...http.snapshot.warnings, stale] },
+    warning: failed ? stale : `The light is still on. ${stale}`,
   } }));
   await page.locator(saveButton).click();
   await expect(page.locator("#inventory-scope-note")).toContainText(stale);
   await expect(page.locator("main.content-grid")).toBeHidden();
   await expect(page.locator("#detail-kv-grid")).toContainText("SANITIZED-OWNER-B", { timeout: 15000 });
-  await expect(page.locator("#status-text")).toHaveText("The light is still on.");
+  await expect(page.locator("#status-text")).toHaveText(failed ? "" : "The light is still on.");
+  if (failed) await expect(page.locator("#inventory-stale-notice")).toContainText("These bays were read at");
   expect(http.errors).toEqual([]);
 });
+}
 
 test("a bay save finishing on another shelf reads the system's saved views again", async ({ page }) => {
   const http = await openBay(page, "manual");

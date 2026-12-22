@@ -505,8 +505,10 @@ class _BootstrapClient(paramiko.SSHClient):
             raise paramiko.AuthenticationException()
         if key_filenames:
             if "publickey" not in methods:
-                raise _LoginMethodDisabled()
-            if "password" not in methods:
+                if not password or "password" not in methods:
+                    raise _LoginMethodDisabled()
+                key_filenames = []
+            elif "password" not in methods:
                 passphrase, password = password, None
         elif "password" not in methods:
             if "keyboard-interactive" in methods:

@@ -246,6 +246,12 @@
           setStatus(parts.join(" "));
           const cleanup = state.data.available ? cleanupSummary(payload.grooming, state.data.targets, fmtTime) : null;
           if (cleanup && els.status) els.status.append(" ", el("span", { className: `backup-run-status ${cleanup.tone}`, text: cleanup.text }));
+          if (state.data.available && els.status) {
+            // Why older copies stay (#1965). Not a problem, so no problem colour.
+            for (const notice of Array.isArray(payload.notices) ? payload.notices : []) {
+              els.status.append(" ", el("span", { text: scrubText(notice) }));
+            }
+          }
           scheduleRunningPoll();
         } catch (error) {
           state.loadError = error?.status === 404
@@ -1094,10 +1100,10 @@
           state.cleanupPlan = plan;
           const body = scope.body();
           const guardedNote = plan.guarded
-            ? el("p", { className: "subtle", text: `${plan.guarded} more ${plan.guarded === 1 ? "is" : "are"} over a limit but kept, because ${plan.guarded === 1 ? "it is" : "each is"} the newest copy in its place that passed its last completed check. That check may have been by size only; the Verified column says which.` })
+            ? el("p", { className: "subtle", text: `${plan.guarded} more ${plan.guarded === 1 ? "is" : "are"} over a limit but kept, because too few newer copies contain everything in ${plan.guarded === 1 ? "it" : "them"}.` })
             : null;
           if (!plan.items.length) {
-            body?.replaceChildren(el("p", { text: "Nothing to clean up. Every copy is within its limits." }), guardedNote || "");
+            body?.replaceChildren(el("p", { text: plan.guarded ? "Nothing to clean up." : "Nothing to clean up. Every copy is within its limits." }), guardedNote || "");
             scope.actions(cancelButton("Close"));
             return;
           }
@@ -1105,7 +1111,7 @@
             throw new Error("The plan came back without a token, so it can't be applied safely.");
           }
           body?.replaceChildren(
-            el("p", { className: "backup-cleanup-intro", text: `${plan.items.length === 1 ? "This copy" : `These ${plan.items.length} copies`} will be deleted. Kept copies and the newest copy in each place that passed its last completed check are never deleted.` }),
+            el("p", { className: "backup-cleanup-intro", text: `${plan.items.length === 1 ? "This copy" : `These ${plan.items.length} copies`} will be deleted, if newer copies that contain everything in ${plan.items.length === 1 ? "it" : "them"} pass a fresh check. Kept copies are never deleted.` }),
             el("ul", { className: "backup-change-list backup-cleanup-list" }, plan.items.map((item) => {
               const artifact = findArtifact(item.id);
               const what = artifact
@@ -1177,7 +1183,7 @@
           const summary = stopped
             ? `Clean up stopped after ${deleted} of ${deleted + count(payload.not_attempted) + (payload.failed ? 1 : 0)}${failedDetail ? `: ${scrubText(failedDetail)}` : "."}`
             : `Deleted ${deleted} ${deleted === 1 ? "copy" : "copies"}.`;
-          // #1188: kept copies that failed their check, and deletions not carried out because of it.
+          // #1188: kept copies that failed their check, and deletions the rule no longer allowed.
           const downgraded = count(payload.downgraded);
           const skipped = count(payload.kept_after_replan);
           const one = downgraded === 1;
@@ -1187,7 +1193,7 @@
             notes.push(`${downgraded} of the copies it kept failed the size and SHA-256 check and ${one ? "was" : "were"} marked unverified.`);
           }
           if (skipped) {
-            notes.push(`${skipped} planned ${skipped === 1 ? "deletion was" : "deletions were"} not carried out, because the copies that would have stayed could not be confirmed good.`);
+            notes.push(`${skipped} planned ${skipped === 1 ? "deletion was" : "deletions were"} not carried out, because ${skipped === 1 ? "that copy is still needed or was" : "those copies are still needed or were"} not checked this time.`);
           }
           if (downgraded) {
             // Verify re-reads a copy and marks it verified again when it matches;

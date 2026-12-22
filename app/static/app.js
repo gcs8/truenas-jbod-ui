@@ -2954,7 +2954,9 @@
     const note = document.getElementById("inventory-scope-note");
     if (note) {
       note.classList.toggle("hidden", !unavailable);
-      note.textContent = state.mappingReadback?.warning || (!matched
+      note.textContent = waiting && state.mappingReadback.scope !== currentUiScopeKey()
+        ? "The bays are hidden until the new enclosure loads. Use Refresh to retry."
+        : state.mappingReadback?.warning || (!matched
         ? "Still showing the previous enclosure. Bay actions are off until the new one loads. Use Refresh to retry."
         : "Previous storage view. Slot actions are unavailable until its refresh succeeds.");
     }
@@ -9625,7 +9627,7 @@
   }
 
   function renderWarnings() {
-    const warnings = [...(state.snapshot.warnings || []), ...((!state.storageViewsOutdated && getSelectedStorageViewRuntime()?.warnings) || [])];
+    const warnings = [...(state.snapshot.warnings || []), ...((!state.storageViewsOutdated && getSelectedStorageViewRuntime()?.warnings) || [])].map((text) => globalThis.localInventoryTimes?.(text) ?? text);
     warningList.innerHTML = warnings.length
       ? warnings.map((warning) => `<div class="warning-item">${escapeHtml(warning)}</div>`).join("")
       : '<div class="warning-item muted">No warnings.</div>';
@@ -9736,6 +9738,7 @@
       sshStatusChip.textContent = sshChip.textContent;
       sshStatusChip.title = sshMessage;
     }
+    state.inventoryStale = Boolean(globalThis.renderInventoryAge?.(state, platformApiName(currentPlatform()), renderStatus));
 
     if (historyStatusChip) {
       if (!state.history.configured) {
@@ -10713,6 +10716,7 @@
       failure.retryAfterSeconds = /^\s*\d+\s*$/.test(retryAfter ?? "") ? Number(retryAfter) : null;
       throw failure;
     }
+    globalThis.noteServerTime?.(response.headers?.get?.("X-Server-Time"));
     return payload;
   }
 
@@ -11052,9 +11056,9 @@
       ensureHeatmapData();
       maybeFinalizeUiPerfRun(perfRun);
       if (!background) {
-        setStatus("Up to date.");
+        setStatus(state.inventoryStale ? "" : "Up to date.");
       }
-      if (readback && readback.scope === currentUiScopeKey()) setStatus(readback.light || "Up to date.", readback.light ? "warning" : "info");
+      if (readback && readback.scope === currentUiScopeKey()) setStatus(readback.light || (state.inventoryStale ? "" : "Up to date."), readback.light ? "warning" : "info");
     } catch (error) {
       if (completionIsCurrent && !completionIsCurrent()) {
         if (perfRun && state.uiPerf.currentRun?.id === perfRun.id) {
@@ -11585,10 +11589,10 @@
     // Also retire reads started *during* the write. A newer draft, selection
     // or refresh owns the UI, not this reply. Read its shelf again instead.
     if (!elsewhere) state.latestRefreshToken += 1;
-    // readback_after_write puts its warning first in the fallback snapshot. The
-    // write result alone also carries a warning about the locate light.
-    const beforeChange = result.snapshot?.warnings?.[0];
-    const stale = Boolean(beforeChange && result.warning?.endsWith(beforeChange));
+    // readback_after_write puts its warning in the fallback snapshot too, after
+    // the notice of a failed host. A light warning is only in the write result.
+    const beforeChange = result.snapshot?.warnings?.find((text) => text && result.warning?.endsWith(text));
+    const stale = Boolean(beforeChange);
     if (!current || stale) {
       state.mappingReadback = {
         scope: mutation.scope,
@@ -12135,7 +12139,7 @@
       renderTimingSurfaces();
       return;
     }
-    scheduleAutoRefresh();
+    scheduleAutoRefresh(0);
   }
 
   async function requestManualRefresh() {
@@ -12171,7 +12175,8 @@
       ensureTimingTick();
       return;
     }
-    const waitMs = Math.max(1000, Number.isFinite(delayMs) ? delayMs : state.refreshIntervalSeconds * 1000);
+    const interval = Number.isFinite(delayMs) ? delayMs : state.refreshIntervalSeconds * 1000;
+    const waitMs = Math.max(1000, globalThis.inventoryRefreshDelay?.(state, interval) ?? interval);
     state.timerScheduledAt = Date.now();
     state.timerDueAt = state.timerScheduledAt + waitMs;
     state.timerDelayMs = waitMs;
@@ -12197,10 +12202,6 @@
       }
       await refreshSnapshot(false, "auto-refresh");
     }, waitMs);
-  }
-
-  function resetTimer() {
-    scheduleAutoRefresh();
   }
 
   document.getElementById("storage-view-runtime-retry")?.addEventListener("click", () => {
@@ -12383,14 +12384,15 @@
   }
   autoRefreshToggle.addEventListener("change", (event) => {
     state.autoRefresh = event.target.checked;
-    resetTimer();
+    scheduleAutoRefresh();
     renderRefreshControls();
   });
   refreshIntervalSelect.addEventListener("change", (event) => {
     const selected = Number(event.target.value);
     state.refreshIntervalSeconds = refreshIntervalOptions.includes(selected) ? selected : 30;
-    resetTimer();
     renderRefreshControls();
+    renderStatus();
+    scheduleAutoRefresh();
     setStatus(`Auto-refresh interval set to ${formatRefreshInterval(state.refreshIntervalSeconds)}.`);
   });
   if (upgradeNoticeDismiss) {
@@ -12748,6 +12750,6 @@
   void refreshHistoryStatus(true);
   scheduleReleaseNoteRefresh();
   scheduleSmartPrefetch();
-  resetTimer();
+  scheduleAutoRefresh();
   queueIdentifyVerify("startup");
 })();
