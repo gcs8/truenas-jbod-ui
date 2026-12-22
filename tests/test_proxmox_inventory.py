@@ -478,6 +478,42 @@ class ProxmoxInventoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([member.name for member in cluster.members], ["paper-moon", "velvet-kite"])
         self.assertEqual([member.cached_status for member in cluster.members], ["offline", "online"])
 
+    def test_a_healthy_member_with_many_disks_keeps_the_time_it_needs(self):
+        self.client.config.timeout_seconds = 15
+        counts = {"alpha": 36, "bravo": 4, "charlie": 4}
+        self.responses["/cluster/resources"] = [
+            dict(type="node", node=name, status="online") for name in counts]
+        for name, count in counts.items():
+            prefix = f"/nodes/{name}"
+            self.responses[prefix + "/status"] = {"uptime": 60}
+            self.responses[prefix + "/disks/list?skipsmart=1"] = [
+                dict(devpath=f"/dev/nvme{index}n1", type="nvme", transport="nvme",
+                     serial=f"INVENTED-{name}-{index}", model="Synthetic disk", size=4096)
+                for index in range(count)]
+            for index in range(count):
+                failed = name == "alpha" and index == 30
+                self.responses[prefix + f"/disks/smart?disk=%2Fdev%2Fnvme{index}n1&healthonly=1"] = {
+                    "health": "FAILED!" if failed else "PASSED"}
+        clock = Mock()
+        clock.monotonic.return_value = 0
+        real_get = self.client.get
+
+        def get(route, secret, *, timeout, context=None, deadline=None):
+            if "/disks/smart?" in route:
+                clock.monotonic.return_value += 0.2
+            return real_get(route, secret, timeout=timeout, context=context, deadline=deadline)
+
+        with patch.object(pve, "time", clock), patch.object(self.client, "get", side_effect=get):
+            cluster = self.client.collect()
+
+        members = {member.name: member for member in cluster.members}
+        self.assertEqual(len(members["alpha"].disks), 36)
+        self.assertTrue(all(disk.smart_state == "observed" for disk in members["alpha"].disks))
+        failed = next(disk for disk in members["alpha"].disks if disk.device_name == "nvme30n1")
+        self.assertEqual(failed.health, "FAILED")
+        for name in ("bravo", "charlie"):
+            self.assertEqual(len(members[name].disks), 4)
+
     def test_response_body_size_boundary(self):
         route = "/storage"
         overhead = len(json.dumps({"data": ""}).encode())

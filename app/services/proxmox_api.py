@@ -175,6 +175,22 @@ def _response_class(timeout: float, deadline: float) -> type[http.client.HTTPRes
     return DeadlineResponse
 
 
+def _read_smart(get, prefix: str, member: Member, disk: LocalDisk, warnings: list[str]) -> None:
+    try:
+        data = get(prefix + "/disks/smart?" + urlencode({"disk": "/dev/" + disk.device_name,
+                                                        "healthonly": 1}))
+        health = text(data.get("health")) if isinstance(data, dict) else None
+        if health == "FAILED!":
+            health = "FAILED"
+        if health not in ("PASSED", "OK", "FAILED", "SMART Disabled", "UNKNOWN"):
+            raise ReadFailure("unknown")
+        disk.smart_state = "observed"
+        disk.health = health
+    except ReadFailure as exc:
+        disk.smart_state = str(exc)
+        warnings.append(f"{member.name}: {disk.device_name} SMART {exc}.")
+
+
 class ProxmoxClient:
     def __init__(self, config: TrueNASConfig):
         self.config = config
@@ -284,15 +300,19 @@ class ProxmoxClient:
             else:
                 pending.append(member)
         remaining = len(pending)
+        starved = []
+        status_failed = set()
         for member in pending:
             prefix = "/nodes/" + member.name
-            left = deadline - time.monotonic()
+            now = time.monotonic()
+            left = deadline - now
             remaining -= 1
             if left <= 0:
                 member.disk_census = "timed out"
                 cluster.warnings.append(f"{member.name}: collection deadline exhausted.")
+                starved.append(member)
                 continue
-            member_deadline = time.monotonic() + left / (remaining + 1)
+            member_deadline = now + left / (remaining + 1)
 
             def get_member(route, member_deadline=member_deadline):
                 return self.get(route, secret, timeout=10, context=context, deadline=member_deadline)
@@ -303,13 +323,20 @@ class ProxmoxClient:
                     raise ReadFailure("invalid response")
                 member.uptime = unsigned(status.get("uptime"))
             except ReadFailure as exc:
+                member.disk_census = str(exc)
                 cluster.warnings.append(f"{member.name}: node status {exc}.")
+                status_failed.add(member.name)
+                if str(exc) == "timed out":
+                    starved.append(member)
                 continue  # a member that did not answer its status is not asked for disks
             try:
                 self._read_disks(get_member, prefix, member, cluster.warnings)
             except ReadFailure as exc:
                 member.disk_census = str(exc)
                 cluster.warnings.append(f"{member.name}: disk census {exc}.")
+            if member.disk_census == "timed out" or any(
+                    disk.smart_state == "timed out" for disk in member.disks):
+                starved.append(member)
             if san_reader is not None:
                 try:
                     member.san = san_reader(member.name)
@@ -317,6 +344,37 @@ class ProxmoxClient:
                     member.san = str(exc)
                 except Exception:
                     member.san = "unavailable"
+        # The time a fast member did not need goes to the members that ran out of their share.
+        for index, member in enumerate(starved):
+            now = time.monotonic()
+            left = deadline - now
+            if left <= 0:
+                break
+            member_deadline = now + left / (len(starved) - index)
+
+            def get_member(route, member_deadline=member_deadline):
+                return self.get(route, secret, timeout=10, context=context, deadline=member_deadline)
+
+            prefix = "/nodes/" + member.name
+            if member.name in status_failed:
+                try:
+                    status = get_member(prefix + "/status")
+                    if not isinstance(status, dict):
+                        raise ReadFailure("invalid response")
+                    member.uptime = unsigned(status.get("uptime"))
+                except ReadFailure as exc:
+                    cluster.warnings.append(f"{member.name}: node status {exc}.")
+                    continue
+            if member.disk_census == "timed out" and not member.disks:
+                try:
+                    self._read_disks(get_member, prefix, member, cluster.warnings)
+                except ReadFailure as exc:
+                    member.disk_census = str(exc)
+                    cluster.warnings.append(f"{member.name}: disk census {exc}.")
+                continue
+            for disk in member.disks:
+                if disk.smart_state == "timed out":
+                    _read_smart(get_member, prefix, member, disk, cluster.warnings)
         return cluster
 
     @staticmethod
@@ -351,18 +409,7 @@ class ProxmoxClient:
                 unsigned(row.get("size")),
             )
             member.disks.append(disk)
-            try:
-                data = get(prefix + "/disks/smart?" + urlencode({"disk": path, "healthonly": 1}))
-                health = text(data.get("health")) if isinstance(data, dict) else None
-                if health == "FAILED!":
-                    health = "FAILED"
-                if health not in ("PASSED", "OK", "FAILED", "SMART Disabled", "UNKNOWN"):
-                    raise ReadFailure("unknown")
-                disk.smart_state = "observed"
-                disk.health = health
-            except ReadFailure as exc:
-                disk.smart_state = str(exc)
-                warnings.append(f"{member.name}: {disk.device_name} SMART {exc}.")
+            _read_smart(get, prefix, member, disk, warnings)
         member.disk_census = "partial" if unresolved else "observed"
         if unresolved:
             warnings.append(
