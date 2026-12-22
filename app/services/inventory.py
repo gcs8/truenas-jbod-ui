@@ -17,7 +17,7 @@ import time
 import threading
 import weakref
 from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
-from collections import Counter, OrderedDict, defaultdict, deque
+from collections import Counter, OrderedDict, deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar, copy_context
 from dataclasses import asdict, dataclass, field, replace
@@ -91,8 +91,7 @@ from app.services.disk_sync_status import (
 )
 from app.services.inventory_accounting import DiskRetentionAccounting, build_disk_retention_accounting
 from app.services.mapping_disputes import (
-    DiskResolution, api_shelves, confirmation, decide_shelf, disk_key, match_manual_mapping,
-    other_shelves, serial_key, ses_shelves, shelf_id,
+    Conflict, DiskResolution, confirmation, decide_shelf, disk_key, match_manual_mapping, same_serial_text, serial_key,
 )
 from app.services.inventory_led_dispatch import InventoryLedDispatchMixin
 from app.services.inventory_ssh_failures import (
@@ -1897,7 +1896,7 @@ class InventoryService(
         self.mapping_store = mapping_store
         self.sas_fabric_alias_store = sas_fabric_alias_store
         self.profile_registry = profile_registry
-        self._mapping_conflicts: dict[tuple[str | None, int], str] = {}
+        self._mapping_conflicts: dict[tuple[str | None, int], Conflict] = {}
         self.slot_detail_store = slot_detail_store
         self._cache: dict[str, InventorySnapshot] = {}
         self._retained_inventory_notes: dict[str, str] = {}
@@ -8923,7 +8922,7 @@ class InventoryService(
         bmc_disks_by_serial = self._build_bmc_serial_disk_index(bmc_inventory, disk_records)
         bays = self._resolve_ses_shelf(
             frame, selected_meta, slot_candidates, disks_by_key, disks_by_slot, disks_by_sas,
-            ssh_data, raw_data.enclosures, warnings, manual_only=_profile_is_manual_only(frame.selected_profile),
+            ssh_data, warnings, manual_only=_profile_is_manual_only(frame.selected_profile),
         )
         slot_views: list[SlotView] = []
         for slot in frame.actual_slot_ids():
@@ -8961,7 +8960,7 @@ class InventoryService(
         )
 
     def _resolve_ses_shelf(
-        self, frame, meta, candidates, by_key, by_slot, by_sas, ssh_data, enclosures, warnings, *, manual_only: bool,
+        self, frame, meta, candidates, by_key, by_slot, by_sas, ssh_data, warnings, *, manual_only: bool,
     ) -> dict[int, tuple[dict, DiskResolution]]:
         scope = resolve_physical_mapping_scope(meta.get("id"))
         bays = {}
@@ -8972,22 +8971,15 @@ class InventoryService(
             bays[slot] = (raw, self._resolve_disk_for_slot(
                 slot, enclosure_id, mapping, by_key, by_slot, by_sas, raw, ssh_data, manual_only=manual_only,
             ))
-        foreign = []
-        if scope and not manual_only and any(b.mapping and not b.claims for _, b in bays.values()):
-            placed = defaultdict(set)
-            for (shelf, _), disk in by_slot.items():
-                placed[shelf_id(resolve_physical_mapping_scope(shelf) or "")].add(disk_key(disk))
-            foreign = other_shelves({shelf_id(part) for part in scope.split("+")}, placed, ses_shelves(ssh_data, by_key, by_sas),
-                                    api_shelves(enclosures, by_key, self.settings.layout.api_slot_number_base))
-        self._decide_bays(bays, warnings, meta, foreign)
+        self._decide_bays(bays, warnings, meta)
         return bays
 
-    def _decide_bays(self, bays, warnings, meta, foreign=()):
+    def _decide_bays(self, bays, warnings, meta):
         base = meta.get("slot_number_base")
         decide_shelf(
             {slot: resolution for slot, (_, resolution) in bays.items()}, warnings,
             label_base=base if isinstance(base, int) else self.settings.layout.slot_number_base,
-            scope=resolve_physical_mapping_scope(meta.get("id")), foreign=foreign,
+            scope=resolve_physical_mapping_scope(meta.get("id")),
             conflicts=getattr(self, "_mapping_conflicts", {}),
         )
         for raw, resolution in bays.values():
@@ -9665,8 +9657,6 @@ class InventoryService(
                         "enclosure_id": bmc_disk.raw.get("bmc_enclosure_id"),
                         "slot": bmc_disk.slot, "admission": "identity-conflict-or-ambiguous",
                     }
-            if storcli_census_complete and disk is None and slot not in listed_slots and raw_slot_status["present"] is None:
-                raw_slot_status["present"] = False
             bays[slot] = raw_slot_status, self._resolve_disk_for_slot(
                 slot, selected_option.id, mapping, disks_by_key, {}, {}, raw_slot_status, ssh_data,
                 manual_only=_profile_is_manual_only(frame.selected_profile),
@@ -9676,6 +9666,9 @@ class InventoryService(
         slot_views: list[SlotView] = []
         for slot, (raw_slot_status, resolution) in bays.items():
             disk, mapping = resolution.disk, resolution.mapping
+            if (storcli_census_complete and disk is None and not resolution.status and slot not in listed_slots
+                    and raw_slot_status.get("present") is None):
+                raw_slot_status["present"] = False
             row_index, column_index = _slot_grid_position(slot, frame.slot_positions, frame.layout_columns)
             slot_view = self._build_slot_view(
                 slot=slot,
@@ -9865,7 +9858,7 @@ class InventoryService(
             slot_count = len(slots_to_render)
         bays = self._resolve_ses_shelf(
             frame, selected_meta, slot_candidates, disks_by_key, disks_by_slot, disks_by_sas,
-            ssh_data, raw_data.enclosures, warnings, manual_only=_profile_is_manual_only(frame.selected_profile),
+            ssh_data, warnings, manual_only=_profile_is_manual_only(frame.selected_profile),
         )
         slot_views: list[SlotView] = []
         for slot in slots_to_render:
@@ -9986,18 +9979,7 @@ class InventoryService(
                 slot, selected_option.id, mapping, disks_by_key, disks_by_slot, disks_by_sas, slot_hints, empty_ssh,
                 manual_only=_profile_is_manual_only(frame.selected_profile),
             )
-        foreign = []
-        if selected_hw_enclosure_id and any(b.mapping and not b.claims for _, b in bays.values()):
-            # Peer nodes can reuse a path. Only other shelves of this node count.
-            rows = enclosure_rows_by_owner.get(selected_system_id, {})
-            records = self._build_quantastor_disk_records(raw_data, selected_system_id)
-            placed = {shelf: {disk_key(d) for d in records if d.enclosure_id == shelf} for shelf in rows}
-            seen = ses_shelves(quantastor_ses_data, {k: d for d in records for k in d.lookup_keys},
-                               index_disks_by_sas((d, *self._disk_sas_alias_tiers(d)) for d in records))
-            ses = {shelf: seen[name] for shelf, row in rows.items()
-                   for key in ("wwn", "sasAddress", "logicalId", "id") if (name := shelf_id(str(row.get(key) or ""))) in seen}
-            foreign = other_shelves({selected_hw_enclosure_id}, placed, ses)
-        self._decide_bays(bays, warnings, selected_meta, foreign)
+        self._decide_bays(bays, warnings, selected_meta)
         slot_views: list[SlotView] = []
         for slot, (slot_hints, resolution) in bays.items():
             disk, mapping = resolution.disk, resolution.mapping
@@ -15838,7 +15820,11 @@ class InventoryService(
         if not result.hardware and (name := ssh_data.ses_slot_to_device.get(slot)):
             admit(disks_by_key.get(name.lower()), "ses-slot-map")
         if not result.hardware and (serial := raw_slot_status.get("serial_hint")):
-            result.claims[serial_key(serial)] = serial
+            if mapping and same_serial_text(serial, mapping.serial, manual, disks_by_key.values()):
+                admit(manual, "serial-hint")
+                serial = mapping.serial
+            if not result.hardware:
+                result.claims[serial_key(serial)] = serial
         return result
 
     @staticmethod

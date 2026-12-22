@@ -873,7 +873,7 @@
       const tile = document.createElement("button");
       tile.type = "button";
       tile.className = liveSlot
-        ? `slot-tile state-${liveSlot.raw_status?.mapping_disputed ? "unmapped" : liveSlot.state || "unknown"}`
+        ? `slot-tile state-${liveSlot.raw_status?.mapping_disputed && !liveSlot.identify_active ? "unmapped" : liveSlot.state || "unknown"}`
         : `slot-tile state-${slot.mapping_disputed ? "unmapped" : visualState} storage-view-slot`;
       if (selectedView.kind === "boot_devices") {
         tile.classList.add("storage-view-slot-boot");

@@ -65,8 +65,10 @@ the disk's LUN ID. A device name, model or GPTID is not a fallback for a
 missing serial. A missing serial, or a LUN ID shown in its place, is not a
 contradiction, unless the saved serial is live on a different device. Two
 readings naming the same device describe one disk, even if their serial text
-differs. An assignment by device name alone is disputed when that device is
-gone and the bay holds another disk.
+differs. An assignment by device name or GPTID alone is disputed when that name
+is gone and the bay holds another disk. A reading whose serial matches no known
+disk agrees with the assignment if both have the same letters and digits and no
+other known disk does. This comparison never joins two disks.
 
 Resolve hardware for the whole shelf before drawing a drawer. An exact API
 slot or SES device takes precedence over bare slots and weaker hints. A
@@ -75,14 +77,16 @@ marks an assignment disputed. Show the unique hardware disk with its own
 health, SMART and History, not the saved disk or its note. If location or
 identity is ambiguous, show Unknown and explain why. An unread poll cannot
 reinstate a contradicted assignment. This memory lasts until agreement, a
-changed assignment or service restart. Explicit absence still means empty.
+confirmation, a changed assignment, a service restart, or a reading that no
+longer finds the disk in the other bay. Explicit absence still means empty.
 
-A bay's own reading always wins over reports about other shelves. Those count
-only for an assigned bay without a reading of its own, and only when one source
-(SES, the API's enclosure list or its disk list) names both shelves. Shelf IDs
-are compared without `0x` and letter case. A shelf entry that shares a disk with
-this shelf may be a second view of it and is ignored, as are empty bays and
-degraded SAS addresses there.
+Weak or missing evidence does not hide an assigned disk. Without a reading of
+its own, a bay shows its assigned disk, unless another bay of this shelf reports
+that disk or an earlier reading contradicted the assignment. If one of two
+readings in a bay agrees, or one disk is assigned to two bays and no reading
+decides, show the assigned disk with a warning. Reports about other shelves are
+not used: a disk reported on another shelf while its assigned bay has no reading
+appears in both places.
 
 If the enclosure numbers bays incorrectly, verify the physical serial and use
 **Keep my assignment** in the dispute notice. Saving a note does not confirm.
