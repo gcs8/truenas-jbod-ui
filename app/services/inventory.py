@@ -140,6 +140,7 @@ from app.services.profile_registry import (
     UNIFI_UNVR_FRONT_4_PROFILE_ID,
     UNIFI_UNVR_PRO_FRONT_7_PROFILE_ID,
 )
+from app.services.storage_view_placement import missing_drive_text, place_candidates, placement_warnings, saved_values
 from app.services.storage_view_templates import get_storage_view_template
 from app.services.storage_views import (
     build_storage_view_rows,
@@ -4458,6 +4459,8 @@ class InventoryService(
         runtime_slot = next((slot for slot in runtime_view.slots if slot.slot_index == slot_index), None)
         if not runtime_slot:
             raise StorageViewHistoryTargetNotFound(f"Storage view slot {slot_index} is not present in {runtime_view.label}.")
+        if runtime_slot.held_for_missing_drive:
+            raise StorageViewHistoryTargetNotFound(runtime_slot.description)
 
         history_enclosure_id = (
             runtime_view.backing_enclosure_id
@@ -4766,10 +4769,16 @@ class InventoryService(
         layout_rows = build_storage_view_rows(storage_view, selected_profile=storage_view_profile)
         ordered_candidates = self._ordered_storage_view_candidates(storage_view, candidate_payloads, claimed_candidate_ids)
         visible_slots = ordered_storage_view_slot_indices(storage_view, selected_profile=storage_view_profile)
+        # A saved drive that another view or a chassis bay shows is not missing.
+        reported = [*candidate_payloads, *({"serial": bay.serial} for bay in snapshot.slots)]
+        placed, missing, unplaced = place_candidates(
+            ordered_candidates, saved_values(storage_view.binding), len(visible_slots),
+            lambda field, value: any(self._candidate_matches_binding_token(item, field, value) for item in reported),
+        )
+        warnings, unplaced_drives = placement_warnings(storage_view.label, missing, unplaced)
         runtime_slots: list[StorageViewRuntimeSlot] = []
-        for assignment_rank, slot_value in enumerate(visible_slots, start=1):
-            candidate = ordered_candidates[assignment_rank - 1] if assignment_rank - 1 < len(ordered_candidates) else None
-            if candidate is not None:
+        for assignment_rank, (slot_value, candidate) in enumerate(zip(visible_slots, placed), start=1):
+            if isinstance(candidate, dict):
                 # Record the claim under the key later views check (#1210): the
                 # source candidate's node-qualified identity, not a key rebuilt
                 # from the displayed serial or device name.
@@ -4822,6 +4831,8 @@ class InventoryService(
             template_label=template.label if template else storage_view.template_id,
             slot_layout=layout_rows,
             source="inventory_binding",
+            warnings=warnings,
+            unplaced_drives=unplaced_drives,
             backing_enclosure_id=snapshot.selected_enclosure_id,
             backing_enclosure_label=snapshot.selected_enclosure_label,
             notes=notes,
@@ -4836,19 +4847,21 @@ class InventoryService(
         slot_value: int,
         slot_label: str,
         assignment_rank: int,
-        candidate: dict[str, Any] | None,
+        candidate: dict[str, Any] | str | None,
         *,
         target_system_id: str | None = None,
         target_system_label: str | None = None,
     ) -> StorageViewRuntimeSlot:
-        if not candidate:
+        if not isinstance(candidate, dict):  # empty, or the missing serial this slot is held for
             return StorageViewRuntimeSlot(
                 slot_index=slot_value,
                 slot_label=slot_label,
                 target_system_id=target_system_id,
                 target_system_label=target_system_label,
                 occupied=False,
-                state="empty",
+                presence_known=candidate is None,
+                state="unknown" if candidate else "empty",
+                description=missing_drive_text(candidate) if candidate else None,
                 source="placeholder",
                 assignment_rank=assignment_rank,
                 placement_key=f"layout slot {assignment_rank}",
@@ -4925,7 +4938,7 @@ class InventoryService(
 
         remaining_candidates = list(enumerate(available_candidates))
         ordered_candidates: list[dict[str, Any]] = []
-        for field_name, token in self._storage_view_binding_sequence(storage_view):
+        for field_name, token in saved_values(storage_view.binding):
             matched_for_token = [
                 (index, candidate)
                 for index, candidate in remaining_candidates
@@ -4949,22 +4962,6 @@ class InventoryService(
             for _index, candidate in remaining_candidates
         )
         return ordered_candidates
-
-    def _storage_view_binding_sequence(
-        self,
-        storage_view: StorageViewConfig,
-    ) -> list[tuple[str, str]]:
-        binding = storage_view.binding
-        sequence: list[tuple[str, str]] = []
-        sequence.extend(("serial", normalize_text(value)) for value in binding.serials if normalize_text(value))
-        sequence.extend(("pcie", normalize_text(value)) for value in binding.pcie_addresses if normalize_text(value))
-        sequence.extend(
-            ("device", normalize_device_name(value) or normalize_text(value))
-            for value in binding.device_names
-            if (normalize_device_name(value) or normalize_text(value))
-        )
-        sequence.extend(("pool", normalize_text(value)) for value in binding.pool_names if normalize_text(value))
-        return sequence
 
     def _candidate_identity_key(self, candidate: dict[str, Any]) -> str | None:
         base_key = (
@@ -5022,7 +5019,7 @@ class InventoryService(
         }
 
         reasons: list[str] = []
-        if candidate_serial and candidate_serial in {normalize_text(value) for value in binding.serials if normalize_text(value)}:
+        if candidate_serial and candidate_serial.casefold() in {value.casefold() for value in binding.serials}:
             reasons.append("serial")
         if candidate_pcie and candidate_pcie in {normalize_text(value) for value in binding.pcie_addresses if normalize_text(value)}:
             reasons.append("pcie")
@@ -5044,7 +5041,7 @@ class InventoryService(
         token: str,
     ) -> bool:
         if field_name == "serial":
-            return normalize_text(candidate.get("serial")) == token
+            return (normalize_text(candidate.get("serial")) or "").casefold() == token.casefold()
         if field_name == "pcie":
             return normalize_text(candidate.get("transport_address")) == token
         if field_name == "device":
@@ -5477,6 +5474,18 @@ class InventoryService(
             )
             self._observe_inventory_source_bundle_request(refresh_trigger)
             return CacheResult(bundle, refresh_trigger)
+
+    def track_running_source_refresh(self) -> Callable[[], bool]:
+        """Check later whether the refresh already in flight supplied newer, still-current sources."""
+        task = self._source_bundle_refresh_task
+        sequence = self._source_bundle_published_sequence
+
+        def published_since_request() -> bool:
+            return (task is not None and task.done() and not task.cancelled() and task.exception() is None
+                    and self._source_bundle_published_sequence > sequence
+                    and self._source_bundle is not None and task.result() is self._source_bundle)
+
+        return published_since_request
 
     def _schedule_background_source_bundle_refresh(self) -> asyncio.Task[InventorySourceBundle | None]:
         existing = self._source_bundle_refresh_task
