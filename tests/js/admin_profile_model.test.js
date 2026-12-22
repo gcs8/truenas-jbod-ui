@@ -15,7 +15,8 @@ const MODEL_PATH = path.join(ROOT, "admin_service/static/admin_profile_model.js"
 const ADMIN_PATH = path.join(ROOT, "admin_service/static/admin.js");
 const BASE = fs.readFileSync(path.join(ROOT, "admin_service/templates/base.html"), "utf8");
 const MODEL_NAMES = [
-  "countSlots", "buildRectangularProfileLayout", "serializeProfileLayoutText", "parseProfileLayoutText",
+  "countSlots", "buildRectangularProfileLayout", "profileSlotNumberBase", "formatProfileSlotLabel",
+  "serializeProfileLayoutText", "parseProfileLayoutText",
   "layoutsEqual", "detectGeneratedLayoutOrdering", "buildProfileRows", "normalizeProfilePreviewRows",
   "normalizeProfilePreviewRowGroups", "inferProfilePreviewDriveScale", "slugify", "splitDelimitedLines",
   "serializeDelimitedLines", "normalizeSlotLabelMap", "ALLOWED_M2_SIZES", "normalizeSlotSizeMap",
@@ -67,8 +68,18 @@ test("base.html loads the profile model before admin.js", () => {
 
 test("layout text keeps its padding, gaps, limits and error wording", () => {
   const api = require(MODEL_PATH);
+  assert.equal(api.profileSlotNumberBase(null), 0);
+  assert.equal(api.profileSlotNumberBase({ slot_number_base: 1 }), 1);
+  assert.equal(api.profileSlotNumberBase("1"), 1);
+  assert.equal(api.profileSlotNumberBase("bad"), 0);
+  assert.equal(api.formatProfileSlotLabel(0, { slot_number_base: 1 }), "01");
+  assert.equal(api.formatProfileSlotLabel(0, null), "00");
   assert.equal(api.serializeProfileLayoutText([[null, 9, 10], [0]]), "-- 09 10\n00");
+  assert.equal(api.serializeProfileLayoutText([[null, 0, 1], [9]], 1), "-- 01 02\n10");
   assert.deepEqual(api.parseProfileLayoutText("1 -- 0\n", 1, 3, 2), { layout: [[1, null, 0]], error: null });
+  assert.deepEqual(api.parseProfileLayoutText("01 02\n03 04", 2, 2, 4, 1), { layout: [[0, 1], [2, 3]], error: null });
+  assert.equal(api.parseProfileLayoutText("0 1", 1, 2, 2, 1).error, "Custom matrix bay 0 is below the first bay number (1).");
+  assert.equal(api.parseProfileLayoutText("1 1", 1, 2, 2, 1).error, "Custom matrix repeats slot 1.");
   assert.equal(api.parseProfileLayoutText("0\n1", 1, 2, 2).error, "Custom matrix expects 1 row.");
   assert.equal(api.parseProfileLayoutText("0 1 2", 2, 2, 3).error, "Row 1 cannot be wider than 2 columns.");
   assert.equal(api.parseProfileLayoutText("0 a", 1, 2, 2).error, "Custom matrix token \"a\" is not a slot number or \"--\".");
@@ -124,9 +135,9 @@ function referenceCount(code, name) {
 test("the profile model has no unreferenced functions", () => {
   const code = stripComments(fs.readFileSync(MODEL_PATH, "utf8"));
   const names = [...code.matchAll(/^\s*(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(/gm)].map((match) => match[1]);
-  assert.ok(names.length >= 19, "the scan must find at least the 19 moved functions");
+  assert.ok(names.length >= 21, "the scan must find at least the 21 exported functions");
   const exported = Object.entries(browserModel()).filter(([, value]) => typeof value === "function").map(([name]) => name);
-  assert.equal(exported.length, 19);
+  assert.equal(exported.length, 21);
   assert.deepEqual(exported.filter((name) => !names.includes(name)), [], "the scan must find every exported function");
   const unreferenced = names.filter((name) => referenceCount(code, name) < 2);
   assert.deepEqual(unreferenced, []);

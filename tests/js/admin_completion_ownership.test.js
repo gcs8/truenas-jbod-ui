@@ -521,6 +521,7 @@ function profileDeleteReadbackFixture() {
   p.context.currentStagedEsxiHostPrepPackages = () => [];
   p.context.renderRuntimeCards = () => {}; p.context.loadOrphanedHistory = () => {};
   const realHelpers = ["getProfileById", "profileReferenceCount", "describeProfileReferences",
+    "profileSlotNumberBase", "formatProfileSlotLabel", "setProfileBuilderSlotNumberBase",
     "renderProfileBuilder", "resetProfileBuilder", "lockActionsIfStopped", "escapeHtml",
     "buildProfilePreviewGeometry", "normalizeProfilePreviewRows", "normalizeProfilePreviewRowGroups",
     "inferProfilePreviewDriveScale", "inferProfilePreviewLayoutMode", "applyProfilePreviewGeometry",

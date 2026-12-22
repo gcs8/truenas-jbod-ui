@@ -54,28 +54,50 @@
     return layout;
   }
 
-  function serializeProfileLayoutText(layout) {
+  function profileSlotNumberBase(profileOrBase) {
+    const raw = profileOrBase && typeof profileOrBase === "object"
+      ? profileOrBase.slot_number_base
+      : profileOrBase;
+    if (raw === null || raw === undefined || raw === "") {
+      return 0;
+    }
+    const base = Number(raw);
+    return Number.isInteger(base) ? base : 0;
+  }
+
+  function formatProfileSlotLabel(slotValue, profileOrBase = null, width = 2) {
+    const number = Number(slotValue);
+    if (!Number.isInteger(number)) {
+      return String(slotValue).padStart(width, "0");
+    }
+    return String(number + profileSlotNumberBase(profileOrBase)).padStart(width, "0");
+  }
+
+  function serializeProfileLayoutText(layout, slotNumberBase = 0) {
     const previewRows = Array.isArray(layout) ? layout : [];
+    const base = profileSlotNumberBase(slotNumberBase);
     const widestSlot = previewRows
       .flat()
       .filter((value) => Number.isInteger(value))
-      .reduce((widest, value) => Math.max(widest, String(value).length), 2);
+      .reduce((widest, value) => Math.max(widest, String(value + base).length), 2);
     return previewRows
       .map((row) => (Array.isArray(row) ? row : [])
         .map((slotValue) => {
           if (slotValue === null || slotValue === undefined) {
             return "--";
           }
-          return String(slotValue).padStart(widestSlot, "0");
+          return formatProfileSlotLabel(slotValue, base, widestSlot);
         })
         .join(" "))
       .join("\n");
   }
 
-  function parseProfileLayoutText(value, rows, columns, slotCount) {
+  function parseProfileLayoutText(value, rows, columns, slotCount, slotNumberBase = 0) {
     const safeRows = Math.max(1, Number(rows) || 1);
     const safeColumns = Math.max(1, Number(columns) || 1);
     const safeSlotCount = Math.max(1, Number(slotCount) || 1);
+    const base = profileSlotNumberBase(slotNumberBase);
+    const numericTokenPattern = base < 0 ? /^-?\d+$/ : /^\d+$/;
     const rawLines = String(value || "").split(/\r?\n/);
     while (rawLines.length > 1 && !rawLines[rawLines.length - 1].trim()) {
       rawLines.pop();
@@ -106,12 +128,19 @@
           normalizedRow.push(null);
           continue;
         }
-        if (!/^\d+$/.test(token)) {
+        if (!numericTokenPattern.test(token)) {
           return { layout: null, error: `Custom matrix token "${token}" is not a slot number or "--".` };
         }
-        const slotNumber = Number.parseInt(token, 10);
+        const printedNumber = Number.parseInt(token, 10);
+        const slotNumber = printedNumber - base;
+        if (slotNumber < 0) {
+          return {
+            layout: null,
+            error: `Custom matrix bay ${printedNumber} is below the first bay number (${base}).`,
+          };
+        }
         if (seenSlots.has(slotNumber)) {
-          return { layout: null, error: `Custom matrix repeats slot ${slotNumber}.` };
+          return { layout: null, error: `Custom matrix repeats slot ${printedNumber}.` };
         }
         seenSlots.add(slotNumber);
         normalizedRow.push(slotNumber);
@@ -292,7 +321,8 @@
   }
 
   return {
-    countSlots, buildRectangularProfileLayout, serializeProfileLayoutText, parseProfileLayoutText,
+    countSlots, buildRectangularProfileLayout, profileSlotNumberBase, formatProfileSlotLabel,
+    serializeProfileLayoutText, parseProfileLayoutText,
     layoutsEqual, detectGeneratedLayoutOrdering, buildProfileRows, normalizeProfilePreviewRows,
     normalizeProfilePreviewRowGroups, inferProfilePreviewDriveScale, slugify, splitDelimitedLines,
     serializeDelimitedLines, normalizeSlotLabelMap, ALLOWED_M2_SIZES, normalizeSlotSizeMap,

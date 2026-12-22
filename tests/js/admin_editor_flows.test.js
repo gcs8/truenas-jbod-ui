@@ -977,7 +977,9 @@ function profileBuilderHarness(values) {
     [
       namedConstant("BUILDER_ORDERING_LABELS"),
       ...namedFunctions(
-        "builderOrderingLabel", "countSlots", "buildRectangularProfileLayout", "serializeProfileLayoutText",
+        "builderOrderingLabel", "countSlots", "buildRectangularProfileLayout",
+        "profileSlotNumberBase", "formatProfileSlotLabel", "setProfileBuilderSlotNumberBase",
+        "serializeProfileLayoutText",
         "parseProfileLayoutText", "layoutsEqual", "detectGeneratedLayoutOrdering", "buildProfileRows",
         "currentBuilderOrdering", "resolveBuilderDraftLayout", "readProfileBuilderDraft",
         "builderDraftUsesSourceLayout", "renderProfileBuilder", "profileReferenceCount",
@@ -1037,6 +1039,180 @@ test("a fractional profile builder dimension shows a message instead of breaking
     assert.equal(elements.profileBuilderPreviewGrid.innerHTML, "[[1],[0]]", label);
     assert.doesNotMatch(elements.profileBuilderPreviewSummary.textContent, /whole numbers/, label);
   }
+});
+
+test("layout editor and storage-view previews use printed bay numbers without shifting internal slots", async () => {
+  const oneBasedProfile = {
+    id: "ubiquiti-unvr-pro-front-7",
+    label: "UNVR Pro 7 Bay",
+    rows: 2,
+    columns: 4,
+    slot_count: 7,
+    slot_layout: [[0, 1, 2, null], [3, 4, 5, 6]],
+    slot_number_base: 1,
+    is_custom: false,
+  };
+  const savedLegacyZero = {
+    id: "saved-zero",
+    label: "Saved Zero",
+    rows: 2,
+    columns: 2,
+    slot_count: 4,
+    slot_layout: [[2, 3], [0, 1]],
+    slot_number_base: null,
+    is_custom: true,
+  };
+  const savedCustomOne = {
+    id: "saved-one",
+    label: "Saved One",
+    rows: 1,
+    columns: 4,
+    slot_count: 4,
+    slot_layout: [[0, 1, 2, 3]],
+    slot_number_base: 1,
+    is_custom: true,
+  };
+  const profiles = [oneBasedProfile, savedLegacyZero, savedCustomOne];
+  let sourceProfile = oneBasedProfile;
+  const requests = [];
+  const makeSelect = (value, values) => ({
+    value,
+    options: values.map((v) => ({ value: v, textContent: v })),
+    dataset: { previousValue: value },
+    listeners: new Map(),
+    textContent: "", innerHTML: "", disabled: false, title: "", style: {},
+    classList: { add() {}, remove() {}, toggle() {} },
+    querySelectorAll: () => [],
+    addEventListener(name, fn) { this.listeners.set(name, fn); },
+    dispatch(name) { this.listeners.get(name)?.({ target: this }); },
+  });
+  const baseSelect = makeSelect("0", ["0", "1"]);
+  const orderingSelect = makeSelect("source-layout", ["source-layout", "custom-layout"]);
+  const elements = new Proxy({
+    profileBuilderPreviewSummary: builderField(), profileBuilderPreviewGrid: builderField(),
+    profileBuilderPreviewMeta: builderField(), profileBuilderPreviewBadge: builderField(),
+    profileBuilderDeleteButton: builderField(), profileBuilderBadge: builderField(),
+    profileBuilderOrdering: orderingSelect, profileBuilderSlotNumberBase: baseSelect,
+    profileBuilderLayoutEditor: builderField(), profileBuilderLayoutText: builderField(),
+    profileBuilderResult: builderField(), profileBuilderLabel: builderField(""),
+    profileBuilderId: builderField(""), profileBuilderRows: builderField("1"),
+    profileBuilderColumns: builderField("1"), profileBuilderSlotCount: builderField("1"),
+  }, { get: (target, key) => target[key] ?? null });
+  const state = { profiles, loadedBuilderProfileId: "", profileBuilderGeneration: 0, profileBuilderRevision: 0 };
+  const api = loadFunctions(
+    [
+      namedConstant("BUILDER_ORDERING_LABELS"),
+      ...namedFunctions(
+        "builderOrderingLabel", "countSlots", "buildRectangularProfileLayout",
+        "profileSlotNumberBase", "formatProfileSlotLabel", "setProfileBuilderSlotNumberBase",
+        "serializeProfileLayoutText", "parseProfileLayoutText", "layoutsEqual",
+        "detectGeneratedLayoutOrdering", "buildProfileRows", "currentBuilderOrdering",
+        "resolveBuilderDraftLayout", "readProfileBuilderDraft", "builderDraftUsesSourceLayout",
+        "loadProfileIntoBuilder", "renderProfileBuilder", "profileReferenceCount",
+        "describeProfileReferences", "lockActionsIfStopped", "saveCustomProfile",
+        "normalizeProfilePreviewRows", "normalizeProfilePreviewRowGroups",
+        "inferProfilePreviewDriveScale", "inferProfilePreviewLayoutMode",
+        "buildProfilePreviewGeometry", "splitProfilePreviewRowIntoGroups",
+        "profilePreviewBreakpoints", "profilePreviewFlatGroupedTemplate",
+        "defaultProfilePreviewCell", "renderProfilePreviewCells",
+        "storageViewSlotLabel", "isSatadomBootTemplate", "buildStorageViewPreviewCell",
+      ),
+      `function bindBaseToggle() {
+        elements.profileBuilderSlotNumberBase.addEventListener("change", () => {
+          const previousBase = profileSlotNumberBase(elements.profileBuilderSlotNumberBase.dataset.previousValue);
+          const nextBase = profileSlotNumberBase(elements.profileBuilderSlotNumberBase.value);
+          if (elements.profileBuilderLayoutText.value.trim()) {
+            if (elements.profileBuilderOrdering.value === "custom-layout") {
+              const draft = readProfileBuilderDraft({ allowFallback: true });
+              const parsed = parseProfileLayoutText(
+                elements.profileBuilderLayoutText.value, draft.rows, draft.columns, draft.slot_count, previousBase
+              );
+              if (!parsed.error && parsed.layout) {
+                elements.profileBuilderLayoutText.value = serializeProfileLayoutText(parsed.layout, nextBase);
+              }
+            } else {
+              elements.profileBuilderLayoutText.value = "";
+            }
+          }
+          renderProfileBuilder();
+        });
+      }`,
+    ],
+    [
+      "loadProfileIntoBuilder", "renderProfileBuilder", "saveCustomProfile",
+      "storageViewSlotLabel", "buildStorageViewPreviewCell", "bindBaseToggle",
+    ],
+    {
+      state, elements,
+      currentBuilderSourceProfile: () => sourceProfile,
+      suggestedCustomProfileId: (p) => `custom-${p.id}`,
+      parseRowGroupsText: () => [], profileRowGroupsText: () => "",
+      getProfileById: (id) => profiles.find((p) => p.id === id) || null,
+      escapeHtml: String, applyProfilePreviewGeometry() {}, clearProfilePreviewGeometry() {},
+      retireAdminEditorControls() {}, setBanner() {},
+      captureAdminEditorOperation: () => ({ owns: () => true, advance() {} }),
+      fetchJson: async (_url, opts) => {
+        requests.push(JSON.parse(opts.body));
+        throw new Error("stop after capturing payload");
+      },
+      recordAdminEditorOutcome() {}, describeMutationFailure: (a) => `${a} failed`,
+      getStorageViewTemplate: () => null,
+      storageViewProfile: () => oneBasedProfile,
+      storageViewSlotSize: () => "2280",
+      storageViewPreviewBindingValue: () => "",
+    }
+  );
+  api.bindBaseToggle();
+
+  // 1-based built-in shows printed bays 01..07 and saves typed 01..07 as internal 0..6.
+  api.loadProfileIntoBuilder(oneBasedProfile);
+  assert.equal(baseSelect.value, "1");
+  assert.equal(elements.profileBuilderLayoutText.value, "01 02 03 --\n04 05 06 07");
+  assert.match(elements.profileBuilderPreviewGrid.innerHTML, />01</);
+  assert.match(elements.profileBuilderPreviewGrid.innerHTML, />07</);
+  assert.doesNotMatch(elements.profileBuilderPreviewGrid.innerHTML, />00</);
+
+  orderingSelect.value = "custom-layout";
+  elements.profileBuilderLayoutText.value = "01 02 03 --\n04 05 06 07";
+  await api.saveCustomProfile();
+  assert.deepEqual(requests.at(-1).slot_layout, [[0, 1, 2, null], [3, 4, 5, 6]]);
+  assert.equal(requests.at(-1).slot_number_base, 1);
+
+  // Toggling base from 1 -> 0 updates the text and preview without shifting internal slots.
+  baseSelect.value = "0";
+  baseSelect.dispatch("change");
+  assert.equal(elements.profileBuilderLayoutText.value, "00 01 02 --\n03 04 05 06");
+  assert.match(elements.profileBuilderPreviewGrid.innerHTML, />00</);
+  await api.saveCustomProfile();
+  assert.deepEqual(requests.at(-1).slot_layout, [[0, 1, 2, null], [3, 4, 5, 6]]);
+  assert.equal(requests.at(-1).slot_number_base, 0);
+
+  // Existing saved layouts round-trip with identical internal slots and printed numbers.
+  sourceProfile = savedLegacyZero;
+  api.loadProfileIntoBuilder(savedLegacyZero);
+  assert.equal(baseSelect.value, "0");
+  assert.equal(elements.profileBuilderLayoutText.value, "02 03\n00 01");
+  orderingSelect.value = "custom-layout";
+  await api.saveCustomProfile();
+  assert.deepEqual(requests.at(-1).slot_layout, [[2, 3], [0, 1]]);
+  assert.equal(requests.at(-1).slot_number_base, 0);
+
+  sourceProfile = savedCustomOne;
+  api.loadProfileIntoBuilder(savedCustomOne);
+  assert.equal(baseSelect.value, "1");
+  assert.equal(elements.profileBuilderLayoutText.value, "01 02 03 04");
+  orderingSelect.value = "custom-layout";
+  await api.saveCustomProfile();
+  assert.deepEqual(requests.at(-1).slot_layout, [[0, 1, 2, 3]]);
+  assert.equal(requests.at(-1).slot_number_base, 1);
+
+  // Storage-view previews honor base for ses_enclosure, drop duplicate "slot N", keep NVMe size.
+  assert.equal(api.storageViewSlotLabel({ kind: "ses_enclosure" }, 0), "01");
+  assert.doesNotMatch(api.buildStorageViewPreviewCell({ kind: "ses_enclosure" }, 0), /slot 0/);
+  assert.doesNotMatch(api.buildStorageViewPreviewCell({ kind: "manual" }, 0), /slot 0/);
+  assert.doesNotMatch(api.buildStorageViewPreviewCell({ kind: "boot_devices", template_id: "boot-2" }, 0), /slot 0/);
+  assert.doesNotMatch(api.buildStorageViewPreviewCell({ kind: "boot_devices", template_id: "satadom-pair-2" }, 0), /slot 0/);
+  assert.match(api.buildStorageViewPreviewCell({ kind: "nvme_carrier" }, 0), /2280/);
 });
 
 function storageViewMoveHarness(storageViews, selectedStorageViewId) {
