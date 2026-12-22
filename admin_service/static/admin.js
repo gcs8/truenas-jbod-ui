@@ -6883,7 +6883,9 @@
       if (payload.tls_pin_leaf && !payload.validation?.validated) {
         throw new Error(buildTlsValidationSuggestion(payload.validation) || "The certificate could not be verified.");
       }
-      state.trustedLeafPath = payload.bundle_path;
+      if (payload.tls_pin_leaf === true) {
+        state.trustedLeafPath = payload.bundle_path;
+      }
       state.tlsInspection = payload.inspection || state.tlsInspection;
       if (elements.setupTlsCaBundlePath) {
         elements.setupTlsCaBundlePath.value = payload.bundle_path || "";
