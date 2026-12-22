@@ -98,7 +98,7 @@ from history_service.segment_catalog import (
     require_unchanged,
     validate_segmented_manifest,
 )
-from history_service.migration_lock import history_write_lock
+from history_service.migration_lock import history_snapshot_lock, history_write_lock
 from history_service.segment_reader import SegmentedHistoryReader
 from history_service.segment_sealer import SEGMENT_DIRECTORY_MODE, SEGMENT_FILE_MODE
 from history_service.segmented_restore import (
@@ -4772,7 +4772,7 @@ class SystemBackupService:
         segment_digests: dict[Path, tuple[int, str]] = {}
         catalog: dict[str, Any]
         catalog_record: dict[str, Any]
-        with history_write_lock(self.store.file_path, blocking=False):
+        with history_snapshot_lock(self.store.file_path):
             with self.store._lock:
                 catalog_record = record_restore_file(catalog_path)
                 raw_catalog, catalog_segments, _ = SegmentedHistoryReader.load_catalog_metadata(
