@@ -2746,6 +2746,9 @@ class SavedMappingDisputeTests(unittest.TestCase):
             self.assertEqual([s.serial for s in corrected], ["SER-B", None])
             self.assertFalse(any(s.led_supported for s in corrected))
             self.assertEqual(corrected[0].notes, "for B")
+            unread = snapshot("unreported").slots
+            self.assertFalse(unread[0].led_supported)
+            self.assertEqual([s.serial for s in unread], ["SER-B", None])
             changed = snapshot("da2").slots
             self.assertEqual([s.serial for s in changed], [None, "SER-B"])
             self.assertTrue(changed[0].raw_status["mapping_disputed"])

@@ -11629,7 +11629,9 @@
       setStatus("Locate lights cannot be changed in an offline copy.", "error");
       return;
     }
-    if (writeBlockedByPolicy()) return;
+    if (writeBlockedByPolicy()) {
+      return;
+    }
     const slot = state.selectedStorageViewRuntimeId
       ? getLiveBackedStorageViewSlot(
           getSelectedStorageViewRuntime(),

@@ -4962,7 +4962,7 @@ class InventoryStorageViewCandidateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             system = SystemConfig(id="nvr", label="NVR", truenas=TrueNASConfig(platform="linux"))
             service = build_inventory_service(Settings(), system, AsyncMock(), AsyncMock(), temp_dir)
-            disk = MagicMock(serial="sanitized-key")
+            disk = MagicMock(serial="sanitized-key", enclosure_id="enc")
             disks_by_key = {"sda": disk, "sanitized-key": disk}
             disks_by_slot = {("enc", 0): disk, (None, 0): disk}
             disks_by_sas = {"5abc": disk}
@@ -23480,7 +23480,7 @@ class InventoryDefaultRegressionTests(unittest.IsolatedAsyncioTestCase):
                 if isinstance(node, ast.Call):
                     func = node.func.id if isinstance(node.func, ast.Name) else getattr(node.func, "attr", "")
                     for keyword in node.keywords:
-                        if keyword.arg in {"mapping_source", "resolution_source"} or (
+                        if keyword.arg in {"mapping_source", "resolution_source", "direct_source"} or (
                             func in {"DiskResolution", "ManualMapping"} and keyword.arg == "source"
                         ):
                             values |= leaves(keyword.value)
@@ -23496,6 +23496,8 @@ class InventoryDefaultRegressionTests(unittest.IsolatedAsyncioTestCase):
                             values |= leaves(value)
                 elif isinstance(node, ast.Assign):
                     for target in node.targets:
+                        if isinstance(target, ast.Attribute) and target.attr == "source" and path.name == "mapping_disputes.py":
+                            values |= leaves(node.value)
                         if (
                             isinstance(target, ast.Subscript)
                             and isinstance(target.slice, ast.Constant)
@@ -23504,6 +23506,9 @@ class InventoryDefaultRegressionTests(unittest.IsolatedAsyncioTestCase):
                             values |= leaves(node.value)
                 elif isinstance(node, ast.FunctionDef) and node.name == "_resolve_disk_for_slot":
                     for inner in ast.walk(node):
+                        if (isinstance(inner, ast.Call) and isinstance(inner.func, ast.Name)
+                                and inner.func.id == "admit" and len(inner.args) == 2):
+                            values |= leaves(inner.args[1])
                         if isinstance(inner, ast.Assign) and any(
                             isinstance(target, ast.Name) and target.id == "source" for target in inner.targets
                         ):
@@ -23524,13 +23529,14 @@ class InventoryDefaultRegressionTests(unittest.IsolatedAsyncioTestCase):
         backend = (
             emitted(root / "app/services/inventory.py")
             | emitted(root / "app/services/inventory_projection.py")
+            | emitted(root / "app/services/mapping_disputes.py")
             | emitted(root / "app/services/public_demo_fixture.py")
         )
         backend.add(ManualMapping.model_fields["source"].default)
         backend |= set(typing.get_args(StorageViewRuntimeSlot.model_fields["source"].annotation))
         # The walk must keep finding the values the issue names.
         self.assertTrue(
-            {"device-name", "ses-empty", "api-slot", "device-hint", "snapshot_slot", "import"} <= backend,
+            {"device-name", "ses-empty", "api-slot", "device-hint", "snapshot_slot", "import", "disputed"} <= backend,
             backend,
         )
 

@@ -63,7 +63,7 @@ class DiskResolution:
     def override(self) -> bool:
         return bool(
             self.manual and self.mapping and self.mapping.serial and self.mapping.overrides_serial
-            and self.claims.keys() == {serial_key(self.mapping.overrides_serial)}
+            and (not self.claims or self.claims.keys() == {serial_key(self.mapping.overrides_serial)})
             and serial_key(self.assigned) not in self.claims
         )
 
@@ -71,7 +71,13 @@ class DiskResolution:
         if self.source != "unknown" or not target.get("mapping_resolution_source"):
             target["mapping_resolution_source"] = self.source
         target["stale_manual_mapping"] = self.stale_manual_mapping
-        if self.stale_manual_mapping and self.mapping:
+        if self.mapping and (self.stale_manual_mapping or self.status.get("mapping_displaced")):
+            target["saved_assignment"] = mapping_fields(self.mapping)
+        if self.mapping and self.mapping.overrides_serial and not self.claims:
+            # No serial this poll does not validate a previously wrong target.
+            # Preserve the confirmed pair without claiming a fresh observation.
+            target["mapping_override"] = True
+            target["override_against"] = {"serial": self.mapping.overrides_serial}
             target["saved_assignment"] = mapping_fields(self.mapping)
         target.update(self.status)
         if self.status.get("mapping_override"):
@@ -80,7 +86,7 @@ class DiskResolution:
             keep = {"enclosure_id", "enclosure_label", "enclosure_name", "mapping_resolution_source",
                     "ses_targets", "ses_device", "ses_element_id", "ses_slot_number", "identify_active",
                     "bmc_controller_id", "bmc_physical_index", "bmc_slot_number", "vendor_slot_number"}
-            for name in target.keys() - keep - self.status.keys():
+            for name in target.keys() - keep - self.status.keys() - {"override_against"}:
                 del target[name]
             target["present"] = True
 
@@ -125,7 +131,7 @@ def decide_shelf(
         if mapping and corrected.get(key) == slot:
             bay.disk, bay.source = bay.manual, mapping.source or "manual"
             bay.status.update(mapping_override=True, saved_assignment=mapping_fields(mapping),
-                              observed_disk={"serial": next(iter(bay.claims.values()))})
+                              observed_disk={"serial": next(iter(bay.claims.values()), None)})
             continue
         moved = next((token for token in bay.claims if token in corrected), None)
         if moved and (not saved or not contrary):
@@ -152,7 +158,7 @@ def decide_shelf(
             continue
         contradiction = contrary or (key not in bay.claims and (others or elsewhere))
         if not saved or not contradiction:
-            if key and not bay.claims and len(assignments[key]) > 1:
+            if bay.manual and key and not bay.claims and len(assignments[key]) > 1:
                 # Two unverified assignments are not contrary hardware evidence.
                 # Neither can establish a unique location.
                 bay.disk, bay.source = None, "unknown"
@@ -201,5 +207,5 @@ def confirmation(slot: SlotView | None, mapping: ManualMapping) -> str | None:
     if not (raw.get("mapping_override_allowed") or raw.get("mapping_override")):
         return None
     if mapping.serial and serial_key(mapping.serial) == serial_key(raw["saved_assignment"]["serial"]):
-        return raw["observed_disk"]["serial"]
+        return (raw.get("observed_disk") or {}).get("serial") or (raw.get("override_against") or {}).get("serial")
     return None

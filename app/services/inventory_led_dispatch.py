@@ -23,7 +23,7 @@ class InventoryLedDispatchMixin:
 
     def _retire_mapping_targets(self, cache_keys) -> None:
         scopes = {resolve_physical_mapping_scope(key) for key in cache_keys or ()}
-        for key, target in tuple(self._led_slot_targets.items()):
+        for key, target in tuple(getattr(self, "_led_slot_targets", {}).items()):
             if cache_keys is None or key[0] in scopes or resolve_physical_mapping_scope(target.enclosure_id) in scopes:
                 # The route may still owe CLEAR from before the mapping edit.
                 # A fresh publication replaces this copy, never the pinned one.

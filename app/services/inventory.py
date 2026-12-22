@@ -1033,6 +1033,7 @@ def _profile_is_manual_only(profile: EnclosureProfileView | None) -> bool:
 # `disk_raw` is the resolved (manually mapped) disk's own record, not slot data.
 _MANUAL_ONLY_SLOT_STATUS_KEYS = frozenset({
     "enclosure_id", "enclosure_label", "enclosure_name", "mapping_resolution_source", "disk_raw",
+    "saved_assignment", "mapping_displaced",
 })
 # Slot-detail cache fields that describe the bay rather than the disk. The
 # cache is keyed by slot index, so a manual-only bay must not get them back.
