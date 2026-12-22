@@ -6007,6 +6007,7 @@
     }
     return {
       platform: setupPayload.platform,
+      system_id: setupPayload.replace_existing ? setupPayload.system_id : null,
       host: bootstrapHost,
       port: setupPayload.ssh_port || 22,
       bootstrap_user: elements.setupBootstrapUser?.value?.trim() || "root",
@@ -8233,7 +8234,7 @@
           elements.setupBootstrapCleanupHint.hidden = false;
         }
         if (shown && report.ok === false && row.code === "host_key_rejected") {
-          offerHostKeyReview(owner, row, payload.port, payload.ssh_commands_source_system_id);
+          offerHostKeyReview(owner, row, payload.port, payload.system_id);
         }
         if (elements.setupBootstrapResult) {
           let message = "Checks complete. No changes made.";

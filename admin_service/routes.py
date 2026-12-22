@@ -222,15 +222,26 @@ class HistorySummaryScans:
 def bootstrap_ssh_target(settings: Settings, host: str, system_id: str | None) -> tuple[str, str | None]:
     """Recover the saved spelling for legacy hashes even when Admin sends lowercase."""
     name = normalize_ssh_host(host)
-    path = known_hosts_path_for_target(settings, system_id=system_id, target_host=name)
-    targets = [system.ssh for system in settings.systems if not system_id or system.id == system_id]
-    for ssh in (*targets, settings.ssh):
-        if ssh.known_hosts_path != path:
-            continue
+    targets = [system.ssh for system in settings.systems if system_id is None or system.id == system_id]
+    if system_id is not None and not targets:
+        raise HTTPException(status_code=409, detail="Reload the saved system before checking SSH trust.")
+
+    def spelling(ssh):
         for saved in (ssh.host, *ssh.extra_hosts, *(node.host for node in ssh.ha_nodes)):
-            if name and saved and normalize_ssh_host(saved) == name:
-                return saved, path
-    return host, path
+            if name and normalize_ssh_host(saved) == name:
+                return saved
+        return None
+
+    if system_id is not None:
+        ssh = targets[0]
+        return spelling(ssh) or host, ssh.known_hosts_path
+    # A draft (or older client) may omit the ID. Don't guess between trust files.
+    matches = [(saved, ssh.known_hosts_path) for ssh in targets if (saved := spelling(ssh))]
+    if len({path for _, path in matches}) > 1:
+        raise HTTPException(status_code=409, detail=(
+            "Save this system first. If it already exists, select the saved system before checking SSH trust."
+        ))
+    return matches[0] if matches else (spelling(settings.ssh) or host, settings.ssh.known_hosts_path)
 
 
 async def _check_admin_key(settings: Settings, path: str | None, *, saving: bool = False) -> None:
@@ -1310,7 +1321,7 @@ def build_router(admin_settings: Any) -> APIRouter:
 
     async def run_account_setup(payload: SystemSetupBootstrapRequest, *, check_only: bool) -> JSONResponse:
         settings = reload_app_settings()
-        host, path = bootstrap_ssh_target(settings, payload.host, payload.ssh_commands_source_system_id)
+        host, path = bootstrap_ssh_target(settings, payload.host, payload.system_id)
         payload = payload.model_copy(update={"host": host})
         bootstrap_service = ServiceAccountBootstrapService(settings.config_file, known_hosts_path=path)
         try:
