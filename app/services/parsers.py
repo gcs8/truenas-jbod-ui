@@ -3341,10 +3341,7 @@ def extract_enclosure_slot_candidates(
                     stripped
                     and not any(ch.isspace() for ch in stripped)
                     and (is_geom_label_path(stripped) or is_persistent_device_path(stripped))
-                ):
-                    device_hint = normalize_device_name(stripped)
-                    break
-                if key in ("dev", "device") and DEVICE_NAME_REGEX.fullmatch(stripped):
+                ) or (key in ("dev", "device") and DEVICE_NAME_REGEX.fullmatch(stripped)):
                     device_hint = normalize_device_name(stripped)
                     break
                 matched = DEVICE_REGEX.search(value)
