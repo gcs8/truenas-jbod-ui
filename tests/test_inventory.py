@@ -4962,7 +4962,7 @@ class InventoryStorageViewCandidateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             system = SystemConfig(id="nvr", label="NVR", truenas=TrueNASConfig(platform="linux"))
             service = build_inventory_service(Settings(), system, AsyncMock(), AsyncMock(), temp_dir)
-            disk = MagicMock()
+            disk = MagicMock(serial="sanitized-key")
             disks_by_key = {"sda": disk, "sanitized-key": disk}
             disks_by_slot = {("enc", 0): disk, (None, 0): disk}
             disks_by_sas = {"5abc": disk}
@@ -5063,7 +5063,7 @@ class InventoryStorageViewCandidateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             system = SystemConfig(id="nvr", label="NVR", truenas=TrueNASConfig(platform="linux"))
             service = build_inventory_service(Settings(), system, AsyncMock(), AsyncMock(), temp_dir)
-            disk = MagicMock()
+            disk = MagicMock(serial="k")
             raw = {"present": False, "status": "Not Installed", "value": "Not Installed"}
             empty = service._resolve_disk_for_slot(0, "enc", None, {"k": disk}, {}, {}, raw, ParsedSSHData(), manual_only=True)
             self.assertEqual(empty.source, "unknown", "slot-order empty evidence is not used either")

@@ -3847,7 +3847,7 @@
   }
 
   function stateLabel(slot) {
-    if (slot?.raw_status?.mapping_disputed) return "Disputed";
+    if (slot?.mapping_disputed || slot?.raw_status?.mapping_disputed) return "Disputed";
     return (slot.state || "unknown").replace("_", " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
   }
 
@@ -3863,7 +3863,7 @@
   }
 
   function slotPrimaryLabel(slot) {
-    if (slot?.raw_status?.mapping_disputed) return "DISPUTED";
+    if (slot?.raw_status?.mapping_disputed) return slot.serial || "DISPUTED";
     if (slot.device_name && !isPlaceholderHintLabel(slot.device_name)) return slot.device_name;
     if (slot.state === "empty") return "EMPTY";
     if (slot.state === "unknown") return "UNKNOWN";
@@ -9519,14 +9519,11 @@
       return;
     }
     const wasDirty = state.mappingFormDirty;
-    const valuesKey = JSON.stringify([
-      slot.serial || "", slot.device_name || "", slot.gptid || "", slot.notes || "",
-    ]);
+    const saved = slot.raw_status?.saved_assignment || slot;
+    const fields = ["serial", "device_name", "gptid", "notes"];
+    const valuesKey = JSON.stringify(fields.map((key) => saved[key] || ""));
     if (!sameScope || state.mappingFormValuesKey !== valuesKey) {
-      mappingForm.serial.value = slot.serial || "";
-      mappingForm.device_name.value = slot.device_name || "";
-      mappingForm.gptid.value = slot.gptid || "";
-      mappingForm.notes.value = slot.notes || "";
+      fields.forEach((key) => { mappingForm[key].value = saved[key] || ""; });
     }
     state.mappingFormScopeKey = scopeKey;
     state.mappingFormValuesKey = valuesKey;
@@ -9584,7 +9581,7 @@
     const showSasTransportFields = shouldShowSasTransportFields(slot, smartEntry);
     const showLinkRate = showSasTransportFields || formatLinkRateValue(smartEntry) !== "n/a";
     const showQuantastorContext = currentPlatform() === "quantastor";
-    const showLedControls = !state.snapshotMode && !slot.raw_status?.mapping_disputed && (slot.led_supported || slot.identify_active);
+    const showLedControls = !state.snapshotMode && (slot.led_supported || slot.identify_active || (slot.led_backend && slot.raw_status?.mapping_disputed));
 
     detailEmpty.classList.add("hidden");
     detailContent.classList.remove("hidden");
@@ -9623,6 +9620,7 @@
         kvRowIfMeaningful("Enclosure", slot.enclosure_label || slot.enclosure_name || slot.enclosure_id),
         kvRowIfMeaningful("LED", ledStatusLabel(slot)),
         kvRowIfMeaningful("Bay reported by", mappingSourceLabel(slot.mapping_source, currentPlatform())),
+        kvRowIfMeaningful("Assignment", slot.raw_status?.mapping_dispute_reason),
         kvRowIfMeaningful("Notes", slot.notes),
         smartDetailsDisclosure([
           kvRowIfMeaningful("Warning Temp", formatWarningTemperatureValue(smartEntry)),
@@ -9683,7 +9681,8 @@
     syncMappingFormForSlot(slot);
     ledButtons.forEach((button) => {
       const reason = ledBootstrapWriteReason(slot, button.dataset.ledAction);
-      button.disabled = state.snapshotMode || !slot.led_supported || Boolean(reason);
+      const clearOnly = button.dataset.ledAction === "CLEAR" && slot.led_backend && (slot.raw_status?.mapping_disputed || slot.raw_status?.mapping_displaced);
+      button.disabled = state.snapshotMode || (!slot.led_supported && !clearOnly) || Boolean(reason);
       button.title = reason;
     });
     syncWritePolicyControls();
@@ -10342,7 +10341,7 @@
           state: slot.state || ({ present: "matched", empty: "empty" }[occupancy] || "unknown"),
           present: occupancy === "present",
           presence_known: occupancy !== "unknown",
-          mapping_source: slot.source || "unknown",
+          mapping_source: slot.mapping_disputed ? "disputed" : slot.source || "unknown",
         };
       });
       const layoutCount = (Array.isArray(selectedView.slot_layout) ? selectedView.slot_layout : [])
@@ -10370,7 +10369,7 @@
       // Occupancy decides before the state does: a locate or fault light on a
       // bay nobody read is not a disk, and a bay read as empty holds none (#1218).
       const occupancy = slotOccupancy(slot);
-      if (slot?.raw_status?.mapping_disputed) {
+      if (slot?.raw_status?.mapping_disputed || slot?.mapping_source === "disputed") {
         counts.disputed += 1;
       } else if (slotState === "unmapped") {
         // A saved assignment whose disk was not found is a disk only when the
@@ -10393,11 +10392,14 @@
     counts.unknown += Math.max(0, total - counted);
     const populated = counts.matched + counts.unmatched;
     const dup = Number(summary?.duplicate_disk_view_count) || 0;
-    const unplaced = (Number(summary?.enclosure_count) || 1) <= 1 ? (Number(summary?.unplaced_disk_count) || 0) : 0;
-    const extra = [dup === 1 ? "1 disk is shown in two bays." : dup > 1 ? `${dup} duplicate disk views are shown across bays.` : "", unplaced > 0 ? `${unplaced} disk${unplaced === 1 ? " is" : "s are"} not shown in any bay.` : ""].filter(Boolean).join(" ");
+    const unplaced = Number(summary?.unplaced_bay_disk_count) || 0;
+    const extra = [
+      dup === 1 ? "1 disk is shown in two bays." : dup > 1 ? `${dup} duplicate disk views are shown across bays.` : "",
+      unplaced > 0 ? `${unplaced} disk${unplaced === 1 ? " is" : "s are"} not shown in any bay.` : "",
+    ].filter(Boolean).join(" ");
     let headline;
     if (counts.disputed > 0) {
-      headline = [`${counts.disputed} bay${counts.disputed === 1 ? " has" : "s have"} a disputed assignment.`, extra].filter(Boolean).join(" ");
+      headline = `${counts.disputed} bay${counts.disputed === 1 ? " has" : "s have"} a disputed assignment.`;
     } else if (counts.unmatched > 0) {
       headline = counts.unmatched === 1
         ? "1 disk is not matched to a bay. Click it to assign one."
@@ -10415,7 +10417,8 @@
     } else {
       headline = "No disks are reported in this view.";
     }
-    const tone = counts.disputed + counts.unmatched > 0 || extra ? "warning" : counts.unverified + counts.unknown > 0 ? "unknown" : "ok";
+    if (extra && headline !== extra) headline += ` ${extra}`;
+    const tone = counts.disputed + counts.unmatched + dup > 0 ? "warning" : counts.unverified + counts.unknown > 0 ? "unknown" : "ok";
     return { ...counts, populated, total, headline, tone };
   }
 
@@ -11642,7 +11645,7 @@
       setStatus(grantReason, "error");
       return;
     }
-    if (!slot.led_supported) {
+    if (!slot.led_supported && !(action === "CLEAR" && slot.led_backend && (slot.raw_status?.mapping_disputed || slot.raw_status?.mapping_displaced))) {
       setStatus(slot.led_reason || `LED control is unavailable for slot ${slot.slot_label}.`, "error");
       return;
     }

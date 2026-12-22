@@ -8,6 +8,8 @@ import time
 from collections.abc import Callable
 from contextlib import contextmanager
 
+from app.models.domain import LedAction, SlotView
+from app.services.mapping_store import resolve_physical_mapping_scope
 from app.services.ssh_probe import SSHCommandResult, SSHSession, ssh_exception_result, ssh_failure_public_summary
 from app.services.truenas_ws import TrueNASAPIError, bounded_remote_reason
 
@@ -18,6 +20,58 @@ class InventoryLedDispatchMixin:
         exc = TrueNASAPIError(message)
         exc.not_dispatched = True
         return exc
+
+    def _retire_mapping_targets(self, cache_keys) -> None:
+        scopes = {resolve_physical_mapping_scope(key) for key in cache_keys or ()}
+        for key, target in tuple(self._led_slot_targets.items()):
+            if cache_keys is None or key[0] in scopes or resolve_physical_mapping_scope(target.enclosure_id) in scopes:
+                # The route may still owe CLEAR from before the mapping edit.
+                # A fresh publication replaces this copy, never the pinned one.
+                target.raw_status["mapping_refresh_pending"] = True
+
+    async def _led_target_for_action(self, slot: int, enclosure: str | None, action: LedAction) -> SlotView:
+        target = self._resolve_led_slot(slot, enclosure)
+        scope = resolve_physical_mapping_scope(enclosure or (target.enclosure_id if target else None)
+                                               or self._canonical_default_enclosure_id)
+        clearing = action == LedAction.clear
+        pinned = self._lit_targets.get((scope, slot)) if clearing else None
+        if pinned:
+            target = pinned
+        if not target:
+            raise self._led_pre_dispatch_error(f"Slot {slot:02d} is not present in the current snapshot.")
+        if not clearing:
+            if target.raw_status.get("mapping_refresh_pending"):
+                raise self._led_pre_dispatch_error("Bay assignment changed. Refresh before using Identify.")
+            # A remembered default, drawer or whole-shelf target can predate
+            # a conflicting observation through another view of the same bay.
+            for (_, number), other in self._led_slot_targets.items():
+                if number == slot and resolve_physical_mapping_scope(other.enclosure_id) == scope:
+                    if other.raw_status.get("mapping_refresh_pending"):
+                        continue
+                    if any(other.raw_status.get(k) for k in ("mapping_disputed", "mapping_displaced", "mapping_override")):
+                        raise self._led_pre_dispatch_error(other.led_reason or "Disputed bay assignment.")
+        if self._led_target_needs_snapshot_reread(target):
+            snapshot = await self.get_snapshot(selected_enclosure_id=enclosure)
+            current = next((item for item in snapshot.slots if item.slot == slot), None)
+            if current is None:
+                raise self._led_pre_dispatch_error(f"Slot {slot:02d} is not present in the current snapshot.")
+            if pinned:
+                # A BMC index or an unqualified SES target can be reassigned.
+                # Do not redirect a cleanup to a new controller, shelf or bay.
+                if (current.enclosure_id != pinned.enclosure_id or current.led_backend != pinned.led_backend
+                        or current.ssh_ses_targets != pinned.ssh_ses_targets
+                        or any(current.raw_status.get(k) != pinned.raw_status.get(k) for k in
+                               ("bmc_controller_id", "bmc_physical_index", "bmc_slot_number"))):
+                    raise self._led_pre_dispatch_error("The locate target changed. Verify the bay before clearing.")
+            else:
+                target = current
+        conflict = any(target.raw_status.get(k) for k in ("mapping_disputed", "mapping_override", "mapping_displaced"))
+        allowed = target.led_supported and not conflict
+        if not target.led_backend or not (allowed or (clearing and conflict)):
+            raise self._led_pre_dispatch_error(
+                target.led_reason or f"LED control is not available for slot {slot:02d} on this system."
+            )
+        return target
 
     async def _run_locate_commands(
         self, session: SSHSession, commands: list[str],

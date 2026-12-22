@@ -60,17 +60,33 @@ BMC, StorCLI, appliance APIs, and vendor tools do not enter the SES merge at an 
 
 A live SES empty result is checked before a stored manual mapping. The mapping remains in the mapping store, but the slot renders empty, omits the mapping's disk identity, reports `mapping_source="ses-empty"`, and includes a stale-mapping annotation. An operator can then inspect or recalibrate the preserved mapping.
 
-When nothing contradicts a stored manual mapping (including on a bay with no hardware evidence), it keeps its documented precedence and resolves with the mapping's source (normally `manual`). When a saved assignment records a `serial`, lookup never falls back to a reusable `device_name` if that serial is not found; a `gptid` fallback is admitted only when the matched record has no conflicting serial.
+A saved serial matches only a serial, never a device name, model, or GPTID.
+Assignments without a serial can still use a GPTID or device name. A missing
+serial in a report is not evidence of a different disk. A UniFi report of no
+disk, like explicit SES absence, does not put the saved disk on an empty bay.
 
-When the enclosure contradicts a stored manual mapping on CORE, SCALE, Linux, or QuantaStor, the resolver never silently chooses one disk over the other:
+Before drawing a drawer, correlation compares assignments with the entire
+physical shelf. An incompatible serial here or the assigned disk reported in
+another bay flags a dispute. A confirmed bay keeps its reading even when a
+second assignment claims its disk. CORE, SCALE, Linux and QuantaStor withhold
+the disputed identity; ESXi and IPMI keep the hardware reading. The warning
+names the conflicting evidence. A saved note belongs to its assignment, not
+to a different occupant. History retains its last known disk when the current
+identity is withheld. SMART readings are not borrowed from the saved disk.
 
-- If hardware evidence for the bay names a different disk (or identifies a disk while the saved assignment's disk cannot be found), the bay is marked disputed (`mapping_source="disputed"`, `state="unmapped"`, `raw_status.mapping_disputed=true`).
-- If the disk claimed by a saved assignment is also reported by the enclosure in another bay, or if two saved assignments claim the same disk, the saved-assignment bay(s) are marked disputed while any hardware-reported bay keeps its reading.
-- Disputed bays omit resolved disk identity, carry a warning and bay note naming both disks or the conflicting bay(s), hide Locate controls on the page, and refuse Locate requests on the server until the saved assignment is updated or cleared. Updating or clearing the saved assignment remains allowed even when bay occupancy is otherwise unknown.
+Check the physical serial before correcting a dispute. If the hardware numbers
+bays incorrectly, save the same assigned serial again against the displayed
+hardware serial. This confirms only that pair in this bay. The assigned disk
+then appears here instead of at the conflicting hardware position. A different
+reported serial reopens the dispute. A missing identity alone cannot authorize
+a correction. Clear or change an obsolete assignment instead. Imported
+assignments need confirmation again on the destination shelf. Identify is
+disabled on disputed and corrected positions; Clear can still turn off the
+original light without redirecting it to another target.
 
 ## Disk-resolution order and labels
 
-The platform correlation layer stops at the first usable match in this order:
+Hardware selection follows this order. Additional admitted claims remain available for the shelf-wide contradiction check:
 
 | Order | Evidence | `mapping_source` |
 |---:|---|---|

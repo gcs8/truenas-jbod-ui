@@ -302,7 +302,7 @@ test("mapping health reports disputed bays, duplicates, and unplaced disks", () 
   const result = summarizeMappingHealth([disputedSlot, { slot: 1, state: "healthy", present: true }], 2, {
     enclosure_count: 1,
     duplicate_disk_view_count: 1,
-    unplaced_disk_count: 1,
+    unplaced_bay_disk_count: 1,
   });
   assert.equal(result.tone, "warning");
   assert.equal(result.disputed, 1);
@@ -321,5 +321,8 @@ test("mapping health reports disputed bays, duplicates, and unplaced disks", () 
   assert.equal(stateLabel(disputedSlot), "Disputed");
   assert.equal(slotPrimaryLabel(disputedSlot), "DISPUTED");
   assert.equal(mappingSourceLabel("disputed"), "disputed assignment");
-  assert.match(APP_SOURCE, /const showLedControls = !state\.snapshotMode && !slot\.raw_status\?\.mapping_disputed/);
+  const unread = { state: "unknown", presence_known: false };
+  const mixed = summarizeMappingHealth([unread], 1, { duplicate_disk_view_count: 1 });
+  assert.match(mixed.headline, /two bays/);
+  assert.equal(summarizeMappingHealth([{ state: "healthy", present: true }], 1, { unplaced_disk_count: 1 }).tone, "ok");
 });

@@ -116,6 +116,7 @@ class ManualMapping(BaseModel):
     device_name: str | None = None
     gptid: str | None = None
     notes: str | None = None
+    overrides_serial: str | None = Field(default=None, exclude_if=lambda value: value is None)
     updated_at: datetime = Field(default_factory=utcnow)
     source: str = "manual"
 
@@ -487,6 +488,7 @@ class InventorySummary(BaseModel):
     rendered_unique_disk_count: int = 0
     duplicate_disk_view_count: int = 0
     unplaced_disk_count: int = 0
+    unplaced_bay_disk_count: int = Field(default=0, exclude_if=lambda value: not value)
     # Where the enclosures counted above came from: "truenas", "ssh",
     # "truenas_and_ssh", "quantastor", or "layout" (a host drawn from its
     # enclosure layout). A plain string, so an older saved copy still loads.
@@ -1069,6 +1071,7 @@ class StorageViewRuntimeSlot(BaseModel):
     # False, like SlotView.presence_known.
     presence_known: bool = Field(default=True, exclude_if=lambda value: value is True)
     state: str = "empty"
+    mapping_disputed: bool = Field(default=False, exclude_if=lambda value: not value)
     source: Literal["snapshot_slot", "inventory_candidate", "manual_mapping", "placeholder"] = "placeholder"
     # The view draws a layout whose bay order is unvalidated (#1068): this bay
     # names a disk only from a saved manual mapping and is never linked to the

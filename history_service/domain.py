@@ -271,6 +271,13 @@ class SlotStateRecord:
             slot_payload.get("enclosure_label") or snapshot.get("selected_enclosure_label")
         )
         slot_number = int(slot_payload.get("slot") or 0)
+        # A withheld identity is not a replacement. Use the unread-window
+        # contract: retain the previous row and take only the confidence state.
+        raw = slot_payload.get("raw_status") or {}
+        if isinstance(raw, dict) and (raw.get("mapping_displaced") or (
+            raw.get("mapping_disputed") and not slot_payload.get("serial")
+        )):
+            slot_payload = {**slot_payload, "presence_known": False}
         multipath_payload = slot_payload.get("multipath")
         multipath_active_paths: list[Any] = []
         multipath_passive_paths: list[Any] = []
