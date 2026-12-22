@@ -2,14 +2,17 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable
 
 from app.models.domain import SasFabricAlias
 from app.services.atomic_write import write_atomically
 from app.services.config_change_journal import record_config_change
+from app.services.file_lock import SAVE_LOCK_SECONDS, FileLockBusy, acquire_file_lock
 from app.services.json_state_budget import BudgetedJsonSource, JsonStateFileRefused
 from app.services.storage_writability import (
     StorageDirectoryCapacityExhausted,
@@ -27,6 +30,21 @@ class SasFabricAliasStorageUnwritable(StorageDirectoryUnwritable):
     error_code = "data_directory_unwritable"
 
 
+class SasFabricAliasStoreBusy(StorageDirectoryUnwritable):
+    """Another process was still saving friendly names; nothing was changed."""
+
+    error_code = "sas_fabric_alias_writer_lock_unavailable"
+    public_detail = (
+        "Could not save: another friendly name save is in progress. "
+        "The friendly names were not changed. Try again."
+    )
+
+    def __init__(self, file_path: Path) -> None:
+        self.directory = file_path.parent
+        self.operator_message = f"Friendly name change refused: another process is still writing {file_path}."
+        RuntimeError.__init__(self, self.operator_message)
+
+
 class SasFabricAliasStore:
     """Persist operator-friendly names for SAS Fabric graph objects."""
 
@@ -35,6 +53,18 @@ class SasFabricAliasStore:
         self.file_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._version = 0
+
+    @contextmanager
+    def _file_lock(self) -> Iterator[None]:
+        try:
+            descriptor = acquire_file_lock(self.file_path.with_name(self.file_path.name + ".lock"), SAVE_LOCK_SECONDS)
+        except FileLockBusy as exc:
+            raise SasFabricAliasStoreBusy(self.file_path) from exc
+        try:
+            yield
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
 
     @property
     def version(self) -> int:
@@ -139,7 +169,7 @@ class SasFabricAliasStore:
         *,
         legacy_owners: dict[str, set[str]] | None = None,
     ) -> SasFabricAlias:
-        with self._lock:
+        with self._lock, self._file_lock():
             current = self._load_authoritative()
             keys = self._mutation_keys(
                 current, alias.system_id, alias.enclosure_id, alias.object_id,
@@ -163,9 +193,10 @@ class SasFabricAliasStore:
         *,
         legacy_owners: dict[str, set[str]] | None = None,
     ) -> bool:
-        with self._lock:
+        compatible_object_ids = tuple(compatible_object_ids)
+
+        def find() -> tuple[dict[str, SasFabricAlias], list[str]]:
             current = self._load_authoritative()
-            compatible_object_ids = tuple(compatible_object_ids)
             keys = self._mutation_keys(
                 current, system_id, enclosure_id, object_id, compatible_object_ids, legacy_owners,
             )
@@ -173,6 +204,13 @@ class SasFabricAliasStore:
                 keys = self._mutation_keys(
                     current, system_id, None, object_id, compatible_object_ids, legacy_owners,
                 )
+            return current, keys
+
+        with self._lock:
+            if not find()[1]:
+                return False
+        with self._lock, self._file_lock():
+            current, keys = find()
             if not keys:
                 return False
             for key in keys:

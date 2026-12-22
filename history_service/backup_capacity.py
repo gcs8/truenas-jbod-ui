@@ -6,6 +6,10 @@ import shutil
 from pathlib import Path
 
 
+class NoSpaceError(ValueError):
+    """Too little free disk space right now; it says nothing about the backup itself."""
+
+
 def operator_limit() -> int | None:
     raw = os.environ.get("BACKUP_MAX_BYTES", "").strip()
     if not raw:
@@ -27,4 +31,4 @@ def require_space(folder: Path, needed: int, operation: str) -> None:
     except OSError as exc:
         raise ValueError(f"{operation} could not check free disk space in {folder}.") from exc
     if available < needed:
-        raise ValueError(f"{operation} needs about {needed} bytes free in {folder}; {available} bytes is available.")
+        raise NoSpaceError(f"{operation} needs about {needed} bytes free in {folder}; {available} bytes is available.")

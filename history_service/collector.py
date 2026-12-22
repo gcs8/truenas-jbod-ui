@@ -5,8 +5,6 @@ import json
 import logging
 import math
 import os
-import re
-import sqlite3
 import stat
 import threading
 import time
@@ -17,6 +15,7 @@ from collections.abc import Mapping
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 from history_service.config import HistorySettings
@@ -35,6 +34,10 @@ from history_service.scope_enumeration import (
     skipped_scope_entry,
 )
 from history_service.diagnostics import (
+    COLLECTION_FAILURE_CONTEXT_ATTRIBUTE,
+    COLLECTION_FAILURE_EVENT,  # noqa: F401
+    COLLECTION_FAILURE_STAGES,  # noqa: F401
+    HISTORY_METRICS_SERVICE_NAME,
     RETENTION_FAILURE_SENTENCES,
     RETENTION_RAN_WITHOUT_BACKUP,
     RETENTION_SKIP_ANCHOR_UNAVAILABLE,
@@ -43,13 +46,16 @@ from history_service.diagnostics import (
     classify_backup_failure,
     classify_collection_failure,
     classify_retention_failure,
+    collection_failure_log_fields,
 )
 from app.models.domain import slot_occupancy
 from app.request_context import request_id_headers
+from app.services.file_lock import HeldFileLock
 from app.metrics import (
     observe_history_collection_run,
     observe_history_retention_run,
     set_history_collection_schedule_overrun,
+    set_history_collection_status,
     set_history_collector_running,
 )
 from history_service.domain import (
@@ -73,7 +79,6 @@ from history_service.store import (
 
 logger = logging.getLogger(__name__)
 STORAGE_VIEW_SCOPE_PREFIX = "storage-view:"
-HISTORY_METRICS_SERVICE_NAME = "enclosure-history"
 
 FAST_METRIC_FIELDS = ("temperature_c",)
 CACHED_SMART_REQUEST_TIMEOUT_SECONDS = 5
@@ -144,6 +149,27 @@ class HistoryCollectionAlreadyRunning(RuntimeError):
     pass
 
 
+HISTORY_COLLECTOR_STANDBY_NOTICE = (
+    "This copy of History is not collecting because another one is."
+)
+HISTORY_NOT_COLLECTED_REASON = (
+    "Another copy of History should be collecting, but has not finished a collection for too long."
+)
+# What a waiting copy repeats from the copy that collects, so that its status,
+# its metrics and the alerts on them follow the readings in the database.
+SHARED_PASS_FIELDS = (
+    "last_success_at",
+    "last_inventory_at",
+    "last_fast_metrics_at",
+    "last_slow_metrics_at",
+    "last_smart_failure_evidence_disks",
+    "last_smart_failure_evidence_at",
+    "last_max_temperature_celsius",
+    "last_temperature_evidence_at",
+    "last_smart_evidence_at",
+)
+
+
 class HistoryCollectionStopping(RuntimeError):
     pass
 
@@ -185,109 +211,6 @@ def _is_missing_route(exc: HistorySourceError) -> bool:
     """True when the main UI answered that it has no such route (an older build)."""
 
     return exc.kind == "source_rejected" and exc.status_code in {404, 405}
-
-
-# Structured fields for the "History collection pass failed" record (#1170).
-# The safe formatters keep only the exception class, never its message, so the
-# record names the failing stage and a coarse error class from fixed values.
-COLLECTION_FAILURE_EVENT = "history_collection_failed"
-COLLECTION_FAILURE_STAGES = frozenset(
-    {
-        "pass_start",
-        "inventory_read",
-        "scope_enumeration",
-        "slot_state_write",
-        "smart_read",
-        "metric_write",
-        "backup",
-        "retention",
-        "completion",
-        "post_pass_status",
-    }
-)
-COLLECTION_FAILURE_CONTEXT_ATTRIBUTE = "_history_collection_failure_context"
-_SQLITE_PRIMARY_CODE_CLASSES = {
-    sqlite3.SQLITE_BUSY: "busy_locked",
-    sqlite3.SQLITE_LOCKED: "busy_locked",
-    sqlite3.SQLITE_FULL: "full",
-    sqlite3.SQLITE_IOERR: "io",
-    sqlite3.SQLITE_CORRUPT: "corrupt",
-    sqlite3.SQLITE_NOTADB: "corrupt",
-}
-# Only for errors raised without SQLite's codes; the message itself is never logged.
-_SQLITE_MESSAGE_CLASSES = (
-    ("database is locked", "busy_locked"),
-    ("database table is locked", "busy_locked"),
-    ("database or disk is full", "full"),
-    ("disk i/o error", "io"),
-    ("database disk image is malformed", "corrupt"),
-    ("file is not a database", "corrupt"),
-)
-_SAFE_SCOPE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}")
-_SAFE_SQLITE_ERRORNAME = re.compile(r"SQLITE_[A-Z_]{1,48}")
-_SAFE_SOURCE_ERROR_KIND = re.compile(r"[a-z][a-z_]{0,47}")
-_FAILURE_CHAIN_LIMIT = 16
-
-
-def _failure_chain(exc: BaseException) -> list[BaseException]:
-    chain: list[BaseException] = []
-    seen: set[int] = set()
-    current: BaseException | None = exc
-    while current is not None and id(current) not in seen and len(chain) < _FAILURE_CHAIN_LIMIT:
-        seen.add(id(current))
-        chain.append(current)
-        current = current.__cause__ or current.__context__
-    return chain
-
-
-def _sqlite_error_class(error: sqlite3.Error, code: int | None) -> str:
-    if code is not None:
-        return _SQLITE_PRIMARY_CODE_CLASSES.get(code & 0xFF, "other")
-    message = str(error).lower()
-    for fragment, error_class in _SQLITE_MESSAGE_CLASSES:
-        if fragment in message:
-            return error_class
-    return "other"
-
-
-def collection_failure_log_fields(
-    exc: BaseException,
-    *,
-    stage: str | None,
-    scope_id: str | None,
-) -> dict[str, str | int]:
-    """Allowlisted log fields for a failed collection pass.
-
-    Every value is an int, a fixed vocabulary word, or an identifier matching
-    a narrow pattern. Exception messages, SQL text, paths and host names never
-    leave this function.
-    """
-
-    fields: dict[str, str | int] = {
-        "event": COLLECTION_FAILURE_EVENT,
-        "component": HISTORY_METRICS_SERVICE_NAME,
-        "failure_stage": stage if stage in COLLECTION_FAILURE_STAGES else "unknown",
-    }
-    if isinstance(scope_id, str) and _SAFE_SCOPE_ID.fullmatch(scope_id):
-        fields["scope_id"] = scope_id
-    chain = _failure_chain(exc)
-    source_error = next((item for item in chain if isinstance(item, HistorySourceError)), None)
-    if source_error is not None:
-        kind = getattr(source_error, "kind", None)
-        if isinstance(kind, str) and _SAFE_SOURCE_ERROR_KIND.fullmatch(kind):
-            fields["source_error_kind"] = kind
-    sqlite_error = next((item for item in chain if isinstance(item, sqlite3.Error)), None)
-    if sqlite_error is not None:
-        code = getattr(sqlite_error, "sqlite_errorcode", None)
-        if isinstance(code, bool) or not isinstance(code, int):
-            code = None
-        name = getattr(sqlite_error, "sqlite_errorname", None)
-        if code is not None:
-            fields["sqlite_errorcode"] = code
-        if isinstance(name, str) and _SAFE_SQLITE_ERRORNAME.fullmatch(name):
-            fields["sqlite_errorname"] = name
-        fields["sqlite_error_class"] = _sqlite_error_class(sqlite_error, code)
-    return fields
 
 
 class HistoryCollector:
@@ -377,6 +300,15 @@ class HistoryCollector:
             tuple[tuple[str | None, str | None, str | None], int],
         ] = {}
         self._run_lock = threading.Lock()
+        collector_lock_path = (
+            None
+            if self.settings.sqlite_path == ":memory:"
+            else Path(self.settings.sqlite_path).with_name(f".{Path(self.settings.sqlite_path).name}.collector.lock")
+        )
+        self._collector_lock = HeldFileLock(collector_lock_path)
+        # The collecting copy's note this copy last took over; see _follow_collecting_copy.
+        self._collector_note = ""
+        self._collection_yielded_logged = False
         # Fresh/forced reads that timed out here but that the main UI may still
         # be working on, keyed by request scope: (abandoned_at, hold_until) on
         # time.monotonic(). No second fresh read of a scope starts before then
@@ -944,6 +876,7 @@ class HistoryCollector:
         self.clear_failure_diagnostics()
         self._set_collection_activity("collection completed")
         self._clear_background_failure_backoff()
+        self._collector_lock.write_note(json.dumps({name: getattr(self, name) for name in SHARED_PASS_FIELDS}))
 
     @property
     def _pending_smart_metric_scopes(self) -> dict[tuple[str, str | None], frozenset[str]]:
@@ -972,6 +905,11 @@ class HistoryCollector:
             return COLLECTION_PAUSED_REASON
         if self.background_consecutive_failures > 0:
             return "The last background collection failed."
+        waiting_since = self._collector_lock.waiting_since
+        # Two missed intervals plus the longest pause after failures.
+        limit = 2 * self.settings.poll_interval_seconds + self.settings.failure_backoff_max_seconds
+        if waiting_since is not None and time.monotonic() - waiting_since > limit:
+            return HISTORY_NOT_COLLECTED_REASON
         if self.last_retention_error_kind == "database_read_only":
             return "The history database is read-only."
         if self.retention_consecutive_failures >= 2:
@@ -1064,6 +1002,11 @@ class HistoryCollector:
             "last_skipped_scopes": None if self.last_skipped_scopes is None else list(self.last_skipped_scopes),
             "source_base_url": self.settings.source_base_url,
             "sqlite_path": self.settings.sqlite_path,
+            "collector_standby_notice": (
+                HISTORY_COLLECTOR_STANDBY_NOTICE
+                if self._collector_lock.held_elsewhere
+                else None
+            ),
             # Quarantine recovery is durable state, not collector state: a fresh
             # database created by recovery has to keep saying so after a restart
             # instead of looking like a first installation (#417).
@@ -1255,20 +1198,75 @@ class HistoryCollector:
             self.current_collection_activity = None
             self._run_lock.release()
 
+    def _poll_interval(self) -> float:
+        base = min(self.settings.poll_interval_seconds, 30) if self.last_success_at is None else self.settings.poll_interval_seconds
+        return max(1.0, float(base))
+
+    async def _wait_stopping(self, timeout: float) -> None:
+        try:
+            await asyncio.wait_for(self._stopping.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            pass
+
     async def _run_loop(self) -> None:
+        try:
+            await self._run_loop_body()
+        finally:
+            self._collector_lock.release()
+
+    def _follow_collecting_copy(self) -> None:
+        """Repeat what the collecting copy last read, and drop this copy's own old failures.
+
+        Only once another copy has finished a pass since: while none of them can
+        collect, each keeps its failure, so health and the alerts still say so.
+        """
+        note = self._collector_lock.read_note()
+        if note not in ("", self._collector_note) and not self.collection_running:
+            try:
+                values = {name: json.loads(note).get(name) for name in SHARED_PASS_FIELDS}
+            except (ValueError, AttributeError):
+                return  # Half written; the next check reads it again.
+            self._collector_note = note
+            if self._collector_lock.held_elsewhere:
+                self._collector_lock.waiting_since = time.monotonic()
+            for name, value in values.items():
+                setattr(self, name, value)
+            self.clear_failure_diagnostics()
+            self._clear_background_failure_backoff()
+            self.next_collection_at = None
+            self._scope_collection_degraded_reason = self._smart_metric_degraded_reason = None
+            self._pending_smart_metric_bays = {}
+            self.last_retention_error = self.last_retention_error_kind = self.last_retention_skip_until = None
+            self.retention_consecutive_failures = self._index_build_failures = 0
+            self._index_build_waiting_for_space = False
+        elif not self._collector_lock.held_elsewhere:
+            return
+        set_history_collection_status(HISTORY_METRICS_SERVICE_NAME, self.status())
+
+    async def _run_loop_body(self) -> None:
         if self.settings.startup_grace_seconds > 0:
             self._starting = True
             try:
-                await asyncio.wait_for(
-                    self._stopping.wait(),
-                    timeout=self.settings.startup_grace_seconds,
-                )
-            except asyncio.TimeoutError:
-                pass
+                await self._wait_stopping(self.settings.startup_grace_seconds)
             finally:
                 self._starting = False
 
         while not self._stopping.is_set():
+            if self.background_backoff_seconds_remaining > 0:
+                await asyncio.to_thread(self._follow_collecting_copy)
+                await self._wait_stopping(min(max(1.0, self.background_backoff_seconds_remaining), 30.0))
+                continue
+            if not await asyncio.to_thread(self._collector_lock.acquire):
+                if not self._collection_yielded_logged:
+                    logger.info("%s", HISTORY_COLLECTOR_STANDBY_NOTICE)
+                    self._collection_yielded_logged = True
+                await asyncio.to_thread(self._follow_collecting_copy)
+                await self._wait_stopping(min(self._poll_interval(), 30.0))
+                continue
+            if self._collection_yielded_logged:
+                logger.info("Acquired the history collector lock; starting collection.")
+                self._collection_yielded_logged = False
+                set_history_collection_status(HISTORY_METRICS_SERVICE_NAME, await asyncio.to_thread(self.status))
             # A space-refused build is retried on its own slower schedule while
             # collection continues (#1093); _index_build_due() says when.
             if not (self._index_build_due() and await self._build_pending_indexes()):
@@ -1284,31 +1282,11 @@ class HistoryCollector:
                         if self._index_build_failures <= INDEX_BUILD_QUICK_RETRIES
                         else INDEX_BUILD_SLOW_RETRY_SECONDS
                     )
-                    try:
-                        await asyncio.wait_for(self._stopping.wait(), timeout=retry_in)
-                    except asyncio.TimeoutError:
-                        pass
+                    await self._wait_stopping(retry_in)
                     continue
             if self.collection_running:
                 logger.info("Skipping scheduled history collection because another collection pass is already running.")
-                target_interval = (
-                    min(self.settings.poll_interval_seconds, 30)
-                    if self.last_success_at is None
-                    else self.settings.poll_interval_seconds
-                )
-                try:
-                    await asyncio.wait_for(self._stopping.wait(), timeout=max(1.0, target_interval))
-                except asyncio.TimeoutError:
-                    pass
-                continue
-            if self.background_backoff_seconds_remaining > 0:
-                try:
-                    await asyncio.wait_for(
-                        self._stopping.wait(),
-                        timeout=min(max(1.0, self.background_backoff_seconds_remaining), 30.0),
-                    )
-                except asyncio.TimeoutError:
-                    pass
+                await self._wait_stopping(self._poll_interval())
                 continue
             started_monotonic = time.perf_counter()
             pass_finished = False
@@ -1359,6 +1337,8 @@ class HistoryCollector:
                 self.last_error = str(exc)
                 self.record_failure_diagnostics(exc)
                 self._record_background_failure(utcnow())
+                self._collector_note = self._collector_lock.read_note()
+                self._collector_lock.release()
                 observe_history_collection_run(
                     service_name=HISTORY_METRICS_SERVICE_NAME,
                     result="error",
@@ -1370,19 +1350,11 @@ class HistoryCollector:
             if self.background_backoff_seconds_remaining > 0:
                 sleep_for = min(max(1.0, self.background_backoff_seconds_remaining), 30.0)
             else:
-                target_interval = (
-                    min(self.settings.poll_interval_seconds, 30)
-                    if self.last_success_at is None
-                    else self.settings.poll_interval_seconds
-                )
                 sleep_for = self._schedule_next_background_collection(
                     started_monotonic=started_monotonic,
-                    target_interval=max(1.0, float(target_interval)),
+                    target_interval=self._poll_interval(),
                 )
-            try:
-                await asyncio.wait_for(self._stopping.wait(), timeout=sleep_for)
-            except asyncio.TimeoutError:
-                continue
+            await self._wait_stopping(sleep_for)
 
     @staticmethod
     def _collection_failure_log_fields(exc: BaseException, *, pass_finished: bool) -> dict[str, str | int]:

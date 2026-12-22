@@ -137,6 +137,13 @@ class SetupBuilderTests(unittest.TestCase):
                          if mask % 3 != 1 and row['platform'] not in {'linux', 'esxi'} else None)
         self.assertEqual(s.truenas.host, 'https://array.example.test:9443')
         self.assertTrue(s.truenas.verify_ssl)
+        first = bool(model.get('pinsLeaf')) and package['certificate_trust'] == 'first'
+        config = yaml.safe_load(files['config/config.yaml'])
+        self.assertEqual(config.get('truenas', {}).get('tls_pin_leaf', False), first)
+        if not model.get('pinsLeaf'):
+            self.assertNotIn('tls_pin_leaf', config.get('truenas', {}))
+        if not os.environ.get('SETUP_BUILDER_MANIFEST'):
+            self.assertEqual(getattr(s.truenas, 'tls_pin_leaf', False), first)
         if row['platform'] in {'core', 'scale'}:
             self.assertEqual(s.truenas.api_key, 'example value $!#')
         if row['platform'] == 'quantastor':

@@ -1660,7 +1660,8 @@ class HistoryStore:
                 yield connection
 
     def read_quarantine_recovery(
-        self, *, readonly: bool = False, probe: bool = False, archived: sqlite3.Connection | None = None
+        self, *, readonly: bool = False, probe: bool = False, archived: sqlite3.Connection | None = None,
+        archived_at: datetime | None = None,
     ) -> datetime | None:
         """Return when history was quarantined, or None once it is acknowledged.
 
@@ -1671,7 +1672,8 @@ class HistoryStore:
         evidence if writing that row failed. An unreadable marker is not repaired
         here; the caller fails closed on it rather than reporting health.
         `readonly=True` reads through a `mode=ro` connection (recovery CLI);
-        `archived` asks about the history copy inside a backup instead.
+        `archived` asks about the history copy inside a backup instead, and
+        `archived_at` ignores broken files set aside after that backup was made.
         """
         if archived is not None:
             reader = nullcontext(archived)
@@ -1684,7 +1686,7 @@ class HistoryStore:
                 "SELECT backup_at, state FROM history_maintenance_state WHERE name = ?",
                 (QUARANTINE_RECOVERY_STATE_NAME,),
             ).fetchone()
-        evidence = self._quarantine_evidence_timestamps()
+        evidence = [t for t in self._quarantine_evidence_timestamps() if archived_at is None or t <= archived_at]
         if row is None:
             return evidence[0] if evidence else None
         state = str(row[1])

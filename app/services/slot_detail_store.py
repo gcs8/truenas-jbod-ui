@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field, PrivateAttr, ValidationError, field_valid
 
 from app.models.domain import SmartSummaryView, utcnow
 from app.services.atomic_write import write_atomically
+from app.services.file_lock import SAVE_LOCK_SECONDS, FileLockBusy, acquire_file_lock
 from app.services.json_state_budget import BudgetedJsonSource, JsonStateFileRefused
 
 logger = logging.getLogger(__name__)
@@ -247,7 +248,7 @@ class SlotDetailStore:
                 if not valid:
                     return
 
-        with self._lock:
+        def merge() -> dict[str, SlotDetailCacheEntry] | None:
             current = self._load_all_internal()
             with self._cache_lock:
                 cached_entries = self._cached_entries if self._cached_stat is not None else {}
@@ -323,15 +324,39 @@ class SlotDetailStore:
                 )
                 for key, entry in merged.items()
             ):
-                return
+                return None
             self._write_context = (local_dumped, local_content_json)
+            return merged
+
+        self._save_if_changed(merge, **({} if commit_guard is None else {"commit_guard": commit_guard}))
+
+    def _save_if_changed(
+        self, build: Callable[[], dict[str, SlotDetailCacheEntry] | None], **write_options: Any,
+    ) -> bool:
+        """Write what ``build`` makes of the file; None means nothing to save, and takes no file lock."""
+        with self._lock:
+            before = self._current_stat_key()
+            entries = build()
+            if entries is None:
+                return False
             try:
-                if commit_guard is None:
-                    self._write(merged)
-                else:
-                    self._write(merged, commit_guard=commit_guard)
+                descriptor = acquire_file_lock(
+                    self.file_path.with_name(self.file_path.name + ".lock"), SAVE_LOCK_SECONDS)
+            except FileLockBusy:
+                logger.warning("Disk details not saved: another process is still writing %s.", self.file_path)
+                self._write_context = None
+                return False
+            try:
+                if self._current_stat_key() != before:
+                    # Another process saved in the meantime: start from its file.
+                    entries = build()
+                if entries is not None:
+                    self._write(entries, **write_options)
+                return entries is not None
             finally:
                 self._write_context = None
+                if descriptor is not None:
+                    os.close(descriptor)
 
     @staticmethod
     def _dump_entry(entry: SlotDetailCacheEntry) -> dict[str, Any]:
@@ -355,11 +380,14 @@ class SlotDetailStore:
         The registry calls this at startup, so a pre-#909 cache loses its
         stored notes even for bays whose entries are never rebuilt.
         """
-        with self._lock:
+        removed = 0
+
+        def retain() -> dict[str, SlotDetailCacheEntry] | None:
+            nonlocal removed
             try:
                 current = self._load_all_internal()
             except (AttributeError, TypeError, ValidationError):
-                return 0
+                return None
             legacy_fields = self._holds_mapping_owned_fields(current)
             retained = {
                 key: entry
@@ -367,9 +395,9 @@ class SlotDetailStore:
                 if entry.system_id in valid_system_ids
             }
             removed = len(current) - len(retained)
-            if removed or legacy_fields:
-                self._write(retained)
-            return removed
+            return retained if removed or legacy_fields else None
+
+        return removed if self._save_if_changed(retain) else 0
 
     def _write(
         self, entries: dict[str, SlotDetailCacheEntry], *,
@@ -414,7 +442,7 @@ class SlotDetailStore:
 
         # The store lock still owns the reload/merge/write. A caller's generation
         # guard serializes just publication with invalidation, not JSON I/O.
-        # Separate store instances share no lock, so each write stages into its
+        # Separate store instances may share no lock, so each write stages into its
         # own temporary file rather than one fixed ``.tmp`` sibling (#1063).
         committed = write_atomically(
             self.file_path,
