@@ -37,7 +37,7 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
-from history_service import backup_7z, backup_capacity, backup_known_hosts, backup_tar
+from history_service import backup_7z, backup_capacity, backup_known_hosts, backup_tar, store_backup
 from history_service.backup_archive import contents as backup_contents, stream_envelope
 from history_service.backup_archive.documents import MAX_STRUCTURED_YAML_MEMBER_BYTES
 # The six JSON limits are re-exported so existing imports keep working. The
@@ -2583,7 +2583,7 @@ class SystemBackupService:
             segmented_snapshot: _SegmentedExportSnapshot | None = None
             history_snapshot_path: Path | None = None
             if HISTORY_DB_KEY in selected_groups:
-                if self.store.segment_catalog_path is not None:
+                if self.store.segment_catalog_path is not None and store_backup.has_history(self.store):
                     segmented_snapshot = self._build_segmented_history_snapshot_to_directory(
                         workspace / "history-snapshot"
                     )
@@ -3177,7 +3177,10 @@ class SystemBackupService:
                 raise ValueError("Scheduled backup selected groups do not match its configuration.")
             self._validate_manifest_member_metadata(manifest, extracted)
             self._preflight_selected_group_members(manifest, group_entries, extracted)
-            self._preflight_import_members(manifest, group_entries, extracted)
+            try:
+                self._preflight_import_members(manifest, group_entries, extracted)
+            except store_backup.HistoryBackupError as exc:
+                raise store_backup.HistoryBackupError(store_backup.HISTORY_UNUSABLE) from exc
             absent_groups = [key for key in expected_groups if not self._manifest_group_present(group_entries.get(key))]
             history = extracted.get((self._first_group_member(manifest, HISTORY_DB_KEY) or {}).get("key", ""))
             present = set(selected_groups) - set(absent_groups)
@@ -3312,7 +3315,7 @@ class SystemBackupService:
             history_snapshot_path: Path | None = None
             history_segment_paths: tuple[Path, ...] = ()
             if HISTORY_DB_KEY in selected_groups:
-                if self.store.segment_catalog_path is not None:
+                if self.store.segment_catalog_path is not None and store_backup.has_history(self.store):
                     segmented_snapshot = self._build_segmented_history_snapshot_to_directory(
                         workspace / "history-snapshot"
                     )
@@ -4189,9 +4192,8 @@ class SystemBackupService:
                     "would not load it after a restore."
                 ) from exc
             except (UnicodeError, yaml.YAMLError, json.JSONDecodeError, sqlite3.Error, TypeError, ValueError) as exc:
-                raise ValueError(
-                    f"Backup bundle selected {group_key} member is invalid."
-                ) from exc
+                error = store_backup.HistoryBackupError if group_key == HISTORY_DB_KEY else ValueError
+                raise error(f"Backup bundle selected {group_key} member is invalid.") from exc
         return validated
 
     def _preflight_selected_group_members(
@@ -4762,12 +4764,7 @@ class SystemBackupService:
                     catalog_path=catalog_path,
                     enforce_segment_limit=True,
                 )
-                with closing(self.store._connect(migration_lock_held=True)) as source_connection, closing(
-                    sqlite3.connect(hot_path)
-                ) as snapshot_connection:
-                    snapshot_connection.execute("PRAGMA journal_mode=DELETE")
-                    source_connection.backup(snapshot_connection)
-                    snapshot_connection.commit()
+                store_backup.copy_snapshot(self.store, hot_path, lock_held=True)
                 os.chmod(hot_path, 0o600)
                 with hot_path.open("rb", buffering=0) as stream:
                     os.fsync(stream.fileno())
@@ -7453,7 +7450,7 @@ class SystemBackupService:
                 for system in app_settings.systems
             ],
             "paths": describe_bundle_groups(app_settings, self.history_settings),
-            "history_counts": self.store.counts(),
+            "history_counts": self.store.counts() if self.store.file_path.is_file() else None,
             "runtime": runtime_payload,
             "maintenance": maintenance_payload,
         }

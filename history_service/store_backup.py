@@ -1,0 +1,96 @@
+"""Backups and exports read the History that is there. They never start a new one."""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+from contextlib import closing, nullcontext
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from history_service.segment_catalog import path_entry_exists
+
+if TYPE_CHECKING:
+    from history_service.store import HistoryStore
+
+HISTORY_UNUSABLE = (
+    "History is missing, empty or damaged. Restore a backup in Admin. "
+    "If there is none, restart History to start a new one."
+)
+
+
+class HistoryBackupError(ValueError):
+    """History, or the copy of it in the new archive, cannot be used."""
+
+
+def has_history(store: HistoryStore) -> bool:
+    """False only for a History folder that was never used; lost or empty History is an error."""
+    # Imported here so that store.py still loads where fcntl does not exist.
+    from history_service.migration_lock import history_write_lock
+
+    db, catalog = store.file_path, store.segment_catalog_path
+
+    def complete() -> bool:
+        return all(path_entry_exists(path) and path.lstat().st_size for path in (db, catalog) if path is not None)
+
+    if complete():
+        return True  # The copy takes the lock itself, with its own wait.
+    with history_write_lock(db, blocking=True):
+        store._require_no_pending_quarantine_intent()
+        store._require_no_pending_lifecycle_markers()
+        if complete():
+            return True  # Another process was replacing it.
+        # Only used History is ever segmented, and a log, a set-aside copy or a
+        # pause marker outlives a lost database.
+        if catalog is not None or any(name.startswith(db.name) for name in os.listdir(db.parent)):
+            raise HistoryBackupError(HISTORY_UNUSABLE)
+    return False
+
+
+def copy_history(store: HistoryStore, target: str, *, count_oversized: bool) -> tuple[tuple[int, int] | None, Any]:
+    """Copy for ``HistoryStore._write_backup``: the identity of the copied file and any over-long fields.
+
+    History's own copies and the rollback copy of a restore (``count_oversized``)
+    use the ordinary open, which folds the log into the database when it closes.
+    """
+    from history_service.store import count_oversized_restored_timestamps
+
+    if not store._initialize_enabled and not count_oversized:
+        return copy_snapshot(store, target), None
+    identity = store._database_file_identity()
+    with closing(store._connect()) as source, closing(sqlite3.connect(target)) as copy:
+        copy.execute("PRAGMA journal_mode=MEMORY")
+        source.backup(copy)
+        copy.commit()
+        return identity, count_oversized_restored_timestamps(copy) if count_oversized else None
+
+
+def copy_snapshot(store: HistoryStore, target: str | Path, *, lock_held: bool = False) -> tuple[int, int] | None:
+    """Copy the live database to ``target``; return the identity of the file that was copied."""
+    from history_service.migration_lock import history_write_lock
+
+    with nullcontext() if lock_held else history_write_lock(store.file_path, blocking=True):
+        store._require_no_pending_quarantine_intent()
+        store._require_no_pending_lifecycle_markers()
+        identity = store._database_file_identity()
+        # Unlike the ordinary open, mode=rw never creates a missing database.
+        source = sqlite3.connect(f"{store.file_path.absolute().as_uri()}?mode=rw", uri=True)
+    with closing(source), closing(sqlite3.connect(target)) as copy:
+        try:
+            # backup() retries a locked source for ever. Starting the read here
+            # applies the connection's timeout, as the ordinary open does.
+            source.execute("BEGIN")
+            source.execute("SELECT 1 FROM sqlite_master").fetchone()
+            copy.execute("PRAGMA journal_mode=MEMORY")
+            source.backup(copy)
+        except BaseException as exc:
+            # Closing would fold the log into a damaged database and delete it.
+            # An empty log holds nothing, and left behind it can lock History out.
+            wal = Path(f"{store.file_path}-wal")
+            if path_entry_exists(wal) and wal.lstat().st_size:
+                source.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+            # sqlite3 raises exactly DatabaseError for a damaged file; its subclasses mean locked, full and so on.
+            if type(exc) is sqlite3.DatabaseError:
+                raise HistoryBackupError(HISTORY_UNUSABLE) from exc
+            raise
+    return identity
