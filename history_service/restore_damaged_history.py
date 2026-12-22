@@ -18,6 +18,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
+from history_service import restore_marker
 from history_service.segment_catalog import path_entry_exists
 from history_service.startup import HistoryStartupError
 
@@ -43,6 +44,8 @@ def _is_record(main: Path, name: str) -> bool:
 def check_restore_intent(main: Path, name: str) -> None:
     # The name alone stops startup, including after a short write. History
     # need not be able to read a private record created by a different UID.
+    if name == restore_marker.NAME and (interrupted := restore_marker.notice("history", main.parent)):
+        raise HistoryStartupError(interrupted)
     if _is_record(main, name):
         raise HistoryStartupError(
             "History recovery required: a FULL restore was interrupted. Restore the backup again in Admin. "

@@ -4,13 +4,13 @@ import logging
 import os
 import shutil
 import stat
-import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
 from admin_service.services.runtime_control import DockerRuntimeError, reserve_runtime_targets
 from app.models.domain import DebugBundleExportRequest, SystemBackupExportRequest
+from history_service import work_folders
 from history_service.backup_capacity import require_space
 from history_service.system_backup import DEBUG_STATE_KEY
 
@@ -106,7 +106,7 @@ class AdminMaintenanceService:
         except OSError as exc:
             raise ValueError("Backup bundle archive could not be opened.") from exc
         try:
-            workspace = Path(tempfile.mkdtemp(prefix="truenas-jbod-ui-admitted-import-"))
+            workspace = work_folders.make("truenas-jbod-ui-admitted-import-")
             snapshot = workspace / "bundle.archive"
             try:
                 metadata = os.fstat(descriptor)

@@ -178,7 +178,7 @@ class MaintenanceQuiesceTests(unittest.TestCase):
                     side_effect=capture_open,
                 ),
                 patch(
-                    "admin_service.services.maintenance.tempfile.mkdtemp",
+                    "admin_service.services.maintenance.work_folders.make",
                     side_effect=OSError("synthetic workspace failure"),
                 ),
             ):

@@ -12,6 +12,7 @@ import socket
 import struct
 import sys
 import time
+from pathlib import Path
 from collections import deque
 from collections.abc import Iterator
 from datetime import (
@@ -146,6 +147,7 @@ from app.services.truenas_ws import (
     is_local_failure_message,
     log_failure,
 )
+from history_service import restore_marker
 from history_service.operation_bounds import (
     ALLOWED_HISTORY_METRICS,  # noqa: F401  (kept importable here)
     HISTORY_READ_BUSY_DETAIL,
@@ -211,6 +213,10 @@ def _is_json_media_type(content_type: str | None) -> bool:
         return False
     subtype = message.get_content_subtype()
     return subtype == "json" or subtype.endswith("+json")
+
+
+def interrupted_restore_notice() -> str | None:
+    return restore_marker.notice("ui", restore_marker.config_folder())
 
 
 def _unknown_system_notice(system_id: str, settings: Any) -> str:
@@ -781,6 +787,11 @@ def build_router() -> APIRouter:
         enclosure_id: str | None = None,
     ) -> HTMLResponse:
         current_settings = get_settings()
+        restore_notice = await asyncio.to_thread(interrupted_restore_notice)
+        request.state.restore_notice = restore_notice
+        if restore_notice and not Path(current_settings.config_file).exists():
+            # Without its settings the page would look like a new installation (#1967).
+            return HTMLResponse(restore_marker.page(restore_notice), status_code=503)
         configured_system_ids = {system.id for system in current_settings.systems}
         selected_system_id = (
             system_id
@@ -839,6 +850,9 @@ def build_router() -> APIRouter:
                     snapshot=snapshot,
                 )
         startup_problems = await asyncio.to_thread(runtime_warnings_for, request)
+        if restore_notice:
+            system_notice = " ".join(filter(None, [restore_notice, system_notice]))
+            startup_problems = [restore_notice, *startup_problems]
         upgrade_notice_payload = await asyncio.to_thread(
             upgrade_notice.current_notice,
             upgrade_notice_data_dir(current_settings),
@@ -861,6 +875,7 @@ def build_router() -> APIRouter:
             upgrade_notice_payload=upgrade_notice_payload,
             system_notice=system_notice,
         )
+        context["system_notice_tone"] = "error" if restore_notice else "info"
         context["inventory_server_time"] = datetime.now(timezone.utc).isoformat()
         context["write_policy"] = live_write_policy(request)
         context["write_policy_json"] = json.dumps(context["write_policy"])
@@ -983,6 +998,8 @@ def build_router() -> APIRouter:
             runtime_warnings = runtime_warnings_for(request)
         else:
             runtime_warnings = await asyncio.to_thread(runtime_warnings_for, request)
+        if restore_notice := await asyncio.to_thread(interrupted_restore_notice):
+            runtime_warnings = [restore_notice, *runtime_warnings]
         # The browser re-syncs its write controls and its cached page from
         # every refresh, so a rejected write or a container upgrade never
         # leaves the page stuck on stale policy or stale JavaScript.
@@ -1906,7 +1923,8 @@ def build_router() -> APIRouter:
         registry = get_inventory_registry()
         service = registry.get_service(None)
         default_system = registry.get_system(None)
-        storage_problems, history_problem, backup_problems = await asyncio.gather(
+        restore_notice, storage_problems, history_problem, backup_problems = await asyncio.gather(
+            asyncio.to_thread(interrupted_restore_notice),
             asyncio.to_thread(refresh_storage_problems, request),
             asyncio.to_thread(history_service_problem, get_settings()),
             asyncio.to_thread(backup_archive_problems),
@@ -1916,6 +1934,7 @@ def build_router() -> APIRouter:
             default_snapshot,
             startup_problems=storage_problems,
             remote_problems=[
+                *([restore_notice] if restore_notice else []),
                 *known_hosts_warnings_for(request),
                 *ssh_key_warnings_for(request),
                 *config_reload_problems(request, include_restart_notice=False),

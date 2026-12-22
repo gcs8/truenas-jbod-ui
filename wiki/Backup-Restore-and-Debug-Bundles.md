@@ -91,10 +91,30 @@ Admin pause its own parts before a restore.
   that keeps the earlier files; the Backups page hides the path, so look in the
   Admin log there. Copy the folder before you recreate the container. If a
   restore fails for another reason and can't be undone, the Admin log names the
-  folder too.
+  folder too. From then on it counts as an interrupted restore, see below.
 
 Check the backup again before you retry. After a refused restore the page reads
 the container state again and offers what works now.
+
+**If a restore is interrupted** (a power cut, or Admin is killed), settings and
+history can be a mix of old and new. Admin, the main page and History then say
+so, name the earlier files that were kept, and say what to do. History stays
+closed, so nothing is added to the mix. It ends when you follow the advice:
+
+- Usually: restore the same backup again in Admin. Another backup works too if
+  it contains at least the same parts. Admin then removes the kept files.
+- With segmented History: run the command Admin shows. It finishes the restore or
+  puts the earlier state back, and says which.
+
+The note is a file named `.truenas-jbod-ui-restore-interrupted`, next to
+`config.yaml` and next to the History database. Delete both only if you have put
+the files right yourself, or finished the restore with an app version up to
+0.24.7, which doesn't know the note.
+
+Admin and the backup services also remove, when they start, the unencrypted work
+folders that a killed backup or restore left in their temporary folder. Folders
+in use, and the one an interrupted restore still needs, stay. A folder left by
+version 0.24.7 or older goes once it is a day old.
 
 ### Which backups this deployment accepts
 

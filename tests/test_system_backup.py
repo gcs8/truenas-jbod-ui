@@ -6633,16 +6633,14 @@ sys.stdout.flush()
         try:
             with (
                 patch(
-                    "history_service.system_backup.tempfile.mkdtemp",
-                    return_value=str(workspace),
+                    "history_service.system_backup.work_folders.make",
+                    return_value=workspace,
                 ) as allocate_workspace,
                 self.assertRaisesRegex(ValueError, "ZIP archive"),
             ):
                 self.backup_service.import_bundle_from_file(archive_path)
 
-            allocate_workspace.assert_called_once_with(
-                prefix="truenas-jbod-ui-file-import-"
-            )
+            allocate_workspace.assert_called_once_with("truenas-jbod-ui-file-import-")
             self.assertFalse(workspace.exists())
             self.assertTrue(unrelated_workspace.exists())
         finally:

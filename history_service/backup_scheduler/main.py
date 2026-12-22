@@ -82,6 +82,7 @@ def build_scheduler(policy: BackupPolicy) -> Any:
         snapshot_config_files,
     )
     from history_service.config import get_history_settings
+    from history_service.restore_marker import config_folder, remove_abandoned_work_folders
     from history_service.store import HistoryStore
     from history_service.system_backup import (
         DEFAULT_BACKUP_GROUP_KEYS,
@@ -97,6 +98,7 @@ def build_scheduler(policy: BackupPolicy) -> Any:
     status_file = Path(_env("BACKUP_ARCHIVE_STATUS_FILE"))
     full_status = (os.getenv("SCHEDULED_BACKUP_STATUS_FILE") or "").strip()
     history_settings = get_history_settings()
+    remove_abandoned_work_folders(config_folder(), Path(history_settings.sqlite_path).parent)
     backup_service = SystemBackupService(
         history_settings,
         HistoryStore(

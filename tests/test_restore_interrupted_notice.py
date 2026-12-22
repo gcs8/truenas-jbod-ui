@@ -1,0 +1,474 @@
+"""A killed restore says so until its files are one generation again (#1967).
+
+The real import runs in a child that is killed before a file operation. Then
+the next start is asked what it says, and its advice is followed. All data is
+made up and lives in a temporary folder.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+import shlex
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+import unittest
+from collections.abc import Callable
+from contextlib import closing
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import patch
+
+from app.config import Settings
+from history_service import restore_marker, work_folders
+from history_service.config import HistorySettings
+from history_service.migration_lock import HistoryWriteLockBusy, history_write_lock
+from history_service.segment_migration import migrate_segmented_history
+from history_service.startup import HistoryStartupError
+from history_service.store import HistoryStore
+from history_service.system_backup import (
+    SSH_KEYS_KEY,
+    TLS_TRUST_KEY,
+    SystemBackupService,
+    _ImportActivationTransaction,
+    default_backup_included_paths,
+)
+
+REPOSITORY = Path(__file__).resolve().parents[1]
+PASSPHRASE = "made-up-restore-passphrase-1967"
+FINISHED, REFUSED = 24, 25
+# Every call that can change what the next start finds. Killing before each one
+# also covers the moment after the one before it.
+CHANGES = ("replace", "link")
+if os.getenv("RESTORE_KILL_EVERYWHERE"):  # Several minutes; by hand after a change of the restore.
+    CHANGES = (
+        "replace", "rename", "link", "unlink", "remove", "rmdir", "mkdir", "open", "write", "pwrite", "fsync",
+        "chmod", "fchmod", "chown", "fchown", "truncate",
+    )
+
+
+def rows(database: Path) -> list[str]:
+    with closing(sqlite3.connect(database)) as connection:
+        return [name for (name,) in connection.execute("SELECT event_type FROM slot_events ORDER BY id")]
+
+
+def contents(folder: Path) -> dict[str, bytes]:
+    return {str(path.relative_to(folder)): path.read_bytes() for path in sorted(folder.rglob("*")) if path.is_file()}
+
+
+class Deployment:
+    """The folders of one installation, with every kind of file a full backup restores."""
+
+    def __init__(self, root: Path, *, segmented: bool) -> None:
+        self.root = root
+        self.config, self.data, self.history, self.temp = (root / n for n in ("config", "data", "history", "work"))
+        self.database = self.history / "history.db"
+        self.segments = self.history / "segments" if segmented else None
+
+    def fill(self, label: str) -> Deployment:
+        for folder in (self.config / "ssh", self.config / "tls", self.data, self.history, self.temp):
+            folder.mkdir(parents=True)
+        # An own path: without config.yaml the next restore could not find it.
+        mapping = self.data / "own" / "bays.json"
+        mapping.parent.mkdir()
+        (self.config / "config.yaml").write_text(
+            f"app:\n  refresh_interval_seconds: {31 if label == 'old' else 32}\npaths:\n  mapping_file: {mapping}\n"
+        )
+        (self.config / "runtime-overrides.yaml").write_text(
+            f"app:\n  source_bundle_cache_ttl_seconds: {61 if label == 'old' else 62}\n"
+        )
+        (self.config / "ssh" / f"{label}_key").write_text(f"made-up {label} key\n")
+        (self.config / "tls" / f"{label}.pem").write_text(f"made-up {label} certificate\n")
+        mapping.write_text('{"slot_mappings": {}}\n' if label == "old" else '{"slot_mappings": {} }\n')
+        store = HistoryStore(str(self.database))
+        with closing(store._connect()) as connection, connection:
+            for day in (1, 2):
+                connection.execute(
+                    "INSERT INTO slot_events (observed_at, system_id, enclosure_key, slot, slot_label, event_type,"
+                    " details_json) VALUES (?, 'made-up', 'shelf', 1, '1', ?, '{}')",
+                    (f"2025-01-0{day}T00:00:00+00:00", f"{label}-{day}"),
+                )
+        if self.segments is not None:
+            migrate_segmented_history(
+                source=self.database, segments_directory=self.segments, cutoff="2025-01-02T00:00:00+00:00",
+                key_id=f"{label}-key", apply=True,
+            )
+        return self
+
+    def environment(self) -> dict[str, str]:
+        return {
+            "APP_CONFIG_PATH": str(self.config / "config.yaml"), "TMPDIR": str(self.temp),
+            "HISTORY_SQLITE_PATH": str(self.database), "APP_SERVICE_ROLE": "admin",
+        }
+
+    def store(self, *, initialize: bool = False) -> HistoryStore:
+        return HistoryStore(
+            str(self.database), recover_unreadable_database=initialize, initialize=initialize,
+            segment_catalog_path=self.segments / "catalog.json" if self.segments else None,
+        )
+
+    def service(self) -> SystemBackupService:
+        return SystemBackupService(HistorySettings(sqlite_path=str(self.database)), self.store())
+
+    def settings_label(self) -> str:
+        """``old`` or ``new`` only if every restored file is from that generation."""
+        found = set()
+        text = {name: (self.config / name).read_text() if (self.config / name).exists() else ""
+                for name in ("config.yaml", "runtime-overrides.yaml")}
+        found.add({31: "old", 32: "new"}.get(int((re.findall(r"seconds: (\d+)", text["config.yaml"]) or [0])[0])))
+        found.add({61: "old", 62: "new"}.get(
+            int((re.findall(r"seconds: (\d+)", text["runtime-overrides.yaml"]) or [0])[0])))
+        for folder, suffix in ((self.config / "ssh", "_key"), (self.config / "tls", ".pem")):
+            names = {name.removesuffix(suffix) for name in os.listdir(folder)} if folder.is_dir() else {None}
+            found |= names
+        mapping = self.data / "own" / "bays.json"
+        found.add({22: "old", 23: "new"}.get(mapping.stat().st_size) if mapping.exists() else None)
+        return found.pop() if len(found) == 1 and None not in found else "mixed"
+
+    def history_label(self) -> str:
+        if not self.database.exists():
+            return "missing"
+        copy = Path(tempfile.mkdtemp(dir=self.root)) / "history.db"
+        for suffix in ("", "-wal", "-journal"):
+            if Path(f"{self.database}{suffix}").exists():
+                shutil.copyfile(f"{self.database}{suffix}", f"{copy}{suffix}")
+        found = rows(copy)
+        if self.segments is not None and self.segments.is_dir():
+            for segment in self.segments.glob("[!.]*.sqlite3"):
+                found += rows(segment)
+        return {("old-1", "old-2"): "old", ("new-1", "new-2"): "new"}.get(tuple(sorted(found)), "mixed")
+
+    def leftovers(self) -> list[str]:
+        return sorted(
+            str(path.relative_to(self.root)) for folder in (self.config, self.data, self.history, self.temp)
+            for path in folder.rglob("*")
+            if re.search(r"\.(previous|restore)-|\.restore$|import-seal|restore-interrupted|truenas-jbod-ui-", path.name)
+        )
+
+
+@unittest.skipUnless(hasattr(os, "fork"), "needs fork to model process loss")
+class KilledRestoreTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._directory = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls._directory.cleanup)
+        cls.base = Path(cls._directory.name)
+        cls.archives = {}
+        for kind in ("ordinary", "segmented"):
+            Deployment(cls.base / "app", segmented=kind == "segmented").fill("old")
+            (cls.base / "app").rename(cls.base / f"old-{kind}")
+            # A backup of the same installation, so that its own paths are the same.
+            source = Deployment(cls.base / "app", segmented=kind == "segmented").fill("new")
+            with patch.dict(os.environ, source.environment()), patch.object(tempfile, "tempdir", str(source.temp)):
+                artifact = source.service().export_bundle_to_file(
+                    packaging="tar.zst", encrypt=True, passphrase=PASSPHRASE,
+                    included_paths=[*default_backup_included_paths(), SSH_KEYS_KEY, TLS_TRUST_KEY],
+                )
+                cls.archives[kind] = Path(shutil.copy(artifact.path, cls.base / f"{kind}.archive"))
+                artifact.cleanup()
+            shutil.rmtree(source.root)
+
+    def install(self, kind: str) -> Deployment:
+        shutil.rmtree(self.base / "app", ignore_errors=True)
+        shutil.copytree(self.base / f"old-{kind}", self.base / "app")
+        target = Deployment(self.base / "app", segmented=kind == "segmented")
+        self.enterContext(patch.dict(os.environ, target.environment()))
+        self.enterContext(patch.object(tempfile, "tempdir", str(target.temp)))
+        return target
+
+    def restore(self, target: Deployment, kind: str) -> dict[str, Any]:
+        return target.service().import_bundle_from_file(self.archives[kind], passphrase=PASSPHRASE)
+
+    def killed(
+        self, target: Deployment, kind: str, step: int | str, *, calls: tuple[str, ...] = CHANGES, fail: bool = False,
+    ) -> str | None:
+        """Restore in a child and kill it before change ``step``, a number or a part of its file name.
+
+        Returns that change, or None if the restore got to the end.
+        """
+        read_end, write_end = os.pipe()
+        child = os.fork()
+        if child == 0:  # pragma: no cover - runs only in the child
+            code = REFUSED
+            try:
+                seen = 0
+                started = False
+
+                def wrap(name: str, original: Callable[..., Any]) -> Callable[..., Any]:
+                    def call(*args: Any, **kwargs: Any) -> Any:
+                        nonlocal seen
+                        if started and not (name == "open" and not args[1:2]) and not (
+                            name == "open" and not args[1] & (os.O_CREAT | os.O_WRONLY | os.O_RDWR)
+                        ):
+                            seen += 1
+                            change = f"{name} {args[0]}"
+                            if seen == step or (isinstance(step, str) and step in change):
+                                os.write(write_end, change[-300:].encode())
+                                os.kill(os.getpid(), signal.SIGKILL)
+                        return original(*args, **kwargs)
+                    return call
+
+                write_marker = restore_marker.RestoreMarker.write
+
+                def start(*args: Any) -> None:
+                    nonlocal started
+                    started = True
+                    write_marker(*args)
+
+                patches = [patch.object(restore_marker.RestoreMarker, "write", start)]
+                patches += [patch.object(os, name, wrap(name, getattr(os, name))) for name in calls]
+                rename = HistoryStore._rename_at2
+                patches.append(patch.object(HistoryStore, "_rename_at2", staticmethod(wrap("renameat2", rename))))
+                if fail:
+                    patches.append(patch.object(
+                        _ImportActivationTransaction, "commit", side_effect=RuntimeError("made-up failure")))
+                for active in patches:
+                    active.start()
+                self.restore(target, kind)
+                code = FINISHED
+            except Exception:
+                if not fail:
+                    traceback.print_exc()
+            finally:
+                os._exit(code)
+        os.close(write_end)
+        with os.fdopen(read_end) as pipe:
+            step_name = pipe.read()
+        _, status = os.waitpid(child, 0)
+        if os.WIFSIGNALED(status):
+            return step_name or "?"
+        self.assertEqual(os.waitstatus_to_exitcode(status), REFUSED if fail else FINISHED)
+        return None
+
+    def notices(self, target: Deployment) -> dict[str, str | None]:
+        found: dict[str, str | None] = {
+            "admin": restore_marker.notice("admin", target.config, target.history),
+            "ui": restore_marker.notice("ui", target.config),
+        }
+        try:
+            target.store(initialize=True)
+            found["history"] = None
+        except HistoryStartupError as error:
+            found["history"] = error.reason
+        return found
+
+    def follow(self, target: Deployment, kind: str, notice: str) -> str:
+        """Do what Admin says."""
+        if "Restore the same backup again" in notice:
+            self.restore(target, kind)
+            return "restored again"
+        command = re.search(r"enclosure-admin (scripts/rotate_segmented_history\.py .*?--apply)", notice)
+        self.assertIsNotNone(command, notice)
+        done = subprocess.run(
+            [sys.executable, *shlex.split(command.group(1))], cwd=REPOSITORY, capture_output=True, text=True,
+            env={**os.environ, **target.environment(), "PYTHONPATH": str(REPOSITORY)},
+        )
+        # 3: done, and it lists what a kill inside a deletion left for a person to compare (#1196).
+        self.assertIn(done.returncode, (0, 3), done.stdout + done.stderr)
+        return "command"
+
+    def check_next_start(self, target: Deployment, kind: str, step: str) -> tuple[str, str, str]:
+        """The state after the kill, what was said, and the state after following it."""
+        restore_marker.remove_abandoned_work_folders(target.config, target.history)
+        before = f"{target.settings_label()} settings, {target.history_label()} history"
+        notices = self.notices(target)
+        kept = set(target.temp.iterdir())
+        if notices["admin"] is None:
+            self.assertEqual(set(notices.values()), {None}, step)
+            self.assertIn(before, ("old settings, old history", "new settings, new history"), step)
+            self.assertEqual(kept, set(), step)
+            return before, "nothing", before
+        for role, notice in notices.items():
+            if notice is None:
+                # Between the two markers nothing is replaced yet, or everything is.
+                self.assertIn(before, ("old settings, old history", "new settings, new history"), (step, role))
+            else:
+                self.assertIn("A restore was interrupted", notice, (step, role))
+        for attempt in restore_marker.read(target.config) or ():
+            for path in restore_marker.earlier_files([attempt]):
+                self.assertTrue(path.exists(), (step, path))
+        for path in target.root.rglob("*.previous-*"):
+            # Of two interrupted restores only the copy from before the first one counts.
+            self.assertIn(str(path).split(".previous-")[0] + ".previous-", notices["admin"], step)
+        if kind == "ordinary":
+            # The app never starts as a new installation.
+            self.assertTrue((target.config / "config.yaml").exists(), step)
+            self.assertTrue((target.data / "own" / "bays.json").exists(), step)
+        advice = self.follow(target, kind, notices["admin"])
+        after = f"{target.settings_label()} settings, {target.history_label()} history"
+        self.assertIn(after, ("old settings, old history", "new settings, new history"), step)
+        restore_marker.remove_abandoned_work_folders(target.config, target.history)
+        self.assertEqual(target.leftovers(), [], step)
+        self.assertEqual(set(self.notices(target).values()), {None}, step)
+        return before, advice, after
+
+    def kill_everywhere(self, kind: str, **options: Any) -> list[tuple[str, str, str, str]]:
+        results = []
+        for step in range(1, 1000):
+            target = self.install(kind)
+            name = self.killed(target, kind, step, **options)
+            if name is None:
+                expected = "old" if options.get("fail") else "new"
+                self.assertEqual((target.settings_label(), target.history_label()), (expected, expected))
+                self.assertEqual(target.leftovers(), [])
+                self.assertEqual(set(self.notices(target).values()), {None})
+                return results
+            with self.subTest(kind=kind, step=step, before=name, **options):
+                results.append((name, *self.check_next_start(target, kind, f"{step}: {name}")))
+        self.fail("The restore never finished.")
+
+    def test_every_change_of_an_ordinary_restore(self) -> None:
+        results = self.kill_everywhere("ordinary")
+        self.assertTrue(any("mixed" in before for _, before, _, _ in results))
+
+    def test_every_change_of_a_segmented_restore(self) -> None:
+        results = self.kill_everywhere("segmented")
+        self.assertEqual({advice for *_, advice, _ in results}, {"nothing", "command", "restored again"})
+
+    def test_a_restore_that_ends_leaves_no_marker(self) -> None:
+        for case in ("succeeds", "fails", "history is busy", "is refused"):
+            with self.subTest(case=case):
+                target = self.install("ordinary")
+                expected = "new" if case == "succeeds" else "old"
+                if case == "succeeds":
+                    self.restore(target, "ordinary")
+                elif case == "fails":
+                    with patch.object(_ImportActivationTransaction, "commit", side_effect=RuntimeError("made up")):
+                        self.assertRaisesRegex(RuntimeError, "made up", self.restore, target, "ordinary")
+                elif case == "history is busy":
+                    install = _ImportActivationTransaction._install_history
+
+                    def busy(*args: Any) -> None:
+                        with history_write_lock(target.database, blocking=False):
+                            install(*args)
+
+                    with patch.object(_ImportActivationTransaction, "_install_history", busy):
+                        self.assertRaises(HistoryWriteLockBusy, self.restore, target, "ordinary")
+                else:
+                    # No folder, no marker, so nothing may be replaced either.
+                    with patch.object(restore_marker.RestoreMarker, "_put", side_effect=OSError(13, "Permission denied")):
+                        self.assertRaisesRegex(ValueError, "Nothing was changed", self.restore, target, "ordinary")
+                self.assertEqual((target.settings_label(), target.history_label()), (expected, expected))
+                self.assertEqual(target.leftovers(), [])
+                self.assertEqual(set(self.notices(target).values()), {None})
+
+    def test_every_change_of_the_restore_after_an_interrupted_one(self) -> None:
+        # The first one stopped with new settings and the old history.
+        first = self.install("ordinary")
+        self.assertIsNotNone(self.killed(first, "ordinary", "history-directory-"))
+        shutil.rmtree(self.base / "first", ignore_errors=True)
+        shutil.copytree(first.root, self.base / "first")
+        for step in range(1, 100):
+            shutil.rmtree(first.root)
+            shutil.copytree(self.base / "first", first.root)
+            name = self.killed(first, "ordinary", step)
+            if name is None:
+                self.assertEqual((first.settings_label(), first.history_label()), ("new", "new"))
+                self.assertEqual(first.leftovers(), [])
+                return
+            with self.subTest(step=step, before=name):
+                notice = restore_marker.notice("admin", first.config, first.history)
+                kept = re.search(r"/\.config\.yaml\.previous-\w+", notice or "")
+                if kept is not None:  # Of both, the notice names the copy from before the first restore.
+                    self.assertIn("seconds: 31", (first.config / kept.group().lstrip("/")).read_text())
+                self.check_next_start(first, "ordinary", f"{step}: {name}")
+        self.fail("The restore never finished.")
+
+    def test_a_failed_or_smaller_second_restore_keeps_the_marker(self) -> None:
+        target = self.install("ordinary")
+        self.assertIsNotNone(self.killed(target, "ordinary", "history-directory-"))
+        said = self.notices(target)
+        self.assertIsNotNone(said["admin"])
+        with patch.object(_ImportActivationTransaction, "commit", side_effect=RuntimeError("made up")):
+            self.assertRaisesRegex(RuntimeError, "made up", self.restore, target, "ordinary")
+        self.assertEqual(self.notices(target), said)
+        smaller = target.service().export_bundle_to_file(
+            packaging="tar.zst", encrypt=True, passphrase=PASSPHRASE, included_paths=["config_file"])
+        with self.assertRaisesRegex(ValueError, "SSH Keys.*Restore the same backup again.*Nothing was changed"):
+            target.service().import_bundle_from_file(smaller.path, passphrase=PASSPHRASE)
+        smaller.cleanup()
+        self.assertEqual(self.notices(target), said)
+
+    def test_a_running_restore_is_not_an_interrupted_one(self) -> None:
+        target = self.install("ordinary")
+        said = []
+        activate = _ImportActivationTransaction.activate_history
+
+        def look(*args: Any) -> None:
+            # Another process, as the main UI and History are.
+            code = ("import sys; from pathlib import Path; from history_service import restore_marker as m;"
+                    "print([(Path(p) / m.NAME).exists() and m.notice('ui', Path(p)) for p in sys.argv[1:]])")
+            said.append(subprocess.run([sys.executable, "-c", code, target.config, target.history], cwd=REPOSITORY,
+                                       capture_output=True, text=True, check=True).stdout.strip())
+            activate(*args)
+
+        with patch.object(_ImportActivationTransaction, "activate_history", look):
+            self.restore(target, "ordinary")
+        self.assertEqual(said, ["[None, None]"])
+
+    def test_a_marker_that_cannot_be_read_still_counts(self) -> None:
+        target = self.install("ordinary")
+        for content in (b"", b"{", b'{"attempts": [{"id": "../x"}]}'):
+            with self.subTest(content=content):
+                for folder in (target.config, target.history):
+                    (folder / restore_marker.NAME).write_bytes(content)
+                for notice in self.notices(target).values():
+                    self.assertIn("A restore was interrupted.", notice or "")
+        abandoned = target.temp / "truenas-jbod-ui-import-aaaa.job"
+        abandoned.mkdir()
+        restore_marker.remove_abandoned_work_folders(target.config, target.history)
+        self.assertTrue(abandoned.exists())  # It may be the one the marker named.
+        self.restore(target, "ordinary")
+        self.assertEqual(set(self.notices(target).values()), {None})
+
+    def test_the_main_page_does_not_look_like_a_new_installation(self) -> None:
+        from app import routes
+
+        target = self.install("segmented")
+        self.assertIsNotNone(self.killed(target, "segmented", ".config.yaml.restore-"))
+        self.assertFalse((target.config / "config.yaml").exists())
+        endpoint = next(route.endpoint for route in routes.build_router().routes if route.name == "index")
+        request = SimpleNamespace(state=SimpleNamespace())
+        with patch.object(routes, "get_settings", return_value=Settings(config_file=str(target.config / "config.yaml"))):
+            response = asyncio.run(endpoint(request))
+        self.assertEqual(response.status_code, 503)
+        page = response.body.decode()
+        self.assertIn("A restore was interrupted", page)
+        self.assertRegex(page, r"\.config\.yaml\.previous-[0-9a-f]{32}")
+
+
+class AbandonedWorkFolderTests(unittest.TestCase):
+    def test_only_folders_without_a_job_go(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, patch.object(tempfile, "tempdir", directory):
+            root = Path(directory)
+            held = work_folders.make("truenas-jbod-ui-export-")
+            named = root / "truenas-jbod-ui-import-named.job"
+            stay = [held, named, root / "truenas-jbod-ui-host-prep", root / "someone-elses", root / "tmpabcd"]
+            stay.append(root / "truenas-jbod-ui-export-running_old_release")
+            go = [root / name for name in (
+                "truenas-jbod-ui-import-a.job", "truenas-jbod-ui-export-b.job", "truenas-jbod-ui-file-import-c.job",
+                "truenas-jbod-ui-admitted-import-d.job", "truenas-jbod-ui-json-keys-old_release",
+            )]
+            for folder in {*stay, *go} - {held}:
+                folder.mkdir()
+                (folder / "history.sqlite3").write_text("made up")
+            old = time.time() - work_folders.UNLOCKED_KEEP_SECONDS - 60
+            os.utime(go[-1], (old, old))
+            go[3].chmod(0o500)
+            (root / "truenas-jbod-ui-export-link.job").symlink_to(root / "someone-elses")
+            self.assertEqual(work_folders.remove_abandoned({named}), len(go))
+            self.assertEqual({path for path in go if path.exists()}, set())
+            self.assertEqual([path for path in stay if not path.exists()], [])
+            shutil.rmtree(held)
+
+
+if __name__ == "__main__":
+    unittest.main()

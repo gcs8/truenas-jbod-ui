@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import logging
 import os
+from pathlib import Path
 
 from app.logging_config import configure_service_logging
 from history_service.backup_archive.errors import describe_error
 from history_service.config import get_history_settings
+from history_service.restore_marker import config_folder, remove_abandoned_work_folders
 from history_service.scheduled_backup import (
     ScheduledBackupRunner,
     ScheduledBackupSettings,
@@ -33,6 +35,7 @@ def main() -> int:
         assert settings.passphrase_file is not None
         assert settings.app_gid is not None
         history_settings = get_history_settings()
+        remove_abandoned_work_folders(config_folder(), Path(history_settings.sqlite_path).parent)
         backup_service = SystemBackupService(
             history_settings,
             HistoryStore(

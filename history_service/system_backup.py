@@ -37,7 +37,7 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
-from history_service import backup_7z, backup_capacity, backup_known_hosts, backup_tar, store_backup
+from history_service import backup_7z, backup_capacity, backup_known_hosts, backup_tar, store_backup, work_folders
 from history_service.backup_archive import contents as backup_contents, stream_envelope
 from history_service.backup_archive.documents import MAX_STRUCTURED_YAML_MEMBER_BYTES
 # The six JSON limits are re-exported so existing imports keep working. The
@@ -120,6 +120,7 @@ from history_service.segmented_restore import (
     write_restore_journal,
 )
 from history_service.restore_damaged_history import DamagedHistory, rollback_copy
+from history_service.restore_marker import RestoreMarker, sibling as restore_sibling
 from history_service.startup import HistorySchemaVersionError
 from history_service.store import (
     SQLITE_CONNECT_TIMEOUT_SECONDS,
@@ -733,8 +734,12 @@ class _ImportActivationTransaction:
         *,
         history_store: HistoryStore | None = None,
         validated_members: Mapping[str, _MemberContent] | None = None,
+        restore_id: str | None = None,
     ) -> None:
-        self.root = Path(tempfile.mkdtemp(prefix="truenas-jbod-ui-import-"))
+        # Part of every name this restore makes next to a target, so that the
+        # marker of an interrupted restore names them exactly (#1967).
+        self.restore_id = restore_id or uuid.uuid4().hex
+        self.root = work_folders.make(work_folders.RESTORE_PREFIX)
         self.staging_root = self.root / "staged"
         self.rollback_root = self.root / "rollback"
         self._staged_members: dict[str, Path] = {}
@@ -881,8 +886,8 @@ class _ImportActivationTransaction:
     def _journaled_sibling_paths(self, target_path: Path) -> tuple[Path, Path]:
         assert self._activation_journal_payload is not None
         transaction_id = self._activation_journal_payload["transaction_id"]
-        staged_path = target_path.parent / f".{target_path.name}.restore-{transaction_id}"
-        previous_path = target_path.parent / f".{target_path.name}.previous-{transaction_id}"
+        staged_path = restore_sibling(target_path, "restore", transaction_id)
+        previous_path = restore_sibling(target_path, "previous", transaction_id)
         if self._path_exists(staged_path) or self._path_exists(previous_path):
             raise ValueError("Restore artifact already exists.")
         return staged_path, previous_path
@@ -1021,6 +1026,10 @@ class _ImportActivationTransaction:
     @property
     def rollback_completed(self) -> bool:
         return self._rollback_completed
+
+    @property
+    def committed(self) -> bool:
+        return self._committed
 
     @staticmethod
     def _copy_file_to_descriptor(
@@ -1166,7 +1175,7 @@ class _ImportActivationTransaction:
         staged_path = self._staged_member(member_key)
         self._ensure_parent_hierarchy(target_path.parent)
         file_descriptor, temp_name = tempfile.mkstemp(
-            prefix=f".{target_path.name}.restore-",
+            prefix=f".{target_path.name}.restore-{self.restore_id}-",
             dir=target_path.parent,
         )
         temp_path = Path(temp_name)
@@ -1235,19 +1244,11 @@ class _ImportActivationTransaction:
         self._ensure_parent_hierarchy(store.file_path.parent)
         self._ensure_parent_hierarchy(catalog_path.parent.parent)
 
-        transaction_id = uuid.uuid4().hex
-        staged_hot_path = store.file_path.with_name(
-            f".{store.file_path.name}.restore-{transaction_id}"
-        )
-        previous_hot_path = store.file_path.with_name(
-            f".{store.file_path.name}.previous-{transaction_id}"
-        )
-        staged_segments_path = catalog_path.parent.with_name(
-            f".{catalog_path.parent.name}.restore-{transaction_id}"
-        )
-        previous_segments_path = catalog_path.parent.with_name(
-            f".{catalog_path.parent.name}.previous-{transaction_id}"
-        )
+        transaction_id = self.restore_id
+        staged_hot_path = restore_sibling(store.file_path, "restore", transaction_id)
+        previous_hot_path = restore_sibling(store.file_path, "previous", transaction_id)
+        staged_segments_path = restore_sibling(catalog_path.parent, "restore", transaction_id)
+        previous_segments_path = restore_sibling(catalog_path.parent, "previous", transaction_id)
         for path in (
             staged_hot_path,
             previous_hot_path,
@@ -1593,7 +1594,7 @@ class _ImportActivationTransaction:
             previous_dir = None
             staged_dir = Path(
                 tempfile.mkdtemp(
-                    prefix=f".{target_dir.name}.restore-",
+                    prefix=f".{target_dir.name}.restore-{self.restore_id}-",
                     dir=target_dir.parent,
                 )
             )
@@ -1834,7 +1835,11 @@ class _ImportActivationTransaction:
         if not entry.mutated:
             return
         displaced_path: Path | None = None
-        if self._path_exists(entry.target_path):
+        # An ordinary file is replaced in one step below, so it is never missing.
+        in_one_step = entry.kind == "file" and self._activation_journal is None
+        if in_one_step:
+            self._validate_target_path(entry.target_path, expected_kind="file")
+        elif self._path_exists(entry.target_path):
             self._validate_target_path(
                 entry.target_path,
                 expected_kind=entry.expected_kind,
@@ -1866,6 +1871,9 @@ class _ImportActivationTransaction:
                     expected_kind=entry.expected_kind,
                 )
                 os.replace(entry.backup_path, entry.target_path)
+                if in_one_step:
+                    # Two names of one file: then replacing one by the other does nothing.
+                    entry.backup_path.unlink(missing_ok=True)
                 self._sibling_artifacts.pop(entry.backup_path, None)
                 entry.backup_path = None
                 self._fsync_directory(entry.target_path.parent)
@@ -1929,11 +1937,31 @@ class _ImportActivationTransaction:
         if current_kind == "missing":
             raise ValueError("Live restore target changed after validation.")
         previous_path = self._new_sibling_path(entry.target_path, "previous")
-        os.replace(entry.target_path, previous_path)
+        if entry.expected_kind == "file":
+            # The file itself stays until the new one takes its name. Without
+            # config.yaml the app would start as a new installation (#1967).
+            self._keep_file(entry.target_path, previous_path)
+        else:
+            os.replace(entry.target_path, previous_path)
         entry.backup_path = previous_path
         entry.mutated = True
         self._sibling_artifacts[previous_path] = entry.expected_kind
         self._fsync_directory(entry.target_path.parent)
+
+    def _keep_file(self, target_path: Path, previous_path: Path) -> None:
+        try:
+            os.link(target_path, previous_path, follow_symlinks=False)
+        except OSError:  # No hard links here: copy it, and name it only when complete.
+            copy_path = self._new_sibling_path(target_path, "restore")
+            self._sibling_artifacts[copy_path] = "file"
+            self._copy_file_exclusive(
+                target_path,
+                copy_path,
+                owner=self._existing_owner(target_path, directory=False),
+                mode=self._existing_mode(target_path, directory=False) or self._MISSING_FILE_MODE,
+            )
+            os.replace(copy_path, previous_path)
+            self._sibling_artifacts.pop(copy_path)
 
     def _ensure_parent_hierarchy(self, parent_path: Path) -> None:
         self._reject_symlinked_hierarchy(parent_path)
@@ -2124,14 +2152,11 @@ class _ImportActivationTransaction:
             return False
         return common_path == first_path or common_path == second_path
 
-    @staticmethod
-    def _new_sibling_path(target_path: Path, artifact_kind: str) -> Path:
-        while True:
-            candidate = target_path.parent / (
-                f".{target_path.name}.{artifact_kind}-{uuid.uuid4().hex}"
-            )
-            if not candidate.exists() and not candidate.is_symlink():
-                return candidate
+    def _new_sibling_path(self, target_path: Path, artifact_kind: Literal["previous", "restore"]) -> Path:
+        candidate = restore_sibling(target_path, artifact_kind, self.restore_id)
+        if self._path_exists(candidate):
+            raise ValueError("Restore artifact already exists.")
+        return candidate
 
     @staticmethod
     def _failure_summary(failures: list[tuple[str, Exception]]) -> str:
@@ -2578,7 +2603,7 @@ class SystemBackupService:
             app_settings=app_settings,
             packaging=normalized_packaging,
         )
-        workspace = Path(tempfile.mkdtemp(prefix="truenas-jbod-ui-export-"))
+        workspace = work_folders.make("truenas-jbod-ui-export-")
         try:
             segmented_snapshot: _SegmentedExportSnapshot | None = None
             history_snapshot_path: Path | None = None
@@ -2802,20 +2827,10 @@ class SystemBackupService:
         *,
         include_tracked_slots: bool,
     ) -> dict[str, int]:
-        temporary_path: Path | None = None
-        try:
+        with work_folders.work_folder(work_folders.CHECK_PREFIX) as folder:
             if isinstance(content, bytes):
-                descriptor, raw_path = tempfile.mkstemp(
-                    prefix="truenas-jbod-ui-inspect-history-",
-                    suffix=".sqlite3",
-                )
-                temporary_path = Path(raw_path)
-                with os.fdopen(descriptor, "wb") as output:
-                    output.write(content)
-                    output.flush()
-                    os.fsync(output.fileno())
-                os.chmod(temporary_path, 0o600)
-                resolved_path = temporary_path
+                resolved_path = folder / "history.sqlite3"
+                resolved_path.write_bytes(content)
             else:
                 resolved_path = content.resolve(strict=True)
             connection = sqlite3.connect(
@@ -2843,9 +2858,6 @@ class SystemBackupService:
                         connection.execute("SELECT COUNT(*) FROM metric_rollups").fetchone()[0]
                     ),
                 }
-        finally:
-            if temporary_path is not None:
-                temporary_path.unlink(missing_ok=True)
 
     def _inspection_aggregate_counts(
         self,
@@ -3318,7 +3330,7 @@ class SystemBackupService:
             if scrub_secrets or scrub_disk_identifiers
             else None
         )
-        workspace = Path(tempfile.mkdtemp(prefix="truenas-jbod-ui-debug-export-"))
+        workspace = work_folders.make("truenas-jbod-ui-debug-export-")
         try:
             segmented_snapshot: _SegmentedExportSnapshot | None = None
             history_snapshot_path: Path | None = None
@@ -3560,14 +3572,16 @@ class SystemBackupService:
             )
             marker: tuple[Path, dict[str, Any]] | None = None
             try:
-                with lock_context:
+                with lock_context, self._restore_marker(manifest, group_entries, restore_destinations) as notice:
                     transaction = _ImportActivationTransaction(
                         extracted,
                         history_store=self.store,
                         validated_members=validated_members,
+                        restore_id=notice.id,
                     )
                     try:
                         with transaction:
+                            notice.write(transaction.root)
                             if segmented_activation is not None:
                                 generation = manifest.get("generation")
                                 generation_id = (
@@ -3611,6 +3625,10 @@ class SystemBackupService:
                                 )
                                 transaction.remove_import_seals()
                             marker = None
+                        elif transaction.committed:
+                            notice.finished()  # Only the clean-up failed.
+                        if transaction.rollback_completed:
+                            notice.undone()
                         raise
                     if marker is not None:
                         # The journal may have been rewritten with each target
@@ -3620,6 +3638,7 @@ class SystemBackupService:
                         )
                         transaction.remove_import_seals()
                         marker = None
+                    notice.finished()
                     return result
             except Exception:
                 get_settings.cache_clear()
@@ -3636,6 +3655,31 @@ class SystemBackupService:
                         f"{primary_error} Backup bundle extraction workspace cleanup failed too."
                     ) from primary_error
                 raise cleanup_error
+
+    def _restore_marker(
+        self,
+        manifest: dict[str, Any],
+        group_entries: dict[str, dict[str, Any]],
+        destinations: dict[str, _ImportRestoreDestination],
+    ) -> RestoreMarker:
+        """The note that says a restore was interrupted, until this one is decided (#1967)."""
+        groups = [
+            key for key, entry in group_entries.items()
+            if self._manifest_group_selected(entry) and self._group_members(manifest, key)
+        ]
+        known_hosts = {entry["archive_path"] for entry in self._group_members(manifest, KNOWN_HOSTS_KEY)}
+        return RestoreMarker(
+            config_folder=Path(self._load_app_settings().config_file).parent,
+            history=self.store.file_path,
+            segments=self.store.segment_catalog_path.parent if self.store.segment_catalog_path else None,
+            groups=groups,
+            targets=[
+                destination.target_path for key, destination in destinations.items()
+                if (key in groups and key != KNOWN_HOSTS_KEY) or (KNOWN_HOSTS_KEY in groups and key in known_hosts)
+                or (HISTORY_DB_KEY in groups and key == SEGMENTED_CATALOG_STAGING_KEY)
+            ],
+            labels={key: str(item["label"]) for key, item in BACKUP_GROUP_METADATA.items()},
+        )
 
     def _build_restore_destination_graph(
         self,
@@ -3930,78 +3974,18 @@ class SystemBackupService:
             if self._manifest_group_selected(group_entries.get(key))
             and not self._manifest_group_present(group_entries.get(key))
         ]
-        self._restore_file_group(
-            CONFIG_FILE_KEY,
-            manifest,
-            group_entries,
-            extracted,
-            restore_destinations[CONFIG_FILE_KEY].target_path,
-            restored_paths,
-            transaction,
-        )
-        self._restore_file_group(
-            RUNTIME_OVERRIDES_FILE_KEY,
-            manifest,
-            group_entries,
-            extracted,
-            restore_destinations[RUNTIME_OVERRIDES_FILE_KEY].target_path,
-            restored_paths,
-            transaction,
-        )
-        self._restore_file_group(
-            PROFILE_FILE_KEY,
-            manifest,
-            group_entries,
-            extracted,
-            restore_destinations[PROFILE_FILE_KEY].target_path,
-            restored_paths,
-            transaction,
-        )
-        self._restore_file_group(
-            MAPPING_FILE_KEY,
-            manifest,
-            group_entries,
-            extracted,
-            restore_destinations[MAPPING_FILE_KEY].target_path,
-            restored_paths,
-            transaction,
-        )
-        self._restore_file_group(
-            SAS_FABRIC_ALIAS_FILE_KEY,
-            manifest,
-            group_entries,
-            extracted,
-            restore_destinations[SAS_FABRIC_ALIAS_FILE_KEY].target_path,
-            restored_paths,
-            transaction,
-        )
-        self._restore_file_group(
-            SLOT_DETAIL_FILE_KEY,
-            manifest,
-            group_entries,
-            extracted,
-            restore_destinations[SLOT_DETAIL_FILE_KEY].target_path,
-            restored_paths,
-            transaction,
-        )
-        self._restore_directory_group(
-            SSH_KEYS_KEY,
-            manifest,
-            group_entries,
-            extracted,
-            restore_destinations[SSH_KEYS_KEY].target_path,
-            restored_paths,
-            transaction,
-        )
-        self._restore_directory_group(
-            TLS_TRUST_KEY,
-            manifest,
-            group_entries,
-            extracted,
-            restore_destinations[TLS_TRUST_KEY].target_path,
-            restored_paths,
-            transaction,
-        )
+        for restore_group, group_keys in (
+            (self._restore_file_group, (
+                CONFIG_FILE_KEY, RUNTIME_OVERRIDES_FILE_KEY, PROFILE_FILE_KEY,
+                MAPPING_FILE_KEY, SAS_FABRIC_ALIAS_FILE_KEY, SLOT_DETAIL_FILE_KEY,
+            )),
+            (self._restore_directory_group, (SSH_KEYS_KEY, TLS_TRUST_KEY)),
+        ):
+            for group_key in group_keys:
+                restore_group(
+                    group_key, manifest, group_entries, extracted,
+                    restore_destinations[group_key].target_path, restored_paths, transaction,
+                )
         if self._manifest_group_selected(group_entries.get(KNOWN_HOSTS_KEY)):
             for entry in self._group_members(manifest, KNOWN_HOSTS_KEY):
                 target = restore_destinations[entry["archive_path"]].target_path
@@ -4620,11 +4604,11 @@ class SystemBackupService:
         it. Activation installs it only with this size and digest (#1422).
         """
         changed = "History database member changed while it was validated."
-        with tempfile.TemporaryDirectory() as temp_dir:
+        with work_folders.work_folder(work_folders.CHECK_PREFIX) as temp_dir:
             if isinstance(content, Path):
                 candidate_path = content
             else:
-                candidate_path = Path(temp_dir) / "history.sqlite3"
+                candidate_path = temp_dir / "history.sqlite3"
                 candidate_path.write_bytes(content)
             with open_regular_file(
                 candidate_path,
@@ -5870,7 +5854,7 @@ class SystemBackupService:
             elif metadata.st_size > legacy_limit:
                 raise ValueError(f"Backup bundle archive exceeds the {legacy_limit}-byte input limit.")
             backup_capacity.require_space(Path(tempfile.gettempdir()), metadata.st_size * (2 if encrypted_outer else 1), "Restore")
-            workspace = Path(tempfile.mkdtemp(prefix="truenas-jbod-ui-file-import-"))
+            workspace = work_folders.make("truenas-jbod-ui-file-import-")
             workspace.mkdir(mode=0o700, exist_ok=True)
             private_archive = workspace / "bundle.archive"
             try:

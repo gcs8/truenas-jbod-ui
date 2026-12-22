@@ -562,7 +562,7 @@ class AdminLifecycleOwnershipTests(unittest.TestCase):
                 with self._patches(runtime, backup, service, receipts), patch(
                     "admin_service.routes.get_backup_scheduler_client",
                     return_value=SimpleNamespace(download_to=download),
-                ), patch("admin_service.routes.tempfile.mkdtemp", side_effect=make_workspace):
+                ), patch("history_service.work_folders.tempfile.mkdtemp", side_effect=make_workspace):
                     inspect_route = self._endpoint("/api/admin/backups/{artifact_id}/restore/inspect")
                     import_route = self._endpoint("/api/admin/backups/{artifact_id}/restore/import")
                     response = await inspect_route("a" * 32, make_request())
@@ -662,7 +662,7 @@ class AdminLifecycleOwnershipTests(unittest.TestCase):
 
                 with self._patches(runtime, backup, service, receipts), patch(
                     "admin_service.routes.get_backup_scheduler_client", return_value=client,
-                ), patch("admin_service.routes.tempfile.mkdtemp", side_effect=make_workspace):
+                ), patch("history_service.work_folders.tempfile.mkdtemp", side_effect=make_workspace):
                     # 1. Content-Length > BACKUP_MAX_BYTES -> 413
                     with patch.dict(os.environ, {"BACKUP_MAX_BYTES": str(len(archive) - 1)}), patch.object(
                         client, "_connection", return_value=FakeConnection(build_http(archive, length=len(archive)))
@@ -850,7 +850,7 @@ class AdminLifecycleOwnershipTests(unittest.TestCase):
                 tasks_before = asyncio.all_tasks()
                 with self._patches(runtime, backup, service, receipts), patch(
                     "admin_service.routes.get_backup_scheduler_client", return_value=scheduler,
-                ), patch("admin_service.routes.tempfile.mkdtemp", side_effect=make_workspace), patch(
+                ), patch("history_service.work_folders.tempfile.mkdtemp", side_effect=make_workspace), patch(
                     "admin_service.routes.os.open", side_effect=open_archive,
                 ):
                     endpoint = self._endpoint(f"/api/admin/backups/{{artifact_id}}/restore/{kind}")

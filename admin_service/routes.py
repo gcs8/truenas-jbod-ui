@@ -8,7 +8,6 @@ import os
 import secrets
 import sqlite3
 import sys
-import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -130,7 +129,7 @@ from app.services.system_setup import _CONFIG_WRITE_LOCK, SystemSetupService
 from app.services.tls_context import host_uses_tls  # noqa: F401  (kept importable here)
 from history_service.migration_lock import HistoryWriteLockBusy
 from history_service.segmented_restore import ImportRollbackIncompleteError
-from history_service import backup_capacity
+from history_service import backup_capacity, work_folders
 from history_service.startup import HistoryStartupError
 
 
@@ -1717,7 +1716,7 @@ def build_router(admin_settings: Any) -> APIRouter:
             )
             client = get_backup_scheduler_client()
             try:
-                workspace = Path(tempfile.mkdtemp(prefix="truenas-jbod-ui-admin-catalog-"))
+                workspace = work_folders.make("truenas-jbod-ui-admin-catalog-")
             except OSError as exc:
                 if _is_storage_capacity_error(exc):
                     raise HTTPException(

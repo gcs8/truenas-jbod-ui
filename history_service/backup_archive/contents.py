@@ -7,11 +7,12 @@ unknown contents cannot replace another one.
 from __future__ import annotations
 
 import sqlite3
-import tempfile
 from collections.abc import Collection, Iterator, Mapping
 from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+from history_service.work_folders import CHECK_PREFIX, work_folder
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -74,10 +75,10 @@ def history_is_empty(history: Path | bytes) -> bool:
 
 @contextmanager
 def _open_history(history: Path | bytes) -> Iterator[sqlite3.Connection]:
-    with tempfile.TemporaryDirectory() as folder:
+    with work_folder(CHECK_PREFIX) as folder:
         path = history
         if not isinstance(path, Path):
-            path = Path(folder) / "history.sqlite3"
+            path = folder / "history.sqlite3"
             path.write_bytes(history)
         with closing(sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro&immutable=1", uri=True)) as connection:
             yield connection

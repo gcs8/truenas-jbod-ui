@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import logging
@@ -12,6 +13,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 
 from history_service import restore_remainders
+from history_service.rename_noreplace import rename_noreplace_in
 from history_service.segment_catalog import (
     PublicationLink,
     hash_descriptor,
@@ -385,6 +387,33 @@ def read_activation_journal(
 
 
 def write_restore_journal(path: Path, payload: dict[str, Any]) -> dict[str, Any]:
+    """Create ``path`` complete or not at all: recovery can do nothing with half a record (#1967)."""
+    if path_entry_exists(path):
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(path))
+    temporary = _journal_update_path(path, str(payload.get("transaction_id")))
+    _write_private_json(temporary, payload)
+    try:
+        _rename_new(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+    _fsync_directory(path.parent)
+    return record_file(path)
+
+
+def _rename_new(source: Path, target: Path) -> None:
+    parent = os.open(target.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
+    try:
+        rename_noreplace_in(parent, source.name, target.name)
+    except OSError as error:
+        if error.errno not in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
+            raise
+        os.replace(source, target)  # No such rename here. The caller holds the history lock.
+    finally:
+        os.close(parent)
+
+
+def _write_private_json(path: Path, payload: dict[str, Any]) -> None:
     content = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     descriptor = os.open(
         path,
@@ -421,7 +450,6 @@ def write_restore_journal(path: Path, payload: dict[str, Any]) -> dict[str, Any]
         if descriptor >= 0:
             os.close(descriptor)
     _fsync_directory(path.parent)
-    return record_file(path)
 
 
 def _journal_update_path(path: Path, transaction_id: str) -> Path:
@@ -543,7 +571,7 @@ def replace_restore_journal(
         # Recovery cannot read a larger journal, so refuse before activation.
         raise ValueError("The restore touches too many files to record for crash recovery.")
     update_path = _journal_update_path(path, transaction_id)
-    write_restore_journal(update_path, payload)
+    _write_private_json(update_path, payload)
     os.replace(update_path, path)
     _fsync_directory(path.parent)
     return record_file(path)
@@ -987,6 +1015,31 @@ def _require_configuration_folder(folder: Path, identity: dict[str, Any] | None)
         )
 
 
+def _unnamed_first_record(
+    journal: dict[str, Any], configuration_records: Sequence[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """The first folder's record of a restore that stopped before its journal named it.
+
+    The record is written first. While it lists no target and no other folder,
+    the restore had not changed anything, so there is nothing to choose (#1967).
+    """
+    if journal.get("journal_version") != ACTIVATION_JOURNAL_VERSION:
+        return []
+    for item in configuration_records:
+        if item["unreadable"]:
+            continue
+        try:
+            found = _load_folder_record(Path(item["folder"]), journal["transaction_id"])
+        except SegmentedRestoreRecoveryRefused:
+            continue
+        payload = found["payload"]
+        if payload["anchor"] != item["folder"] or payload["targets"] or payload["decision"] != "pending":
+            continue
+        if [entry["path"] for entry in payload["folders"]] == [item["folder"]]:
+            return [found]
+    return []
+
+
 def _configuration_targets(
     *,
     journal: dict[str, Any],
@@ -1256,6 +1309,8 @@ def recover_segmented_restore(
         source=source,
         segments_directory=segments_directory,
     )
+    if decision is None and (folder_records := _unnamed_first_record(journal, configuration_records)):
+        decision = "pending"
     settled = {
         (folder_record["record"]["device"], folder_record["record"]["inode"])
         for folder_record in folder_records
