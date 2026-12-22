@@ -445,7 +445,7 @@ test("a profile builder render after admin stopped leaves Delete disabled", () =
   const state = stoppedSessionState({ loadedBuilderProfileId: profile.id });
   const draft = { rows: 1, columns: 1, slot_count: 1, ordering_preset: "source-layout", row_groups: [] };
   const functions = loadFunctions(
-    [...SESSION_FUNCTIONS, "lockActionsIfStopped", "renderProfileBuilder", "profileReferenceCount", "describeProfileReferences"],
+    [...SESSION_FUNCTIONS, "lockActionsIfStopped", "setProfileBuilderSlotNumberBase", "renderProfileBuilder", "profileReferenceCount", "describeProfileReferences"],
     {
       state,
       elements: sparseElements({
@@ -461,6 +461,7 @@ test("a profile builder render after admin stopped leaves Delete disabled", () =
       }),
       document: fakeDocument([deleteButton]),
       window: { clearInterval() {} },
+      profileSlotNumberBase: require(path.join(REPO_ROOT, "admin_service/static/admin_profile_model.js")).profileSlotNumberBase,
       currentBuilderSourceProfile: () => profile,
       readProfileBuilderDraft: () => draft,
       resolveBuilderDraftLayout: () => ({ previewRows: [[1]], badge: "Draft", summary: "" }),

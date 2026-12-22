@@ -1126,7 +1126,7 @@ test("layout editor and storage-view previews use printed bay numbers without sh
     return el;
   };
   const baseSelect = makeEl("0", "select", ["0", "1"]);
-  const orderingSelect = makeEl("source-layout", "select", ["source-layout", "custom-layout"]);
+  const orderingSelect = makeEl("source-layout", "select", ["source-layout", "row-major-bottom", "custom-layout"]);
   const storageView = {
     id: "sv-unvr",
     label: "UNVR View",
@@ -1276,7 +1276,7 @@ test("layout editor and storage-view previews use printed bay numbers without sh
   elements.profileBuilderSummary.value = "Edited summary";
   await api.saveCustomProfile();
   assert.equal("slot_number_base" in requests.at(-1), false);
-  assert.equal(requests.at(-1).slot_layout, null);
+  assert.deepEqual(requests.at(-1).slot_layout, [[2, 3], [0, 1]]);
 
   // Explicitly choosing 0 on an inheriting layout sends 0.
   baseSelect.value = "0";
