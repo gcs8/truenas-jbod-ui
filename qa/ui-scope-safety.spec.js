@@ -478,7 +478,10 @@ test("a light notice stands out, survives a failed automatic refresh and leaves 
   await page.locator('[data-led-action="IDENTIFY"]').click();
   await expect(status).toContainText(notice);
   await page.locator("#enclosure-select").selectOption("enclosure:enc-b");
-  await expect(status).toHaveText("Up to date.");
+  await expect(page.locator("#enclosure-select")).toHaveValue("enclosure:enc-b");
+  // The clock moved, so the page may call this inventory old instead of up to date.
+  await expect(status).not.toContainText(notice);
+  await expect(status).not.toHaveAttribute("data-tone", "warning");
 });
 
 for (const underlying of ["healthy", "fault", "empty", "unknown", "unmapped"]) {
