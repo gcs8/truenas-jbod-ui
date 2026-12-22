@@ -582,8 +582,7 @@ class BackupScheduler:
             verified_full = self._validated_verified_full_receipt(persisted_receipt)
             if verified_full is not None:
                 self._status["verified_full"] = verified_full
-            stale_receipt = "verified_full" in payload and verified_full is None
-            if stale_receipt or payload.get("full_warnings", []) != self._full_warnings():
+            if "verified_full" in payload and verified_full is None:
                 # The shared receipt is consumed independently by history. Keep
                 # its on-disk view synchronized with the catalog during startup
                 # instead of merely rejecting stale evidence in memory.
@@ -630,7 +629,6 @@ class BackupScheduler:
         with self._state_lock:
             payload = {
                 "schema_version": STATUS_SCHEMA_VERSION,
-                "full_warnings": self._full_warnings(),
                 "updated_at": _iso(self._clock()),
                 "classes": self._status["classes"],
                 "targets": {
@@ -928,7 +926,7 @@ class BackupScheduler:
         # reuses them and counts them against its own 14-read allowance.
         local_digests: _LocalReads = {}
         try:
-            grooming = self._groom_locked(local_digests)
+            grooming = self._groom_locked(local_digests, retry_fulls=record.backup_class == "full")
             grooming_succeeded = grooming is None or grooming.location_complete(LOCAL_LOCATION)
         except Exception as exc:  # noqa: BLE001 - grooming failure never fails the backup
             logger.warning("Backup grooming failed after %s backup (%s).", record.backup_class, type(exc).__name__)
@@ -1346,29 +1344,42 @@ class BackupScheduler:
             }
         return {artifact_id: groups for artifact_id, groups in proven.items() if groups is not None}
 
-    def _full_warnings(self) -> list[str]:
-        """Name each configured location whose newest FULL lacks something an older one there has."""
+    def _notices(self) -> list[str]:
+        """Why older copies stay: for the Backups page only, never a health problem (#1965)."""
         labels = {LOCAL_LOCATION: "Local", **{t.target_id: t.label for t in self.policy.enabled_targets()}}
-        warnings: list[str] = []
+        notices: list[str] = []
         with self._state_lock:
+            manager = self._manager()
             claimed = {record.artifact_id for record, _, _ in self.catalog.claimed_deletions()}
             for location, label in labels.items():
-                *older, newest = [
-                    known_contents(record, self._meta.get(record.artifact_id, {}))
-                    for record in self.catalog.list(backup_class="full", location=location)
-                    if record.artifact_id not in claimed
-                ] or [frozenset()]
-                if newest is None:
-                    warnings.append(f"{label}: newest FULL contents unknown.")
-                elif missing := frozenset().union(*(groups for groups in older if groups)) - newest:
-                    names = ", ".join(GROUP_LABELS.get(group, group) for group in sorted(missing))
-                    warnings.append(f"{label}: newest FULL lacks {names}.")
-        return warnings
+                for backup_class, name in (("full", "full backup"), ("config", "settings backup")):
+                    records = [
+                        record
+                        for record in self.catalog.list(backup_class=backup_class, location=location)
+                        if record.artifact_id not in claimed
+                    ]
+                    contents = [known_contents(r, self._meta.get(r.artifact_id, {})) for r in records]
+                    if not records or contents[-1] is None:
+                        continue
+                    missing = frozenset().union(*(groups for groups in contents if groups)) - contents[-1]
+                    if missing:
+                        names = ", ".join(GROUP_LABELS.get(group, group) for group in sorted(missing))
+                        notice = f"{label}: the newest {name} does not contain {names}."
+                        if any(groups and missing & groups and not r.preserved for r, groups in zip(records, contents)):
+                            notice += " Older copies that do are kept for that reason."
+                        notices.append(notice)
+            stay = manager.plan(self._clock()).irreplaceable
+        if stay:
+            notices.append(
+                f"{stay} older {'copy stays' if stay == 1 else 'copies stay'} because newer ones "
+                f"are not known to contain everything in {'it' if stay == 1 else 'them'}."
+            )
+        return notices
 
-    def _manager(self, local_digests: _LocalReads | None = None) -> LifecycleManager:
+    def _manager(self, local_digests: _LocalReads | None = None, *, retry_fulls: bool = True) -> LifecycleManager:
         return LifecycleManager(
             self.catalog, self.retention_rules(), payload_digest=self._keeper_digest(local_digests),
-            legacy_contents=self._legacy_contents(),
+            legacy_contents=self._legacy_contents(), retry_fulls=retry_fulls,
         )
 
     def _keeper_digest(self, local_digests: _LocalReads | None = None) -> PayloadDigest:
@@ -1449,8 +1460,8 @@ class BackupScheduler:
 
             yield local_target_resolver(self.paths.local_dir, remote)
 
-    def _groom_locked(self, local_digests: _LocalReads | None = None) -> Any:
-        manager = self._manager(local_digests)
+    def _groom_locked(self, local_digests: _LocalReads | None = None, *, retry_fulls: bool = True) -> Any:
+        manager = self._manager(local_digests, retry_fulls=retry_fulls)
         plan = manager.plan(self._clock())
         if not plan.items:
             self._record_grooming(ok=True, deleted=0, detail=None, failed_locations={})
@@ -1728,7 +1739,7 @@ class BackupScheduler:
                 for record in reversed(records)
             ],
             "storage": storage,
-            "full_warnings": self._full_warnings(),
+            "notices": self._notices(),
             "grooming": grooming,
         }
 

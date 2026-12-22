@@ -122,6 +122,8 @@ class PlanItem:
     # The newer copies that make this deletion safe, newest first.
     witnesses: tuple[ArtifactRecord, ...] = field(default=(), compare=False, repr=False)
     by_age: bool = False
+    # Enough newer copies stay here, but they are not known to contain everything in it.
+    irreplaceable: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,6 +133,11 @@ class GroomingPlan:
     generated_at: datetime
     items: tuple[PlanItem, ...]
     guarded: tuple[PlanItem, ...] = ()
+
+    @property
+    def irreplaceable(self) -> int:
+        """How many old copies stay only because of what they contain."""
+        return sum(item.irreplaceable for item in (*self.items, *self.guarded))
 
     @property
     def retention_items(self) -> tuple[PlanItem, ...]:
@@ -244,11 +251,14 @@ def deletion_plan(
             continue
         age = now - record.created_at
         held = contents.get(record.artifact_id, everything)
-        covers = tuple(newer for newer in staying if held <= contents[newer.artifact_id])
+        covers = tuple(
+            newer for newer in staying if newer.artifact_id in contents and held <= contents[newer.artifact_id]
+        )
         if not record.verified:
             if age > grace:
                 reason = f"unverified for longer than grace {_describe(grace)} (age {_describe(age)})"
-                items.append(PlanItem(record, reason, "unverified", covers))
+                lone = bool(staying) and not covers
+                items.append(PlanItem(record, reason, "unverified", covers, irreplaceable=lone))
             continue
         if record.artifact_id in unreadable:
             continue
@@ -262,9 +272,11 @@ def deletion_plan(
             items.append(PlanItem(record, "; ".join(reasons), "retention", covers[:needed], by_age=not by_count))
             continue
         if aged or (rule.keep_count is not None and len(staying) >= rule.keep_count):
-            guarded.append(PlanItem(record, "too few newer copies contain everything in it", "retention"))
-        if record.artifact_id in contents:
-            staying.append(record)
+            enough = [max(rule.keep_count, 1)] if rule.keep_count is not None else []
+            enough += [AGE_KEEP_COUNT] if aged else []
+            reason = "too few newer copies contain everything in it"
+            guarded.append(PlanItem(record, reason, "retention", irreplaceable=len(staying) >= min(enough)))
+        staying.append(record)
     return GroomingPlan(now, tuple(items), tuple(guarded))
 
 
@@ -278,9 +290,10 @@ class _Run:
     # Artifact id -> _MATCH, _MISMATCH, _MISSING or why it could not be read.
     reads: dict[str, str] = field(default_factory=dict)
     allowed: dict[str, PlanItem] = field(default_factory=dict)
-    failures: dict[str, str] = field(default_factory=dict)
-    # Locations to leave alone for the rest of the run.
-    blocked: set[str] = field(default_factory=set)
+    # (class, location) -> the first check there that did not finish.
+    failures: dict[tuple[str, str], str] = field(default_factory=dict)
+    # Location -> why it is left alone for the rest of the run.
+    blocked: dict[str, str] = field(default_factory=dict)
     deleted: list[PlanItem] = field(default_factory=list)
     missing: list[PlanItem] = field(default_factory=list)
     refused: list[tuple[PlanItem, str]] = field(default_factory=list)
@@ -289,18 +302,21 @@ class _Run:
     restored: list[ArtifactRecord] = field(default_factory=list)
 
     def refuse(self, item: PlanItem, message: str) -> None:
-        self.failures.setdefault(item.record.location, message)
+        self.failures.setdefault((item.record.backup_class, item.record.location), message)
         self.refused.append((item, message))
 
     def result(self) -> ApplyResult:
         failed, error = self.refused[0] if self.refused else (None, None)
+        by_location: dict[str, str] = {}
+        for (_, location), message in self.failures.items():
+            by_location.setdefault(location, message)
         return ApplyResult(
             deleted=tuple(self.deleted),
             already_missing=tuple(self.missing),
             failed=failed,
             error=error,
             not_attempted=tuple(item for item, _ in self.refused[1:]),
-            failed_locations=self.failures,
+            failed_locations=by_location | self.blocked,
             downgraded=tuple(self.downgraded),
             restored=tuple(self.restored),
             kept_after_replan=tuple(self.kept),
@@ -317,6 +333,8 @@ class LifecycleManager:
     payload_digest: PayloadDigest | None = None
     # Contents of copies catalogued before the catalogue recorded them.
     legacy_contents: Mapping[str, frozenset[str]] = field(default_factory=dict)
+    # False after a settings backup: a FULL that already failed is not downloaded again for it.
+    retry_fulls: bool = True
     _rules: dict[tuple[str, str], RetentionRule] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -382,8 +400,7 @@ class LifecycleManager:
                     if rule.location == location:
                         self._confirm(rule, run)
             except Exception as exc:  # noqa: BLE001 - reported per location, nothing there is deleted
-                run.blocked.add(location)
-                run.failures[location] = describe_error(exc)
+                run.blocked[location] = describe_error(exc)
         for index, item in enumerate(plan.items):
             if not self._finish(item, run, actor, clock):
                 run.refused.extend((rest, "not attempted") for rest in plan.items[index + 1 :])
@@ -393,21 +410,22 @@ class LifecycleManager:
     def _finish(self, item: PlanItem, run: _Run, actor: str, clock: Callable[[], datetime]) -> bool:
         """Delete or keep one planned copy. False when an unexpected error must end the run."""
         artifact_id, location = item.record.artifact_id, item.record.location
+        group = (item.record.backup_class, location)
         read = run.reads.get(artifact_id, _MATCH)
         if location in run.blocked:
-            run.refuse(item, run.failures[location])
+            run.refuse(item, run.blocked[location])
         elif artifact_id in run.allowed:
             try:
                 self._delete(run.allowed[artifact_id], run, actor, clock)
             except Exception as exc:  # noqa: BLE001 - reported, not swallowed
-                run.failures[location] = describe_error(exc)
-                run.refuse(item, describe_error(exc))
-                run.blocked.add(location)
+                run.blocked[location] = describe_error(exc)
+                run.refuse(item, run.blocked[location])
                 return isinstance(exc, (ConnectionError, TimeoutError))
-        elif item.kind == "unverified" and read != _MATCH:
+        elif item.kind == "unverified" and read != _MATCH and not item.irreplaceable:
+            # An irreplaceable one is no failure: it stays until a newer copy has what it had.
             run.refuse(item, f"{item.record.name}: {read}; no confirmed replacement.")
-        elif item.kind == "retention" and location in run.failures:
-            run.refuse(item, run.failures[location])
+        elif item.kind == "retention" and group in run.failures:
+            run.refuse(item, run.failures[group])
         else:
             run.kept.append(item)
         return True
@@ -423,6 +441,11 @@ class LifecycleManager:
         ]
         order = self.catalog.probe_order()
         due.sort(key=lambda record: (order.get(record.artifact_id, 0), _age_key(record)))
+        if not self.retry_fulls:
+            fulls = [record for record in due if record.backup_class == "full"]
+            # Still reported, so a settings backup does not hide a failure it did not check.
+            run.reads.update((r.artifact_id, "still unverified") for r in fulls if r.artifact_id in order)
+            due = [record for record in due if record not in fulls]
         for record in due[:UNVERIFIED_READS_PER_LOCATION]:
             self.catalog.record_probe(record.artifact_id)
             self._read(record, run)
@@ -448,7 +471,7 @@ class LifecycleManager:
         unread = [read for _, read in reads if read not in (_MATCH, _MISMATCH, _MISSING)]
         if unread or missing or waiting:
             reason = unread[0] if unread else KEEPER_ALL_MISSING if missing else KEEPER_BUDGET_EXHAUSTED
-            run.failures.setdefault(rule.location, str(KeeperCheckUnavailable(reason)))
+            run.failures.setdefault((rule.backup_class, rule.location), str(KeeperCheckUnavailable(reason)))
 
     def _justified(self, rule: RetentionRule, run: _Run) -> tuple[list[PlanItem], list[PlanItem]]:
         """Decide again with what was read: the deletions that are safe now, and those awaiting a read."""

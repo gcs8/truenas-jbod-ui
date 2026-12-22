@@ -55,7 +55,4 @@ def backup_archive_problems(path: str | Path | None = None) -> list[str]:
     grooming = payload.get("grooming")
     if isinstance(grooming, dict) and grooming.get("ok") is False:
         problems.append(f"Backup grooming stopped: {_short(grooming.get('detail'))}")
-    warnings = payload.get("full_warnings")
-    if isinstance(warnings, list):
-        problems.extend(_short(w) for w in warnings if isinstance(w, str) and w)
     return problems

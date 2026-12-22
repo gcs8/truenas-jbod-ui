@@ -1287,17 +1287,117 @@ class CoverageSchedulerTests(SchedulerTestBase):
             config = self.night(scheduler, "mapping_file")
             self.survivors(scheduler, [mapping, config])
         self.assertEqual(len(scheduler._metadata_snapshot()), 4)
-        warnings = scheduler.library()["full_warnings"]
-        self.assertCountEqual(warnings, ["Local: newest FULL lacks Mappings.", "Office NAS: newest FULL lacks Mappings."])
-        self.assertCountEqual(backup_archive_problems(self._paths.status_file), warnings)
+        lacks = "the newest full backup does not contain Mappings. Older copies that do are kept for that reason."
+        stays = "2 older copies stay because newer ones are not known to contain everything in them."
+        self.assertEqual(scheduler.library()["notices"], [f"Local: {lacks}", f"Office NAS: {lacks}", stays])
+        self.assertEqual(backup_archive_problems(self._paths.status_file), [])
         scheduler.close()
         local = self.make({"full": {"enabled": True, "local_keep": 1}})
         newest = self.night(local, "mapping_file")
         self.survivors(local, [mapping, newest], locations=("local",))
-        self.assertEqual(backup_archive_problems(self._paths.status_file), ["Local: newest FULL lacks Mappings."])
+        self.assertEqual(local.library()["notices"], [f"Local: {lacks}", stays.replace(
+            "2 older copies stay", "1 older copy stays").replace("in them", "in it")])
         complete = self.night(local)
         self.survivors(local, [complete], locations=("local",))
-        self.assertEqual(local.library()["full_warnings"], [])
+        self.assertEqual(local.library()["notices"], [])
+
+    def test_a_group_removed_on_purpose_is_a_notice_and_never_a_health_problem(self):
+        from app.services.backup_health import backup_archive_problems
+
+        both = {"enabled": True, "local_keep": 2, "remote_keep": 2}
+        scheduler = self.make({"full": both, "config": both, "targets": [TARGET]})
+        old = {kind: [self.night(scheduler, kind=kind) for _ in range(2)] for kind in ("full", "config")}
+        # The last FULL that has it is damaged as well. No later backup can replace it.
+        last = scheduler.catalog.list(backup_class="full", location="nas")[-1]
+        (self.remote_root / "nas" / last.name).write_bytes(b"X" * last.size)
+        scheduler.catalog.mark_unverified(last.artifact_id)
+        for night in range(40):
+            for kind in ("full", "config"):
+                old[kind] = old[kind][:2] + [*old[kind][2:], self.night(scheduler, "mapping_file", kind=kind)][-2:]
+                self.assertEqual(backup_archive_problems(self._paths.status_file), [], (night, kind))
+        for kind, names in old.items():
+            self.survivors(scheduler, names, kind=kind)
+        notices = scheduler.library()["notices"]
+        self.assertEqual([n.split(" does not contain Mappings. Older")[0] for n in notices[:-1]], [
+            f"{place}: the newest {name}" for place in ("Local", "Office NAS") for name in ("full backup", "settings backup")
+        ])
+        self.assertEqual(
+            notices[-1], "8 older copies stay because newer ones are not known to contain everything in them."
+        )
+        # Only a pinned copy still has it: that one stays because of the pin.
+        for record in scheduler.catalog.list():
+            if record.name in (*old["full"][:2], *old["config"][:2]):
+                scheduler.preserve(record.artifact_id, reason="hold", actor="test")
+        notices = scheduler.library()["notices"]
+        self.assertEqual(len(notices), 4)
+        self.assertTrue(all(notice.endswith("does not contain Mappings.") for notice in notices), notices)
+
+    def test_ordinary_limits_leave_no_notice(self):
+        for policy in (self.policy(2), {"full": {"enabled": True, "local_keep": 2, "remote_max_age_days": 1},
+                                        "targets": [TARGET]}):
+            with self.subTest(policy=policy):
+                scheduler = self.make(policy)
+                for _ in range(6):
+                    self.night(scheduler)
+                    self.assertEqual(scheduler.library()["notices"], [])
+                self.now += timedelta(days=30)
+                self.assertEqual(scheduler.library()["notices"], [])
+                scheduler.close()
+
+    def test_a_settings_backup_does_not_download_a_damaged_full_again_or_hide_it(self):
+        from app.services.backup_health import backup_archive_problems
+
+        both = {"enabled": True, "local_keep": 5, "remote_keep": 5}
+        scheduler = self.make({"full": both, "config": both, "targets": [TARGET]})
+        name = self.night(scheduler)
+        damaged = scheduler.catalog.list(backup_class="full", location="nas")[0]
+        (self.remote_root / "nas" / name).write_bytes(b"X" * damaged.size)
+        scheduler.catalog.mark_unverified(damaged.artifact_id)
+        self.now += timedelta(days=2)
+        reads = []
+        inner = scheduler._keeper_digest
+
+        def counted(local_digests=None):
+            digest = inner(local_digests)
+
+            def read(record, target):
+                if record.backup_class == "full":
+                    reads.append(record.artifact_id)
+                return digest(record, target)
+
+            return read
+
+        with patch.object(scheduler, "_keeper_digest", counted):
+            self.night(scheduler, kind="config")
+            self.assertEqual(reads, [])
+            self.assertFalse(scheduler.apply(scheduler.plan()[0]).complete)
+            self.assertEqual(reads, [damaged.artifact_id])
+            for _ in range(5):
+                self.night(scheduler, kind="config")
+                self.assertIn(name, " ".join(backup_archive_problems(self._paths.status_file)))
+            self.assertEqual(reads, [damaged.artifact_id])
+            newest = self.night(scheduler)
+        self.survivors(scheduler, [newest], locations=("nas",))
+        self.assertEqual(backup_archive_problems(self._paths.status_file), [])
+
+    def test_a_failure_in_one_class_is_not_reported_for_the_other(self):
+        rule = {"enabled": True, "local_keep": 9, "remote_keep": 2}
+        scheduler = self.make({"full": rule, "config": rule, "targets": [TARGET]})
+        for kind in ("full", "config"):
+            for _ in range(2):
+                self.night(scheduler, kind=kind)
+        scheduler.close()
+        rule["remote_keep"] = 1
+        scheduler = self.make({"full": rule, "config": rule, "targets": [TARGET]})
+        token, _, plan = scheduler.plan()
+        self.assertEqual([item.record.backup_class for item in plan.items], ["full", "config"])
+        scheduler.preserve(plan.items[0].record.artifact_id, reason="hold", actor="test")
+        for path in (self.remote_root / "nas" / "config").glob("jbod-*"):
+            path.unlink()
+        result = scheduler.apply(token)
+        self.assertEqual(result.kept_after_replan, plan.items[:1])
+        self.assertEqual(result.failed, plan.items[1])
+        self.assertIn("keeper-all-missing", result.failed_locations["nas"])
 
     def test_settings_backups_do_not_rotate_out_the_last_mapping(self):
         scheduler = self.make({"config": {"enabled": True, "local_keep": 1, "remote_keep": 1}, "targets": [TARGET]})
@@ -1515,7 +1615,7 @@ class CoverageSchedulerTests(SchedulerTestBase):
             self.survivors(scheduler, [good, reset])
             self.assertEqual(scheduler.catalog.list(location="local")[-1].contents, {"config_file"})
             self.assertEqual(scheduler._verified_local_full_count(), 1)
-            self.assertIn("Local: newest FULL lacks History.", scheduler.library()["full_warnings"])
+            self.assertIn("Local: the newest full backup does not contain History.", scheduler.library()["notices"][0])
             # Looking for the marker leaves nothing beside the live database.
             self.assertEqual([p.name for p in self.root.glob("history.db-*")], [])
             self.survivors(scheduler, [self.night(scheduler)])

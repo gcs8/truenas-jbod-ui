@@ -247,9 +247,9 @@
           const cleanup = state.data.available ? cleanupSummary(payload.grooming, state.data.targets, fmtTime) : null;
           if (cleanup && els.status) els.status.append(" ", el("span", { className: `backup-run-status ${cleanup.tone}`, text: cleanup.text }));
           if (state.data.available && els.status) {
-            // A newest FULL that lacks something an older one holds (#1965).
-            for (const warning of Array.isArray(payload.full_warnings) ? payload.full_warnings : []) {
-              els.status.append(" ", el("span", { className: "backup-run-status is-bad", text: scrubText(warning) }));
+            // Why older copies stay (#1965). Not a problem, so no problem colour.
+            for (const notice of Array.isArray(payload.notices) ? payload.notices : []) {
+              els.status.append(" ", el("span", { text: scrubText(notice) }));
             }
           }
           scheduleRunningPoll();

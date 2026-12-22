@@ -2156,15 +2156,22 @@ test("in a page the library uses the model script loaded before it", () => {
   assert.ok(modelAt > 0 && modelAt < BASE.indexOf("path='admin_backups.js'"), "base.html must load the model before the library");
 });
 
-test("the page names what the newest FULL in a place lacks, and drops the note once it is fixed (#1965)", async () => {
+test("the page says why older copies stay, without the problem colour, and drops the note once it is settled (#1965)", async () => {
   const payload = syntheticLibrary();
-  payload.full_warnings = ["Office: newest FULL lacks Mappings.", "Local: newest FULL lacks History."];
+  payload.notices = [
+    "Office: the newest full backup does not contain Mappings. Older copies that do are kept for that reason.",
+    "2 older copies stay because newer ones are not known to contain everything in them.",
+  ];
   const { elements, library } = mount({ api: fakeApi({ "GET /api/admin/backups": () => payload }) });
   await library.load();
-  for (const text of payload.full_warnings) assert.ok(elements.status.textContent.includes(text));
-  payload.full_warnings = [];
+  for (const text of payload.notices) {
+    const node = Array.from(elements.status.children).find((child) => child.textContent === text);
+    assert.ok(node, text);
+    assert.doesNotMatch(node.className || "", /is-bad/);
+  }
+  payload.notices = [];
   await library.load();
-  assert.doesNotMatch(elements.status.textContent, /newest FULL lacks/);
+  assert.doesNotMatch(elements.status.textContent, /older copies|Older copies/);
 });
 
 test("the model script keeps the library's source rules", () => {
