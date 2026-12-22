@@ -3195,7 +3195,10 @@ class SystemBackupService:
                 raise ValueError("Scheduled backup selected groups do not match its configuration.")
             self._validate_manifest_member_metadata(manifest, extracted)
             self._preflight_selected_group_members(manifest, group_entries, extracted)
-            self._preflight_import_members(manifest, group_entries, extracted)
+            try:
+                self._preflight_import_members(manifest, group_entries, extracted)
+            except store_backup.HistoryBackupError as exc:
+                raise store_backup.HistoryBackupError(store_backup.HISTORY_UNUSABLE) from exc
             absent_groups = [
                 key
                 for key in expected_groups

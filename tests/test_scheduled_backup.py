@@ -864,10 +864,11 @@ class BackupJobsReadOnlyHistoryTests(unittest.TestCase):
         from history_service.store import HistoryStore
 
         HistoryStore(str(self.db))
-        page = bytearray(self.db.read_bytes())
-        page[100:200] = b"\xff" * 100
-        for payload in (page, b"damaged header!" * 50, b""):
-            with self.subTest(size=len(payload)):
+        healthy = self.db.read_bytes()
+        page = healthy[:100] + b"\xff" * 100 + healthy[200:]
+        found_after_the_copy = healthy[:-4096] + b"\xff" * 4096
+        for payload in (page, found_after_the_copy, b"damaged header!" * 50, b""):
+            with self.subTest(start=payload[:16], end=payload[-4:]):
                 self.db.write_bytes(payload)
                 self._both_jobs(success=False)
                 self.assertEqual(self.db.read_bytes(), payload)

@@ -67,11 +67,14 @@ def copy_snapshot(store: HistoryStore, target: str | Path, *, lock_held: bool = 
             source.execute("SELECT 1 FROM sqlite_master").fetchone()
             copy.execute("PRAGMA journal_mode=MEMORY")
             source.backup(copy)
-        except BaseException:
+        except BaseException as exc:
             # Closing would fold the log into a damaged database and delete it.
             # An empty log holds nothing, and left behind it can lock History out.
             wal = Path(f"{store.file_path}-wal")
             if path_entry_exists(wal) and wal.lstat().st_size:
                 source.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+            # sqlite3 raises exactly DatabaseError for a damaged file; its subclasses mean locked, full and so on.
+            if type(exc) is sqlite3.DatabaseError:
+                raise HistoryBackupError(HISTORY_UNUSABLE) from exc
             raise
     return identity
