@@ -4252,6 +4252,7 @@
     const storageViewSlot = selectedStorageView ? getSelectedStorageViewRuntimeSlot(state.selectedSlot) : null;
     const windowHours = currentHistoryWindowHours();
     if (selectedStorageView && storageViewSlot) {
+      if (selectedStorageView.source === "inventory_binding" && slotOccupancy(storageViewSlot) === "unknown") return null;
       const slot = buildStorageViewHistoryContextSlot(selectedStorageView, storageViewSlot);
       const params = storageViewHistoryParams(selectedStorageView);
       if (Number.isInteger(windowHours)) {
@@ -4269,8 +4270,7 @@
     if (!slot) {
       return null;
     }
-    const baseUrl = buildScopedUrl(`/api/slots/${slot.slot}/history`);
-    const url = new URL(baseUrl, window.location.origin);
+    const url = new URL(buildScopedUrl(`/api/slots/${slot.slot}/history`), window.location.origin);
     if (Number.isInteger(windowHours)) {
       url.searchParams.set("window_hours", String(windowHours));
     }
@@ -6453,7 +6453,7 @@
       `${selectedView?.label || "Storage View"} • ${slot.slot_label}`,
       {
         present: slot.serial || slot.device_name || "Matched disk",
-        unknown: "Whether this slot holds a disk is not known.",
+        unknown: slot.description || "Whether this slot holds a disk is not known.",
       }[slotOccupancy(slot)] || "No live disk matched",
       slot.device_name ? `Device: ${slot.device_name}` : null,
       slot.serial ? `Serial: ${slot.serial}` : "Serial: n/a",
@@ -9711,7 +9711,7 @@
   }
 
   function renderWarnings() {
-    const warnings = state.snapshot.warnings || [];
+    const warnings = [...(state.snapshot.warnings || []), ...(getSelectedStorageViewRuntime()?.warnings || [])];
     warningList.innerHTML = warnings.length
       ? warnings.map((warning) => `<div class="warning-item">${escapeHtml(warning)}</div>`).join("")
       : '<div class="warning-item muted">No warnings.</div>';

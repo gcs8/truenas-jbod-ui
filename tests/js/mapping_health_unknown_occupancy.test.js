@@ -268,6 +268,29 @@ function bodySource(source, name) {
   throw new Error(`unterminated function ${name}`);
 }
 
+test("a slot held for a missing saved drive names it and offers no History", () => {
+  const text = "No drive with the saved serial SANITIZED-B was found for this view.";
+  const held = { slot_index: 1, occupied: false, presence_known: false, state: "unknown", source: "placeholder", description: text };
+  const fns = load(["storageViewRuntimeTileSummary", "storageViewRuntimeSecondaryLabel"]);
+  assert.equal(fns.storageViewRuntimeTileSummary(held, { kind: "nvme_carrier" }), text);
+  assert.equal(fns.storageViewRuntimeSecondaryLabel(held), text);
+
+  const sandbox = { held, warningList: {} };
+  vm.createContext(sandbox);
+  vm.runInContext(`
+    const state = { selectedSlot: 1, snapshot: { warnings: ["Pool fast is DEGRADED"] } };
+    const escapeHtml = String;
+    const getSelectedStorageViewRuntime = () => ({ source: "inventory_binding", warnings: ["Card: saved drive missing"] });
+    const getSelectedStorageViewRuntimeSlot = () => held;
+    const currentHistoryWindowHours = () => 24;
+    ${["slotOccupancy", "getSelectedHistoryTarget", "renderWarnings"].map((name) => functionSource(APP_SOURCE, name)).join("\n")}
+    renderWarnings();
+    this.target = getSelectedHistoryTarget();
+  `, sandbox);
+  assert.equal(sandbox.target, null);
+  assert.match(sandbox.warningList.innerHTML, /DEGRADED.*saved drive missing/);
+});
+
 test("Storage Fabric renders an unread bay as unknown, not no", () => {
   const FABRIC_SOURCE = fs.readFileSync(path.resolve(__dirname, "../../app/static/sas_fabric_view.js"), "utf8");
   const sandbox = {};
