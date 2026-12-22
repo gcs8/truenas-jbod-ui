@@ -17,7 +17,7 @@ read-only, and intentionally skips the Linux bootstrap/sudo flow. On the
 validated ESXi host the saved SSH user stays `root`, and the app uses direct
 read-only runtime commands instead of trying to synthesize Linux sudo rules.
 If the host is using password auth, leave `key_path` blank and use Admin's
-`Password Only / No Key` mode instead of forcing a fake key path.
+`Password only (no key)` mode instead of forcing a fake key path.
 
 ## Recommended SSH user pattern
 

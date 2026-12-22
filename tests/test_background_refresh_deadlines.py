@@ -2062,7 +2062,9 @@ class ReadsDuringARunningRefreshTests(RefreshDeadlineTests):
         snapshot = restored._cache[SHELF]
         render = AsyncMock(wraps=self.exporter.estimate_enclosure_snapshot_export)
         self.exporter.estimate_enclosure_snapshot_export = render
-        self.assertIsNone(restored._opening_order_inputs_for(snapshot))
+        # The reload keeps the link to the read. Without one, only the same source publication may stand in.
+        self.assertIsNotNone(restored._opening_order_inputs_for(snapshot))
+        restored._view_order_read_inputs.clear()
         query = f"system_id={SYSTEM_ID}&enclosure_id={SHELF}"
 
         async def estimate():
@@ -2155,7 +2157,7 @@ class ReadsDuringARunningRefreshTests(RefreshDeadlineTests):
         for snapshot, note in results:
             # Each read fell back to the cached view and says when it was read.
             self.assertIn("read at", note)
-            self.assertEqual(snapshot.warnings[0], note)
+            self.assertIs(snapshot, self.service._cache[SHELF])
         self.assert_no_new_appliance_call()
 
     def scoped_reads(self):

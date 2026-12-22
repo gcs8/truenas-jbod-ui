@@ -61,6 +61,7 @@ from history_service.domain import (
     utcnow,
 )
 from history_service.backup_scheduler.service import read_archive_status
+from history_service.migration_lock import HistoryWriteLockBusy
 from history_service.scheduled_backup import read_scheduled_backup_status
 from history_service.store import (
     HistoryIndexBuildCancelled,
@@ -1659,12 +1660,12 @@ class HistoryCollector:
             if not backup_succeeded or backup_at is None:
                 # This deadline grades health only. Unlike the unsegmented
                 # guard, expiry never permits pruning without a backup.
+                self.last_retention_skip_reason = (
+                    "No recent FULL backup of history_db verified. Check SCHEDULED_BACKUP_STATUS_FILE."
+                    if self.settings.scheduled_backup_status_file
+                    else "History cleanup needs a FULL backup. SCHEDULED_BACKUP_STATUS_FILE is not set."
+                )
                 if self.last_retention_skip_until is None:
-                    self.last_retention_skip_reason = (
-                        "No recent FULL backup of history_db verified. Check SCHEDULED_BACKUP_STATUS_FILE."
-                        if self.settings.scheduled_backup_status_file
-                        else "History cleanup needs a FULL backup. SCHEDULED_BACKUP_STATUS_FILE is not set."
-                    )
                     deadline = now + timedelta(seconds=2 * self.settings.retention_interval_seconds)
                     self.last_retention_skip_until = isoformat_utc(deadline)
                     logger.warning(
@@ -1672,6 +1673,7 @@ class HistoryCollector:
                     )
                 self._record_collection_stage("db.retention.skipped", 0.0, reason="waiting_for_full_backup")
                 return
+            prior_deadline = self.last_retention_skip_until
             self.last_retention_skip_reason = None
             self.last_retention_skip_until = None
             self.last_retention_ran_without_backup = False
@@ -1700,10 +1702,14 @@ class HistoryCollector:
         try:
             if segmented:
                 assert backup_at is not None
-                result = self.store.run_segmented_retention(
-                    backup_at,
-                    maintain_retention,
-                )
+                try:
+                    result = self.store.run_segmented_retention(backup_at, maintain_retention)
+                except HistoryWriteLockBusy:
+                    self.last_retention_skip_reason = "History write lock busy. Retrying on the next slow collection."
+                    deadline = now + timedelta(seconds=2 * self.settings.retention_interval_seconds)
+                    self.last_retention_skip_until = prior_deadline or isoformat_utc(deadline)
+                    self._record_collection_stage("db.retention.skipped", 0.0, reason="history_lock_busy")
+                    return
                 if result is None:
                     return
             else:

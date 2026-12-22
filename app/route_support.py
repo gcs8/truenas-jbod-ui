@@ -440,6 +440,7 @@ async def _load_snapshot_export_source(
     stage_prefix: str,
     settings: Settings,
     preview: SnapshotExportPreview | None = None,
+    notes: dict[int, str] | None = None,
 ) -> tuple[InventorySnapshot, dict[str, dict[str, Any]]]:
     if preview is not None:
         snapshot, note = await service.cached_export_inventory(enclosure_id, view_inputs=payload.include_storage_views)
@@ -485,6 +486,8 @@ async def _load_snapshot_export_source(
         for item in smart_summaries
     }
     if inventory_note is not None:
+        if notes is not None:
+            notes[id(snapshot)] = inventory_note
         # Not kept for reuse: the next export reads the refreshed view.
         return snapshot, smart_summary_cache
     _store_snapshot_export_source_cache_entry(
@@ -637,6 +640,7 @@ async def _load_live_enclosure_export_sources(
     stage_prefix: str,
     settings: Settings,
     preview: SnapshotExportPreview | None = None,
+    notes: dict[int, str] | None = None,
 ) -> tuple[dict[str, InventorySnapshot] | None, dict[str, dict[str, dict[str, Any]]] | None]:
     selected_enclosure_ids = _selected_snapshot_export_enclosure_ids(
         payload=payload,
@@ -674,7 +678,7 @@ async def _load_live_enclosure_export_sources(
                     enclosure_id=selected_enclosure_id,
                     stage_prefix=stage_prefix,
                     settings=settings,
-                    preview=preview,
+                    preview=preview, notes=notes,
                 )
                 return selected_enclosure_id, next_snapshot, next_smart_summary_cache
 
@@ -1442,6 +1446,11 @@ def build_health_payload(
                     continue
                 message = status.message or "no details recorded"
                 remote.append(f"{HEALTH_SOURCE_LABELS[name]} degraded: {message}")
+        # An incomplete refresh that no source above explains still degrades
+        # health, unless the host only lacks a tool such as StorCLI (#1941).
+        lacks_tool = any(getattr(status, "unavailable_reason", None) for status in snapshot.sources.values())
+        if snapshot.stale_notice and not remote and not lacks_tool:
+            remote.append(snapshot.stale_notice)
     remote.extend(str(problem) for problem in remote_problems if problem)
 
     problems = [*unwritable, *remote]
