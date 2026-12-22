@@ -663,6 +663,20 @@ def _ftp_modified(value: str | None) -> datetime | None:
         return None
 
 
+class _FtpDownload:
+    def __init__(self, target: BinaryIO, limit: int | None):
+        self.target = target
+        self.limit = limit
+        self.digest = hashlib.sha256()
+        self.size = 0
+
+    def write(self, chunk: bytes) -> None:
+        self.size += len(chunk)
+        _check_download_limit(self.size, self.limit)
+        self.digest.update(chunk)
+        self.target.write(chunk)
+
+
 class FtpTarget(_TargetBase):
     provider = "ftp"
 
@@ -788,22 +802,15 @@ class FtpTarget(_TargetBase):
     def get(self, name: str, local_path: DownloadDestination, *, limit: int | None = None) -> tuple[int, str]:
         self._ensure_connected()
         path = self._path(*validate_object_name(name))
-        digest = hashlib.sha256()
-        size = 0
-        try:
-            with _download_destination(local_path) as target:
-                def write(chunk: bytes) -> None:
-                    nonlocal size
-                    size += len(chunk)
-                    _check_download_limit(size, limit)
-                    digest.update(chunk)
-                    target.write(chunk)
-
-                self._ftp.retrbinary(f"RETR {path}", write, blocksize=CHUNK_SIZE)
-        except ArchiveDownloadTooLargeError:
-            self._invalidate_connection()
-            raise
-        return size, digest.hexdigest()
+        with _download_destination(local_path) as target:
+            download = _FtpDownload(target, limit)
+            try:
+                self._ftp.retrbinary(f"RETR {path}", download.write, blocksize=CHUNK_SIZE)
+            except ArchiveDownloadTooLargeError:
+                # RETR's final reply is still pending. Don't send QUIT on this socket.
+                self._invalidate_connection()
+                raise
+        return download.size, download.digest.hexdigest()
 
     def delete(self, name: str) -> None:
         self._ensure_connected()
