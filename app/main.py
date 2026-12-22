@@ -79,8 +79,7 @@ def create_app() -> FastAPI:
         raise ValueError(
             "APP_PUBLIC_ORIGIN must be an absolute HTTP(S) origin when ADMIN_AUTH_MODE=basic."
         )
-    writer = admit_ui(startup_settings.paths)
-    if writer.busy:
+    if (writer := admit_ui(startup_settings.paths)).busy:
         return _refused_ui(writer)
     configure_logging(startup_settings)
     for warning in build_profile_reference_warnings(startup_settings):
