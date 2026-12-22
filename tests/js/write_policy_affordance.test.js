@@ -706,20 +706,28 @@ test("late credential verification cannot re-enable writes after sign-out on eit
     authUsername: { value: "operator" },
     authPassword: { value: "synthetic-passphrase" },
   };
+  let verificationUrl;
   const fabric = loadFabricFunctions([
+    "appUrl",
     "clearFabricAuthorization",
     "submitFabricReadUiSignIn",
     "signOutFabricReadUi",
   ], {
+    URL,
+    document: { baseURI: "https://nas.example.test/jbod/sas-fabric" },
     state: fabricState,
     elements,
     encodeFabricBasicAuthorization: () => "Basic synthetic",
     renderFabricReadUiAuth() {},
-    fetchJson: async () => fabricVerification,
+    fetchJson: async (url) => {
+      verificationUrl = url;
+      return fabricVerification;
+    },
     render() {},
   });
 
   const fabricPending = fabric.submitFabricReadUiSignIn({ preventDefault() {} });
+  assert.equal(verificationUrl, "/jbod/api/read-ui/auth/verify");
   fabric.signOutFabricReadUi();
   resolveFabricVerification({ ok: true });
   await fabricPending;

@@ -245,7 +245,7 @@
     state.writeAuthRequestToken = requestToken;
     renderFabricReadUiAuth();
     try {
-      await fetchJson("/api/read-ui/auth/verify", { readUiAuth: true });
+      await fetchJson(appUrl("/api/read-ui/auth/verify"), { readUiAuth: true });
       if (requestToken !== state.writeAuthRequestToken) {
         return;
       }
@@ -279,8 +279,10 @@
   }
 
   function matchesFabricScope(snapshot, fabric, systemId, enclosureId) {
-    return typeof systemId === "string" && systemId.trim() !== ""
-      && typeof enclosureId === "string" && enclosureId.trim() !== ""
+    const validShelf = enclosureId === null
+      ? Array.isArray(snapshot?.enclosures) && snapshot.enclosures.length === 0
+      : typeof enclosureId === "string" && enclosureId.trim() !== "";
+    return validShelf && typeof systemId === "string" && systemId.trim() !== ""
       && snapshot?.selected_system_id === systemId
       && snapshot.selected_enclosure_id === enclosureId
       && fabric?.system_id === systemId
@@ -3845,7 +3847,7 @@
       const fabric = await fetchJson(readbackUrl);
       if (!ownsCompletion()) return;
       closeAliasEditor();
-      applyFabric(fabric);
+      applyFabric(fabric, state.snapshot);
       render();
     } catch (error) {
       if (!ownsCompletion()) return;
@@ -4004,22 +4006,17 @@
   }
 
   function renderSelectors() {
-    const systems = list(state.snapshot.systems);
-    const enclosures = list(state.snapshot.enclosures);
-    const systemOptions = systems.map((system) => {
-      const selected = system.id === state.selectedSystemId ? " selected" : "";
-      return `<option value="${escapeHtml(system.id)}"${selected}>${escapeHtml(system.label || system.id)}</option>`;
+    const options = (items, current) => list(items).map(({ id, label }) => {
+      const selected = id === current ? " selected" : "";
+      return `<option value="${escapeHtml(id)}"${selected}>${escapeHtml(label || id)}</option>`;
     }).join("");
+    const systemOptions = options(state.snapshot.systems, state.selectedSystemId);
     setSelectOptionsIfChanged(elements.systemSelect, systemOptions);
     elements.systemSelect.value = state.selectedSystemId || "";
     syncSelectTitle(elements.systemSelect);
 
-    const enclosureOptions = enclosures.length
-      ? enclosures.map((enclosure) => {
-        const selected = enclosure.id === state.selectedEnclosureId ? " selected" : "";
-        return `<option value="${escapeHtml(enclosure.id)}"${selected}>${escapeHtml(enclosure.label || enclosure.id)}</option>`;
-      }).join("")
-      : '<option value="">No enclosures found</option>';
+    const enclosureOptions = options(state.snapshot.enclosures, state.selectedEnclosureId)
+      || '<option value="">No enclosures found</option>';
     setSelectOptionsIfChanged(elements.enclosureSelect, enclosureOptions);
     elements.enclosureSelect.value = state.selectedEnclosureId || "";
     syncSelectTitle(elements.enclosureSelect);
@@ -4233,7 +4230,9 @@
       elements.statusText.dataset.tone = "info";
     }
     if (state.loading && fabric) {
-      elements.statusText.textContent += ` Still showing ${state.selectedSystemId} / ${state.selectedEnclosureId}.`;
+      const system = elements.systemSelect.title || fabric.system_label || "the previous system";
+      const shelf = state.selectedEnclosureId && elements.enclosureSelect.title;
+      elements.statusText.textContent += ` Still showing ${[system, shelf].filter(Boolean).join(" / ")}.`;
     }
     elements.apiChip.className = className;
     elements.apiChip.textContent = text;
@@ -4612,18 +4611,19 @@
     pruneSmartCache();
   }
 
-  function applyFabric(fabric, snapshot = state.snapshot, {
+  function applyFabric(fabric, snapshot, {
     systemId = state.selectedSystemId,
     enclosureId = state.selectedEnclosureId,
   } = {}) {
-    // A system switch lets the server choose the shelf, but both reads must agree.
+    // Only an unspecified target can take the server's choice.
+    const system = systemId ?? snapshot?.selected_system_id;
     const shelf = enclosureId ?? snapshot?.selected_enclosure_id;
-    if (!matchesFabricScope(snapshot, fabric, systemId, shelf)) {
+    if (!matchesFabricScope(snapshot, fabric, system, shelf)) {
       state.fabricScopeReady = false;
       state.loadError = "Inventory and Storage Fabric did not match the requested system and enclosure.";
       return false;
     }
-    if (systemId !== state.selectedSystemId || shelf !== state.selectedEnclosureId) {
+    if (system !== state.selectedSystemId || shelf !== state.selectedEnclosureId) {
       clearFabricSelection();
       state.selectedDiskTraceId = null;
       state.expandedSlotLists = {};
@@ -4674,7 +4674,6 @@
     state.loading = true;
     state.loadError = state.error = null;
     if (systemId !== state.selectedSystemId || enclosureId !== state.selectedEnclosureId) {
-      state.smartRequests = {};
       closeAliasEditor();
       renderSelectors();
     }
