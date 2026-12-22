@@ -12,6 +12,8 @@ from urllib.parse import urlsplit
 from pydantic import SecretStr
 from starlette.requests import Request
 
+from app.compose_profiles import kubernetes_runtime
+
 
 def basic_auth_matches(
     authorization: str | None,
@@ -190,6 +192,12 @@ def unlisted_host_rejection_detail(request: Request, *, service: str, origin_set
         f"{service} only accepts changes from an IP address, localhost or a name listed in "
         "ADMIN_ALLOWED_HOSTS."
     )
+    if kubernetes_runtime():
+        hint = (
+            f"Add {name} to ADMIN_ALLOWED_HOSTS or set {origin_setting}"
+            if name is not None else f"The Host header could not be read. Set {origin_setting}"
+        )
+        return f"{accepted} {hint} in the {container} workload environment and roll out the change."
     if name is None:
         return (
             f"{accepted} This request's Host header could not be read. Open the page by IP address, "

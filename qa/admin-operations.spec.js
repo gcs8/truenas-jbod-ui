@@ -238,6 +238,15 @@ test.describe("admin sidecar smoke", () => {
 
   test("restart choices and failed timing drafts survive refresh", async ({ page }) => {
     await gotoAdmin(page);
+    // The clean-room server has no Docker socket. Supply control availability
+    // on refresh so this test still exercises the Docker-only preferences.
+    await page.route("**/api/admin/state", async route => {
+      const response = await route.fetch();
+      const runtime = { mode: "docker", available: true, containers: [] };
+      await route.fulfill({ response, json: { ...await response.json(), runtime } });
+    });
+    await page.locator("#refresh-state-button").click();
+    await expect(page.locator("#runtime-detail")).toContainText("Container controls are available.");
     for (const prefix of ["backup-export", "backup-import", "debug-export"]) {
       const stop = page.locator(`#${prefix}-stop-toggle`);
       const restart = page.locator(`#${prefix}-restart-toggle`);
