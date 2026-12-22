@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, Mock, call, patch
@@ -2979,7 +2980,11 @@ class InventoryResponseCacheTests(unittest.IsolatedAsyncioTestCase):
         first = await response()
         etag1 = first.headers["etag"]
         self.assertEqual(json.loads(bytes(first.body))["warnings"], ["initial"])
-        self.assertEqual((await response(etag1)).status_code, 304)
+        with patch("app.snapshot_http_cache.utcnow", return_value=datetime(2026, 1, 2, tzinfo=timezone.utc)):
+            unchanged = await response(etag1)
+        self.assertEqual(unchanged.status_code, 304)
+        self.assertEqual(unchanged.headers["x-server-time"], "2026-01-02T00:00:00+00:00")
+        self.assertNotEqual(first.headers["x-server-time"], unchanged.headers["x-server-time"])
 
         snap.warnings.append("opening-order fallback")
         mutated = await response(etag1)

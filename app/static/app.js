@@ -4250,6 +4250,7 @@
     const storageViewSlot = selectedStorageView ? getSelectedStorageViewRuntimeSlot(state.selectedSlot) : null;
     const windowHours = currentHistoryWindowHours();
     if (selectedStorageView && storageViewSlot) {
+      if (selectedStorageView.source === "inventory_binding" && slotOccupancy(storageViewSlot) === "unknown") return null;
       const slot = buildStorageViewHistoryContextSlot(selectedStorageView, storageViewSlot);
       const params = storageViewHistoryParams(selectedStorageView);
       if (Number.isInteger(windowHours)) {
@@ -4267,8 +4268,7 @@
     if (!slot) {
       return null;
     }
-    const baseUrl = buildScopedUrl(`/api/slots/${slot.slot}/history`);
-    const url = new URL(baseUrl, window.location.origin);
+    const url = new URL(buildScopedUrl(`/api/slots/${slot.slot}/history`), window.location.origin);
     if (Number.isInteger(windowHours)) {
       url.searchParams.set("window_hours", String(windowHours));
     }
@@ -6451,7 +6451,7 @@
       `${selectedView?.label || "Storage View"} • ${slot.slot_label}`,
       {
         present: slot.serial || slot.device_name || "Matched disk",
-        unknown: "Whether this slot holds a disk is not known.",
+        unknown: slot.description || "Whether this slot holds a disk is not known.",
       }[slotOccupancy(slot)] || "No live disk matched",
       slot.device_name ? `Device: ${slot.device_name}` : null,
       slot.serial ? `Serial: ${slot.serial}` : "Serial: n/a",
@@ -9710,7 +9710,7 @@
   }
 
   function renderWarnings() {
-    const warnings = state.snapshot.warnings || [];
+    const warnings = [...(state.snapshot.warnings || []), ...(getSelectedStorageViewRuntime()?.warnings || [])].map((text) => globalThis.localInventoryTimes?.(text) ?? text);
     warningList.innerHTML = warnings.length
       ? warnings.map((warning) => `<div class="warning-item">${escapeHtml(warning)}</div>`).join("")
       : '<div class="warning-item muted">No warnings.</div>';
@@ -9821,6 +9821,7 @@
       sshStatusChip.textContent = sshChip.textContent;
       sshStatusChip.title = sshMessage;
     }
+    state.inventoryStale = Boolean(globalThis.renderInventoryAge?.(state, platformApiName(currentPlatform()), renderStatus));
 
     if (historyStatusChip) {
       if (!state.history.configured) {
@@ -10791,6 +10792,7 @@
       failure.retryAfterSeconds = /^\s*\d+\s*$/.test(retryAfter ?? "") ? Number(retryAfter) : null;
       throw failure;
     }
+    globalThis.noteServerTime?.(response.headers?.get?.("X-Server-Time"));
     return payload;
   }
 
@@ -11118,7 +11120,7 @@
       ensureHeatmapData();
       maybeFinalizeUiPerfRun(perfRun);
       if (!background) {
-        setStatus("Up to date.");
+        setStatus(state.inventoryStale ? "" : "Up to date.");
       }
     } catch (error) {
       if (completionIsCurrent && !completionIsCurrent()) {
@@ -12159,7 +12161,7 @@
       renderTimingSurfaces();
       return;
     }
-    scheduleAutoRefresh();
+    scheduleAutoRefresh(0);
   }
 
   async function requestManualRefresh() {
@@ -12195,7 +12197,8 @@
       ensureTimingTick();
       return;
     }
-    const waitMs = Math.max(1000, Number.isFinite(delayMs) ? delayMs : state.refreshIntervalSeconds * 1000);
+    const interval = Number.isFinite(delayMs) ? delayMs : state.refreshIntervalSeconds * 1000;
+    const waitMs = Math.max(1000, globalThis.inventoryRefreshDelay?.(state, interval) ?? interval);
     state.timerScheduledAt = Date.now();
     state.timerDueAt = state.timerScheduledAt + waitMs;
     state.timerDelayMs = waitMs;
@@ -12221,10 +12224,6 @@
       }
       await refreshSnapshot(false, "auto-refresh");
     }, waitMs);
-  }
-
-  function resetTimer() {
-    scheduleAutoRefresh();
   }
 
   document.getElementById("storage-view-runtime-retry")?.addEventListener("click", () => {
@@ -12406,14 +12405,15 @@
   }
   autoRefreshToggle.addEventListener("change", (event) => {
     state.autoRefresh = event.target.checked;
-    resetTimer();
+    scheduleAutoRefresh();
     renderRefreshControls();
   });
   refreshIntervalSelect.addEventListener("change", (event) => {
     const selected = Number(event.target.value);
     state.refreshIntervalSeconds = refreshIntervalOptions.includes(selected) ? selected : 30;
-    resetTimer();
     renderRefreshControls();
+    renderStatus();
+    scheduleAutoRefresh();
     setStatus(`Auto-refresh interval set to ${formatRefreshInterval(state.refreshIntervalSeconds)}.`);
   });
   if (upgradeNoticeDismiss) {
@@ -12771,6 +12771,6 @@
   void refreshHistoryStatus(true);
   scheduleReleaseNoteRefresh();
   scheduleSmartPrefetch();
-  resetTimer();
+  scheduleAutoRefresh();
   queueIdentifyVerify("startup");
 })();

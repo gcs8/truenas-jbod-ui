@@ -386,6 +386,59 @@ class ScheduledBackupRunnerTests(unittest.TestCase):
         self.assertNotIn(str(self.passphrase_file), serialized)
         self.assertNotIn(str(self.destination), serialized)
 
+    def test_segmented_full_waits_for_retention_without_recording_a_failure(self) -> None:
+        import sqlite3
+        from contextlib import ExitStack, closing
+
+        from history_service.config import HistorySettings
+        from history_service.migration_lock import history_write_lock
+        from history_service.segment_migration import migrate_segmented_history
+        from history_service.store import HistoryStore
+        from history_service.system_backup import SystemBackupService
+
+        hot = self.temp_dir / "history.db"
+        segments = self.temp_dir / "segments"
+        HistoryStore(str(hot))
+        with closing(sqlite3.connect(hot)) as connection:
+            connection.execute(
+                "INSERT INTO slot_events (observed_at, system_id, enclosure_key, slot, slot_label, event_type, details_json) "
+                "VALUES ('2025-01-01T00:00:00+00:00', 'synthetic', '', 1, '1', 'state_change', '{}')"
+            )
+            connection.commit()
+        migrate_segmented_history(
+            source=hot, segments_directory=segments, cutoff=self.now.isoformat(),
+            key_id="synthetic-key", apply=True,
+        )
+        settings = HistorySettings(sqlite_path=str(hot), segment_catalog_path=str(segments / "catalog.json"))
+        store = HistoryStore(str(hot), segment_catalog_path=settings.segment_catalog_path)
+        runner = self._runner(backup_service=SystemBackupService(settings, store), included_groups=["history_db"])
+        with ExitStack() as retention, patch("history_service.migration_lock.time") as clock:
+            retention.enter_context(store.segmented_retention_write_lock())
+            clock.monotonic.return_value = 0
+            clock.sleep.side_effect = lambda _: retention.close()
+            runner.run_once()
+        status = read_scheduled_backup_status(self.status_file)
+        assert status is not None
+        self.assertEqual(status["success_count"], 1)
+        self.assertEqual(status["failure_count"], 0)
+        self.assertIsNone(status["last_error_code"])
+        self.assertEqual(len(self._published_archives()), 1)
+
+        # A different address in the same directory contends only on flock,
+        # as a separate container would. Exhaustion must not look like success.
+        with (
+            history_write_lock(hot.with_name("other.db"), blocking=False),
+            patch("history_service.migration_lock.time") as clock,
+        ):
+            clock.monotonic.side_effect = [0, 300]
+            with self.assertRaisesRegex(sqlite3.OperationalError, "lock still busy"):
+                runner.run_once()
+        status = read_scheduled_backup_status(self.status_file)
+        assert status is not None
+        self.assertEqual(status["last_error_code"], "HistoryWriteLockBusy")
+        self.assertEqual(status["failure_count"], 1)
+        self.assertEqual(len(self._published_archives()), 1)
+
     def test_retention_removes_only_old_owned_regular_archives_after_success(self) -> None:
         self.destination.mkdir(mode=0o700)
         owned = (

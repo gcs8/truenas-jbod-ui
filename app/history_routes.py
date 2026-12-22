@@ -332,6 +332,8 @@ def add_history_routes(router: APIRouter, routes: ModuleType) -> None:
             else enclosure_id or runtime_view.backing_enclosure_id
         )
         for runtime_slot in runtime_view.slots:
+            if getattr(runtime_slot, "held_for_missing_drive", False):
+                continue
             # A bay number only names a disk inside its own enclosure; a candidate
             # from another enclosure reads the view's own history scope instead.
             if runtime_slot.snapshot_slot is not None and runtime_slot.snapshot_enclosure_id in {None, bay_enclosure_id}:
@@ -370,7 +372,7 @@ def add_history_routes(router: APIRouter, routes: ModuleType) -> None:
                 metrics=selected_metrics,
                 event_limit=event_limit,
                 metric_limit=metric_limit,
-            )
+            ) if scopes else {}
         except HistoryBackendBusyError:
             return routes._history_read_busy_response()
         except HistoryBackendPolicyError as exc:
