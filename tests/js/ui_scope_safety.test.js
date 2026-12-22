@@ -34,7 +34,7 @@ for (const action of ["saveMapping", "clearMapping", "importMappingsFromFile"]) 
   for (const transition of ["system", "enclosure", "refresh-epoch", "slot", "draft", "same"]) {
     test(`${action} completion respects ${transition}`, async () => {
       const pending = deferred();
-      const state = { snapshotMode:false, snapshot:{selected_system_id:"a",selected_enclosure_id:"one"}, selectedSystemId:"a", selectedEnclosureId:"one", selectedSlot:0, latestRefreshToken:1, mappingDraftRevision:0, snapshotReuseCache:{}, mappingFormScopeKey:"a|one||0", mappingFormBaseRevision:"r" };
+      const state = { snapshotMode:false, snapshot:{selected_system_id:"a",selected_enclosure_id:"one"}, selectedSystemId:"a", selectedEnclosureId:"one", selectedSlot:0, latestRefreshToken:1, mappingDraftRevision:0, mappingFormDirty:true, snapshotReuseCache:{}, mappingFormScopeKey:"a|one||0", mappingFormBaseRevision:"r" };
       let applied = 0, requests = 0, reloads = 0;
       const context = {
         state, URLSearchParams, mappingForm: {}, FormData: class { get() { return "draft"; } },
@@ -66,7 +66,9 @@ for (const action of ["saveMapping", "clearMapping", "importMappingsFromFile"]) 
       assert.ok(requests > 0);
       assert.equal(applied, transition === "same" ? 1 : 0);
       assert.equal(reloads, ["refresh-epoch", "slot", "draft"].includes(transition) ? 1 : 0);
-      if (transition !== "same") assert.equal(state.mappingFormScopeKey,"a|one||0");
+      // A refresh that ran in between leaves the saved form saved, not edited.
+      if (transition === "refresh-epoch") assert.equal(state.mappingFormDirty, false);
+      else if (transition !== "same") assert.equal(state.mappingFormScopeKey,"a|one||0");
     });
   }
 }

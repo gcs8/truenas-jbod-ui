@@ -33,7 +33,6 @@ function load(names, prelude = "") {
   if (APP_SOURCE.includes("function slotOccupancy(") && !names.includes("slotOccupancy")) {
     names = ["slotOccupancy", ...names];
   }
-  if (names.includes("mappingHealthScope")) names.push("isLiveStyledStorageView", "getLiveBackedStorageViewSlot");
   const sandbox = {};
   vm.createContext(sandbox);
   vm.runInContext(`${prelude}\n${names.map((name) => functionSource(APP_SOURCE, name)).join("\n")}\nthis.loaded = { ${names.join(", ")} };`, sandbox);

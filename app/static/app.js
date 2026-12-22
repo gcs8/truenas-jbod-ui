@@ -137,7 +137,7 @@
     selectedStorageViewRuntimeId: initialStorageViewId,
     storageViewsRuntimeLoading: false,
     storageViewsOutdated: false,
-    mappingReadbackWarning: null,
+    mappingReadback: null,
     mappingFocus: null,
     layoutRows: bootstrap.layoutRows || [],
     selectedSlot: initialSelectedSlot,
@@ -783,6 +783,11 @@
     return buildStorageViewTooltipLines(slot, selectedView, getStorageViewSmartSummaryEntry(selectedView, slot), heatmapContext).join("\n");
   }
 
+  // What tiles, details and counts say until a saved view is read again.
+  function withheldStorageViewText() {
+    return state.storageViewsRuntimeError ? "Storage view unavailable. Retry the refresh." : "Refreshing storage view...";
+  }
+
   function renderStorageViewGrid(selectedView, target = grid) {
     hideSlotTooltip();
     target.innerHTML = "";
@@ -792,7 +797,6 @@
     const profile = buildViewProfile();
     const heatmapContext = buildHeatmapContext();
     const runtimeStale = state.storageViewsOutdated;
-    const staleNote = state.storageViewsRuntimeError ? "Storage view unavailable. Retry refresh." : "Refreshing storage view.";
     renderHeatmapControls(heatmapContext);
 
     if (selectedView.kind === "nvme_carrier") {
@@ -846,7 +850,7 @@
         }
         tile.innerHTML = buildNvmeRuntimeTileMarkup(slot, selectedView);
         if (!runtimeStale) applyHeatmapToTile(tile, heatmapContext, slot.slot_index);
-        bayName(tile, runtimeStale ? staleNote : buildStorageViewRuntimeTooltip(slot, selectedView, heatmapContext), "");
+        bayName(tile, runtimeStale ? withheldStorageViewText() : buildStorageViewRuntimeTooltip(slot, selectedView, heatmapContext), "");
         board.appendChild(tile);
       });
 
@@ -918,7 +922,7 @@
           <span class="slot-status-led" aria-hidden="true"></span>
           <span class="slot-number">${escapeHtml(slot.slot_label)}</span>
           <span class="slot-device">${state.storageViewsRuntimeError ? "Unavailable" : "Updating..."}</span>
-          <span class="slot-pool">${state.storageViewsRuntimeError ? "Retry storage views" : "Refreshing view"}</span>
+          <span class="slot-pool"></span>
           <span class="slot-tertiary"></span>
           <span class="slot-latch" aria-hidden="true"></span>`
         : selectedView.kind === "boot_devices"
@@ -937,7 +941,7 @@
           `;
       if (!withheld) applyHeatmapToTile(tile, heatmapContext, slot.slot_index);
       if (liveSlot) bayName(tile, slotAccessibleName(liveSlot), slotNameLead(liveSlot));
-      else bayName(tile, withheld ? staleNote : buildStorageViewRuntimeTooltip(slot, selectedView, heatmapContext), "");
+      else bayName(tile, withheld ? withheldStorageViewText() : buildStorageViewRuntimeTooltip(slot, selectedView, heatmapContext), "");
       container.appendChild(tile);
     };
 
@@ -1852,7 +1856,8 @@
     state.sasFabric.scopeKey = null;
     state.sasFabric.pendingScopeKey = null;
     state.sasFabric.requestToken += 1;
-    if (!keepSelection) {
+    if (!keepSelection || (String(state.sasFabric.selectedTraceId).startsWith("bay:")
+      && sasFabricBayForViewSlot(state.selectedSlot) === null)) {
       state.sasFabric.selectedTraceId = null;
       state.sasFabric.selectedNodeId = null;
       state.sasFabric.selectionCleared = false;
@@ -2049,7 +2054,9 @@
           ? storageView.backing_enclosure_id : null
       );
       if (typeof slotEnclosureId !== "string" || !slotEnclosureId.trim()) return null;
-      if (slotEnclosureId === enclosureId) matches.push(slot);
+      // A withheld slot's old link must not claim the disk now in that bay.
+      if (slotEnclosureId === enclosureId
+        && (!state.storageViewsOutdated || getLiveBackedStorageViewSlot(storageView, slot))) matches.push(slot);
     }
     if (matches.length !== 1) return null;
     const slotIndex = matches[0].slot_index;
@@ -2792,7 +2799,7 @@
   }
 
   async function fetchSasFabric(force = false, quiet = true) {
-    if (state.snapshotMode || state.mappingReadbackWarning || !sasFabricPanel) {
+    if (state.snapshotMode || state.mappingReadback || !sasFabricPanel) {
       return;
     }
     const scopeKey = sasFabricScopeKey();
@@ -2865,7 +2872,7 @@
   }
 
   function inventoryScopeMatchesSelection() {
-    return Boolean(!state.mappingReadbackWarning && state.snapshot
+    return Boolean(!state.mappingReadback && state.snapshot
       && state.snapshot.selected_system_id === state.selectedSystemId
       && (!state.selectedEnclosureId || state.snapshot.selected_enclosure_id === state.selectedEnclosureId));
   }
@@ -2926,13 +2933,13 @@
     }
     // A committed write may have returned the pre-write snapshot. Leave the
     // selectors and Refresh available, but not those bays or their counts.
-    const waiting = Boolean(state.mappingReadbackWarning);
+    const waiting = Boolean(state.mappingReadback);
     if (!state.snapshotMode) {
       document.querySelectorAll("main.content-grid, .mapping-health-panel, #inventory-evidence-disclosure")
         .forEach((panel) => panel.classList.toggle("hidden", waiting));
     }
     if (waiting) {
-      detailSecondary.classList.add("hidden");
+      detailSecondary?.classList.add("hidden");
       detailHistoryPanel?.classList.add("hidden");
       hideSlotTooltip();
     }
@@ -2947,7 +2954,7 @@
     const note = document.getElementById("inventory-scope-note");
     if (note) {
       note.classList.toggle("hidden", !unavailable);
-      note.textContent = state.mappingReadbackWarning || (!matched
+      note.textContent = state.mappingReadback?.warning || (!matched
         ? "Still showing the previous enclosure. Bay actions are off until the new one loads. Use Refresh to retry."
         : "Previous storage view. Slot actions are unavailable until its refresh succeeds.");
     }
@@ -3031,15 +3038,18 @@
     return true;
   }
 
+  // A new device name alone is not another disk (#525).
+  function bayHoldsAnotherDisk(before, now) {
+    if (smartDiskIdentity(before) || smartDiskIdentity(now)) return !savedSmartIdentityMatchesLive(before, now);
+    return slotOccupancy(before) !== slotOccupancy(now) || (before?.device_name || "") !== (now?.device_name || "");
+  }
+
   function applySnapshot(snapshot, mappingChanged = false) {
-    const replacingBays = Boolean(state.mappingReadbackWarning);
-    state.mappingReadbackWarning = null;
+    const replacingBays = Boolean(state.mappingReadback);
+    state.mappingReadback = null;
     rememberReusableSnapshot(snapshot);
-    // An unknown disk has no SMART key. Its arrival or removal still changes
-    // what a cached connection map can safely claim about that bay.
-    const bayKeys = (slots) => (slots || []).map((slot) => getSmartCacheKey(slot)
-      || JSON.stringify([slot.slot, slot.present, slot.presence_known, slot.device_name])).sort().join("\n");
-    const previousSmartKeys = bayKeys(state.snapshot.slots);
+    const previousSlots = state.snapshot.slots || [];
+    const previousSmartKeys = previousSlots.map(getSmartCacheKey).sort().join("\n");
     const previousSmartScope = currentSmartPrefetchScopeKey();
     const nextSystemId = snapshot.selected_system_id || state.selectedSystemId;
     state.snapshot = snapshot;
@@ -3049,9 +3059,13 @@
     state.selectedSystemId = nextSystemId;
     state.selectedEnclosureId = snapshot.selected_enclosure_id || null;
     advanceSnapshotExportSourceGeneration();
-    const disksChanged = previousSmartScope !== currentSmartPrefetchScopeKey()
-      || previousSmartKeys !== bayKeys(snapshot.slots);
-    if (disksChanged || mappingChanged) invalidateSmartRequests();
+    const scopeChanged = previousSmartScope !== currentSmartPrefetchScopeKey();
+    if (mappingChanged || scopeChanged
+      || previousSmartKeys !== (snapshot.slots || []).map(getSmartCacheKey).sort().join("\n")) {
+      invalidateSmartRequests();
+    }
+    const disksChanged = scopeChanged || previousSlots.length !== (snapshot.slots || []).length
+      || previousSlots.some((slot) => bayHoldsAnotherDisk(slot, getSlotById(slot.slot)));
     if (!state.snapshotMode && (mappingChanged || disksChanged || replacingBays)) {
       if (mappingChanged) state.smartSummaries = {};
       state.storageViewsOutdated = true;
@@ -3593,6 +3607,7 @@
   }
 
   function refreshStatusMessage(force, reason) {
+    if (reason === "mapping-readback") return state.mappingReadback.warning;
     if (reason === "system-switch" || reason === "enclosure-switch") {
       return "Loading...";
     }
@@ -4064,7 +4079,7 @@
   }
 
   function smartSnapshotMatchesSelection() {
-    if (state.mappingReadbackWarning) return false;
+    if (state.mappingReadback) return false;
     return (!state.selectedSystemId || state.selectedSystemId === state.snapshot.selected_system_id)
       && (!state.selectedEnclosureId || state.selectedEnclosureId === state.snapshot.selected_enclosure_id);
   }
@@ -4313,7 +4328,7 @@
   }
 
   function getSelectedHistoryTarget() {
-    if (state.mappingReadbackWarning) return null;
+    if (state.mappingReadback) return null;
     const selectedStorageView = getSelectedStorageViewRuntime();
     const storageViewSlot = selectedStorageView ? getSelectedStorageViewRuntimeSlot(state.selectedSlot) : null;
     const windowHours = currentHistoryWindowHours();
@@ -4700,9 +4715,7 @@
         generation: state.smartSummaryGeneration,
       };
     }
-    if (state.hoveredSlot === slot.slot) {
-      refreshHoveredTooltip();
-    }
+    refreshHoveredTooltip();
     return Promise.resolve();
   }
 
@@ -5681,7 +5694,7 @@
     return {
       key: String(storageViewSlot.slot_index),
       slot: slotLike,
-      storageViewSlot: liveSlot ? null : storageViewSlot,
+      storageViewSlot: liveSlot && state.storageViewsOutdated ? null : storageViewSlot,
       liveSlot,
       smartEntry: getStorageViewSmartSummaryEntry(view, storageViewSlot) || (liveSlot ? getSmartSummaryEntry(liveSlot) : null),
       historyPayload,
@@ -6032,7 +6045,7 @@
   }
 
   function heatmapHistoryScopeRequest() {
-    if (state.mappingReadbackWarning || (state.selectedStorageViewRuntimeId && state.storageViewsOutdated)) return null;
+    if (state.mappingReadback || (state.selectedStorageViewRuntimeId && state.storageViewsOutdated)) return null;
     if (state.snapshotMode || !state.heatmap.enabled || !heatmapMetricNeedsHistory() || !isHistoryAvailable()) {
       return null;
     }
@@ -6544,7 +6557,7 @@
   }
 
   function refreshHoveredTooltip(anchorElement = null) {
-    if (state.mappingReadbackWarning || state.hoveredSlot === null || !slotTooltipEl) {
+    if (state.mappingReadback || state.hoveredSlot === null || !slotTooltipEl) {
       return;
     }
     const selectedView = getSelectedStorageViewRuntime();
@@ -6557,7 +6570,7 @@
         hideSlotTooltip();
         return;
       }
-      const liveSlot = getLiveBackedStorageViewSlot(selectedView, storageViewSlot);
+      const liveSlot = state.storageViewsOutdated ? getLiveBackedStorageViewSlot(selectedView, storageViewSlot) : null;
       if (!liveSlot && state.storageViewsOutdated) {
         hideSlotTooltip();
         return;
@@ -9159,10 +9172,7 @@
         return;
       }
       if (state.storageViewsOutdated) {
-        const message = state.storageViewsRuntimeError
-          ? "Storage view unavailable. Retry the refresh to inspect this slot."
-          : "Refreshing storage view...";
-        renderEmptyDetailState(message, { showDetailSecondary: false });
+        renderEmptyDetailState(withheldStorageViewText(), { showDetailSecondary: false });
         return;
       }
 
@@ -9777,10 +9787,10 @@
     syncLocation();
   }
 
-  function mappingHealthScope(snapshot, selectedView) {
+  function mappingHealthScope(snapshot, selectedView, liveBays = false) {
     if (selectedView) {
       const slots = (Array.isArray(selectedView.slots) ? selectedView.slots : []).map((slot) => {
-        const live = getLiveBackedStorageViewSlot(selectedView, slot);
+        const live = liveBays ? getLiveBackedStorageViewSlot(selectedView, slot) : null;
         const sourceSlot = live || slot;
         const occupancy = slotOccupancy(sourceSlot);
         return {
@@ -10024,27 +10034,18 @@
     summaryManualMappingCount.textContent = String(summary.manual_mapping_count ?? 0);
     summarySshSlotHintCount.textContent = String(summary.ssh_slot_hint_count ?? 0);
     const selectedView = getSelectedStorageViewRuntime();
-    const countsWithheld = Boolean(selectedView && state.storageViewsOutdated
-      && (!(selectedView.slots || []).length || selectedView.slots.some((slot) => !getLiveBackedStorageViewSlot(selectedView, slot))));
-    if (countsWithheld) {
-      if (mappingHealthSummary) {
-        const message = state.storageViewsRuntimeError
-          ? "Counts unavailable until storage views refresh."
-          : "Refreshing storage view counts...";
-        setTextIfChanged(mappingHealthSummary, `${selectedView.label || selectedView.id || "Selected storage view"}: ${message}`);
-        mappingHealthSummary.dataset.tone = "unknown";
-      }
-      if (mappingHealthEvidence) setTextIfChanged(mappingHealthEvidence, "");
-    } else {
-      const healthScope = mappingHealthScope(state.snapshot, selectedView);
-      const health = summarizeMappingHealth(healthScope.slots, healthScope.layoutSlotCount);
-      if (mappingHealthSummary) {
-        setTextIfChanged(mappingHealthSummary, `${healthScope.label}: ${health.headline}`);
-        mappingHealthSummary.dataset.tone = health.tone;
-      }
-      if (mappingHealthEvidence) {
-        setTextIfChanged(mappingHealthEvidence, mappingHealthSourceNote(healthScope.slots, currentPlatform()));
-      }
+    const withheld = Boolean(selectedView && state.storageViewsOutdated
+      && !(selectedView.slots?.length && selectedView.slots.every((slot) => getLiveBackedStorageViewSlot(selectedView, slot))));
+    const healthScope = mappingHealthScope(state.snapshot, selectedView, state.storageViewsOutdated);
+    const health = withheld
+      ? { headline: withheldStorageViewText(), tone: "unknown" }
+      : summarizeMappingHealth(healthScope.slots, healthScope.layoutSlotCount);
+    if (mappingHealthSummary) {
+      setTextIfChanged(mappingHealthSummary, `${healthScope.label}: ${health.headline}`);
+      mappingHealthSummary.dataset.tone = health.tone;
+    }
+    if (mappingHealthEvidence) {
+      setTextIfChanged(mappingHealthEvidence, withheld ? "" : mappingHealthSourceNote(healthScope.slots, currentPlatform()));
     }
     renderCapabilities();
   }
@@ -10747,12 +10748,13 @@
     const isCurrent = options.isCurrent || (() => true);
     const onRetry = options.onRetry || null;
     const wait = options.wait || waitMs;
+    const limit = options.limit || BUSY_READ_RETRY_LIMIT;
     for (let attempt = 1; ; attempt += 1) {
       try {
         return await read();
       } catch (error) {
         const delayMs = busyReadRetryDelayMs(error);
-        if (delayMs === null || attempt > BUSY_READ_RETRY_LIMIT || !isCurrent()) throw error;
+        if (delayMs === null || attempt > limit || !isCurrent()) throw error;
         if (onRetry) onRetry(attempt, delayMs, error);
         await wait(delayMs);
         // A superseded read ends with its last error; callers ignore it.
@@ -10766,7 +10768,9 @@
   }
 
   function applyStorageViewRuntime(payload) {
-    const hadViewBay = state.selectedStorageViewRuntimeId && selectedSasFabricTrace()?.kind === "bay";
+    // A withheld slot had no bay trace. Pick its default again with the new view.
+    const hadViewBay = state.selectedStorageViewRuntimeId && (selectedSasFabricTrace()?.kind === "bay"
+      || (state.storageViewsOutdated && !selectedSasFabricTrace() && !selectedSasFabricNode()));
     state.storageViewsRuntime = payload || {
       system_id: state.selectedSystemId || state.snapshot.selected_system_id || null,
       system_label: state.snapshot.selected_system_label || state.selectedSystemId || null,
@@ -10784,7 +10788,7 @@
   }
 
   async function fetchStorageViewRuntime(force = false, quiet = true) {
-    if (state.snapshotMode || state.mappingReadbackWarning) {
+    if (state.snapshotMode || state.mappingReadback) {
       return;
     }
     const requestToken = ++state.storageViewsRuntimeRequestToken;
@@ -10845,7 +10849,10 @@
         return;
       }
       state.storageViewsRuntimeError = error.message || String(error);
-      setStatus(`Storage view refresh failed: ${state.storageViewsRuntimeError}. Retry storage views.`, "error");
+      // The note beside the grid names this failure. Keep a refusal or light warning on the status line.
+      if (!replacingBays || !["error", "warning"].includes(statusText.dataset.tone)) {
+        setStatus(`Storage view refresh failed: ${state.storageViewsRuntimeError}. Retry storage views.`, "error");
+      }
     } finally {
       if (isCurrent()) {
         state.storageViewsRuntimeLoading = false;
@@ -10983,7 +10990,9 @@
         ? await readInventory()
         : await retryBusyRead(readInventory, {
           isCurrent: () => refreshToken === state.latestRefreshToken && (!completionIsCurrent || completionIsCurrent()),
-          onRetry: (attempt, delayMs) => setStatus(`${refreshStatusMessage(force, reason)} ${busyReadRetryMessage(attempt, delayMs)}`),
+          // After a write the bays stay hidden, so that read waits for the server.
+          limit: reason === "mapping-readback" ? Infinity : null,
+          onRetry: (attempt, delayMs) => reason === "mapping-readback" || setStatus(`${refreshStatusMessage(force, reason)} ${busyReadRetryMessage(attempt, delayMs)}`),
         });
       if (refreshToken !== state.latestRefreshToken || (completionIsCurrent && !completionIsCurrent())) {
         if (perfRun && state.uiPerf.currentRun?.id === perfRun.id) {
@@ -11006,6 +11015,7 @@
       if (perfRun && state.uiPerf.currentRun?.id === perfRun.id) {
         perfRun.inventoryResponseAt = uiPerfNow();
       }
+      const readback = state.mappingReadback;
       applySnapshot(snapshot);
       invalidateHistoryCaches();
       renderAll();
@@ -11043,6 +11053,7 @@
       if (!background) {
         setStatus("Up to date.");
       }
+      if (readback) setStatus(readback.light || "Up to date.", readback.light ? "warning" : "info");
     } catch (error) {
       if (completionIsCurrent && !completionIsCurrent()) {
         if (perfRun && state.uiPerf.currentRun?.id === perfRun.id) {
@@ -11555,17 +11566,28 @@
 
   function applyMappingChangeSnapshot(mutation, result) {
     const current = mutationContextIsCurrent(mutation);
-    if (!current && mutation.scope !== currentUiScopeKey()) return false;
+    if (!current && mutation.scope !== currentUiScopeKey()) {
+      // Saved views belong to the system, so a write on another shelf outdates them too.
+      if (mutation.systemId === state.selectedSystemId && !state.mappingReadback) {
+        state.storageViewsOutdated = true;
+        renderAll();
+        void fetchStorageViewRuntime(false, true);
+      }
+      return false;
+    }
 
     // Also retire reads started *during* the write. A newer draft, selection
     // or refresh owns the UI, not this reply. Read its shelf again instead.
     state.latestRefreshToken += 1;
-    const warning = result.snapshot?.warnings?.[0];
-    // readback_after_write prepends the warning to the fallback snapshot;
-    // a locate-light warning alone occurs only in the write result.
-    const beforeChange = warning && result.warning?.endsWith(warning);
-    if (!current || beforeChange) {
-      state.mappingReadbackWarning = beforeChange ? result.warning : "Bay assignments changed. Refresh inventory before using these bays.";
+    // readback_after_write puts its warning first in the fallback snapshot. The
+    // write result alone also carries a warning about the locate light.
+    const beforeChange = result.snapshot?.warnings?.[0];
+    const stale = Boolean(beforeChange && result.warning?.endsWith(beforeChange));
+    if (!current || stale) {
+      state.mappingReadback = {
+        warning: stale ? result.warning : "Bay assignments changed. The bays are hidden until they are read again.",
+        light: (stale ? result.warning.slice(0, -beforeChange.length) : result.warning || "").trim(),
+      };
       state.storageViewsOutdated = true;
       state.storageViewsRuntimeRequestToken += 1;
       state.storageViewsRuntimeLoading = false;
@@ -11575,12 +11597,12 @@
       state.smartSummaries = {};
       invalidateHistoryCaches();
       renderScopeAvailability();
-      if (current) {
+      // A refresh that ran in between does not turn the saved form into a new draft.
+      if (mutationContextIsCurrent({ ...mutation, epoch: state.latestRefreshToken })) {
         state.mappingFormDirty = false;
         state.mappingFormScopeKey = null;
       }
-      setStatus(beforeChange ? result.warning : "Bay assignments changed. Reloading the selected bay.", "warning");
-      void refreshSnapshot(false, beforeChange ? "auto-refresh" : "mapping-readback");
+      void refreshSnapshot(false, "mapping-readback");
       return false;
     }
     applySnapshot(result.snapshot, true);
@@ -11639,7 +11661,6 @@
     let succeeded = false;
     try {
       setStatus(`Saving bay assignment for bay ${slot.slot_label}...`);
-      mutation.epoch = ++state.latestRefreshToken;
       const result = await sendScopedRequest(`/api/slots/${slot.slot}/mapping`, {
         method: "POST",
         readUiAuth: true,
@@ -11647,7 +11668,7 @@
       });
       succeeded = true;
       if (!applyMappingChangeSnapshot(mutation, result)) return;
-      setStatus(result.warning || `Saved mapping for slot ${slot.slot_label}.`);
+      setStatus(result.warning || `Saved mapping for slot ${slot.slot_label}.`, result.warning ? "warning" : "info");
     } catch (error) {
       if (!mutationContextIsCurrent(mutation)) return;
       if (Number(error?.status) === 409 && error?.code === "mapping_disk_changed") {
@@ -11700,7 +11721,6 @@
     let succeeded = false;
     try {
       setStatus(`Clearing mapping for slot ${slot.slot_label}...`);
-      mutation.epoch = ++state.latestRefreshToken;
       const queryParams = new URLSearchParams();
       queryParams.set("expected_revision", slot.mapping_clear_revision);
       const result = await sendScopedRequest(
@@ -11710,7 +11730,7 @@
       );
       succeeded = true;
       if (!applyMappingChangeSnapshot(mutation, result)) return;
-      setStatus(result.warning || `Cleared mapping for slot ${slot.slot_label}.`);
+      setStatus(`Cleared mapping for slot ${slot.slot_label}.`);
     } catch (error) {
       if (!mutationContextIsCurrent(mutation)) return;
       if (Number(error?.status) === 409 && error?.code === "mapping_disk_changed") {
@@ -11851,7 +11871,6 @@
         return;
       }
       setStatus(`Importing confirmed mappings from ${file.name}...`);
-      mutation.epoch = ++state.latestRefreshToken;
       const result = await sendScopedRequest("/api/mappings/import", {
         method: "POST",
         readUiAuth: true,
@@ -11864,7 +11883,7 @@
       });
       succeeded = true;
       if (!applyMappingChangeSnapshot(mutation, result)) return;
-      setStatus(result.warning || `Restored ${result.imported} bay assignment${result.imported === 1 ? "" : "s"}.`);
+      setStatus(`Restored ${result.imported} bay assignment${result.imported === 1 ? "" : "s"}.`);
     } catch (error) {
       if (!mutationContextIsCurrent(mutation)) return;
       if (Number(error?.status) === 409 && error?.code === "mapping_import_bays_changed") {
@@ -11933,17 +11952,11 @@
     if (state.snapshotMode) {
       return;
     }
-    const matchesViewSlot = (idx) => idx !== null && idx !== undefined
-      && (!state.selectedStorageViewRuntimeId
-        ? idx === slot.slot
-        : getLiveBackedStorageViewSlot(getSelectedStorageViewRuntime(), getSelectedStorageViewRuntimeSlot(idx))?.slot === slot.slot);
     const cacheKey = getSmartCacheKey(slot);
     if (!cacheKey) return;
     const entry = state.smartSummaries[cacheKey];
     if (isSmartEntryInFlight(entry) || isSmartEntryCurrent(entry)) {
-      if (matchesViewSlot(state.hoveredSlot)) {
-        refreshHoveredTooltip();
-      }
+      refreshHoveredTooltip();
       return;
     }
 
@@ -11954,9 +11967,7 @@
       requestedAt: Date.now(),
       generation: state.smartSummaryGeneration,
     };
-    if (matchesViewSlot(state.hoveredSlot)) {
-      refreshHoveredTooltip();
-    }
+    refreshHoveredTooltip();
     try {
       const payload = await sendScopedRequest(`/api/slots/${slot.slot}/smart`, { signal: smartSummaryRequestSignal() });
       if (state.smartSummaries[cacheKey] !== owner) return;
@@ -11979,12 +11990,14 @@
       };
     }
 
-    if (matchesViewSlot(state.selectedSlot)) {
+    // A saved chassis can number its bays differently.
+    const selectedLive = state.selectedStorageViewRuntimeId
+      ? getLiveBackedStorageViewSlot(getSelectedStorageViewRuntime(), getSelectedStorageViewRuntimeSlot(state.selectedSlot))?.slot
+      : state.selectedSlot;
+    if (selectedLive === slot.slot) {
       renderDetail();
     }
-    if (matchesViewSlot(state.hoveredSlot)) {
-      refreshHoveredTooltip();
-    }
+    refreshHoveredTooltip();
     if (state.heatmap.enabled) {
       refreshHeatmapTileOverlays();
     }

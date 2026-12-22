@@ -115,7 +115,7 @@ test("mapping source tokens are shown as plain labels in the bay details", () =>
 test("mapping health scope follows the selected saved view", () => {
   const { mappingHealthScope, summarizeMappingHealth } = loadFunctions(
     APP_SOURCE,
-    ["slotOccupancy", "isLiveStyledStorageView", "getLiveBackedStorageViewSlot", "mappingHealthScope", "summarizeMappingHealth"],
+    ["slotOccupancy", "mappingHealthScope", "summarizeMappingHealth"],
   );
   const scope = mappingHealthScope(
     {
