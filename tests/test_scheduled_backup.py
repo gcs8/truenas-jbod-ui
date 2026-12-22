@@ -864,11 +864,14 @@ class BackupJobsReadOnlyHistoryTests(unittest.TestCase):
         from history_service.store import HistoryStore
 
         HistoryStore(str(self.db))
+        with closing(sqlite3.connect(self.db)) as history:
+            root = history.execute("SELECT rootpage FROM sqlite_master WHERE name = 'slot_events'").fetchone()[0]
         healthy = self.db.read_bytes()
         page = healthy[:100] + b"\xff" * 100 + healthy[200:]
-        found_after_the_copy = healthy[:-4096] + b"\xff" * 4096
+        table = (root - 1) * 4096
+        found_after_the_copy = healthy[:table] + b"\xff" * 100 + healthy[table + 100:]
         for payload in (page, found_after_the_copy, b"damaged header!" * 50, b""):
-            with self.subTest(start=payload[:16], end=payload[-4:]):
+            with self.subTest(damage="data page" if payload is found_after_the_copy else payload[:16]):
                 self.db.write_bytes(payload)
                 self._both_jobs(success=False)
                 self.assertEqual(self.db.read_bytes(), payload)
