@@ -115,13 +115,14 @@ The common flow is:
 
 ### Existing systems
 
-Use `Load Into Form` to pull one saved system into the editor.
+Click a saved system (or pick it under **Selected system**) to load it into
+the editor.
 
-Use `Start Fresh` when you want to create a new system entry instead of
+Use **New system** when you want to create a new system entry instead of
 editing an existing one.
 
-Use `Delete System` when you want to remove the saved config entry. Pair it
-with the `Delete + Purge History` checkbox when you really want a clean break
+Use **Delete** when you want to remove the saved config entry. Pair it
+with the **Also delete its history** checkbox when you really want a clean break
 instead of keeping the old sidecar rows around for later adoption or orphan
 cleanup.
 
@@ -267,7 +268,7 @@ unreadable sysfs or a survey limit leaves the existing SES-only map available.
 For VMware ESXi, the Admin service now keeps the setup intentionally narrower:
 
 - the recommended saved SSH user stays `root`
-- `Password Only / No Key` is a first-class option when the host is using
+- **Password only (no key)** is a first-class option when the host is using
   direct root password auth instead of a mounted key
 - the path stays read-only and SSH-only
 - the Linux one-time bootstrap and sudoers preview flow stay disabled because

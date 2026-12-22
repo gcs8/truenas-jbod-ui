@@ -12,15 +12,15 @@ If you are unsure whether to purge or adopt history, stop and export the backup 
 
 The `Existing Systems` panel provides two delete actions.
 
-### Delete System
+### Delete
 
-`Delete System` removes the saved configuration entry and leaves matching history rows in place. Use it when you plan to recreate the system with the same ID or adopt its history into another saved system.
+`Delete` removes the saved configuration entry and leaves matching history rows in place. Use it when you plan to recreate the system with the same ID or adopt its history into another saved system.
 
 If you recreate the system with the same `system_id`, the old history continues to match it.
 
-### Delete + Purge History
+### Delete with Also delete its history
 
-`Delete + Purge History` removes the saved configuration entry and deletes matching history rows. Use it only when you want a clean start and no longer need that history.
+Checking `Also delete its history` before selecting `Delete` removes the saved configuration entry and deletes matching history rows. Use it only when you want a clean start and no longer need that history.
 
 Segmented history operations fail closed because these delete, purge, and adopt actions do not rewrite immutable segments. Use the version-checked recovery tools in [Segmented history v2](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/SEGMENTED_HISTORY_V2.md) and publish a complete replacement catalog generation.
 
@@ -195,14 +195,14 @@ rolling back across such a change. Take the backup before upgrading; see
 ### Rename a system
 
 1. Save the replacement system under the new `system_id`.
-2. Delete the old system with `Delete System`. Do not purge its history.
+2. Delete the old system with `Delete`. Leave `Also delete its history` unchecked.
 3. Run `Adopt Removed System History` from the old ID to the new ID.
 4. Verify the target system's history.
 
 ### Start with no old history
 
 1. Export a full backup if you may need the data later.
-2. Select `Delete + Purge History` for the saved system.
+2. Check `Also delete its history` and select `Delete` for the saved system.
 3. Add the system again.
 4. Verify that its new history starts cleanly.
 

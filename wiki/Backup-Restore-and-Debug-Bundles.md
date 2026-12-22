@@ -41,7 +41,7 @@ For a migration:
 2. Start the target Docker deployment with separate local directories.
 3. Choose the bundle in Admin on the target deployment.
    Supply the original passphrase if the archive is encrypted.
-4. Select `Import Backup`. The Admin service inspects the exact bytes and shows
+4. Select `Restore from backup`. The Admin service inspects the exact bytes and shows
    the observed encryption mode, selected groups, and aggregate counts.
 5. Confirm that inspection. Import then requires the short-lived, single-use
    receipt and rehashes the same bytes before any service stop or restore parse.

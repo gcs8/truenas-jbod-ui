@@ -44,6 +44,21 @@ PROCEDURAL_ENV_KEYS = {
     "TMPDIR",
     "USER",
 }
+FIRST_INSTALL_DOCS = (
+    "README.md",
+    "wiki/Quick-Start.md",
+    "wiki/Docker-and-GHCR-Deployment.md",
+)
+STABLE_WRAP_PATTERN = re.compile(r"^RELEASE_WRAP_(\d+)\.(\d+)\.(\d+)\.md$")
+COMPOSE_URL_VERSION_PATTERN = re.compile(
+    r"https://raw\.githubusercontent\.com/gcs8/truenas-jbod-ui/(v\d+\.\d+\.\d+)/docker-compose\.yml"
+)
+IMAGE_TAG_VERSION_PATTERN = re.compile(
+    r"JBOD_UI_IMAGE=ghcr\.io/gcs8/truenas-jbod-ui:(v\d+\.\d+\.\d+)"
+)
+HOME_INSTALL_VERSION_PATTERN = re.compile(
+    r"(?i)(?:new installations?|beginner installation)[^.]*?`(v\d+\.\d+\.\d+)`"
+)
 RUNTIME_CREATED_PATHS = {".env", "compose.yaml"}
 UNSLOP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("em dash", re.compile("—")),
@@ -184,6 +199,87 @@ def fetch_external(url: str, *, timeout_seconds: float, max_attempts: int) -> st
     return last_error
 
 
+def latest_published_release(root: Path) -> str | None:
+    best: tuple[int, int, int] | None = None
+    for folder in (root / "docs", root / "docs" / "archive"):
+        if not folder.is_dir():
+            continue
+        for path in folder.glob("RELEASE_WRAP_*.md"):
+            match = STABLE_WRAP_PATTERN.match(path.name)
+            if not match:
+                continue
+            text = path.read_text(encoding="utf-8")
+            rows = [line.split("|") for line in text.splitlines() if line.startswith("| GHCR publish verification |")]
+            if (
+                len(rows) == 1
+                and [cell.strip() for cell in rows[0][1:3]] == ["GHCR publish verification", "yes"]
+                and rows[0][4].strip() == "Pass"
+            ):
+                version = tuple(int(part) for part in match.groups())
+                if best is None or version > best:
+                    best = version
+    if best is None:
+        return None
+    return f"v{best[0]}.{best[1]}.{best[2]}"
+
+
+def _read_setup_builder_tag(path: Path) -> str | None:
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=path.as_posix())
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "TAG":
+                    if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                        return node.value.value
+    return None
+
+
+def check_install_versions(root: Path) -> list[str]:
+    latest = latest_published_release(root)
+    if latest is None:
+        return ["no published stable release wrap found under docs/"]
+    errors: list[str] = []
+    for relative_path in FIRST_INSTALL_DOCS:
+        path = root / relative_path
+        if not path.is_file():
+            errors.append(f"{relative_path}: missing first-install document")
+            continue
+        text = path.read_text(encoding="utf-8")
+        compose_versions = COMPOSE_URL_VERSION_PATTERN.findall(text)
+        if not compose_versions:
+            errors.append(f"{relative_path}: missing pinned docker-compose.yml URL")
+        for version in compose_versions:
+            if version != latest:
+                errors.append(f"{relative_path}: docker-compose.yml URL pins {version}, expected {latest}")
+        image_versions = IMAGE_TAG_VERSION_PATTERN.findall(text)
+        if not image_versions:
+            errors.append(f"{relative_path}: missing pinned JBOD_UI_IMAGE tag")
+        for version in image_versions:
+            if version != latest:
+                errors.append(f"{relative_path}: JBOD_UI_IMAGE pins {version}, expected {latest}")
+
+    home_path = root / "wiki/Home.md"
+    if not home_path.is_file():
+        errors.append("wiki/Home.md: missing home page")
+    else:
+        normalized_home = " ".join(home_path.read_text(encoding="utf-8").split())
+        home_versions = HOME_INSTALL_VERSION_PATTERN.findall(normalized_home)
+        if not home_versions:
+            errors.append("wiki/Home.md: missing new-installation version pin")
+        for version in home_versions:
+            if version != latest:
+                errors.append(f"wiki/Home.md: new installation pins {version}, expected {latest}")
+
+    builder_path = root / "scripts/build_setup_builder.py"
+    if not builder_path.is_file():
+        errors.append("scripts/build_setup_builder.py: missing setup builder script")
+    else:
+        builder_tag = _read_setup_builder_tag(builder_path)
+        if builder_tag != latest:
+            errors.append(f"scripts/build_setup_builder.py: TAG is {builder_tag!r}, expected {latest!r}")
+    return errors
+
+
 def check_docs(
     root: Path,
     *,
@@ -311,6 +407,8 @@ def check_docs(
             errors.append(f"README/Wiki does not reference {docs_path}")
         if not any(path == wiki_path for _document, path in screenshot_refs):
             errors.append(f"README/Wiki does not reference {wiki_path}")
+
+    errors.extend(check_install_versions(root))
 
     if check_external:
         for url in sorted(external_urls):
