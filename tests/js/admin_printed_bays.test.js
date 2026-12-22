@@ -183,14 +183,17 @@ test("a saved chassis view prints the numbers of the live shelf behind it (#2061
   assert.equal(printed(["zero"], { profile_id: "by-hand" }), 1, "bays assigned by hand don't follow the shelf");
 });
 
-test("the preview puts a saved drive in a slot only if the view's mode uses it (#2074)", () => {
+test("the preview names saved drives in the page's order: serials, addresses, names (#2074)", () => {
   const shown = (binding) => {
-    const p = page({ view: { kind: "nvme_carrier", template_id: "m2", binding: { serials: ["SANITIZED-A"], ...binding } } });
+    const p = page({ view: { kind: "nvme_carrier", template_id: "m2", binding } });
     p.renderStorageViews();
     p.paint();
-    return p.node("setup-storage-view-preview-grid").innerHTML.includes("SANITIZED-A");
+    const html = p.node("setup-storage-view-preview-grid").innerHTML;
+    return [...html.matchAll(/storage-view-binding-summary">([^<]*)</g)].map((match) => match[1]);
   };
-  assert.equal(shown({ mode: "pool", pool_names: ["fast"] }), false);
-  assert.equal(shown({ mode: "pool", pool_names: [" "] }), true, "no pool named: the other values count");
-  for (const mode of ["auto", "serial", "hybrid"]) assert.equal(shown({ mode, pool_names: ["fast"] }), true, mode);
+  const saved = { serials: ["SER-B"], pcie_addresses: ["ADDR-B", "ADDR-A"], device_names: ["name-b", "name-a"] };
+  for (const mode of ["auto", "serial", "hybrid", "pool"]) {
+    assert.deepEqual(shown({ ...saved, mode, pool_names: ["fast"] }), ["SER-B", "ADDR-A"], mode);
+  }
+  assert.deepEqual(shown({ mode: "pool", device_names: ["name-b", "name-a"] }), ["name-b", "name-a"]);
 });

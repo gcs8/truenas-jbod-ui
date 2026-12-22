@@ -3272,24 +3272,12 @@
   function storageViewPreviewBindingValue(storageView, slotValue) {
     const orderedSlots = orderedStorageViewSlotIndices(storageView);
     const logicalIndex = orderedSlots.findIndex((candidate) => Number(candidate) === Number(slotValue));
-    // Like used_values() on the server: with a pool named, Pool mode uses nothing else (#2074).
-    const onlyPools = storageView?.binding?.mode === "pool" && storageView.binding.pool_names?.some((name) => String(name).trim());
-    if (logicalIndex < 0 || onlyPools) {
+    if (logicalIndex < 0) {
       return "";
     }
-    const preferredDevice = storageView?.binding?.device_names?.[logicalIndex];
-    if (preferredDevice) {
-      return preferredDevice;
-    }
-    const preferredSerial = storageView?.binding?.serials?.[logicalIndex];
-    if (preferredSerial) {
-      return preferredSerial;
-    }
-    const preferredAddress = storageView?.binding?.pcie_addresses?.[logicalIndex];
-    if (preferredAddress) {
-      return preferredAddress;
-    }
-    return "";
+    // The page's order, saved_values() on the server: serials, then addresses, then names.
+    const { serials, pcie_addresses: addresses, device_names: names } = storageView?.binding || {};
+    return serials?.[logicalIndex] || addresses?.[logicalIndex] || names?.[logicalIndex] || "";
   }
 
   function collectStorageViewMeta(storageView) {

@@ -4950,7 +4950,7 @@ class InventoryService(
 
         remaining_candidates = list(enumerate(available_candidates))
         ordered_candidates: list[dict[str, Any]] = []
-        for field_name, token in used_values(storage_view.binding):
+        for field_name, token in saved_values(storage_view.binding):
             matched_for_token = [
                 (index, candidate)
                 for index, candidate in remaining_candidates

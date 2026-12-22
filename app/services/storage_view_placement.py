@@ -26,7 +26,11 @@ def saved_values(binding: StorageViewBindingConfig) -> list[tuple[str, str]]:
 
 
 def used_values(binding: StorageViewBindingConfig) -> list[tuple[str, str]]:
-    """The saved values that the view's mode uses. They alone decide its drives, slots and warnings (#2074)."""
+    """The saved values that the view's mode uses (#2074).
+
+    They alone decide which drives belong to the view, which slot is held and
+    which serial is reported missing. The order follows all ``saved_values``.
+    """
     values = saved_values(binding)
     if binding.mode == "serial":
         return [item for item in values if item[0] != "pool"]
@@ -43,7 +47,8 @@ def place_candidates(
     """Slots, the saved serials that are missing, and the drives that did not fit.
 
     A slot is a drive, the missing serial it is held for, or None when empty.
-    ``saved`` is ``used_values``: its first kind decides the slots, in saved order.
+    ``ordered`` follows every saved value. ``saved`` is ``used_values``: its first
+    kind keeps its slots, in saved order. A pool keeps none.
     """
     matched: dict[str, list[Candidate]] = defaultdict(list)
     for candidate in ordered:
