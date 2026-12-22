@@ -354,3 +354,82 @@ test("temperature vs view average uses a fixed symmetric range, not the observed
   const high = api.heatmapIntensity(context.records.get("1"), context);
   assert.ok(Math.abs(high - low) <= 0.06, `a 1 C spread must stay near neutral, got ${low} and ${high}`);
 });
+
+test("heat-map legend bar reverses for every low-polarity metric and matches tile colours (#2013)", () => {
+  const legendRule = /\.heatmap-legend\.heatmap-legend-reversed\s+\.heatmap-legend-bar\s*\{([^}]*)\}/.exec(STYLE_SOURCE);
+  assert.ok(legendRule, "reversed legend gradient rule must exist");
+  assert.match(legendRule[1], /linear-gradient\(270deg,\s*#2f6ebb,\s*#2cab67 30%,\s*#d7b62b 68%,\s*#d24a4a\)/);
+
+  const makeLegend = () => {
+    const classes = new Set();
+    return { classes, classList: { toggle: (name, force) => (force ? classes.add(name) : classes.delete(name)) } };
+  };
+  const legend = makeLegend();
+  const state = { heatmap: { enabled: true, metric: "attention_score", sensitivity: 1, historyMode: "current", timeframeHours: 24, loading: false, error: null, freshness: null }, history: { loading: false, checked: true } };
+  const nullEls = Object.fromEntries([
+    "heatmapToggleButton", "heatmapControls", "heatmapMetricSelect", "heatmapMetricField", "heatmapMetricContext",
+    "heatmapTimeframeField", "heatmapTimeframeSelect", "heatmapPlaybackField", "heatmapPlaybackSelect",
+    "heatmapScaleField", "heatmapScaleSlider", "heatmapScaleValue", "heatmapScrubField", "heatmapScrubSlider",
+    "heatmapScrubValue", "heatmapLegendMin", "heatmapLegendMax", "heatmapLegendStatus",
+  ].map((name) => [name, null]));
+  const api = loadFunctions([
+    "renderHeatmapControls", "normalizeHeatmapMetricSelection", "heatmapMetricDefinitions", "heatmapMetricDefinition",
+    "heatmapMetricSupportsTimeline", "heatmapTimelineActive", "heatmapMetricNeedsHistory", "heatmapIntensity",
+    "heatmapRgbForIntensity", "interpolateRgb", "normalizeHeatmapScaleSensitivity", "formatHeatmapScaleSensitivity", "setTextIfChanged",
+  ], {
+    state,
+    ...nullEls,
+    HEATMAP_HISTORY_MODE_TIMELINE: "timeline",
+    HEATMAP_HISTORY_MODE_CURRENT: "current",
+    HEATMAP_HISTORY_METRIC_IDS: new Set(["read_rate", "write_rate"]),
+    HEATMAP_DEFAULT_METRIC: "attention_score",
+    HEATMAP_DEFAULT_SCALE_SENSITIVITY: 1,
+    HEATMAP_MIN_SCALE_SENSITIVITY: 0.5,
+    HEATMAP_MAX_SCALE_SENSITIVITY: 2,
+    heatmapLegend: legend,
+    renderHeatmapLegendBands() {},
+    formatMetricBytes: (v) => `${v} B`,
+    formatHistoryRateValue: (v) => `${v} B/hr`,
+    formatReadWriteRatioValue: (v) => `${v}`,
+    roundHeatmapValue: (v) => v,
+    buildHeatmapContext() {
+      const metric = api.heatmapMetricDefinition(state.heatmap.metric);
+      return {
+        metric, min: Array.isArray(metric.fixedRange) ? metric.fixedRange[0] : 0, max: Array.isArray(metric.fixedRange) ? metric.fixedRange[1] : 100,
+        sensitivity: 1, temperatureBands: metric.id === "temperature_c", bandSummary: null, playbackTimeline: [], playbackIndex: null, playbackTimestampMs: null,
+      };
+    },
+  });
+
+  const metrics = api.heatmapMetricDefinitions();
+  const lowPolarity = metrics.filter((metric) => metric.polarity === "low");
+  assert.ok(lowPolarity.length >= 2, "expected at least two low-polarity metrics");
+  assert.deepEqual(
+    lowPolarity.map((metric) => metric.id).sort(),
+    ["endurance_remaining_percent", "estimated_remaining_bytes_written"],
+  );
+
+  for (const metric of metrics) {
+    state.heatmap.metric = metric.id;
+    api.renderHeatmapControls();
+    const isLow = metric.polarity === "low";
+    const isBanded = metric.id === "temperature_c";
+    assert.equal(
+      legend.classes.has("heatmap-legend-reversed"),
+      isLow && !isBanded,
+      `${metric.id} legend reversal mismatch`,
+    );
+    if (!isBanded) {
+      const ctx = { metric, min: 0, max: 100, sensitivity: 1 };
+      const minRgb = Array.from(api.heatmapRgbForIntensity(api.heatmapIntensity({ value: 0 }, ctx)));
+      const maxRgb = Array.from(api.heatmapRgbForIntensity(api.heatmapIntensity({ value: 100 }, ctx)));
+      if (isLow) {
+        assert.deepEqual(minRgb, [210, 74, 74], `${metric.id} min value must be red`);
+        assert.deepEqual(maxRgb, [47, 110, 187], `${metric.id} max value must be blue`);
+      } else {
+        assert.deepEqual(minRgb, [47, 110, 187], `${metric.id} min value must be blue`);
+        assert.deepEqual(maxRgb, [210, 74, 74], `${metric.id} max value must be red`);
+      }
+    }
+  }
+});

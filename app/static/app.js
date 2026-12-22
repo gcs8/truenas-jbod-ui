@@ -6253,6 +6253,7 @@
     }
     const legendBands = Boolean(heatmapContext.temperatureBands);
     heatmapLegend?.classList.toggle("heatmap-legend-banded", legendBands);
+    heatmapLegend?.classList.toggle("heatmap-legend-reversed", !legendBands && activeMetric.polarity === "low");
     renderHeatmapLegendBands(legendBands ? heatmapContext.bandSummary : null);
     if (heatmapLegendMin) {
       setTextIfChanged(heatmapLegendMin, Number.isFinite(heatmapContext.min) ? activeMetric.format(heatmapContext.min) : "Low");

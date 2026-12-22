@@ -827,3 +827,81 @@ for (const { view, open } of CARD_CASES) {
     expect(errors).toEqual([]);
   });
 }
+
+test("low-polarity heat-map legend reverses to match tile colours on main and card views (#2013)", async ({ page }) => {
+  await page.setViewportSize({ width: 1600, height: 1000 });
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  const wearSmart = (slot) => ({
+    available: true,
+    temperature_c: 38,
+    smart_health_status: "PASSED",
+    endurance_remaining_percent: slot === 0 ? 0 : 100,
+    endurance_used_percent: slot === 0 ? 0 : 100,
+    estimated_remaining_bytes_written: slot === 0 ? 0 : 1e14,
+  });
+
+  for (const [label, pageFixture, query] of [
+    ["main", fixture, ""],
+    ["card view nvme-carrier-x4", cardFixture, "?storage_view_id=nvme-carrier-x4"],
+  ]) {
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    await page.route("**/*", async (route) => {
+      const request = route.request();
+      const url = new URL(request.url());
+      if (url.origin !== "https://synthetic.invalid") throw new Error(`Unexpected external request ${url.origin}`);
+      if (url.pathname === "/") return route.fulfill({ contentType: "text/html", body: pageFixture.html });
+      if (url.pathname.startsWith("/static/")) {
+        const file = path.join(root, "app", url.pathname);
+        return fs.existsSync(file) ? route.fulfill({ path: file }) : route.fulfill({ status: 404, body: "" });
+      }
+      let data = { ok: true, available: false };
+      if (url.pathname === "/api/inventory") data = pageFixture.snapshot;
+      if (url.pathname === "/api/storage-views") data = pageFixture.runtime || { system_id: "synthetic-system", views: [] };
+      const viewSmart = /^\/api\/storage-views\/[^/]+\/slots\/(\d+)\/smart$/.exec(url.pathname);
+      if (viewSmart) data = wearSmart(Number(viewSmart[1]));
+      if (url.pathname === "/api/slots/smart-batch") {
+        const requested = JSON.parse(request.postData() || "{}").slots || [];
+        data = { summaries: requested.map((slot) => ({ slot, summary: wearSmart(slot) })) };
+      }
+      const single = /^\/api\/slots\/(\d+)\/smart$/.exec(url.pathname);
+      if (single) data = wearSmart(Number(single[1]));
+      return route.fulfill({ contentType: "application/json", body: JSON.stringify(data) });
+    });
+
+    await page.goto(`https://synthetic.invalid/${query}`);
+    await page.locator("#auto-refresh-toggle").uncheck();
+    await page.locator("#heatmap-toggle-button").click();
+
+    for (const [metric, reversed] of [
+      ["endurance_remaining_percent", true],
+      ["estimated_remaining_bytes_written", true],
+      ["endurance_used_percent", false],
+    ]) {
+      await page.locator("#heatmap-metric-select").selectOption(metric);
+      await expect(page.locator('#slot-grid [data-slot="0"]')).toHaveClass(/heatmap-active/);
+      await expect(page.locator('#slot-grid [data-slot="1"]')).toHaveClass(/heatmap-active/);
+      await page.evaluate(() => new Promise((done) => requestAnimationFrame(done)));
+      const state = await page.evaluate(() => {
+        const legend = document.getElementById("heatmap-legend");
+        const bar = legend.querySelector(".heatmap-legend-bar");
+        return {
+          reversed: legend.classList.contains("heatmap-legend-reversed"),
+          bg: getComputedStyle(bar).backgroundImage,
+          rgb0: document.querySelector('#slot-grid [data-slot="0"]').style.getPropertyValue("--heatmap-rgb"),
+          rgb1: document.querySelector('#slot-grid [data-slot="1"]').style.getPropertyValue("--heatmap-rgb"),
+        };
+      });
+      expect(state.reversed, `${label} ${metric} reversed class`).toBe(reversed);
+      expect(state.bg, `${label} ${metric} gradient direction`).toContain(reversed ? "270deg" : "90deg");
+      if (reversed) {
+        expect(state.rgb0, `${label} ${metric} low value is red`).toBe("210, 74, 74");
+        expect(state.rgb1, `${label} ${metric} high value is blue`).toBe("47, 110, 187");
+      } else {
+        expect(state.rgb0, `${label} ${metric} low value is blue`).toBe("47, 110, 187");
+        expect(state.rgb1, `${label} ${metric} high value is red`).toBe("210, 74, 74");
+      }
+    }
+  }
+  expect(errors).toEqual([]);
+});
