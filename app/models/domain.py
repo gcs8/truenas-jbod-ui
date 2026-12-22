@@ -1511,6 +1511,8 @@ class SSHKeyGenerateRequest(BaseModel):
 
 
 class SystemSetupBootstrapRequest(BaseModel):
+    # Trust follows the saved system, not the optional source of sudo commands.
+    system_id: str | None = Field(default=None, max_length=128)
     platform: Literal["core", "scale", "linux", "quantastor", "esxi", "ipmi"] = "core"
     host: str
     port: int = 22

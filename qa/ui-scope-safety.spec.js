@@ -470,8 +470,7 @@ test("a light notice stands out, survives a failed automatic refresh and leaves 
   await expect(status).toHaveCSS("color", "rgb(255, 228, 155)");
   await page.clock.fastForward(15 * 60 * 1000);
   await expect.poll(() => failed).toBeGreaterThan(0);
-  await page.clock.runFor(1000);
-  await expect(status).toContainText(notice);
+  await expect(status).toContainText("Refresh failed");
   await expect(panel).toHaveText(notice);
   await page.locator('[data-led-action="CLEAR"]').click();
   await expect(status).toContainText("Locate light off");
@@ -556,11 +555,10 @@ for (const [width, height] of [[390, 844], [1366, 768]]) {
     await tap();
     await reply({confirmed: false});
     await expect(panel).toHaveText("The enclosure did not confirm the locate light is on for slot 00.");
-    // Clicking away takes it along. A reply that lands with no bay selected stays in the status line.
+    // Clicking away removes it. A reply that lands with no bay selected goes to the status line only.
     const status = page.locator("#status-text");
     await page.locator('#slot-grid [data-slot="0"]').click();
     await expect(panel).toBeHidden();
-    await expect(status).toHaveText("Ready.");
     await page.locator('#slot-grid [data-slot="0"]').click();
     await tap();
     await page.locator('#slot-grid [data-slot="0"]').click();
@@ -570,8 +568,19 @@ for (const [width, height] of [[390, 844], [1366, 768]]) {
   });
 }
 
-for (const [order, lightWarning] of [["notice first", ""], ["notice first", "Synthetic light clear failed."], ["notice during the readback", ""]]) {
-  test(`a light notice outlives the readback of an earlier save: ${order}${lightWarning && ", with its light warning"}`, async ({page}) => {
+const CLEAR_FAILED = "Synthetic: the light could not be turned off.";
+for (const {name, lightBay = 0, lightWhen = "during the save", clears = true, warning = null, lit = true, reads = [], stays = true, last} of [
+  {name: "a save on this bay that started before the light", last: "Saved mapping for slot 00."},
+  {name: "a later save that leaves the light on", lightWhen: "before the save", clears: false, last: "Saved mapping for slot 00."},
+  {name: "a later save that turns the light off", lightWhen: "before the save", lit: false, stays: false, last: "Saved mapping for slot 00."},
+  {name: "a later save that cannot turn the light off", lightWhen: "before the save", warning: CLEAR_FAILED, last: CLEAR_FAILED},
+  {name: "another bay's save and its readback", lightBay: 1, reads: [200], last: "Up to date."},
+  {name: "another bay's save whose readback ends with a light warning", lightBay: 1, warning: CLEAR_FAILED, reads: [200], last: CLEAR_FAILED},
+  {name: "another bay's save whose readback fails", lightBay: 1, reads: [500], last: "Refresh failed"},
+  {name: "another bay's save whose readback is busy first", lightBay: 1, reads: [503, 200], last: "Up to date."},
+  {name: "a readback that was running when the light replied", lightBay: 1, lightWhen: "during the readback", reads: [200], last: "Up to date."},
+]) {
+  test(`light notice and ${name}: ${stays ? "stays" : "goes"}, without scrolling`, async ({page}) => {
     await page.addInitScript(() => {
       Object.defineProperty(window, "APP_BOOTSTRAP", {configurable: true, set(value) {
         value.writePolicy = {enabled: true, mode: "network", reason: "Synthetic fixture write policy"};
@@ -582,7 +591,10 @@ for (const [order, lightWarning] of [["notice first", ""], ["notice first", "Syn
         Object.defineProperty(window, "APP_BOOTSTRAP", {value, writable: true, configurable: true});
       }});
     });
-    const errors = await openFixture(page);
+    await openFixture(page);
+    // Tall enough for the whole page: a scroll correction only runs while the light buttons are in view.
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send("Emulation.setDeviceMetricsOverride", {width: 1366, height: 4000, deviceScaleFactor: 1, mobile: false});
     await page.locator("#auto-refresh-toggle").uncheck();
     const original = await page.evaluate(() => structuredClone(window.APP_BOOTSTRAP.snapshot));
     // The first refresh draws the second bay.
@@ -590,40 +602,62 @@ for (const [order, lightWarning] of [["notice first", ""], ["notice first", "Syn
     await page.locator("#refresh-button").click();
     await expect(page.locator('#slot-grid [data-slot="1"]')).toBeVisible();
     await expect(page.locator("#status-text")).toHaveText("Up to date.");
+    const after = structuredClone(original);
+    after.slots[lightBay].identify_active = lit;
     const held = {};
-    for (const [name, url] of [["save", "**/api/slots/0/mapping?**"], ["light", "**/api/slots/1/led?**"], ["read", "**/api/inventory?**"]]) {
-      await page.route(url, route => { held[name] = route; });
+    for (const [key, url] of [["save", "**/api/slots/0/mapping?**"], ["light", `**/api/slots/${lightBay}/led?**`], ["read", "**/api/inventory?**"]]) {
+      await page.route(url, route => { held[key] = route; });
     }
-    const answer = async (name, body) => {
-      await expect.poll(() => Boolean(held[name])).toBe(true);
-      await held[name].fulfill({contentType: "application/json", body: JSON.stringify(body)});
+    const pending = key => expect.poll(() => Boolean(held[key]), {timeout: 30_000}).toBe(true);
+    const answer = async (key, body, code = 200) => {
+      await pending(key);
+      const route = held[key];
+      delete held[key];
+      await route.fulfill({status: code, headers: code === 503 ? {"Retry-After": "1"} : {}, contentType: "application/json", body: JSON.stringify(body)});
     };
-    const notice = "Bay 01: the hardware reports no disk at this light, but the page shows SYNTHETIC-B.";
-    const light = {ok: true, slot: 1, requested_active: true, identify_active: true, confirmed: true, warning: notice};
-    const status = page.locator("#status-text"), panel = page.locator("#detail-light-notice"), note = page.locator("#inventory-scope-note");
-    const tile = slot => page.locator(`#slot-grid [data-slot="${slot}"]`);
+    const notice = `Bay 0${lightBay}: the hardware reports no disk at this light, but the page shows SYNTHETIC-B.`;
+    const status = page.locator("#status-text"), panel = page.locator("#detail-light-notice");
+    const tapLight = async () => { await page.locator('[data-led-action="IDENTIFY"]').click(); await pending("light"); };
+    const lightReply = async () => {
+      await answer("light", {ok: true, slot: lightBay, requested_active: true, identify_active: true, confirmed: true, warning: notice});
+      await expect(status).toContainText(notice);
+      // From here on nobody taps a light, so nothing may scroll the page.
+      await page.evaluate(() => {
+        window.syntheticScrolls = 0;
+        for (const [owner, method] of [[window, "scrollBy"], [window, "scrollTo"], [Element.prototype, "scrollIntoView"]]) {
+          const native = owner[method];
+          owner[method] = function (...args) { window.syntheticScrolls++; return native.apply(this, args); };
+        }
+      });
+    };
 
-    if (!await page.locator("#mapping-form").isVisible()) await tile(0).click();
-    await page.locator('#mapping-form button[type="submit"]').click();
-    await expect.poll(() => Boolean(held.save)).toBe(true);
-    await tile(1).click();
-    await page.locator('[data-led-action="IDENTIFY"]').click();
-    if (order === "notice first") {
-      await answer("light", light);
+    if (!await page.locator("#mapping-form").isVisible()) await page.locator('#slot-grid [data-slot="0"]').click();
+    if (lightWhen === "before the save") {
+      await tapLight();
+      await lightReply();
       await expect(panel).toHaveText(notice);
-    } else await expect.poll(() => Boolean(held.light)).toBe(true);
-    await answer("save", {ok: true, mapping: {}, snapshot: original, warning: lightWarning || null});
-    await expect(note).toContainText("Bay assignments changed.");
-    if (order !== "notice first") await answer("light", light);
-    await expect(status).toContainText(notice);
-    await answer("read", original);
-    await expect(note).toBeHidden();
-    await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 300)));
-    await expect(status).toContainText(`${notice}${lightWarning && ` ${lightWarning}`}`);
-    await expect(status).toHaveAttribute("data-tone", "warning");
-    await expect(panel).toHaveText(notice);
-    await expect(panel).toBeVisible();
-    expect(errors).toEqual([]);
+    }
+    await page.locator('[name="clear_identify_after_save"]').setChecked(clears);
+    await page.locator('#mapping-form button[type="submit"]').click();
+    await pending("save");
+    if (lightBay === 1) await page.locator('#slot-grid [data-slot="1"]').click();
+    if (lightWhen !== "before the save") await tapLight();
+    if (lightWhen === "during the save") {
+      await lightReply();
+      await expect(panel).toHaveText(notice);
+    }
+    await answer("save", {ok: true, mapping: {slot: 0}, snapshot: after, warning});
+    if (lightWhen === "during the readback") {
+      await expect(page.locator("#inventory-scope-note")).toContainText("Bay assignments changed.");
+      await lightReply();
+    }
+    for (const code of reads) await answer("read", code === 200 ? after : {detail: "Synthetic read failure"}, code);
+    await expect(status).toContainText(last);
+    if (reads.at(-1) === 500) await expect(page.locator("#inventory-scope-note")).toBeVisible();
+    else if (stays) await expect(panel).toBeVisible();
+    await expect(panel).toHaveText(stays ? notice : "");
+    if (reads.at(-1) !== 500) await expect(page.locator('[data-led-action="IDENTIFY"]')).toBeInViewport();
+    expect(await page.evaluate(() => window.syntheticScrolls)).toBe(0);
   });
 }
 

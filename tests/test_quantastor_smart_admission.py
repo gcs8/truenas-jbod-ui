@@ -160,6 +160,20 @@ class QuantastorSmartIdentityTests(unittest.TestCase):
                 with self.assertRaises(_SmartIdentityConflict):
                     service._parse_smart_payload_for_slot(bay, json.dumps({"logical_unit_id": "0x" + "5b" * 8}))
 
+    def test_scale_sata_lun_must_match_the_ata_wwn(self) -> None:
+        service = _service("scale")
+        wwn = {"naa": 5, "oui": 0x00ABCD, "id": 0x123456780}
+        lun = f"5{wwn['oui']:06x}{wwn['id']:09x}"
+        payload = json.dumps({"device": {"protocol": "ATA"}, "wwn": wwn})
+        ssh = ParsedSSHData()
+        disk = service._build_disk_records([{"name": "sda", "lunid": lun, "bus": "SATA"}], ssh, {}, {})[0]
+        bay = service._build_slot_view(0, 0, 0, {}, {}, disk, None, ssh, {}, set())
+        self.assertEqual(bay.logical_unit_id, lun)
+        service._parse_smart_payload_for_slot(bay, payload)
+        bay.logical_unit_id = "synthetic-hba-lun"
+        with self.assertRaises(_SmartIdentityConflict):
+            service._parse_smart_payload_for_slot(bay, payload)
+
     def test_unusable_slot_lun_does_not_contradict_a_valid_reading(self) -> None:
         service = _service()
         for value in ("N/A", "unknown", "none", "NA", "0", "0-0", "0" * 16):
@@ -187,7 +201,9 @@ class QuantastorSmartIdentityTests(unittest.TestCase):
             ({"wwn": "", "scsiId": ""}, "/dev/sda", None),
             ({"wwn": None, "scsiId": None}, "/dev/sda", None),
             ({"wwn": "N/A", "scsiId": scsi}, scsi, scsi),
+            ({"wwn": "N/A", "scsiId": scsi, "devicePath": None}, scsi, scsi),
             ({"wwn": "N/A", "scsiId": scsi, "devicePath": "/dev/sdb"}, scsi, scsi),
+            ({"wwn": "N/A", "scsiId": scsi, "devicePath": f"/dev/disk/by-id/scsi-{scsi}"}, f"scsi-{scsi}", scsi),
             ({"eui64": "unknown", "scsiId": scsi}, scsi, scsi),
             ({"wwn": f" {opaque} ", "scsiId": "t10.ATA   SYNTHETIC"}, opaque, opaque),
             ({"wwn": "N/A", "scsiId": "x" * 256}, "x" * 256, "x" * 256),
@@ -429,6 +445,22 @@ class QuantastorSavedSlotDetailTests(unittest.TestCase):
         slot = _slot_from_record(service._build_quantastor_disk_records(raw, "node-a")[0])
         service._apply_persisted_slot_details([slot])
         return service, slot
+
+    def test_saved_placeholder_ids_require_independent_disk_identity(self) -> None:
+        service = _service()
+        raw = _raw(disks=[dict(DISK_A, wwn="N/A", scsiId="3" + "5a" * 8)])
+        bays, *_ = service._correlate_quantastor(raw, [], "node-a", ParsedSSHData())
+        bay = bays[0]
+        old = bay.model_copy(update={"logical_unit_id": "N/A", "gptid": "N/A"})
+        self._save(old, SmartSummaryView(available=True, logical_unit_id="N/A", power_on_hours=42), legacy=True)
+        service.slot_detail_store = SlotDetailStore(self.path)
+        for serial in (None, "SANITIZED-OTHER"):
+            self.assertIsNone(service._build_persisted_smart_summary(bay.model_copy(update={"serial": serial})))
+        saved = service._build_persisted_smart_summary(bay)
+        if saved is None:
+            self.fail("Matching serial lost the saved reading")
+        self.assertEqual(saved.logical_unit_id, bay.logical_unit_id)
+        self.assertEqual(saved.power_on_hours, 42)
 
     def _loader_reads(self, service: InventoryService, slot: SlotView) -> list[list[str]]:
         """The device lists the real QuantaStor loader hands to the SSH boundary.
