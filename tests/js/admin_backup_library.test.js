@@ -1754,18 +1754,17 @@ test("library restore attempts reachable local apply despite offline hint", asyn
   assert.equal(fixture.library.state.restoreInspection, null);
 });
 
-test("library keeps the damaged file name and a committed cleanup warning together", async () => {
+test("library restore names the damaged history file it set aside", async () => {
   const fixture = restoreFixture({ imported: () => jsonResponse(200, restoreResult({
     restored_history_database: true,
     set_aside_history_files: ["history.db.damaged-before-restore-test"],
-    cleanup_warning: "Cleanup incomplete.",
   })) });
   await fixture.prepare();
   await fixture.library.actions.restoreImport();
   assert.match(fixture.elements.dialog.querySelector(".backup-dialog-result").textContent,
-    /Restored.*damaged-before-restore-test.*Cleanup incomplete/s);
-  assert.match(fixture.banners.at(-1)[0], /damaged-before-restore-test.*Cleanup incomplete/);
-  assert.equal(fixture.banners.at(-1)[1], "error");
+    /Restored.*damaged-before-restore-test/s);
+  assert.match(fixture.banners.at(-1)[0], /damaged-before-restore-test/);
+  assert.equal(fixture.banners.at(-1)[1], "info");
 });
 
 test("library restore deliberate retry requires a fresh inspection and confirmation", async () => {

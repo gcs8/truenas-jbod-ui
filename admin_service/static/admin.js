@@ -6512,7 +6512,7 @@
       requireMutationResult(validBackupRestoreResult(payload), "backup restore");
       const kept = Array.isArray(payload.set_aside_history_files) ? payload.set_aside_history_files.filter(Boolean) : [];
       const detail = kept.length ? ` Set aside damaged history files: ${kept.join(", ")}.` : "";
-      return { ...payload, restoreDetail: payload.cleanup_warning ? `${detail} ${payload.cleanup_warning}` : detail };
+      return { ...payload, restoreDetail: detail };
     } catch (error) {
       // An ok:false 2xx is not the route's documented pre-apply refusal.
       if ((error.status >= 200 && error.status < 300)
@@ -7661,7 +7661,7 @@
       if (!outcome.ok) {
         setBanner(`Full backup imported from ${file.name}, but ${outcome.sentence} Use the Start button in the import result.${extraDetail}`, "error");
       } else if (extraDetail) {
-        setBanner(`Full backup imported from ${file.name}.${extraDetail}`, payload.cleanup_warning ? "error" : "info");
+        setBanner(`Full backup imported from ${file.name}.${extraDetail}`, "info");
       } else {
         setBanner(`Full backup imported from ${file.name}.`, "success");
       }

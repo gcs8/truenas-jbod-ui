@@ -1060,7 +1060,7 @@
               if (detail) node.append(detail);
             }
             setBanner(outcome.ok ? `Backup restored.${detail}` : `Backup restored, but ${outcome.sentence}${detail}`,
-              !outcome.ok || payload.cleanup_warning ? "error" : detail ? "info" : "success");
+              !outcome.ok ? "error" : detail ? "info" : "success");
             const passphrase = els.dialog?.querySelector("#backup-restore-passphrase");
             if (passphrase) passphrase.value = "";
           }

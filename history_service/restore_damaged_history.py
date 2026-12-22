@@ -54,6 +54,10 @@ def _present(main: Path) -> list[Path]:
     return [path for suffix in _SUFFIXES if path_entry_exists(path := Path(f"{main}{suffix}"))]
 
 
+def _is_special(path: Path) -> bool:
+    return not stat.S_ISREG(path.lstat().st_mode)
+
+
 def _same(path: Path, expected: os.stat_result | None) -> bool:
     """Whether ``path`` is still the file seen earlier, or still absent."""
     try:
@@ -77,9 +81,27 @@ def _reports_damage(connection: sqlite3.Connection) -> bool:
     except UnicodeDecodeError:
         return True
     except sqlite3.Error as error:
-        return _code(error) not in _NOT_DAMAGE
-    codes = re.findall(r"error code[ =](\d+)", result)
-    return result != "ok" and not any(int(code) & 0xFF in _NOT_DAMAGE for code in codes)
+        if _code(error) in _NOT_DAMAGE:
+            raise
+        return True
+    if any(int(code) & 0xFF in _NOT_DAMAGE for code in re.findall(r"error code[ =](\d+)", result)):
+        raise sqlite3.OperationalError(result)
+    return result != "ok"
+
+
+def _has_open_log(main: Path) -> bool:
+    """Whether opening the database could make SQLite replay and delete a file.
+
+    A finished journal is empty or starts with a zero byte.
+    """
+    for suffix in ("-journal", "-wal"):
+        try:
+            with open(f"{main}{suffix}", "rb") as stream:
+                if stream.read(1) not in (b"", b"\0"):
+                    return True
+        except OSError:
+            continue
+    return False
 
 
 def _is_damaged(main: Path, scratch: Path) -> bool:
@@ -87,15 +109,16 @@ def _is_damaged(main: Path, scratch: Path) -> bool:
 
     History itself is only read, and no file appears next to it. The copy is
     opened like the snapshot's source: SQLite checks less on a read-only file.
-    If the copy fails, or a running writer changes the files each time, the
-    snapshot decides, as it does without this check.
+    If the check cannot run, a database with an open journal or log counts as
+    damaged: it is set aside unopened, so nothing in it can be lost. Otherwise,
+    or if a running writer changes the files each time, the snapshot decides.
     """
     def state() -> dict[Path, tuple[int, int, int]]:
         found = {path: path.stat() for path in _present(main) if not path.name.endswith("-shm")}
         return {path: (info.st_ino, info.st_size, info.st_mtime_ns) for path, info in found.items()}
 
-    try:
-        for _ in range(3):
+    for _ in range(3):
+        try:
             before = state()
             with TemporaryDirectory(dir=scratch, ignore_cleanup_errors=True) as folder:
                 for path in before:
@@ -106,8 +129,10 @@ def _is_damaged(main: Path, scratch: Path) -> bool:
                 return False
             if state() == before:
                 return True
-    except (OSError, sqlite3.Error):
-        pass
+        except FileNotFoundError:
+            continue  # A running writer finished with its journal.
+        except (OSError, sqlite3.Error):
+            return _has_open_log(main)
     return False
 
 
@@ -116,13 +141,15 @@ def rollback_copy(store: HistoryStore, directory: Path) -> tuple[Path | None, Da
     present = _present(main)
     checked = main.lstat() if main in present else None
     interrupted = main.parent.exists() and any(_is_record(main, name) for name in os.listdir(main.parent))
-    if interrupted or (present and (checked is None or _is_damaged(main, directory.parent))):
+    # SQLite refuses a sidecar that is a link. Leave that to it, and never move one.
+    linked = any(_is_special(path) for path in present if path != main)
+    if interrupted or (present and not linked and (checked is None or _is_damaged(main, directory.parent))):
         return None, DamagedHistory(store, checked)
     try:
-        return (store._create_rollback_snapshot(directory) if present else None), None
+        return (store._create_rollback_snapshot(directory) if checked else None), None
     except sqlite3.DatabaseError as error:
         # Only if the check could not run, for example without space for a copy.
-        if _code(error) not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+        if linked or _code(error) not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
             raise
         return None, DamagedHistory(store, checked)
 
@@ -208,9 +235,11 @@ class DamagedHistory:
             raise ValueError("The History database was replaced during the restore. Restore the backup again.")
         names = sorted(os.listdir(self.main.parent))
         self.earlier = [self.main.with_name(name) for name in names if _is_record(self.main, name)]
-        stems = tuple(record.name.removesuffix(".pending") for record in self.earlier)
         self.kept = [str(self.main.with_name(name)) for name in names
-                     if stems and name.startswith(stems) and not name.endswith(".pending")]
+                     if self.earlier and name.startswith(self.main.name + _PREFIX) and not name.endswith(".pending")]
+        for live in _present(self.main):
+            if _is_special(live):
+                raise ValueError(f"{live.name} is not a regular file. Remove it, then restore the backup again.")
         self._record_intent()
         try:
             for live in reversed(_present(self.main)):
@@ -234,7 +263,7 @@ class DamagedHistory:
         try:
             self.store._publish_quarantine_intent(self.intent)
         except OSError as error:
-            if not self.moved and not isinstance(error, FileExistsError):
+            if not self.cleared and not self.moved and not isinstance(error, FileExistsError):
                 self.intent.unlink(missing_ok=True)
             raise ValueError(f"Cannot save History recovery record {self.intent.name}: {error.strerror}.") from error
         self.intent_info = self.intent.lstat()
@@ -263,7 +292,7 @@ class DamagedHistory:
             self._clear(*self.earlier)
 
     def rollback(self) -> None:
-        if not self.moved and self.intent_info is None:
+        if not self.cleared and not self.moved and self.intent_info is None:
             return
         try:
             with self.store._lock:

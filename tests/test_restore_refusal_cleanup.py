@@ -1006,6 +1006,12 @@ os._exit(0)
             HistoryStore(str(self.live))
         self.assertIn(kept.name, str(caught.exception))
         self.assertFalse(self.live.exists())
+        # A failed final sync takes the new database back and stays recoverable.
+        with self.assertRaisesRegex(OSError, "sync failed"), _ImportActivationTransaction({"history": self.incoming}) as tx:
+            tx.activate_history(self.store, "history")
+            with patch.object(self.store, "_fsync_directory", side_effect=[OSError("sync failed"), None, None, None]):
+                tx.commit()
+        self.assertFalse(self.live.exists())
         # The message says to restore again. That works and names the first set.
         self.assertIn(str(kept), self._restore())
         self.assertEqual(kept.read_bytes(), b"damaged history" * 20)
@@ -1079,6 +1085,29 @@ os._exit(0)
                         self.assertEqual(len(files), 1 if mode == "DELETE" and finished else 2)
                         kept = self._restore()
                         self.assertEqual([_digest(Path(path)) for path in kept], files if damaged else [])
+
+    def test_without_space_for_the_check_an_open_log_is_set_aside_unopened(self) -> None:
+        for suffix, magic in (("-journal", b"\xd9\xd5\x05\xf9\x20\xa1\x63\xd7"), ("-wal", b"\x37\x7f\x06\x82")):
+            with self.subTest(suffix=suffix):
+                Path(f"{self.live}-shm").unlink(missing_ok=True)
+                self.live.write_bytes(b"damaged history" * 20)
+                log = Path(f"{self.live}{suffix}")
+                log.write_bytes(magic + b"\0" * 508)
+                files = [_digest(self.live), _digest(log)]
+                with patch.object(shutil, "copyfile", side_effect=OSError(errno.ENOSPC, "No space left on device")):
+                    kept = self._restore()
+                self.assertEqual([_digest(Path(path)) for path in kept], files)
+
+    def test_linked_sidecar_is_not_followed_or_moved(self) -> None:
+        self.live.write_bytes(b"damaged history" * 20)
+        outside = self.root / "outside"
+        outside.write_bytes(b"outside file")
+        link = Path(f"{self.live}-wal")
+        link.symlink_to(outside)
+        with self.assertRaises(sqlite3.DatabaseError):
+            self._restore()
+        self.assertEqual((self.live.read_bytes(), link.readlink()), (b"damaged history" * 20, outside))
+        self.assertEqual(outside.read_bytes(), b"outside file")
 
     def test_damage_without_the_sqlite_heading_is_set_aside(self) -> None:
         with closing(sqlite3.connect(self.live)) as db, db:

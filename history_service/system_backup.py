@@ -760,7 +760,6 @@ class _ImportActivationTransaction:
         self._created_parents: list[Path] = []
         self._sibling_artifacts: dict[Path, Literal["file", "directory"]] = {}
         self.damage: DamagedHistory | None = None
-        self.cleanup_warning: str | None = None
         self._protected_history_keys = (
             self._history_artifact_keys(history_store) if history_store is not None else frozenset()
         )
@@ -851,9 +850,6 @@ class _ImportActivationTransaction:
                 self._finalize_commit()
                 self._cleanup_root()
             except Exception as cleanup_error:
-                if self.damage is not None:
-                    self.cleanup_warning = f"Restore committed. Cleanup incomplete; inspect {self.root}."
-                    return False
                 raise RuntimeError(
                     "Import activation cleanup is incomplete; recovery material was "
                     f"preserved at {self.root}: {cleanup_error}"
@@ -3619,8 +3615,6 @@ class SystemBackupService:
                         )
                         transaction.remove_import_seals()
                         marker = None
-                    if transaction.cleanup_warning:
-                        result["cleanup_warning"] = transaction.cleanup_warning
                     return result
             except Exception:
                 get_settings.cache_clear()

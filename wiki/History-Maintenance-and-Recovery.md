@@ -137,7 +137,8 @@ live database. If SQLite can read or recover it, the restore replaces it as
 usual; a leftover journal or log does not stop that. If the database is
 damaged, Admin sets it aside with its journal, WAL and SHM files as
 `*.damaged-before-restore-*`, and the restore goes on. It does the same with a
-journal or log whose database is missing. Both restore screens list the paths.
+journal or log whose database is missing, and with a database that has an
+unfinished journal or a log when there is no space for the private copy. Both restore screens list the paths.
 These files are never deleted automatically. Keep each set together, and
 delete it only when you have checked the restored data and a fresh backup and
 need nothing more from the old files.
