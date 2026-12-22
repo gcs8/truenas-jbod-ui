@@ -525,6 +525,7 @@ class InventorySnapshot(BaseModel):
     enclosures: list[EnclosureOption] = Field(default_factory=list)
     platform_context: dict[str, Any] = Field(default_factory=dict)
     warnings: list[str] = Field(default_factory=list)
+    stale_notice: str | None = Field(default=None, exclude_if=lambda value: value is None)
     sources: dict[str, SourceStatus] = Field(default_factory=dict)
     capabilities: dict[str, PlatformCapability] = Field(default_factory=dict)
     summary: InventorySummary = Field(default_factory=InventorySummary)

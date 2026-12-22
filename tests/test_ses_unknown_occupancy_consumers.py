@@ -276,6 +276,7 @@ OCCUPANCY_READ_ALLOWLIST = {
     ("admin_service/static/admin_backup_model.js", "secretStateText"): (2, "`present` is a secret file on disk, not a bay"),
     ("app/services/inventory.py", "InventoryService._build_slot_view"): (2, "producer: decides occupancy from raw evidence and sets presence_known"),
     ("app/services/ses_presence.py", "DescriptorPresence.append_address"): (1, "producer: combines votes in a raw SES descriptor, before any slot view"),
+    ("app/services/inventory.py", "InventoryService._correlate_linux_host"): (1, "light notice only for an explicit empty reading; unread says nothing"),
     ("app/services/inventory.py", "InventoryService._correlate_esxi_host"): (1, "producer: a whole StorCLI census decides raw empty evidence"),
     ("app/services/inventory.py", "InventoryService._merge_quantastor_ses_candidate"): (2, "producer: copies the SES candidate decision as one"),
     ("app/services/bay_lights.py", "slot_has_live_empty_evidence"): (2, "producer: raw hint dict feeding the empty gate"),
