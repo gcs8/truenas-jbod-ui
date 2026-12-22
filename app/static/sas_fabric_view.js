@@ -3292,7 +3292,7 @@
           [linuxSes ? "HCTL" : "Remote", linuxSes ? seed.pathState?.scsi_hctl : storageFabric ? null : expanderPhy?.remote_phy],
           [linuxSes ? "Transport" : "Handle", linuxSes ? [seed.pathState?.transport_protocol, seed.pathState?.target_port_protocol].filter(Boolean).join(" / ") : storageFabric ? null : mprDevice?.handle],
           ["Parent", linuxSes || storageFabric ? null : mprDevice?.parent],
-          ["HBA's disk slot", linuxSes || storageFabric ? null : mprDevice?.mpr_slot],
+          ["Disk slot (HBA)", linuxSes || storageFabric ? null : mprDevice?.mpr_slot],
           ["Events", linuxSes || storageFabric ? null : diagnosticSummary(linkDiagnostics)],
         ],
         hoverFacts: [
