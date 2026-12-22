@@ -201,6 +201,7 @@
     setupProfile: document.getElementById("setup-profile"),
     setupMakeDefault: document.getElementById("setup-make-default"),
     setupPlatformHelp: document.getElementById("setup-platform-help"),
+    setupPinStatus: document.getElementById("setup-pin-status"),
     setupPlatformRequirements: document.getElementById("setup-platform-requirements"),
     setupTruenasHost: document.getElementById("setup-truenas-host"),
     setupVerifySsl: document.getElementById("setup-verify-ssl"),
@@ -223,6 +224,7 @@
     setupBmcHelp: document.getElementById("setup-bmc-help"),
     setupInspectTlsButton: document.getElementById("setup-inspect-tls-button"),
     setupTrustRemoteTlsButton: document.getElementById("setup-trust-remote-tls-button"),
+    setupAddPinnedTlsButton: document.getElementById("setup-add-pinned-tls-button"),
     setupTlsTrustPill: document.getElementById("setup-tls-trust-pill"),
     setupTlsTrustDetail: document.getElementById("setup-tls-trust-detail"),
     setupTlsInspectionMeta: document.getElementById("setup-tls-inspection-meta"),
@@ -1875,6 +1877,23 @@
   }
 
   function syncVerifySslHelp() {
+    const saved = getSystemById(state.loadedSystemId);
+    const pinned = draftPinsLeaf();
+    const inspected = Boolean(state.tlsInspection?.leaf?.sha256_fingerprint);
+    if (elements.setupPinStatus) {
+      elements.setupPinStatus.textContent = saved?.tls_pin_leaf
+        ? (pinned ? "Certificate pinning is on. Only certificates in the pin file are accepted. Use Show certificate to replace it or add another controller."
+          : "Certificate pinning is on now. Saving these changes will turn it off.")
+        : (pinned ? "Saving will pin this server's certificate. Compare its SHA-256 fingerprint on the box itself first."
+          : ["core", "scale", "quantastor"].includes(currentSetupPlatform()) ? "Certificate pinning is off." : "");
+    }
+    if (elements.setupTrustRemoteTlsButton) {
+      elements.setupTrustRemoteTlsButton.textContent = pinned ? "Replace saved certificate" : "Pin this certificate";
+      elements.setupTrustRemoteTlsButton.classList.toggle("hidden", pinned && !inspected);
+    }
+    if (elements.setupAddPinnedTlsButton) {
+      elements.setupAddPinnedTlsButton.classList.toggle("hidden", !(pinned && inspected));
+    }
     if (!elements.setupVerifySslHelp) {
       return;
     }
@@ -1883,7 +1902,7 @@
     if (elements.setupVerifySsl?.checked) {
       elements.setupVerifySslHelp.textContent = customBundlePath
         ? `Certificate checks are on, using ${customBundlePath}.${serverName ? ` The certificate must be issued for ${serverName}.` : ""}`
-        : `Certificate checks are on.${serverName ? ` The certificate must be issued for ${serverName}.` : ""} If your NAS uses a self-signed certificate, use 'Trust this server's certificate' below.`;
+        : `Certificate checks are on.${serverName ? ` The certificate must be issued for ${serverName}.` : ""} If your NAS uses a self-signed certificate, use 'Pin this certificate' below.`;
       return;
     }
     elements.setupVerifySslHelp.textContent = "Certificate checks are off. Anyone on the network could impersonate this server.";
@@ -1985,7 +2004,8 @@
             selectedSystem.ha_enabled ? `${Array.isArray(selectedSystem.ha_nodes) ? selectedSystem.ha_nodes.length : 0} HA nodes` : null,
             selectedSystem.verify_ssl ? "TLS verify on" : "TLS verify off",
             selectedSystem.tls_server_name ? `Verify as: ${selectedSystem.tls_server_name}` : null,
-            selectedSystem.tls_ca_bundle_path ? "Custom TLS trust bundle" : "System/public trust only",
+            selectedSystem.tls_pin_leaf ? "Server certificate pinned"
+              : selectedSystem.tls_ca_bundle_path ? "Custom TLS trust bundle" : "System/public trust only",
             selectedSystem.ssh_enabled ? "SSH enabled" : "SSH optional",
           ].filter(Boolean)
         : [];
@@ -5437,6 +5457,7 @@
     retireAdminEditorControls();
     state.setupEditorGeneration = (state.setupEditorGeneration || 0) + 1;
     state.loadedSystemId = null;
+    state.trustedLeafPath = null;
     state.selectedProfileId = "";
     state.tlsInspection = null;
     state.lastTlsValidation = null;
@@ -5609,6 +5630,7 @@
     state.setupEditorGeneration = (state.setupEditorGeneration || 0) + 1;
     state.setupDirty = false;
     state.loadedSystemId = system.id || null;
+    state.trustedLeafPath = null;
     state.selectedExistingSystemId = system.id || state.selectedExistingSystemId;
     state.selectedProfileId = system.default_profile_id || "";
     state.haNodes = normalizeHaNodes(system.ha_nodes || []);
@@ -5826,6 +5848,7 @@
       }),
       verify_ssl: Boolean(elements.setupVerifySsl?.checked),
       tls_ca_bundle_path: elements.setupTlsCaBundlePath?.value?.trim() || null,
+      tls_pin_leaf: draftPinsLeaf(),
       tls_server_name: collectTlsServerName() || null,
       enclosure_filter: elements.setupEnclosureFilter?.value?.trim() || null,
       ssh_enabled: sshEnabled,
@@ -5920,6 +5943,18 @@
     };
   }
 
+  function draftPinsLeaf() {
+    const platform = elements.setupPlatform?.value || "core";
+    const saved = state.loadedSystemId ? getSystemById(state.loadedSystemId) : null;
+    const savedPath = saved?.tls_ca_bundle_path?.trim();
+    const path = elements.setupTlsCaBundlePath?.value?.trim() || savedPath;
+    return Boolean(path && elements.setupVerifySsl?.checked
+      && ["core", "scale", "quantastor"].includes(platform)
+      && (!saved || saved.platform === platform)
+      && !/^http:\/\//i.test(elements.setupTruenasHost?.value?.trim())
+      && (path === state.trustedLeafPath || (saved?.tls_pin_leaf && path === savedPath)));
+  }
+
   // Programmatic edits do not emit input/change. Compare only submitted values,
   // synchronously around each mutation, so same-value suggestions remain no-ops.
   // Never retain this snapshot across an await or use it to replace visit/revision
@@ -5993,6 +6028,7 @@
       for (const control of [
         elements.setupInspectTlsButton,
         elements.setupTrustRemoteTlsButton,
+        elements.setupAddPinnedTlsButton,
         elements.setupTlsImportCaButton,
       ]) {
         if (control) control.disabled = Boolean(state.sessionStopped);
@@ -6046,6 +6082,7 @@
           api_password: setupPayload.api_password,
           verify_ssl: setupPayload.verify_ssl,
           tls_ca_bundle_path: setupPayload.tls_ca_bundle_path,
+          tls_pin_leaf: setupPayload.tls_pin_leaf,
           tls_server_name: setupPayload.tls_server_name,
           ssh_enabled: setupPayload.ssh_enabled,
           ssh_host: setupPayload.ssh_host,
@@ -6972,6 +7009,7 @@
       if (!owner.owns()) return;
       state.tlsInspection = payload.inspection || null;
       renderTlsInspection();
+      syncVerifySslHelp();
       syncTlsServerNameHelp();
       renderTlsServerNameSuggestions();
       const validityWarning = tlsLeafValidityWarning(payload.inspection?.leaf);
@@ -7001,15 +7039,24 @@
     }
   }
 
-  async function trustRemoteTlsCertificate() {
+  async function trustRemoteTlsCertificate(mode = "replace") {
+    const addMode = mode === "add";
     const host = collectTlsTargetHost();
     if (!host) {
       setBanner("Enter the HTTPS host first.", "error");
       return;
     }
+    const existingPath = addMode
+      ? (elements.setupTlsCaBundlePath?.value?.trim()
+        || (typeof getSystemById === "function" ? getSystemById(state.loadedSystemId)?.tls_ca_bundle_path?.trim() : "")
+        || null)
+      : null;
     const owner = captureTlsEditorOperation("tls-trust-remote", host);
     if (elements.setupTrustRemoteTlsButton) {
       elements.setupTrustRemoteTlsButton.disabled = true;
+    }
+    if (elements.setupAddPinnedTlsButton) {
+      elements.setupAddPinnedTlsButton.disabled = true;
     }
     if (elements.setupTlsImportResult) {
       elements.setupTlsImportResult.textContent = `Saving the presented remote certificate material for ${host}...`;
@@ -7023,6 +7070,8 @@
           timeout_seconds: 10,
           system_id: elements.setupSystemId?.value?.trim() || null,
           bundle_name: suggestedTlsBundleName(),
+          ...(state.tlsInspection?.leaf?.sha256_fingerprint ? { expected_fingerprint: state.tlsInspection.leaf.sha256_fingerprint } : {}),
+          ...(addMode ? { mode: "add", existing_bundle_path: existingPath } : {}),
           tls_server_name: owner.serverName || null,
         }),
       });
@@ -7030,6 +7079,12 @@
       // verify-SSL state into the form that is open now.
       if (!owner.owns()) return;
       const draftBefore = setupDraftSnapshot();
+      if (payload.tls_pin_leaf && !payload.validation?.validated) {
+        throw new Error(buildTlsValidationSuggestion(payload.validation) || "The certificate could not be verified.");
+      }
+      if (payload.tls_pin_leaf === true) {
+        state.trustedLeafPath = payload.bundle_path;
+      }
       state.tlsInspection = payload.inspection || state.tlsInspection;
       if (elements.setupTlsCaBundlePath) {
         elements.setupTlsCaBundlePath.value = payload.bundle_path || "";
@@ -7051,7 +7106,11 @@
       const validationDetail = buildTlsValidationSuggestion(payload.validation);
       if (elements.setupTlsImportResult) {
         elements.setupTlsImportResult.textContent = trusted
-          ? `Saved the presented remote certificate material to ${payload.bundle_path} and verified it for ${payload.validation?.host || host}.`
+          ? (addMode
+            ? (payload.added === false
+              ? `This server certificate is already in the pin file (${payload.certificate_count} pinned). Save changes to keep any other edits.`
+              : `Added this server certificate to the pin file (${payload.certificate_count} of 4 pinned). Compare its SHA-256 fingerprint on the box itself before saving.`)
+            : `Verified the server certificate for ${payload.validation?.host || host}. Compare its SHA-256 fingerprint on the box itself before saving.`)
           : `Saved the presented remote certificate material to ${payload.bundle_path}, but the validation check still needs attention. ${validationDetail || ""}${leftOff ? " Certificate checks were left off." : " Certificate checks are still on, so refreshes will fail until this passes."}`.trim();
       }
       setBanner(
@@ -7067,8 +7126,13 @@
       }
       setBanner(`Saving the remote certificate material failed: ${error.message || error}`, "error");
     } finally {
-      if (owner.latest() && elements.setupTrustRemoteTlsButton) {
-        elements.setupTrustRemoteTlsButton.disabled = Boolean(state.sessionStopped);
+      if (owner.latest()) {
+        if (elements.setupTrustRemoteTlsButton) {
+          elements.setupTrustRemoteTlsButton.disabled = Boolean(state.sessionStopped);
+        }
+        if (elements.setupAddPinnedTlsButton) {
+          elements.setupAddPinnedTlsButton.disabled = Boolean(state.sessionStopped);
+        }
       }
     }
   }
@@ -7142,6 +7206,7 @@
         return;
       }
       const draftBefore = setupDraftSnapshot();
+      state.trustedLeafPath = null;
       if (elements.setupTlsCaBundlePath) {
         elements.setupTlsCaBundlePath.value = payload.bundle_path || "";
       }
@@ -8504,6 +8569,7 @@
       if (ownsDraft()) {
         state.setupDirty = false;
         state.loadedSystemId = result.system?.id || state.loadedSystemId;
+        state.trustedLeafPath = null;
         if (state.selectedExistingSystemId === selectedSystemId) {
           state.selectedExistingSystemId = result.system?.id || state.selectedExistingSystemId;
         }
@@ -9060,8 +9126,15 @@
         syncApiSecretReentry();
       });
     });
+    elements.setupTruenasHost?.addEventListener("input", () => {
+      state.tlsInspection = null;
+      renderTlsInspection();
+      syncVerifySslHelp();
+      syncApiSecretReentry();
+    });
     // The platform is part of the API credential authority too.
     elements.setupPlatform?.addEventListener("change", () => {
+      syncVerifySslHelp();
       syncApiSecretReentry();
     });
     elements.setupTlsServerNameSuggestions?.addEventListener("click", (event) => {
@@ -9082,7 +9155,10 @@
       void inspectTlsCertificate();
     });
     elements.setupTrustRemoteTlsButton?.addEventListener("click", () => {
-      void trustRemoteTlsCertificate();
+      void trustRemoteTlsCertificate("replace");
+    });
+    elements.setupAddPinnedTlsButton?.addEventListener("click", () => {
+      void trustRemoteTlsCertificate("add");
     });
     elements.setupTlsCaPickButton?.addEventListener("click", () => {
       elements.setupTlsCaFile?.click();

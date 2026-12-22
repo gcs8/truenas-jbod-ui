@@ -6,6 +6,7 @@
   for (const p of m.platforms) el('platform').add(new Option(labels[p], p));
   el('profile').add(new Option('Detect the layout', ''));
   for (const [id, name] of Object.entries(m.profiles)) el('profile').add(new Option(name, id));
+  if (!m.pinsLeaf) el('pinHelp').textContent = 'The selected release checks the exact certificate only during installation, not while the app runs.';
   const form = document.querySelector('form');
   for (const [key, value] of Object.entries(initial)) {
     if (el(key).type === 'radio') form.elements.namedItem(key).value = value;

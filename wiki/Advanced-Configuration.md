@@ -74,6 +74,13 @@ TRUENAS_TLS_SERVER_NAME=truenas.example.test
 
 Use the DNS name on the certificate for `TRUENAS_TLS_SERVER_NAME`.
 
+For CORE, SCALE and QuantaStor, `truenas.tls_pin_leaf: true` requires every
+verified HTTPS connection to match an exact certificate in
+`tls_ca_bundle_path` (one to four PEM certificates, 128 KiB total). Manage
+pins and HA pairs from Admin (**Show certificate**, then **Pin this
+certificate**, **Replace saved certificate**, or **Add for other controller**).
+Existing CA-bundle configurations without `tls_pin_leaf` stay unpinned.
+
 ## Apply config changes
 
 The main UI applies edits to `config/config.yaml`,

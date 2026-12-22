@@ -891,6 +891,7 @@ def serialize_systems(settings: Settings) -> list[dict[str, Any]]:
             "api_password_configured": bool(system.truenas.api_password),
             "verify_ssl": bool(system.truenas.verify_ssl),
             "tls_ca_bundle_path": system.truenas.tls_ca_bundle_path,
+            "tls_pin_leaf": system.truenas.tls_pin_leaf,
             "tls_server_name": system.truenas.tls_server_name,
             "enclosure_filter": system.truenas.enclosure_filter,
             "timeout_seconds": system.truenas.timeout_seconds,

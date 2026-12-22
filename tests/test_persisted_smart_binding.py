@@ -1103,7 +1103,9 @@ def _baselines() -> dict[str, SystemConfig]:
 # Fields no mechanical change can be made to, with the reason. This is not a
 # place to park a field whose case fails: every entry is checked to really
 # have no accepted change.
-_UNMUTABLE: dict[str, str] = {}
+_UNMUTABLE: dict[str, str] = {
+    "truenas.tls_pin_leaf": "No baseline has verified HTTPS and a leaf PEM; enabling the pin requires both.",
+}
 
 
 def _string_candidates(value: str | None, leaf: str) -> list[str]:

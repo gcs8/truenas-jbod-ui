@@ -1,13 +1,19 @@
 from __future__ import annotations
 
+import hashlib
 import http.client
 import io
 import os
 import ssl
+import stat
 import threading
 import urllib.error
 import urllib.request
+from functools import lru_cache
 from urllib.parse import urlsplit
+
+from cryptography import x509
+from cryptography.hazmat.primitives.serialization import Encoding
 
 from app.config import TrueNASConfig
 
@@ -16,6 +22,7 @@ CROSS_ORIGIN_REDIRECT_REASON = "redirect to a different origin was refused"
 _TLS_CONTEXT_CACHE: dict[tuple[bool, str | None, tuple[int, int, int, int] | None], ssl.SSLContext] = {}
 _TLS_CONTEXT_CACHE_LOCK = threading.Lock()
 _TLS_CONTEXT_CACHE_MAX = 32
+_MAX_LEAF_PEM_BYTES = 128 * 1024
 
 
 def _url_origin(url: str) -> tuple[str, str, int | None] | None:
@@ -162,6 +169,8 @@ def certificate_verification_failure_reason(exc: BaseException) -> str | None:
         if id(current) in seen:
             continue
         seen.add(id(current))
+        if isinstance(current, TlsLeafChanged):
+            return current.verify_message
         if isinstance(current, ssl.SSLCertVerificationError):
             reason = " ".join(str(getattr(current, "verify_message", None) or "").split())
             return reason[:200] or "the certificate could not be verified"
@@ -171,9 +180,82 @@ def certificate_verification_failure_reason(exc: BaseException) -> str | None:
     return None
 
 
+class TlsLeafChanged(ssl.SSLCertVerificationError):
+    def __init__(self, presented: bytes | None = None) -> None:
+        self.fingerprint = hashlib.sha256(presented).digest().hex(":").upper() if presented else None
+        detail = (f"presented SHA-256: {self.fingerprint}" if self.fingerprint
+                  else "use Show certificate in Admin to see the new SHA-256 fingerprint")
+        self.verify_message = (
+            f"certificate changed; {detail}. Compare the new fingerprint on the box itself. "
+            "If it matches, in Admin choose Replace saved certificate, or Add for other controller for an HA pair, "
+            "or rerun the installer."
+        )
+        super().__init__(1, self.verify_message)
+
+
+def _verify_pinned_handshake(handshake, *args) -> None:
+    try:
+        handshake(*args)
+    except ssl.SSLCertVerificationError as exc:
+        # Each accepted leaf is itself a trust anchor. An untrusted chain
+        # means another certificate, but OpenSSL withholds it on failure.
+        if getattr(exc, "verify_code", None) in {18, 19, 20, 21}:
+            raise TlsLeafChanged() from exc
+        raise
+
+
+@lru_cache(maxsize=_TLS_CONTEXT_CACHE_MAX)
+def _pinned_context(leaves: tuple[bytes, ...]) -> ssl.SSLContext:
+    # urllib uses SSLSocket, asyncio (WebSockets) uses SSLObject. Check the
+    # actual connection after OpenSSL verifies it, before either can send data.
+    def check(presented: bytes | None) -> None:
+        if not presented:
+            raise ssl.SSLCertVerificationError(1, "No TLS leaf certificate was presented.")
+        if presented not in leaves:
+            raise TlsLeafChanged(presented)
+
+    class PinnedSocket(ssl.SSLSocket):
+        def do_handshake(self, block: bool = False) -> None:
+            _verify_pinned_handshake(super().do_handshake, block)
+            check(self.getpeercert(binary_form=True))
+
+    class PinnedObject(ssl.SSLObject):
+        def do_handshake(self) -> None:
+            _verify_pinned_handshake(super().do_handshake)
+            check(self.getpeercert(binary_form=True))
+
+    context = ssl.create_default_context()
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    for leaf in leaves:
+        context.load_verify_locations(cadata=leaf)
+    context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
+    context.sslsocket_class = PinnedSocket
+    context.sslobject_class = PinnedObject
+    return context
+
+
 def build_tls_client_context(config: TrueNASConfig) -> ssl.SSLContext | None:
     if not host_uses_tls(config.host):
         return None
+
+    if config.tls_pin_leaf:
+        # Read once for both trust and comparison. A replacement, even with
+        # identical file metadata, must not reuse the previous pin or a CA context.
+        path = config.tls_ca_bundle_path or ""
+        try:
+            with open(path, "rb", opener=lambda name, flags: os.open(name, flags | getattr(os, "O_NONBLOCK", 0))) as f:
+                if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                    raise ValueError("The TLS pin must be a regular file.")
+                pem = f.read(_MAX_LEAF_PEM_BYTES + 1)
+            count = pem.count(b"-----BEGIN CERTIFICATE-----")
+            if len(pem) > _MAX_LEAF_PEM_BYTES or not 1 <= count <= 4:
+                raise ValueError("The TLS pin must contain 1 to 4 PEM certificates (maximum 128 KiB).")
+            leaves = x509.load_pem_x509_certificates(pem)
+            if len(leaves) != count:
+                raise ValueError("Invalid certificate in the TLS pin file.")
+            return _pinned_context(tuple(cert.public_bytes(Encoding.DER) for cert in leaves))
+        except (OSError, ValueError) as exc:
+            raise TlsTrustConfigurationError(path, exc) from exc
 
     checks_hostname = tls_checks_hostname(config)
     ca_bundle = config.tls_ca_bundle_path if checks_hostname else None
@@ -250,6 +332,7 @@ class _HostnameOverrideHTTPSHandler(urllib.request.HTTPSHandler):
                 **kwargs,
             ),
             req,
+            context=self._context,
         )
 
 

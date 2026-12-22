@@ -277,7 +277,7 @@ from app.services.smart_read_failure import SmartFailureReason, SmartSshFailure,
 from app.services.smartctl_status import smartctl_exit_flags
 from app.services.supermicro_bmc import BMCInventory, SupermicroBMCService, bmc_request_url
 from app.services.supermicro_bmc import _normalize_bmc_host as normalize_bmc_host
-from app.services.tls_context import certificate_verification_failure_reason  # noqa: F401
+from app.services.tls_context import TlsLeafChanged, certificate_verification_failure_reason  # noqa: F401
 from app.services.truenas_ws import (
     INTERNAL_FAILURE_CATEGORY,
     LocalServiceError,
@@ -1583,6 +1583,8 @@ def _certificate_verify_code_label(exc: BaseException) -> str | None:
         if id(current) in seen:
             continue
         seen.add(id(current))
+        if isinstance(current, TlsLeafChanged):
+            return current.verify_message.rstrip(".")
         if isinstance(current, ssl.SSLCertVerificationError):
             code = getattr(current, "verify_code", None)
             if isinstance(code, int) and not isinstance(code, bool):

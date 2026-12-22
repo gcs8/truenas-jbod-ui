@@ -26,6 +26,7 @@ from fastapi.responses import (
     Response,
     StreamingResponse,
 )
+from pydantic import ValidationError
 from starlette.concurrency import iterate_in_threadpool
 
 from admin_service.config import get_admin_settings
@@ -950,18 +951,28 @@ def build_router(admin_settings: Any) -> APIRouter:
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        client = QuantastorRESTClient(
-            TrueNASConfig(
+        saved = next((item.truenas for item in settings.systems if item.id == payload.system_id), None)
+        pin_leaf = saved is not None and saved.tls_pin_leaf
+        if pin_leaf and (not payload.verify_ssl or payload.tls_ca_bundle_path != saved.tls_ca_bundle_path):
+            raise HTTPException(
+                status_code=400,
+                detail="Discovery requires the saved TLS certificate pin. Save the system first to use a changed certificate.",
+            )
+        try:
+            config = TrueNASConfig(
                 host=payload.truenas_host,
                 api_user=payload.api_user,
                 api_password=payload.api_password,
                 platform="quantastor",
                 verify_ssl=payload.verify_ssl,
                 tls_ca_bundle_path=payload.tls_ca_bundle_path,
+                tls_pin_leaf=pin_leaf or payload.tls_pin_leaf,
                 tls_server_name=payload.tls_server_name,
                 timeout_seconds=payload.timeout_seconds,
             )
-        )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid discovery settings. Check HTTPS and TLS trust.") from exc
+        client = QuantastorRESTClient(config)
         try:
             raw_data = await client.fetch_all()
         except ValueError as exc:
@@ -994,6 +1005,8 @@ def build_router(admin_settings: Any) -> APIRouter:
         setup_service = SystemSetupService(settings.config_file)
         try:
             saved_system, updated_existing = await asyncio.to_thread(setup_service.save_system, payload)
+        except ValidationError as exc:
+            raise HTTPException(status_code=400, detail="Check the system address, platform and certificate settings.") from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

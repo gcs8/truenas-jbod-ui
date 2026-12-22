@@ -313,7 +313,7 @@ test("SSH and bootstrap host follow load, enable, edit, and submit sequences", (
   const resetSetupSource = sourceBetween("  function resetSetupForm()", "\n  function loadSystemIntoForm");
   const loadSystemSource = sourceBetween("  function loadSystemIntoForm(system)", "\n  function collectSetupPayload");
   const collectBootstrapSource = sourceBetween("  function collectBootstrapPayload()", "\n  function collectEsxiHostPrepInstallPayload");
-  const listenerSource = sourceBetween("    elements.setupTruenasHost?.addEventListener(", "\n    [elements.setupSystemLabel");
+  const listenerSource = sourceBetween("    elements.setupTruenasHost?.addEventListener(\"change\", ", "\n    [elements.setupSystemLabel");
 
   const makeField = (value = "") => {
     const handlers = {};
