@@ -8,13 +8,10 @@
 // are never retried.
 
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
 
-const ROOT = path.resolve(__dirname, "../..");
-const APP_SOURCE = fs.readFileSync(path.join(ROOT, "app/static/app.js"), "utf8");
+const APP_SOURCE = require("./helpers/main_page_source").mainPageSource();
 
 function functionSource(name) {
   const patterns = [`async function ${name}(`, `function ${name}(`];
@@ -78,6 +75,7 @@ function load(names, context = {}) {
     BUSY_READ_RETRY_MAX_DELAY_MS: constantValue("BUSY_READ_RETRY_MAX_DELAY_MS"),
     // Waits resolve at once; the delays asked for are recorded.
     waitMs: async (delayMs) => { waits.push(delayMs); },
+    state: {},
     // #1161: SMART summary reads carry a native deadline.
     AbortSignal,
     SMART_SUMMARY_REQUEST_TIMEOUT_MS: constantValue("SMART_SUMMARY_REQUEST_TIMEOUT_MS"),

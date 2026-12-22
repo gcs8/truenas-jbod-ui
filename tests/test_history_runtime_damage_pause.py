@@ -299,6 +299,14 @@ class RecoveryCliTests(unittest.TestCase):
         self.assertEqual(_digest_tree(self.root), before)
         self.assertTrue(self.store.collection_pause_marker_path.exists())
 
+    def test_acknowledge_refuses_while_a_restore_is_interrupted(self) -> None:
+        record = self.root / "history.sqlite3.damaged-before-restore-20300101T000000.000000Z.pending"
+        record.touch()
+        code, _, err = self._run("acknowledge")
+        self.assertEqual(code, recovery.EXIT_REFUSED)
+        self.assertIn("Restore the backup again in Admin", err)
+        self.assertTrue(self.store.collection_pause_marker_path.exists())
+
     def test_acknowledge_after_recovery_clears_the_pause_and_keeps_rows(self) -> None:
         broken = self.root / "history.sqlite3.broken-20300101T000000.000000Z"
         broken.write_bytes(b"retained quarantine bytes")

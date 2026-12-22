@@ -16818,7 +16818,7 @@ class InventoryService(
             raise self._led_pre_dispatch_error("SSH is off, so bay lights cannot be switched through the UniFi service.")
 
         vendor_slot_number = slot_view.raw_status.get("vendor_slot_number")
-        if not isinstance(vendor_slot_number, int):
+        if type(vendor_slot_number) is not int or vendor_slot_number < 1:
             raise self._led_pre_dispatch_error(
                 slot_view.led_reason
                 or f"Slot {slot_view.slot_label} is missing the UniFi vendor bay number required for LED control."
@@ -16850,7 +16850,8 @@ class InventoryService(
             raise self._led_command_failure("SSH LED action failed.", action_result)
         readback_result = results[1][0]
         states = parse_unifi_gpio_debug(readback_result.stdout) if readback_result.ok else {}
-        observed = states.get(vendor_slot_number)
+        # sata_led_sm.set_fault uses 1-based bays; /sys/kernel/debug/gpio uses 0-based hdd@N.
+        observed = states.get(vendor_slot_number - 1)
         return self._led_readback_result(
             requested_active,
             [

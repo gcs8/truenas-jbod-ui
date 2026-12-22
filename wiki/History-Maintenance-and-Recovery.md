@@ -147,6 +147,22 @@ The same state is used when startup had to quarantine an unreadable database
 and start an empty one (`Recovery required: yes`). The original file is kept
 next to the database as `*.broken-*` and is never deleted automatically.
 
+A FULL restore of **unsegmented** History first checks a private copy of the
+live database. If SQLite can read or recover it, the restore replaces it as
+usual; a leftover journal or log does not stop that. If the database is
+damaged, Admin sets it aside with its journal, WAL and SHM files as
+`*.damaged-before-restore-*`, and the restore goes on. It does the same with a
+journal or log whose database is missing, and with a database that has an
+unfinished journal or a log when there is no space for the private copy. Both restore screens list the paths.
+These files are never deleted automatically. Keep each set together, and
+delete it only when you have checked the restored data and a fresh backup and
+need nothing more from the old files.
+
+If such a restore is interrupted, a `.pending` file stays next to the database
+and History does not start. Restore the backup again in Admin. That works in
+this state, keeps and lists the earlier files, and removes the `.pending` file.
+Do not delete it by hand: History could then start with an empty database.
+
 To recover:
 
 1. Restore a full backup that includes the history database from the admin

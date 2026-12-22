@@ -1691,7 +1691,7 @@ class RouteContractTests(unittest.TestCase):
         self.assertEqual(import_admin["operationId"], "import_backup_api_admin_backup_import_post")
         self.assertEqual(
             [parameter["name"] for parameter in import_admin["parameters"]],
-            ["stop_services", "restart_services"],
+            ["stop_services", "restart_services", "confirm_unpaused"],
         )
 
     def test_sas_fabric_endpoint_name_supports_real_url_lookup(self) -> None:
