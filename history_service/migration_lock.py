@@ -8,7 +8,7 @@ import sqlite3
 import stat
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Iterator
 
@@ -27,10 +27,6 @@ except ImportError as exc:  # pragma: no cover - production containers are Linux
 LOCK_ADDRESS_CACHE_MAX_ENTRIES = 64
 _lock_address_cache: dict[tuple[str, int, int, int, int], bytes] = {}
 _lock_address_cache_lock = threading.Lock()
-
-
-class HistoryLockHeldError(sqlite3.OperationalError):
-    """Another writer holds the history lock, so the refused caller changed nothing."""
 
 
 def clear_lock_address_cache() -> None:
@@ -111,6 +107,29 @@ def _history_lock_directory(database_path: Path) -> Path:
     return Path(database_path).absolute().parent.resolve(strict=True)
 
 
+class HistoryWriteLockBusy(sqlite3.OperationalError):
+    """The socket or shared directory lock could not be acquired immediately."""
+
+
+@contextmanager
+def history_snapshot_lock(database_path: Path) -> Iterator[None]:
+    """Give an active retention pass up to five minutes, without replaying a snapshot."""
+    deadline = time.monotonic() + 300
+    with ExitStack() as stack:
+        while True:
+            try:
+                stack.enter_context(history_write_lock(database_path, blocking=False))
+                break
+            except HistoryWriteLockBusy as exc:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise HistoryWriteLockBusy(
+                        "History write lock still busy after five minutes; no snapshot taken."
+                    ) from exc
+                time.sleep(min(1.0, remaining))
+        yield
+
+
 @contextmanager
 def history_write_lock(database_path: Path, *, blocking: bool) -> Iterator[None]:
     address = _history_lock_address(database_path)
@@ -128,7 +147,7 @@ def history_write_lock(database_path: Path, *, blocking: bool) -> Iterator[None]
                 if exc.errno != errno.EADDRINUSE:
                     raise
                 if not blocking:
-                    raise HistoryLockHeldError(
+                    raise HistoryWriteLockBusy(
                         "History migration lock is held; write was not committed."
                     ) from exc
                 time.sleep(0.05)
@@ -147,7 +166,7 @@ def history_write_lock(database_path: Path, *, blocking: bool) -> Iterator[None]
         try:
             fcntl.flock(directory_descriptor, directory_lock_operation)
         except BlockingIOError as exc:
-            raise HistoryLockHeldError(
+            raise HistoryWriteLockBusy(
                 "History migration lock is held; write was not committed."
             ) from exc
         yield

@@ -127,7 +127,7 @@ from app.services.quantastor_api import QuantastorRESTClient
 from app.services.ssh_key_manager import SSHKeyManager  # noqa: F401  (kept importable here)
 from app.services.system_setup import _CONFIG_WRITE_LOCK, SystemSetupService
 from app.services.tls_context import host_uses_tls  # noqa: F401  (kept importable here)
-from history_service.migration_lock import HistoryLockHeldError
+from history_service.migration_lock import HistoryWriteLockBusy
 from history_service.segmented_restore import ImportRollbackIncompleteError
 from history_service import backup_capacity
 
@@ -241,7 +241,7 @@ async def _check_admin_key(settings: Settings, path: str | None, *, saving: bool
 
 
 def _is_history_busy_error(exc: BaseException | None) -> bool:
-    if isinstance(exc, HistoryLockHeldError):
+    if isinstance(exc, HistoryWriteLockBusy):
         return True
     code = getattr(exc, "sqlite_errorcode", None)
     if isinstance(code, int) and code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
@@ -664,7 +664,7 @@ def build_router(admin_settings: Any) -> APIRouter:
                     # A held lock refuses before History is touched. SQLite can also be busy
                     # after the swap; then the copy made just before it was put back.
                     detail = "History was busy, nothing was changed. Try again."
-                    if not isinstance(exc, HistoryLockHeldError):
+                    if not isinstance(exc, HistoryWriteLockBusy):
                         detail = (
                             "History was busy and the restore was undone. "
                             "Readings saved while it ran can be missing. Try again."
