@@ -3272,7 +3272,9 @@
   function storageViewPreviewBindingValue(storageView, slotValue) {
     const orderedSlots = orderedStorageViewSlotIndices(storageView);
     const logicalIndex = orderedSlots.findIndex((candidate) => Number(candidate) === Number(slotValue));
-    if (logicalIndex < 0) {
+    // Like used_values() on the server: with a pool named, Pool mode uses nothing else (#2074).
+    const onlyPools = storageView?.binding?.mode === "pool" && storageView.binding.pool_names?.some((name) => String(name).trim());
+    if (logicalIndex < 0 || onlyPools) {
       return "";
     }
     const preferredDevice = storageView?.binding?.device_names?.[logicalIndex];

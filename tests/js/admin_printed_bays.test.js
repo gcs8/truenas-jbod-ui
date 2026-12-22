@@ -182,3 +182,15 @@ test("a saved chassis view prints the numbers of the live shelf behind it (#2061
   assert.equal(printed(["one", "zero"]), 0, "shelves that count differently: the view's own layout");
   assert.equal(printed(["zero"], { profile_id: "by-hand" }), 1, "bays assigned by hand don't follow the shelf");
 });
+
+test("the preview puts a saved drive in a slot only if the view's mode uses it (#2074)", () => {
+  const shown = (binding) => {
+    const p = page({ view: { kind: "nvme_carrier", template_id: "m2", binding: { serials: ["SANITIZED-A"], ...binding } } });
+    p.renderStorageViews();
+    p.paint();
+    return p.node("setup-storage-view-preview-grid").innerHTML.includes("SANITIZED-A");
+  };
+  assert.equal(shown({ mode: "pool", pool_names: ["fast"] }), false);
+  assert.equal(shown({ mode: "pool", pool_names: [" "] }), true, "no pool named: the other values count");
+  for (const mode of ["auto", "serial", "hybrid"]) assert.equal(shown({ mode, pool_names: ["fast"] }), true, mode);
+});
