@@ -268,18 +268,32 @@ def prepare(force):
         spec.loader.exec_module(trust)
         witness = DEST / '.accepted-storage.pem'
         cached = regular(witness, private=True) if os.path.lexists(witness) else None
-        if cached is None and not sys.stdin.isatty():
-            refuse('Run ./install.sh in a terminal to check and accept the storage certificate.')
+
+        def prompt_answer():
+            if not sys.stdin.isatty():
+                refuse('Run ./install.sh in a terminal to check and accept the storage certificate.')
+            return input()
+
         try:
-            leaf = trust.confirm_leaf(plan['storage'], cached, input, sys.stderr)
+            leaf = trust.confirm_leaf(plan['storage'], cached, prompt_answer, sys.stderr)
         except ValueError as exc:
             if cached is not None:
                 refuse(f'{exc} If you have independently confirmed a legitimate rotation, delete only '
                        'installation/.accepted-storage.pem and rerun ./install.sh to review the new fingerprint.')
             raise
-        reconfirmed_leaf = cached is None
-        output['config/storage-ca.pem'] = leaf
-        output[witness.name] = leaf
+        if leaf is None:
+            output['.env'] = b''.join(
+                line for line in output['.env'].splitlines(keepends=True)
+                if not line.startswith(b'TRUENAS_TLS_CA_BUNDLE_PATH=')
+            )
+            output['config/config.yaml'] = b''.join(
+                line for line in output['config/config.yaml'].splitlines(keepends=True)
+                if line.strip() not in {b'tls_pin_leaf: true', b'tls_ca_bundle_path: "/app/config/storage-ca.pem"'}
+            )
+        else:
+            reconfirmed_leaf = cached is None
+            output['config/storage-ca.pem'] = leaf
+            output[witness.name] = leaf
     # Decide all conflicts before changing any managed file. Never replace state or a backup passphrase.
     writes = {}
     for name, data in output.items():

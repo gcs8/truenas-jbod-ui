@@ -751,21 +751,78 @@ class ApplianceLeafPinTests(unittest.TestCase):
             self.assertEqual(len(probe.requests), before)  # no Authorization or WebSocket upgrade
 
         store = TLSTrustStoreService(str(root / "settings.yaml"))
-        with self.assertRaisesRegex(ValueError, "certificate changed"):
+        with self.assertRaisesRegex(ValueError, "certificate changed.*Replace saved certificate.*Add for other controller"):
             store.trust_remote_certificate(host, tls_server_name=name, expected_fingerprint=fingerprint)
         accepted = store.trust_remote_certificate(host, tls_server_name=name)
         self.assertTrue(accepted["validation"]["validated"])
         saved = Path(accepted["bundle_path"])
         store.import_pem_bundle(ca.public_bytes(pem).decode(), host=host)
         self.assertEqual(saved.read_bytes(), regenerated.public_bytes(pem))
+
+        # HA pair via Admin: Add keeps the first controller and appends the second.
+        present(first)
+        first_saved = store.trust_remote_certificate(host, tls_server_name=name)
+        first_path = Path(first_saved["bundle_path"])
+        present(second)
+        second_fp = second.fingerprint(hashes.SHA256()).hex(":").upper()
+        ha_saved = store.trust_remote_certificate(
+            host, tls_server_name=name, mode="add", existing_bundle_path=str(first_path), expected_fingerprint=second_fp,
+        )
+        ha_path = Path(ha_saved["bundle_path"])
+        self.assertTrue(ha_saved["added"])
+        self.assertEqual(ha_saved["certificate_count"], 2)
+        self.assertEqual(first_path.read_bytes(), first.public_bytes(pem))
+        dup = store.trust_remote_certificate(
+            host, tls_server_name=name, mode="add", existing_bundle_path=str(ha_path), expected_fingerprint=second_fp,
+        )
+        self.assertFalse(dup["added"])
+        self.assertEqual(dup["certificate_count"], 2)
+        ha_client = QuantastorRESTClient(TrueNASConfig.model_validate(dict(rest, tls_ca_bundle_path=str(ha_path), tls_pin_leaf=True)))
+        for node in (first, second):
+            present(node)
+            self.assertEqual(ha_client._request_json("storageSystemEnum"), [])
+        present(other)
+        before_other = len(probe.requests)
+        with self.assertRaisesRegex(TrueNASAPIError, "certificate changed.*Replace saved certificate.*Add for other controller"):
+            ha_client._request_json("storageSystemEnum")
+        self.assertEqual(len(probe.requests), before_other)
+        four_pem = "".join(leaf.serial_number(n).sign(ca_key, hashes.SHA256()).public_bytes(pem).decode() for n in (10, 11, 12, 13))
+        four_path = root / "tls" / "four.pem"
+        four_path.write_text(four_pem, encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "maximum of 4 certificates.*Replace saved certificate"):
+            store.trust_remote_certificate(host, tls_server_name=name, mode="add", existing_bundle_path=str(four_path))
+
+        # Route rejects paths outside the saved pin and local trust store.
+        import tests.admin_test_env  # noqa: F401
+        from admin_service import routes as admin_routes
+        from admin_service.main import app as admin_app
+        from app.models.domain import TLSRemoteCertificateTrustRequest
+        from fastapi import HTTPException
+        route = next(r for r in admin_app.routes if getattr(r, "path", None) == "/api/admin/tls/trust-remote")
+        outside = root / "outside.pem"
+        outside.write_bytes(first.public_bytes(pem))
+        fake_settings = MagicMock(config_file=str(root / "settings.yaml"), systems=[])
+        with patch.object(admin_routes, "reload_app_settings", return_value=fake_settings):
+            with self.assertRaises(HTTPException) as refused_route:
+                asyncio.run(route.endpoint(TLSRemoteCertificateTrustRequest(
+                    host=host, tls_server_name=name, mode="add", existing_bundle_path=str(outside),
+                )))
+            self.assertEqual(refused_route.exception.status_code, 400)
+            ok_route = asyncio.run(route.endpoint(TLSRemoteCertificateTrustRequest(
+                host=host, tls_server_name=name, mode="add", existing_bundle_path=str(first_path),
+            )))
+            self.assertEqual(ok_route.status_code, 200)
+
+        present(regenerated)
         wrong_name = store.validate_bundle_for_host(host, str(saved), tls_pin_leaf=True, tls_server_name="other.example.test")
         self.assertIn("mismatch", wrong_name["detail"].lower())
         expired = self_signed.not_valid_after(now - timedelta(days=1)).serial_number(7).sign(key, hashes.SHA256())
         pin.write_bytes(expired.public_bytes(pem))
         present(expired)
+        before_expired = len(probe.requests)
         with self.assertRaisesRegex(ssl.SSLCertVerificationError, "expired"):
             asyncio.run(open_session())
-        self.assertEqual(len(probe.requests), before)
+        self.assertEqual(len(probe.requests), before_expired)
 
     def test_pin_requires_verified_https_and_one_certificate(self) -> None:
         options = dict(host="https://storage.example.test", verify_ssl=True, tls_ca_bundle_path="leaf.pem", tls_pin_leaf=True)

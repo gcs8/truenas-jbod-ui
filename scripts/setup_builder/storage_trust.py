@@ -19,6 +19,18 @@ def confirm_leaf(address, cached, answer, output):
                 return conn.getpeercert(binary_form=True)
 
     if cached is None:
+        default = ssl.create_default_context()
+        try:
+            if peer(default):
+                print('Storage box:', address,
+                      '\nThe certificate is already valid under the normal trusted CAs; '
+                      'skipping certificate pinning so renewals keep working.',
+                      file=output, flush=True)
+                return None
+        except ssl.SSLError:
+            pass
+        except OSError:
+            raise ValueError('Could not inspect the storage certificate. Check its HTTPS address and port.') from None
         # Mirrors Admin's inspect step. No API key, password, HTTP or application data is sent.
         inspection = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         inspection.check_hostname = False
@@ -48,7 +60,8 @@ def confirm_leaf(address, cached, answer, output):
     verify.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
     verify.load_verify_locations(cadata=pem.decode('ascii'))
     changed = ('The storage certificate changed. Compare the new fingerprint on the box itself. '
-               'If it matches, accept it in Admin or rerun the installer. Nothing was started.')
+               'If it matches, use Replace saved certificate or Add for other controller in Admin, '
+               'or rerun the installer. Nothing was started.')
     try:
         if leaf != peer(verify):
             raise ValueError(changed)

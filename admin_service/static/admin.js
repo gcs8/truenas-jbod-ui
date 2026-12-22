@@ -204,6 +204,7 @@
     setupBmcHelp: document.getElementById("setup-bmc-help"),
     setupInspectTlsButton: document.getElementById("setup-inspect-tls-button"),
     setupTrustRemoteTlsButton: document.getElementById("setup-trust-remote-tls-button"),
+    setupAddPinnedTlsButton: document.getElementById("setup-add-pinned-tls-button"),
     setupTlsTrustPill: document.getElementById("setup-tls-trust-pill"),
     setupTlsTrustDetail: document.getElementById("setup-tls-trust-detail"),
     setupTlsInspectionMeta: document.getElementById("setup-tls-inspection-meta"),
@@ -1849,14 +1850,22 @@
   }
 
   function syncVerifySslHelp() {
+    const saved = getSystemById(state.loadedSystemId);
+    const pinned = draftPinsLeaf();
+    const inspected = Boolean(state.tlsInspection?.leaf?.sha256_fingerprint);
     if (elements.setupPinStatus) {
-      const saved = getSystemById(state.loadedSystemId);
-      const pinned = draftPinsLeaf();
       elements.setupPinStatus.textContent = saved?.tls_pin_leaf
-        ? (pinned ? "Certificate pinning is on. Only certificates in the pin file are accepted."
+        ? (pinned ? "Certificate pinning is on. Only certificates in the pin file are accepted. Use Show certificate to replace it or add another controller."
           : "Certificate pinning is on now. Saving these changes will turn it off.")
         : (pinned ? "Saving will pin this server's certificate. Compare its SHA-256 fingerprint on the box itself first."
           : ["core", "scale", "quantastor"].includes(currentSetupPlatform()) ? "Certificate pinning is off." : "");
+    }
+    if (elements.setupTrustRemoteTlsButton) {
+      elements.setupTrustRemoteTlsButton.textContent = pinned ? "Replace saved certificate" : "Pin this certificate";
+      elements.setupTrustRemoteTlsButton.classList.toggle("hidden", pinned && !inspected);
+    }
+    if (elements.setupAddPinnedTlsButton) {
+      elements.setupAddPinnedTlsButton.classList.toggle("hidden", !(pinned && inspected));
     }
     if (!elements.setupVerifySslHelp) {
       return;
@@ -1866,7 +1875,7 @@
     if (elements.setupVerifySsl?.checked) {
       elements.setupVerifySslHelp.textContent = customBundlePath
         ? `Certificate checks are on, using ${customBundlePath}.${serverName ? ` The certificate must be issued for ${serverName}.` : ""}`
-        : `Certificate checks are on.${serverName ? ` The certificate must be issued for ${serverName}.` : ""} If your NAS uses a self-signed certificate, use 'Trust this server's certificate' below.`;
+        : `Certificate checks are on.${serverName ? ` The certificate must be issued for ${serverName}.` : ""} If your NAS uses a self-signed certificate, use 'Pin this certificate' below.`;
       return;
     }
     elements.setupVerifySslHelp.textContent = "Certificate checks are off. Anyone on the network could impersonate this server.";
@@ -5851,6 +5860,7 @@
       for (const control of [
         elements.setupInspectTlsButton,
         elements.setupTrustRemoteTlsButton,
+        elements.setupAddPinnedTlsButton,
         elements.setupTlsImportCaButton,
       ]) {
         if (control) control.disabled = Boolean(state.sessionStopped);
@@ -6828,6 +6838,7 @@
       if (!owner.owns()) return;
       state.tlsInspection = payload.inspection || null;
       renderTlsInspection();
+      syncVerifySslHelp();
       syncTlsServerNameHelp();
       renderTlsServerNameSuggestions();
       const validityWarning = tlsLeafValidityWarning(payload.inspection?.leaf);
@@ -6857,15 +6868,24 @@
     }
   }
 
-  async function trustRemoteTlsCertificate() {
+  async function trustRemoteTlsCertificate(mode = "replace") {
+    const addMode = mode === "add";
     const host = collectTlsTargetHost();
     if (!host) {
       setBanner("Enter the HTTPS host first.", "error");
       return;
     }
+    const existingPath = addMode
+      ? (elements.setupTlsCaBundlePath?.value?.trim()
+        || (typeof getSystemById === "function" ? getSystemById(state.loadedSystemId)?.tls_ca_bundle_path?.trim() : "")
+        || null)
+      : null;
     const owner = captureTlsEditorOperation("tls-trust-remote", host);
     if (elements.setupTrustRemoteTlsButton) {
       elements.setupTrustRemoteTlsButton.disabled = true;
+    }
+    if (elements.setupAddPinnedTlsButton) {
+      elements.setupAddPinnedTlsButton.disabled = true;
     }
     if (elements.setupTlsImportResult) {
       elements.setupTlsImportResult.textContent = `Saving the presented remote certificate material for ${host}...`;
@@ -6880,6 +6900,7 @@
           system_id: elements.setupSystemId?.value?.trim() || null,
           bundle_name: suggestedTlsBundleName(),
           ...(state.tlsInspection?.leaf?.sha256_fingerprint ? { expected_fingerprint: state.tlsInspection.leaf.sha256_fingerprint } : {}),
+          ...(addMode ? { mode: "add", existing_bundle_path: existingPath } : {}),
           tls_server_name: owner.serverName || null,
         }),
       });
@@ -6914,7 +6935,11 @@
       const validationDetail = buildTlsValidationSuggestion(payload.validation);
       if (elements.setupTlsImportResult) {
         elements.setupTlsImportResult.textContent = trusted
-          ? `Verified the server certificate for ${payload.validation?.host || host}. Compare its SHA-256 fingerprint on the box itself before saving.`
+          ? (addMode
+            ? (payload.added === false
+              ? `This server certificate is already in the pin file (${payload.certificate_count} pinned). Save changes to keep any other edits.`
+              : `Added this server certificate to the pin file (${payload.certificate_count} of 4 pinned). Compare its SHA-256 fingerprint on the box itself before saving.`)
+            : `Verified the server certificate for ${payload.validation?.host || host}. Compare its SHA-256 fingerprint on the box itself before saving.`)
           : `Saved the presented remote certificate material to ${payload.bundle_path}, but the validation check still needs attention. ${validationDetail || ""}${leftOff ? " Certificate checks were left off." : " Certificate checks are still on, so refreshes will fail until this passes."}`.trim();
       }
       setBanner(
@@ -6930,8 +6955,13 @@
       }
       setBanner(`Saving the remote certificate material failed: ${error.message || error}`, "error");
     } finally {
-      if (owner.latest() && elements.setupTrustRemoteTlsButton) {
-        elements.setupTrustRemoteTlsButton.disabled = Boolean(state.sessionStopped);
+      if (owner.latest()) {
+        if (elements.setupTrustRemoteTlsButton) {
+          elements.setupTrustRemoteTlsButton.disabled = Boolean(state.sessionStopped);
+        }
+        if (elements.setupAddPinnedTlsButton) {
+          elements.setupAddPinnedTlsButton.disabled = Boolean(state.sessionStopped);
+        }
       }
     }
   }
@@ -8860,6 +8890,8 @@
       });
     });
     elements.setupTruenasHost?.addEventListener("input", () => {
+      state.tlsInspection = null;
+      renderTlsInspection();
       syncVerifySslHelp();
       syncApiSecretReentry();
     });
@@ -8886,7 +8918,10 @@
       void inspectTlsCertificate();
     });
     elements.setupTrustRemoteTlsButton?.addEventListener("click", () => {
-      void trustRemoteTlsCertificate();
+      void trustRemoteTlsCertificate("replace");
+    });
+    elements.setupAddPinnedTlsButton?.addEventListener("click", () => {
+      void trustRemoteTlsCertificate("add");
     });
     elements.setupTlsCaPickButton?.addEventListener("click", () => {
       elements.setupTlsCaFile?.click();

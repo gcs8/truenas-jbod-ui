@@ -6,6 +6,7 @@ import re
 import secrets
 import socket
 import ssl
+import stat
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 
 from app.config import TrueNASConfig
 from app.services.tls_context import (
+    _MAX_LEAF_PEM_BYTES,
     TlsLeafChanged,
     TlsTrustConfigurationError,
     build_tls_client_context,
@@ -107,6 +109,36 @@ class TLSTrustStoreService:
             "subjects": [cert.subject.rfc4514_string() for cert in certificates],
         }
 
+    def _load_existing_pin_certificates(self, bundle_path: str | None) -> list[x509.Certificate]:
+        path = str(bundle_path or "").strip()
+        if not path:
+            raise ValueError("Add requires an existing pinned certificate file.")
+        try:
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+            with os.fdopen(fd, "rb") as handle:
+                if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                    raise ValueError("The existing TLS pin must be a regular file.")
+                pem = handle.read(_MAX_LEAF_PEM_BYTES + 1)
+        except OSError as exc:
+            raise ValueError("The existing TLS pin file could not be read.") from exc
+        count = pem.count(b"-----BEGIN CERTIFICATE-----")
+        if len(pem) > _MAX_LEAF_PEM_BYTES or not 1 <= count <= 4:
+            raise ValueError("The existing TLS pin must contain 1 to 4 PEM certificates (maximum 128 KiB).")
+        try:
+            loaded = x509.load_pem_x509_certificates(pem)
+        except ValueError as exc:
+            raise ValueError("Invalid certificate in the existing TLS pin file.") from exc
+        if len(loaded) != count:
+            raise ValueError("Invalid certificate in the existing TLS pin file.")
+        unique: list[x509.Certificate] = []
+        seen: set[bytes] = set()
+        for cert in loaded:
+            der = cert.public_bytes(serialization.Encoding.DER)
+            if der not in seen:
+                seen.add(der)
+                unique.append(cert)
+        return unique
+
     def trust_remote_certificate(
         self,
         host: str,
@@ -116,7 +148,11 @@ class TLSTrustStoreService:
         system_id: str | None = None,
         tls_server_name: str | None = None,
         expected_fingerprint: str | None = None,
+        mode: str = "replace",
+        existing_bundle_path: str | None = None,
     ) -> dict[str, Any]:
+        if mode not in {"replace", "add"}:
+            raise ValueError("TLS trust mode must be replace or add.")
         inspection = self.inspect_remote_certificate(
             host,
             timeout_seconds=timeout_seconds,
@@ -130,8 +166,29 @@ class TLSTrustStoreService:
         if expected_fingerprint and inspection["leaf"]["sha256_fingerprint"] != expected_fingerprint:
             raise ValueError(TlsLeafChanged().verify_message)
         leaf = self._parse_pem_certificates(inspection["pem_chain"])[0]
+        if mode == "add":
+            existing = self._load_existing_pin_certificates(existing_bundle_path)
+            leaf_der = leaf.public_bytes(serialization.Encoding.DER)
+            existing_ders = {cert.public_bytes(serialization.Encoding.DER) for cert in existing}
+            if leaf_der in existing_ders:
+                certs = existing
+                added = False
+            elif len(existing) >= 4:
+                raise ValueError("The pin file already holds the maximum of 4 certificates. Use Replace saved certificate instead.")
+            else:
+                certs = [*existing, leaf]
+                added = True
+            pem_payload = "".join(
+                cert.public_bytes(serialization.Encoding.PEM).decode("ascii")
+                for cert in certs
+            )
+            if len(pem_payload.encode("ascii")) > _MAX_LEAF_PEM_BYTES:
+                raise ValueError("The combined TLS pin file would exceed the 128 KiB limit. Use Replace saved certificate instead.")
+        else:
+            pem_payload = leaf.public_bytes(serialization.Encoding.PEM).decode("ascii")
+            added = False
         imported = self.import_pem_bundle(
-            leaf.public_bytes(serialization.Encoding.PEM).decode("ascii"),
+            pem_payload,
             pin_leaf=True,
             bundle_name=bundle_name,
             system_id=system_id,
@@ -147,6 +204,8 @@ class TLSTrustStoreService:
         return {
             **imported,
             "tls_pin_leaf": True,
+            "mode": mode,
+            "added": added,
             "inspection": inspection,
             "validation": validation,
         }

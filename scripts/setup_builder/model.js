@@ -95,7 +95,7 @@ const SetupPackage = (() => {
       if (o.trust !== 'system') {
         env.TRUENAS_TLS_CA_BUNDLE_PATH = '/app/config/storage-ca.pem';
         setting('TRUENAS_TLS_CA_BUNDLE_PATH', env.TRUENAS_TLS_CA_BUNDLE_PATH);
-        if (o.trust === 'first') config.truenas.tls_pin_leaf = true;
+        if (o.trust === 'first' && m.pinsLeaf) config.truenas.tls_pin_leaf = true;
         prep.push(o.trust === 'file' ? 'Copy your trusted certificate authority file to config/storage-ca.pem.' : 'Before a manual startup, place the independently verified storage certificate in config/storage-ca.pem. The installer does this interactively.');
       }
     }

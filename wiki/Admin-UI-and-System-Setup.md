@@ -367,8 +367,20 @@ Use the TLS inspection area when the remote host is using a private CA or
 self-signed certificate and you want verified HTTPS instead of setting
 `verify_ssl: false`.
 
-The sidecar can inspect the presented certificate chain and save trusted cert
-material for later runtime use.
+Choose **Show certificate** to inspect the presented certificate and compare
+its SHA-256 fingerprint on the storage box itself.
+
+- For an unpinned system, choose **Pin this certificate** to save and verify
+  only that leaf certificate, then save the system. Certificates already
+  valid under your normal trusted CAs do not need pinning so renewals keep
+  working.
+- For a pinned system, choose **Show certificate** first, then pick
+  **Replace saved certificate** to replace the pin or **Add for other
+  controller** for an HA pair (up to four certificates in the pin file,
+  128 KiB total). Nobody needs to edit a PEM file by hand.
+- Importing a CA bundle, changing platform, switching to HTTP, or turning off
+  certificate checks clears pinning when you save. Admin warns before a save
+  turns pinning off.
 
 ### Runtime control
 

@@ -360,7 +360,7 @@
                 <span>Check the HTTPS certificate</span>
               </label>
               <p id="setup-verify-ssl-help" class="subtle action-note field-span proxmox-hide">
-                Recommended. If your NAS uses a self-signed certificate, use 'Trust this server's certificate' below.
+                Recommended. If your NAS uses a self-signed certificate, use 'Pin this certificate' below.
               </p>
               <label class="field field-span">
                 <span>Extra certificate file (PEM)</span>
@@ -455,7 +455,8 @@
               </div>
               <div class="button-row">
                 <button id="setup-inspect-tls-button" class="button secondary small" type="button">Show certificate</button>
-                <button id="setup-trust-remote-tls-button" class="button secondary small" type="button">Trust this server's certificate</button>
+                <button id="setup-trust-remote-tls-button" class="button secondary small" type="button">Pin this certificate</button>
+                <button id="setup-add-pinned-tls-button" class="button secondary small hidden" type="button">Add for other controller</button>
               </div>
               <div class="tls-trust-summary">
                 <span class="subtle">Trusted certificate</span>

@@ -115,6 +115,34 @@ def add_transport_routes(router: APIRouter, routes: ModuleType) -> None:
     async def trust_remote_tls_certificate(payload: TLSRemoteCertificateTrustRequest) -> JSONResponse:
         settings = routes.reload_app_settings()
         trust_service = routes.TLSTrustStoreService(settings.config_file)
+        existing_bundle_path: str | None = None
+        if payload.mode == "add":
+            saved = next(
+                (item.truenas for item in settings.systems if payload.system_id and item.id == payload.system_id),
+                None,
+            )
+            saved_pin = (
+                str(saved.tls_ca_bundle_path or "").strip()
+                if saved is not None and saved.tls_pin_leaf
+                else ""
+            )
+            requested = str(payload.existing_bundle_path or "").strip() or saved_pin
+            if not requested:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Add requires an existing pinned certificate file.",
+                )
+            resolved_requested = Path(requested).resolve()
+            resolved_trust_dir = trust_service.trust_dir.resolve()
+            if not (
+                (bool(saved_pin) and requested == saved_pin)
+                or (resolved_requested.parent == resolved_trust_dir and resolved_requested.suffix == ".pem")
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Add requires the saved pin file or a certificate in the local trust store.",
+                )
+            existing_bundle_path = requested
         try:
             trusted = await asyncio.to_thread(
                 trust_service.trust_remote_certificate,
@@ -124,6 +152,8 @@ def add_transport_routes(router: APIRouter, routes: ModuleType) -> None:
                 bundle_name=payload.bundle_name,
                 system_id=payload.system_id,
                 tls_server_name=payload.tls_server_name,
+                mode=payload.mode,
+                existing_bundle_path=existing_bundle_path,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

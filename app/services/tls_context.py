@@ -173,7 +173,8 @@ class TlsLeafChanged(ssl.SSLCertVerificationError):
                   else "use Show certificate in Admin to see the new SHA-256 fingerprint")
         self.verify_message = (
             f"certificate changed; {detail}. Compare the new fingerprint on the box itself. "
-            "If it matches, accept it in Admin or rerun the installer."
+            "If it matches, in Admin choose Replace saved certificate, or Add for other controller for an HA pair, "
+            "or rerun the installer."
         )
         super().__init__(1, self.verify_message)
 

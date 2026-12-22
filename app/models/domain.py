@@ -1390,6 +1390,8 @@ class TLSRemoteCertificateTrustRequest(BaseModel):
     bundle_name: str | None = None
     system_id: str | None = None
     tls_server_name: str | None = None
+    mode: Literal["replace", "add"] = "replace"
+    existing_bundle_path: str | None = Field(default=None, max_length=512)
 
     @field_validator("host", "bundle_name", "system_id", "tls_server_name")
     @classmethod

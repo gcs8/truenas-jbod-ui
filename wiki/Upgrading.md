@@ -234,6 +234,12 @@ Segmented history is an advanced opt-in. Ignore its tools unless you set
 
 ## Admin UI
 
+Existing installations stay unpinned after upgrading; upgrading never turns
+certificate pinning on by itself. To opt in for a self-signed appliance
+certificate, open Admin, choose **Show certificate**, compare its SHA-256
+fingerprint on the box itself, choose **Pin this certificate**, and save. For
+HA pairs, use **Add for other controller** after inspecting the second node.
+
 Reload any admin page that was open before the upgrade: an older page can show
 a clean-up whose answer did not arrive as "Deleted 0 copies."
 

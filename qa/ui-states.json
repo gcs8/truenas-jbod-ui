@@ -514,7 +514,7 @@
     {
       "id": "admin.config-save", "page": "admin", "safety": "forbidden",
       "reason": "Saves configuration that reaches appliances, or changes TLS trust, runtime settings or demo systems.",
-      "covers": ["#setup-create-button", "#setup-create-demo-button", "#setup-trust-remote-tls-button", "#setup-tls-import-ca-button", "#runtime-behavior-save-button", "#existing-system-delete-button", "#existing-system-delete-history-toggle"]
+      "covers": ["#setup-create-button", "#setup-create-demo-button", "#setup-trust-remote-tls-button", "#setup-add-pinned-tls-button", "#setup-tls-import-ca-button", "#runtime-behavior-save-button", "#existing-system-delete-button", "#existing-system-delete-history-toggle"]
     },
     {
       "id": "admin.account", "page": "admin", "safety": "forbidden",
@@ -608,6 +608,7 @@
   ],
   "runtime_controls": [],
   "render_gaps": [
+    {"key": "#setup-add-pinned-tls-button", "reason": "Only shown for a pinned system after Show certificate inspects the host, which is an appliance-load read not run during the crawl."},
     {"key": "#setup-trust-host-key", "reason": "Only shown after an unknown SSH key refusal. Check setup uses one-time credentials and is forbidden during the crawl."},
     {"key": "#setup-replace-host-key", "reason": "Only shown after a changed SSH key refusal. Check setup uses one-time credentials and is forbidden during the crawl."},
     {"key": "#export-estimate-retry", "reason": "Shown after the export estimate exhausts its busy retries; the crawl fixture returns an estimate."},
