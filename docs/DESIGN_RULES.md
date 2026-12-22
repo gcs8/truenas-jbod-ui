@@ -15,11 +15,11 @@ If you need a rule that isn't here, write it as your own proposal and say so. Do
 - **The locate light belongs to the bay. [M]** It acts on the bay's own hardware position, whatever disk is assigned or reported there. A saved assignment never picks, moves or disables a light. Lighting the bay is how a person finds out which disk is in it. (#1957; known bug: #2048)
 - **Disk data belongs to the disk. [M]** Its readings and their history belong to the disk in every bay, shelf and system of the instance, with no "adopt this disk" step, and are never joined to a different identity. Today only a bay's History view follows a disk, and only while serial number, ID type and ID value all stay the same (#2052). Bulk history, the heat map and the saved last SMART reading stay with the bay. [C]
 - **The bay keeps** its assignment, its note and its events ("disk swapped here"). [C]
-- **To decide whether a bay still holds the same disk, use only serial number, LUN ID and persistent ID. [C]** Names such as `da3` or `sdb`, bay numbers, models and a bay's SAS address don't count: the next disk there gets the same ones. (#525) Placing disks in bays, counting disks and following history each use their own keys. Read that code before you change one, and don't unify them. If it isn't certain that two records are one disk, keep them apart. [M] (#987)
+- **To decide whether a bay still holds the same disk, use only serial number, LUN ID and persistent ID. [C]** Names such as `da3` or `sdb`, bay numbers, models and a bay's SAS address aren't proof of a match: the next disk there gets the same ones. (#525) The maintainer's order for identifying a disk is serial number, then the drive's own SAS address, then other trusted IDs. [M] Placing disks in bays, counting disks and following history each use their own keys. Read that code before you change one, and don't unify them. If it isn't certain that two records are one disk, keep them apart. [M] (#987)
 - **The stronger source wins, not the newest or the first. [C]** See `docs/INVENTORY_EVIDENCE_PRECEDENCE.md`.
 - **A saved assignment that the hardware contradicts is shown as a dispute. [P]** The bay shows the disk that the hardware clearly names, with that disk's own data, and a warning names the saved one. If the hardware doesn't clearly name one disk, the bay is unknown. Until this merges, a saved assignment still wins, as the precedence document says. (#1957)
 - **A bay has several numbers, and they aren't interchangeable. [C]** The internal slot, the printed number, the API slot and the SES element can all differ. Compare the bay IDs that are drawn, never a count or a range. (#382)
-- **Two paths to one bay are normal, two different bays are a conflict. [C]** Paths belong together only when they name the same shelf and the same element, not when the bay number happens to match. (#904)
+- **Two paths to one bay are normal, two different bays are a conflict. [C]** A matching bay number alone doesn't prove that two paths belong together. (#904)
 - **An HA pair is separate systems that share disks. CORE with two HBAs is fault tolerant, not HA. [M]**
 - **Hardware nobody has tested gets a drawing, and its bays are assigned by hand. [M]** (#1070)
 
@@ -38,7 +38,7 @@ If you need a rule that isn't here, write it as your own proposal and say so. Do
 - **It observes. [M]** The only changes it makes on appliances are the locate light, the disk inventory sync, and the account and package setup that a person starts in Admin.
 - **It works from discovered data on anyone's system. [M]** Nothing may depend on one lab's names, counts or models.
 - **It goes easy on appliances. [M]** Batch commands and reuse sessions. Some controllers take one request at a time, so "read-only" doesn't mean "safe in parallel". [C] (#1772)
-- **A locate press uses its own short session. [C]** It never waits for a full refresh. (#926) Turning a light off needs no write permission check, so a light can't get stuck on. (#1655)
+- **A locate press doesn't wait behind a running full refresh. [C]** Over SSH it uses its own short session; a Supermicro BMC reads the page data again first. (#926) Turning a light off skips the check for the appliance's sudo permission, so that lights don't get stuck on. Sign-in still applies. (#1655)
 - **It states facts and doesn't give advice. [M]**
 - **Agents with full control (planned) control this app only: [M]** its settings, backups, restarts and the lights, never the storage systems. (#1836)
 
@@ -49,16 +49,17 @@ If you need a rule that isn't here, write it as your own proposal and say so. Do
 - **Nothing is selected at first, and clicking away goes back to the neutral view. [M]**
 - **It is a desktop app. [M]** Narrow-window bugs are fixed as best effort. Don't design for phones.
 - **Temperature colours come from the drive's own warning and critical limits,** or from fixed defaults for its type, never from the coolest and hottest bay on screen. [C] (#1103)
-- **A refused write refuses that one request. [C]** It never locks the other controls on the page. (#460, #508)
+- **A refused write refuses that one request. [C]** It never locks the other controls on the page. (#460, #508) Storage Fabric still gets this wrong. (#1950)
 
 ## Setup and access
 
 - **Setup, settings, backups and maintenance work through Admin. [M]** Don't add steps that need hand edits on an appliance, and don't work around Admin. Some documented exceptions stay: starting or upgrading the containers, acknowledging damaged history, and creating the local user on SCALE first. [C]
-- **There is no login by default; extra security is opt-in. [M]** (#392) When sign-in is on, reading the main UI stays open and every write needs it. Admin needs it for everything except health and metrics. [C]
+- **There is no login by default; extra security is opt-in. [M]** (#392) When sign-in is on, the main UI's pages can still be read, and every write needs it. Admin needs it for everything except health and metrics. [C]
 - **Nobody has to know where a key is. [M]** Admin offers a list; typing a path stays as an advanced option. [C] One-time setup logins are never saved. [M]
 - **Admin may add keys to an external secret store, [M]** and never changes or deletes anything there. (#1794, not built yet)
 - **Setup grants all read permissions; write permissions sit behind one checkbox. [M]**
 - **The main UI works without History and Admin,** including every edit with a pencil. [M]
+- **Admin keeps running by default, and the auto-stop timer is opt-in. [M]** Not built yet. (#2051)
 - **An upgrade is a new image. [M]** The app migrates its own data.
 - **Only Admin may get the Docker socket. [C]**
 
@@ -69,7 +70,7 @@ If you need a rule that isn't here, write it as your own proposal and say so. Do
 - **Keys and certificates go into encrypted full backups only. [M]** Scheduled ones don't include them yet. (#1966)
 - **Before the keep limits delete a backup, a kept copy in the same place is read back and compared. [C]** (#1188) A copy that failed its check can still go after a day without that. A stricter rule is on its way: a full backup may go only when enough newer ones in the same place contain everything it contains. [P] (#1965)
 - **History clean-up has two modes. [C]** A single-file history may prune without a backup after a limited wait, so that a full disk can't stop it. (#455) A segmented history always needs a recent successful full backup that contains history and hasn't been used for a clean-up before.
-- **A restore checks the archive before it stops or changes anything, and rolls back if a later step fails. [C]** A group that is missing from a backup never causes live data to be deleted.
+- **A restore checks the archive before it stops or changes anything, and rolls back if putting the files in place fails. [C]** A group that is missing from a backup never causes live data to be deleted.
 - **There are no down-migrations. [M]** Going back means restoring the backup taken before the upgrade. (#416)
 - **The user's own data gets no size limit without a strong reason. [M]**
 - **Plain FTP is allowed and labelled as unencrypted. [M]** (#573)
