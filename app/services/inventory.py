@@ -4652,7 +4652,7 @@ class InventoryService(
                 runtime_slots.append(
                     manual_only_slots.runtime_slot(
                         slot_value,
-                        storage_view_slot_label(storage_view, slot_value, selected_profile=storage_view_profile),
+                        storage_view_slot_label(storage_view, slot_value, selected_profile=storage_view_profile, default_slot_number_base=self.settings.layout.slot_number_base),
                         storage_view_slot_size(storage_view, slot_value),
                     )
                 )
@@ -4661,7 +4661,7 @@ class InventoryService(
             label = (
                 slot.slot_label
                 if slot
-                else storage_view_slot_label(storage_view, slot_value, selected_profile=storage_view_profile)
+                else storage_view_slot_label(storage_view, slot_value, selected_profile=storage_view_profile, default_slot_number_base=self.settings.layout.slot_number_base)
             )
             # A layout bay the backing snapshot has no row for was not read: the
             # snapshot lists the live layout's bays, so this one is unknown, not
@@ -4790,7 +4790,7 @@ class InventoryService(
                 candidate_key = self._candidate_identity_key(candidate)
                 if candidate_key:
                     claimed_candidate_ids.add(candidate_key)
-            label = storage_view_slot_label(storage_view, slot_value, selected_profile=storage_view_profile)
+            label = storage_view_slot_label(storage_view, slot_value, selected_profile=storage_view_profile, default_slot_number_base=self.settings.layout.slot_number_base)
             runtime_slots.append(
                 self._build_candidate_runtime_slot(
                     storage_view,

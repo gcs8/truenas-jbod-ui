@@ -3156,6 +3156,7 @@ class AdminStatePayloadTests(unittest.TestCase):
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["configuration_warnings"], [])
         self.assertEqual(payload["app_version"], __version__)
+        self.assertEqual(payload["layout_slot_number_base"], settings.layout.slot_number_base)
         self.assertIsNone(payload["admin"]["public_origin"])
         self.assertFalse(payload["backup_defaults"]["debug_stop_services"])
         self.assertTrue(payload["backup_defaults"]["debug_restart_services"])
