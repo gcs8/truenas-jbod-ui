@@ -806,8 +806,10 @@ class FtpTarget(_TargetBase):
             download = _FtpDownload(target, limit)
             try:
                 self._ftp.retrbinary(f"RETR {path}", download.write, blocksize=CHUNK_SIZE)
-            except ArchiveDownloadTooLargeError:
-                # RETR's final reply is still pending. Don't send QUIT on this socket.
+            except (ftplib.error_temp, ftplib.error_perm):
+                raise
+            except BaseException:
+                # Any other failure may leave RETR's reply pending or the socket unusable.
                 self._invalidate_connection()
                 raise
         return download.size, download.digest.hexdigest()
@@ -1425,6 +1427,7 @@ def _import_boto3() -> tuple[Any, Any, Any, tuple[type[BaseException], ...]]:
         botocore_exceptions.ReadTimeoutError,
         botocore_exceptions.ConnectionClosedError,
         botocore_exceptions.HTTPClientError,
+        botocore_exceptions.IncompleteReadError,
         botocore_exceptions.ProxyConnectionError,
         botocore_exceptions.SSLError,
     )
@@ -1441,7 +1444,15 @@ def _s3_expected_etag(md5_parts: list[bytes], whole_md5: str, *, multipart: bool
 
 
 _S3_SIGNIN_ERROR_CODES = frozenset(
-    {"InvalidAccessKeyId", "SignatureDoesNotMatch", "ExpiredToken", "InvalidToken", "InvalidClientTokenId"}
+    {
+        "InvalidAccessKeyId",
+        "SignatureDoesNotMatch",
+        "ExpiredToken",
+        "ExpiredTokenException",
+        "InvalidToken",
+        "InvalidClientTokenId",
+        "RequestTimeTooSkewed",
+    }
 )
 
 
