@@ -10,6 +10,7 @@ const repoRoot = path.resolve(__dirname, "..");
 const appSource = fs.readFileSync(path.join(repoRoot, "app/static/app.js"), "utf8");
 const smartFormattersSource = fs.readFileSync(path.join(repoRoot, "app/static/app_smart_formatters.js"), "utf8");
 const storageViewTilesSource = fs.readFileSync(path.join(repoRoot, "app/static/app_storage_view_tiles.js"), "utf8");
+const historyViewHelpersSource = fs.readFileSync(path.join(repoRoot, "app/static/app_history_view_helpers.js"), "utf8");
 const styleSource = fs.readFileSync(path.join(repoRoot, "app/static/style.css"), "utf8");
 const syntheticRuntime = {
   system_id: "synthetic-system",
@@ -102,6 +103,7 @@ async function openFixture(page) {
     if (url.pathname === "/") return route.fulfill({contentType:"text/html",body:fixture.html.replace('historyConfigured: false', 'historyConfigured: true')});
     if (url.pathname === "/static/app_smart_formatters.js") return route.fulfill({contentType:"text/javascript",body:smartFormattersSource});
     if (url.pathname === "/static/app_storage_view_tiles.js") return route.fulfill({contentType:"text/javascript",body:storageViewTilesSource});
+    if (url.pathname === "/static/app_history_view_helpers.js") return route.fulfill({contentType:"text/javascript",body:historyViewHelpersSource});
     if (url.pathname === "/static/app.js") return route.fulfill({contentType:"text/javascript",body:appSource});
     if (url.pathname === "/static/style.css") return route.fulfill({contentType:"text/css",body:styleSource});
     let payload = {ok:true,available:false};
