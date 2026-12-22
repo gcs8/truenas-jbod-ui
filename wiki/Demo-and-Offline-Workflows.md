@@ -29,7 +29,7 @@ See [[Public Demo Site|Public-Demo-Site]] for more detail.
 
 ## Add the Demo Builder Seed
 
-Open Admin and select `Add Demo Builder System`. The action writes these synthetic entries to the mounted local configuration:
+Open Admin and select `Add a sample system (fake data)`. The action writes these synthetic entries to the mounted local configuration:
 
 - `demo-builder-lab`
 - `demo-builder-lab-chassis`
