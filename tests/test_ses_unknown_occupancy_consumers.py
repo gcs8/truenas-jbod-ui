@@ -278,7 +278,7 @@ OCCUPANCY_READ_ALLOWLIST = {
     ("app/services/ses_presence.py", "DescriptorPresence.append_address"): (1, "producer: combines votes in a raw SES descriptor, before any slot view"),
     ("app/services/inventory.py", "InventoryService._correlate_esxi_host"): (1, "producer: a whole StorCLI census decides raw empty evidence"),
     ("app/services/inventory.py", "InventoryService._merge_quantastor_ses_candidate"): (2, "producer: copies the SES candidate decision as one"),
-    ("app/services/inventory.py", "InventoryService._slot_has_live_empty_evidence"): (2, "producer: raw hint dict feeding the empty gate"),
+    ("app/services/bay_lights.py", "slot_has_live_empty_evidence"): (2, "producer: raw hint dict feeding the empty gate"),
     ("app/services/inventory.py", "InventoryService._slot_identity_state"): (1, "identity key; unread groups with no-disk-known"),
     ("app/services/inventory.py", "InventoryService._slot_detail_entry_matches"): (1, "cache admission; an unread bay admits no cached disk"),
     ("app/services/inventory.py", "InventoryService._smart_disk_identity"): (1, "SMART cache key; an unread bay has no disk identity"),
