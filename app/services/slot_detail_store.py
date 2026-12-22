@@ -5,8 +5,8 @@ import logging
 import os
 import stat
 import threading
-from collections.abc import Callable, Mapping
-from contextlib import AbstractContextManager
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 from typing import Any, Literal
 
@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field, PrivateAttr, ValidationError, field_valid
 
 from app.models.domain import SmartSummaryView, utcnow
 from app.services.atomic_write import write_atomically
+from app.services.file_lock import shared_path_lock, writer_lock
 from app.services.json_state_budget import BudgetedJsonSource, JsonStateFileRefused
 
 logger = logging.getLogger(__name__)
@@ -106,10 +107,13 @@ _FileIdentityKey = tuple[int, int, int, int]
 class SlotDetailStore:
     """Persist stable slot and SMART detail fields in a small local JSON file."""
 
+    writer_lock_timeout_seconds = 0.25
+    _WRITER_LOCK_POLL_SECONDS = 0.02
+
     def __init__(self, file_path: str) -> None:
         self.file_path = Path(file_path)
         self.file_path.parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
+        self._lock = shared_path_lock(self.file_path)
         self._cache_lock = threading.Lock()
         self._cached_stat: _StatKey | None = None
         self._cached_entries: dict[str, SlotDetailCacheEntry] = {}
@@ -117,6 +121,22 @@ class SlotDetailStore:
         self._cached_content_json: dict[str, str] = {}
         self._internal_read_thread: int | None = None
         self._write_context: tuple[dict[int, dict[str, Any]], dict[int, str]] | None = None
+
+    @property
+    def writer_lock_path(self) -> Path:
+        return self.file_path.with_name(self.file_path.name + ".lock")
+
+    @contextmanager
+    def _writer_transaction(self) -> Iterator[bool]:
+        with writer_lock(
+            self.writer_lock_path,
+            self._lock,
+            timeout=self.writer_lock_timeout_seconds,
+            poll_seconds=self._WRITER_LOCK_POLL_SECONDS,
+            allow_unsupported=True,
+            skip_unavailable=True,
+        ) as acquired:
+            yield acquired
 
     @staticmethod
     def _stat_key_from_result(stat_result: os.stat_result) -> _StatKey | None:
@@ -247,7 +267,9 @@ class SlotDetailStore:
                 if not valid:
                     return
 
-        with self._lock:
+        with self._writer_transaction() as acquired:
+            if not acquired:
+                return
             current = self._load_all_internal()
             with self._cache_lock:
                 cached_entries = self._cached_entries if self._cached_stat is not None else {}
@@ -355,7 +377,18 @@ class SlotDetailStore:
         The registry calls this at startup, so a pre-#909 cache loses its
         stored notes even for bays whose entries are never rebuilt.
         """
-        with self._lock:
+        try:
+            initial = self._load_all_internal()
+        except (AttributeError, TypeError, ValidationError):
+            return 0
+        if (
+            not any(entry.system_id not in valid_system_ids for entry in initial.values())
+            and not self._holds_mapping_owned_fields(initial)
+        ):
+            return 0
+        with self._writer_transaction() as acquired:
+            if not acquired:
+                return 0
             try:
                 current = self._load_all_internal()
             except (AttributeError, TypeError, ValidationError):

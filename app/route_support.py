@@ -341,6 +341,7 @@ def after_config_reload(app: Any, _before: Settings, after: Settings) -> None:
     with SNAPSHOT_EXPORT_SOURCE_CACHE_LOCK:
         SNAPSHOT_EXPORT_SOURCE_CACHE.clear()
     app.state.writable_directories = tuple(ui_writable_directories(after))
+    app.state.data_directories = ui_data_directories(after)
     app.state.known_hosts_files = tuple(split_known_hosts_paths(after)[1])
     app.state.ssh_key_paths = configured_key_paths(after)
     app.state.platform_keys = configured_platform_keys(after)
@@ -1140,6 +1141,24 @@ def resolve_admin_launch_url(request: Request, settings: Settings) -> AdminLaunc
     )
 
 
+UI_SHARED_FOLDER_NOTICE = "Another copy of the main UI is using the data folder."
+
+
+def ui_data_directories(settings: Settings) -> tuple[Path, ...]:
+    paths = settings.paths
+    candidates = (paths.mapping_file, paths.sas_fabric_alias_file, paths.slot_detail_cache_file)
+    return tuple(dict.fromkeys(Path(candidate).parent for candidate in candidates if candidate))
+
+
+def shared_folder_notices_for(request: Request) -> list[str]:
+    app_state = getattr(getattr(request, "app", None), "state", None)
+    presence_lock = getattr(app_state, "ui_presence_lock", None)
+    directories = getattr(app_state, "data_directories", None)
+    if presence_lock is None or not directories:
+        return []
+    return [UI_SHARED_FOLDER_NOTICE] if presence_lock.check(directories) else []
+
+
 def ui_writable_directories(settings: Settings) -> list[str]:
     """Directories the main UI writes: data files, logs and the known-hosts file.
 
@@ -1293,6 +1312,7 @@ def runtime_warnings_for(request: Request) -> list[str]:
         *known_hosts_warnings_for(request),
         *ssh_key_warnings_for(request),
         *config_reload_problems(request),
+        *shared_folder_notices_for(request),
     ]
 
 
@@ -1394,6 +1414,7 @@ def build_health_payload(
     *,
     startup_problems: Collection[str] = (),
     remote_problems: Collection[str] = (),
+    notices: Collection[str] = (),
 ) -> dict[str, object]:
     """Describe main-UI health in three levels (#429).
 
@@ -1436,6 +1457,8 @@ def build_health_payload(
                 remote.append(f"{HEALTH_SOURCE_LABELS[name]} degraded: {message}")
     remote.extend(str(problem) for problem in remote_problems if problem)
 
+    if notices:
+        warnings = [*[str(notice) for notice in notices if notice], *warnings]
     problems = [*unwritable, *remote]
     if unwritable:
         status_text = "down"

@@ -32,6 +32,7 @@ from history_service.collector import (
     SCOPE_SKIP_REASONS,
     HistoryCollectionAlreadyRunning,
     HistoryCollectionPaused,
+    HistoryCollectionYielded,
     HistoryCollector,
 )
 from history_service.config import HistorySettings, get_history_settings
@@ -205,6 +206,7 @@ HISTORY_DIAGNOSTIC_STATUS_FIELDS = (
     "last_backup_error_kind",
     "collector_starting",
     "retention_consecutive_failures",
+    "shared_folder_notice",
 )
 SLOT_HISTORY_METRIC_LIMITS: dict[str, int] = {
     "temperature_c": 96,
@@ -722,9 +724,15 @@ async def healthz() -> JSONResponse:
         logger.warning("History health could not size the database: %s", exc)
         database_size_bytes = None
         degraded_reason = degraded_reason or SEGMENT_CATALOG_UNREADABLE_REASON
+    shared_folder_notice = collector_status.get("shared_folder_notice")
+    detail = (
+        f"{degraded_reason} {shared_folder_notice}"
+        if degraded_reason and shared_folder_notice
+        else (degraded_reason or shared_folder_notice)
+    )
     payload = {
         "status": "degraded" if degraded_reason else "ok",
-        "detail": degraded_reason,
+        "detail": detail,
         "collector": collector_status,
         "database_size_bytes": database_size_bytes,
         # Informational only; it never changes status above (#864).
@@ -829,6 +837,15 @@ async def refresh_history(request: Request) -> dict[str, object] | JSONResponse:
                 "ok": False,
                 "mode": normalized_mode,
                 "detail": "History collection already running.",
+            },
+            status_code=409,
+        )
+    except HistoryCollectionYielded as exc:
+        return JSONResponse(
+            {
+                "ok": False,
+                "mode": normalized_mode,
+                "detail": str(exc),
             },
             status_code=409,
         )
@@ -1166,6 +1183,9 @@ def dashboard_activity_labels(status: dict[str, object]) -> tuple[str, str]:
             "History background collection is backed off for "
             f"{format_duration(backoff_seconds)} after repeated failures.",
         )
+    shared_notice = status.get("shared_folder_notice")
+    if isinstance(shared_notice, str) and shared_notice:
+        return current_collection, shared_notice
     return current_collection, ""
 
 

@@ -330,6 +330,14 @@ and the mappings are not changed. Reading mappings does not need the lock.
 There is no setting that saves without it. The app log line starting
 `Mapping change refused` names the lock file and the cause.
 
+Friendly names (`data/sas_fabric_aliases.json.lock`) and the saved disk detail
+cache (`data/slot_detail_cache.json.lock`) use the same sibling lock file
+pattern when the storage supports file locks. If locks are not supported, those
+two files keep working as before without a lock. A disk detail cache write that
+cannot get its lock quickly is skipped and retried on a later refresh so page
+loads never wait; a friendly name save that cannot get its lock answers HTTP
+503 with a "try again" message.
+
 | The page says | What it means |
 | --- | --- |
 | `another bay mapping save is in progress` | Another save, clear or import of the same mapping file, from this or another app process, held the lock past the 2 s wait. Save again when it finishes. If it never clears, look for a stuck process using the same data folder. |
@@ -388,6 +396,26 @@ Some network shares accept a lock without enforcing it between clients (NFS
 mounted with local-only locks, older SMB). Saves then succeed, but two app
 hosts writing the same share are not kept apart. Run one writer per mapping
 file there.
+
+## Running more than one copy on the same folder
+
+The main UI and History still allow more than one copy to run against the same
+folder, including during a Kubernetes rolling update or with multiple web
+workers. Nothing is refused:
+
+- **Main UI:** bay mappings, friendly names, and the saved disk detail cache
+  coordinate writes across processes through sibling lock files. When another
+  copy holds the data folder's lock, `/healthz` stays HTTP 200 and includes a
+  one-sentence notice in `warnings` (and in the page warnings) naming the data
+  folder.
+- **History:** every copy keeps answering reads and `/healthz` (HTTP 200), but
+  only one copy collects readings at a time. While another copy holds the
+  history folder's collection lock, the second copy skips collection and shows a
+  one-sentence notice in `/healthz` (`detail` and
+  `collector.shared_folder_notice`) and on the dashboard. When the first copy
+  stops or is killed, the second takes over on its next pass without a restart.
+- **Storage without file locks:** friendly names, the disk detail cache, and
+  History continue as before; bay mapping saves still require a lock.
 
 ## SCALE shows a generic runtime profile
 

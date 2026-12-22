@@ -386,6 +386,11 @@
       collectorBanner.hidden = false;
       return;
     }
+    if (typeof collector.shared_folder_notice === "string" && collector.shared_folder_notice) {
+      collectorBanner.textContent = collector.shared_folder_notice;
+      collectorBanner.hidden = false;
+      return;
+    }
     collectorBanner.hidden = true;
     collectorBanner.textContent = "";
   }

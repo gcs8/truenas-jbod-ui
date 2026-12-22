@@ -2,14 +2,15 @@ from __future__ import annotations
 
 import json
 import logging
-import threading
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable
 
 from app.models.domain import SasFabricAlias
 from app.services.atomic_write import write_atomically
 from app.services.config_change_journal import record_config_change
+from app.services.file_lock import shared_path_lock, writer_lock
 from app.services.json_state_budget import BudgetedJsonSource, JsonStateFileRefused
 from app.services.storage_writability import (
     StorageDirectoryCapacityExhausted,
@@ -27,14 +28,64 @@ class SasFabricAliasStorageUnwritable(StorageDirectoryUnwritable):
     error_code = "data_directory_unwritable"
 
 
+class SasFabricAliasWriterLockUnavailable(StorageDirectoryUnwritable):
+    """A friendly name change was refused because its writer lock could not be held."""
+
+    error_code = "sas_fabric_alias_writer_lock_unavailable"
+    PUBLIC_DETAILS = {
+        "busy": (
+            "Could not save: another friendly name save is in progress. "
+            "The friendly names were not changed. Try again."
+        ),
+        "not_regular": (
+            "Could not save: the friendly name lock file could not be opened as a regular file. "
+            "The friendly names were not changed. See Troubleshooting: saving bay mappings."
+        ),
+        "unwritable": (
+            "Could not save: the friendly name lock file cannot be opened for writing. "
+            "The friendly names were not changed. See Troubleshooting: saving bay mappings."
+        ),
+    }
+
+    def __init__(self, lock_path: Path, reason: str) -> None:
+        self.directory = lock_path.parent
+        self.reason = reason
+        self.public_detail = self.PUBLIC_DETAILS[reason]
+        self.operator_message = (
+            f"Friendly name change refused: could not hold the writer lock {lock_path} "
+            f"({reason}). The friendly names file was not changed."
+        )
+        RuntimeError.__init__(self, self.operator_message)
+
+
 class SasFabricAliasStore:
     """Persist operator-friendly names for SAS Fabric graph objects."""
+
+    writer_lock_timeout_seconds = 2.0
+    _WRITER_LOCK_POLL_SECONDS = 0.02
 
     def __init__(self, file_path: str | Path) -> None:
         self.file_path = Path(file_path)
         self.file_path.parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
+        self._lock = shared_path_lock(self.file_path)
         self._version = 0
+
+    @property
+    def writer_lock_path(self) -> Path:
+        return self.file_path.with_name(self.file_path.name + ".lock")
+
+    @contextmanager
+    def _writer_transaction(self) -> Iterator[None]:
+        with writer_lock(
+            self.writer_lock_path,
+            self._lock,
+            timeout=self.writer_lock_timeout_seconds,
+            poll_seconds=self._WRITER_LOCK_POLL_SECONDS,
+            allow_unsupported=True,
+            lock_error=SasFabricAliasWriterLockUnavailable,
+            unwritable_error=SasFabricAliasStorageUnwritable,
+        ):
+            yield
 
     @property
     def version(self) -> int:
@@ -139,7 +190,7 @@ class SasFabricAliasStore:
         *,
         legacy_owners: dict[str, set[str]] | None = None,
     ) -> SasFabricAlias:
-        with self._lock:
+        with self._writer_transaction():
             current = self._load_authoritative()
             keys = self._mutation_keys(
                 current, alias.system_id, alias.enclosure_id, alias.object_id,
@@ -163,7 +214,7 @@ class SasFabricAliasStore:
         *,
         legacy_owners: dict[str, set[str]] | None = None,
     ) -> bool:
-        with self._lock:
+        with self._writer_transaction():
             current = self._load_authoritative()
             compatible_object_ids = tuple(compatible_object_ids)
             keys = self._mutation_keys(
