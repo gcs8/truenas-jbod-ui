@@ -1664,6 +1664,8 @@ def _apply_sg_ses_common_slot_field(slot: SESMapSlot, attribute: str, value: str
         slot.transport_protocol = value
     elif attribute == "attached_sas_address":
         if not slot.attached_sas_address or (slot.attached_sas_address == "0" and value not in (None, "0")):
+            if slot.attached_sas_address == "0":
+                slot.phy_identifier = None
             slot.attached_sas_address = value
     elif attribute == "target_port_protocol":
         slot.target_port_protocol = slot.target_port_protocol or value

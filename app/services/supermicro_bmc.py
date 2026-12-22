@@ -9,7 +9,7 @@ import ssl
 import xml.etree.ElementTree as ET
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from http.client import HTTPConnection, HTTPException, HTTPSConnection
+from http.client import HTTPConnection, HTTPException, HTTPSConnection, InvalidURL
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
@@ -19,6 +19,7 @@ from app.config import BMCConfig, normalize_text, normalize_value_text
 from app.services.tls_context import SameOriginRedirectHandler
 from app.services.truenas_ws import (
     INTERNAL_FAILURE_CATEGORY,
+    LOCAL_FAILURE_CATEGORY,
     LocalServiceError,
     TrueNASAPIError,
     classify_remote_failure,
@@ -309,6 +310,8 @@ class SupermicroBMCService:
         try:
             self._populate_redfish_inventory(inventory)
         except TrueNASAPIError as exc:
+            if classify_remote_failure(exc)[0] == LOCAL_FAILURE_CATEGORY:
+                raise
             _log_bmc_failure("BMC Redfish inventory", exc)
             inventory.warnings.append(_bmc_warning(exc, "BMC Redfish inventory", "BMC Redfish inventory unavailable."))
             inventory.source_details["redfish_ok"] = False
@@ -316,6 +319,8 @@ class SupermicroBMCService:
         try:
             self._populate_web_inventory(inventory)
         except TrueNASAPIError as exc:
+            if classify_remote_failure(exc)[0] == LOCAL_FAILURE_CATEGORY:
+                raise
             _log_bmc_failure("BMC web inventory", exc)
             inventory.warnings.append(_bmc_warning(exc, "BMC web inventory", "BMC web inventory unavailable."))
             inventory.source_details["web_xml_ok"] = False
@@ -387,6 +392,8 @@ class SupermicroBMCService:
         try:
             self._redfish_get_json("/redfish/v1/Systems/1/Storage")
         except TrueNASAPIError as exc:
+            if classify_remote_failure(exc)[0] == LOCAL_FAILURE_CATEGORY:
+                raise
             _log_bmc_failure("BMC Redfish storage inventory", exc)
             inventory.source_details["redfish_storage_ok"] = False
             inventory.source_details["redfish_storage_error"] = _bmc_warning(
@@ -404,6 +411,8 @@ class SupermicroBMCService:
             try:
                 drives = self._read_redfish_simple_storage(path, BMC_MAX_DRIVES_PER_INVENTORY - len(inventory.drives))
             except TrueNASAPIError as exc:
+                if classify_remote_failure(exc)[0] == LOCAL_FAILURE_CATEGORY:
+                    raise
                 if exc.code != 404:
                     failed = True
                 if exc.category == "response_invalid":
@@ -667,6 +676,8 @@ class SupermicroBMCService:
                 category="response_invalid",
                 method=path,
             ) from exc
+        except InvalidURL as exc:
+            raise LocalServiceError("BMC host URL is invalid.", method=path) from exc
         except (URLError, OSError, HTTPException) as exc:
             category, _code = classify_remote_failure(exc)
             raise TrueNASAPIError(
@@ -695,18 +706,7 @@ class SupermicroBMCService:
             data=login_body,
             headers={"Content-Type": "application/x-www-form-urlencoded"},
         )
-        try:
-            with opener.open(request, timeout=self.config.timeout_seconds) as response:
-                body = _read_reply(response, SUPER_MICRO_LOGIN_PATH).decode("utf-8", "replace")
-        except (HTTPError, URLError, OSError, HTTPException) as exc:
-            category, code = classify_remote_failure(exc)
-            raise TrueNASAPIError(
-                "Supermicro BMC web login failed.",
-                code=code,
-                category=category,
-                method=SUPER_MICRO_LOGIN_PATH,
-                reason=str(exc),
-            ) from exc
+        body = self._open_web_text(opener, request, SUPER_MICRO_LOGIN_PATH, "Supermicro BMC web login failed.")
         if not list(cookie_jar):
             raise LocalServiceError(
                 "Supermicro BMC web login did not establish a session cookie.",
@@ -755,30 +755,24 @@ class SupermicroBMCService:
                 "X-Requested-With": "XMLHttpRequest",
             },
         )
+        return self._open_web_text(opener, request, path, "Supermicro BMC request failed.")
+
+    def _fetch_web_text(self, opener, url: str) -> str:
+        return self._open_web_text(opener, url, urlsplit(url).path, "Supermicro BMC request failed.")
+
+    def _open_web_text(self, opener, target: Request | str, path: str, failure_message: str) -> str:
         try:
-            with opener.open(request, timeout=self.config.timeout_seconds) as response:
+            with opener.open(target, timeout=self.config.timeout_seconds) as response:
                 return _read_reply(response, path).decode("utf-8", "replace")
+        except InvalidURL as exc:
+            raise LocalServiceError("BMC host URL is invalid.", method=path) from exc
         except (HTTPError, URLError, OSError, HTTPException) as exc:
             category, code = classify_remote_failure(exc)
             raise TrueNASAPIError(
-                "Supermicro BMC request failed.",
+                failure_message,
                 code=code,
                 category=category,
                 method=path,
-                reason=str(exc),
-            ) from exc
-
-    def _fetch_web_text(self, opener, url: str) -> str:
-        try:
-            with opener.open(url, timeout=self.config.timeout_seconds) as response:
-                return _read_reply(response, urlsplit(url).path).decode("utf-8", "replace")
-        except (HTTPError, URLError, OSError, HTTPException) as exc:
-            category, code = classify_remote_failure(exc)
-            raise TrueNASAPIError(
-                "Supermicro BMC request failed.",
-                code=code,
-                category=category,
-                method=urlsplit(url).path,
                 reason=str(exc),
             ) from exc
 

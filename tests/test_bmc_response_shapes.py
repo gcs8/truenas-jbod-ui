@@ -18,7 +18,13 @@ from urllib.error import HTTPError
 
 from app.config import BMCConfig
 from app.services.supermicro_bmc import BMCInventory, SupermicroBMCService
-from app.services.truenas_ws import TrueNASAPIError, classify_remote_failure
+from app.services.truenas_ws import (
+    LOCAL_FAILURE_CATEGORY,
+    LocalServiceError,
+    TrueNASAPIError,
+    classify_remote_failure,
+    is_local_failure_message,
+)
 
 SYSTEM_PATH = "/redfish/v1/Systems/1"
 STORAGE_PATH = "/redfish/v1/Systems/1/Storage"
@@ -338,6 +344,36 @@ class BMCProtocolFailureTests(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 service._redfish_get_json(SYSTEM_PATH)
+
+    def test_malformed_bmc_host_url_reports_local_configuration_error(self) -> None:
+        for host in ("https://bmc.example.test:abc", "https://bmc.example.test/bad space"):
+            with self.subTest(host=host):
+                service = self._service(host)
+                web_called: list[bool] = []
+                with patch.object(
+                    service, "_populate_web_inventory", side_effect=lambda _inv: web_called.append(True)
+                ):
+                    with self.assertRaises(LocalServiceError) as caught:
+                        service.fetch_inventory()
+                self.assertEqual(str(caught.exception), "BMC host URL is invalid.")
+                self.assertNotIn(host, str(caught.exception))
+                self.assertEqual(classify_remote_failure(caught.exception), (LOCAL_FAILURE_CATEGORY, None))
+                self.assertTrue(is_local_failure_message(caught.exception))
+                self.assertEqual(web_called, [])
+
+                opener = service._build_https_opener()
+                for name, call in (
+                    ("redfish", lambda: service._redfish_get_json(SYSTEM_PATH)),
+                    ("login", lambda: service._open_web_session()),
+                    ("post", lambda: service._post_web_text(opener, "/cgi/op.cgi", {"op": "misc_uid"}, csrf="tok", referer=f"{host}/")),
+                    ("fetch", lambda: service._fetch_web_text(opener, f"{host}/cgi/url_redirect.cgi")),
+                    ("identify", lambda: service.set_drive_identify(0, 1, True)),
+                ):
+                    with self.subTest(host=host, call=name):
+                        with self.assertRaises(LocalServiceError) as caught:
+                            call()
+                        self.assertEqual(str(caught.exception), "BMC host URL is invalid.")
+                        self.assertEqual(classify_remote_failure(caught.exception), (LOCAL_FAILURE_CATEGORY, None))
 
 
 if __name__ == "__main__":
