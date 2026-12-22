@@ -221,7 +221,7 @@
         <div class="backup-column">
           <h3>Restore</h3>
           <p id="backup-import-unavailable" class="subtle action-note" hidden></p>
-          <div id="backup-import-controls" class="hidden">
+          <div id="backup-import-controls">
           <div class="import-picker">
             <input id="backup-import-file" type="file" accept=".7z,.zip,.tar.gz,.tgz,.tar.zst,.zst,.gz,.enc" class="hidden">
             <button id="backup-import-pick-button" class="button secondary" type="button">Choose backup file</button>
@@ -236,7 +236,7 @@
             <p class="subtle action-note field-span">Import inspects the archive and shows the observed encryption mode and counts. Confirm the archive before replacing local data. Passphrases preserve all spaces.</p>
           </div>
 
-          <div class="toggle-group">
+          <div id="backup-import-pause-controls" class="toggle-group">
             <label class="toggle">
               <input id="backup-import-stop-toggle" type="checkbox" checked>
               <span>Pause the main UI and History unless already stopped</span>
@@ -1186,6 +1186,16 @@
         <div id="profile-builder-preview-meta" class="profile-preview-meta"></div>
       </section>
     </section>
+    <dialog id="backup-unpaused-restore-dialog" class="backup-dialog" aria-modal="true" aria-labelledby="backup-unpaused-restore-title">
+      <h2 id="backup-unpaused-restore-title">Restore without pausing services</h2>
+      <div class="backup-dialog-body">
+        <p id="backup-unpaused-restore-risk">Admin can't pause the main UI and History here. If they write during the restore, recent readings can be lost or the restore can fail.</p>
+      </div>
+      <div class="button-row backup-dialog-actions">
+        <button id="backup-unpaused-restore-confirm" class="button danger" type="button">Restore anyway</button>
+        <button id="backup-unpaused-restore-cancel" class="button ghost" type="button">Cancel</button>
+      </div>
+    </dialog>
   </main>
 </div>
 

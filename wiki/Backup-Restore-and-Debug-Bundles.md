@@ -52,38 +52,26 @@ Run the first restore in a disposable stack with separate ports and state direct
 
 ### Pause writers before restoring
 
-Both `Restore from backup` and `Restore` in the backup library require Docker
-control. By default Admin pauses the running UI and History containers and
-starts them again afterwards. Leave both options checked for normal restores.
+With Docker control, both `Restore from backup` and `Restore` in the backup
+library verify that writers are stopped. By default Admin pauses the running UI
+and History containers and starts them again afterwards. Leave both options
+checked for normal restores.
 If you clear the pause option, stop the writers yourself first. Admin checks
 Docker again before replacing data, even with `stop_services=false`. Check the
 container names, including History if deployed. Don't run other writers or
 start containers from outside Admin during a restore. If a stop or check fails,
 verify which services are running and inspect the backup again before retrying.
 
-**Kubernetes and installations without Docker control:** Admin refuses both
-imports, even if the service cards say `Down`. A failed health check cannot
-prove that a writer stopped. Don't give Admin cluster permissions or point it
-at an unrelated Docker socket. Use an offline cutover instead:
-
-1. Download the backup from the library if needed. Restore it in an isolated
-   Docker deployment using the steps above and separate storage. Match the
-   target version, paths and history layout. Stop the staging deployment and
-   verify that all its writers have exited before copying any files.
-2. Record replica counts. Suspend scheduled jobs, autoscaling and reconciliation
-   that could recreate writers. Scale down the deployment through its owner,
-   including Admin, UI, History and the backup scheduler. Wait for all pods and
-   active jobs using the volumes to terminate. Confirm exclusive access at the
-   storage layer. If you can't confirm it, do not switch or overwrite volumes.
-3. Keep the original volumes and configuration for rollback. Populate fresh
-   volumes from the stopped staging copy, preserving ownership and permissions.
-   Include the complete history store and any segment catalog and segments.
-   Reconcile deployment-managed settings and secrets at their source. Switch
-   the deployment to the matching configuration and volumes together.
-4. Restore replica counts through the deployment. Verify settings, mappings,
-   history and service health before resuming jobs and automation. If validation
-   fails, stop and verify all writers again before switching back to the original
-   volumes and configuration. Changes made after cutover won't be on that copy.
+**Kubernetes and installations without Docker control:** Both `Restore from
+backup` and `Restore` in the backup library stay available in Admin. The
+archive check before anything is changed and rollback after a failure work the
+same as with Docker. Because Admin cannot pause or verify the main UI and
+History there, health checks never prove they stopped, and the pause/restart
+checkboxes are hidden. Admin asks for one extra confirmation that names the
+risk (with Cancel focused), and the server requires that confirmation
+(`stop_services=false&confirm_unpaused=true`). Do not give Admin cluster
+permissions or point it at an unrelated Docker socket. Issue #2054 will let
+Admin pause its own parts before a restore.
 
 ### Which backups this deployment accepts
 

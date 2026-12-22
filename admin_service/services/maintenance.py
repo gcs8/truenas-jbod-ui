@@ -381,6 +381,7 @@ class AdminMaintenanceService:
         expected_encrypted: bool | None = None,
         stop_services: bool = False,
         restart_services: bool = True,
+        confirm_unpaused: bool = False,
         admission_callback: Callable[[str, str], None] | None = None,
     ) -> tuple[dict[str, Any], MaintenanceOutcome]:
         # A custom pause list must not let another Admin action start a writer.
@@ -405,7 +406,10 @@ class AdminMaintenanceService:
 
                 def operation(stopped: list[str]) -> dict[str, Any]:
                     # Skipping automatic stops is not evidence of an offline restore.
-                    self.runtime_service.require_restore_quiescence(stopped)
+                    self.runtime_service.require_restore_quiescence(
+                        stopped,
+                        confirm_unpaused=confirm_unpaused,
+                    )
                     return self.backup_service.import_bundle_from_file(
                         snapshot,
                         passphrase=passphrase,

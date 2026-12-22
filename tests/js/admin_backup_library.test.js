@@ -1095,6 +1095,27 @@ test("restore is not offered for a non-restorable copy even if called directly",
   assert.equal(elements.dialog.open, false);
 });
 
+test("library restore without Docker omits pause toggles, focuses Cancel, and sends confirm_unpaused", async () => {
+  const { doc, elements, library, api } = mount({ deps: { restoreWithoutDocker: () => true } });
+  await library.load();
+  assert.equal(action(rowFor(elements, "full-new"), "restore").disabled, false);
+  action(rowFor(elements, "full-new"), "restore").click();
+  assert.equal(elements.dialog.querySelector("#backup-restore-stop"), null);
+  assert.equal(elements.dialog.querySelector("#backup-restore-restart"), null);
+  elements.dialog.querySelector("#backup-restore-passphrase").value = " two words ";
+  await library.actions.restoreInspect();
+  const stepOne = action(elements.dialog, "restore-confirm-unpaused");
+  assert.equal(stepOne.textContent, "Restore");
+  stepOne.click();
+  assert.match(elements.dialog.textContent, /Admin can't pause the main UI and History here\. If they write during the restore, recent readings can be lost or the restore can fail\./);
+  assert.equal(doc.activeElement.dataset.backupAction, "dialog-cancel");
+  assert.equal(api.calls.some((call) => call.url.includes("/restore/import")), false);
+  await library.actions.restoreImport({ confirmUnpaused: true });
+  const imported = api.calls.find((call) => call.url.includes("/restore/import"));
+  assert.equal(imported.url, "/api/admin/backups/full-new/restore/import?stop_services=false&restart_services=false&confirm_unpaused=true");
+  assert.equal(Buffer.from(imported.options.headers["X-Backup-Passphrase-Base64"], "base64").toString("utf8"), " two words ");
+});
+
 test("clean up shows the dry-run plan and applies exactly its token", async () => {
   const { elements, library, api, banners } = mount();
   await library.load();

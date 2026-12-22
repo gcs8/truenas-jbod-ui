@@ -565,14 +565,23 @@ def build_router(admin_settings: Any) -> APIRouter:
         request: Request,
         stop_services: bool = Query(default=True),
         restart_services: bool = Query(default=True),
+        confirm_unpaused: bool = Query(default=False),
     ) -> JSONResponse:
-        return await import_archive(request, upload_archive_source, stop_services, restart_services)
+        return await import_archive(
+            request,
+            upload_archive_source,
+            stop_services,
+            restart_services,
+            confirm_unpaused=confirm_unpaused,
+        )
 
     async def import_archive(
         request: Request,
         archive_source: Any,
         stop_services: bool,
         restart_services: bool,
+        *,
+        confirm_unpaused: bool = False,
     ) -> JSONResponse:
         admission_started_at = int(time.time())
         expected_mode = expected_backup_encryption_mode(request)
@@ -627,6 +636,7 @@ def build_router(admin_settings: Any) -> APIRouter:
                         expected_encrypted=expected_mode == "encrypted",
                         stop_services=stop_services,
                         restart_services=restart_services,
+                        confirm_unpaused=confirm_unpaused,
                         admission_callback=consume_admission,
                     )
 
@@ -1753,12 +1763,14 @@ def build_router(admin_settings: Any) -> APIRouter:
         request: Request,
         stop_services: bool = Query(default=True),
         restart_services: bool = Query(default=True),
+        confirm_unpaused: bool = Query(default=False),
     ) -> JSONResponse:
         return await import_archive(
             request,
             catalog_archive_source(backup_id_or_404(artifact_id)),
             stop_services,
             restart_services,
+            confirm_unpaused=confirm_unpaused,
         )
 
     @router.get("/healthz")

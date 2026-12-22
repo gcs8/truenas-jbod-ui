@@ -186,7 +186,19 @@ class DockerRuntimeService:
             if key in requested and str(by_name.get(meta["name"], {}).get("State")).lower() == "running"
         ]
 
-    def require_restore_quiescence(self, stopped: list[str]) -> None:
+    def require_restore_quiescence(
+        self,
+        stopped: list[str],
+        *,
+        confirm_unpaused: bool = False,
+    ) -> None:
+        if self.mode != "docker":
+            if confirm_unpaused:
+                return
+            raise DockerRuntimeError(
+                "Restore refused: Admin can't pause or verify that the main UI and History "
+                "are stopped without Docker control. Confirm the unpaused restore to continue."
+            )
         # Only Docker inventory can distinguish stopped writers from failed
         # health probes. History is optional and may never have been created.
         by_name = self._docker_inventory()
@@ -195,7 +207,7 @@ class DockerRuntimeService:
             container = by_name.get(meta["name"])
             if container is None and key == "history" and key not in stopped:
                 continue
-            if not container or container.get("State") not in ("created", "exited"):
+            if not container or str(container.get("State") or "").lower() not in ("created", "exited"):
                 raise DockerRuntimeError(
                     f"Restore refused: could not verify that {meta['label']} is stopped. "
                     "Check the configured container names and pause services before restoring."

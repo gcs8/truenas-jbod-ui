@@ -12,7 +12,7 @@ import unittest
 import urllib.error
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, PropertyMock, patch
 
 from admin_service.config import AdminSettings
 from admin_service.services.maintenance import (
@@ -49,7 +49,7 @@ class FakeRuntimeService:
         requested = set(self.running if keys is None else keys)
         return [key for key in self.running if key in requested]
 
-    def require_restore_quiescence(self, stopped: list[str]) -> None:
+    def require_restore_quiescence(self, stopped: list[str], *, confirm_unpaused: bool = False) -> None:
         if self.running:
             raise DockerRuntimeError("Writers are still running")
 
@@ -292,6 +292,7 @@ class MaintenanceQuiesceTests(unittest.TestCase):
                 running = {ui: {"State": "running"}}
                 with (
                     self.subTest(state=state),
+                    patch.object(DockerRuntimeService, "mode", new_callable=PropertyMock, return_value="docker"),
                     patch.object(runtime, "_docker_inventory", side_effect=[
                         running, {ui: {"State": state}}, {ui: {"State": "exited"}}, running,
                     ]),
@@ -304,6 +305,81 @@ class MaintenanceQuiesceTests(unittest.TestCase):
                         )
                     backup.import_bundle_from_file.assert_not_called()
                     start.assert_called_once_with("ui")
+
+    def test_restore_without_docker_requires_confirmation_and_keeps_docker_strict(self):
+        runtime = DockerRuntimeService(AdminSettings(docker_socket_path="/nonexistent/docker.sock"))
+        ui = runtime.settings.container_ui_name
+        backup = MagicMock()
+        backup.preflight_import_bundle_file.return_value = "digest"
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "bundle"
+            archive.write_bytes(b"synthetic")
+            service = AdminMaintenanceService(backup, runtime, clean_backup_targets=("ui", "history"))
+            for env in ({"ADMIN_RUNTIME": "kubernetes"}, {"ADMIN_RUNTIME": ""}):
+                with self.subTest(env=env), patch.dict(os.environ, env, clear=False):
+                    with self.assertRaisesRegex(DockerRuntimeError, "Confirm the unpaused restore"):
+                        service.import_bundle_from_file(archive, stop_services=False, confirm_unpaused=False)
+                    backup.import_bundle_from_file.assert_not_called()
+                    service.import_bundle_from_file(archive, stop_services=False, confirm_unpaused=True)
+                    backup.import_bundle_from_file.assert_called_once()
+                    backup.import_bundle_from_file.reset_mock()
+            with (
+                patch.object(DockerRuntimeService, "mode", new_callable=PropertyMock, return_value="docker"),
+                patch.object(runtime, "_docker_inventory", return_value={ui: {"State": "running"}}),
+            ):
+                with self.assertRaisesRegex(DockerRuntimeError, "stopped"):
+                    service.import_bundle_from_file(archive, stop_services=False, confirm_unpaused=True)
+                backup.import_bundle_from_file.assert_not_called()
+
+    def test_restore_requires_stopped_writers_even_without_automatic_pause(self):
+        import asyncio
+        from types import SimpleNamespace
+        from fastapi import HTTPException
+        from tests.test_admin_service import AdminLifecycleOwnershipTests
+
+        helper = AdminLifecycleOwnershipTests()
+
+        def download(artifact_id, handle, **kwargs):
+            handle.write(b"synthetic lifecycle archive")
+            return SimpleNamespace(status=200, payload={})
+
+        with tempfile.TemporaryDirectory() as directory:
+            runtime, backup, service, receipts = helper._fixture(directory)
+            target = Path(directory) / "settings"
+            target.write_bytes(b"original")
+            backup.hook = lambda kind: target.write_bytes(b"restored")
+            runtime.running.clear()
+            docker = DockerRuntimeService(AdminSettings(docker_socket_path=directory))
+            service.runtime_service = docker
+            cases = (
+                ("kubernetes", True, False, "exited", "Kubernetes"),
+                ("kubernetes", False, False, "exited", "Confirm the unpaused restore"),
+                ("kubernetes", False, True, "exited", None),
+                ("docker", False, True, "running", "stopped"),
+                ("docker", False, False, "exited", None),
+            )
+            with helper._patches(runtime, backup, service, receipts), patch(
+                "admin_service.routes.get_backup_scheduler_client"
+            ) as scheduler:
+                scheduler.return_value.download_to = download
+                for kind in ("import", "catalog"):
+                    for mode, stop, confirm, state, expected in cases:
+                        inventory = [{"Names": [docker.settings.container_ui_name], "State": state}]
+                        with (
+                            self.subTest(kind=kind, mode=mode, stop=stop, confirm=confirm, state=state),
+                            patch.dict(os.environ, ADMIN_RUNTIME=mode),
+                            patch.object(docker, "_request_json", return_value=inventory),
+                        ):
+                            target.write_bytes(b"original")
+                            if expected is not None:
+                                with self.assertRaises(HTTPException) as refused:
+                                    asyncio.run(helper._maintenance(kind, receipts, stop=stop, confirm_unpaused=confirm))
+                                self.assertEqual(refused.exception.status_code, 400)
+                                self.assertIn(expected, refused.exception.detail)
+                                self.assertEqual(target.read_bytes(), b"original")
+                            else:
+                                asyncio.run(helper._maintenance(kind, receipts, stop=stop, confirm_unpaused=confirm))
+                                self.assertEqual(target.read_bytes(), b"restored")
 
     def test_stop_error_after_effect_recovers_complete_initial_running_state(self) -> None:
         class EffectThenErrorRuntime(FakeRuntimeService):

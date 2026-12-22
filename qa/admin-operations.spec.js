@@ -418,7 +418,7 @@ test.describe("admin backups library", () => {
       const request = route.request();
       const url = new URL(request.url());
       const key = `${request.method()} ${url.pathname}`;
-      seen.push({ key, headers: request.headers(), body: request.postData() });
+      seen.push({ key, search: url.search, headers: request.headers(), body: request.postData() });
       const json = (body, status = 200) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) });
       switch (key) {
         case "GET /api/admin/backups": return json(library());
@@ -498,6 +498,25 @@ test.describe("admin backups library", () => {
     expect(imported.headers["x-backup-expected-encryption"]).toBe("plaintext");
     expect(imported.body).toBeNull();
     await expect(page.locator("#admin-status-banner")).toContainText("Backup restored.");
+  });
+
+  test("restore without Docker asks for one extra confirmation with Cancel focused", async ({ page }) => {
+    const seen = await fakeBackupApi(page);
+    await openBackups(page);
+    const restoreBtn = page.locator('tr[data-artifact-id="full-1"]').getByRole("button", { name: "Restore" });
+    await expect(restoreBtn).toBeEnabled();
+    await restoreBtn.click();
+    const dialog = page.getByRole("dialog", { name: "Restore from this backup" });
+    await expect(dialog.locator("#backup-restore-stop")).toHaveCount(0);
+    await dialog.getByRole("button", { name: "Check backup" }).click();
+    await dialog.getByRole("button", { name: "Restore", exact: true }).click();
+    await expect(dialog).toContainText("Admin can't pause the main UI and History here. If they write during the restore, recent readings can be lost or the restore can fail.");
+    await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
+    expect(seen.some((call) => call.key.endsWith("/restore/import"))).toBe(false);
+    await dialog.getByRole("button", { name: "Restore anyway" }).click();
+    await expect(dialog).toContainText("Restored.");
+    const imported = seen.find((call) => call.key.endsWith("/restore/import"));
+    expect(imported.search).toBe("?stop_services=false&restart_services=false&confirm_unpaused=true");
   });
 
   test("clean up previews the plan and applies exactly its token", async ({ page }) => {
