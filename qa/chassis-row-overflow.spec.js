@@ -186,6 +186,22 @@ for (const [name, face] of Object.entries(FACES)) {
         });
       }
       await expectEveryBayReachable(page, face.bays);
+      await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+      const box = await shellBox(page);
+      if (box.scrollWidth > box.clientWidth + 1) {
+        await expect(page.locator("#slot-scroll-hint")).toBeVisible();
+        await scrollShell(page, 0);
+        await bay(page, 0).focus();
+        for (let step = 0; step < face.bays - 1; step += 1) await page.keyboard.press("ArrowRight");
+        expect((await bayRect(page, face.bays - 1)).right, "arrow nav scrolls last bay into view").toBeLessThanOrEqual(box.right + 0.5);
+        await page.keyboard.press("Enter");
+        await expect(bay(page, face.bays - 1)).toHaveAttribute("aria-pressed", "true");
+        await scrollShell(page, "max");
+        await bay(page, 0).dispatchEvent("click");
+        expect((await bayRect(page, 0)).left, "selection scrolls first bay into view").toBeGreaterThanOrEqual(box.left - 0.5);
+      } else {
+        await expect(page.locator("#slot-scroll-hint")).toBeHidden();
+      }
       expect(errors).toEqual([]);
     });
   }
@@ -196,6 +212,7 @@ for (const [name, face] of Object.entries(FACES)) {
       const errors = await openChassis(page, name);
       const box = await shellBox(page);
       expect(box.scrollWidth).toBeLessThanOrEqual(box.clientWidth);
+      await expect(page.locator("#slot-scroll-hint")).toBeHidden();
       const first = await bayRect(page, 0);
       const last = await bayRect(page, face.bays - 1);
       // Bays sit symmetrically between the bezel edges.
@@ -204,3 +221,46 @@ for (const [name, face] of Object.entries(FACES)) {
     });
   }
 }
+
+test("60-bay 15-column top-loader fits at 1600 px with readable bays (#2011)", async ({ page }) => {
+  const top60 = JSON.parse(execFileSync(process.env.PYTHON || "python3", ["-c", `
+import json, scripts.build_current_source_browser_fixture as builder
+from app.config import Settings
+from app.models.domain import StorageViewRuntimePayload
+from app.services.public_demo_fixture import build_public_demo_snapshot_bundle, load_public_demo_fixture
+snapshot = build_public_demo_snapshot_bundle(fixture=load_public_demo_fixture(), settings=Settings()).primary_snapshot
+builder.build_synthetic_live_snapshot = lambda: snapshot
+print(json.dumps(dict(html=builder.build_live_fixture_html(StorageViewRuntimePayload(system_id="synthetic-system", views=[])), snapshot=snapshot.model_dump(mode="json"))))
+`], { cwd: root, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 }));
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  await page.route("**/*", async (route) => {
+    const url = new URL(route.request().url());
+    if (url.origin !== "https://synthetic.invalid") throw new Error(`Unexpected external request ${url.origin}`);
+    if (url.pathname === "/") return route.fulfill({ contentType: "text/html", body: top60.html });
+    if (url.pathname.startsWith("/static/")) {
+      const file = path.join(root, "app", url.pathname);
+      return fs.existsSync(file) ? route.fulfill({ path: file }) : route.fulfill({ status: 404, body: "" });
+    }
+    const data = url.pathname === "/api/inventory" ? top60.snapshot : url.pathname === "/api/storage-views" ? { system_id: "synthetic-system", views: [] } : { ok: true, available: false };
+    return route.fulfill({ contentType: "application/json", body: JSON.stringify(data) });
+  });
+  await page.setViewportSize({ width: 1600, height: 1000 });
+  await page.goto("https://synthetic.invalid/");
+  await page.locator("#auto-refresh-toggle").uncheck();
+  await expect(page.locator("#slot-grid [data-slot]")).toHaveCount(60);
+  await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+  const topBox = await shellBox(page);
+  expect(topBox.scrollWidth).toBeLessThanOrEqual(topBox.clientWidth + 1);
+  await expect(page.locator("#slot-scroll-hint")).toBeHidden();
+  const readability = await page.locator("#slot-grid .slot-tile[data-slot]").evaluateAll((tiles) => ({
+    hiddenChips: tiles.filter((tile) => "chipHidden" in tile.dataset).length,
+    overlap: tiles.some((tile) => {
+      const num = tile.querySelector(".slot-number")?.getBoundingClientRect();
+      const led = tile.querySelector(".slot-status-led")?.getBoundingClientRect();
+      return num && led && Math.min(num.right, led.right) - Math.max(num.left, led.left) > 0.5 && Math.min(num.bottom, led.bottom) - Math.max(num.top, led.top) > 0.5;
+    }),
+  }));
+  expect(readability).toEqual({ hiddenChips: 0, overlap: false });
+  expect(errors).toEqual([]);
+});
