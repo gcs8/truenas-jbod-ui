@@ -30,6 +30,7 @@ from app.config import (
     SystemConfig,
     TrueNASConfig,
 )
+from app.services.inventory_snapshot_reads import inventory_reply
 from app.services.truenas_ws import TrueNASAPIError, TrueNASRawData
 from history_service.collector import HistoryCollector, ScopeSnapshot
 from history_service.config import ENV_OVERRIDES, HistorySettings
@@ -569,7 +570,8 @@ class ForcedRefreshAndParallelEnumerationTests(unittest.IsolatedAsyncioTestCase)
                     }
                     if force and reuse_sources:
                         kwargs["force_source_refresh"] = False
-                    snapshot = await service.get_snapshot(**kwargs)
+                    # As the route does: the reply says when the latest read failed.
+                    snapshot = inventory_reply(service, await service.get_snapshot(**kwargs))
                     payload = snapshot.model_dump(mode="json")
                     payload["systems"] = [{"id": "core-a", "label": "Archive CORE"}]
                     return payload
@@ -647,7 +649,7 @@ class ForcedRefreshAndParallelEnumerationTests(unittest.IsolatedAsyncioTestCase)
                 allow_stale_cache=False,
                 force_source_refresh=False,
             )
-            self.assertFalse(direct_shelf_b.sources["api"].ok)
+            self.assertFalse(inventory_reply(service, direct_shelf_b).sources["api"].ok)
             self.assertEqual(api_client.fetch_all.await_count, 4)
 
     async def test_inventory_and_storage_views_routes_forward_reuse_sources_to_service(self) -> None:
