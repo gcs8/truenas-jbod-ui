@@ -20,7 +20,8 @@ const MODEL_NAMES = [
   "layoutsEqual", "detectGeneratedLayoutOrdering", "buildProfileRows", "normalizeProfilePreviewRows",
   "normalizeProfilePreviewRowGroups", "inferProfilePreviewDriveScale", "slugify", "splitDelimitedLines",
   "serializeDelimitedLines", "normalizeSlotLabelMap", "ALLOWED_M2_SIZES", "normalizeSlotSizeMap",
-  "parseSlotLabelsText", "serializeSlotLabelsText", "parseSlotSizesText", "serializeSlotSizesText",
+  "parseSlotLabelsText", "serializeSlotLabelsText", "describeUnknownSlotLabelBays",
+  "parseSlotSizesText", "serializeSlotSizesText",
 ];
 
 function browserModel() {
@@ -132,10 +133,17 @@ test("slot label, size and list text keep their coercion and order", () => {
   assert.deepEqual(api.parseSlotLabelsText("2 = Two\nx=1\n1:One"), { 1: "One", 2: "Two" });
   assert.deepEqual(api.parseSlotLabelsText("1=Left bay\n2=Right bay", 1), { 0: "Left bay", 1: "Right bay" });
   assert.deepEqual(api.parseSlotLabelsText("0=Ignored\n1=First", 1), { 0: "First" });
+  assert.deepEqual(api.parseSlotLabelsText("0=Low\n1=First\n5=High", 1, [0, 1, 2, 3]), { 0: "First" });
+  assert.equal(api.describeUnknownSlotLabelBays("0=Low\n1=First", [0, 1, 2, 3], 1), "Bay 0 does not exist in this view (bays are 1 to 4).");
+  assert.equal(api.describeUnknownSlotLabelBays("1=First\n5=High\n9=Far", [0, 1, 2, 3], 1), "Bays 5, 9 do not exist in this view (bays are 1 to 4).");
+  assert.equal(api.describeUnknownSlotLabelBays("4=Missing", [0, 2], 1), "Bay 4 does not exist in this view (bays run from 1 to 3 with gaps).");
+  assert.equal(api.describeUnknownSlotLabelBays("1=First\n2=Second", [0, 1], 1), "");
   assert.equal(api.serializeSlotLabelsText({ 10: "Ten", 2: "Two", "-1": "bad", 3: " " }), "2=Two\n10=Ten");
   assert.equal(api.serializeSlotLabelsText({ 0: "Left bay", 1: "Right bay" }, 1), "1=Left bay\n2=Right bay");
   assert.deepEqual(api.parseSlotSizesText("0=2280\n1=2200\n2:22110"), { 0: "2280", 2: "22110" });
+  assert.deepEqual(api.parseSlotSizesText("1=2230\n2=22110\n0=2280", 1), { 0: "2230", 1: "22110" });
   assert.equal(api.serializeSlotSizesText({ 3: "2242", 1: "2230", 2: "9999" }), "1=2230\n3=2242");
+  assert.equal(api.serializeSlotSizesText({ 0: "2230", 1: "22110" }, 1), "1=2230\n2=22110");
   assert.deepEqual([...api.ALLOWED_M2_SIZES], ["2230", "2242", "2260", "2280", "22110"]);
 });
 

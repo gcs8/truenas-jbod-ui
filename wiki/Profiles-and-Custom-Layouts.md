@@ -92,7 +92,14 @@ bay-to-disk mapping is manual until validated on real hardware.
 - `slot_number_base` for zero-based or one-based displayed bay labels
 
 Set `slot_number_base` to `0` or `1`. If omitted, it inherits the global layout
-setting.
+setting (`LAYOUT_SLOT_NUMBER_BASE`).
+
+The Admin layout editor, its previews, **Bay names**, and **M.2 sizes** use
+these printed bay numbers while saving 0-based `slot_layout` indices and
+internal slot keys. The editor keeps the edited layout's own first bay number
+(or the selected card's for a new copy), converts typed bay numbers when the
+first bay number changes, and shows a message instead of dropping a **Bay
+names** line for a bay that does not exist in that view.
 
 Supported built-in `face_style` values are `generic`, `top-loader`, `drawer`,
 `front-drive`, `rear-drive`, `unifi-drive`, and `nvme-carrier`. An unknown value

@@ -276,9 +276,12 @@
     return normalized;
   }
 
-  function parseSlotLabelsText(value, slotNumberBase = 0) {
+  function parseSlotLabelsText(value, slotNumberBase = 0, validSlots = null) {
     const base = profileSlotNumberBase(slotNumberBase);
     const pattern = base < 0 ? /^(-?\d+)\s*[:=]\s*(.+)$/ : /^(\d+)\s*[:=]\s*(.+)$/;
+    const validSet = Array.isArray(validSlots)
+      ? new Set(validSlots.filter((slot) => Number.isInteger(slot)))
+      : null;
     const parsed = {};
     String(value || "")
       .split(/\r?\n/)
@@ -291,7 +294,11 @@
         }
         const slotNumber = Number.parseInt(match[1], 10) - base;
         const label = String(match[2] || "").trim();
-        if (!Number.isNaN(slotNumber) && slotNumber >= 0 && label) {
+        if (
+          !Number.isNaN(slotNumber)
+          && (validSet && validSet.size ? validSet.has(slotNumber) : slotNumber >= 0)
+          && label
+        ) {
           parsed[slotNumber] = label;
         }
       });
@@ -306,18 +313,64 @@
       .join("\n");
   }
 
-  function parseSlotSizesText(value) {
+  function describeUnknownSlotLabelBays(value, validSlots, slotNumberBase = 0) {
+    const base = profileSlotNumberBase(slotNumberBase);
+    const validSet = new Set(
+      (Array.isArray(validSlots) ? validSlots : []).filter((slot) => Number.isInteger(slot))
+    );
+    const unknown = [];
+    const seen = new Set();
+    String(value || "")
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .forEach((line) => {
+        const match = line.match(/^(-?\d+)\s*[:=]\s*(.+)$/);
+        if (!match || !String(match[2] || "").trim()) {
+          return;
+        }
+        const printedBay = Number.parseInt(match[1], 10);
+        const slotNumber = printedBay - base;
+        const missing = validSet.size ? !validSet.has(slotNumber) : slotNumber < 0;
+        if (missing && !seen.has(printedBay)) {
+          seen.add(printedBay);
+          unknown.push(printedBay);
+        }
+      });
+    if (!unknown.length) {
+      return "";
+    }
+    const list = unknown.join(", ");
+    const subject = unknown.length === 1
+      ? `Bay ${list} does not exist`
+      : `Bays ${list} do not exist`;
+    if (!validSet.size) {
+      return `${subject} in this view.`;
+    }
+    const printedValid = [...validSet].map((slot) => slot + base).sort((left, right) => left - right);
+    const first = printedValid[0];
+    const last = printedValid[printedValid.length - 1];
+    const contiguous = last - first + 1 === printedValid.length;
+    const rangeText = first === last
+      ? `this view only has bay ${first}`
+      : (contiguous ? `bays are ${first} to ${last}` : `bays run from ${first} to ${last} with gaps`);
+    return `${subject} in this view (${rangeText}).`;
+  }
+
+  function parseSlotSizesText(value, slotNumberBase = 0) {
+    const base = profileSlotNumberBase(slotNumberBase);
+    const pattern = base < 0 ? /^(-?\d+)\s*[:=]\s*(\d{4,5})$/ : /^(\d+)\s*[:=]\s*(\d{4,5})$/;
     const parsed = {};
     String(value || "")
       .split(/\r?\n/)
       .map((line) => line.trim())
       .filter(Boolean)
       .forEach((line) => {
-        const match = line.match(/^(\d+)\s*[:=]\s*(\d{4,5})$/);
+        const match = line.match(pattern);
         if (!match) {
           return;
         }
-        const slotNumber = Number.parseInt(match[1], 10);
+        const slotNumber = Number.parseInt(match[1], 10) - base;
         const sizeLabel = String(match[2] || "").trim();
         if (!Number.isNaN(slotNumber) && slotNumber >= 0 && ALLOWED_M2_SIZES.has(sizeLabel)) {
           parsed[slotNumber] = sizeLabel;
@@ -326,10 +379,11 @@
     return parsed;
   }
 
-  function serializeSlotSizesText(slotSizes) {
+  function serializeSlotSizesText(slotSizes, slotNumberBase = 0) {
+    const base = profileSlotNumberBase(slotNumberBase);
     return Object.entries(normalizeSlotSizeMap(slotSizes))
       .sort((left, right) => Number(left[0]) - Number(right[0]))
-      .map(([slotNumber, sizeLabel]) => `${slotNumber}=${sizeLabel}`)
+      .map(([slotNumber, sizeLabel]) => `${Number(slotNumber) + base}=${sizeLabel}`)
       .join("\n");
   }
 
@@ -339,6 +393,7 @@
     layoutsEqual, detectGeneratedLayoutOrdering, buildProfileRows, normalizeProfilePreviewRows,
     normalizeProfilePreviewRowGroups, inferProfilePreviewDriveScale, slugify, splitDelimitedLines,
     serializeDelimitedLines, normalizeSlotLabelMap, ALLOWED_M2_SIZES, normalizeSlotSizeMap,
-    parseSlotLabelsText, serializeSlotLabelsText, parseSlotSizesText, serializeSlotSizesText,
+    parseSlotLabelsText, serializeSlotLabelsText, describeUnknownSlotLabelBays,
+    parseSlotSizesText, serializeSlotSizesText,
   };
 });

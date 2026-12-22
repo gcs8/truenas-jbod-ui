@@ -622,6 +622,8 @@ test("renaming a storage view rewrites its saved view-order key in place", () =>
       getStorageViewTemplate: () => ({ kind: "manual" }),
       nextStorageViewOrder: () => 20,
       parseSlotLabelsText: () => ({}),
+      describeUnknownSlotLabelBays: () => "",
+      orderedStorageViewSlotIndices: () => [],
       parseSlotSizesText: () => ({}),
       profileSlotNumberBase: (value, fallback = 0) => (value === null || value === undefined || value === "" ? fallback : Number(value)),
       splitDelimitedLines: () => [],
@@ -1153,6 +1155,8 @@ test("layout editor and storage-view previews use printed bay numbers without sh
     profileBuilderRows: makeEl("1"), profileBuilderColumns: makeEl("1"),
     profileBuilderSlotCount: makeEl("1"),
     setupStorageViewSlotLabels: makeEl(""),
+    setupStorageViewSlotLabelsNote: makeEl(""),
+    setupStorageViewSlotSizes: makeEl(""),
     setupStorageViewLabel: makeEl(storageView.label),
     setupStorageViewId: makeEl(storageView.id),
     setupStorageViewTemplateSelect: makeEl("ses-auto", "select", ["ses-auto"]),
@@ -1181,6 +1185,7 @@ test("layout editor and storage-view previews use printed bay numbers without sh
     storageViewTemplates: [{ id: "ses-auto", label: "SES Enclosure", kind: "ses_enclosure", default_slot_labels: {} }],
     storageViews: [storageView],
     selectedStorageViewId: storageView.id,
+    storageViewSlotLabelProblems: {},
   };
   const api = loadFunctions(
     [
@@ -1204,7 +1209,8 @@ test("layout editor and storage-view previews use printed bay numbers without sh
         "storageViewSlotSize", "orderedStorageViewSlotIndices",
         "isSatadomBootTemplate", "buildStorageViewPreviewCell", "storageViewEditorValues",
         "normalizeSlotLabelMap", "normalizeSlotSizeMap", "parseSlotLabelsText",
-        "serializeSlotLabelsText", "parseSlotSizesText", "serializeSlotSizesText",
+        "serializeSlotLabelsText", "describeUnknownSlotLabelBays",
+        "parseSlotSizesText", "serializeSlotSizesText",
         "splitDelimitedLines", "syncStorageViewEditorFromState", "saveStorageViewEditorToState",
         "updateSelectedStorageView", "adoptGeneratedStorageViews", "normalizeStorageViews",
         "ensureStorageViewSelection", "getSelectedStorageView",
@@ -1342,7 +1348,64 @@ test("layout editor and storage-view previews use printed bay numbers without sh
   assert.deepEqual(requests.at(-1).slot_layout, [[0, 1, 2, 3]]);
   assert.equal(requests.at(-1).slot_number_base, 1);
 
-  // Offset drawer preserves its higher internal slot indices while refusing past the last bay.
+  // Decision 1: Looking at another card while editing keeps the edited layout's base,
+  // and changing ID to another existing layout or new copy converts typed numbers.
+  const shiftedCustom = {
+    id: "shifted-1-4",
+    label: "Shifted 1-4",
+    rows: 1,
+    columns: 4,
+    slot_count: 4,
+    slot_layout: [[1, 2, 3, 4]],
+    slot_number_base: 0,
+    is_custom: true,
+  };
+  profiles.push(shiftedCustom);
+  state.selectedProfileId = shiftedCustom.id;
+  elements.setupProfile.value = shiftedCustom.id;
+  api.loadProfileIntoBuilder(shiftedCustom);
+  orderingSelect.value = "custom-layout";
+  orderingSelect.dispatch("change");
+  assert.equal(baseSelect.value, "0");
+  assert.equal(elements.profileBuilderLayoutText.value, "01 02 03 04");
+  elements.profileCatalog.dispatch("click", {
+    target: { closest: (sel) => sel === "[data-profile-id]" ? { dataset: { profileId: oneBasedProfile.id } } : null },
+  });
+  elements.profileBuilderSummary.value = "Edited summary";
+  await api.saveCustomProfile();
+  assert.equal(baseSelect.value, "0");
+  assert.deepEqual(requests.at(-1).slot_layout, [[1, 2, 3, 4]]);
+  assert.equal("slot_number_base" in requests.at(-1), false);
+
+  // Typing another existing custom ID converts typed numbers to that layout's base.
+  state.selectedProfileId = zeroBasedProfile.id;
+  elements.setupProfile.value = zeroBasedProfile.id;
+  api.loadProfileIntoBuilder(zeroBasedProfile);
+  orderingSelect.value = "custom-layout";
+  orderingSelect.dispatch("change");
+  assert.equal(baseSelect.value, "0");
+  assert.equal(elements.profileBuilderLayoutText.value, "00 01 02 03");
+  elements.profileBuilderId.value = savedCustomOne.id;
+  elements.profileBuilderId.dispatch("input");
+  assert.equal(baseSelect.value, "1");
+  assert.equal(elements.profileBuilderLayoutText.value, "01 02 03 04");
+
+  // New-ID copy follows the selected card and converts typed numbers.
+  state.selectedProfileId = zeroBasedProfile.id;
+  elements.setupProfile.value = zeroBasedProfile.id;
+  api.loadProfileIntoBuilder(zeroBasedProfile);
+  orderingSelect.value = "custom-layout";
+  orderingSelect.dispatch("change");
+  elements.profileBuilderId.value = "brand-new-copy";
+  elements.profileBuilderId.dispatch("input");
+  elements.profileCatalog.dispatch("click", {
+    target: { closest: (sel) => sel === "[data-profile-id]" ? { dataset: { profileId: oneBasedProfile.id } } : null },
+  });
+  assert.equal(baseSelect.value, "1");
+  assert.equal(elements.profileBuilderLayoutText.value, "01 02 03 04");
+
+  // Offset drawer preserves its higher internal slot indices, can lose or gain bays,
+  // and still refuses numbers past the adjusted limit.
   state.selectedProfileId = drawerBottom.id;
   elements.setupProfile.value = drawerBottom.id;
   api.loadProfileIntoBuilder(drawerBottom);
@@ -1355,6 +1418,32 @@ test("layout editor and storage-view previews use printed bay numbers without sh
   elements.profileBuilderLayoutText.dispatch("input");
   assert.match(elements.profileBuilderPreviewSummary.textContent, /\b47\b.*\b46\b/);
 
+  elements.profileBuilderLayoutText.value = "43 44 45 --";
+  elements.profileBuilderSlotCount.value = "3";
+  elements.profileBuilderSlotCount.dispatch("input");
+  await api.saveCustomProfile();
+  assert.deepEqual(requests.at(-1).slot_layout, [[42, 43, 44, null]]);
+
+  elements.profileBuilderColumns.value = "5";
+  elements.profileBuilderSlotCount.value = "5";
+  elements.profileBuilderLayoutText.value = "43 44 45 46 47";
+  elements.profileBuilderSlotCount.dispatch("input");
+  await api.saveCustomProfile();
+  assert.deepEqual(requests.at(-1).slot_layout, [[42, 43, 44, 45, 46]]);
+
+  // Decision 4: Bay names keeps a nonexistent bay line and shows a message instead of dropping it.
+  api.syncStorageViewEditorFromState();
+  elements.setupStorageViewSlotLabels.value = "0=Old zero\n1=Left bay";
+  elements.setupStorageViewSlotLabels.dispatch("change");
+  api.syncStorageViewEditorFromState();
+  assert.equal(elements.setupStorageViewSlotLabels.value, "0=Old zero\n1=Left bay");
+  assert.match(elements.setupStorageViewSlotLabelsNote.textContent, /Bay 0 does not exist/);
+  assert.deepEqual(JSON.parse(JSON.stringify(storageView.layout_overrides.slot_labels)), { 0: "Left bay" });
+  elements.setupStorageViewSlotLabels.value = "1=Left bay";
+  elements.setupStorageViewSlotLabels.dispatch("change");
+  api.syncStorageViewEditorFromState();
+  assert.equal(elements.setupStorageViewSlotLabelsNote.textContent, "");
+
   // Bay names box uses printed numbers and keeps saved names pointing at the same bay.
   api.syncStorageViewEditorFromState();
   assert.equal(elements.setupStorageViewSlotLabels.value, "1=Left bay");
@@ -1364,6 +1453,33 @@ test("layout editor and storage-view previews use printed bay numbers without sh
   assert.deepEqual(JSON.parse(JSON.stringify(storageView.layout_overrides.slot_labels)), { 0: "Top left" });
   assert.equal(api.storageViewSlotLabel(storageView, 0), "Top left");
   assert.equal(api.storageViewSlotLabel(storageView, 1), "02");
+
+  // Decision 3: M.2 sizes uses the same 1-based printed numbers as Bay names.
+  const m2View = {
+    id: "sv-m2",
+    label: "M2 View",
+    kind: "nvme_carrier",
+    template_id: "m2-2",
+    profile_id: "",
+    order: 20,
+    enabled: true,
+    render: { show_in_main_ui: true, show_in_admin_ui: true, default_collapsed: false },
+    binding: { mode: "auto", enclosure_ids: [], pool_names: [], serials: [], pcie_addresses: [], device_names: [] },
+    layout_overrides: { slot_labels: { 0: "First" }, slot_sizes: { 0: "2230" } },
+  };
+  state.storageViewTemplates.push({
+    id: "m2-2", label: "2x M.2", kind: "nvme_carrier", rows: 1, columns: 2, slot_count: 2, slot_layout: [[0, 1]],
+    default_slot_labels: { 0: "M2-1", 1: "M2-2" },
+  });
+  state.storageViews.push(m2View);
+  state.selectedStorageViewId = m2View.id;
+  api.syncStorageViewEditorFromState();
+  assert.equal(elements.setupStorageViewSlotLabels.value, "1=First");
+  assert.equal(elements.setupStorageViewSlotSizes.value, "1=2230");
+  elements.setupStorageViewSlotSizes.value = "1=2230\n2=22110";
+  elements.setupStorageViewSlotSizes.dispatch("change");
+  assert.deepEqual(JSON.parse(JSON.stringify(m2View.layout_overrides.slot_sizes)), { 0: "2230", 1: "22110" });
+  state.selectedStorageViewId = storageView.id;
 
   // Changing the view's profile from 1-based to 0-based keeps slot 0 mapped to "Top left".
   api.syncStorageViewEditorFromState();
