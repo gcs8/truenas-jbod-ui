@@ -1,4 +1,5 @@
 """Sudo writes need a matching receipt; independent transports and CLEAR do not."""
+import contextlib
 import json
 import os
 import tempfile
@@ -23,7 +24,7 @@ from app.services.credential_authority import (
     same_credential_authorities,
     ssh_credential_authorities,
 )
-from app.services.ssh_probe import SSHProbe
+from app.services.ssh_probe import SSHCommandResult, SSHProbe
 from app.services.system_setup import PRESERVE_SECRET_SENTINEL, SystemSetupService
 from app.services.truenas_ws import TrueNASAPIError
 from tests.account_bootstrap_fixture import FakeProbe, SYNTHETIC_PUBLIC_KEY
@@ -82,6 +83,43 @@ class BootstrapWriteCapabilityTests(unittest.IsolatedAsyncioTestCase):
         self.bootstrap(True)
         self.assertFalse(self.bootstrap(False, probe=Partial)["ok"])
         self.assertEqual((await self.capability(self.reader()))["status"], "partial")
+
+    async def test_preflight_excess_rights_keeps_saved_write_receipt_and_explains_admin_steps(self):
+        for platform, code in (
+            ("scale", "scale_admin_group"),
+            ("scale", "scale_foreign_sudo"),
+            ("core", "core_account_unsafe"),
+            ("linux", "linux_admin"),
+        ):
+            with self.subTest(platform=platform, code=code):
+                class RefusingProbe(FakeProbe):
+                    @contextlib.contextmanager
+                    def bootstrap_session(self):
+                        def run(command, *, stdin_data=""):
+                            return SSHCommandResult(command, False, "", f"TNJ_BOOTSTRAP_REFUSAL={code}\n", exit_code=1)
+                        yield run
+
+                self.bootstrap(True, platform=platform)
+                req = SystemSetupBootstrapRequest(
+                    platform=platform, host="nas.example.test", bootstrap_user="root",
+                    bootstrap_password="fixture-only", service_public_key=SYNTHETIC_PUBLIC_KEY,
+                    allow_write_commands=True,
+                )
+                report = ServiceAccountBootstrapService(self.config, probe_factory=RefusingProbe).preflight(req)
+                self.assertFalse(report["ok"])
+                self.assertEqual(report["code"], code)
+                for text in ("more permissions than expected", "Saved write permissions were not changed",
+                             "Check setup", "Set up the user", "Admin"):
+                    self.assertIn(text, str(report["detail"]))
+                self.assertEqual(_receipt(self.config, "nas.example.test", 22, "jbodmap").read_text(), f"{platform}:write\n")
+                system = SystemConfig(
+                    id=f"sys-{platform}", label=f"Synthetic {platform}",
+                    truenas=TrueNASConfig(host="https://nas.example.test", platform=platform),
+                    ssh=SSHConfig(enabled=True, host="nas.example.test", port=22, user="jbodmap"),
+                )
+                self.assertEqual(write_capability(self.config, system).status, "available")
+                if platform == "scale":
+                    self.assertEqual((await self.capability(self.reader()))["status"], "available")
 
     def test_mapping_still_clears_by_default(self):
         self.assertTrue(MappingRequest(expected_revision="a" * 64).clear_identify_after_save)

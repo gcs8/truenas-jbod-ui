@@ -13,7 +13,7 @@ from cryptography.hazmat.primitives import serialization
 from admin_service.services.sudo_sources import EFFECTIVE, SCAN, TRANSACTION, grant_notes, has_removable_grants
 from app.config import Settings, SSHConfig, _derive_runtime_layout_paths, normalize_text
 from app.models.domain import SystemSetupBootstrapRequest, validate_posix_service_user
-from app.services.bootstrap_grants import invalidate_write_grant, normalize_ssh_host, recording_bootstrap
+from app.services.bootstrap_grants import normalize_ssh_host, recording_bootstrap
 from app.services.core_expander_counters import SMP_PHY_ERROR_LOG_SUDO_GRANT
 from app.services.ssh_key_manager import SSHKeyManager
 from app.services.ssh_probe import (
@@ -710,10 +710,16 @@ class ServiceAccountBootstrapService:
             if not code and self._requires_sudo(payload.bootstrap_user) and ssh_failure_reason(result) == "sudo_password_required":
                 code = "sudo_password_required"
             code = code or "preflight_failed"
-            if code in {"scale_admin_group", "scale_admin_uid", "scale_immutable", "scale_password_sudo",
-                        "scale_foreign_sudo", "linux_admin"}:
-                invalidate_write_grant(self.config_path, payload.host, payload.port, payload.service_user, platform)
             detail = _refusal_detail(platform, code, result.stderr)
+            if code in {
+                "scale_admin_group", "scale_admin_uid", "scale_immutable",
+                "scale_password_sudo", "scale_foreign_sudo", "core_account_unsafe", "linux_admin",
+            }:
+                detail += (
+                    " This account has more permissions than expected. Saved write permissions were not changed. "
+                    "Remove the extra permissions on the host or switch to a dedicated service account, "
+                    "then run Check setup and Set up the user in Admin."
+                )
             if code == "linux_admin":
                 detail += grant_notes(result.stdout)
             return self._refused(payload, code, check_only, detail)

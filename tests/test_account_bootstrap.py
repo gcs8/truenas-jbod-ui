@@ -638,21 +638,6 @@ class BootstrapRemoteExecTests(BootstrapRemoteExecFixture):
             self.assertNotIn("private diagnostic", str(result))
             run.assert_not_called()
 
-    def test_preflight_revokes_old_write_proof_only_on_observed_drift(self):
-        root, payload, receipt = self.scale_fixture()
-        for drift, code in (({"groups": [17]}, "scale_admin_group"),
-                            ({"sudo_commands_nopasswd": ["ALL"]}, "scale_foreign_sudo")):
-            with self.subTest(code=code):
-                self.drift = {}
-                self.service.bootstrap_service_account(payload)
-                installed = (root / "installed").read_bytes()
-                self.assertTrue(self.service.preflight(payload)["ok"])
-                self.assertEqual(receipt.read_text(), "scale:write\n")
-                self.drift = drift
-                self.assertEqual(self.service.preflight(payload)["code"], code)
-                self.assertEqual((root / "installed").read_bytes(), installed)
-                self.assertEqual(receipt.read_text(), "scale:unverified\n")
-
     def test_wrong_platform_stops_before_receipt_or_mutation(self):
         root, payload, receipt = self.scale_fixture()
         for platform in ("core", "linux"):

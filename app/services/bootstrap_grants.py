@@ -96,7 +96,8 @@ def _receipt(config: str, host: str, port: int, user: str) -> Path:
 
 
 @contextmanager
-def _locked_receipt(path: Path, platform: str):
+def recording_bootstrap(config: str, host: str, port: int, user: str, platform: str):
+    path = _receipt(config, host, port, user)
     path.parent.mkdir(mode=0o750, exist_ok=True)
     # Lock a stable sibling, not the receipt inode replaced at publication.
     # Closing it releases the lock even if the installer dies during SSH.
@@ -118,20 +119,6 @@ def _locked_receipt(path: Path, platform: str):
         def publish(state: str) -> None:
             write_atomically(path, lambda handle: handle.write(f"{platform}:{state}\n".encode()), binary=True, mode=0o640)
 
-        yield publish
-
-
-def invalidate_write_grant(config: str, host: str, port: int, user: str, platform: str) -> None:
-    path = _receipt(config, host, port, user)
-    if path.exists():
-        with _locked_receipt(path, platform) as publish:
-            if _receipt_state(path, platform) is True:
-                publish("unverified")
-
-
-@contextmanager
-def recording_bootstrap(config: str, host: str, port: int, user: str, platform: str):
-    with _locked_receipt(_receipt(config, host, port, user), platform) as publish:
         # Revoke old proof before changing remote sudo rules. An interrupted
         # downgrade must not leave the old write receipt authorizing new work.
         publish("unverified")
@@ -145,10 +132,7 @@ def recording_bootstrap(config: str, host: str, port: int, user: str, platform: 
 def _read(config: str, system: SystemConfig, host: str | None) -> bool | None:
     if host is None or normalize_ssh_host(host) is None:
         return None
-    return _receipt_state(_receipt(config, host, system.ssh.port, system.ssh.user), system.truenas.platform)
-
-
-def _receipt_state(path: Path, platform: str) -> bool | None:
+    path = _receipt(config, host, system.ssh.port, system.ssh.user)
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         with os.fdopen(os.open(path, flags), "rb") as file:
@@ -158,7 +142,8 @@ def _receipt_state(path: Path, platform: str) -> bool | None:
             raw = file.read(64)
     except OSError:
         return None
-    return {f"{platform}:write\n".encode(): True, f"{platform}:read\n".encode(): False}.get(raw)
+    return {f"{system.truenas.platform}:write\n".encode(): True,
+            f"{system.truenas.platform}:read\n".encode(): False}.get(raw)
 
 
 def configured_url_hostname(host: str) -> str | None:
