@@ -15,6 +15,7 @@ const MODEL_PATH = path.join(ROOT, "admin_service/static/admin_profile_model.js"
 const ADMIN_PATH = path.join(ROOT, "admin_service/static/admin.js");
 const BASE = fs.readFileSync(path.join(ROOT, "admin_service/templates/base.html"), "utf8");
 const MODEL_NAMES = [
+  "firstBayNumber", "shiftLayoutNumbers", "describeHighestBay", "describeBaysOutsideView",
   "countSlots", "buildRectangularProfileLayout", "serializeProfileLayoutText", "parseProfileLayoutText",
   "layoutsEqual", "detectGeneratedLayoutOrdering", "buildProfileRows", "normalizeProfilePreviewRows",
   "normalizeProfilePreviewRowGroups", "inferProfilePreviewDriveScale", "slugify", "splitDelimitedLines",
@@ -101,7 +102,7 @@ test("slot label, size and list text keep their coercion and order", () => {
   assert.equal(api.serializeDelimitedLines(["a", "", "b"]), "a\nb");
   assert.equal(api.serializeDelimitedLines("a"), "");
   assert.deepEqual(api.parseSlotLabelsText("2 = Two\nx=1\n1:One"), { 1: "One", 2: "Two" });
-  assert.equal(api.serializeSlotLabelsText({ 10: "Ten", 2: "Two", "-1": "bad", 3: " " }), "2=Two\n10=Ten");
+  assert.equal(api.serializeSlotLabelsText({ 10: "Ten", 2: "Two", "-1": "Low", 3: " " }), "-1=Low\n2=Two\n10=Ten");
   assert.deepEqual(api.parseSlotSizesText("0=2280\n1=2200\n2:22110"), { 0: "2280", 2: "22110" });
   assert.equal(api.serializeSlotSizesText({ 3: "2242", 1: "2230", 2: "9999" }), "1=2230\n3=2242");
   assert.deepEqual([...api.ALLOWED_M2_SIZES], ["2230", "2242", "2260", "2280", "22110"]);
@@ -126,7 +127,7 @@ test("the profile model has no unreferenced functions", () => {
   const names = [...code.matchAll(/^\s*(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(/gm)].map((match) => match[1]);
   assert.ok(names.length >= 19, "the scan must find at least the 19 moved functions");
   const exported = Object.entries(browserModel()).filter(([, value]) => typeof value === "function").map(([name]) => name);
-  assert.equal(exported.length, 19);
+  assert.equal(exported.length, 23);
   assert.deepEqual(exported.filter((name) => !names.includes(name)), [], "the scan must find every exported function");
   const unreferenced = names.filter((name) => referenceCount(code, name) < 2);
   assert.deepEqual(unreferenced, []);

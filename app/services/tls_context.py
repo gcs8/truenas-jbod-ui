@@ -61,17 +61,31 @@ class SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
     credentials to another host or downgrade them from HTTPS to HTTP.
     """
 
+    def _refuse_redirect(self, req, fp, code, headers):
+        if fp is not None:
+            fp.close()
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            CROSS_ORIGIN_REDIRECT_REASON,
+            headers,
+            io.BytesIO(b""),
+        )
+
+    def http_error_302(self, req, fp, code, msg, headers):  # type: ignore[override]
+        location = headers["location"] if "location" in headers else headers.get("uri")
+        if location is not None:
+            try:
+                urlsplit(location)
+            except ValueError:
+                self._refuse_redirect(req, fp, code, headers)
+        return super().http_error_302(req, fp, code, msg, headers)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
         if not redirect_keeps_origin(req.full_url, newurl):
-            if fp is not None:
-                fp.close()
-            raise urllib.error.HTTPError(
-                req.full_url,
-                code,
-                CROSS_ORIGIN_REDIRECT_REASON,
-                headers,
-                io.BytesIO(b""),
-            )
+            self._refuse_redirect(req, fp, code, headers)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 

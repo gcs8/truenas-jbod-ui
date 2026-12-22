@@ -58,6 +58,7 @@ def bare_service(store: MappingStore) -> InventoryService:
     service._source_bundle_published_sequence = 0
     service.system = SystemConfig(id="sys-a")
     service.mapping_store = store
+    service._retained_reads, service._cache_until = {}, {}
     service._get_pre_write_snapshot = AsyncMock(
         return_value=InventorySnapshot(
             slots=[], layout_rows=[], layout_slot_count=0, layout_columns=1, refresh_interval_seconds=30,

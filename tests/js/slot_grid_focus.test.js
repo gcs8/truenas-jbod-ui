@@ -91,7 +91,7 @@ test("slot selection updates targeted domains without rebuilding the grid", () =
     confirmMappingDraftDiscard: () => true,
     syncSasFabricTraceToSlot(slot) { calls.push(`sync:${slot}`); },
     sasFabricBayForViewSlot: (slot) => slot,
-    refreshGridSelectionState() { calls.push("grid-state"); },
+    refreshGridSelectionState(options) { calls.push(options?.scrollSelected ? "grid-state:scroll" : "grid-state"); },
     renderSasFabric() { calls.push("fabric"); },
     renderDetail() { calls.push("detail"); },
     renderAll() { calls.push("full-render"); },
@@ -101,7 +101,7 @@ test("slot selection updates targeted domains without rebuilding the grid", () =
 
   assert.equal(state.selectedSlot, 7);
   assert.equal(state.history.panelError, null);
-  assert.deepEqual(calls, ["sync:7", "grid-state", "fabric", "detail"]);
+  assert.deepEqual(calls, ["sync:7", "grid-state:scroll", "fabric", "detail"]);
 });
 
 test("clearing selection updates targeted domains without rebuilding the grid", () => {

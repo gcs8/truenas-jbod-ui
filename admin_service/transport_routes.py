@@ -27,6 +27,7 @@ from fastapi import (
 from fastapi.responses import JSONResponse
 
 from app.services.ssh_key_manager import list_keys_with_warnings
+from app.services.ssh_probe import TrustGroupReadError
 from app.models.domain import (
     SSHHostKeyTrustRequest,
     SSHKeyGenerateRequest,
@@ -65,6 +66,11 @@ def add_transport_routes(router: APIRouter, routes: ModuleType) -> None:
         try:
             await asyncio.to_thread(service.trust_host_key, host, payload.port,
                                     payload.fingerprint, payload.previous_fingerprint)
+        except TrustGroupReadError:
+            raise HTTPException(status_code=409, detail=(
+                "Admin cannot preserve group read access to the trust file. "
+                "Add Admin to the file's group before retrying."
+            )) from None
         except Exception:
             # Transport and file errors can contain key material and private paths.
             raise HTTPException(status_code=409, detail=(

@@ -29,7 +29,7 @@ from app.config import (
     proxmox_token_secret_path,
     validate_settings_document,
 )
-from app.models.domain import SystemSetupRequest, trim_optional_text
+from app.models.domain import SystemSetupRequest, same_host, trim_optional_text
 from app.secret_files import write_text_atomically
 from app.services.bootstrap_grants import normalize_ssh_host
 from app.services.config_change_journal import record_config_change
@@ -434,6 +434,11 @@ def _resolve_saved_ssh_host(
         and _kept_loaded_text(payload.ssh_host, saved_ssh_host) == saved_ssh_host
     ):
         return saved_ssh_host
+
+    if not payload.ssh_host and (
+        payload.platform == "ipmi" or same_host(payload.truenas_host, payload.bmc_host)
+    ):
+        return ""
 
     raw_host = payload.ssh_host or payload.truenas_host
     defaulted_from_api_host = (

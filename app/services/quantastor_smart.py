@@ -140,7 +140,11 @@ class SmartMapLookup:
             return unavailable("unverified_dm", "Cannot verify a multipath path and logical unit for this disk.")
         result = results.get(self.command)
         if result is not None and (not result.ok or result.local_failure is not None):
-            return self.direct, failure(result, "/dev/" + self.probes[0])
+            error = failure(result, "/dev/" + self.probes[0])
+            if error.kind == "no_output":
+                message = "The SSH multipath device lookup failed without output."
+                error = SmartSshFailure(message, kind=error.kind, public_message=message, exit_status=error.exit_status)
+            return self.direct, error
         replies = result.stdout.splitlines() if result and len(result.stdout) <= 4608 else []
         if len(replies) != len(self.probes) or any(
             line != "skip" and not re.fullmatch(r"[a-zA-Z0-9_+.-]{1,255} sd[a-z]{1,16}", line) for line in replies
