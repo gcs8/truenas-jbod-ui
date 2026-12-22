@@ -22,6 +22,7 @@
     // First bay number of the numbers in the layout editor. Only Load and the
     // person change it; null until then, while the selected card's one applies.
     profileBuilderFirstBay: null,
+    profileBuilderFirstBayTyped: false,
     configurationWarnings: Array.isArray(bootstrap.configuration_warnings) ? bootstrap.configuration_warnings : [],
     storageViewTemplates: Array.isArray(bootstrap.storage_view_templates) ? bootstrap.storage_view_templates : [],
     platformDefaults: bootstrap.setup_platform_defaults || {},
@@ -2328,7 +2329,6 @@
   }
 
   function resolveBuilderDraftLayout(draft, sourceProfile) {
-    const sourceLayout = sourceProfile ? buildProfileRows(sourceProfile) : [];
     const ordering = String(draft?.ordering_preset || "source-layout");
     const usesSourceLayout = ordering === "source-layout" && builderDraftUsesSourceLayout(draft, sourceProfile);
 
@@ -2370,11 +2370,12 @@
     }
 
     if (usesSourceLayout) {
+      const shownProfile = keptBuilderLayout(draft, sourceProfile) || sourceProfile;
       return {
-        previewRows: sourceLayout,
+        previewRows: buildProfileRows(shownProfile),
         slotLayoutForSave: null,
         badge: "Source Layout",
-        summary: `Same layout as ${sourceProfile.label}. Change rows, columns or visible bays to renumber it.`,
+        summary: `Same layout as ${shownProfile.label}. Change rows, columns or visible bays to renumber it.`,
         error: null,
         orderingLabel: builderOrderingLabel(ordering),
       };
@@ -2425,9 +2426,22 @@
   // Saving without a first bay number keeps the one of the layout that has this
   // ID, or else the source's (ProfileBuilderService.save_profile).
   function inheritedFirstBay(draft, sourceProfile) {
+    return firstBayOf(existingBuilderLayout(draft) || sourceProfile);
+  }
+
+  function existingBuilderLayout(draft) {
     const id = draft.id.replace(/[^a-z0-9_-]+/gi, "-").replace(/^[-_]+|[-_]+$/g, "").toLowerCase();
     const existing = getProfileById(id);
-    return firstBayOf(existing?.is_custom ? existing : sourceProfile);
+    return existing?.is_custom ? existing : null;
+  }
+
+  // "Same as the source layout" saved over a layout of the same size keeps that
+  // layout's bays, not the source's (ProfileBuilderService.save_profile).
+  function keptBuilderLayout(draft, sourceProfile) {
+    const existing = existingBuilderLayout(draft);
+    return draft.ordering_preset === "source-layout"
+      && builderDraftUsesSourceLayout(draft, sourceProfile)
+      && builderDraftUsesSourceLayout(draft, existing) ? existing : null;
   }
 
   function readProfileBuilderDraft({ allowFallback = false } = {}) {
@@ -2476,6 +2490,10 @@
       layout_text: elements.profileBuilderLayoutText?.value || fallbackLayoutText,
       row_groups: parseRowGroupsText(elements.profileBuilderRowGroups?.value || (allowFallback ? profileRowGroupsText(sourceProfile) : "")),
     };
+    const keptLayout = keptBuilderLayout(draft, sourceProfile);
+    if (keptLayout && !state.profileBuilderFirstBayTyped) {
+      draft.slot_number_base = firstBayOf(keptLayout);
+    }
     return draft;
   }
 
@@ -2494,6 +2512,7 @@
     retireAdminEditorControls({ builderOnly: true });
     state.loadedBuilderProfileId = "";
     state.profileBuilderFirstBay = null;
+    state.profileBuilderFirstBayTyped = false;
     if (elements.profileBuilderId) {
       elements.profileBuilderId.value = "";
     }
@@ -2552,6 +2571,7 @@
     }
     state.loadedBuilderProfileId = profile.is_custom ? profile.id : "";
     state.profileBuilderFirstBay = firstBayOf(profile);
+    state.profileBuilderFirstBayTyped = false;
     state.profileBuilderGeneration = (state.profileBuilderGeneration || 0) + 1;
     retireAdminEditorControls({ builderOnly: true });
     if (elements.profileBuilderId) {
@@ -9040,6 +9060,7 @@
         const text = elements.profileBuilderLayoutText;
         text.value = shiftLayoutNumbers(text.value, Number(typed) - builderFirstBay());
         state.profileBuilderFirstBay = Number(typed);
+        state.profileBuilderFirstBayTyped = true;
       }
       renderProfileBuilder();
     });

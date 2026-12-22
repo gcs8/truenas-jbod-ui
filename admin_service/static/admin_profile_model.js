@@ -86,7 +86,7 @@
     const below = list((slot) => slot < 0);
     const absent = list((slot) => slot >= 0 && viewSlots && !viewSlots.includes(slot));
     return [
-      below && `Can't be saved, because bays here start at ${firstBay}: ${below}.`,
+      below && `Bays here start at ${firstBay}, so this can't be saved: ${below}. Change the line to a bay number shown in the preview.`,
       absent && `Saved but not shown, because this view has no such bay: ${absent}.`,
     ].filter(Boolean).join(" ");
   }
@@ -148,7 +148,7 @@
         }
         const slotNumber = Number.parseInt(token, 10) - firstBay;
         if (slotNumber < 0) {
-          return { layout: null, error: `Bay ${slotNumber + firstBay} is below the first bay number (${firstBay}). Set First bay number, then type the numbers.` };
+          return { layout: null, error: `Bay ${slotNumber + firstBay} is below the first bay number (${firstBay}). Set First bay number to the lowest number on the chassis, then type the numbers again.` };
         }
         if (seenSlots.has(slotNumber)) {
           return { layout: null, error: `Custom matrix repeats slot ${slotNumber + firstBay}.` };

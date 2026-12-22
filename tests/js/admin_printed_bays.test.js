@@ -17,7 +17,8 @@ const layout = (id, slot_layout, slot_number_base = null) => ({
   rows: slot_layout.length, columns: slot_layout[0].length, slot_count: slot_layout.flat().filter(Number.isInteger).length,
 });
 const PROFILES = [layout("zero", [[0, 1, 2, 3]], 0), layout("one", [[0, 1, 2, 3]], 1), layout("shifted", [[1, 2, 3, 4]], 0),
-  layout("inherits", [[2, 3], [0, 1]]), layout("drawer", [[44, 45], [42, 43]], 1), layout("five", [[0, 1, 2]], 5)];
+  layout("inherits", [[2, 3], [0, 1]]), layout("drawer", [[44, 45], [42, 43]], 1), layout("five", [[0, 1, 2]], 5),
+  layout("swapped", [[1, 0]], 0), layout("pair", [[0, 1]], 1)];
 
 function page({ siteFirstBay = 0, view = null } = {}) {
   const nodes = new Map(), bodies = [];
@@ -107,7 +108,23 @@ test("a number past the last bay is saved with a notice, one below the first bay
   assert.equal(note.classes.has("hidden"), true);
   p.node("profile-builder-save-button").fire("click");
   assert.equal(p.bodies.length, 1);
-  assert.match(p.node("profile-builder-result").textContent, /Bay 0 is below the first bay number \(1\)/);
+  assert.match(p.node("profile-builder-result").textContent, /Bay 0 is below the first bay number \(1\)\. Set First bay number/);
+});
+
+test("the source layout saved over one of the same size keeps that layout and its first bay number", () => {
+  for (const [steps, printed, sent] of [
+    [[["load", "swapped"], ["id", "pair"]], [1, 2]],
+    [[["load", "swapped"], ["card", "pair"]], [1, 0]],
+    [[["load", "swapped"], ["id", "pair"], ["first", "5"]], [5, 6], 5],
+  ]) {
+    const p = page();
+    p.run(steps);
+    assert.deepEqual(p.cells(), printed);
+    p.node("profile-builder-save-button").fire("click");
+    assert.equal(p.bodies[0].slot_layout, null);
+    assert.equal(p.bodies[0].slot_number_base, sent);
+    assert.deepEqual(printedAfterSave(p.bodies[0], 0), printed);
+  }
 });
 
 const NAMES = "setup-storage-view-slot-labels", SIZES = "setup-storage-view-slot-sizes", NOTE = "setup-storage-view-bays-note";
@@ -124,7 +141,7 @@ test("bay names and M.2 sizes use the printed numbers and stay on their bay", ()
   chassis.set(NAMES, `${chassis.node(NAMES).value}\n4=Low`);
   chassis.paint();
   assert.equal(chassis.node(NAMES).value, "4=Low\n5=Left\n6=Next");
-  assert.match(chassis.node(NOTE).textContent, /Can't be saved.*start at 5: 4\.$/);
+  assert.match(chassis.node(NOTE).textContent, /start at 5, so this can't be saved: 4\. Change the line/);
 
   const guessed = page({ view: { kind: "ses_enclosure", template_id: "ses-auto", profile_id: "", layout_overrides: { slot_labels: { 70: "Real" } } } });
   guessed.set(NAMES, `${guessed.node(NAMES).value}\n71=New`);
