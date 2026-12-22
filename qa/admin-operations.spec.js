@@ -13,13 +13,13 @@ async function gotoAdmin(page) {
   await expect(page.locator("#debug-path-list")).toBeVisible();
 }
 
-// The clean-room service has no socket. Supply Docker control only to tests
-// exercising the pause choices and the synthetic restore API.
-async function showDockerControls(page) {
+// The clean-room service has no socket, while Release fixture QA mounts one.
+// Override /api/admin/state runtime so each test exercises its intended mode.
+async function showRuntime(page, runtime = { mode: "docker", available: true, containers: [] }) {
   await page.route("**/api/admin/state", async (route) => {
     const response = await route.fetch();
     const state = await response.json();
-    await route.fulfill({ response, json: { ...state, runtime: { mode: "docker", available: true, containers: [] } } });
+    await route.fulfill({ response, json: { ...state, runtime } });
   });
   await page.locator("#refresh-state-button").click();
   await expect(page.locator("#admin-status-banner")).toContainText("Refreshed.");
@@ -250,7 +250,7 @@ test.describe("admin sidecar smoke", () => {
 
   test("restart choices and failed timing drafts survive refresh", async ({ page }) => {
     await gotoAdmin(page);
-    await showDockerControls(page);
+    await showRuntime(page);
     await expect(page.locator("#runtime-detail")).toContainText("Container controls are available.");
     for (const prefix of ["backup-export", "backup-import", "debug-export"]) {
       const stop = page.locator(`#${prefix}-stop-toggle`);
@@ -484,7 +484,7 @@ test.describe("admin backups library", () => {
   test("restore from the server inspects, confirms, then imports without an upload", async ({ page }) => {
     const seen = await fakeBackupApi(page);
     await openBackups(page);
-    await showDockerControls(page);
+    await showRuntime(page);
     await page.locator('tr[data-artifact-id="full-1"]').getByRole("button", { name: "Restore" }).click();
     const dialog = page.getByRole("dialog", { name: "Restore from this backup" });
     await expect(dialog.locator("#backup-restore-passphrase")).toBeFocused();
@@ -503,6 +503,7 @@ test.describe("admin backups library", () => {
   test("restore without Docker asks for one extra confirmation with Cancel focused", async ({ page }) => {
     const seen = await fakeBackupApi(page);
     await openBackups(page);
+    await showRuntime(page, { mode: "kubernetes", available: false, containers: [] });
     const restoreBtn = page.locator('tr[data-artifact-id="full-1"]').getByRole("button", { name: "Restore" });
     await expect(restoreBtn).toBeEnabled();
     await restoreBtn.click();
