@@ -98,14 +98,16 @@ from history_service.segment_catalog import (
     require_unchanged,
     validate_segmented_manifest,
 )
-from history_service.migration_lock import history_snapshot_lock, history_write_lock
+from history_service.migration_lock import HistoryWriteLockBusy, history_snapshot_lock, history_write_lock
 from history_service.segment_reader import SegmentedHistoryReader
 from history_service.segment_sealer import SEGMENT_DIRECTORY_MODE, SEGMENT_FILE_MODE
 from history_service.segmented_restore import (
     IMPORT_SEAL_PURPOSE,
     WHOLE_IMPORT_JOURNAL_VERSION,
+    ImportRollbackIncompleteError,
     file_matches as restore_file_matches,
     import_seal_path,
+    journaled_restore_integrity_message as _journaled_restore_integrity_message,
     record_file as record_restore_file,
     record_optional_file as record_optional_restore_file,
     record_optional_tree as record_optional_restore_tree,
@@ -113,6 +115,7 @@ from history_service.segmented_restore import (
     remove_recorded_file as remove_recorded_restore_file,
     remove_recorded_tree as remove_recorded_restore_tree,
     replace_restore_journal,
+    segmented_integrity_message as _segmented_integrity_message,
     tree_matches as restore_tree_matches,
     write_restore_journal,
 )
@@ -380,22 +383,6 @@ V1_HISTORY_ON_SEGMENTED_MESSAGE = (
     "This history backup is in the old single-file format. This deployment uses "
     "segmented history; restore a segmented backup, or turn segmented history off first."
 )
-
-
-def _segmented_integrity_message(stage: str) -> str:
-    logger.error("Segmented history restore integrity check failed at stage: %s.", stage)
-    return (
-        "The restore was stopped because a history file changed while it was being "
-        "copied or swapped into place."
-    )
-
-
-def _journaled_restore_integrity_message(stage: str) -> str:
-    logger.error("Journaled restore integrity check failed at stage: %s.", stage)
-    return (
-        "The restore was stopped because a restored file changed while it was being "
-        "copied or swapped into place."
-    )
 
 
 class _StreamingJSONReader(_BackupJSONStreamingReader):
@@ -825,14 +812,14 @@ class _ImportActivationTransaction:
             try:
                 self.rollback()
             except Exception as rollback_error:
-                raise RuntimeError(
+                raise ImportRollbackIncompleteError(
                     "Import activation rollback is incomplete; recovery material was "
                     f"preserved at {self.root}: {rollback_error}"
                 ) from exc
             try:
                 self._cleanup_root()
             except Exception as cleanup_error:
-                raise RuntimeError(
+                raise ImportRollbackIncompleteError(
                     "Import activation rollback cleanup is incomplete; recovery material "
                     f"was preserved at {self.root}: {cleanup_error}"
                 ) from exc
@@ -1695,6 +1682,13 @@ class _ImportActivationTransaction:
         entry = self._record_history(store)
         self._ensure_parent_hierarchy(entry.target_path.parent)
         entry.mutated = True
+        try:
+            self._install_history(store, entry, member_key)
+        except HistoryWriteLockBusy:
+            entry.mutated = False  # Refused before anything was replaced (#1861).
+            raise
+
+    def _install_history(self, store: HistoryStore, entry: _ImportRollbackEntry, member_key: str) -> None:
         # Install exactly the validated member: the store copies the staged
         # member into a private file, refuses a copy whose size or SHA-256
         # differs from the validated ones, checks that copy again and

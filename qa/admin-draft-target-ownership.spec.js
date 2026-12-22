@@ -21,6 +21,7 @@ const systems = ["a", "b"].map((id) => ({
   storage_views: [view("view-a", "node-a"), view("view-b", "node-b")],
 }));
 const bootstrap = {
+  runtime: { mode: "docker", available: true, containers: [] },
   systems, profiles: [{ id: "synthetic-profile", label: "Synthetic profile", rows: 1, columns: 2, slot_count: 2, slot_layout: [[0, 1]] }, { id: "synthetic-second", label: "Synthetic second", rows: 1, columns: 2, slot_count: 2, slot_layout: [[0, 1]] }],
   setup_platform_defaults: { quantastor: { ssh_commands: ["synthetic-read-only-command"] } },
   default_system_id: "system-a", admin: {},

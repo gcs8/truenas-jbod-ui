@@ -50,6 +50,52 @@ For a migration:
 
 Run the first restore in a disposable stack with separate ports and state directories. Do not test import, restore, purge, adopt, delete, or runtime overrides against a long-running deployment unless you intend to change it.
 
+### Pause writers before restoring
+
+Admin has Docker control only when it can read the containers. With Docker
+control, both `Restore from backup` and `Restore` in the backup library verify
+that writers are stopped. By default Admin stops both the main UI and History
+in any state other than `created`, `exited`, `dead` or `removing` (including a
+container in a restart loop) and starts only the ones that were active before
+afterwards. A missing container does not block a restore. Leave both options
+checked for normal restores.
+If you clear the pause option, stop the writers yourself first. Admin checks
+Docker again before replacing data, even with `stop_services=false`, and an
+extra confirmation never replaces stopping a running service that Docker
+reports. Check the container names, including History if deployed. Don't run
+other writers or start containers from outside Admin during a restore. If a
+stop or check fails, verify which services are running and inspect the backup
+again before retrying.
+
+**Without Docker control (Kubernetes, no socket, denied or unresponsive socket,
+a folder at that path, or none of the configured containers known):** Both
+`Restore from backup` and `Restore` in the backup library stay available in
+Admin. The archive check before anything is changed and rollback after a
+failure work the same as with Docker. Because Admin cannot pause or verify the
+main UI and History there, health checks never prove they stopped, and the
+pause/restart checkboxes are hidden. Admin asks for one extra confirmation that
+names the risk (with Cancel focused), and the server requires that confirmation
+(`stop_services=false&confirm_unpaused=true`). Do not give Admin cluster
+permissions or point it at an unrelated Docker socket. Issue #2054 will let
+Admin pause its own parts before a restore.
+
+**If History is busy,** the restore stops and Admin says what happened:
+
+- `History was busy, nothing was changed. Try again.` Settings that were already
+  replaced are back, History was not touched, and saved readings are still there.
+- `History was busy and the restore was undone.` If the new history was already
+  in place, the copy made just before is back, so readings saved during the
+  restore can be missing.
+- `History was busy and the restore could not be fully undone.` Settings and
+  history may not match. The message names the folder in the Admin container
+  that keeps the earlier files; the Backups page hides the path, so look in the
+  Admin log there. Copy the folder before you recreate the container. If a
+  restore fails for another reason and can't be undone, the Admin log names the
+  folder too.
+
+Check the backup again before you retry. After a refused restore the page reads
+the container state again and offers what works now.
+
 ### Which backups this deployment accepts
 
 A backup carries the app version that wrote it. Restore compares that version
