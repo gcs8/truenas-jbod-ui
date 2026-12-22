@@ -9,7 +9,6 @@ future, so that a new database is created between them.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import os
 import shutil
@@ -52,7 +51,7 @@ class LostHistoryTests(unittest.TestCase):
         # Encryption is not what is tested here, and its key takes most of the time.
         self.enterContext(patch(
             "history_service.backup_archive.stream_envelope._derive_key",
-            lambda passphrase, salt, *_cost: hashlib.sha256(salt + passphrase.encode()).digest(),
+            lambda _passphrase, salt, *_cost: salt.ljust(32, b"-")[:32],
         ))
         self.start = datetime.now(timezone.utc).replace(microsecond=0)
         self.said: str = ""
