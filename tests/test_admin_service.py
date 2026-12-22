@@ -2385,7 +2385,7 @@ class MainAppBoundaryTests(unittest.TestCase):
         script_path = Path(__file__).resolve().parents[1] / "app" / "static" / "sas_fabric_view.js"
         script_text = script_path.read_text(encoding="utf-8")
         start = script_text.index("function selectedDiskTrace")
-        end = script_text.index("function layoutSlotCount")
+        end = script_text.index("function backplaneZoneForSlot")
         selected_disk_trace = script_text[start:end]
 
         self.assertIn("selectedDiskTraceId", script_text)

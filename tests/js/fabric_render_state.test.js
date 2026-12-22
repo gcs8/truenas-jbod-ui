@@ -165,7 +165,7 @@ function makeElement(id, focusLog) {
   return element;
 }
 
-function loadFabricPage({ baseURI = "http://nas.example.test/sas-fabric", backLink = null, controlled = false } = {}) {
+function loadFabricPage({ baseURI = "http://nas.example.test/sas-fabric", backLink = null, controlled = false, writePolicy = null } = {}) {
   const fabric = buildFabric();
   const elements = new Map();
   const handlers = new Map();
@@ -222,7 +222,7 @@ function loadFabricPage({ baseURI = "http://nas.example.test/sas-fabric", backLi
       scrollX: 0,
       scrollY: 0,
       SAS_FABRIC_BOOTSTRAP: {
-        ...(controlled ? { writePolicy: { enabled: true, mode: "network" } } : {}),
+        ...(controlled ? { writePolicy: writePolicy || { enabled: true, mode: "network" } } : {}),
         snapshot: { slots: fabric.snapshot.slots, systems: [{ id: "demo", label: "nas.example.test" }], enclosures: [{ id: "enc-1", label: "Demo JBOD" }], selected_system_id: "demo", selected_enclosure_id: "enc-1" },
         fabric,
       },
@@ -232,7 +232,7 @@ function loadFabricPage({ baseURI = "http://nas.example.test/sas-fabric", backLi
   const source = FABRIC_SOURCE
     .replace("function render() {", "function render() { __counters.renders += 1;")
     .replace(/\}\)\(\);\s*$/, `
-    window.__fabricTest = { state, elements, render, handleFabricActivation, refreshFabric, scopedUrl, syncLocation, applyFabric, nodeMap, traceMap, slotByNumber, fabricViewCopy, formatKind, renderTraceSummaryButton };
+    window.__fabricTest = { state, elements, render, handleFabricActivation, refreshFabric, scopedUrl, syncLocation, applyFabric, nodeMap, traceMap, slotByNumber, fabricViewCopy, formatKind, renderTraceSummaryButton, submitFabricReadUiSignIn, signOutFabricReadUi };
   })();`);
   vm.runInContext(source, sandbox);
   return {
@@ -743,9 +743,129 @@ test("alias ownership: failed same-scope refresh stays inert and mismatched succ
   pending.find((request) => request.url.includes("sas-fabric")).resolve(fabricResponse("demo", "enc-1"));
   await drainFabricTasks();
   assert.equal(page.elements.get("fabric-map-panel").inert, true, "displayed and selected enclosure must agree");
+  assert.equal(page.requests.filter((request) => request.url.includes("/smart")).length, 0, "mismatched scope must not request SMART");
   submitFabricAlias(page, form);
   assert.equal(page.requests.filter((request) => request.options.method === "POST").length, 0);
 });
+
+for (const kind of ["enclosure", "system"]) {
+  test(`scope safety: failed ${kind} switch keeps SMART, URL, links, and load error with the displayed scope`, async () => {
+    const backLink = { href: "" };
+    const page = loadFabricPage({
+      controlled: true,
+      backLink,
+      writePolicy: { enabled: true, mode: "basic", reason: "" },
+    });
+    const scopedFabric = (system, enclosure, serialPrefix) => {
+      const next = fabricResponse(system, enclosure);
+      next.snapshot.slots = next.snapshot.slots.map((slot) => ({
+        ...slot,
+        enclosure_id: enclosure,
+        serial: `${serialPrefix}-${String(slot.slot).padStart(4, "0")}`,
+      }));
+      return next;
+    };
+    const nextSystem = kind === "system" ? "second" : "demo";
+    const nextEnclosure = "enc-2";
+
+    page.state.mode = "disk";
+    page.state.selectedTraceId = "bay:0";
+    page.state.selectedDiskTraceId = "bay:0";
+    page.render();
+    const lateOldSmart = page.requests.find((request) => request.url.includes("/api/slots/0/smart"));
+    assert.ok(lateOldSmart, "initial aligned scope requests slot 0 SMART");
+    assert.equal(page.replaceStateLog.at(-1), "/sas-fabric?system_id=demo&enclosure_id=enc-1&mode=disk");
+    assert.equal(backLink.href, "/?system_id=demo&enclosure_id=enc-1");
+
+    const { form } = openFabricAlias(page, "bay:0", "Held draft");
+    navigateFabric(page, kind, kind === "system" ? nextSystem : nextEnclosure);
+    const switchRequests = page.requests.filter((request) => request.url.includes("force=false") && !request.settled);
+    switchRequests.find((request) => request.url.includes("/api/inventory")).resolve({
+      selected_system_id: nextSystem,
+      selected_enclosure_id: nextEnclosure,
+      systems: [{ id: "demo", label: "First System" }, { id: "second", label: "Second System" }],
+      enclosures: [{ id: "enc-1", label: "First Shelf" }, { id: "enc-2", label: "Second Shelf" }],
+      slots: scopedFabric(nextSystem, nextEnclosure, "NEWDISK").snapshot.slots,
+    });
+    switchRequests.find((request) => request.url.includes("/api/sas-fabric")).reject(new Error("Synthetic map failure"));
+    switchRequests.forEach((request) => { request.settled = true; });
+    await drainFabricTasks();
+
+    // A late SMART reply from the old scope must not be accepted or drawn.
+    const cacheKeysBefore = Object.keys(page.state.smartSummaries).length;
+    lateOldSmart.resolve({ available: true, smart_health_status: "LATE-OLD-SMART", temperature_c: 49 });
+    await drainFabricTasks();
+    assert.equal(Object.keys(page.state.smartSummaries).length, cacheKeysBefore);
+
+    const smartRequestsForNewScope = page.requests.filter((request) => (
+      request.url.includes("/smart") && request.url.includes(`system_id=${nextSystem}`)
+        && (kind === "enclosure" ? request.url.includes(`enclosure_id=${nextEnclosure}`) : true)
+    ));
+    assert.equal(smartRequestsForNewScope.length, 0, "failed switch must not request new-scope SMART");
+    for (const panelId of ["fabric-map-panel", "fabric-inspector-body"]) {
+      const html = page.elements.get(panelId).innerHTML;
+      assert.match(html, /SANITIZED-0000/);
+      assert.doesNotMatch(html, /LATE-OLD-SMART/);
+      assert.doesNotMatch(html, /49 C/);
+    }
+    assert.equal(page.replaceStateLog.at(-1), "/sas-fabric?system_id=demo&enclosure_id=enc-1&mode=disk");
+    assert.equal(backLink.href, "/?system_id=demo&enclosure_id=enc-1");
+    assert.equal(page.elements.get("fabric-map-panel").inert, true);
+    assert.match(page.elements.get("fabric-api-chip").textContent, /ERR$/);
+    assert.match(page.elements.get("fabric-status-text").textContent, /Synthetic map failure/);
+
+    // Sign-out, failed sign-in, and successful sign-in keep the load failure visible and lock writes.
+    page.signOutFabricReadUi();
+    assert.match(page.elements.get("fabric-api-chip").textContent, /ERR$/);
+    assert.match(page.elements.get("fabric-status-text").textContent, /Synthetic map failure/);
+
+    page.elements.get("fabric-read-ui-auth-username").value = "";
+    page.elements.get("fabric-read-ui-auth-password").value = "";
+    await page.submitFabricReadUiSignIn({ preventDefault() {} });
+    assert.match(page.elements.get("fabric-api-chip").textContent, /ERR$/);
+    assert.match(page.elements.get("fabric-status-text").textContent, /Synthetic map failure/);
+
+    page.elements.get("fabric-read-ui-auth-username").value = "operator";
+    page.elements.get("fabric-read-ui-auth-password").value = "wrong";
+    const badAuth = page.submitFabricReadUiSignIn({ preventDefault() {} });
+    page.requests.at(-1).resolve({ detail: "Bad credentials" }, 401);
+    await badAuth;
+    assert.match(page.elements.get("fabric-api-chip").textContent, /ERR$/);
+    assert.match(page.elements.get("fabric-status-text").textContent, /Synthetic map failure/);
+
+    page.elements.get("fabric-read-ui-auth-username").value = "operator";
+    page.elements.get("fabric-read-ui-auth-password").value = "good";
+    const goodAuth = page.submitFabricReadUiSignIn({ preventDefault() {} });
+    page.requests.at(-1).resolve({ ok: true });
+    await goodAuth;
+    assert.equal(page.state.writePolicy.enabled, true);
+    assert.match(page.elements.get("fabric-api-chip").textContent, /ERR$/);
+    assert.match(page.elements.get("fabric-status-text").textContent, /Synthetic map failure/);
+    assert.equal(page.elements.get("fabric-map-panel").inert, true);
+    submitFabricAlias(page, form);
+    assert.equal(page.requests.filter((request) => request.options.method === "POST").length, 0);
+
+    // Recovery refresh unlocks the new scope, updates links, and loads its own SMART.
+    page.elements.get("fabric-refresh-button").eventHandlers.get("click")();
+    resolveFabricRefresh(page, scopedFabric(nextSystem, nextEnclosure, "NEWDISK"));
+    await drainFabricTasks();
+    assert.equal(page.state.loadError, null);
+    assert.equal(page.state.error, null);
+    assert.equal(page.elements.get("fabric-map-panel").inert, false);
+    assert.equal(page.replaceStateLog.at(-1), `/sas-fabric?system_id=${nextSystem}&enclosure_id=${nextEnclosure}&mode=disk`);
+    assert.equal(backLink.href, `/?system_id=${nextSystem}&enclosure_id=${nextEnclosure}`);
+    const newSmart = page.requests.find((request) => request.url.includes(`/api/slots/0/smart?system_id=${nextSystem}&enclosure_id=${nextEnclosure}`));
+    assert.ok(newSmart, "recovered scope requests its own slot 0 SMART");
+    newSmart.resolve({ available: true, smart_health_status: "RECOVERED-SMART", temperature_c: 33 });
+    await drainFabricTasks();
+    for (const panelId of ["fabric-map-panel", "fabric-inspector-body"]) {
+      const html = page.elements.get(panelId).innerHTML;
+      assert.match(html, /NEWDISK-0000/);
+      assert.match(html, /RECOVERED-SMART/);
+      assert.doesNotMatch(html, /LATE-OLD-SMART/);
+    }
+  });
+}
 
 // The Recent event sample's scroll region is keyboard-focusable (a narrow screen
 // scrolls the wide table without a mouse). A pending SMART read that completes

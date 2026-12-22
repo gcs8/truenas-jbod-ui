@@ -92,6 +92,7 @@
     mode: modeIds.has(initialMode) ? initialMode : "lanes",
     loading: false,
     error: null,
+    loadError: null,
     refreshRequestToken: 0,
     staleRefetchTimer: null,
     staleAgeTimer: null,
@@ -233,7 +234,7 @@
     const username = elements.authUsername?.value || "";
     const password = elements.authPassword?.value || "";
     if (!username || !password) {
-      state.error = "Enter both the write username and password.";
+      state.error = state.loadError || "Enter both the write username and password.";
       render();
       return;
     }
@@ -249,7 +250,7 @@
         return;
       }
       state.writePolicy = { enabled: true, mode: "basic", reason: "" };
-      state.error = null;
+      state.error = state.loadError || null;
     } catch (error) {
       if (requestToken !== state.writeAuthRequestToken) {
         return;
@@ -257,7 +258,7 @@
       clearFabricAuthorization();
       const reason = error?.message || "Write sign-in failed.";
       state.writePolicy = { enabled: false, mode: "basic", reason };
-      state.error = reason;
+      state.error = state.loadError || reason;
     } finally {
       if (requestToken === state.writeAuthRequestToken) {
         state.writeAuthPending = false;
@@ -273,14 +274,17 @@
       mode: "basic",
       reason: "Sign in to enable mapping, LED, and alias changes.",
     };
-    state.error = null;
+    state.error = state.loadError || null;
     render();
   }
 
-  function fabricScopeIsCurrent() {
-    return state.fabricScopeReady && !state.loading && Boolean(state.fabric)
-      && state.fabric.system_id === state.selectedSystemId
-      && (state.fabric.selected_enclosure_id || null) === state.selectedEnclosureId;
+  function fabricScopeIsCurrent(requireReady = true) {
+    const systemId = state.selectedSystemId || null;
+    const enclosureId = state.selectedEnclosureId || null;
+    return (!requireReady || (state.fabricScopeReady && !state.loading))
+      && Boolean(state.fabric && state.snapshot && systemId)
+      && (state.fabric.system_id || null) === systemId && (state.fabric.selected_enclosure_id || null) === enclosureId
+      && (state.snapshot.selected_system_id || null) === systemId && (state.snapshot.selected_enclosure_id || null) === enclosureId;
   }
 
   function fabricAliasWriteAttributes() {
@@ -1005,20 +1009,15 @@
     `;
   }
 
-  function selectedParams({ force = null, includeMode = false } = {}) {
+  function selectedParams({ force = null, includeMode = false, displayed = false } = {}) {
     const params = new URLSearchParams();
-    if (state.selectedSystemId) {
-      params.set("system_id", state.selectedSystemId);
-    }
-    if (state.selectedEnclosureId) {
-      params.set("enclosure_id", state.selectedEnclosureId);
-    }
-    if (force !== null) {
-      params.set("force", force ? "true" : "false");
-    }
-    if (includeMode && state.mode !== "lanes") {
-      params.set("mode", state.mode);
-    }
+    const scope = displayed ? (state.fabric?.system_id ? state.fabric : state.snapshot?.selected_system_id ? state.snapshot : null) : null;
+    const systemId = scope ? scope.system_id || scope.selected_system_id : state.selectedSystemId;
+    const enclosureId = scope ? scope.selected_enclosure_id || null : state.selectedEnclosureId;
+    if (systemId) params.set("system_id", systemId);
+    if (enclosureId) params.set("enclosure_id", enclosureId);
+    if (force !== null) params.set("force", force ? "true" : "false");
+    if (includeMode && state.mode !== "lanes") params.set("mode", state.mode);
     return params;
   }
 
@@ -1047,8 +1046,8 @@
 
   function syncLocation() {
     if (state.offline) return;
-    replaceLocationIfChanged(appUrl("sas-fabric", selectedParams({ includeMode: true })));
-    const backHref = appUrl("./", selectedParams());
+    replaceLocationIfChanged(appUrl("sas-fabric", selectedParams({ includeMode: true, displayed: true })));
+    const backHref = appUrl("./", selectedParams({ displayed: true }));
     elements.backLinks.forEach((link) => {
       link.href = backHref;
     });
@@ -1500,11 +1499,12 @@
   }
 
   function smartCacheKey(slotNumber) {
+    if (!fabricScopeIsCurrent(false)) return null;
     const slot = slotByNumber(slotNumber);
     if (!slot || slot.identity_state === "unknown" || slot.present === false) return null;
     const identity = [slot.serial, slot.logical_unit_id, slot.gptid].map((value) => String(value || "").trim());
     if (!identity.some(Boolean)) return null;
-    return JSON.stringify([state.selectedSystemId, state.selectedEnclosureId, slot.enclosure_id, slotNumber, slot.device_name, identity]);
+    return JSON.stringify([state.snapshot.selected_system_id, state.snapshot.selected_enclosure_id || null, slot.enclosure_id, slotNumber, slot.device_name, identity]);
   }
 
   function pruneSmartCache() {
@@ -1522,7 +1522,8 @@
     if (!Number.isInteger(Number(slotNumber))) {
       return null;
     }
-    if (state.offline) return bootstrap.smartSummaries?.[slotNumber] || null;
+    if (state.offline) return fabricScopeIsCurrent(false) ? (bootstrap.smartSummaries?.[slotNumber] || null) : null;
+    if (!fabricScopeIsCurrent()) return null;
     const key = smartCacheKey(slotNumber);
     return key ? state.smartSummaries[key] || null : null;
   }
@@ -1620,7 +1621,7 @@
   function renderSmartSummaryCard(slotNumber, slot) {
     const summary = smartSummaryForSlot(slotNumber);
     const key = smartCacheKey(slotNumber);
-    const loading = state.smartRequests[key];
+    const loading = Boolean(key && state.smartRequests[key]);
     if (!summary && loading) {
       return '<div class="fabric-identity-card"><span>Loading selected-disk SMART...</span></div>';
     }
@@ -1669,9 +1670,9 @@
   }
 
   function ensureSelectedSmartSummary() {
-    if (state.offline) return;
+    if (state.offline || !fabricScopeIsCurrent()) return;
     const slotNumber = selectedSmartSlotNumber();
-    if (state.loading || !Number.isInteger(slotNumber) || !state.fabric || state.fabric.available === false) {
+    if (!Number.isInteger(slotNumber) || state.fabric.available === false) {
       return;
     }
     const slot = slotByNumber(slotNumber);
@@ -1684,25 +1685,27 @@
       return;
     }
     const owner = {};
+    const refreshToken = state.refreshRequestToken;
     state.smartRequests[key] = owner;
+    const stillCurrent = () => state.smartRequests[key] === owner
+      && refreshToken === state.refreshRequestToken
+      && fabricScopeIsCurrent()
+      && smartCacheKey(slotNumber) === key;
     fetchJson(scopedUrl(`/api/slots/${slotNumber}/smart`), { signal: AbortSignal.timeout(SMART_SUMMARY_REQUEST_TIMEOUT_MS) })
       .then((summary) => {
-        if (state.smartRequests[key] !== owner) return;
+        if (!stillCurrent()) return;
         state.smartSummaryTimes[key] = Date.now();
         state.smartSummaries[key] = summary || { available: false, message: "SMART detail returned an empty payload." };
       })
       .catch((error) => {
-        if (state.smartRequests[key] !== owner) return;
+        if (!stillCurrent()) return;
         state.smartSummaryTimes[key] = Date.now();
         state.smartSummaries[key] = { available: false, message: error.message || String(error) };
       })
       .finally(() => {
-        if (state.smartRequests[key] !== owner) return;
-        delete state.smartRequests[key];
-        if (state.aliasEditObjectId) {
-          return;
-        }
-        if (smartCacheKey(selectedSmartSlotNumber()) === key) {
+        const accepted = stillCurrent();
+        if (state.smartRequests[key] === owner) delete state.smartRequests[key];
+        if (accepted && !state.aliasEditObjectId && smartCacheKey(selectedSmartSlotNumber()) === key) {
           render();
         }
       });
@@ -2152,17 +2155,6 @@
       rememberDiskTrace(fallbackTrace.id, fabric);
     }
     return fallbackTrace;
-  }
-
-  function layoutSlotCount(fabric) {
-    const hostSlotCount = Number(nodeMap(fabric).get("host")?.metrics?.slot_count);
-    if (Number.isInteger(hostSlotCount) && hostSlotCount > 0) {
-      return hostSlotCount;
-    }
-    const slotNumbers = list(state.snapshot?.slots)
-      .map((slot) => Number(slot.slot))
-      .filter((slot) => Number.isInteger(slot));
-    return slotNumbers.length ? Math.max(...slotNumbers) + 1 : 0;
   }
 
   function backplaneZoneForSlot(slotNumber, fabric) {
@@ -4202,10 +4194,10 @@
       text = "Saved map";
       elements.statusText.textContent = "This offline copy shows a saved connection map. It cannot refresh.";
       elements.statusText.dataset.tone = "info";
-    } else if (state.error) {
+    } else if (state.loadError || state.error) {
       className += " error";
       text = `${copy.statusBase} ERR`;
-      elements.statusText.textContent = state.error;
+      elements.statusText.textContent = state.loadError || state.error;
       elements.statusText.dataset.tone = "error";
     } else if (state.loading) {
       className += " partial";
@@ -4418,7 +4410,7 @@
           inventory: state.snapshot,
           formatTimestamp,
           openEvidencePanels: state.openEvidencePanels,
-          enclosureHref: (id) => { const params = selectedParams({ includeMode: true }); params.set("enclosure_id", id); return `/sas-fabric?${params}`; },
+          enclosureHref: (id) => { const params = selectedParams({ includeMode: true, displayed: true }); params.set("enclosure_id", id); return `/sas-fabric?${params}`; },
           width: elements.mapPanel.clientWidth,
           // The box's height limit (78vh in the stylesheet), not rounded.
           height: (window.innerHeight || 0) * 0.78,
@@ -4604,12 +4596,11 @@
     state.snapshot = snapshot || state.snapshot;
     state.selectedSystemId = state.snapshot.selected_system_id || state.selectedSystemId;
     state.selectedEnclosureId = state.snapshot.selected_enclosure_id || state.selectedEnclosureId;
-    pruneSmartCache();
   }
 
   function applyFabric(fabric) {
     state.fabric = fabric || null;
-    state.error = null;
+    state.loadError = state.error = null;
     if (state.selectedNodeId && !nodeById(state.selectedNodeId, fabric)) {
       state.selectedNodeId = null;
     }
@@ -4619,6 +4610,7 @@
     rememberedDiskTrace(fabric);
     ensureSelectionForMode(fabric);
     pruneSelectionTrail(fabric);
+    pruneSmartCache();
   }
 
   function cancelStaleRefetch() {
@@ -4652,7 +4644,8 @@
     const requestToken = ++state.refreshRequestToken;
     state.fabricScopeReady = false;
     state.loading = true;
-    state.error = null;
+    state.loadError = state.error = null;
+    state.smartRequests = {};
     if (state.fabric) {
       renderStatus();
       renderInteractionGuards();
@@ -4683,7 +4676,7 @@
       }
     } catch (error) {
       if (requestToken === state.refreshRequestToken) {
-        state.error = error.message || String(error);
+        state.loadError = state.error = error.message || String(error);
       }
     } finally {
       if (requestToken === state.refreshRequestToken) {

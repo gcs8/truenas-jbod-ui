@@ -457,6 +457,7 @@ test("Storage Fabric bootstrap and alias markup carry the same write policy", ()
 
 test("Storage Fabric rejects blocked alias writes and adopts 401/403 details", () => {
   const state = {
+    snapshot: { selected_system_id: "synthetic-system", selected_enclosure_id: "enc-a" },
     fabric: { system_id: "synthetic-system", selected_enclosure_id: "enc-a" },
     selectedSystemId: "synthetic-system",
     selectedEnclosureId: "enc-a",
@@ -508,6 +509,10 @@ test("Storage Fabric rejects blocked alias writes and adopts 401/403 details", (
   assert.match(fns.fabricAliasWriteAttributes(), /disabled/);
   assert.equal(state.writePolicy.enabled, true, "scope admission does not rewrite auth policy");
   state.selectedEnclosureId = "enc-a";
+  state.snapshot.selected_enclosure_id = "enc-b";
+  assert.equal(fns.fabricScopeIsCurrent(), false);
+  assert.match(fns.fabricAliasWriteAttributes(), /disabled/);
+  state.snapshot.selected_enclosure_id = "enc-a";
   const forbidden = new Error("Synthetic origin refusal.");
   forbidden.status = 403;
   forbidden.detail = "Synthetic origin refusal.";
