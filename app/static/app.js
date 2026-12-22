@@ -3141,7 +3141,7 @@
   function dropLightNoticeOfAnotherBay() {
     const { scope, view, slot } = state.lightNotice || {};
     if (scope && (scope !== currentUiScopeKey() || view !== (state.selectedStorageViewRuntimeId || "")
-      || ![null, slot].includes(state.selectedSlot))) setStatus("Ready.");
+      || slot !== state.selectedSlot)) setStatus("Ready.");
   }
 
   function noteServerAppVersion(serverVersion) {
@@ -11002,7 +11002,7 @@
     });
     try {
       if (!background) {
-        setStatus(refreshStatusMessage(force, reason));
+        setStatus(refreshStatusMessage(force, reason), "info", reason === "mapping-readback");
       }
       const params = buildSelectionParams();
       params.set("force", force ? "true" : "false");
@@ -11078,7 +11078,11 @@
       if (!background) {
         setStatus(state.inventoryStale ? "" : "Up to date.", "info", true);
       }
-      if (readback && readback.scope === currentUiScopeKey()) setStatus(readback.light || (state.inventoryStale ? "" : "Up to date."), readback.light ? "warning" : "info");
+      if (readback && readback.scope === currentUiScopeKey()) {
+        // A light notice that came after the save stays, beside the save's own light warning.
+        if (readback.light) setStatus(state.lightNotice ? `${statusText.textContent} ${readback.light}` : readback.light, "warning", false, state.lightNotice);
+        else setStatus(state.inventoryStale ? "" : "Up to date.", "info", true);
+      }
     } catch (error) {
       if (completionIsCurrent && !completionIsCurrent()) {
         if (perfRun && state.uiPerf.currentRun?.id === perfRun.id) {
@@ -11151,7 +11155,8 @@
       const stillCurrent = mutation.scope === currentUiScopeKey() && inventoryScopeMatchesSelection();
       const text = notice ? `${message} ${notice}` : message;
       const here = { scope: currentUiScopeKey(), view: state.selectedStorageViewRuntimeId || "", slot: state.selectedSlot };
-      const sameBay = stillCurrent && mutation.view === here.view && mutation.slot === here.slot;
+      // Bays hidden for a readback come back with this bay still selected.
+      const sameBay = (stillCurrent || state.mappingReadback?.scope === mutation.scope) && mutation.scope === here.scope && mutation.view === here.view && mutation.slot === here.slot;
       setStatus(stillCurrent || !originLabel ? text : `${originLabel}: ${text}`, notice ? "warning" : tone, false,
         notice || tone ? { ...here, text: sameBay ? notice || message : "" } : null);
     };

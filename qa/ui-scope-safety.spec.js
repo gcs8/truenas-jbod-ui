@@ -556,6 +556,74 @@ for (const [width, height] of [[390, 844], [1366, 768]]) {
     await tap();
     await reply({confirmed: false});
     await expect(panel).toHaveText("The enclosure did not confirm the locate light is on for slot 00.");
+    // Clicking away takes it along. A reply that lands with no bay selected stays in the status line.
+    const status = page.locator("#status-text");
+    await page.locator('#slot-grid [data-slot="0"]').click();
+    await expect(panel).toBeHidden();
+    await expect(status).toHaveText("Ready.");
+    await page.locator('#slot-grid [data-slot="0"]').click();
+    await tap();
+    await page.locator('#slot-grid [data-slot="0"]').click();
+    await reply({warning: notice});
+    await expect(status).toContainText(notice);
+    await expect(panel).toBeHidden();
+  });
+}
+
+for (const [order, lightWarning] of [["notice first", ""], ["notice first", "Synthetic light clear failed."], ["notice during the readback", ""]]) {
+  test(`a light notice outlives the readback of an earlier save: ${order}${lightWarning && ", with its light warning"}`, async ({page}) => {
+    await page.addInitScript(() => {
+      Object.defineProperty(window, "APP_BOOTSTRAP", {configurable: true, set(value) {
+        value.writePolicy = {enabled: true, mode: "network", reason: "Synthetic fixture write policy"};
+        value.snapshot.capabilities.write_rules_installed = {status: "available"};
+        Object.assign(value.snapshot.slots[0], {led_supported: true, mapping_revision: "a".repeat(64)});
+        value.snapshot.slots.push({...value.snapshot.slots[0], slot: 1, slot_label: "01"});
+        Object.assign(value.snapshot, {layout_rows: [[0, 1]], layout_slot_count: 2, layout_columns: 2});
+        Object.defineProperty(window, "APP_BOOTSTRAP", {value, writable: true, configurable: true});
+      }});
+    });
+    const errors = await openFixture(page);
+    await page.locator("#auto-refresh-toggle").uncheck();
+    const original = await page.evaluate(() => structuredClone(window.APP_BOOTSTRAP.snapshot));
+    // The first refresh draws the second bay.
+    await page.route("**/api/inventory?**", route => route.fulfill({contentType: "application/json", body: JSON.stringify(original)}));
+    await page.locator("#refresh-button").click();
+    await expect(page.locator('#slot-grid [data-slot="1"]')).toBeVisible();
+    await expect(page.locator("#status-text")).toHaveText("Up to date.");
+    const held = {};
+    for (const [name, url] of [["save", "**/api/slots/0/mapping?**"], ["light", "**/api/slots/1/led?**"], ["read", "**/api/inventory?**"]]) {
+      await page.route(url, route => { held[name] = route; });
+    }
+    const answer = async (name, body) => {
+      await expect.poll(() => Boolean(held[name])).toBe(true);
+      await held[name].fulfill({contentType: "application/json", body: JSON.stringify(body)});
+    };
+    const notice = "Bay 01: the hardware reports no disk at this light, but the page shows SYNTHETIC-B.";
+    const light = {ok: true, slot: 1, requested_active: true, identify_active: true, confirmed: true, warning: notice};
+    const status = page.locator("#status-text"), panel = page.locator("#detail-light-notice"), note = page.locator("#inventory-scope-note");
+    const tile = slot => page.locator(`#slot-grid [data-slot="${slot}"]`);
+
+    if (!await page.locator("#mapping-form").isVisible()) await tile(0).click();
+    await page.locator('#mapping-form button[type="submit"]').click();
+    await expect.poll(() => Boolean(held.save)).toBe(true);
+    await tile(1).click();
+    await page.locator('[data-led-action="IDENTIFY"]').click();
+    if (order === "notice first") {
+      await answer("light", light);
+      await expect(panel).toHaveText(notice);
+    } else await expect.poll(() => Boolean(held.light)).toBe(true);
+    await answer("save", {ok: true, mapping: {}, snapshot: original, warning: lightWarning || null});
+    await expect(note).toContainText("Bay assignments changed.");
+    if (order !== "notice first") await answer("light", light);
+    await expect(status).toContainText(notice);
+    await answer("read", original);
+    await expect(note).toBeHidden();
+    await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 300)));
+    await expect(status).toContainText(`${notice}${lightWarning && ` ${lightWarning}`}`);
+    await expect(status).toHaveAttribute("data-tone", "warning");
+    await expect(panel).toHaveText(notice);
+    await expect(panel).toBeVisible();
+    expect(errors).toEqual([]);
   });
 }
 

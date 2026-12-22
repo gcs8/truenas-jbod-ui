@@ -890,16 +890,25 @@ test("only the person replaces a light notice, by acting or by picking another b
   assert.equal(detailLightNotice.textContent, "");
   c.setStatus("Up to date.", "info", true);
   assert.equal(statusText.textContent, "Up to date.");
-  for (const move of [{selectedSlot: 1}, {selectedEnclosureId: "two"}, {selectedStorageViewRuntimeId: "view"}]) {
+  for (const move of [{selectedSlot: 1}, {selectedEnclosureId: "two"}, {selectedStorageViewRuntimeId: "view"}, {selectedSlot: null}]) {
     show();
     Object.assign(state, move);
     c.dropLightNoticeOfAnotherBay();
     assert.deepEqual([statusText.textContent, detailLightNotice.textContent], ["Ready.", ""]);
   }
+  // A reply that arrived while no bay was selected stays until one is picked.
+  state.selectedSlot = null;
+  c.setStatus("Light on. Synthetic notice.", "warning", false, {scope: c.currentUiScopeKey(), view: "", slot: null, text: ""});
+  c.dropLightNoticeOfAnotherBay();
+  assert.deepEqual([statusText.textContent, detailLightNotice.textContent], ["Light on. Synthetic notice.", ""]);
+  state.selectedSlot = 0;
+  c.dropLightNoticeOfAnotherBay();
+  assert.equal(statusText.textContent, "Ready.");
   for (const name of ["selectSlot", "clearSelectedSlot"]) assert.match(helpers.functionSource(source, name), /renderDetail\(\)/);
   assert.match(helpers.functionSource(source, "renderDetail"), /dropLightNoticeOfAnotherBay\(\)/);
   for (const text of ["Up to date.", "Refresh failed", "Refresh result set aside"]) {
-    const call = helpers.functionSource(source, "refreshSnapshot").split("\n").find(line => line.includes(text));
-    assert.match(call, /, true\);$/);
+    const calls = helpers.functionSource(source, "refreshSnapshot").split("\n").filter(line => line.includes(text));
+    assert.ok(calls.length);
+    for (const call of calls) assert.match(call, /, true\);$/);
   }
 });
