@@ -472,15 +472,18 @@ def skipped_scopes_label(value: object) -> str:
 def failed_disks_label(status: Mapping[str, object]) -> str:
     """How many disks SMART last reported as failed, and whether that result is old (#2063)."""
 
-    count = status.get("last_smart_failure_evidence_disks")
+    count = status.get("last_smart_failure_evidence_disks", "")
+    if count is None:
+        return "not read"
     if not isinstance(count, int) or isinstance(count, bool):
         return "not recorded"
     if count == 0:
         return "none" if status.get("last_smart_failure_evidence_at") else "not read"
-    notice = old_failures_notice(
-        status.get("last_smart_failure_unread_disks"), status.get("last_smart_failure_unread_at")
-    )
-    return f"{count}. {notice}" if notice else str(count)
+    old = status.get("last_smart_failure_unread_disks")
+    notice = old_failures_notice(old, status.get("last_smart_failure_unread_at"))
+    if notice is None:
+        return str(count)
+    return notice if old == count else f"{count} in total. {notice}"
 
 
 def refresh_cooldown_status() -> dict[str, object]:

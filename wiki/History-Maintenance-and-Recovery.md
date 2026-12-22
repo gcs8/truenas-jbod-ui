@@ -95,13 +95,17 @@ host.
 A disk that SMART last reported as failed keeps counting as failed, also after
 History restarts, until one of these happens:
 
-- the disk is read healthy, in any bay, enclosure or system of this
-  installation
+- its bay gives a healthy result (`PASSED`, `PASS`, `OK` or `HEALTHY`); if only
+  predictive errors made it a failed disk, a count of 0 is enough
+- the same disk is read healthy in another bay, enclosure or system of this
+  installation, and its LUN ID, persistent ID or SAS address proves that it is
+  the same one
 - its bay is read and is empty or holds another disk
 - its system, or the only storage view that shows it, is removed from the
   configuration
 
-A bay, enclosure or host that does not answer changes nothing. `/healthz` is
+A bay, enclosure or host that does not answer changes nothing, and neither does
+an answer without a clear result, such as `UNKNOWN` or `STANDBY`. `/healthz` is
 then `degraded`, and its `detail` and the `Failed disks` cell say:
 
 ```text
@@ -118,8 +122,17 @@ its date:
   it is gone for good, the failure ends when the disk is read healthy
   elsewhere or the system is removed from the configuration.
 - A disk is in the bay, but no identifier of it can be read.
-- Another system shows the disk with the same serial number, but no second
-  identifier (model, persistent ID, LUN ID or SAS address) matches.
+- A disk with the same serial number and model is healthy in another bay, but no
+  LUN ID, persistent ID or SAS address matches, or they contradict each other.
+  Serial numbers can repeat. A disk that was moved then counts as failed until
+  its old bay is read. This is common on Linux and IPMI systems, and for ESXi
+  disks behind a RAID controller, because these often give only the serial number
+  and model.
+- An enclosure has a new ID, and fewer than two of its other disks, or not most
+  of them, can be recognized by such an identifier.
+
+If History cannot look up the failed disks when it starts, health is `degraded`
+and `Failed disks` says `not read` until the next collection.
 
 A failure that an earlier version recorded only in memory is not known after
 the upgrade until the disk is read again.

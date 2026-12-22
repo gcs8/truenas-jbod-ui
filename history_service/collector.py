@@ -269,7 +269,8 @@ class HistoryCollector:
         self.background_consecutive_failures: int = 0
         self.background_backoff_delay_seconds: int = 0
         self.background_backoff_until: datetime | None = None
-        self.last_smart_failure_evidence_disks: int = 0
+        # None: the lookup at the start failed, so nobody knows.
+        self.last_smart_failure_evidence_disks: int | None = 0
         # Failed disks the last full SMART pass could not read again, and the
         # time of the oldest of those readings (#2063).
         self.last_smart_failure_unread_disks: int = 0
@@ -338,11 +339,10 @@ class HistoryCollector:
             return
         self._stopping.clear()
         self._index_build_stopping.clear()
-        try:
-            await asyncio.to_thread(self._failed_disks.load)
-        except Exception:  # noqa: BLE001 - every pass looks them up again before it reports anything.
-            logger.warning("Could not look up the failed disks yet.", exc_info=True)
+        if not await asyncio.to_thread(self._failed_disks.try_load):
+            self.last_smart_failure_evidence_disks = None
         self._publish_failed_disks()
+        set_history_collection_status(HISTORY_METRICS_SERVICE_NAME, await asyncio.to_thread(self.status))
         self._task = asyncio.create_task(self._run_loop(), name="history-collector")
         set_history_collector_running(HISTORY_METRICS_SERVICE_NAME, True)
 
@@ -426,9 +426,10 @@ class HistoryCollector:
             self._run_lock.release()
 
     def _publish_failed_disks(self) -> None:
-        if (summary := self._failed_disks.summary()) is not None:
-            (self.last_smart_failure_evidence_disks, self.last_smart_failure_unread_disks,
-             self.last_smart_failure_unread_at) = summary
+        count, unread, unread_at = self._failed_disks.summary()
+        if count is not None:
+            self.last_smart_failure_evidence_disks = count
+            self.last_smart_failure_unread_disks, self.last_smart_failure_unread_at = unread, unread_at
 
     async def _run_once_unlocked(
         self,
@@ -885,7 +886,8 @@ class HistoryCollector:
         if not root_only and not has_trusted_scopes and untrusted_scopes:
             self._scope_collection_degraded_reason = "No bays could be read because StorCLI is not installed on ESXi."
         elif storcli_unread - (self._smart_failure_by_disk.keys() & self._smart_temperature_by_disk.keys()):
-            self._scope_collection_degraded_reason = (
+            full_pass_reason = self._scope_collection_degraded_reason if root_only else None
+            self._scope_collection_degraded_reason = full_pass_reason or (
                 "Some history inventory scopes were unavailable; collection was partial."
             )
         elif not root_only and not enumeration_failed:
@@ -948,6 +950,7 @@ class HistoryCollector:
         return (
             self._scope_collection_degraded_reason
             or self._smart_metric_degraded_reason
+            or (self._failed_disks.not_read if self.last_smart_failure_evidence_disks is None else None)
             or old_failures_notice(self.last_smart_failure_unread_disks, self.last_smart_failure_unread_at)
         )
 
@@ -1251,7 +1254,6 @@ class HistoryCollector:
             except (ValueError, AttributeError):
                 return  # Half written; the next check reads it again.
             self._collector_note = note
-            self._failed_disks.forget()
             if self._collector_lock.held_elsewhere:
                 self._collector_lock.waiting_since = time.monotonic()
             for name, value in values.items():

@@ -98,14 +98,17 @@
   // #2063: a failed disk that was not read again keeps its result, with the date.
   function failedDisksLabel(collector) {
     const count = collector.last_smart_failure_evidence_disks;
+    if (count === null) return "not read";
     if (!Number.isInteger(count)) return "not recorded";
     if (count === 0) return collector.last_smart_failure_evidence_at ? "none" : "not read";
     const old = collector.last_smart_failure_unread_disks;
     if (!Number.isInteger(old) || old < 1) return String(count);
-    const readAt = formatTimestamp(collector.last_smart_failure_unread_at, "an unknown time");
+    const date = new Date(collector.last_smart_failure_unread_at ?? "");
+    const readAt = Number.isNaN(date.getTime()) ? "an unknown time" : date.toLocaleString();
+    const total = old === count ? "" : `${count} in total. `;
     return old === 1
-      ? `${count}. 1 failed disk has not been read again. This view keeps the result read at ${readAt}.`
-      : `${count}. ${old} failed disks have not been read again. This view keeps the results, the oldest read at ${readAt}.`;
+      ? `${total}1 failed disk has not been read again. This view keeps the result read at ${readAt}.`
+      : `${total}${old} failed disks have not been read again. This view keeps the results, the oldest read at ${readAt}.`;
   }
 
   function collectionInventoryLabel(value) {

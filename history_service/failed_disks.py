@@ -12,10 +12,11 @@ overwrites them. Older releases ignore rows whose name they do not know.
 from __future__ import annotations
 
 import json
+import logging
 import math
 import sqlite3
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any
 
@@ -28,6 +29,8 @@ from history_service.domain import (
 )
 from history_service.scope_enumeration import STORAGE_VIEW_SCOPE_PREFIX, ScopeSnapshot
 
+logger = logging.getLogger(__name__)
+
 SMART_FAILURE_STATUSES = {
     "BAD",
     "CRITICAL",
@@ -37,8 +40,8 @@ SMART_FAILURE_STATUSES = {
     "FAULT",
     "OFFLINE",
 }
-# An answer that names no result does not make a failed disk healthy.
-_NO_RESULT_STATUSES = {"UNKNOWN", "N/A", "NONE", "NOT AVAILABLE", "UNAVAILABLE", "DISABLED", "SMART DISABLED"}
+# The healthy words of the main page (app.js). Every other word is no result.
+SMART_HEALTHY_STATUSES = {"PASSED", "PASS", "OK", "HEALTHY"}
 _STATE_PREFIX = "failed_disk:"
 _STATE_RANGE = (_STATE_PREFIX, "failed_disk;")  # ";" follows ":", so this is every name with the prefix.
 _TEXT_FIELDS = ("serial", "model", "persistent_id_label", "gptid", "logical_unit_id", "sas_address")
@@ -106,6 +109,8 @@ class FailedDisk:
     gptid: str | None = None
     logical_unit_id: str | None = None
     sas_address: str | None = None
+    # Only the predictive error count said so; then a count of 0 ends it, too.
+    predictive_only: bool = False
 
     @property
     def bay(self) -> Bay:
@@ -124,31 +129,54 @@ class FailedDisk:
         return build_disk_identity_key(self.serial, self.persistent_id_label, self.gptid)
 
 
-def _disk_ids(disk: FailedDisk | SlotStateRecord) -> frozenset[str]:
-    """What proves two bays hold one disk: its serial number together with a second identifier."""
+def _strong_ids(disk: FailedDisk | SlotStateRecord) -> dict[str, str]:
+    """The identifiers that can prove which disk it is, by kind.
+
+    An ID without a known kind can be a device name, and one that contains the
+    serial number (``ata-MODEL_SERIAL``) proves no more than the serial number.
+    """
     serial = (normalize_text(disk.serial) or "").casefold()
-    if not serial:
-        return frozenset()
-    return frozenset(
-        f"{name}\x1f{serial}\x1f{value.casefold()}"
-        for name in ("model", "gptid", "logical_unit_id", "sas_address")
-        if (value := normalize_text(getattr(disk, name)))
-    )
+    ids = {"lun": disk.logical_unit_id, "sas": disk.sas_address}
+    if disk.persistent_id_label:
+        ids[f"id {disk.persistent_id_label}"] = disk.gptid
+    return {
+        kind: value.casefold() for kind, text in ids.items()
+        if (value := normalize_text(text)) and not (serial and serial in value.casefold())
+    }
 
 
-def _holds_another_disk(disk: FailedDisk, record: SlotStateRecord) -> bool:
-    """Whether the identifiers contradict each other. A missing one contradicts nothing."""
-    for name in ("serial", "logical_unit_id", "gptid"):
-        if name == "gptid" and disk.persistent_id_label != record.persistent_id_label:
-            continue
-        old = (normalize_text(getattr(disk, name)) or "").casefold()
-        new = (normalize_text(getattr(record, name)) or "").casefold()
-        if old and old == new:
-            return False
-        # Two tools can cut or pad one serial number differently (#987): ask the next identifier then.
-        if old and new and not old.startswith(new) and not new.startswith(old):
-            return True
-    return False
+def _same_disk(one: FailedDisk | SlotStateRecord, other: FailedDisk | SlotStateRecord) -> bool | None:
+    """True if a strong identifier matches, False if one contradicts, None if that can't be told.
+
+    Serial number and model alone never prove it (docs/DESIGN_RULES.md, #987).
+    """
+    old, new = ((normalize_text(disk.serial) or "").casefold() for disk in (one, other))
+    # Two tools can cut or pad one serial number differently.
+    if old and new and not old.startswith(new) and not new.startswith(old):
+        return False
+    ids, others = _strong_ids(one), _strong_ids(other)
+    # A SATA disk shows its bay's SAS address, and a SAS disk has one for each port: only a match counts.
+    answers = {ids[kind] == others[kind] for kind in ids.keys() & others.keys() - {"sas"}}
+    if not answers and "sas" in ids and ids["sas"] == others.get("sas"):
+        return True
+    return answers.pop() if len(answers) == 1 else None
+
+
+class _DiskIndex:
+    """Finds the records that hold the same disk without comparing every pair."""
+
+    def __init__(self) -> None:
+        self._by_id: dict[tuple[str, str], list[tuple[Any, bool]]] = {}
+
+    def add(self, disk: FailedDisk | SlotStateRecord, conclusive: bool = True) -> None:
+        for key in _strong_ids(disk).items():
+            self._by_id.setdefault(key, []).append((disk, conclusive))
+
+    def knows(self, disk: FailedDisk) -> bool:
+        return any(
+            (conclusive or disk.predictive_only) and _same_disk(disk, other)
+            for key in _strong_ids(disk).items() for other, conclusive in self._by_id.get(key, ())
+        )
 
 
 @dataclass(slots=True)
@@ -156,8 +184,8 @@ class PassReading:
     """What one collection pass really read."""
 
     failed: dict[Bay, FailedDisk] = field(default_factory=dict)
-    healthy_bays: set[Bay] = field(default_factory=set)
-    healthy_ids: set[str] = field(default_factory=set)
+    # False: only the predictive error count was read, and it is 0.
+    healthy: dict[Bay, tuple[SlotStateRecord, bool]] = field(default_factory=dict)
     bays: dict[Enclosure, dict[int, SlotStateRecord]] = field(default_factory=dict)
     # Enclosures of a host with a source that did not answer: a bay missing from the list proves nothing.
     partial: set[Enclosure] = field(default_factory=set)
@@ -176,46 +204,58 @@ class PassReading:
 
     def add_smart(self, record: SlotStateRecord, summary: dict[str, Any], observed_at: str) -> None:
         bay = (record.system_id, record.enclosure_key, record.slot)
+        status = (normalize_text(summary.get("smart_health_status")) or "").upper()
+        errors = summary.get("predictive_errors")
         if smart_summary_indicates_failure(summary):
-            self.failed[bay] = FailedDisk(*bay, observed_at, *(getattr(record, name) for name in _TEXT_FIELDS))
-        elif (smart_summary_has_failure_health_evidence(summary)
-              and (normalize_text(summary.get("smart_health_status")) or "").upper() not in _NO_RESULT_STATUSES):
-            self.healthy_bays.add(bay)
-            self.healthy_ids |= _disk_ids(record)
+            self.failed[bay] = FailedDisk(*bay, observed_at, *(getattr(record, name) for name in _TEXT_FIELDS),
+                                          predictive_only=status not in SMART_FAILURE_STATUSES)
+        elif status in SMART_HEALTHY_STATUSES or errors == 0 and not isinstance(errors, bool):
+            self.healthy[bay] = record, status in SMART_HEALTHY_STATUSES
+
+
+def _age(disk: FailedDisk) -> tuple[datetime, Bay]:
+    return history_utc_instant(disk.read_at) or datetime.min.replace(tzinfo=timezone.utc), disk.bay
 
 
 class FailedDiskMemory:
-    """The failed disks of this database. ``load`` reads them once; every change is saved."""
+    """The failed disks of this database, oldest reading first. Every pass reads and saves them."""
 
     def __init__(self, store: Any) -> None:
         self._store = store
         self._known: list[FailedDisk] | None = None
-        # Bays read as failed by the last full SMART pass or since. Every other one is an old result.
-        self._current: set[Bay] = set()
+        self.not_read: str | None = None  # Why the lookup at the start gave nothing.
+        # What the last full SMART pass or a later one read as failed. Every other row is an old result.
+        self._current: set[FailedDisk] = set()
 
     @property
     def disks(self) -> list[FailedDisk]:
         return list(self._known or ())
 
-    def forget(self) -> None:
-        """Another copy of History collects now: read the database again before the next pass."""
-        self._known = None
-
     def load(self) -> None:
-        if self._known is not None:
-            return
+        """Read the rows again: another copy of History or a restore can have changed them."""
+        self._known = None
         with self._store._read_connection() as connection:
             rows = connection.execute(
                 "SELECT name, backup_at FROM history_maintenance_state WHERE name >= ? AND name < ?", _STATE_RANGE,
             ).fetchall()
-        known: dict[Bay, FailedDisk] = {}
+        known: list[FailedDisk] = []
         for name, read_at in rows if isinstance(rows, list) else ():
             try:
                 disk = FailedDisk(read_at=str(read_at), **json.loads(name[len(_STATE_PREFIX):]))
-                known[disk.system_id, disk.enclosure_key, int(disk.slot)] = disk
+                known.append(replace(disk, slot=int(disk.slot)))
             except (TypeError, ValueError):
                 continue  # Not written by this code; the next save removes it.
-        self._known, self._current = list(known.values()), set()
+        self._known = sorted(known, key=_age)
+
+    def try_load(self) -> bool:
+        """The lookup at the start. It must not stop History; the next pass repeats it."""
+        try:
+            self.load()
+        except Exception:  # noqa: BLE001 - whatever failed, the disks were not read.
+            logger.warning("Could not look up the failed disks yet.", exc_info=True)
+            self.not_read = "Failed disks: not read. History could not look them up in its database."
+            return False
+        return True
 
     def begin_pass(self, *, full: bool) -> PassReading:
         self.load()
@@ -234,6 +274,7 @@ class FailedDiskMemory:
         root_only: bool,
     ) -> None:
         """Apply what the pass read, and end the failures it answers."""
+        self.load()  # A pass can take minutes, and a restore does not wait for it.
         listed = {(scope.system_id, scope.enclosure_id or "") for scope in scopes}
         listed |= {(entry["system_id"], entry["enclosure_id"] or "") for entry in unreadable}
         # Storage views are read when StorCLI is missing, but not after any other failure.
@@ -241,7 +282,8 @@ class FailedDiskMemory:
             scope.system_id for scope, reason in zip(scopes, skip_reasons, strict=True)
             if reason not in (None, "storcli_missing")
         }
-        gone: set[str] = set()
+        # What this pass knows about a disk replaces its rows from other bays, shelves and systems.
+        news = _DiskIndex()
         left: list[FailedDisk] = []
         renamed: dict[Enclosure, Enclosure] = {}
         for disk in self._known or ():
@@ -256,6 +298,7 @@ class FailedDiskMemory:
                     if enclosure not in renamed:
                         renamed[enclosure] = self._new_name(enclosure, reading)
                     enclosure = renamed[enclosure]
+            bay = (*enclosure, disk.slot)
             if enclosure in reading.bays:
                 record = reading.bays[enclosure].get(disk.slot)
                 if record is None:
@@ -264,23 +307,29 @@ class FailedDiskMemory:
                     occupancy = slot_occupancy(record)
                     ended = (
                         occupancy == "empty"
-                        or (*enclosure, disk.slot) in reading.healthy_bays
-                        or occupancy == "present" and _holds_another_disk(disk, record)
+                        or bay in reading.healthy and (reading.healthy[bay][1] or disk.predictive_only)
+                        or occupancy == "present" and _same_disk(disk, record) is False
                     )
                 if ended:
                     # Another system that shares the shelf need not answer. A view is only a list of disks.
                     if not disk.in_storage_view:
-                        gone |= _disk_ids(disk)
+                        news.add(disk)
                     continue
-            if disk.bay not in reading.failed:
+            if bay not in reading.failed:
                 left.append(disk)
-        # A healthy reading in another bay, shelf or system is the newer reading of the same disk.
-        gone |= reading.healthy_ids
-        known = [*reading.failed.values(), *(disk for disk in left if gone.isdisjoint(_disk_ids(disk)))]
+            elif not disk.predictive_only:
+                # Predictive errors now don't take back what SMART said before.
+                reading.failed[bay] = replace(reading.failed[bay], predictive_only=False)
+        for record, conclusive in reading.healthy.values():
+            news.add(record, conclusive)
+        for disk in reading.failed.values():
+            if not disk.in_storage_view:
+                news.add(disk, not disk.predictive_only)
+        known = sorted([*reading.failed.values(), *(disk for disk in left if not news.knows(disk))], key=_age)
         if known != self._known:
             self._store._execute_write(lambda connection: self._save(connection, known))
         self._known = known
-        self._current |= reading.failed.keys()
+        self._current.update(reading.failed.values())
 
     def _new_name(self, enclosure: Enclosure, reading: PassReading) -> Enclosure:
         """The new ID of an enclosure, if most of its other disks are in the same bays there.
@@ -289,13 +338,13 @@ class FailedDiskMemory:
         """
         failed = {disk.slot for disk in self._known or () if disk.enclosure == enclosure}
         recorded = {
-            slot: ids for slot, record in self._store.get_slot_states(enclosure[0], enclosure[1] or None).items()
-            if slot not in failed and slot_occupancy(record) == "present" and (ids := _disk_ids(record))
+            slot: record for slot, record in self._store.get_slot_states(enclosure[0], enclosure[1] or None).items()
+            if slot not in failed and slot_occupancy(record) == "present" and _strong_ids(record)
         }
         for (system_id, enclosure_key), bays in reading.bays.items():
             if system_id != enclosure[0] or enclosure_key.startswith(STORAGE_VIEW_SCOPE_PREFIX):
                 continue
-            same = sum(slot in bays and not ids.isdisjoint(_disk_ids(bays[slot])) for slot, ids in recorded.items())
+            same = sum(slot in bays and _same_disk(record, bays[slot]) is True for slot, record in recorded.items())
             if same > 1 and 2 * same > len(recorded):
                 return system_id, enclosure_key
         return enclosure
@@ -303,30 +352,27 @@ class FailedDiskMemory:
     @staticmethod
     def _save(connection: sqlite3.Connection, disks: list[FailedDisk]) -> None:
         connection.execute("DELETE FROM history_maintenance_state WHERE name >= ? AND name < ?", _STATE_RANGE)
-        fields = ("system_id", "enclosure_key", "slot", *_TEXT_FIELDS)
+        fields = ("system_id", "enclosure_key", "slot", *_TEXT_FIELDS, "predictive_only")
         connection.executemany(
             "INSERT INTO history_maintenance_state (name, backup_at, state) VALUES (?, ?, 'ready')",
             [(_STATE_PREFIX + json.dumps({name: getattr(disk, name) for name in fields}), disk.read_at)
              for disk in disks],
         )
 
-    def summary(self) -> tuple[int, int, str | None] | None:
+    def summary(self) -> tuple[int | None, int, str | None]:
         """Failed disks, how many of them are old results, and when the oldest was read.
 
-        A disk that two systems or a storage view also show counts once. None
-        while the database was not read.
+        A disk that two bays show counts once, with its newest reading. The
+        count is None while the database was not read.
         """
         if self._known is None:
-            return None
-        seen: set[str] = set()
-        old: list[str] = []
-        count = 0
-        for disk in sorted(self._known, key=lambda disk: disk.bay not in self._current):
-            ids = _disk_ids(disk)
-            if seen.isdisjoint(ids):
+            return None, 0, None
+        seen = _DiskIndex()
+        count, old = 0, []
+        for disk in reversed(self._known):
+            if not seen.knows(disk):
                 count += 1
-                if disk.bay not in self._current:
+                if disk not in self._current:
                     old.append(disk.read_at)
-            seen |= ids
-        epoch = datetime.min.replace(tzinfo=timezone.utc)
-        return count, len(old), min(old, key=lambda at: history_utc_instant(at) or epoch, default=None)
+            seen.add(disk)
+        return count, len(old), old[-1] if old else None

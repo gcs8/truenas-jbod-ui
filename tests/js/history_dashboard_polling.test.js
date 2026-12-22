@@ -366,13 +366,18 @@ test("the page says when the failed-disk result is old and when it was read (#20
   const known = { last_smart_failure_evidence_at: readAt, last_smart_failure_unread_at: readAt };
   for (const [collector, text, warning] of [
     [{}, "not recorded", false],
+    [{ last_smart_failure_evidence_disks: null }, "not read", false],
     [{ last_smart_failure_evidence_disks: 0 }, "not read", false],
+    [{ last_smart_failure_evidence_disks: 1, last_smart_failure_unread_disks: 1, last_smart_failure_unread_at: "x" },
+      "1 failed disk has not been read again. This view keeps the result read at an unknown time.", true],
     [{ ...known, last_smart_failure_evidence_disks: 0, last_smart_failure_unread_disks: 0 }, "none", false],
     [{ ...known, last_smart_failure_evidence_disks: 2, last_smart_failure_unread_disks: 0 }, "2", true],
+    [{ ...known, last_smart_failure_evidence_disks: 1, last_smart_failure_unread_disks: 1 },
+      `1 failed disk has not been read again. This view keeps the result read at ${local}.`, true],
     [{ ...known, last_smart_failure_evidence_disks: 2, last_smart_failure_unread_disks: 1 },
-      `2. 1 failed disk has not been read again. This view keeps the result read at ${local}.`, true],
+      `2 in total. 1 failed disk has not been read again. This view keeps the result read at ${local}.`, true],
     [{ ...known, last_smart_failure_evidence_disks: 2, last_smart_failure_unread_disks: 2 },
-      `2. 2 failed disks have not been read again. This view keeps the results, the oldest read at ${local}.`, true],
+      `2 failed disks have not been read again. This view keeps the results, the oldest read at ${local}.`, true],
   ]) {
     const index = d.requests.length;
     d.poll.pollCollectorStatus();
