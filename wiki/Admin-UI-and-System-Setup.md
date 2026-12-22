@@ -330,6 +330,9 @@ Restore any temporary SSH settings after setup.
 | `freebsd_unsupported` | Plain FreeBSD is not supported by Linux setup. For TrueNAS CORE, check the `midclt` installation. |
 | `scale_midclt_missing`, `core_midclt_missing` | Check Platform and the setup user's PATH for `midclt`. |
 | `scale_account_required` | Create or correct the local service account in Credentials > Users with a home under `/mnt` or `/home`. |
+| `scale_root_uid` | The account has UID 0, so it is a root account. Use a dedicated service account. |
+| `core_account_required` | Use a dedicated local account in Accounts > Users, not a built-in or directory account. |
+| `scale_account_unverified`, `core_account_unverified` | Admin could not read the service account from TrueNAS. Check the account in Credentials > Users on SCALE or Accounts > Users on CORE and the setup user's middleware access, then retry. |
 | `scale_admin_group` | Use a dedicated local service account without `builtin_administrators` membership, an effective `FULL_ADMIN` role or group sudo grants. |
 | `scale_roles_unverified` | Admin could not read the `roles` field returned by TrueNAS SCALE `user.query`. Nothing was changed on the host. |
 | `scale_groups_unverified` | Admin could not verify `builtin_administrators` or the service user's local group sudo grants from TrueNAS SCALE middleware. Nothing was changed on the host. |

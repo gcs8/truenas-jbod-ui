@@ -38,6 +38,7 @@ elif sys.argv[1:3] == ['call', 'group.query']:
         dict(id=42, name='service'),
         dict(id=43, name='operators', sudo_commands=['/usr/bin/id']),
         dict(id=44, name='other', sudo_commands_nopasswd=['ALL']),
+        dict(id=45, name='unread', sudo_commands=None),
     ]
     if Path('missing-admin').exists():
         groups.pop(0)

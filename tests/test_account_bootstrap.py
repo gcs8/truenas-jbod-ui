@@ -663,6 +663,17 @@ class BootstrapRemoteExecTests(BootstrapRemoteExecFixture):
         self.assertFalse(receipt.exists())
         self.assertFalse((root / "calls").exists())
 
+    def test_bare_version_number_on_linux_is_not_mistaken_for_scale(self):
+        version = Path(self.temp.name) / "version"
+        script = self.service._preflight_script(self.payload("linux"))
+        detection = script[:script.index("account=present")].replace("/etc/version", str(version))
+        for text, expected in (("22.04.3", ""), ("24.10.1 build 7", ""), ("TrueNAS-SCALE-22.12.4", "TNJ_MISMATCH=scale\n")):
+            with self.subTest(version=text):
+                version.write_text(text)
+                done = subprocess.run(["/bin/sh"], input="uname() { echo Linux; }\n" + detection + "}\ncheck_host\n",
+                                      text=True, capture_output=True, timeout=10)
+                self.assertEqual((done.stdout, done.stderr), (expected, ""))
+
     def test_exec_string_is_one_line_without_a_login_flag_on_every_platform(self) -> None:
         for platform in self.platforms:
             for bootstrap_user, expected in (("root", "/bin/sh -s"), ("installer", "sudo -n /bin/sh -s")):
@@ -872,13 +883,14 @@ class BootstrapRemoteExecTests(BootstrapRemoteExecFixture):
         calls = root / "calls"
         legacy = {k: v for k, v in account.items() if k != "roles"}
         for changes, reason in (
-            ({"immutable": True}, "immutable"), ({"uid": 950}, "UID 950"),
+            ({"immutable": True}, r"immutable\. Use a dedicated service account\.$"),
+            ({"uid": 0}, "root account.*more permissions"), ({"uid": 950}, "UID 950"),
             ({"roles": ["FULL_ADMIN"]}, "full admin"),
             ({"roles": None}, "read.*roles"),
             ({"roles": "FULL_ADMIN"}, "read.*roles"),
             ({"roles": [1]}, "read.*roles"),
             ({"group": {"id": 43}}, "group sudo"), ({"groups": [18, 44]}, "group sudo"),
-            ({"groups": [77]}, "verify"),
+            ({"groups": [77]}, "verify"), ({"groups": [45]}, "verify"),
             ({"groups": [18, 17]}, "builtin_administrators"),
             ({"group": {"id": 17}}, "builtin_administrators"),
             ({"sudo_commands": ["/usr/bin/id"]}, "password-required"),
@@ -1070,6 +1082,20 @@ class BootstrapRemoteExecTests(BootstrapRemoteExecFixture):
         self.assertEqual(ready.returncode, 0, ready.stderr)
         self.assertIn("TNJ_ACCOUNT=create", ready.stdout.splitlines())
         self.assertEqual(len(logged), 1)
+
+    def test_core_failed_lookup_is_not_reported_as_excess_rights(self):
+        row = {"id": 54, "home": SYNTHETIC_CORE_HOME}
+        for rows, code in (
+            ([row, row], "core_account_unverified"), ([row | {"home": SYNTHETIC_CORE_HOME + "/../x"}], "core_account_unverified"),
+            ([row | {"builtin": True}], "core_account_required"), ([row | {"local": False}], "core_account_required"),
+            ([row | {"uid": 0}], "core_account_unsafe"),
+        ):
+            with self.subTest(rows=rows):
+                done, _, _ = self.run_core_script(json.dumps(rows), preflight=True)
+                result = SSHCommandResult("check", False, done.stdout, done.stderr, exit_code=done.returncode)
+                report = self.service._preflight_report(self.payload("core"), result, True)
+                self.assertEqual(report["code"], code)
+                self.assertEqual("more permissions than expected" in str(report["detail"]), code == "core_account_unsafe")
 
     def test_core_missing_service_user_fails_closed_before_any_change(self) -> None:
         completed, logged, received = self.run_core_script("[]")

@@ -133,6 +133,7 @@ _BOOTSTRAP_REFUSALS = {
     "service_user_invalid": "Service account username is invalid. Nothing was changed on the host.",
     "scale_midclt_missing": "TrueNAS SCALE midclt was not found. Check Platform and the setup user's PATH for /usr/bin/midclt.",
     "scale_immutable": "This TrueNAS SCALE account is immutable. Use a dedicated service account.",
+    "scale_root_uid": "This TrueNAS SCALE account has UID 0, so it is a root account. Use a dedicated service account.",
     "scale_admin_uid": "UID 950 is reserved for the TrueNAS SCALE administrator. Use a dedicated service account.",
     "scale_admin_group": (
         "Use a dedicated service account without full admin access, builtin_administrators membership or group sudo grants."
@@ -162,6 +163,9 @@ _BOOTSTRAP_REFUSALS = {
         "Could not check the TrueNAS SCALE service account. Verify Credentials > Users and middleware access, then retry."
     ),
     "core_account_unsafe": "Use a dedicated local CORE account without admin groups or password-required sudo. Check Accounts > Users.",
+    "core_account_required": (
+        "Use a dedicated local CORE service account, not a built-in or directory account. Check Accounts > Users."
+    ),
     "core_account_unverified": (
         "Could not check the TrueNAS CORE service account. Verify Accounts > Users and middleware access, then retry."
     ),
@@ -735,7 +739,7 @@ class ServiceAccountBootstrapService:
             code = code or "preflight_failed"
             detail = _refusal_detail(platform, code, result.stderr)
             if code in {
-                "scale_admin_group", "scale_admin_uid", "scale_immutable",
+                "scale_admin_group", "scale_root_uid", "scale_admin_uid",
                 "scale_password_sudo", "scale_foreign_sudo", "core_account_unsafe", "linux_admin",
             }:
                 detail += (
@@ -1122,8 +1126,10 @@ if type(user["immutable"]) is not bool:
     sys.exit(1)
 if user["immutable"]:
     refuse("scale_immutable")
-if type(user["uid"]) is not int or user["uid"] <= 0:
+if type(user["uid"]) is not int or user["uid"] < 0:
     sys.exit(1)
+if user["uid"] == 0:
+    refuse("scale_root_uid")
 if user["uid"] == 950:
     refuse("scale_admin_uid")
 if "roles" in user:
@@ -1229,7 +1235,7 @@ if (commands or user["sudo"]) and (not commands or user["sudo_nopasswd"] is not 
     refuse("core_account_unsafe")
 """ + _CHECK_COMMANDS + r"""
 if user["local"] is not True or user["builtin"] is not False:
-    sys.exit(1)
+    refuse("core_account_required")
 if not home.isprintable() or any(part in (".", "..") for part in home.split("/")):
     sys.exit(1)
 print(str(user["id"]) + ":" + home)
