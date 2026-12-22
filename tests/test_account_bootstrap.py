@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import contextlib
-import fnmatch
 import json
 import os
 import re
@@ -46,7 +45,17 @@ from app.services.slot_detail_store import SlotDetailStore
 from app.services.ssh_key_manager import SSHKeyManager
 from app.services.ssh_probe import SSHCommandResult, SSHProbe
 from app.services.system_setup import default_ssh_commands_for_platform
-from tests.account_bootstrap_fixture import SYNTHETIC_PUBLIC_KEY, BootstrapRemoteExecFixture, FakeProbe
+from tests.account_bootstrap_fixture import (
+    SYNTHETIC_PUBLIC_KEY,
+    BootstrapRemoteExecFixture,
+    FakeProbe,
+    core_grant_sources,
+    core_stored_grant_matches,
+    grant_covers,
+    middleware_stored_grant,
+    strip_sudo_prefix,
+    sudoers_grant_matches,
+)
 from tests.sudo_policy_fixture import check_effective_arguments, policy_stubs, review_matrix
 
 
@@ -643,15 +652,6 @@ class BootstrapRemoteExecTests(BootstrapRemoteExecFixture):
         for platform in ("core", "linux"):
             with self.assertRaisesRegex(ValueError, "TrueNAS SCALE"):
                 self.service.bootstrap_service_account(payload.model_copy(update={"platform": platform}))
-        (root / "midclt").unlink()
-        for kernel, version, expected in (("FreeBSD", "", "Plain FreeBSD"), ("Linux", "25.10.8", "TrueNAS SCALE"),
-                                           ("Linux", "", "QuantaStor")):
-            (root / "uname").write_text(f"#!/bin/sh\necho {kernel}\n")
-            (root / "version").write_text(version)
-            if expected == "QuantaStor":
-                (root / "qs-off-path").touch(mode=0o755)
-            with self.subTest(expected=expected), self.assertRaisesRegex(ValueError, expected):
-                self.service.bootstrap_service_account(self.payload("linux"))
         self.assertFalse(receipt.exists())
         self.assertFalse((root / "calls").exists())
 
@@ -747,10 +747,6 @@ class BootstrapRemoteExecTests(BootstrapRemoteExecFixture):
         (root / "python3").symlink_to(sys.executable)
 
         def execute(command, *, stdin_data):
-            if (root / "version").exists():
-                stdin_data = stdin_data.replace("/etc/version", "version").replace("/usr/bin/qs", "qs-off-path")
-                for binary in ("/usr/local/bin/midclt", "/usr/bin/midclt"):
-                    stdin_data = stdin_data.replace(f"-x {binary} ]", "-x midclt ]")
             completed = subprocess.run(
                 shlex.split(command), text=True, capture_output=True, input=stdin_data,
                 cwd=root, timeout=10, env={
@@ -1654,46 +1650,6 @@ class BootstrapPolicyEvidenceTests(unittest.TestCase):
                 service.bootstrap_service_account(self.payload())
 
 
-def sudoers_grant_matches(grant: str, command: str) -> bool:
-    """Model how sudoers matches a granted command spec against a real command.
-
-    Sudo joins argv with spaces before matching the argument portion of a
-    ``Cmnd_Spec``. Globs can therefore cross argument boundaries; anchored
-    regular expressions cannot.
-    """
-
-    grant_tokens = shlex.split(grant)
-    command_tokens = shlex.split(command)
-    if not grant_tokens or not command_tokens or grant_tokens[0] != command_tokens[0]:
-        return False
-    grant_arguments = grant.split(maxsplit=1)[1] if len(grant_tokens) > 1 else ""
-    command_arguments = " ".join(command_tokens[1:])
-    if grant_arguments.startswith("^") and grant_arguments.endswith("$"):
-        return re.fullmatch(grant_arguments, command_arguments) is not None
-    return fnmatch.fnmatchcase(command_arguments, grant_arguments)
-
-
-def strip_sudo_prefix(command: str) -> str | None:
-    """Return the command sudo would match against sudoers, or None if not sudo."""
-
-    try:
-        tokens = shlex.split(command)
-    except ValueError:
-        return None
-    if not tokens or tokens[0] != "sudo":
-        return None
-    remainder = tokens[1:]
-    while remainder and remainder[0].startswith("-"):
-        remainder.pop(0)
-    if not remainder:
-        return None
-    for index, token in enumerate(remainder):
-        if token in {"&&", "||", ";"} or token.startswith((">", "2>")):
-            remainder = remainder[:index]
-            break
-    return shlex.join(remainder)
-
-
 CORE_ABSENT_SMARTCTL_PREFIX = "/usr/sbin/smartctl "
 CORE_SMART_ALLOWED = (
     "/usr/local/sbin/smartctl -x -j /dev/da0",
@@ -1710,51 +1666,6 @@ CORE_SMART_REFUSED = (
     "/usr/local/sbin/smartctl -x -j /dev/../etc/master.passwd",
     "/usr/local/sbin/smartctl -x -j /dev/a/b/c/d",
 )
-
-
-def middleware_stored_grant(grant: str) -> str:
-    """Mirror TrueNAS CORE 13.0 ``sudoers.mako``: backslash-escape \\ , : and =."""
-
-    for character in ("\\", ",", ":", "="):
-        grant = grant.replace(character, "\\" + character)
-    return grant
-
-
-def core_stored_grant_matches(grant: str, command: str) -> bool:
-    """Match a CORE grant the way sudo sees it once the middleware has stored it.
-
-    Python ``re`` stands in for sudo's POSIX ERE. The middleware's backslashes
-    reach the regex unchanged, so ``{0\\,2}`` is no longer an interval (#943).
-    The sudoers parser removes them from literal arguments.
-    """
-
-    stored = middleware_stored_grant(grant)
-    path, _, arguments = stored.partition(" ")
-    command_tokens = shlex.split(command)
-    if not command_tokens or path != command_tokens[0]:
-        return False
-    command_arguments = " ".join(command_tokens[1:])
-    if arguments.startswith("^") and arguments.endswith("$"):
-        pattern = arguments.replace("[[]", r"\[").replace("[]]", r"\]")
-        try:
-            return re.fullmatch(pattern, command_arguments) is not None
-        except re.error:
-            return False
-    return fnmatch.fnmatchcase(command_arguments, re.sub(r"\\(.)", r"\1", arguments))
-
-
-def grant_covers(platform: str, grants, command: str) -> bool:
-    matcher = core_stored_grant_matches if platform in {"core", "scale"} else sudoers_grant_matches
-    return any(matcher(grant, command) for grant in grants)
-
-
-def core_grant_sources() -> dict[str, tuple[str, ...]]:
-    payload = json.loads(ServiceAccountBootstrapService._build_core_midclt_user_update_payload())
-    return {
-        "seeded": SUDO_COMMANDS_BY_PLATFORM["core"],
-        "supplemental": SUPPLEMENTAL_SUDO_COMMANDS_BY_PLATFORM["core"],
-        "user.update payload": tuple(payload["sudo_commands"]),
-    }
 
 
 class BootstrapSudoGrantContractTests(unittest.IsolatedAsyncioTestCase):

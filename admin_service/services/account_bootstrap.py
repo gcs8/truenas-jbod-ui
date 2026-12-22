@@ -150,7 +150,13 @@ _BOOTSTRAP_REFUSALS = {
     "scale_policy_unverified": (
         "Unable to verify TrueNAS SCALE sudo policy. Check the service user's passwordless sudo commands."
     ),
+    "scale_account_unverified": (
+        "Could not check the TrueNAS SCALE service account. Verify Credentials > Users and middleware access, then retry."
+    ),
     "core_account_unsafe": "Use a dedicated local CORE account without admin groups or password-required sudo. Check Accounts > Users.",
+    "core_account_unverified": (
+        "Could not check the TrueNAS CORE service account. Verify Accounts > Users and middleware access, then retry."
+    ),
     "key_merge_failed": "Unable to read and merge SSH keys for this TrueNAS account. Check the account and retry.",
     "core_update_failed": "TrueNAS CORE user.update failed. Check the user's SSH keys and sudo policy.",
     "core_midclt_missing": "TrueNAS CORE midclt was not found on the remote host. Check Platform and PATH for /usr/local/bin/midclt.",
@@ -598,8 +604,9 @@ class ServiceAccountBootstrapService:
 
     def _preflight_script(self, payload: SystemSetupBootstrapRequest) -> str:
         user = validate_posix_service_user(payload.service_user)
-        # SCALE writes a bare release number to /etc/version. Treat it as a
-        # backstop if midclt is missing, not a prerequisite for detection.
+        # Derive the platform independently of the selection. SCALE is found
+        # through midclt; /etc/version only matches text naming TrueNAS so
+        # bare release numbers on Linux hosts still pass as Linux.
         lines = [
             'kernel=$(uname -s)',
             'midclt_path=$(command -v midclt || true)',
@@ -610,9 +617,10 @@ class ServiceAccountBootstrapService:
             '    if [ -n "$midclt_path" ] || [ -x /usr/local/bin/midclt ] || [ "${version#TrueNAS}" != "$version" ]; then os=core',
             f'    else {_refusal_command("freebsd_unsupported")}; fi ;;',
             '  Linux)',
-            '    if [ -n "$midclt_path" ] || [ -x /usr/bin/midclt ] || [ -x /usr/local/bin/midclt ]; then os=scale',
+            '    if [ -n "$midclt_path" ] || [ -x /usr/bin/midclt ] || [ -x /usr/local/bin/midclt ] ||',
+            '       [ "${version#TrueNAS}" != "$version" ]; then os=scale',
             '    elif command -v qs >/dev/null 2>&1 || [ -x /usr/bin/qs ]; then os=quantastor',
-            '    else case "$version" in TrueNAS*|[0-9][0-9].[0-9][0-9].[0-9]*) os=scale ;; *) os=linux ;; esac; fi ;;',
+            '    else os=linux; fi ;;',
             '  *) exit 1 ;;',
             'esac',
             f'[ "$os" = {shlex.quote(payload.platform)} ] || {{ echo "TNJ_MISMATCH=$os"; exit 1; }}',
@@ -1075,19 +1083,27 @@ def refuse(code):
     sys.exit(1)
 
 rows = json.load(sys.stdin)
-if not isinstance(rows, list) or len(rows) != 1:
+if not isinstance(rows, list):
+    sys.exit(1)
+if rows == []:
+    refuse("scale_account_required")
+if len(rows) != 1 or not isinstance(rows[0], dict):
     sys.exit(1)
 user = rows[0]
-if user["username"] != username or user["local"] is not True or user["builtin"] is not False:
+if user["username"] != username or type(user["local"]) is not bool or type(user["builtin"]) is not bool:
     sys.exit(1)
+if user["local"] is not True or user["builtin"] is not False:
+    refuse("scale_account_required")
 identifier, home = user["id"], user["home"]
-if type(identifier) is not int or identifier <= 0:
+if type(identifier) is not int or identifier <= 0 or not isinstance(home, str) or not home.isprintable() or ":" in home:
     sys.exit(1)
-if not home.startswith(("/mnt/", "/home/")) or not home.isprintable() or ":" in home:
-    sys.exit(1)
+if not home.startswith(("/mnt/", "/home/")):
+    refuse("scale_account_required")
 if any(part in ("", ".", "..") for part in home.split("/")[2:]):
     sys.exit(1)
-if user["immutable"] is not False:
+if type(user["immutable"]) is not bool:
+    sys.exit(1)
+if user["immutable"]:
     refuse("scale_immutable")
 if type(user["uid"]) is not int or user["uid"] <= 0:
     sys.exit(1)
@@ -1100,7 +1116,9 @@ if not all(type(group) is int and group > 0 for group in [admin["id"], *groups])
     sys.exit(1)
 if admin["id"] in groups:
     refuse("scale_admin_group")
-if user["sudo_commands"] != []:
+if not isinstance(user["sudo_commands"], list) or not all(isinstance(c, str) for c in user["sudo_commands"]):
+    sys.exit(1)
+if user["sudo_commands"]:
     refuse("scale_password_sudo")
 commands = user["sudo_commands_nopasswd"]
 """ + _CHECK_COMMANDS + r"""
@@ -1121,7 +1139,7 @@ print(f"{identifier}:{home}")
             '"$svc_user" "$1" "$admin" "$scale_allowed"',
             "}",
             "if ! svc_account=$(scale_account ''); then",
-            f'  printf \'{_BOOTSTRAP_REFUSAL_PREFIX}%s\\n\' "${{svc_account:-scale_account_required}}" >&2',
+            f'  printf \'{_BOOTSTRAP_REFUSAL_PREFIX}%s\\n\' "${{svc_account:-scale_account_unverified}}" >&2',
             "  exit 1",
             "fi",
             'svc_id=${svc_account%%:*}',
@@ -1141,32 +1159,52 @@ def refuse(code):
     print(code)
     sys.exit(1)
 rows = json.load(sys.stdin)
+if not isinstance(rows, list):
+    sys.exit(1)
 if rows == []:
     sys.exit(0)
-user, = rows
-gid = user["group"].get("bsdgrp_gid", user["group"].get("gid"))
-if (user["username"] != username or user["local"] is not True or user["builtin"] is not False
-    or type(user["id"]) is not int or user["id"] <= 0 or type(user["uid"]) is not int or user["uid"] <= 0
-    or type(gid) is not int or gid <= 0 or user["group"].get("bsdgrp_sudo")):
+if len(rows) != 1 or not isinstance(rows[0], dict):
     sys.exit(1)
+user = rows[0]
+group = user["group"]
+if not isinstance(group, dict):
+    sys.exit(1)
+gid = group.get("bsdgrp_gid", group.get("gid"))
+group_sudo = group.get("bsdgrp_sudo", False)
+commands = user["sudo_commands"]
+home = user["home"]
+if (user["username"] != username
+    or type(user["local"]) is not bool or type(user["builtin"]) is not bool
+    or type(user["id"]) is not int or user["id"] <= 0
+    or type(user["uid"]) is not int or user["uid"] < 0
+    or type(gid) is not int or gid < 0
+    or type(group_sudo) is not bool
+    or not isinstance(user["groups"], list)
+    or type(user["sudo"]) is not bool or type(user["sudo_nopasswd"]) is not bool
+    or not isinstance(commands, list) or not all(isinstance(c, str) for c in commands)
+    or not isinstance(home, str)):
+    sys.exit(1)
+if user["uid"] == 0 or gid == 0 or group_sudo:
+    refuse("core_account_unsafe")
 if user["groups"]:
     import os
     if 0 in os.getgrouplist(username, gid):
-        sys.exit(1)
-commands = user["sudo_commands"]
+        refuse("core_account_unsafe")
 if (commands or user["sudo"]) and (not commands or user["sudo_nopasswd"] is not True):
-    sys.exit(1)
+    refuse("core_account_unsafe")
 """ + _CHECK_COMMANDS + r"""
-home = user["home"]
+if user["local"] is not True or user["builtin"] is not False:
+    sys.exit(1)
 if not home.isprintable() or any(part in (".", "..") for part in home.split("/")):
     sys.exit(1)
 print(str(user["id"]) + ":" + home)
 """
         return [
-            f'svc_user_json=$(midclt call user.query "$svc_query" {shlex.quote(options)})',
-            f'if ! svc_account=$(printf \'%s\\n\' "$svc_user_json" | python3 -I -c {shlex.quote(parser)} '
+            'svc_account=',
+            f'if ! svc_user_json=$(midclt call user.query "$svc_query" {shlex.quote(options)}) || '
+            f'! svc_account=$(printf \'%s\\n\' "$svc_user_json" | python3 -I -c {shlex.quote(parser)} '
             f'"$svc_user" {shlex.quote(_replaceable("core", install))}); then',
-            f'  printf \'{_BOOTSTRAP_REFUSAL_PREFIX}%s\\n\' "${{svc_account:-core_account_unsafe}}" >&2',
+            f'  printf \'{_BOOTSTRAP_REFUSAL_PREFIX}%s\\n\' "${{svc_account:-core_account_unverified}}" >&2',
             '  exit 1',
             'fi',
             'svc_id=${svc_account%%:*}',

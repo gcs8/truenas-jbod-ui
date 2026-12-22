@@ -318,6 +318,7 @@ Restore any temporary SSH settings after setup.
 | `auth_publickey_disabled` | Check `PubkeyAuthentication` or use another setup account. |
 | `auth_failed_credentials` | Verify the username and password or key. For root, also check the platform settings above even if SSH offered password login. |
 | `platform_mismatch` | Verify the target and switch Platform to the detected system. |
+| `freebsd_unsupported` | Plain FreeBSD is not supported by Linux setup. For TrueNAS CORE, check the `midclt` installation. |
 | `scale_midclt_missing`, `core_midclt_missing` | Check Platform and the setup user's PATH for `midclt`. |
 | `scale_account_required` | Create or correct the local service account in Credentials > Users with a home under `/mnt` or `/home`. |
 | `core_account_missing`, `core_home_invalid`, `core_home_outside_mnt` | Provide a Home directory under `/mnt` on a pool for creation or correct the account in Accounts > Users. |
