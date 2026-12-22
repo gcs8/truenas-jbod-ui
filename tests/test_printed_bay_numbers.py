@@ -8,9 +8,10 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from app.config import EnclosureProfileConfig, LayoutConfig, Settings, StorageViewConfig, SystemConfig, TrueNASConfig
+from app.config import EnclosureProfileConfig, LayoutConfig, PathConfig, Settings, StorageViewConfig, SystemConfig, TrueNASConfig
 from app.history_routes import _number_history_homes
 from app.models.domain import EnclosureOption, MappingBundle
+from app.services.inventory_registry import InventoryRegistry
 from app.services.platform_pool_members import storcli_printed_bays
 from app.services.profile_registry import (
     SUPERMICRO_FATTWIN_FRONT_6_PROFILE_ID,
@@ -157,6 +158,15 @@ class PlatformNumberTests(unittest.IsolatedAsyncioTestCase):
                 labels = [slot.slot_label for slot in self.service._build_ses_storage_view_runtime(view, snapshot).slots]
                 self.assertEqual(labels[0], f"{site if own is None else own:02d}")
 
+    async def test_a_bay_that_a_saved_view_does_not_have_is_not_given_a_number(self) -> None:
+        await self.draw("core", 1, dict(bmc=False))
+        view = StorageViewConfig(id="v", label="Front", kind="ses_enclosure", template_id="ses-auto", profile_id=LAYOUT)
+        runtime = SimpleNamespace(views=[self.service._build_ses_storage_view_runtime(view, self.snapshot)])
+        with patch.object(self.service, "get_storage_view_runtime", AsyncMock(return_value=runtime)):
+            for read in (self.service.get_storage_view_slot_smart_summary, self.service.resolve_storage_view_slot_history_target):
+                with self.assertRaisesRegex(Exception, r"^This bay is not part of Front\.$"):
+                    await read("v", 4)
+
 
 class OtherPrintedNumberTests(unittest.TestCase):
     """Bays that are named without being drawn."""
@@ -171,9 +181,16 @@ class OtherPrintedNumberTests(unittest.TestCase):
         }
         return service
 
+    def registry(self, config: Settings) -> InventoryRegistry:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        config.paths = PathConfig(**{name: f"{directory.name}/{name}" for name in PathConfig.model_fields})
+        return InventoryRegistry(config)
+
     def test_history_names_earlier_bays_by_the_number_they_print_now(self) -> None:
         service = self.service(enclosure_profiles={SHELF: LAYOUT, "shelf-retired": LAYOUT})
-        registry = SimpleNamespace(peek_service=lambda system_id: service if system_id == "synthetic" else None)
+        registry = self.registry(service.settings)
+        registry._services["synthetic"] = service
 
         def home(shelf, slot=2, label="02", system_id="synthetic"):
             return {"system_id": system_id, "enclosure_id": shelf, "slot": slot, "slot_label": label}
@@ -188,6 +205,38 @@ class OtherPrintedNumberTests(unittest.TestCase):
         self.assertEqual(numbered["current_home"]["slot_label"], "04")
         for empty in ({}, {"disk_history": {}}, {"disk_history": {"homes": []}}):
             self.assertEqual(_number_history_homes(dict(empty), registry), empty)
+
+    def test_a_bay_of_another_system_has_its_number_before_that_system_is_opened(self) -> None:
+        core = TrueNASConfig(platform="core")
+        config = settings(1, 0, [
+            SystemConfig(id="by-shelf", truenas=core, enclosure_profiles={SHELF: LAYOUT}),
+            SystemConfig(id="by-default", truenas=TrueNASConfig(platform="linux"), default_profile_id=LAYOUT),
+            SystemConfig(id="not-said", truenas=core),
+            SystemConfig(id="missing-layout", truenas=core, default_profile_id="deleted"),
+        ])
+        config.default_system_id = "by-shelf"
+        cases = [
+            ("by-shelf", SHELF, "03"), ("by-shelf", OTHER_SHELF, "stored"),
+            ("by-default", SHELF, "03"), ("by-default", "storage-view:boot", "stored"),
+            ("by-default", "virtual-system:by-default", "stored"),
+            ("not-said", SHELF, "stored"), ("not-said", f"{SHELF}::dell-md1280-drawer-top-42", "03"),
+            ("missing-layout", SHELF, "stored"), ("removed", SHELF, "stored"),
+        ]
+        registry = self.registry(config)
+
+        def numbers() -> list[str]:
+            homes = [{"system_id": system, "enclosure_id": shelf, "slot": 2, "slot_label": "stored"} for system, shelf, _ in cases]
+            return [home["slot_label"] for home in _number_history_homes({"disk_history": {"homes": homes}}, registry)["disk_history"]["homes"]]
+
+        self.assertEqual(numbers(), [expected for *_, expected in cases])
+        self.assertEqual(registry._services, {}, "no system was started")
+        # Opened, and then with its shelf read: the same numbers.
+        for system in ("by-shelf", "by-default"):
+            registry.get_service(system)
+        self.assertEqual(numbers(), [expected for *_, expected in cases])
+        for service in registry._services.values():
+            service._canonical_enclosure_options = {SHELF: EnclosureOption(id=SHELF, label=SHELF, rows=1, columns=4, slot_count=4)}
+        self.assertEqual(numbers(), [expected for *_, expected in cases])
 
     def test_the_combined_shelf_warning_names_the_printed_bays(self) -> None:
         combined = "500cccc00000010+500cccc00000020"
@@ -204,6 +253,8 @@ class OtherPrintedNumberTests(unittest.TestCase):
         self.assertEqual(service.printed_bay(7, OTHER_SHELF, guess=True), "07")
         self.assertEqual(service.printed_bay(7, None, guess=True), "07")
         self.assertIsNone(service.printed_bay(7, "shelf-unknown"))
+        # Disks without a bay print "Disk 8".
+        self.assertEqual(service.printed_bay(7, "virtual-system:synthetic", guess=True), "08")
 
     def test_esxi_member_titles_follow_the_bay_only_where_the_controller_counts_the_same(self) -> None:
         bays = [SimpleNamespace(slot=slot, slot_label=f"{slot + 1:02d}", raw_status={"storcli_slot": key})

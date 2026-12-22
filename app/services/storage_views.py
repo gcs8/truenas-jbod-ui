@@ -221,15 +221,21 @@ def printed_bay_of_shelf(
 ) -> str | None:
     """The printed number of a bay of a shelf that isn't the one being drawn.
 
-    Without ``guess``, None when neither a reported shelf nor the config says
-    which layout the shelf has. With it, such a shelf gets the system's default.
+    ``options`` are the shelves the system has reported, if any. For another
+    shelf the config decides. Without ``guess``, None when it names no layout.
     """
     key = enclosure_id or ""
     option = options.get(key)
-    if option is None and (guess or key in (system.enclosure_profiles or {})):
-        option = EnclosureOption(id=key, label=key)
-    if option is None or option.kind != "physical":
-        return None
+    if key.startswith(("storage-view:", "virtual-system:")) or (option is not None and option.kind != "physical"):
+        # A disk without a bay: the page counts these from 1.
+        return f"{slot + 1:02d}" if guess else None
+    if option is None:
+        # The id of one drawer of a shelf, or of a chassis known only by its layout, ends in the layout's id.
+        named = profile_registry.get(key.rpartition("::")[2])
+        option = EnclosureOption(id=key, label=key, profile_id=named.id if named else None)
+        configured = (system.enclosure_profiles or {}).get(key) or option.profile_id or system.default_profile_id
+        if not guess and profile_registry.get(configured) is None:
+            return None
     profile = profile_registry.resolve_for_enclosure(system, option)
     return printed_bay_number(
         slot, profile.slot_number_base if profile else None, profile_registry.settings.layout.slot_number_base

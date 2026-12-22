@@ -458,7 +458,8 @@
   }
 
   // A bay prints its server label, so a chassis counting from 1
-  // (slot_number_base, UniFi NVRs, #1068) reads the same on every tab.
+  // (slot_number_base, UniFi NVRs, #1068) reads the same on every tab. A bay
+  // without a row counts like the bays that have one, as in sas_fabric_view.js.
   function formatSlotLabel(slotNumber) {
     const number = Number(slotNumber);
     if (!Number.isInteger(number)) {
@@ -468,11 +469,8 @@
     if (/^\d+$/.test(label)) {
       return label;
     }
-    // A bay without a row counts like the bays that have one.
     const numbered = (state.snapshot?.slots || []).find((slot) => /^\d+$/.test(String(slot.slot_label ?? "")));
-    const base = numbered
-      ? Number(numbered.slot_label) - numbered.slot
-      : Number(state.snapshot?.selected_profile?.slot_number_base);
+    const base = numbered ? Number(numbered.slot_label) - numbered.slot : Number(state.snapshot?.selected_profile?.slot_number_base);
     return String(number + (Number.isInteger(base) ? base : 0)).padStart(2, "0");
   }
 

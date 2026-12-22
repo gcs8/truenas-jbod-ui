@@ -418,7 +418,7 @@ class SlotBoundsFollowRenderedSlotsTests(unittest.TestCase):
                 asyncio.run(route.endpoint(payload=payload, system_id="system-a", enclosure_id=BOTTOM_DRAWER_ID))
 
         self.assertEqual(raised.exception.status_code, 404)
-        self.assertIn("Slot 5", raised.exception.detail)
+        self.assertIn("Slot 6", raised.exception.detail)
         self.assertEqual(service.get_snapshot.await_count, 2)
 
     def test_history_scope_admits_drawer_bays_and_rejects_the_other_drawer(self) -> None:
@@ -461,7 +461,7 @@ class SlotBoundsFollowRenderedSlotsTests(unittest.TestCase):
         history_backend.get_scope_history.assert_awaited_once()
         self.assertEqual(history_backend.get_scope_history.await_args.kwargs["slots"], [42, 83])
         self.assertEqual(raised.exception.status_code, 404)
-        self.assertIn("Slot 41", raised.exception.detail)
+        self.assertIn("Slot 42", raised.exception.detail)
         self.assertEqual(service.get_snapshot.await_count, 2)
 
 

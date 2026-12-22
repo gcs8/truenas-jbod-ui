@@ -62,8 +62,7 @@ def _number_history_homes(payload: dict[str, Any], registry: Any) -> dict[str, A
     for home in [*(homes if isinstance(homes, list) else []), disk_history.get("current_home")]:
         if not isinstance(home, dict) or not home.get("enclosure_id") or not isinstance(home.get("slot"), int):
             continue
-        service = registry.peek_service(str(home.get("system_id")))
-        printed = service.printed_bay(home["slot"], home["enclosure_id"]) if service is not None else None
+        printed = registry.printed_bay(str(home.get("system_id")), home["slot"], home["enclosure_id"])
         if printed is not None:
             home["slot_label"] = printed
     return payload
@@ -273,7 +272,7 @@ def add_history_routes(router: APIRouter, routes: ModuleType) -> None:
         layout_slots, layout_bounds = await routes.resolve_read_layout_slots(service, enclosure_id)
         for slot in normalized_slots:
             if layout_slots is not None:
-                routes.check_slot_bounds(slot, layout_slots)
+                routes.check_slot_bounds(slot, layout_slots, service, enclosure_id)
         routes.add_perf_metadata(
             system_id=service.system.id,
             platform=service.system.truenas.platform,

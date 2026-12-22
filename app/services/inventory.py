@@ -4332,7 +4332,7 @@ class InventoryService(
             raise LocalServiceError(f'The saved view "{view_id}" does not exist on this system.')
         runtime_slot = next((slot for slot in runtime_view.slots if slot.slot_index == slot_index), None)
         if not runtime_slot:
-            raise LocalServiceError(f"Storage view slot {slot_index} is not present in {runtime_view.label}.")
+            raise LocalServiceError(f"This bay is not part of {runtime_view.label}.")
 
         smart_enclosure_id = selected_enclosure_id or runtime_view.backing_enclosure_id
         if runtime_slot.snapshot_slot is not None and runtime_slot.snapshot_enclosure_id in {None, smart_enclosure_id}:
@@ -4466,7 +4466,7 @@ class InventoryService(
             raise StorageViewHistoryTargetNotFound(f'The saved view "{view_id}" does not exist on this system.')
         runtime_slot = next((slot for slot in runtime_view.slots if slot.slot_index == slot_index), None)
         if not runtime_slot:
-            raise StorageViewHistoryTargetNotFound(f"Storage view slot {slot_index} is not present in {runtime_view.label}.")
+            raise StorageViewHistoryTargetNotFound(f"This bay is not part of {runtime_view.label}.")
         if runtime_slot.held_for_missing_drive:
             raise StorageViewHistoryTargetNotFound(runtime_slot.description)
 

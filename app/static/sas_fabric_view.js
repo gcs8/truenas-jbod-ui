@@ -405,7 +405,7 @@
 
   // A bay prints the number the server labelled it with, so a profile whose
   // chassis counts from 1 (slot_number_base, the UniFi NVRs in #1068) reads
-  // the same on every tab. A bay missing from the snapshot uses that base.
+  // the same on every tab. A bay without a row counts like the others, as in app.js.
   function formatSlotLabel(slotNumber) {
     const number = Number(slotNumber);
     if (!Number.isInteger(number)) {
@@ -415,7 +415,8 @@
     if (/^\d+$/.test(label)) {
       return label;
     }
-    const base = Number(state.snapshot?.selected_profile?.slot_number_base);
+    const numbered = (state.snapshot?.slots || []).find((slot) => /^\d+$/.test(String(slot.slot_label ?? "")));
+    const base = numbered ? Number(numbered.slot_label) - numbered.slot : Number(state.snapshot?.selected_profile?.slot_number_base);
     return String(number + (Number.isInteger(base) ? base : 0)).padStart(2, "0");
   }
 
@@ -3291,7 +3292,7 @@
           [linuxSes ? "HCTL" : "Remote", linuxSes ? seed.pathState?.scsi_hctl : storageFabric ? null : expanderPhy?.remote_phy],
           [linuxSes ? "Transport" : "Handle", linuxSes ? [seed.pathState?.transport_protocol, seed.pathState?.target_port_protocol].filter(Boolean).join(" / ") : storageFabric ? null : mprDevice?.handle],
           ["Parent", linuxSes || storageFabric ? null : mprDevice?.parent],
-          ["Disk slot", linuxSes || storageFabric ? null : mprDevice?.mpr_slot],
+          ["HBA's disk slot", linuxSes || storageFabric ? null : mprDevice?.mpr_slot],
           ["Events", linuxSes || storageFabric ? null : diagnosticSummary(linkDiagnostics)],
         ],
         hoverFacts: [
