@@ -664,10 +664,10 @@
         "sha256:43428151b4155ec6f6079a469dbd49c9639edd5857e6d2bf6f0f92d96493e760": 9
       },
       "sas_wwn_identifier": {
-        "sha256:0268acd59f7e425424cab814a803e57683f6e3d7a14c31c2de11431171914705": 62
+        "sha256:058dbf10bed139fd15b0030120762df2c302d7329ff7186a30b08ca5565eba0a": 65
       }
     },
-    "reason": "Synthetic or adversarial test literals; exact values and counts are pinned."
+    "reason": "Synthetic or adversarial test literals; exact values and counts are pinned. Issue 1957 adds three invented LUN IDs (repeated a or b digits) for old LUN assignments; no captured device identity is added."
   },
   "tests/test_parsers.py": {
     "findings": {

@@ -2729,7 +2729,7 @@ class SavedMappingDisputeTests(unittest.TestCase):
                                                          for n, name in enumerate(devices)})
                 return service._correlate(raw, ssh, [], "enc")[0]
 
-        lun_a, lun_b = "5000c50000000040", "5000c50000000041"  # Neighbours share shifted lookup keys.
+        lun_a, lun_b = "aaaaaaaaaaaaaa40", "aaaaaaaaaaaaaa41"  # Neighbours share shifted lookup keys.
         for disks, devices, saved, expected, disputed in [
             # An older release saved the LUN ID; the disk now reports its serial.
             ([("da0", "SER-A", lun_a), ("da1", "SER-B", lun_b)], ["da0", "da1"], {0: lun_a, 1: lun_b}, ["SER-A", "SER-B"], False),
@@ -2739,7 +2739,7 @@ class SavedMappingDisputeTests(unittest.TestCase):
             # Two bays cannot both borrow the same saved serial.
             ([("da0", "", None), ("da1", "", None)], ["da0", "da1"], {0: "SER-A", 1: "SER-A"}, [None, None], False),
             # The saved disk is live on another device than the one in this bay.
-            ([("da0", "", lun_a), ("da1", "SER-B", "5000c500000000f0")], ["da0"], {0: "SER-B"}, [None], True),
+            ([("da0", "", lun_a), ("da1", "SER-B", "bbbbbbbbbbbbbbf0")], ["da0"], {0: "SER-B"}, [None], True),
         ]:
             with self.subTest(saved=saved, disks=disks):
                 slots = bays(disks, devices, saved)[:len(devices)]
