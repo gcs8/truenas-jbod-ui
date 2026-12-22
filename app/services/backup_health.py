@@ -10,6 +10,7 @@ A missing status file means backups are not in use and is not a problem.
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 DEFAULT_STATUS_FILE = "/app/backup-status/backup-archive.json"
@@ -22,7 +23,10 @@ def _status_path() -> Path:
 
 def _short(text: object) -> str:
     value = " ".join(str(text or "no details recorded").split())
-    return value if len(value) <= _MAX_DETAIL else value[: _MAX_DETAIL - 1] + "…"
+    if len(value) > _MAX_DETAIL:
+        value = value[: _MAX_DETAIL - 1] + "…"
+    # JSON escapes can decode to lone surrogates that /healthz cannot encode.
+    return re.sub(r"[\ud800-\udfff]", "\ufffd", value)
 
 
 def backup_archive_problems(path: str | Path | None = None) -> list[str]:

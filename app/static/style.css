@@ -6250,12 +6250,51 @@ button.fabric-trace-crumb:hover {
   margin-top: 1px;
 }
 
-.slot-tile:is(.heatmap-active, .heatmap-missing) .storage-view-runtime-card--nvme .storage-view-runtime-card-summary {
+.slot-tile:is(.heatmap-active, .heatmap-missing) :is(.storage-view-runtime-card--boot-media, .storage-view-runtime-card--satadom) {
+  z-index: auto;
+}
+
+.chassis-shell[data-face-style="nvme-carrier"] .slot-tile.storage-view-slot-nvme-absolute:is(.heatmap-active, .heatmap-missing):hover .storage-view-runtime-card--nvme,
+.nvme-carrier-canvas .slot-tile.storage-view-slot-nvme-absolute:is(.heatmap-active, .heatmap-missing):hover .storage-view-runtime-card--nvme,
+.chassis-shell[data-face-style="boot-devices"] .slot-tile.storage-view-slot-boot:is(.heatmap-active, .heatmap-missing):hover :is(.storage-view-runtime-card--satadom, .storage-view-runtime-card--boot-media) {
+  transform: none;
+}
+
+.slot-tile:is(.heatmap-active, .heatmap-missing) .storage-view-runtime-card-overlay {
+  z-index: 5;
+}
+
+.slot-tile:is(.heatmap-active, .heatmap-missing) .storage-view-runtime-card :is(
+  .storage-view-runtime-card-slot,
+  .storage-view-runtime-card-size-chip,
+  .storage-view-runtime-card-device,
+  .storage-view-runtime-card-summary,
+  .storage-view-runtime-card-tertiary
+) {
+  position: relative;
   z-index: 6;
   width: fit-content;
+  max-width: 100%;
+  padding: 0 3px;
   border-radius: 3px;
   background: rgb(var(--heatmap-surface-rgb));
   color: rgb(var(--heatmap-text-rgb));
+}
+
+.slot-tile:is(.heatmap-active, .heatmap-missing) .storage-view-runtime-card :is(
+  .storage-view-runtime-card-size-chip,
+  .storage-view-runtime-card-tertiary
+) {
+  border-radius: 999px;
+  border-color: rgba(var(--heatmap-text-rgb), 0.32);
+}
+
+.slot-tile:is(.heatmap-active, .heatmap-missing) .storage-view-runtime-card .storage-view-runtime-card-size-chip {
+  padding: 0 7px;
+}
+
+.slot-tile:is(.heatmap-active, .heatmap-missing) .storage-view-runtime-card .storage-view-runtime-card-tertiary {
+  padding: 4px 8px;
 }
 
 .storage-view-runtime-card-summary {
@@ -7089,6 +7128,33 @@ button.fabric-trace-crumb:hover {
     justify-content: flex-start;
   }
 
+}
+
+@media (max-width: 640px) {
+  /* Wrapped labels can outgrow the fixed spacing between board connectors.
+     Stack the cards in slot order instead of drawing them over the photo. */
+  .chassis-shell .nvme-carrier-canvas {
+    display: grid;
+    gap: 12px;
+    padding: 6px;
+    min-width: 0;
+    width: 100%;
+    aspect-ratio: auto;
+    background: none;
+  }
+
+  .nvme-carrier-board-image,
+  .nvme-carrier-edge-note {
+    display: none;
+  }
+
+  .chassis-shell .nvme-carrier-canvas .slot-tile.storage-view-slot-nvme-absolute {
+    position: relative;
+    /* Override the inline board coordinates from nvmeCarrierSlotMetrics. */
+    inset: auto !important;
+    width: 100% !important;
+    min-height: 0 !important;
+  }
 }
 
 /* Printing: browsers drop page backgrounds, so switch the dark theme to black
