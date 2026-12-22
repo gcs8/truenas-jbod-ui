@@ -39,16 +39,20 @@ from app.services.inventory_registry import SystemNotConfiguredError
 # registered routes, including dynamic IDs, before consuming any upload or body.
 MANAGED_ACTIONS = {
     "create_system", "delete_system", "create_demo_system", "save_profile", "delete_profile",
-    "update_runtime_behavior", "save_backup_policy", "generate_ssh_key", "trust_ssh_host_key",
+    "update_runtime_behavior", "save_backup_policy", "generate_ssh_key",
     "import_tls_bundle", "trust_remote_tls_certificate", "bootstrap_service_account",
-    "import_backup", "import_catalog_backup", "start_container", "stop_container", "restart_container",
+    "import_backup", "import_catalog_backup",
 }
+CONTAINER_ACTIONS = {"start_container", "stop_container", "restart_container"}
+EXPORT_ACTIONS = {"export_backup", "export_debug_bundle"}
 
 
-def requires_local_control(request: Request) -> bool:
+def requires_local_control(request: Request, settings: AdminSettings) -> bool:
     for route in request.app.routes:
         if route.matches(request.scope)[0] == Match.FULL:
-            if route.name in {"export_backup", "export_debug_bundle"}:
+            if route.name in CONTAINER_ACTIONS:
+                return settings.config_management_declared
+            if route.name in EXPORT_ACTIONS:
                 return request.query_params.get("stop_services", "false").lower() not in {"false", "0", "no", "off", "n", "f"}
             return route.name in MANAGED_ACTIONS
     return False
@@ -57,8 +61,13 @@ def requires_local_control(request: Request) -> bool:
 def managed_config_refusal(request: Request, settings: AdminSettings) -> JSONResponse | None:
     if request.method not in {"POST", "PUT", "PATCH", "DELETE"}:
         return None
-    if not requires_local_control(request) or not config_managed(settings):
+    if not requires_local_control(request, settings) or not config_managed(settings):
         return None
+    if not settings.config_management_declared:
+        return admin_error_response(
+            "The settings folder is not writable.", 409, code="config_managed",
+            how_to_apply="Check the config mount, ownership and permissions, then reload Admin.",
+        )
     return admin_error_response(
         "Configuration is managed outside Admin.", 409, code="config_managed",
         how_to_apply="Ask the deployment operator to apply the change at the configuration source.",

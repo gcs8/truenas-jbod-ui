@@ -95,7 +95,6 @@ from app.route_support import (
     refresh_storage_problems,
     require_read_ui_basic_credentials,
     require_read_ui_mutation_authorization,
-    require_writable_ui,
     resolve_admin_launch_url,
     resolve_layout_slots,
     resolve_read_layout_slots,
@@ -936,8 +935,6 @@ def build_router() -> APIRouter:
         enclosure_id: str | None = None,
         retention_scope: Literal["enclosure", "system"] = "enclosure",
     ) -> Response:
-        if force:
-            require_writable_ui(request)
         service = route_service(
             system_id,
             enclosure_id=enclosure_id,
@@ -998,8 +995,6 @@ def build_router() -> APIRouter:
         system_id: str | None = None,
         enclosure_id: str | None = None,
     ) -> Response:
-        if force:
-            require_writable_ui(request)
         service = route_service(
             system_id,
             enclosure_id=enclosure_id,
@@ -1049,8 +1044,6 @@ def build_router() -> APIRouter:
         system_id: str | None = None,
         enclosure_id: str | None = None,
     ) -> Response:
-        if force:
-            require_writable_ui(request)
         service = route_service(
             system_id,
             enclosure_id=enclosure_id,

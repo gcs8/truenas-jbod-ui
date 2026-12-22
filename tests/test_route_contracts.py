@@ -1663,6 +1663,18 @@ class RouteContractTests(unittest.TestCase):
 
     def test_admin_route_matrix_is_frozen(self) -> None:
         self.assertEqual(_route_matrix(admin_main.create_app()), [row[:5] for row in ADMIN_ROUTE_MATRIX])
+        # Account for each non-read method exactly once, including the exceptions.
+        independent = {
+            "inspect_backup", "upload_esxi_host_prep_package", "install_esxi_host_prep_package",
+            "trust_ssh_host_key", "inspect_tls_certificate", "discover_quantastor_nodes",
+            "purge_orphaned_history", "adopt_removed_system_history", "preflight_service_account",
+            "preview_sudoers_file", "run_backup", "apply_backup_grooming", "test_backup_target",
+            "verify_backup", "preserve_backup", "unpreserve_backup", "inspect_catalog_backup",
+        }
+        self.assertCountEqual(
+            [name for _, methods, name, *_ in ADMIN_ROUTE_MATRIX for method in methods if method not in {"GET", "HEAD"}],
+            [*admin_main.MANAGED_ACTIONS, *admin_main.CONTAINER_ACTIONS, *admin_main.EXPORT_ACTIONS, *independent],
+        )
 
     def test_critical_openapi_request_and_response_contracts_are_frozen(self) -> None:
         app_schema = app_main.create_app().openapi()

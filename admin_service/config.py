@@ -42,6 +42,10 @@ class AdminSettings(ReadUiAuthSettings):
     host_prep_max_packages: StrictInt = Field(default=8, ge=1, le=1000)
     host_prep_max_bytes: StrictInt = Field(default=2 * 1024 * 1024 * 1024, ge=1)
 
+    @property
+    def config_management_declared(self) -> bool:
+        return self.ui_read_only or self.config_source == "managed"
+
 
 ENV_OVERRIDES: dict[str, str] = {
     "ADMIN_CONFIG_SOURCE": "config_source",

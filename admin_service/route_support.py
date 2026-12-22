@@ -143,9 +143,15 @@ def admin_request_id() -> str:
 
 def config_managed(settings: AdminSettings) -> bool:
     # Match the config loader's path without parsing credentials or probing with a write.
-    if settings.ui_read_only or settings.config_source == "managed":
+    if settings.config_management_declared:
         return True
     directory = Path(os.getenv("APP_CONFIG_PATH", _default_config_file())).parent
+    try:
+        directory.stat()
+    except FileNotFoundError:
+        return False  # First setup can create the folder.
+    except OSError:
+        return True
     return not os.access(directory, os.W_OK | os.X_OK)
 
 
@@ -686,6 +692,7 @@ async def build_admin_state_payload(request: Request) -> dict[str, Any]:
         "admin": {
             "title": admin_settings.app_name,
             "config_managed": config_managed(admin_settings),
+            "config_management_declared": admin_settings.config_management_declared,
             "started_at": SERVICE_STARTED_AT.isoformat(),
             "expires_at": expires_at.isoformat() if expires_at else None,
             "auto_stop_seconds": admin_settings.auto_stop_seconds,

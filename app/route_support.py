@@ -756,13 +756,9 @@ def require_read_ui_basic_credentials(request: Request) -> None:
         )
 
 
-def require_writable_ui(request: Request) -> None:
+def require_read_ui_mutation_authorization(request: Request) -> None:
     if resolve_read_ui_write_policy(request)["mode"] == "read_only":
         raise HTTPException(status_code=403, detail=READ_ONLY_REASON)
-
-
-def require_read_ui_mutation_authorization(request: Request) -> None:
-    require_writable_ui(request)
     auth_settings = request.app.state.operator_auth_settings
     if auth_settings.auth_mode == "network":
         # #779, #737: the Host-derived origin is only trusted for IPs, localhost and listed names.

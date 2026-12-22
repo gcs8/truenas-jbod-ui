@@ -3345,7 +3345,8 @@
       nextPolicy.publicOrigin = retainedOrigin;
     }
     if (nextPolicy.mode === "read_only" && state.writePolicy?.mode !== "read_only") {
-      for (const id of ["mapping-panel", "sas-fabric-refresh-button", "upgrade-notice"]) {
+      if (upgradeNoticeText) upgradeNoticeText.textContent = `Running v${upgradeNoticeVersion()}.`;
+      for (const id of ["mapping-panel", "sas-fabric-refresh-button", "upgrade-notice-dismiss"]) {
         document.getElementById(id)?.classList.add("hidden");
       }
     }

@@ -614,7 +614,7 @@
   </section>
 
   <section id="detail-secondary" class="detail-secondary">
-    <div class="detail-secondary-grid{% if snapshot_mode %} detail-secondary-grid-snapshot{% endif %}">
+    <div class="detail-secondary-grid{% if snapshot_mode or read_only %} detail-secondary-grid-snapshot{% endif %}">
       <section class="panel detail-secondary-card">
         <div class="panel-header compact">
           <h2>Topology Context</h2>

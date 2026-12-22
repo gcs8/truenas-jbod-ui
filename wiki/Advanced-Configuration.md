@@ -3,6 +3,32 @@
 This page adds optional security, enrichment, and tuning after the default
 API-only startup works.
 
+## Read-only displays and managed settings
+
+Set `UI_READ_ONLY=true` on the main UI to hide **Refresh Now** and write
+controls and to refuse writes even after sign-in. Automatic polling and
+History collection continue. API reads with `force=true` or `fresh=true`
+can still poll the appliance. Keep any proxy rules that limit those reads.
+
+Admin checks the settings folder by default (`ADMIN_CONFIG_SOURCE=auto`).
+If the folder exists but Admin cannot write to it, Admin disables saves,
+restores, bootstrap and exports that pause services. It returns HTTP 409
+with `code: config_managed` and instructions. If this was unintentional,
+check the config mount, ownership and permissions, then reload Admin.
+Container start, stop and restart still work where Docker control is available.
+
+Set `ADMIN_CONFIG_SOURCE=managed` on Admin if another system supplies the
+configuration, even if the local copy is writable. Apply changes at that
+source. This setting also disables container start, stop and restart.
+`UI_READ_ONLY=true` on Admin has the same effect. Neither setting makes
+Admin a read-only service. **Trust this host key** still uses its own store
+when writable. Checks, online exports, backup jobs and history maintenance
+remain available. Keep the Admin port private.
+
+In Compose, the services share the environment file, so `UI_READ_ONLY=true`
+applies to both. Recreate affected containers after changing the settings
+and reload open pages.
+
 ## Optional authentication
 
 The default setup has no login. Anyone who can reach the published main or

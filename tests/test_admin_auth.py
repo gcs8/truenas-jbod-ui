@@ -123,11 +123,10 @@ class AdminAuthenticationTests(unittest.TestCase):
         writers = (
             "POST system-setup", "DELETE system-setup/example", "POST system-setup/demo",
             "POST profiles", "DELETE profiles/example", "POST runtime-behavior", "PUT backups/policy",
-            "POST ssh-keys/generate", "POST tls/import", "POST tls/trust-remote", "POST ssh-keys/trust-host",
+            "POST ssh-keys/generate", "POST tls/import", "POST tls/trust-remote",
             "POST system-setup/bootstrap", "POST backup/import", "POST backups/example/restore/import",
-            "POST runtime/containers/ui/restart",
         )
-        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"APP_CONFIG_PATH": str(Path(root) / "config.yaml")}):
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"APP_CONFIG_PATH": str(Path(root) / "settings" / "config.yaml")}):
             with patch("admin_service.main.get_admin_settings", return_value=settings):
                 app = create_app()
             # No actual handler may run, even on a regression (restore, SSH, service control).
@@ -138,6 +137,8 @@ class AdminAuthenticationTests(unittest.TestCase):
                 return asyncio.run(invoke_asgi(app, f"/api/admin/{path}", method=method, origin=ADMIN_TEST_PUBLIC_ORIGIN))
 
             self.assertEqual(send("POST system-setup")[0], 204)
+            (Path(root) / "settings").mkdir()
+            self.assertEqual(send("POST system-setup")[0], 204)
             with patch("os.access", return_value=False):
                 for action in writers:
                     with self.subTest(action=action):
@@ -145,10 +146,21 @@ class AdminAuthenticationTests(unittest.TestCase):
                         self.assertEqual(status, 409)
                         payload = json.loads(body)
                         self.assertEqual(payload["code"], "config_managed")
-                        self.assertTrue(payload["how_to_apply"])
+                        self.assertIn("not writable", payload["detail"])
+                        self.assertIn("permissions", payload["how_to_apply"])
                         self.assertEqual(payload["request_id"], headers["x-request-id"])
-                for action in ("POST tls/inspect", "POST system-setup/preflight", "POST backups/run", "GET profiles"):
+                for action in ("POST tls/inspect", "POST system-setup/preflight", "POST backups/run", "GET profiles",
+                               "POST ssh-keys/trust-host", "POST runtime/containers/ui/restart"):
                     self.assertEqual(send(action)[0], 204)
+
+            settings.config_source = "managed"
+            for action in ("start", "stop", "restart"):
+                self.assertEqual(send(f"POST runtime/containers/ui/{action}")[0], 409)
+            self.assertEqual(send("POST system-setup")[0], 409)
+            self.assertEqual(send("POST ssh-keys/trust-host")[0], 204)
+            settings.config_source = "auto"
+            settings.ui_read_only = True
+            self.assertEqual(send("POST runtime/containers/ui/restart")[0], 409)
 
     def test_validation_errors_keep_guidance_without_credentials(self) -> None:
         settings = AdminSettings(public_origin=ADMIN_TEST_PUBLIC_ORIGIN)

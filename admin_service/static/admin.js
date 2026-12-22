@@ -723,14 +723,21 @@
     if (!state.admin.config_managed || state.managedConfigLocked) return;
     state.managedConfigLocked = true;
     document.querySelectorAll("[data-local-config-help]").forEach((node) => node.classList.add("hidden"));
-    document.getElementById("managed-config-notice").classList.remove("hidden");
+    const notice = document.getElementById("managed-config-notice");
+    if (!state.admin.config_management_declared) {
+      notice.textContent = "The settings folder is not writable. Check the config mount, ownership and permissions, then reload Admin.";
+    }
+    notice.classList.remove("hidden");
     for (const toggle of [elements.backupExportStopToggle, elements.debugExportStopToggle]) {
       toggle.checked = false;
       toggle.disabled = true;
     }
+    elements.backupExportRestartToggle.disabled = true;
+    elements.debugExportRestartToggle.disabled = true;
     const lockWriters = () => {
       document.querySelectorAll(
-        "[data-config-write], [data-runtime-action], [data-backup-action='restore'], " +
+        (state.admin.config_management_declared ? "[data-runtime-action], " : "") +
+        "[data-config-write], [data-backup-action='restore'], " +
         "[data-backup-action='restore-import'], [data-backup-action='policy-save']"
       ).forEach((control) => {
         if (!control.disabled) control.disabled = true;
@@ -1087,6 +1094,8 @@
       ].filter(Boolean).join(" · ");
       detail = "Managed by Kubernetes. Restart or update services through your deployment.";
       if (identity) detail += ` ${identity}`;
+    } else if (state.admin?.config_management_declared && runtime.available) {
+      detail = "Container controls are disabled by the deployment operator.";
     } else if (runtime.available) {
       detail = `Container controls are available.${runtime.version_detail ? ` ${runtime.version_detail}` : ""}`;
     } else {
@@ -6136,11 +6145,11 @@
     button.className = "button secondary small";
     button.type = "button";
     button.textContent = label;
-    button.disabled = Boolean(state.sessionStopped || state.managedConfigLocked);
+    button.disabled = Boolean(state.sessionStopped || state.admin?.config_management_declared);
     button.addEventListener("click", () => {
       button.disabled = true;
       void runRuntimeAction(containerKey, action).finally(() => {
-        button.disabled = Boolean(state.sessionStopped || state.managedConfigLocked);
+        button.disabled = Boolean(state.sessionStopped || state.admin?.config_management_declared);
       });
     });
     return button;
