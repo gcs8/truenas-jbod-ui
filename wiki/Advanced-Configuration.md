@@ -206,6 +206,10 @@ for the mount settings. `key_id` wins over `key_path`, including `SSH_KEY_PATH`.
 If the named key is missing, correct that system's name or mount. There is no
 fallback to another key.
 
+Mount each platform key volume only once in Admin. A second mount can expose
+those files outside the directories Admin checks for manual key paths.
+Manual SSH key files must be regular files no larger than 64 KiB.
+
 Use regular files for platform keys. The UI rejects symlinks in the key
 path, including the mount directory. Copy projected secrets to a private
 directory before starting the UI if the secret store uses symlinks.
@@ -215,6 +219,8 @@ memory. A legacy `/run/ssh/NAME` maps only when the platform supplies that
 name and no managed key has it. Loading does not rewrite the file. Choosing
 a platform key and saving a new binding stores `key_id`. For an advanced
 path override outside those directories, omit `key_id` and use `key_path`.
+
+Selecting the managed key at the inherited default path leaves that system on the default without writing an override.
 
 ## Moving a single system into systems
 
