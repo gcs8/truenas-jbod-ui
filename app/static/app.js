@@ -10200,7 +10200,7 @@
 
   // The API chip never says OK for an API the platform does not use; a
   // BMC-only system shows its BMC there instead (#1066).
-  function apiStatusChipState(sources, platform, snapshotMode) {
+  function apiStatusChipState(sources, platform, snapshotMode, stale = false) {
     const key = String(platform || "core").toLowerCase();
     let label = platformApiName(key);
     let source = sources?.api || { ok: false, message: "Unavailable" };
@@ -10214,8 +10214,9 @@
     let className = "status-chip";
     let stateText = "not used";
     if (used) {
-      stateText = source.ok ? "OK" : "error";
-      className = snapshotMode ? "status-chip snapshot" : `status-chip ${source.ok ? "ok" : "error"}`;
+      const isStale = !snapshotMode && stale && source.ok;
+      stateText = isStale ? "stale" : source.ok ? "OK" : "error";
+      className = snapshotMode ? "status-chip snapshot" : `status-chip ${isStale ? "partial" : source.ok ? "ok" : "error"}`;
     } else if (snapshotMode) {
       className = "status-chip snapshot";
     }
@@ -10228,13 +10229,13 @@
 
   // OK, partial when only optional reads failed (`required_ok`), or error
   // when a command the bay map needs failed (#927, #1066).
-  function sshStatusChipState(ssh) {
+  function sshStatusChipState(ssh, stale = false) {
     if (!ssh.enabled) {
       // SSH that was never turned on is a normal setup, so it keeps the neutral chip style.
       return { className: "status-chip", textContent: "SSH: off" };
     }
     if (ssh.ok) {
-      return { className: "status-chip ok", textContent: "SSH: OK" };
+      return stale ? { className: "status-chip partial", textContent: "SSH: stale" } : { className: "status-chip ok", textContent: "SSH: OK" };
     }
     return ssh.required_ok === true
       ? { className: "status-chip partial", textContent: "SSH: partial" }
@@ -10242,8 +10243,9 @@
   }
 
   function renderStatus() {
+    const staleNotice = !state.snapshotMode && state.snapshot?.stale_notice ? String(state.snapshot.stale_notice) : "";
     const ssh = state.snapshot.sources?.ssh || { enabled: false, ok: true, message: "Disabled" };
-    const apiChip = apiStatusChipState(state.snapshot.sources, currentPlatform(), state.snapshotMode);
+    const apiChip = apiStatusChipState(state.snapshot.sources, currentPlatform(), state.snapshotMode, Boolean(staleNotice));
     apiStatusChip.className = apiChip.className;
     apiStatusChip.textContent = apiChip.textContent;
     apiStatusChip.title = apiChip.title;
@@ -10274,7 +10276,7 @@
         ssh.enabled && !ssh.ok && ssh.required_ok === true ? sshMessage : "",
       ].filter(Boolean).join(" ");
     } else {
-      const sshChip = sshStatusChipState(ssh);
+      const sshChip = sshStatusChipState(ssh, Boolean(staleNotice));
       sshStatusChip.className = sshChip.className;
       sshStatusChip.textContent = sshChip.textContent;
       sshStatusChip.title = sshMessage;
@@ -10326,6 +10328,10 @@
 
     lastUpdated.textContent = formatTimestamp(state.snapshot.last_updated);
     lastUpdated.title = "Shown in your local time zone.";
+    if (!state.snapshotMode && typeof setStatus === "function") {
+      if (staleNotice) { setStatus(staleNotice, "error"); state.showingStaleNotice = true; }
+      else if (state.showingStaleNotice) { setStatus("Up to date."); state.showingStaleNotice = false; }
+    }
     renderTimezoneLabel();
     renderSnapshotBanner();
     syncLocation();
@@ -11575,7 +11581,7 @@
       scheduleSmartPrefetch();
       ensureHeatmapData();
       maybeFinalizeUiPerfRun(perfRun);
-      if (!background) {
+      if (!background && !state.snapshot?.stale_notice) {
         setStatus("Up to date.");
       }
     } catch (error) {
@@ -12617,7 +12623,13 @@
       renderTimingSurfaces();
       return;
     }
-    scheduleAutoRefresh();
+    if (state.snapshotMode || !state.autoRefresh || autoRefreshPauseReason()
+      || state.refreshesInFlight > 0
+      || Object.values(state.mutationsInFlight || {}).some(mutationContextIsCurrent)) {
+      scheduleAutoRefresh();
+      return;
+    }
+    void refreshSnapshot(false, "auto-refresh");
   }
 
   async function requestManualRefresh() {

@@ -259,7 +259,7 @@ from app.services.inventory_refresh_waits import (
     _BackgroundRefreshTicket, _SnapshotWaitBudget, await_background_refresh, bounded_refresh_deadline,
 )
 from app.services.inventory_snapshot_reads import (
-    FailedDiscovery, InventoryDiscoveryUnavailable, InventorySnapshotReadMixin, discovery_failure_reason, ssh_disk_list_read,
+    FailedDiscovery, InventoryDiscoveryUnavailable, InventorySnapshotReadMixin, discovery_failure_reason, ssh_disk_list_read, stale_snapshot_age_warning,
 )
 from app.services.slot_detail_store import SlotDetailCacheEntry, SlotDetailStore
 from app.services.smart_read_failure import SmartFailureReason, SmartSshFailure, smart_failure_reason
@@ -1898,7 +1898,7 @@ class InventoryService(
         self.profile_registry = profile_registry
         self.slot_detail_store = slot_detail_store
         self._cache: dict[str, InventorySnapshot] = {}
-        self._retained_inventory_notes: dict[str, str] = {}
+        self._retained_inventory_snapshots: dict[str, InventorySnapshot] = {}
         self._cache_until: dict[str, datetime] = {}
         # LED writes must not wait for snapshot-state admission. Keep the last
         # published, identity-checked target for each enclosure view while a
@@ -2111,8 +2111,10 @@ class InventoryService(
                 }
             )
             self._cache[cache_key] = adopted_snapshot
-            if cache_key in previous._retained_inventory_notes:
-                self._retained_inventory_notes[cache_key] = previous._retained_inventory_notes[cache_key]
+            if cache_key in previous._retained_inventory_snapshots:
+                self._retained_inventory_snapshots[cache_key] = previous._retained_inventory_snapshots[cache_key].model_copy(
+                    update={"systems": systems, "refresh_interval_seconds": self.settings.app.refresh_interval_seconds}
+                )
             self._remember_led_snapshot(cache_key, adopted_snapshot)
             self._cache_until[cache_key] = min(
                 previous._cache_until.get(cache_key, datetime.min.replace(tzinfo=timezone.utc)),
@@ -2270,21 +2272,17 @@ class InventoryService(
             if cached is None:
                 raise
             self._touch_snapshot_key(cache_key)
-            add_perf_metadata(snapshot_cache="stale-hit", snapshot_cache_key=cache_key)
-            self._observe_inventory_snapshot_request("stale-hit")
-            result = CacheResult(cached, "stale-hit")
-            waited_fallback = True
+            retained = self._retained_inventory_snapshots.get(cache_key)
+            wait_state: CacheState = "trusted-fallback" if retained is not None else "stale-hit"
+            add_perf_metadata(snapshot_cache=wait_state, snapshot_cache_key=cache_key)
+            self._observe_inventory_snapshot_request(wait_state)
+            result = CacheResult(retained if retained is not None else cached, wait_state)
+            waited_fallback = retained is None
         finally:
             if budget_token is not None:
                 _snapshot_wait_budget.reset(budget_token)
         if result.cache_state == "stale-hit":
-            warning = self._refresh_delay_warning(result.value, waited=waited_fallback)
-            if warning is not None:
-                stale = result.value
-                result = CacheResult(
-                    stale.model_copy(update={"warnings": [warning, *stale.warnings]}),
-                    result.cache_state,
-                )
+            result = CacheResult(self._stale_snapshot_response(result.value, waited=waited_fallback), result.cache_state)
         return result
 
     async def _join_snapshot_refresh(self, key: str) -> SnapshotRefreshOutcome | None:
@@ -2527,17 +2525,19 @@ class InventoryService(
         cached = self._cache.get(cache_key)
         cache_until = self._cache_until.get(cache_key, datetime.min.replace(tzinfo=timezone.utc))
         now = utcnow()
-        if cached and now < cache_until and (not force_refresh or can_reuse_sources(now)):
+        retained = self._retained_inventory_snapshots.get(cache_key)
+        if cached and retained is None and now < cache_until and (not force_refresh or can_reuse_sources(now)):
             self._touch_snapshot_key(cache_key)
             add_perf_metadata(snapshot_cache="hit", snapshot_cache_key=cache_key)
             self._observe_inventory_snapshot_request("hit")
             return CacheResult(cached, "hit")
         if not force_refresh and allow_stale_cache and cached:
             self._touch_snapshot_key(cache_key)
-            add_perf_metadata(snapshot_cache="stale-hit", snapshot_cache_key=cache_key)
-            self._observe_inventory_snapshot_request("stale-hit")
+            stale_state: CacheState = "trusted-fallback" if retained is not None else "stale-hit"
+            add_perf_metadata(snapshot_cache=stale_state, snapshot_cache_key=cache_key)
+            self._observe_inventory_snapshot_request(stale_state)
             self._schedule_background_snapshot_refresh(cache_key, default_selection=selected_enclosure_id is None)
-            return CacheResult(cached, "stale-hit")
+            return CacheResult(retained if retained is not None else cached, stale_state)
 
         self._begin_snapshot_activity(cache_key)
         try:
@@ -2564,7 +2564,7 @@ class InventoryService(
                     and self._snapshot_invalidated_since(cache_key, invalidation_fence)
                 ):
                     raise SnapshotStateBusyError(reason="invalidated")
-                if cached and now < cache_until and (not force_refresh or can_reuse_sources(now)):
+                if cached and cache_key not in self._retained_inventory_snapshots and now < cache_until and (not force_refresh or can_reuse_sources(now)):
                     self._touch_snapshot_key(cache_key)
                     add_perf_metadata(snapshot_cache="hit-after-wait", snapshot_cache_key=cache_key)
                     self._observe_inventory_snapshot_request("hit-after-wait")
@@ -2653,7 +2653,7 @@ class InventoryService(
                         # the last-good snapshot unchanged.
                         retained = self._retained_snapshot_response(cached, snapshot)
                         if self._cache.get(cache_key) is cached:
-                            self._retained_inventory_notes[cache_key] = retained.warnings[0]
+                            self._retained_inventory_snapshots[cache_key] = retained
                         return CacheResult(retained, "trusted-fallback")
                     self._observe_inventory_snapshot_request(refresh_trigger)
                     self._remember_led_snapshot(
@@ -2989,7 +2989,7 @@ class InventoryService(
                 return current, False
             raise SupersededSnapshotRefreshError()
         self._cache[cache_key] = snapshot
-        self._retained_inventory_notes.pop(cache_key, None)
+        self._retained_inventory_snapshots.pop(cache_key, None)
         self._cache_until[cache_key] = utcnow() + timedelta(
             seconds=max(0, int(self.settings.app.snapshot_cache_ttl_seconds))
         )
@@ -3040,6 +3040,7 @@ class InventoryService(
         # builds; the others are cleanup of a change already recorded (#1113).
         if self._snapshot_activity.get(cache_key):
             self._cache.pop(cache_key, None)
+            self._retained_inventory_snapshots.pop(cache_key, None)
             self._cache_until.pop(cache_key, None)
             self._mark_snapshot_invalidated(cache_key, fence=cancel_task)
             return False
@@ -3048,6 +3049,7 @@ class InventoryService(
             if not cancel_task:
                 return False
             self._cache.pop(cache_key, None)
+            self._retained_inventory_snapshots.pop(cache_key, None)
             self._cache_until.pop(cache_key, None)
             task.cancel()
             self._mark_snapshot_invalidated(cache_key, fence=True)
@@ -3063,7 +3065,7 @@ class InventoryService(
             task.add_done_callback(_finish_invalidation)
             return False
         self._cache.pop(cache_key, None)
-        self._retained_inventory_notes.pop(cache_key, None)
+        self._retained_inventory_snapshots.pop(cache_key, None)
         self._cache_until.pop(cache_key, None)
         self._snapshot_locks.pop(cache_key, None)
         self._snapshot_refresh_tasks.pop(cache_key, None)
@@ -5173,13 +5175,15 @@ class InventoryService(
             preferred_keys.append(selected_enclosure_id)
         else:
             preferred_keys.append(self._canonical_default_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY)
+        allow_sibling_failure = selected_enclosure_id is None and not exact
         for key in preferred_keys:
             snapshot = self._cache.get(key)
             if snapshot is not None:
-                return snapshot
+                return self._disclosed_cached_snapshot(key, snapshot, allow_sibling_failure=allow_sibling_failure)
         if exact or not self._cache:
             return None
-        return max(self._cache.values(), key=lambda snapshot: snapshot.last_updated)
+        latest_key, latest = max(self._cache.items(), key=lambda item: item[1].last_updated)
+        return self._disclosed_cached_snapshot(latest_key, latest, allow_sibling_failure=allow_sibling_failure)
 
     def _schedule_missing_export_inventory(self, enclosure_id: str | None, *, view_inputs: bool = False) -> None:
         key = enclosure_id or self._canonical_default_enclosure_id or SNAPSHOT_NO_ENCLOSURE_KEY
@@ -5205,9 +5209,9 @@ class InventoryService(
         # Download can render this exact layout with its persisted mappings even
         # when discovery failed. Using it for a preview does not publish topology.
         until = self._cache_until.get(key)
-        note = self._retained_inventory_notes.get(key)
+        note = self._retained_inventory_note(key)
         if not note and until is not None and utcnow() >= until:
-            note = self._refresh_delay_warning(snapshot)
+            note = self._refresh_delay_warning(snapshot) or stale_snapshot_age_warning(snapshot)
         return snapshot, note
 
     async def cached_export_inventory(self, enclosure_id: str | None, *, view_inputs: bool = False) -> ExportInventory:
@@ -5662,7 +5666,11 @@ class InventoryService(
                 force_source_refresh=False,
                 minimum_source_publication=minimum_source_publication,
             )
-            self._observe_background_snapshot_refresh("completed", str(getattr(result, "cache_state", "unknown")))
+            cache_state = str(getattr(result, "cache_state", "unknown"))
+            if cache_state == "trusted-fallback":
+                self._observe_background_snapshot_refresh("failed", cache_state)
+                return SnapshotRefreshOutcome.FAILED
+            self._observe_background_snapshot_refresh("completed", cache_state)
             return SnapshotRefreshOutcome.COMPLETED
         except SupersededSnapshotRefreshError as exc:
             # Another enclosure published newer topology first, possibly while

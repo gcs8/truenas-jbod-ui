@@ -5,11 +5,66 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
-from app.models.domain import InventorySnapshot
+from app.models.domain import InventorySnapshot, utcnow
 from app.services.parsers import ParsedSSHData, canonicalize_ssh_command
 
 if TYPE_CHECKING:
     from app.services.inventory_sources import InventorySourceBundle
+
+STALE_WINDOW_MIN_SECONDS = 300
+STALE_WINDOW_MAX_SECONDS = 900
+STALE_WINDOW_INTERVALS = 3
+STALE_CLOCK_SKEW_SECONDS = 120
+
+
+def refreshing_window_seconds(refresh_interval_seconds: int | float | None) -> int:
+    """Same stale-while-revalidate window as Storage Fabric (#1158, #1958)."""
+    try:
+        interval = float(refresh_interval_seconds) if refresh_interval_seconds is not None else 0.0
+    except (TypeError, ValueError):
+        interval = 0.0
+    scaled = int(interval * STALE_WINDOW_INTERVALS) if interval > 0 else 0
+    return min(STALE_WINDOW_MAX_SECONDS, max(STALE_WINDOW_MIN_SECONDS, scaled))
+
+
+def snapshot_age_seconds(last_updated: datetime | None, *, now: datetime | None = None) -> float | None:
+    """Evidence age in seconds, or None when missing or future-skewed beyond tolerance."""
+    if last_updated is None:
+        return None
+    current = now or utcnow()
+    read_at = last_updated if last_updated.tzinfo is not None else last_updated.replace(tzinfo=timezone.utc)
+    age = (current - read_at).total_seconds()
+    if age < -STALE_CLOCK_SKEW_SECONDS:
+        return None
+    return max(0.0, age)
+
+
+def format_snapshot_age(age_seconds: float) -> str:
+    if age_seconds < 60:
+        return "less than a minute ago"
+    if age_seconds < 3600:
+        return f"{int(age_seconds // 60)} min ago"
+    if age_seconds < 86400:
+        return f"{int(age_seconds // 3600)} h ago"
+    return f"{int(age_seconds // 86400)} d ago"
+
+
+def stale_snapshot_age_warning(snapshot: InventorySnapshot, *, now: datetime | None = None) -> str | None:
+    """Return a staleness warning when a stale-hit snapshot exceeds the Storage Fabric window."""
+    age_seconds = snapshot_age_seconds(snapshot.last_updated, now=now)
+    window_seconds = refreshing_window_seconds(snapshot.refresh_interval_seconds)
+    if age_seconds is not None and age_seconds <= window_seconds:
+        return None
+    if age_seconds is None:
+        return "Showing cached inventory of unknown age; refreshing in the background."
+    read_at = snapshot.last_updated
+    if read_at.tzinfo is None:
+        read_at = read_at.replace(tzinfo=timezone.utc)
+    read_at_text = read_at.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    return (
+        f"Showing cached inventory read {format_snapshot_age(age_seconds)} "
+        f"({read_at_text}); refreshing in the background."
+    )
 
 
 def ssh_disk_list_read(platform: str, outputs: dict[str, str], parsed: ParsedSSHData) -> bool:
@@ -89,7 +144,43 @@ class InventorySnapshotReadMixin:
             if item not in warnings:
                 warnings.append(item)
         return retained.model_copy(
-            update={"warnings": warnings, "sources": {**retained.sources, **attempt.sources}}
+            update={
+                "warnings": warnings,
+                "sources": {**retained.sources, **attempt.sources},
+                "stale_notice": warning,
+            }
+        )
+
+    def _disclosed_cached_snapshot(
+        self,
+        cache_key: str,
+        snapshot: InventorySnapshot,
+        *,
+        allow_sibling_failure: bool = False,
+    ) -> InventorySnapshot:
+        retained = self._retained_inventory_snapshots.get(cache_key)
+        if retained is not None:
+            return retained
+        if (
+            allow_sibling_failure
+            and self._retained_inventory_snapshots
+            and utcnow() >= self._cache_until.get(cache_key, datetime.min.replace(tzinfo=timezone.utc))
+        ):
+            return next(iter(self._retained_inventory_snapshots.values()))
+        return snapshot
+
+    def _retained_inventory_note(self, cache_key: str) -> str | None:
+        retained = self._retained_inventory_snapshots.get(cache_key)
+        return retained.warnings[0] if retained is not None and retained.warnings else None
+
+    def _stale_snapshot_response(self, snapshot: InventorySnapshot, *, waited: bool = False) -> InventorySnapshot:
+        warning = self._refresh_delay_warning(snapshot, waited=waited)
+        if warning is None:
+            warning = stale_snapshot_age_warning(snapshot)
+        if warning is None:
+            return snapshot
+        return snapshot.model_copy(
+            update={"warnings": [warning, *snapshot.warnings], "stale_notice": warning}
         )
 
     async def get_snapshot(

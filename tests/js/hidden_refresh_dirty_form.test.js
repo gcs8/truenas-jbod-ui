@@ -212,21 +212,50 @@ test("paused scheduling creates no timers and visible resume creates exactly one
   assert.equal(state.timerDelayMs, 15000);
 });
 
-test("visibility return restarts a full interval without an immediate refresh", () => {
+test("visibility return refreshes immediately unless paused or busy", () => {
   const events = [];
   const document = { visibilityState: "hidden" };
+  const state = { snapshotMode: false, autoRefresh: true, refreshesInFlight: 0, mutationsInFlight: {} };
+  let pauseReason = null;
   const handleAutoRefreshVisibilityChange = loadFunction("handleAutoRefreshVisibilityChange", {
     document,
+    state,
+    autoRefreshPauseReason: () => pauseReason,
+    mutationContextIsCurrent: () => false,
     cancelAutoRefreshTimer() { events.push("cancel"); },
     scheduleAutoRefresh() { events.push("schedule"); },
     renderTimingSurfaces() { events.push("render"); },
+    async refreshSnapshot(force, reason) { events.push(`refresh:${force}:${reason}`); },
   });
 
   handleAutoRefreshVisibilityChange();
   assert.deepEqual(events, ["cancel", "render"]);
   document.visibilityState = "visible";
   handleAutoRefreshVisibilityChange();
-  assert.deepEqual(events, ["cancel", "render", "schedule"]);
+  assert.deepEqual(events, ["cancel", "render", "refresh:false:auto-refresh"]);
+
+  events.length = 0;
+  pauseReason = "mapping";
+  handleAutoRefreshVisibilityChange();
+  assert.deepEqual(events, ["schedule"]);
+
+  events.length = 0;
+  pauseReason = null;
+  state.refreshesInFlight = 1;
+  handleAutoRefreshVisibilityChange();
+  assert.deepEqual(events, ["schedule"]);
+
+  events.length = 0;
+  state.refreshesInFlight = 0;
+  state.autoRefresh = false;
+  handleAutoRefreshVisibilityChange();
+  assert.deepEqual(events, ["schedule"]);
+
+  events.length = 0;
+  state.autoRefresh = true;
+  state.snapshotMode = true;
+  handleAutoRefreshVisibilityChange();
+  assert.deepEqual(events, ["schedule"]);
 });
 
 test("dirty mapping manual refresh requires confirmation and cancel performs no request", async () => {
