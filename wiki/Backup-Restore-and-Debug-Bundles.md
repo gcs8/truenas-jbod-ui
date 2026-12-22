@@ -493,10 +493,13 @@ that each hold half of the old one do not replace it.
   place, and at least Config, plus History for a FULL. Backups from before this
   rule count for Config, and for History if their details say so. Their
   optional files are not counted.
-- **When the newest FULL in a place lacks something an older one there has,**
-  Admin and `/healthz` name the place and what is missing. The older copies stay
-  until newer ones hold it again. If you removed a file on purpose, the note
-  stays until the last copy that has it is gone.
+- **When older copies stay because of what they contain,** the Backups page says
+  so. If the newest backup in a place lacks something an older one there has, it
+  names the place and what is missing. It also says how many older copies stay
+  because newer ones are not known to contain everything in them. This is a
+  notice, not a problem: `/healthz` does not change. If you removed a file on
+  purpose, you can ignore it. The older copies and the notice stay until newer
+  backups contain that file again.
 
 Some copies are never deleted:
 
@@ -561,14 +564,17 @@ read again, up to three per location in each run, starting with the ones not
 tried for longest. If it matches, it counts as verified again. If it is damaged
 it is deleted, and if it is missing its entry is removed, but only when a newer
 copy that contains everything in it matches in the same run. Otherwise it stays
-and the result names it.
+and the result names it, unless the newer copies there lack something it had:
+then it only counts in the notice above. A settings backup does not download a
+FULL again for this. It repeats a failure that is already known, and the next
+FULL backup or clean-up from Admin reads the copy again.
 
 Local copies are hashed in place. A remote copy is downloaded, up to its
 recorded size, and the remote folder is never listed. Besides the retries above,
 one run reads at most three copies per class and location. Nothing is remembered
 between runs, so every run with something to delete can download a large FULL
-again. The result names the location and one of these reasons when a check did not finish, and
-the copies that depend on it stay:
+again. The result names the location and one of these reasons when a check did
+not finish, and the copies that depend on it stay:
 
 - `keeper-unreadable`, `keeper-unverifiable`, `keeper-readback-failed` or
   `keeper-check-failed`: a copy could not be read;

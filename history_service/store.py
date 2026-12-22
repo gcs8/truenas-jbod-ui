@@ -1671,7 +1671,6 @@ class HistoryStore:
         `readonly=True` reads through a `mode=ro` connection (recovery CLI);
         `archived` asks about the history copy inside a backup instead.
         """
-
         if archived is not None:
             reader = nullcontext(archived)
         elif probe:
