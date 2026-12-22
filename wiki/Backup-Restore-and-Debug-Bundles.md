@@ -566,8 +566,8 @@ and the result names it.
 Local copies are hashed in place. A remote copy is downloaded, up to its
 recorded size, and the remote folder is never listed. Besides the retries above,
 one run reads at most three copies per class and location. Nothing is remembered
-between runs, so a large FULL can be downloaded after every backup. The result
-names the location and one of these reasons when a check did not finish, and
+between runs, so every run with something to delete can download a large FULL
+again. The result names the location and one of these reasons when a check did not finish, and
 the copies that depend on it stay:
 
 - `keeper-unreadable`, `keeper-unverifiable`, `keeper-readback-failed` or
