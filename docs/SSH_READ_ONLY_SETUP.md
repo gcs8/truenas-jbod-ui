@@ -216,8 +216,12 @@ Restore any temporary SSH settings after setup.
 | `auth_publickey_disabled` | Check `PubkeyAuthentication` or use another setup account. |
 | `auth_failed_credentials` | Verify the username and password or key. For root, also check the platform settings above even if SSH offered password login. |
 | `platform_mismatch` | Verify the target and switch Platform to the detected system. |
+| `freebsd_unsupported` | Plain FreeBSD is not supported by Linux setup. For TrueNAS CORE, check the `midclt` installation. |
 | `scale_midclt_missing`, `core_midclt_missing` | Check Platform and the setup user's PATH for `midclt`. |
 | `scale_account_required` | Create or correct the local service account in Credentials > Users with a home under `/mnt` or `/home`. |
+| `scale_root_uid` | The account has UID 0, so it is a root account. Use a dedicated service account. |
+| `core_account_required` | Use a dedicated local account in Accounts > Users, not a built-in or directory account. |
+| `scale_account_unverified`, `core_account_unverified` | Admin could not read the service account from TrueNAS. Check the account in Credentials > Users on SCALE or Accounts > Users on CORE and the setup user's middleware access, then retry. |
 | `core_account_missing`, `core_home_invalid`, `core_home_outside_mnt` | Provide a Home directory under `/mnt` on a pool for creation or correct the account in Accounts > Users. |
 | `sudo_password_required` | Use root or a setup user with passwordless sudo for `sudo -n true` and `sudo -n /bin/sh -s`. |
 | `sudo_visudo_required`, `sudo_includedir_missing`, `sudo_includedir_unwritable` | On Linux or QuantaStor check `visudo`, the active includedir in `/etc/sudoers` and root write access to that directory. CORE and SCALE use middleware instead. |

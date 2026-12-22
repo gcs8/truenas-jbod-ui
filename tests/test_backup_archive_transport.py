@@ -7,15 +7,19 @@ real temporary directory that stands in for the mounted export.
 
 from __future__ import annotations
 
+import errno
 import ftplib
 import hashlib
 import io
 import os
+import posixpath
 import shutil
+import socket
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -905,6 +909,188 @@ class FtpTargetTests(_TempCase):
         # An explicit download check sees the difference.
         self.assertEqual(size, len(data))
         self.assertNotEqual(digest, _sha(data))
+
+    def test_oversized_get_reconnects_before_next_command(self) -> None:
+        for use_tls in (False, True):
+            with self.subTest(use_tls=use_tls):
+                FakeFTP.instances = []
+                shared_files: dict[str, bytes] = {}
+                real_init = FakeFTP.__init__
+
+                def init_shared(self_ftp, *args, **kwargs):
+                    real_init(self_ftp, *args, **kwargs)
+                    self_ftp.files = shared_files
+
+                with mock.patch.object(FakeFTP, "__init__", init_shared):
+                    with open_target(self.settings(use_tls=use_tls)) as target:
+                        target.put(self.source(b"x" * 100), "full/oversized.tar.zst")
+                        with self.assertRaises(transport.ArchiveDownloadTooLargeError):
+                            target.get("full/oversized.tar.zst", self.tmp / "out.bin", limit=10)
+                        target.delete("full/oversized.tar.zst")
+                self.assertEqual(len(FakeFTP.instances), 2)
+                self.assertNotIn("quit", FakeFTP.instances[0].log)
+                if use_tls:
+                    self.assertIn("prot_p", FakeFTP.instances[1].log)
+                self.assertEqual(FakeFTP.instances[1].log[-1], "quit")
+                self.assertEqual(shared_files, {})
+
+
+class _LoopbackFtpServer:
+    """Minimal loopback FTP server to exercise real ftplib framing."""
+
+    def __init__(self, files: dict[str, bytes]) -> None:
+        self.files = dict(files)
+        self.connections = 0
+        self.quits = 0
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind(("127.0.0.1", 0))
+        self._sock.listen(8)
+        self._sock.settimeout(0.2)
+        self.port = self._sock.getsockname()[1]
+        self._threads: list[threading.Thread] = []
+        self._accept_thread = threading.Thread(target=self._accept_loop, daemon=True)
+
+    def __enter__(self) -> _LoopbackFtpServer:
+        self._accept_thread.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self._stop.set()
+        self._sock.close()
+        self._accept_thread.join(timeout=5)
+        for thread in self._threads:
+            thread.join(timeout=5)
+
+    def _accept_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except OSError:
+                continue
+            with self._lock:
+                self.connections += 1
+            thread = threading.Thread(target=self._serve, args=(conn,), daemon=True)
+            self._threads.append(thread)
+            thread.start()
+
+    def _serve(self, conn: socket.socket) -> None:
+        data_listener: socket.socket | None = None
+        cwd = "/"
+        try:
+            conn.settimeout(5.0)
+            conn.sendall(b"220 loopback-ready\r\n")
+            with conn.makefile("r", encoding="utf-8", newline="\r\n") as reader:
+                while line := reader.readline():
+                    parts = line.strip().split(" ", 1)
+                    verb = parts[0].upper()
+                    arg = parts[1] if len(parts) > 1 else ""
+                    if verb == "USER":
+                        conn.sendall(b"331 Password required\r\n")
+                    elif verb == "PASS":
+                        conn.sendall(b"230 Login ok\r\n")
+                    elif verb == "TYPE":
+                        conn.sendall(b"200 Type set\r\n")
+                    elif verb == "PWD":
+                        conn.sendall(f'257 "{cwd}" is current dir\r\n'.encode())
+                    elif verb == "CWD":
+                        target = arg if arg.startswith("/") else posixpath.normpath(posixpath.join(cwd, arg))
+                        with self._lock:
+                            dirs = {posixpath.dirname(p) for p in self.files}
+                        if target == "/" or any(d == target or d.startswith(target.rstrip("/") + "/") for d in dirs):
+                            cwd = target
+                            conn.sendall(b"250 CWD ok\r\n")
+                        else:
+                            conn.sendall(b"550 No such directory\r\n")
+                    elif verb == "MKD":
+                        conn.sendall(b"550 Exists\r\n")
+                    elif verb == "PASV":
+                        if data_listener is not None:
+                            data_listener.close()
+                        data_listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                        data_listener.bind(("127.0.0.1", 0))
+                        data_listener.listen(1)
+                        data_listener.settimeout(5.0)
+                        p1, p2 = divmod(data_listener.getsockname()[1], 256)
+                        conn.sendall(f"227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\r\n".encode())
+                    elif verb == "RETR":
+                        path = arg if arg.startswith("/") else posixpath.normpath(posixpath.join(cwd, arg))
+                        with self._lock:
+                            data = self.files.get(path)
+                        if data is None:
+                            conn.sendall(b"550 Not found\r\n")
+                            continue
+                        assert data_listener is not None
+                        conn.sendall(b"150 Opening data connection\r\n")
+                        with data_listener.accept()[0] as data_conn:
+                            try:
+                                data_conn.sendall(data)
+                            except OSError:
+                                pass
+                        data_listener.close()
+                        data_listener = None
+                        conn.sendall(b"226 Transfer complete\r\n")
+                    elif verb == "DELE":
+                        path = arg if arg.startswith("/") else posixpath.normpath(posixpath.join(cwd, arg))
+                        with self._lock:
+                            existed = self.files.pop(path, None) is not None
+                        conn.sendall(b"250 Deleted\r\n" if existed else b"550 Not found\r\n")
+                    elif verb == "QUIT":
+                        with self._lock:
+                            self.quits += 1
+                        conn.sendall(b"221 Bye\r\n")
+                        break
+                    else:
+                        conn.sendall(b"500 Unknown command\r\n")
+        except OSError:
+            pass
+        finally:
+            if data_listener is not None:
+                data_listener.close()
+            conn.close()
+
+
+class FtpLoopbackTests(_TempCase):
+    def test_broken_non_oversized_get_reconnects_before_delete(self) -> None:
+        files = {
+            "/pub/jbod-ui/full/a.tar.zst": b"x" * 1024,
+            "/pub/jbod-ui/config/old.tar": b"old",
+        }
+        with _LoopbackFtpServer(files) as server:
+            settings = ArchiveTargetSettings(
+                target_id="ftp1",
+                provider="ftp",
+                root="/pub/jbod-ui",
+                hostname="127.0.0.1",
+                port=server.port,
+                username="backup",
+                password_file=self.secret("ftp-pass", "pw"),
+                timeout_seconds=3.0,
+            )
+
+            @contextmanager
+            def fail_enospc(_local_path):
+                class Sink:
+                    def write(self, _chunk: bytes) -> None:
+                        raise OSError(errno.ENOSPC, "No space left on device")
+
+                yield Sink()
+
+            with open_target(settings) as target:
+                with self.assertRaises(ftplib.error_perm):
+                    target.get("full/missing.tar.zst", self.tmp / "missing.bin", limit=2048)
+                self.assertEqual(server.connections, 1)
+                with mock.patch.object(transport, "_download_destination", fail_enospc):
+                    with self.assertRaises(OSError) as caught:
+                        target.get("full/a.tar.zst", self.tmp / "out.bin", limit=2048)
+                self.assertEqual(caught.exception.errno, errno.ENOSPC)
+                target.delete("config/old.tar")
+        self.assertEqual(server.connections, 2)
+        self.assertEqual(server.quits, 1)
+        self.assertNotIn("/pub/jbod-ui/config/old.tar", server.files)
+        self.assertIn("/pub/jbod-ui/full/a.tar.zst", server.files)
 
 
 # --------------------------------------------------------------------------
@@ -1943,6 +2129,10 @@ class FakeS3ConnectionError(RuntimeError):
     pass
 
 
+class FakeS3IncompleteReadError(RuntimeError):
+    pass
+
+
 class FakeS3ProxyConnectionError(RuntimeError):
     pass
 
@@ -2051,6 +2241,7 @@ def _fake_boto_modules(clients: list[FakeS3Client]) -> dict[str, types.ModuleTyp
         "HTTPClientError",
     ):
         setattr(botocore_exceptions, name, FakeS3ConnectionError)
+    setattr(botocore_exceptions, "IncompleteReadError", FakeS3IncompleteReadError)
     setattr(botocore_exceptions, "ProxyConnectionError", FakeS3ProxyConnectionError)
     setattr(botocore_exceptions, "SSLError", FakeS3SSLError)
     setattr(botocore, "exceptions", botocore_exceptions)
@@ -2083,6 +2274,50 @@ class S3TargetTests(_TempCase):
             secret_access_key_file=self.secret("s3-secret", "secretexample"),
             **kw,
         )
+
+    def test_s3_read_distinguishes_sign_in_from_one_unreadable_object(self) -> None:
+        with open_target(self.settings()) as target:
+            client = self.clients[0]
+            for code in (
+                "InvalidAccessKeyId",
+                "ExpiredToken",
+                "ExpiredTokenException",
+                "RequestTimeTooSkewed",
+                "NoSuchKey",
+                "AccessDenied",
+            ):
+                class ProviderError(RuntimeError):
+                    response = {"Error": {"Code": code}}
+
+                error = ProviderError("provider detail")
+                expected = RuntimeError if code in {"NoSuchKey", "AccessDenied"} else ConnectionError
+                with self.subTest(code=code), mock.patch.object(client, "get_object", side_effect=error):
+                    with self.assertRaises(expected) as caught:
+                        target.get("full/a", self.tmp / "out")
+                    self.assertNotIsInstance(caught.exception, FileNotFoundError)
+                    if expected is ConnectionError:
+                        self.assertEqual(str(caught.exception), "S3 archive sign-in failed.")
+
+    def test_s3_read_connection_failure_in_request_or_body(self) -> None:
+        with open_target(self.settings()) as target:
+            client = self.clients[0]
+            failure = FakeS3ConnectionError()
+            stream_body = mock.Mock()
+            stream_body.read.side_effect = failure
+            incomplete_body = mock.Mock()
+            incomplete_body.read.side_effect = FakeS3IncompleteReadError("truncated")
+            cases = (
+                ("request", failure, None),
+                ("stream", {"Body": stream_body}, stream_body),
+                ("incomplete_read", {"Body": incomplete_body}, incomplete_body),
+            )
+            with mock.patch.object(client, "get_object", side_effect=[reply for _, reply, _ in cases]):
+                for phase, _reply, body in cases:
+                    with self.subTest(phase=phase), self.assertRaises(ConnectionError) as caught:
+                        target.get("full/a", self.tmp / "out")
+                    self.assertEqual(str(caught.exception), "S3 archive location is unavailable.")
+                    if body is not None:
+                        body.close.assert_called_once()
 
     def test_delete_connection_failure_is_reported_as_location_unavailable(self) -> None:
         with open_target(self.settings()) as target:
