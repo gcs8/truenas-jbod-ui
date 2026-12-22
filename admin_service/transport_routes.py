@@ -132,17 +132,18 @@ def add_transport_routes(router: APIRouter, routes: ModuleType) -> None:
                     status_code=400,
                     detail="Add requires an existing pinned certificate file.",
                 )
-            resolved_requested = Path(requested).resolve()
-            resolved_trust_dir = trust_service.trust_dir.resolve()
-            if not (
-                (bool(saved_pin) and requested == saved_pin)
-                or (resolved_requested.parent == resolved_trust_dir and resolved_requested.suffix == ".pem")
-            ):
+            if bool(saved_pin) and requested == saved_pin:
+                existing_bundle_path = saved_pin
+            elif trust_service.trust_dir.is_dir():
+                for entry in trust_service.trust_dir.iterdir():
+                    if entry.suffix == ".pem" and not entry.is_symlink() and (requested == str(entry) or requested == str(entry.resolve())):
+                        existing_bundle_path = str(entry)
+                        break
+            if not existing_bundle_path:
                 raise HTTPException(
                     status_code=400,
                     detail="Add requires the saved pin file or a certificate in the local trust store.",
                 )
-            existing_bundle_path = requested
         try:
             trusted = await asyncio.to_thread(
                 trust_service.trust_remote_certificate,
