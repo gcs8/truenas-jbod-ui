@@ -24,6 +24,7 @@ from admin_service.services.esxi_host_prep import (
 from admin_service.services.maintenance import AdminMaintenanceService
 from admin_service.services.runtime_control import DOCKER_FAILURES, DockerRuntimeService
 from app import __version__
+from app.compose_profiles import kubernetes_runtime
 from app.config import (
     SSHConfig,
     Settings,
@@ -291,6 +292,11 @@ def cross_origin_rejection_detail(request: Request, settings: AdminSettings) -> 
         )
     opened_at = _describe_request_origin(request)
     accepted = _accepted_origin(request, settings)
+    if kubernetes_runtime():
+        return (
+            f"This page was opened at {opened_at}. Open the admin UI at {accepted}, or set ADMIN_PUBLIC_ORIGIN "
+            f"to {opened_at} in the Admin workload environment and roll out the change."
+        )
     return (
         f"This page was opened at {opened_at}, but the admin service only accepts changes "
         f"from {accepted}. Open the admin UI at {accepted}, or set ADMIN_PUBLIC_ORIGIN in "

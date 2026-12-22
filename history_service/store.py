@@ -63,7 +63,7 @@ from history_service.sqlite_temp import effective_sqlite_temporary_directory
 from history_service import store_retention, store_retention_pass
 from history_service.restore_timestamps import require_orderable_restored_timestamps
 from history_service import store_schema
-from history_service.startup import HistorySchemaVersionError, HistoryStartupError
+from history_service.startup import HistorySchemaVersionError, HistoryStartupError, recovery_command
 
 logger = logging.getLogger(__name__)
 # The schema helpers in store_schema and the retention helpers in
@@ -1087,15 +1087,12 @@ class HistoryStore:
         restore_note = (
             " If the interrupted run was a backup restore that also restored "
             "configuration, run the same command through the admin service instead, "
-            "which also checks the configuration folders: docker compose "
-            "run --rm --no-deps -e APP_SERVICE_ROLE=admin --entrypoint python "
-            f"enclosure-admin {arguments}."
+            f"which also checks the configuration folders: {recovery_command(arguments, admin=True)}."
             if admin_for_restore
             else ""
         )
         return (
-            f"{summary} Inspect it with: docker compose run --rm --entrypoint python "
-            f"enclosure-history {arguments}"
+            f"{summary} Inspect it with: {recovery_command(arguments)}"
             f" (add --apply to carry it out), then start the history service again.{restore_note}"
             f"{catalog_note} Marker file: {marker_path}."
         )
