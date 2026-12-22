@@ -210,6 +210,9 @@ class LifecycleManager:
     # How apply() reads a kept copy back; None means local_payload_digest,
     # which checks the local backup directory and refuses every other target.
     payload_digest: PayloadDigest | None = None
+    # Optional completeness classifier for FULL copies (#1965): returns ids
+    # that are incomplete within one (full, location) record list.
+    incomplete_ids: Callable[[list[ArtifactRecord]], set[str]] | None = None
     _rules: dict[tuple[str, str], RetentionRule] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -231,16 +234,26 @@ class LifecycleManager:
         items: list[PlanItem] = []
         guarded: list[PlanItem] = []
         verified = [record for record in records if record.verified]
-        newest_verified = max(
-            verified, key=lambda record: (record.created_at, record.artifact_id), default=None
+        incomplete = self.incomplete_ids(records) if self.incomplete_ids is not None and rule.backup_class == "full" else set()
+        newest_verified = max(verified, key=lambda record: (record.created_at, record.artifact_id), default=None)
+        newest_complete = max(
+            (record for record in verified if record.artifact_id not in incomplete),
+            key=lambda record: (record.created_at, record.artifact_id),
+            default=None,
         )
-        # Newest first so the index is the copy's rank for keep_count.
+        guarded_record = newest_complete if newest_complete is not None else newest_verified
+        # Newest first so complete and incomplete FULLs are ranked separately (#1965).
         counted = sorted(
             (record for record in verified if not record.preserved),
             key=lambda record: (record.created_at, record.artifact_id),
             reverse=True,
         )
-        for rank, record in enumerate(counted, start=1):
+        complete_ranks = {
+            record.artifact_id: pos
+            for pos, record in enumerate((r for r in counted if r.artifact_id not in incomplete), start=1)
+        }
+        for all_rank, record in enumerate(counted, start=1):
+            rank = all_rank if record.artifact_id in incomplete else complete_ranks[record.artifact_id]
             reasons: list[str] = []
             if rule.keep_count is not None and rank > rule.keep_count:
                 reasons.append(f"beyond keep_count {rule.keep_count} (newest #{rank})")
@@ -252,7 +265,7 @@ class LifecycleManager:
             if not reasons or self.catalog.is_deletion_claimed(record.artifact_id):
                 continue
             item = PlanItem(record=record, reason="; ".join(reasons), kind="retention")
-            if newest_verified is not None and record.artifact_id == newest_verified.artifact_id:
+            if guarded_record is not None and record.artifact_id == guarded_record.artifact_id:
                 guarded.append(item)
             else:
                 items.append(item)
@@ -299,12 +312,19 @@ class LifecycleManager:
         copy has not necessarily been read back yet.
         """
 
+        incomplete = (
+            self.incomplete_ids(records)
+            if self.incomplete_ids is not None and any(r.backup_class == "full" for r in records)
+            else set()
+        )
+        exclude_incomplete = bool(incomplete) and any(aid not in incomplete for aid in pending)
         return max(
             (
                 record
                 for record in records
                 if record.verified
                 and record.artifact_id not in pending
+                and not (exclude_incomplete and record.artifact_id in incomplete)
                 and not self.catalog.is_deletion_claimed(record.artifact_id)
             ),
             key=lambda record: (record.created_at, record.artifact_id),

@@ -2156,6 +2156,25 @@ test("in a page the library uses the model script loaded before it", () => {
   assert.ok(modelAt > 0 && modelAt < BASE.indexOf("path='admin_backups.js'"), "base.html must load the model before the library");
 });
 
+test("incomplete full backup notice and row detail render plainly and clear when absent", async () => {
+  const notice = "Newest full backup is incomplete (missing Config, Mappings); older complete full backups are being kept.";
+  const payload = syntheticLibrary();
+  payload.incomplete_full = { detail: notice };
+  payload.artifacts = payload.artifacts.map((item) =>
+    item.id === "full-new" ? { ...item, incomplete_detail: "Incomplete: missing Config, Mappings" } : item
+  );
+  const { elements, library } = mount({ api: fakeApi({ "GET /api/admin/backups": () => payload }) });
+  await library.load();
+  assert.match(elements.status.textContent, /Newest full backup is incomplete \(missing Config, Mappings\); older complete full backups are being kept\./);
+  assert.match(rowFor(elements, "full-new").textContent, /Incomplete: missing Config, Mappings/);
+  assert.doesNotMatch(rowFor(elements, "full-odd").textContent, /missing Config/);
+
+  const clean = mount();
+  await clean.library.load();
+  assert.doesNotMatch(clean.elements.status.textContent, /Newest full backup is incomplete/);
+  assert.doesNotMatch(rowFor(clean.elements, "full-new").textContent, /missing Config/);
+});
+
 test("the model script keeps the library's source rules", () => {
   const source = fs.readFileSync(MODEL_PATH, "utf8");
   const strings = (source.match(/text: "[^"]*"|`[A-Z][^`]*`/g) || []).join("\n").replace(/\$\{[^}]*\}/g, "");

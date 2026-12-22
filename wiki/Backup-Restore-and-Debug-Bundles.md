@@ -490,6 +490,32 @@ Some copies are never deleted:
 - Only catalogued copies are deleted. Files you put in the archive folder
   yourself are left alone.
 
+#### Incomplete FULL backups
+
+Each FULL backup records which groups were actually present in the archive and
+whether History was reporting that recovery was required when it was taken. A
+FULL backup counts as **incomplete** if History required recovery at that time
+or if it is missing a group that an older kept FULL at the same location
+contains. Older catalogue entries recorded before this check count as complete.
+
+- Incomplete FULLs never count toward the keep count or age limit for complete
+  FULLs, and never count as replacements for History's own daily and weekly
+  copies.
+- The newest complete FULL at a location is never deleted while newer ones are
+  incomplete.
+- Complete and incomplete FULLs are limited separately by the same keep and age
+  settings, so storage stays bounded at roughly twice the keep setting without
+  any manual pause or acknowledgement step. Once normal FULLs resume, they push
+  the incomplete copies out automatically.
+- Backup health and the Admin Backups list report when the newest FULL is
+  incomplete, name what is missing (or that History recovery was required), and
+  note when older complete FULLs are being kept.
+- If you removed History on purpose, a bounded number of older FULLs that still
+  contain History remain beside newer FULLs without it. Admin does not currently
+  have a button to delete a single catalogued backup; leave those bounded copies
+  in place, or disable Full backups under **Edit settings** and rely on Settings
+  backups instead.
+
 Before grooming deletes a copy of a class at a location, it makes sure at
 least one copy it is keeping is still good. Of the copies that stay, it reads
 back the newest one that passed its last completed check, and checks its size

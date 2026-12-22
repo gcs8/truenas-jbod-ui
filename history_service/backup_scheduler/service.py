@@ -616,6 +616,10 @@ class BackupScheduler:
             or _iso(record.created_at) != created_at
         ):
             return None
+        if artifact_id in self._incomplete_full_ids(
+            self.catalog.list(backup_class="full", location=LOCAL_LOCATION)
+        ):
+            return None
         return {
             "artifact_id": artifact_id,
             "created_at": created_at,
@@ -649,6 +653,13 @@ class BackupScheduler:
                 payload["verified_full"] = verified_full
             else:
                 self._status.pop("verified_full", None)
+            _, notice = _full_completeness_view(
+                self.catalog.list(backup_class="full"),
+                self._metadata_snapshot(),
+                is_claimed=self.catalog.is_deletion_claimed,
+            )
+            if notice is not None:
+                payload["incomplete_full"] = notice
         try:
             write_shared_status(path, payload, app_gid=self.app_gid)
         except Exception as exc:  # noqa: BLE001 - status is advisory; never fail a backup on it
@@ -892,11 +903,19 @@ class BackupScheduler:
                 change_ids=tuple(change_ids),
             )
             self.catalog.add(record, now=started)
-            can_replace_history = self._full_can_replace_history_snapshots(
-                backup_class, status
-            )
             manifest = getattr(runner, "last_manifest", None) or {}
-            artifact_meta = _manifest_meta(manifest, self.groups[backup_class])
+            artifact_meta = _manifest_meta(manifest, self.groups[backup_class], status)
+            if backup_class == "full":
+                artifact_meta["history_recovery_required"] = self._history_recovery_required(
+                    artifact_meta["present_groups"]
+                )
+            can_replace_history = self._full_can_replace_history_snapshots(backup_class, status)
+            if can_replace_history:
+                meta_snapshot = self._metadata_snapshot()
+                meta_snapshot[record.artifact_id] = artifact_meta
+                can_replace_history = record.artifact_id not in self._incomplete_full_ids(
+                    self.catalog.list(backup_class="full", location=LOCAL_LOCATION), meta_snapshot
+                )
             artifact_meta["history_replacement"] = can_replace_history
             with self._state_lock:
                 self._meta[record.artifact_id] = artifact_meta
@@ -1027,20 +1046,22 @@ class BackupScheduler:
         """
 
         metadata = self._metadata_snapshot()
+        local_fulls = self.catalog.list(backup_class="full", location=LOCAL_LOCATION)
+        incomplete = self._incomplete_full_ids(local_fulls, metadata)
         local = LocalBackupDirectory(self.paths.local_dir)
         prior = dict(digests or {})
         unused = set(prior)
         verified: list[ArtifactRecord] = []
         attempts = len(prior)
         downgraded = False
-        for artifact in reversed(self.catalog.list(backup_class="full", location=LOCAL_LOCATION)):
+        for artifact in reversed(local_fulls):
             reused = artifact.artifact_id in prior
             unused.discard(artifact.artifact_id)
             if not reused and attempts >= HISTORY_REPLACEMENT_COPIES:
                 if not unused:
                     break
                 continue
-            if self.catalog.is_deletion_claimed(artifact.artifact_id):
+            if self.catalog.is_deletion_claimed(artifact.artifact_id) or artifact.artifact_id in incomplete:
                 continue
             meta = metadata.get(artifact.artifact_id) or {}
             if meta.get("history_replacement") is not True or self._artifact_state(artifact, meta) != "ok":
@@ -1337,9 +1358,34 @@ class BackupScheduler:
                 )
         return rules
 
+    def _history_recovery_required(self, present_groups: list[str]) -> bool:
+        store = getattr(self.backup_service, "store", None)
+        if store is None or not callable(getattr(store, "read_collection_pause", None)):
+            return False
+        try:
+            if store.read_collection_pause()[0]:
+                return True
+            if HISTORY_GROUP not in present_groups:
+                return bool(store._quarantine_evidence_timestamps())
+            return bool(store.quarantine_recovery_status(readonly=True).get("history_recovery_required"))
+        except Exception:  # noqa: BLE001 - fail closed when recovery state cannot be read
+            return True
+
+    def _incomplete_full_ids(
+        self, records: list[ArtifactRecord], metadata: Mapping[str, Mapping[str, Any]] | None = None
+    ) -> set[str]:
+        return set(classify_full_completeness(
+            records,
+            self._metadata_snapshot() if metadata is None else metadata,
+            is_claimed=self.catalog.is_deletion_claimed,
+        ))
+
     def _manager(self, local_digests: _LocalReads | None = None) -> LifecycleManager:
         return LifecycleManager(
-            self.catalog, self.retention_rules(), payload_digest=self._keeper_digest(local_digests)
+            self.catalog,
+            self.retention_rules(),
+            payload_digest=self._keeper_digest(local_digests),
+            incomplete_ids=self._incomplete_full_ids,
         )
 
     def _keeper_digest(self, local_digests: _LocalReads | None = None) -> PayloadDigest:
@@ -1649,7 +1695,12 @@ class BackupScheduler:
                 pending = 0
         config = self.policy.config
         full = self.policy.full
-        return {
+        incomplete_details, incomplete_notice = _full_completeness_view(
+            [r for r in records if r.backup_class == "full"],
+            metadata,
+            is_claimed=self.catalog.is_deletion_claimed,
+        )
+        payload: dict[str, Any] = {
             "available": True,
             "detail": (
                 "Interrupted backup publications require recovery; pending sizes are recorded intent sizes."
@@ -1690,12 +1741,18 @@ class BackupScheduler:
                 for target in self.policy.targets
             ],
             "artifacts": [
-                self._serialize(record, metadata.get(record.artifact_id) or {})
+                {
+                    **self._serialize(record, metadata.get(record.artifact_id) or {}),
+                    **({"incomplete_detail": incomplete_details[record.artifact_id]} if record.artifact_id in incomplete_details else {}),
+                }
                 for record in reversed(records)
             ],
             "storage": storage,
             "grooming": grooming,
         }
+        if incomplete_notice is not None:
+            payload["incomplete_full"] = incomplete_notice
+        return payload
 
     # -- per-artifact actions ----------------------------------------------------------
 
@@ -1995,15 +2052,107 @@ _VERIFY_OUTCOMES = frozenset({"matched", "mismatch", "not_read"})
 
 
 # Metadata that describes the archive content and so holds for every copy of it.
-_ARCHIVE_DESCRIPTION_KEYS = ("app_version", "schema_version", "packaging", "groups", "history_replacement")
+_ARCHIVE_DESCRIPTION_KEYS = (
+    "app_version", "schema_version", "packaging", "groups", "history_replacement",
+    "present_groups", "history_recovery_required",
+)
 
 
-def _manifest_meta(manifest: Mapping[str, Any], groups: list[str]) -> dict[str, Any]:
+def _present_groups(
+    manifest: Mapping[str, Any], fallback_groups: list[str], runner_status: Mapping[str, Any] | None = None
+) -> list[str]:
+    entries = manifest.get("groups")
+    if isinstance(entries, list) and entries:
+        return [
+            entry["key"] for entry in entries
+            if isinstance(entry, dict) and entry.get("selected") is True
+            and entry.get("present") is True and isinstance(entry.get("key"), str)
+        ]
+    included = runner_status.get("included_groups") if isinstance(runner_status, Mapping) else None
+    absent = runner_status.get("last_absent_groups") if isinstance(runner_status, Mapping) else None
+    if isinstance(included, list) and isinstance(absent, list):
+        absent_set = {g for g in absent if isinstance(g, str)}
+        return [g for g in included if isinstance(g, str) and g not in absent_set]
+    return list(fallback_groups)
+
+
+def classify_full_completeness(
+    records: list[ArtifactRecord],
+    metadata: Mapping[str, Mapping[str, Any]],
+    *,
+    is_claimed: Callable[[str], bool] | None = None,
+) -> dict[str, tuple[bool, tuple[str, ...]]]:
+    """Return ``{artifact_id: (recovery_required, missing_groups)}`` for incomplete FULLs in one location."""
+
+    seen_groups: set[str] = set()
+    reasons: dict[str, tuple[bool, tuple[str, ...]]] = {}
+    for record in sorted(records, key=lambda item: (item.created_at, item.artifact_id)):
+        if record.backup_class != "full":
+            continue
+        meta = metadata.get(record.artifact_id) or {}
+        raw_present = meta.get("present_groups")
+        present = (
+            frozenset(g for g in raw_present if isinstance(g, str) and g)
+            if isinstance(raw_present, list) else None
+        )
+        recovery = meta.get("history_recovery_required") is True
+        missing = tuple(sorted(seen_groups - present)) if present is not None else ()
+        if recovery or missing:
+            reasons[record.artifact_id] = (recovery, missing)
+        if present is not None and record.verified and not (is_claimed and is_claimed(record.artifact_id)):
+            seen_groups.update(present)
+    return reasons
+
+
+def _describe_incomplete_reason(recovery_required: bool, missing: tuple[str, ...]) -> str:
+    from history_service.system_backup import BACKUP_GROUP_METADATA
+
+    parts = ["history recovery was required"] if recovery_required else []
+    if missing:
+        labels = [BACKUP_GROUP_METADATA.get(g, {}).get("label", g) for g in missing]
+        parts.append("missing " + ", ".join(labels))
+    return "; ".join(parts)
+
+
+def _full_completeness_view(
+    full_records: list[ArtifactRecord],
+    metadata: Mapping[str, Mapping[str, Any]],
+    *,
+    is_claimed: Callable[[str], bool] | None = None,
+) -> tuple[dict[str, str], dict[str, Any] | None]:
+    by_location: dict[str, list[ArtifactRecord]] = {}
+    for record in full_records:
+        by_location.setdefault(record.location, []).append(record)
+    details: dict[str, str] = {}
+    notice: dict[str, Any] | None = None
+    for location in sorted(by_location, key=lambda loc: (loc != LOCAL_LOCATION, loc)):
+        records = by_location[location]
+        reasons = classify_full_completeness(records, metadata, is_claimed=is_claimed)
+        for artifact_id, (recovery, missing) in reasons.items():
+            details[artifact_id] = f"Incomplete: {_describe_incomplete_reason(recovery, missing)}"
+        kept = [r for r in records if r.verified and not (is_claimed and is_claimed(r.artifact_id))]
+        newest = max(kept, key=lambda r: (r.created_at, r.artifact_id), default=None)
+        if notice is None and newest is not None and newest.artifact_id in reasons:
+            recovery, missing = reasons[newest.artifact_id]
+            suffix = "; older complete full backups are being kept." if any(r.artifact_id not in reasons for r in kept) else "."
+            notice = {
+                "artifact_id": newest.artifact_id, "location": location,
+                "recovery_required": recovery, "missing_groups": list(missing),
+                "detail": f"Newest full backup is incomplete ({_describe_incomplete_reason(recovery, missing)}){suffix}",
+            }
+    return details, notice
+
+
+def _manifest_meta(
+    manifest: Mapping[str, Any], groups: list[str], runner_status: Mapping[str, Any] | None = None
+) -> dict[str, Any]:
+    present = _present_groups(manifest, groups, runner_status)
     return {
         "app_version": manifest.get("app_version") if isinstance(manifest.get("app_version"), str) else None,
         "schema_version": manifest.get("schema_version") if isinstance(manifest.get("schema_version"), int) else None,
         "packaging": manifest.get("packaging") if isinstance(manifest.get("packaging"), str) else None,
-        "groups": list(groups),
+        "groups": present,
+        "present_groups": present,
     }
 
 

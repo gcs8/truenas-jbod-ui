@@ -246,6 +246,10 @@
           setStatus(parts.join(" "));
           const cleanup = state.data.available ? cleanupSummary(payload.grooming, state.data.targets, fmtTime) : null;
           if (cleanup && els.status) els.status.append(" ", el("span", { className: `backup-run-status ${cleanup.tone}`, text: cleanup.text }));
+          const incompleteFull = state.data.available && typeof payload.incomplete_full?.detail === "string"
+            ? scrubText(payload.incomplete_full.detail)
+            : "";
+          if (incompleteFull && els.status) els.status.append(" ", el("span", { className: "backup-run-status is-bad", text: incompleteFull }));
           scheduleRunningPoll();
         } catch (error) {
           state.loadError = error?.status === 404
@@ -431,7 +435,11 @@
         el("td", { text: fmtBytes(artifact.size) }),
         el("td", { text: locationLabel(artifact.location, targets()) }),
         el("td", { text: verifiedDetailText(artifact) }),
-        el("td", { className: `backup-state is-${STATE_LABELS[artifact.state] ? artifact.state : "unknown"}`, text: stateLabel(artifact) }),
+        el("td", { className: `backup-state is-${STATE_LABELS[artifact.state] ? artifact.state : "unknown"}` },
+          stateLabel(artifact),
+          typeof artifact.incomplete_detail === "string" && artifact.incomplete_detail
+            ? el("span", { className: "subtle backup-kept-reason", text: ` (${scrubText(artifact.incomplete_detail)})` })
+            : null),
         el("td", {}, kept, keptReason),
         el("td", {}, actions));
     }

@@ -1218,5 +1218,93 @@ class SchedulerClientUnreadableLengthTests(unittest.TestCase):
         self.connection.close.assert_called_once_with()
 
 
+class IncompleteFullRetentionTests(SchedulerTestBase):
+    """Incomplete FULLs never push out complete ones or History's own copies (#1965)."""
+
+    def test_recovery_required_fulls_keep_complete_fulls_and_sidecar_copies(self) -> None:
+        from app.services.backup_health import backup_archive_problems
+        from tests.test_backup_integration import FakeRunner
+
+        scheduler = self.make({"full": {"enabled": True, "local_keep": 7}})
+        complete_ids = []
+        for _ in range(7):
+            complete_ids.append(scheduler.run_now("full").artifact_id)
+            self.now += timedelta(days=1)
+        backup_dir = self._paths.history_backup_dir
+        weekly_dir = self._paths.history_long_term_backup_dir / "weekly"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        weekly_dir.mkdir(parents=True, exist_ok=True)
+        for day in range(7):
+            (backup_dir / f"history-2026090{day + 1}T010000Z.sqlite3").write_bytes(b"daily")
+        for week in (36, 37, 38):
+            (weekly_dir / f"history-weekly-2026-W{week}.sqlite3").write_bytes(b"weekly")
+
+        FakeRunner.absent_groups = []
+        with patch.object(scheduler, "_history_recovery_required", return_value=True):
+            for _ in range(14):
+                scheduler.run_now("full")
+                self.now += timedelta(days=1)
+        local_ids = {r.artifact_id for r in scheduler.catalog.list(backup_class="full", location="local")}
+        self.assertTrue(set(complete_ids).issubset(local_ids))
+        self.assertEqual(len(local_ids), 14)
+        self.assertEqual(len(list(backup_dir.glob("history-*.sqlite3"))), 7)
+        self.assertEqual(len(list(weekly_dir.glob("history-weekly-*.sqlite3"))), 3)
+        problems = backup_archive_problems(self._paths.status_file)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("incomplete", problems[0].lower())
+        self.assertIn("recovery", problems[0].lower())
+        self.assertIn("older complete", problems[0].lower())
+
+        for _ in range(7):
+            scheduler.run_now("full")
+            self.now += timedelta(days=1)
+        self.assertEqual(len(scheduler.catalog.list(backup_class="full", location="local")), 7)
+        self.assertEqual(backup_archive_problems(self._paths.status_file), [])
+        self.assertNotIn("incomplete_full", scheduler.library())
+
+    def test_missing_groups_and_legacy_entries_protect_complete_fulls(self) -> None:
+        from app.services.backup_health import backup_archive_problems
+        from tests.test_backup_integration import FakeRunner
+
+        scheduler = self.make(
+            {"full": {"enabled": True, "local_keep": 3, "remote_keep": 3, "remote_max_age_days": 7}, "targets": [TARGET]}
+        )
+        legacy_path = self._paths.local_dir / "full" / "legacy.tar.zst.enc"
+        legacy_path.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(self._paths.local_dir, 0o700)
+        blob = b"legacy-synthetic-full"
+        legacy_path.write_bytes(blob)
+        legacy = scheduler.catalog.add(
+            ArtifactRecord(
+                artifact_id="legacy001", backup_class="full", location="local",
+                name="full/legacy.tar.zst.enc", created_at=self.now,
+                size=len(blob), sha256=hashlib.sha256(blob).hexdigest(), verified=True,
+            ),
+            now=self.now,
+        )
+        self.now += timedelta(days=1)
+        complete_remote = []
+        for _ in range(2):
+            scheduler.run_now("full")
+            complete_remote = [r.artifact_id for r in scheduler.catalog.list(backup_class="full", location=TARGET["target_id"])]
+            self.now += timedelta(days=1)
+
+        FakeRunner.absent_groups = ["config_file", "mapping_file"]
+        for _ in range(10):
+            scheduler.run_now("full")
+            self.now += timedelta(days=1)
+        FakeRunner.absent_groups = []
+        local_ids = {r.artifact_id for r in scheduler.catalog.list(backup_class="full", location="local")}
+        remote_ids = {r.artifact_id for r in scheduler.catalog.list(backup_class="full", location=TARGET["target_id"])}
+        self.assertIn(legacy.artifact_id, local_ids)
+        self.assertEqual(len(local_ids), 6)
+        self.assertIn(complete_remote[-1], remote_ids)
+        self.assertEqual(len(remote_ids), 4)
+        problems = backup_archive_problems(self._paths.status_file)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("Config", problems[0])
+        self.assertIn("Mappings", problems[0])
+
+
 if __name__ == "__main__":
     unittest.main()

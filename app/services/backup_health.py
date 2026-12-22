@@ -51,4 +51,7 @@ def backup_archive_problems(path: str | Path | None = None) -> list[str]:
     grooming = payload.get("grooming")
     if isinstance(grooming, dict) and grooming.get("ok") is False:
         problems.append(f"Backup grooming stopped: {_short(grooming.get('detail'))}")
+    incomplete_full = payload.get("incomplete_full")
+    if isinstance(incomplete_full, dict) and incomplete_full.get("detail"):
+        problems.append(_short(incomplete_full.get("detail")))
     return problems
