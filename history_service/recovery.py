@@ -24,6 +24,7 @@ import sys
 from collections.abc import Sequence
 
 from history_service.config import get_history_settings
+from history_service.startup import HistoryStartupError
 from history_service.store import HistoryStore
 
 EXIT_OK = 0
@@ -46,6 +47,7 @@ def _status(store: HistoryStore) -> dict[str, object]:
     paused, paused_at = store.read_collection_pause()
     check = store.quick_check()
     try:
+        store._require_no_pending_quarantine_intent()
         # mode=ro: inspection must not switch the journal mode or write (#604).
         recovery = store.quarantine_recovery_status(readonly=True)
     except Exception:  # noqa: BLE001 - a damaged database still gets a status line.
@@ -81,6 +83,11 @@ def main(argv: Sequence[str] | None = None, *, store: HistoryStore | None = None
             f"({before['database_check']}). Restore a full backup first, then run this again.",
             file=sys.stderr,
         )
+        return EXIT_REFUSED
+    try:
+        store._require_no_pending_quarantine_intent()
+    except HistoryStartupError as error:
+        print(f"Refusing to acknowledge: {error}", file=sys.stderr)
         return EXIT_REFUSED
     cleared_pause = store.clear_collection_pause()
     acknowledged_quarantine = (
