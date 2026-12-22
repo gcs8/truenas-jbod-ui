@@ -711,7 +711,7 @@ class ScheduledBackupRunner:
                 )
                 manifest = getattr(artifact, "manifest", None)
                 self.last_manifest = manifest if isinstance(manifest, dict) else None
-                success = {
+                status.update({
                     "success_count": int(status.get("success_count") or 0) + 1,
                     "last_success_at": attempted_at.isoformat(),
                     "last_size_bytes": size_bytes,
@@ -720,15 +720,20 @@ class ScheduledBackupRunner:
                     "last_absent_groups": absent_groups,
                     "last_retention_removed": 0,
                     "last_error_code": None,
-                }
+                })
+                # Reading older archives can take minutes, so the new backup is on record first.
+                self._write_status(status)
                 if self._rotation is not None:
-                    # Reading older archives can take minutes, so the new backup is on record first.
-                    self._write_status(status | success)
-                    success["last_retention_removed"] = self._rotation.run(
+                    status["last_retention_removed"] = self._rotation.run(
                         passphrase, filename, size_bytes, digest, attempted_at
                     )
-                status.update(success)
-                self._write_status(status)
+                    try:
+                        self._write_status(status)
+                    except (OSError, ValueError) as exc:
+                        logger.error(
+                            "The new backup is fine and on record, but the status file could not be updated "
+                            "after deleting older backups (%s).", type(exc).__name__,
+                        )
                 return status
             except Exception as exc:
                 status.update(

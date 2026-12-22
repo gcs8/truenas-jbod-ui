@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -11,6 +12,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import uuid
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -795,7 +797,9 @@ class OneShotRotationTests(unittest.TestCase):
             if self.no_space:
                 raise RuntimeError("clean-up failed too") from NoSpaceError("synthetic")
         content = Path(path).read_bytes()
-        names = {"c": "config_file", "h": "history_db"}
+        if b"locked" in content:
+            raise ValueError("synthetic: another passphrase")
+        names = {"c": "config_file", "h": "history_db", "s": "ssh_keys"}
         return {"contents": [names[c] for c in json.loads(content)["contents"]],
                 "sha256": hashlib.sha256(content).hexdigest(), "absent_groups": []}
 
@@ -829,9 +833,15 @@ class OneShotRotationTests(unittest.TestCase):
         self.assertIsNotNone(read_scheduled_backup_status(self.status_file), "installed versions still read the status")
         return json.loads(self.files_file.read_text())["kept"]
 
+    def why(self) -> list[str]:
+        kept = self.kept() or {"count": 0, "reasons": []}
+        self.assertEqual(kept["count"], sum(reason["count"] for reason in kept["reasons"]))
+        self.assertTrue(all(reason["count"] == len(reason["files"]) for reason in kept["reasons"]))
+        return [f"{reason['count']}: {reason['why']}" for reason in kept["reasons"]]
+
     def put(self, days_ago: int, content: bytes, suffix: str = ".tar.zst.enc") -> Path:
         stamp = (self.now - timedelta(days=days_ago)).strftime("%Y%m%dT%H%M%SZ")
-        path = self.dest / f"jbod-scheduled-backup-{stamp}-{days_ago:08x}{suffix}"
+        path = self.dest / f"jbod-scheduled-backup-{stamp}-{abs(days_ago):08x}{suffix}"
         path.write_bytes(content)
         return path
 
@@ -886,8 +896,9 @@ class OneShotRotationTests(unittest.TestCase):
         self.assertEqual(self.left(), "c ? ch ch ch ch")
         self.assertIn("could not be read", str(self.logger.log.call_args))
         kept = self.kept()
-        self.assertEqual(kept["files"], [damaged.name, packed.name])
-        self.assertEqual(kept["reasons"], ["2: could not be read (7z format, hard link, another passphrase or damage)."])
+        self.assertEqual(self.why(), ["2: could not be read (7z format, hard link, another passphrase or damage)."])
+        self.assertEqual(kept["reasons"][0]["files"], [damaged.name, packed.name])
+        self.assertEqual(kept["can_delete"], [])
         self.assertEqual(kept["since"], "2030-01-02T00:00:00+00:00")
         # Deleting them by hand settles it.
         damaged.unlink()
@@ -912,8 +923,8 @@ class OneShotRotationTests(unittest.TestCase):
         for days in (6, 5, 4, 3, 2):
             self.put(days, self.archive("ch"))
         self.night("ch", 1)
-        self.assertEqual(self.kept()["reasons"], ["2: not read yet. Each run reads up to 3."])
-        self.assertTrue(self.kept()["what_to_do"].startswith("Nothing"))
+        self.assertEqual(self.why(), ["2: not read yet. Each run reads up to 3."])
+        self.assertTrue(self.kept()["reasons"][0]["what_to_do"].startswith("Nothing"))
         self.assertEqual(self.night("ch", 1), "ch")
         self.assertIsNone(self.kept())
         # The only newer backup with History cannot be read back.
@@ -921,8 +932,268 @@ class OneShotRotationTests(unittest.TestCase):
         with patch("history_service.scheduled_rotation.local_payload_digest", side_effect=OSError("synthetic")):
             self.night("c", 1)
         self.assertEqual(self.left(), "ch ch c")
-        self.assertIn("could not be read back", " ".join(self.kept()["reasons"]))
-        self.assertIn("find out what is missing", self.kept()["what_to_do"])
+        self.assertEqual(self.why(), [
+            "1: the newest readable backup does not contain History.",
+            "1: a newer backup that replaces them could not be read back.",
+        ])
+        self.assertEqual(self.kept()["can_delete"], [], "its replacement could not be read back")
+
+    # -- following the advice ------------------------------------------------
+
+    def message(self) -> str:
+        """What the last run logged about the files it keeps."""
+        calls = self.logger.log.call_args_list
+        return calls[-1].args[1] % calls[-1].args[2:] if calls else ""
+
+    def good(self) -> list[tuple[Path, set[str]]]:
+        """Every undamaged backup, also with another passphrase or in another folder, and what is in it."""
+        found = []
+        for path in (*self.dest.glob("jbod-*"), *self.root.glob("elsewhere/jbod-*")):
+            try:
+                found.append((path, set(json.loads(path.read_bytes())["contents"])))
+            except ValueError:
+                pass
+        return found
+
+    def follow(self, move: bool) -> str:
+        """Do literally what the message says to do with files. Returns the message."""
+        text = self.message()
+        if not text:
+            return text
+        names = r"jbod-scheduled-backup-[0-9TZ]+-[0-9a-f]{8}(?:\.tar\.zst\.enc|\.7z)"
+        reasons, _, rest = text.partition("If you need the space, you can delete:")
+        delete = rest.partition("Keep:")[0]
+        # That one sentence is the only advice to delete anything.
+        self.assertNotRegex(reasons.replace("could not finish deleting them", ""), r"(?i)delet|remov")
+        keep = set(re.findall(names, text.partition("Keep:")[2]))
+        for name in re.findall(names, delete):
+            self.assertNotIn(name, keep)
+            (self.dest / name).unlink()
+        if move:
+            (self.root / "elsewhere").mkdir(exist_ok=True)
+            for listed, advice in re.findall(r"\d+ \(([^)]*)\): (.*?)(?= \d+ \(jbod|$)", reasons):
+                if "to another folder" in advice:
+                    for name in re.findall(names, listed):
+                        if (self.dest / name).exists():
+                            (self.dest / name).rename(self.root / "elsewhere" / name)
+        return text
+
+    def assert_nothing_lost(self, before: list[tuple[Path, set[str]]]) -> None:
+        after = [contents for _path, contents in self.good()]
+        for path, contents in before:
+            self.assertTrue(any(contents <= other for other in after), f"{path.name} {contents} {self.message()}")
+
+    def fresh(self) -> None:
+        for path in (*self.dest.glob("jbod-*"), *self.root.glob("elsewhere/*"), *self.status_file.parent.iterdir()):
+            path.unlink()
+        self.logger.reset_mock()
+
+    def test_whoever_follows_a_message_keeps_a_copy_of_everything(self) -> None:
+        unread = "could not be read (7z format, hard link, another passphrase or damage)."
+        lacks = "the newest readable backup does not contain "
+        few = "fewer than 2 newer backups contain everything in them."
+
+        def rot(path: Path) -> None:
+            path.write_bytes(b"X" + path.read_bytes()[1:])
+
+        def newest(letter: str) -> Path:
+            return max(p for p, contents in self.good() if letter in contents)
+
+        # Nights, oldest first; what happens then; the last night; what is said; what may be deleted, oldest first.
+        for label, nights, then, last, said, delete in (
+            ("all is well", "ch ch", None, "ch", [], ""),
+            ("History gone", "ch ch c", None, "c", [f"2: {lacks}History."], "ch"),
+            ("SSH keys gone, one of two kinds", "chs ch c", None, "ch", [f"1: {lacks}SSH keys.", f"1: {few}"], "ch"),
+            ("one lacks, one waits", "ch h c", None, "c", [f"2: {lacks}History."], ""),
+            ("one lacks, one only needs time", "chs c ch", None, "ch", [f"1: {lacks}SSH keys."], ""),
+            ("back again", "ch ch c c", None, "ch", [f"1: {few}"], "ch"),
+            ("the newest with History is damaged", "ch ch c", lambda: rot(newest("h")), "c", [f"1: {lacks}History.", f"1: {unread}"], ""),
+            ("another passphrase, dated in the future", "ch c", lambda: self.put(-9000, b'{"contents": "chs", "locked": 1}'), "ch", [f"1: {few}", f"1: {unread}"], "ch"),
+            ("7z", "ch ch", lambda: self.put(50, b'{"contents": "chs"}', ".7z"), "ch", [f"1: {unread}"], ""),
+            ("no real date", "ch ch", lambda: (self.dest / "jbod-scheduled-backup-20269999T999999Z-99999999.tar.zst.enc").write_bytes(b'{"contents": "s"}'), "ch", [f"1: {unread}"], ""),
+            ("dated in the future", "ch ch", lambda: self.put(-9000, b'{"contents": "chs"}'), "ch",
+             ["1: dated later than the backup just made, so they do not count."], ""),
+            ("no room", "ch ch", lambda: (self.put(50, b'{"contents": "chs"}'), setattr(self, "no_space", True)), "ch",
+             ["1: not read, because there is too little room for temporary files."], ""),
+            ("still to be read", "ch ch", lambda: [self.put(50 + n, b'{"contents": "chs"}') for n in range(5)], "ch",
+             [f"2: {lacks}SSH keys.", "2: not read yet. Each run reads up to 3."], "chs"),
+        ):
+            for move in (False, True):
+                with self.subTest(label, move=move):
+                    self.fresh()
+                    self.no_space = False
+                    for letters in nights.split():
+                        self.night(letters, 9)
+                    if then is not None:
+                        then()
+                    before = self.good()
+                    self.logger.reset_mock()
+                    self.night(last, 2)
+                    self.assertEqual(self.why(), said)
+                    self.assertEqual(bool(self.message()), bool(said))
+                    may = (self.kept() or {"can_delete": []})["can_delete"]
+                    words = [json.loads((self.dest / name).read_bytes())["contents"] for name in sorted(may)]
+                    self.assertEqual(" ".join(words), delete)
+                    if said:
+                        quiet = all("not read yet" in reason or "fewer than" in reason for reason in said)
+                        self.assertEqual(self.logger.log.call_args.args[0], logging.INFO if quiet else logging.WARNING)
+                    self.follow(move)
+                    self.assert_nothing_lost(before)
+                    # Without the cause, the next nights end it, or it is still the same reason.
+                    self.no_space = False
+                    self.logger.reset_mock()
+                    self.night("chs", 2)
+                    self.follow(move)
+                    self.assert_nothing_lost(before)
+
+    def test_random_nights_and_a_person_who_follows_every_message(self) -> None:
+        import random
+
+        from history_service.backup_archive.lifecycle import LocalBackupDirectory, local_payload_digest
+        from history_service.scheduled_rotation import REASONS
+
+        rng = random.Random(2065)
+        # File names have a random part, and they decide the order within one second.
+        self.enterContext(patch(
+            "history_service.scheduled_backup.uuid.uuid4", lambda: uuid.UUID(int=rng.getrandbits(128), version=4)
+        ))
+        delete, seen, mixed, deleted = LocalBackupDirectory.delete, set(), 0, 0
+        why = {key: text.split("{")[0] for key, (text, _what, _settles) in REASONS.items()}
+        for _case in range(45):
+            self.fresh()
+            move, start = rng.random() < .3, self.now
+            for _night in range(12):
+                keep = rng.choice([1, 2, 2, 3])
+                files = sorted(self.dest.glob("jbod-*"))
+                event = rng.choice(["", "", "", "rot", "locked", "future", "old", "forget", "other", "no_space",
+                                    "unreadable", "unreadable", "stuck", "clock", "learn"])
+                if event == "rot" and files:
+                    path = rng.choice(files)
+                    path.write_bytes(b"X" + path.read_bytes()[1:])
+                elif event in ("locked", "future", "old", "no_space"):
+                    content = {"contents": rng.choice(["c", "ch", "chs", "s"])} | ({"locked": 1} if event == "locked" else {})
+                    self.put(-rng.randrange(1, 40) if event == "future" else rng.randrange(20, 60), json.dumps(content).encode())
+                elif event == "forget":
+                    self.files_file.unlink(missing_ok=True)
+                elif event == "other" and self.files_file.exists():
+                    # A newer version that uses the same words for something else.
+                    payload = json.loads(self.files_file.read_text()) | {"schema_version": 2}
+                    for entry in payload["archives"].values():
+                        entry["contents"] = ["config_file", "history_db", "ssh_keys"]
+                    self.files_file.write_text(json.dumps(payload))
+                elif event == "clock":
+                    self.now = start - timedelta(days=rng.randrange(1, 9))
+                before = self.good()
+                self.no_space = event == "no_space"
+                self.logger.reset_mock()
+                target = rng.choice(files).name if files else ""
+
+                def digest(record, folder, event=event, target=target):
+                    if event == "unreadable" and record.name >= target:
+                        raise OSError("synthetic")
+                    return local_payload_digest(record, folder)
+
+                def remove(folder, name, event=event):
+                    if event == "stuck":
+                        raise PermissionError("synthetic")
+                    delete(folder, name)
+
+                with patch("history_service.scheduled_rotation.local_payload_digest", digest), patch.object(
+                    LocalBackupDirectory, "delete", remove
+                ):
+                    if event == "learn":
+                        with patch.object(OneShotRotation, "_learn", side_effect=OSError("synthetic")):
+                            self.night(rng.choice(["c", "ch", "ch", "chs"]), keep)
+                    else:
+                        self.night(rng.choice(["c", "ch", "ch", "chs"]), keep)
+                self.assert_nothing_lost(before)
+                now = self.good()
+                text = self.follow(move)
+                self.assert_nothing_lost(before)
+                self.assert_nothing_lost(now)
+                deleted += len(now) - len(self.good())
+                reasons = {key for key, words in why.items() if words in text}
+                mixed += len(reasons) > 1
+                seen |= reasons
+        self.assertEqual(seen, set(REASONS), "every message was followed")
+        self.assertGreater(mixed, 50)
+        self.assertGreater(deleted, 50)
+
+    def test_only_entries_in_the_exact_shape_are_used(self) -> None:
+        good = self.night("ch", 9)
+        self.night("c", 9)
+        first, second = sorted(path.name for path in self.dest.glob("jbod-*"))
+        written = json.loads(self.files_file.read_text())
+        entry = written["archives"][second]
+        lie, content = entry | {"contents": ["config_file", "history_db"]}, (self.dest / second).read_bytes()
+        for label, payload in (
+            ("a newer version", written | {"schema_version": 2, "archives": written["archives"] | {second: lie}}),
+            ("a version that is no number", written | {"schema_version": True, "archives": written["archives"] | {second: lie}}),
+            ("no version", {"archives": written["archives"] | {second: lie}}),
+            *(
+                (f"an entry with {change}", written | {"archives": written["archives"] | {second: lie | change}})
+                for change in ({"new": 1}, {"tries": 0}, {"size": True}, {"sha256": "0"}, {"contents": lie["contents"] * 2},
+                               {"contents": [*lie["contents"], 1]}, {"contents": "history_db"})
+            ),
+            ("a list", written | {"archives": [lie]}),
+        ):
+            with self.subTest(label):
+                for path in self.dest.glob("jbod-*"):
+                    if path.name not in (first, second):
+                        path.unlink()
+                (self.dest / second).write_bytes(content)
+                self.files_file.write_text(json.dumps(payload))
+                self.night("c", 1)
+                self.assertTrue((self.dest / first).exists(), good)
+
+    def test_after_publication_nothing_turns_the_run_into_a_failure(self) -> None:
+        for days in (3, 2):
+            self.put(days, self.archive("ch"))
+        reading, module = self.preflight, "history_service.scheduled_rotation."
+
+        def vanish(path: Path, **options: object) -> dict[str, object]:
+            if options["expected_groups"] is None:
+                Path(path).unlink()
+            return reading(path, **options)  # type: ignore[arg-type]
+
+        full = OSError(28, "synthetic")
+        for count, (label, change, problem) in enumerate((
+            ("a file disappears", patch.object(self, "preflight", vanish), None),
+            ("reading fails", patch.object(OneShotRotation, "_learn", side_effect=ValueError("synthetic")), "reading older backups"),
+            ("no room to decide", patch(module + "tempfile.TemporaryDirectory", side_effect=full), "deleting older backups"),
+            ("the report fails", patch.object(OneShotRotation, "_report", side_effect=full), None),
+        ), start=1):
+            with self.subTest(label):
+                self.put(4, self.archive("ch"))
+                self.logger.reset_mock()
+                with change:
+                    self.night("ch", 1)
+                status = read_scheduled_backup_status(self.status_file)
+                assert status is not None
+                self.assertEqual((status["success_count"], status["failure_count"], status["last_error_code"]), (count, 0, None))
+                self.assertTrue((self.dest / status["last_artifact_name"]).exists())
+                self.assertEqual(self.logger.error.called, label != "a file disappears")
+                self.assertFalse(self.logger.warning.called)
+                found = json.loads(self.files_file.read_text())["problem"]
+                self.assertEqual(found and found["error"].split(":")[0], problem)
+        self.night("ch", 1)
+        self.assertIsNone(json.loads(self.files_file.read_text())["problem"])
+        # The status file cannot be written a second time.
+        with patch.object(ScheduledBackupRunner, "_write_status", side_effect=[None, full]) as writes:
+            with self.assertLogs("history_service.scheduled_backup", logging.ERROR):
+                self.night("ch", 1)
+        self.assertEqual(writes.call_count, 2)
+
+    def test_the_new_backup_stays_and_dates_in_the_future_take_no_place(self) -> None:
+        for days in (-9000, -9001):
+            self.put(days, self.archive("ch"))
+        for keep in (1, 2):
+            for _ in range(4):
+                self.night("ch", keep)
+                status = read_scheduled_backup_status(self.status_file)
+                assert status is not None
+                self.assertTrue((self.dest / status["last_artifact_name"]).exists())
+            self.assertEqual(self.left(), " ".join(["ch"] * (keep + 2)), "the limit of good ones, and these two")
 
     def test_a_run_killed_while_reading_has_recorded_its_backup_and_moves_on(self) -> None:
         bad = self.put(5, self.archive("ch"))
@@ -948,7 +1219,7 @@ class OneShotRotationTests(unittest.TestCase):
             self.assertEqual(status["success_count"], run)
         # Two attempts are enough. The archive stays, and the others rotate again.
         self.assertEqual(self.night("ch", 1), "ch ch")
-        self.assertEqual(self.kept()["files"], [bad.name])
+        self.assertEqual(self.kept()["reasons"][0]["files"], [bad.name])
 
     def test_a_kill_at_any_step_never_costs_a_backup_that_is_still_needed(self) -> None:
         """Fork the job and end it, without any clean-up, at each file operation in turn."""
@@ -1403,7 +1674,10 @@ class BackupJobsReadOnlyHistoryTests(unittest.TestCase):
                         self.assertIsNone(report)
                         continue
                     self.assertEqual((report["count"], report["since"]), (2, "2026-09-04T00:00:00+00:00"))
-                    self.assertEqual(report["reasons"], ["2: the newest backup does not contain History."])
+                    [reason] = report["reasons"]
+                    self.assertEqual(reason["why"], "the newest readable backup does not contain History.")
+                    self.assertEqual(report["can_delete"], [min(old)])
+                    self.assertIn(max(old), report["keep"])
                     # Two new backups with History, and the old ones may go.
                     for path in self.db.parent.glob("history.db*"):
                         path.unlink()

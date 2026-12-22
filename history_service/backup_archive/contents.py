@@ -30,6 +30,9 @@ GROUP_LABELS = {
     "runtime_overrides_file": "Runtime overrides",
     "slot_detail_file": "Slot details",
     "sas_fabric_alias_file": "SAS aliases",
+    "ssh_keys": "SSH keys",
+    "tls_trust": "Certificates",
+    "known_hosts": "Known hosts",
 }
 
 
@@ -63,7 +66,8 @@ def history_is_empty(history: Path | bytes) -> bool:
                 "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite!_%' ESCAPE '!' "
                 "AND name NOT IN ('history_maintenance_state', 'history_table_counts')"
             ).fetchall()
-            return not any(connection.execute(f'SELECT 1 FROM "{name}" LIMIT 1').fetchone() for (name,) in tables)
+            quoted = [name.replace('"', '""') for (name,) in tables]
+            return not any(connection.execute(f'SELECT 1 FROM "{name}" LIMIT 1').fetchone() for name in quoted)
     except (OSError, sqlite3.Error):
         return False
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 import errno
 import logging
 import re
+import sqlite3
 import tempfile
 import time
 from collections.abc import Callable
@@ -21,14 +22,18 @@ from typing import Any
 
 from history_service.backup_archive.catalog import LOCAL_LOCATION, ArtifactCatalog, ArtifactRecord
 from history_service.backup_archive.contents import GROUP_LABELS, HISTORY_GROUP
+from history_service.backup_archive.errors import describe_error
 from history_service.backup_archive.lifecycle import (
+    GroomingPlan,
     LifecycleManager,
     LocalBackupDirectory,
     RetentionRule,
+    deletion_plan,
     local_payload_digest,
 )
 from history_service.backup_capacity import NoSpaceError
 
+SCHEMA_VERSION = 1
 # Older archives read per run, and when a run stops starting another one.
 READS_PER_RUN = 3
 READ_SECONDS = 15 * 60
@@ -36,11 +41,50 @@ READ_SECONDS = 15 * 60
 MAX_TRIES = 2
 # Entries kept for archives that are out of sight, as on a drive that is not mounted.
 ABSENT_ENTRIES = 200
-ADVICE = (
-    "If new backups should contain more, find out what is missing and why. "
-    "If you no longer need the older files, move or delete them yourself."
-)
-NO_ADVICE = "Nothing. This settles itself in the next runs."
+# Why a file stays: the reason, what a person can do, and whether it settles itself.
+# No advice here says to delete anything. Only ``can_delete`` does, and deletion_plan fills it.
+REASONS = {
+    "missing": (
+        "the newest readable backup does not contain {parts}.",
+        "Find out why new backups lack it. If that is on purpose, move these files to another folder.",
+        False,
+    ),
+    "fewer": (
+        "fewer than {keep} newer backups contain everything in them.",
+        "Nothing. They go once enough newer backups do.",
+        True,
+    ),
+    "unreadable": (
+        "could not be read (7z format, hard link, another passphrase or damage).",
+        "Check them in Admin with the passphrase they were made with. "
+        "If they cannot be read there either, move them to another folder.",
+        False,
+    ),
+    "waiting": ("not read yet. Each run reads up to {reads}.", "Nothing. The next runs read them.", True),
+    "no_space": (
+        "not read, because there is too little room for temporary files.",
+        "Make room on that drive, but keep these files: nobody has checked what is in them.",
+        False,
+    ),
+    "not_read": ("not read, because the job had a problem.", "See the problem in the log.", False),
+    "later": (
+        "dated later than the backup just made, so they do not count.",
+        "Check the clock of this machine. If it is right, move these files to another folder.",
+        False,
+    ),
+    "unconfirmed": (
+        "a newer backup that replaces them could not be read back.",
+        "Check the drive that holds the backups. The next run tries again.",
+        False,
+    ),
+    "failed": (
+        "newer backups replace them, but the job could not finish deleting them.",
+        "See the log, and check the permissions of the backup folder. The next run tries again.",
+        False,
+    ),
+}
+# File names per list in the log. The file beside the status file has all of them.
+LOG_NAMES = 5
 logger = logging.getLogger(__name__)
 
 
@@ -48,51 +92,62 @@ def _created_at(name: str) -> datetime:
     return datetime.strptime(name.split("-")[3], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
 
 
-def _valid(entry: object) -> bool:
+def _valid(name: str, entry: object) -> bool:
+    """True only for an entry in exactly the shape that this version writes."""
     if not isinstance(entry, dict) or type(entry.get("size")) is not int or entry["size"] < 0:
         return False
-    if "contents" not in entry:
-        return type(entry.get("tries")) is int
-    contents, digest = entry["contents"], entry.get("sha256")
+    if entry.keys() == {"size", "tries"}:
+        return type(entry["tries"]) is int and 0 <= entry["tries"] <= MAX_TRIES
+    if entry.keys() != {"size", "sha256", "contents"}:
+        return False
+    contents, digest = entry["contents"], entry["sha256"]
+    try:
+        _created_at(name)
+    except (IndexError, ValueError):
+        return False
     return (
         isinstance(contents, list)
-        and all(isinstance(group, str) for group in contents)
+        and all(isinstance(group, str) and group for group in contents)
+        and len(set(contents)) == len(contents)
         and isinstance(digest, str)
         and re.fullmatch(r"[0-9a-f]{64}", digest) is not None
     )
 
 
-def _entry(size: int, checked: object) -> dict[str, Any]:
+def _entry(name: str, size: int, checked: object) -> dict[str, Any]:
     """What one checked archive contains. A History without a single reading is nothing to lose."""
     found = checked if isinstance(checked, dict) else {}
     contents = found.get("contents")
     if isinstance(contents, list) and found.get("history_empty"):
         contents = [group for group in contents if group != HISTORY_GROUP]
     entry = {"size": size, "sha256": found.get("sha256"), "contents": contents}
-    return entry if _valid(entry) else {"size": size, "tries": 0}
+    return entry if _valid(name, entry) else {"size": size, "tries": 0}
+
+
+def _since(kept: object) -> str | None:
+    try:
+        since = kept["since"]  # type: ignore[index]
+        datetime.fromisoformat(since)
+    except (KeyError, TypeError, ValueError):
+        return None
+    return since
+
+
+def _names(names: list[str]) -> str:
+    more = len(names) - LOG_NAMES
+    return ", ".join(names[:LOG_NAMES]) + (f" and {more} more" if more > 0 else "")
 
 
 def _out_of_space(exc: BaseException | None) -> bool:
     while exc is not None:
-        if isinstance(exc, NoSpaceError) or getattr(exc, "errno", None) in (errno.ENOSPC, errno.EDQUOT):
+        if (
+            isinstance(exc, NoSpaceError)
+            or getattr(exc, "errno", None) in (errno.ENOSPC, errno.EDQUOT)
+            or getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL
+        ):
             return True
         exc = exc.__cause__ or exc.__context__
     return False
-
-
-class _Folder(LocalBackupDirectory):
-    """Keeps the error of a failed deletion, so that the job fails with it as before."""
-
-    error: OSError | None = None
-
-    def delete(self, name: str) -> None:
-        try:
-            super().delete(name)
-        except FileNotFoundError:
-            raise
-        except OSError as exc:
-            self.error = exc
-            raise
 
 
 @dataclass
@@ -105,133 +160,231 @@ class OneShotRotation:
     save: Callable[[dict[str, Any]], None]
     archives: dict[str, dict[str, Any]] = field(init=False)
     kept: dict[str, Any] | None = field(init=False)
-    unconfirmed: bool = field(init=False, default=False)
+    # The first step of this run that failed after the new backup was in place.
+    problem: dict[str, str] | None = field(init=False, default=None)
+    no_space: bool = field(init=False, default=False)
+    learned: bool = field(init=False, default=False)
+    # Size and SHA-256 read back in this run, and the archives where that failed.
+    read_back: dict[str, tuple[int, str]] = field(init=False, default_factory=dict)
+    unconfirmed: set[str] = field(init=False, default_factory=set)
+    removed: int = field(init=False, default=0)
 
     def __post_init__(self) -> None:
         payload = self.load() or {}
-        archives, kept = payload.get("archives"), payload.get("kept")
-        self.archives = {k: v for k, v in archives.items() if _valid(v)} if isinstance(archives, dict) else {}
-        self.kept = kept if isinstance(kept, dict) and isinstance(kept.get("since"), str) else None
+        # Another version may mean something else by the same words. The archives are then read again.
+        if type(payload.get("schema_version")) is not int or payload["schema_version"] != SCHEMA_VERSION:
+            payload = {}
+        archives = payload.get("archives")
+        self.archives = {k: v for k, v in archives.items() if _valid(k, v)} if isinstance(archives, dict) else {}
+        since = _since(payload.get("kept"))
+        self.kept = {"since": since} if since else None
 
     def remember(self, name: str, size: int, checked: object) -> None:
         """Save what a new archive contains, before its final name exists."""
-        self.archives[name] = _entry(size, checked)
+        self.archives[name] = _entry(name, size, checked)
         self._save()
 
     def run(self, passphrase: str, published: str, size: int, digest: str, now: datetime) -> int:
-        """Read a few older archives, delete what the rule allows and say what stays. Returns the number deleted."""
-        self._learn(passphrase)
-        removed = self._rotate(published, (size, digest), now)
-        self._report(now)
-        return removed
+        """Read a few older archives, delete what the rule allows and say what stays. Returns the number deleted.
 
-    def _files(self) -> list[Path]:
-        """This job's archives, newest first. Links and other files are left out."""
-        return sorted((p for p in self.folder.iterdir() if self.owned(p)), key=lambda p: p.name, reverse=True)
+        The new backup is in place, so an error here is a problem of its own and is never raised.
+        """
+        self.read_back[published] = (size, digest)
+        for step, action in (
+            ("reading older backups", lambda: self._learn(passphrase)),
+            ("deleting older backups", lambda: self._rotate(published, now)),
+            ("reporting on older backups", lambda: self._report(published, now)),
+        ):
+            try:
+                action()
+            except Exception as exc:  # noqa: BLE001 - logged and written down below
+                advice = (
+                    "Make room on the drives for backups, status and temporary files. Keep the backups."
+                    if _out_of_space(exc) else "See the log. The next run tries again."
+                )
+                self.problem = self.problem or {"error": f"{step}: {describe_error(exc)}", "what_to_do": advice}
+                logger.error("The new backup is fine, but %s failed: %s. %s", step, describe_error(exc), advice)
+        return self.removed
 
-    def _state(self, path: Path) -> dict[str, Any]:
-        entry, size = self.archives.get(path.name), path.lstat().st_size
-        return entry if entry is not None and entry["size"] == size else {"size": size, "tries": 0}
+    def _files(self) -> dict[str, dict[str, Any]]:
+        """This job's archives and what is known about each, newest first. Links and other files are left out."""
+        found = {}
+        for path in sorted(self.folder.iterdir(), key=lambda p: p.name, reverse=True):
+            try:
+                size = path.lstat().st_size if self.owned(path) else None
+            except FileNotFoundError:
+                continue
+            if size is not None:
+                entry = self.archives.get(path.name)
+                found[path.name] = entry if entry and entry["size"] == size else {"size": size, "tries": 0}
+        return found
+
+    def _records(self, files: dict[str, dict[str, Any]], published: str) -> list[ArtifactRecord]:
+        """The archives that count, newest first: known contents, and not dated after the new one.
+
+        So the new archive is always the newest here, also after the clock was set back.
+        """
+        return [
+            ArtifactRecord(
+                artifact_id=name, backup_class="full", location=LOCAL_LOCATION, name=name,
+                created_at=_created_at(name), size=entry["size"], sha256=entry["sha256"],
+                verified=True, contents=frozenset(entry["contents"]),
+            )
+            for name, entry in files.items() if "contents" in entry and name <= published
+        ]
 
     def _learn(self, passphrase: str) -> None:
         stop = time.monotonic() + READ_SECONDS
-        unread = [path for path in self._files() if self._state(path).get("tries", MAX_TRIES) < MAX_TRIES]
-        for path in [path for path in unread if path.suffix == ".7z"]:
-            unread.remove(path)
-            self.archives[path.name] = self._state(path) | {"tries": MAX_TRIES}
-        for path in unread[:READS_PER_RUN]:
+        unread = [name for name, entry in self._files().items() if entry.get("tries", MAX_TRIES) < MAX_TRIES]
+        for name in [name for name in unread if name.endswith(".7z")]:
+            unread.remove(name)
+            self._give_up(name)
+        for name in unread[:READS_PER_RUN]:
+            before = self._files().get(name)
+            if before is None:
+                continue
             if time.monotonic() >= stop:
                 break
-            before = self._state(path)
             # Saved first: a run that is killed while reading must not try the same archive for ever.
-            self.archives[path.name] = before | {"tries": before["tries"] + 1}
+            self.archives[name] = before | {"tries": before["tries"] + 1}
             self._save()
+            path = self.folder / name
             try:
                 checked = self.service.preflight_scheduled_bundle_file(
-                    path, passphrase=passphrase, expected_groups=None, archived_at=_created_at(path.name)
+                    path, passphrase=passphrase, expected_groups=None, archived_at=_created_at(name)
                 )
             except Exception as exc:  # noqa: BLE001 - an archive that cannot be read stays
                 if _out_of_space(exc):
-                    self.archives[path.name] = before
-                    logger.warning("Older backups were not checked: too little free disk space.")
+                    self.archives[name] = before
+                    self.no_space = True
                     break
+                if not path.exists():
+                    continue
                 if not isinstance(exc, (OSError, MemoryError)):
-                    self.archives[path.name]["tries"] = MAX_TRIES
-                logger.warning("Older backup %s could not be read (%s).", path.name, type(exc).__name__)
+                    self._give_up(name)
+                logger.warning("Older backup %s could not be read (%s).", name, type(exc).__name__)
             else:
-                self.archives[path.name] = _entry(before["size"], checked)
+                self.archives[name] = _entry(name, before["size"], checked)
+        self.learned = True
 
-    def _rotate(self, published: str, fresh: tuple[int, str], now: datetime) -> int:
+    def _give_up(self, name: str) -> None:
+        entry = self._files().get(name)
+        if entry is not None:
+            self.archives[name] = {"size": entry["size"], "tries": MAX_TRIES}
+
+    def _digest(self, record: ArtifactRecord, target: Any) -> tuple[int, str]:
+        if record.name not in self.read_back:
+            try:
+                self.read_back[record.name] = local_payload_digest(record, target)
+            except Exception:
+                self.unconfirmed.add(record.name)
+                raise
+        return self.read_back[record.name]
+
+    def _rotate(self, published: str, now: datetime) -> None:
         """Let the scheduler's own code decide, read back and delete, over a catalogue made for this run."""
-        files = [path for path in self._files() if "contents" in self._state(path)]
-        if len(files) <= self.keep:
-            return 0
-        folder = _Folder(self.folder)
+        records = self._records(self._files(), published)
+        if len(records) <= self.keep:
+            return
+        folder = LocalBackupDirectory(self.folder)
         with tempfile.TemporaryDirectory(prefix="scheduled-backup-rotation-") as scratch:
             with ArtifactCatalog(Path(scratch) / "catalog.sqlite3") as catalog:
-                for path in files:
-                    entry = self._state(path)
-                    catalog.add(ArtifactRecord(
-                        artifact_id=path.name, backup_class="full", location=LOCAL_LOCATION, name=path.name,
-                        created_at=_created_at(path.name), size=entry["size"], sha256=entry["sha256"],
-                        verified=True, contents=frozenset(entry["contents"]),
-                    ))
-                manager = LifecycleManager(
-                    catalog, (RetentionRule("full", LOCAL_LOCATION, self.keep),),
-                    # The new archive was read back when it was published.
-                    payload_digest=lambda r, target: fresh if r.name == published else local_payload_digest(r, target),
-                )
+                for record in records:
+                    catalog.add(record)
+                manager = LifecycleManager(catalog, (self._rule(self.keep),), payload_digest=self._digest)
                 result = manager.apply(manager.plan(now), lambda _location: folder, actor="one-shot", now=lambda: now)
-        for record in result.downgraded:
-            self.archives[record.name] = {"size": record.size, "tries": MAX_TRIES}
-        if folder.error is not None:
-            raise folder.error
-        if result.error:
-            self.unconfirmed = True
-            logger.warning("Older backups were not deleted: %s", result.error)
-        return len(result.deleted)
+                self.removed = len(result.deleted)
+                for record in result.downgraded:
+                    self._give_up(record.name)
+                if result.error:
+                    logger.warning("Older backups were not deleted: %s", result.error)
 
-    def _report(self, now: datetime) -> None:
-        files = self._files()
-        extra = files[self.keep :]
-        previous, self.kept = self.kept, None
-        if extra:
-            states = [self._state(path) for path in extra]
-            waiting = sum(state.get("tries", MAX_TRIES) < MAX_TRIES for state in states)
-            unknown = sum("contents" not in state for state in states) - waiting
-            held = [set(state["contents"]) for state in states if "contents" in state]
-            missing = set().union(*held) - set(self._state(files[0]).get("contents", ()))
-            reasons = []
-            if held:
-                parts = ", ".join(GROUP_LABELS.get(group, group) for group in sorted(missing))
-                reasons.append(
-                    f"{len(held)}: the newest backup does not contain {parts}." if parts
-                    else f"{len(held)}: fewer than {self.keep} newer backups are known to contain everything in them."
-                )
-            if unknown:
-                reasons.append(f"{unknown}: could not be read (7z format, hard link, another passphrase or damage).")
-            if waiting:
-                reasons.append(f"{waiting}: not read yet. Each run reads up to {READS_PER_RUN}.")
-            if self.unconfirmed:
-                reasons.append("A newer backup could not be read back. Check the drive.")
-            # Without one of these, enough new backups or the next reads let the older ones go.
-            stuck = bool(missing or unknown or self.unconfirmed)
-            self.kept = {
-                "count": len(extra),
-                "since": previous["since"] if previous else now.isoformat(),
-                "reasons": reasons,
-                "what_to_do": ADVICE if stuck else NO_ADVICE,
-                "files": [path.name for path in extra],
+    @staticmethod
+    def _rule(keep: int) -> RetentionRule:
+        return RetentionRule("full", LOCAL_LOCATION, keep)
+
+    def _decide(self, records: list[ArtifactRecord], keep: int, now: datetime, **options: Any) -> GroomingPlan:
+        return deletion_plan(records, {r.name: r.contents or frozenset() for r in records}, self._rule(keep), now, **options)
+
+    def _good(self, record: ArtifactRecord) -> bool:
+        """Read one archive back. One that does not match is not known any more."""
+        try:
+            matches = self._digest(record, LocalBackupDirectory(self.folder)) == (record.size, record.sha256)
+        except Exception:  # noqa: BLE001 - noted in ``unconfirmed``
+            return False
+        if not matches:
+            self._give_up(record.name)
+        return matches
+
+    def _report(self, published: str, now: datetime) -> None:
+        while True:
+            files = self._files()
+            records = self._records(files, published)
+            plan = self._decide(records, self.keep, now)
+            due = {item.record.name: item for item in plan.items}
+            guarded = {item.record.name for item in plan.guarded}
+            # The same rule with a limit of one: what is left is the newest with something in it.
+            spare = {
+                item.record.name: item.witnesses[0]
+                for item in self._decide(records, 1, now, unreadable=self.unconfirmed).items
             }
+            # Nobody is told to delete a file before its replacement was read back.
+            if all(self._good(spare[name]) for name in (*due, *guarded) if name in spare):
+                break
+        newest = records[0].contents or frozenset() if records else frozenset()
+        found: dict[str, list[str]] = {}
+        missing: set[str] = set()
+        for name, entry in files.items():
+            if "contents" not in entry:
+                unread = "no_space" if self.no_space else "waiting" if self.learned else "not_read"
+                reason = unread if entry["tries"] < MAX_TRIES else "unreadable"
+            elif name > published:
+                reason = "later"
+            elif name in due:
+                blocked = any(record.name in self.unconfirmed for record in due[name].witnesses)
+                reason = "unconfirmed" if blocked else "failed"
+            elif name in guarded:
+                lacks = set(entry["contents"]) - newest
+                missing |= lacks
+                reason = "missing" if lacks else "fewer"
+            else:
+                continue
+            found.setdefault(reason, []).append(name)
+        since = self.kept["since"] if self.kept else now.isoformat()
+        self.kept = None
+        if found:
+            parts = ", ".join(GROUP_LABELS.get(group, group) for group in sorted(missing))
+            reasons = [
+                {
+                    "count": len(found[key]),
+                    "why": why.format(parts=parts, keep=self.keep, reads=READS_PER_RUN),
+                    "what_to_do": what,
+                    "files": found[key],
+                }
+                for key, (why, what, _settles) in REASONS.items() if key in found
+            ]
+            can_delete = [name for name in (*due, *guarded) if name in spare]
+            keep = [r.name for r in records if r.name not in spare] + found.get("later", [])
+            self.kept = {
+                "count": sum(len(names) for names in found.values()), "since": since,
+                "reasons": reasons, "can_delete": can_delete, "keep": keep,
+            }
+            text = [f"{r['count']} ({_names(r['files'])}): {r['why']} {r['what_to_do']}" for r in reasons]
+            if can_delete:
+                text.append(f"If you need the space, you can delete: {_names(can_delete)}.")
+            if keep:
+                text.append(f"Keep: {_names(keep)}.")
             logger.log(
-                logging.WARNING if stuck else logging.INFO,
-                "Older backups kept beyond the limit of %d: %d, since %s. %s %s",
-                self.keep, len(extra), self.kept["since"], " ".join(reasons), self.kept["what_to_do"],
+                logging.INFO if all(REASONS[key][2] for key in found) else logging.WARNING,
+                "Backup files kept besides the newest %d readable ones: %d, since %s. %s",
+                self.keep, self.kept["count"], since, " ".join(text),
             )
         self._save()
 
     def _save(self) -> None:
-        there = {path.name for path in self._files()}
+        there = self._files().keys()
         for name in sorted(self.archives.keys() - there)[:-ABSENT_ENTRIES]:
             del self.archives[name]
-        self.save({"schema_version": 1, "kept": self.kept, "archives": self.archives})
+        self.save({
+            "schema_version": SCHEMA_VERSION, "problem": self.problem, "kept": self.kept, "archives": self.archives,
+        })

@@ -270,24 +270,37 @@ that have it.
   up to three per run, newest first. With 30 old archives this takes about ten
   runs, and up to eight more archives than the limit can be there meanwhile. One
   read takes about as long, and as much temporary space, as checking the new
-  backup. If there is no room, the runner tries again next time.
-- **An archive that cannot be read stays,** and does not count as a replacement.
-  That is so for a `.7z` file the runner did not remember, a hard-linked file,
-  another passphrase, or damage. Delete such files yourself when you no longer
-  need them.
+  backup. If there is no room, the runner says so and tries again next time.
+- **An archive that cannot be read stays,** and does not count as a replacement
+  or towards the limit. That is so for a `.7z` file the runner did not remember,
+  a hard-linked file, another passphrase, or damage. It may still hold the only
+  copy of something, so check it in Admin with the passphrase it was made with.
+- **An archive dated later than the backup just made stays too,** and does not
+  count either. So the new backup always stays, also after the clock was wrong.
 - **A History without a single reading or event does not count as History.** An
   installation that never used History rotates as usual, and an empty database
   that replaced a lost one does not push out the good backups.
 - Links and files with other names are never touched.
 
-If more archives than the limit stay, the log and `scheduled-backup-files.json`
-say how many, since when, why, and what to do. `scheduled-backup.json` keeps its
-format, so an older app version can still read it. If you stopped using a file or
-History on purpose, move or delete the listed archives yourself. To have the
-runner read all archives again, for example after correcting the passphrase,
-delete `scheduled-backup-files.json`; `.7z` archives are then unknown.
+If other archives stay besides the newest readable ones, the log and
+`scheduled-backup-files.json` say how many, since when, and for each reason why
+and what to do. They also give two lists:
 
-If the disk is full, the backup fails before anything is removed.
+- **Can be deleted** (`can_delete`): if you need the space. A newer archive that
+  contains everything in them was read back in the same run. The list is true for
+  that run, so use the latest one.
+- **Keep** (`keep`): the newest readable archive with something in it, or one
+  with a date that cannot be right.
+
+The log shows up to five names per list; the file has all of them. If you stopped
+using a file or History on purpose, move the listed archives to another folder.
+`scheduled-backup.json` keeps its format, so an older app version can still read
+it. To have the runner read all archives again, for example after correcting the
+passphrase, delete `scheduled-backup-files.json`; `.7z` archives are then unknown.
+
+If the disk is full, the backup fails before anything is removed. Once the new
+backup is saved, an error while reading or removing older ones does not make the
+run fail. It is in the log and under `problem` in `scheduled-backup-files.json`.
 
 ### If History is missing, empty or damaged
 
