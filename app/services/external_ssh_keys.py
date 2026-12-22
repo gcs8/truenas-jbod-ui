@@ -12,6 +12,8 @@ from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
 
 _MAX_BYTES = 16384
+_MANUAL_MAX_BYTES = 64 * 1024
+_MANUAL_INVALID = "Cannot verify the selected SSH key file in Admin."
 _NAME = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}")
 _INVALID = "External SSH key unavailable or invalid. Refresh the key list and check the platform public keys."
 
@@ -204,22 +206,27 @@ class ExternalSSHKeys:
 
     def read_manual(self, path: Path) -> bytes:
         """Recheck the actual open file before the legacy reader consumes it."""
-        if not (self.public or self.runtime):
-            return path.read_bytes()
         try:
+            info = path.stat()
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError(_MANUAL_INVALID)
             flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
             with os.fdopen(os.open(path, flags), "rb") as stream:
                 fd = stream.fileno()
                 opened = os.fstat(fd)
-                target = os.readlink(f"/proc/self/fd/{fd}")
-                if not stat.S_ISREG(opened.st_mode) or not os.path.isabs(target):
-                    raise ValueError(_INVALID)
-                self.check_path(target)
-                if not os.path.samestat(opened, os.stat(target)):
-                    raise ValueError(_INVALID)
-                return stream.read()
+                if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(info, opened):
+                    raise ValueError(_MANUAL_INVALID)
+                if self.public or self.runtime:
+                    target = os.readlink(f"/proc/self/fd/{fd}")
+                    if not os.path.isabs(target) or not os.path.samestat(opened, os.stat(target)):
+                        raise ValueError(_MANUAL_INVALID)
+                    self.check_path(target)
+                content = stream.read(_MANUAL_MAX_BYTES + 1)
+                if len(content) > _MANUAL_MAX_BYTES:
+                    raise ValueError("The selected SSH key file exceeds 64 KiB.")
+                return content
         except OSError:
-            raise ValueError("Cannot verify the selected SSH key file in Admin.") from None
+            raise ValueError(_MANUAL_INVALID) from None
 
     def resolve(self, name: str | None, expected: str | None) -> tuple[str, str]:
         # Resolve only a validated name in the current directory snapshot. A

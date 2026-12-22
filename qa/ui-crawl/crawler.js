@@ -169,6 +169,13 @@ class Crawler {
       const owner = finish(request);
       const failure = request.failure()?.errorText || "failed";
       if (/ERR_BLOCKED_BY_CLIENT|blockedbyclient/i.test(failure)) return; // recorded by the guard
+      // History can start another poll after the quiet interval, while navigation
+      // retires its document. A poll that missed settlement is still a failure.
+      if (owner?.retiring && !owner.timedOut && owner.record.page === "history" && failure === "net::ERR_ABORTED"
+          && request.method() === "GET" && request.resourceType() === "fetch" && !request.redirectedFrom?.()) {
+        const url = new URL(request.url());
+        if (this.guard.serviceFor(url) === "history" && url.href === `${url.origin}/healthz`) return;
+      }
       const retirementAbort = owner?.retiring && owner.timedOut?.has(request) && /ERR_ABORTED/.test(failure);
       this.documentFinding(owner, "request-failed", "error", `${requestName(request)} ${failure}`,
         retirementAbort ? { during: "document-retirement" } : undefined);

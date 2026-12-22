@@ -759,7 +759,7 @@ class AdminCleanupNoAnswerTests(SchedulerTestBase):
 
         status, payload = self.apply(self.plan_token(bridge))
 
-        self.assertTrue(bridge.apply_finished.is_set())
+        self.assertTrue(bridge.apply_finished.wait(HANG_TIMEOUT_SECONDS))
         self.assertIsNone(scheduler.running)
         grooming = scheduler.library()["grooming"]
         self.assertTrue(grooming["ok"])
@@ -782,8 +782,8 @@ class AdminCleanupNoAnswerTests(SchedulerTestBase):
 
         with patch.object(scheduler_service, "_scratch_free_bytes", return_value=0):
             status, payload = self.apply(token)
+            self.assertTrue(bridge.apply_finished.wait(HANG_TIMEOUT_SECONDS))
 
-        self.assertTrue(bridge.apply_finished.is_set())
         self.assertIsNone(scheduler.running)
         grooming = scheduler.library()["grooming"]
         self.assertFalse(grooming["ok"])
@@ -800,7 +800,7 @@ class AdminCleanupNoAnswerTests(SchedulerTestBase):
 
         status, payload = self.apply(token)
 
-        self.assertTrue(entered.is_set())
+        self.assertTrue(entered.wait(HANG_TIMEOUT_SECONDS))
         # The scheduler is running it, but the route does not ask and does not say.
         self.assertEqual(status, 202, payload)
         self.assertEqual(payload, NO_ANSWER)
@@ -827,7 +827,7 @@ class AdminCleanupNoAnswerTests(SchedulerTestBase):
         with patch.object(scheduler, "_reserve", stalled):
             try:
                 status, payload = self.apply(token)
-                self.assertTrue(entered.is_set())
+                self.assertTrue(entered.wait(HANG_TIMEOUT_SECONDS))
                 self.assertIsNone(scheduler.running)
                 self.assertNotIn(token, scheduler._plans)
                 self.assertTrue((self._paths.local_dir / older.name).exists())

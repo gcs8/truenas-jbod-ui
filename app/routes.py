@@ -1319,6 +1319,7 @@ def build_router() -> APIRouter:
     ) -> JSONResponse:
         registry = get_inventory_registry()
         service = registry.get_service(system_id)
+        refreshed_since_request = service.track_running_source_refresh()
         await ensure_slot_bounds(slot, service, enclosure_id)
         add_perf_metadata(system_id=service.system.id, platform=service.system.truenas.platform, slot=slot, enclosure_id=enclosure_id)
         mapping_payload = {
@@ -1347,7 +1348,9 @@ def build_router() -> APIRouter:
         # The view before this change, in case the readback cannot finish (#1125).
         before_change = service.peek_cached_snapshot(selected_enclosure_id=enclosure_id, exact=True)
         led_warning = None
-        led_changed = False
+        # A dispatched clear needs fresh sources even if the pre-write read
+        # joined a refresh. Only a confirmed pre-dispatch refusal is exempt.
+        led_may_have_changed = payload.clear_identify_after_save
         if payload.clear_identify_after_save:
             try:
                 led_result = await service.set_slot_led(
@@ -1356,25 +1359,26 @@ def build_router() -> APIRouter:
                     selected_enclosure_id=enclosure_id,
                     invalidate_snapshot=False,
                 )
-                led_changed = True
                 if led_result.get("partial"):
                     led_warning = (
                         "Saved mapping, but the identify LED clear was only partially confirmed; "
                         "another path failed and may still be lit."
                     )
             except Exception as exc:  # noqa: BLE001 - surface as non-fatal warning.
+                led_may_have_changed = getattr(exc, "not_dispatched", False) is not True
                 log_failure(logger, "Mapping identify-light clear", exc, identifiers={"bay": str(slot)})
                 led_warning = "Saved mapping, but failed to clear the identify LED; see application logs."
 
         service.invalidate_physical_enclosure_snapshot_cache(
             reason="route.save_mapping",
             enclosure_id=mapping.enclosure_id,
-            invalidate_source_bundle=led_changed,
+            invalidate_source_bundle=led_may_have_changed,
         )
         snapshot, readback_warning = await readback_after_write(
             service,
             enclosure_id=enclosure_id,
             force_refresh=True,
+            reuse_sources=not led_may_have_changed and refreshed_since_request(),
             fallback=before_change,
             change="Saved the bay assignment.",
         )
@@ -1399,6 +1403,7 @@ def build_router() -> APIRouter:
     ) -> JSONResponse:
         registry = get_inventory_registry()
         service = registry.get_service(system_id)
+        refreshed_since_request = service.track_running_source_refresh()
         await ensure_slot_bounds(slot, service, enclosure_id)
         add_perf_metadata(system_id=service.system.id, platform=service.system.truenas.platform, slot=slot, enclosure_id=enclosure_id)
         try:
@@ -1426,6 +1431,7 @@ def build_router() -> APIRouter:
             service,
             enclosure_id=enclosure_id,
             force_refresh=cleared,
+            reuse_sources=cleared and refreshed_since_request(),
             fallback=before_change,
             change="Cleared the bay assignment." if cleared else "The bay assignment was already clear.",
         )

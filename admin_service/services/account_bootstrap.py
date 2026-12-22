@@ -10,7 +10,7 @@ from typing import Callable
 from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
 
-from admin_service.services.sudo_sources import EFFECTIVE, SCAN, TRANSACTION, grant_notes, has_removable_grants
+from admin_service.services.sudo_sources import EFFECTIVE, SCAN, TRANSACTION, grant_notes, has_grant_warning, has_removable_grants
 from app.config import Settings, SSHConfig, _derive_runtime_layout_paths, normalize_text
 from app.models.domain import SystemSetupBootstrapRequest, validate_posix_service_user
 from app.services.bootstrap_grants import normalize_ssh_host, recording_bootstrap
@@ -48,6 +48,7 @@ for line in existing.rstrip("\n").split("\n") if existing else ():
 if not seen:
     lines.append(key)
 update = json.loads(policy)
+# Middleware stores one entry per line; normalize CRLF to LF when merging.
 update["sshpubkey"] = "\n".join(lines)
 if seen and None not in seen:
     print("restricted:", end="")
@@ -133,7 +134,14 @@ _BOOTSTRAP_REFUSALS = {
     "scale_immutable": "This TrueNAS SCALE account is immutable. Use a dedicated service account.",
     "scale_admin_uid": "UID 950 is reserved for the TrueNAS SCALE administrator. Use a dedicated service account.",
     "scale_admin_group": (
-        "This user belongs to builtin_administrators. Use a dedicated service account without full admin access."
+        "Use a dedicated service account without full admin access, builtin_administrators membership or group sudo grants."
+    ),
+    "scale_roles_unverified": (
+        "Could not read the service user's roles from TrueNAS SCALE user.query. Nothing was changed on the host."
+    ),
+    "scale_groups_unverified": (
+        "Could not verify builtin_administrators or the service user's local group sudo grants from TrueNAS SCALE middleware. "
+        "Nothing was changed on the host."
     ),
     "scale_password_sudo": "This user has password-required sudo commands. Use a dedicated service account.",
     "scale_foreign_sudo": (
@@ -180,8 +188,13 @@ _BOOTSTRAP_REFUSALS = {
         "Use visudo to check for an active @includedir /etc/sudoers.d or /usr/local/etc/sudoers.d in /etc/sudoers."
     ),
     "sudo_includedir_unwritable": "The active sudo includedir is missing or not writable. Check the directory and root access.",
-    "sudo_listing_failed": "Cannot verify the effective sudo permissions. Check sudo -l -U for this user before retrying.",
-    "linux_admin": "This user has administrative privileges. Use a dedicated service account outside admin groups and without ALL grants.",
+    "sudo_listing_failed": (
+        "Cannot verify the effective sudo permissions. Check sudo -l -U for this user. "
+        "Global Defaults requiretty can block even root over SSH without a terminal."
+    ),
+    "linux_admin": (
+        "Use a dedicated account outside admin groups. Setup refuses ALL, directory and wildcard command grants."
+    ),
     "sudo_validation_failed": "Unable to verify sudo policy: default policy validation failed or exceeded its bounds.",
     "sudo_root_unsupported": "Unable to verify sudo policy: the default policy root is unsupported.",
     "sudo_rule_limit": "Exact sudo policy exceeds 4096 rules. Upgrade sudo where available (1.9.10 or newer) and rerun setup.",
@@ -585,14 +598,16 @@ class ServiceAccountBootstrapService:
             if check_only:
                 return report
             installed = self._install(payload, public_key, key_source, run)
+            sudo_warning = installed.pop("sudo_warning")
             if installed.get("key_restricted"):
-                return {**installed, "results": [{"host": payload.host, "status": "warn",
+                return {**installed, "results": [{"host": payload.host, "status": "warn" if installed["ok"] else "fail",
                                                 "code": "key_restricted", "guidance": installed["detail"]}]}
-            if payload.install_sudo_rules and payload.platform in {"linux", "quantastor"}:
+            if not installed["ok"] or (payload.install_sudo_rules and payload.platform in {"linux", "quantastor"}):
                 # The check described the previous policy. Show the final state instead.
                 results = report.get("results")
                 if isinstance(results, list) and results:
-                    results[0]["guidance"] = installed["detail"]
+                    status = "fail" if not installed["ok"] else "warn" if sudo_warning else "pass"
+                    results[0].update(status=status, guidance=installed["detail"])
             return {**installed, "results": report["results"]}
 
     def _preflight_script(self, payload: SystemSetupBootstrapRequest) -> str:
@@ -740,7 +755,7 @@ class ServiceAccountBootstrapService:
             row["guidance"] = detail
             if check_only and payload.install_sudo_rules and payload.service_user not in {"root", payload.bootstrap_user}:
                 row["removable_grants"] = has_removable_grants(result.stdout)
-            if "TNJ_GRANT=" in result.stdout or "TNJ_EFFECTIVE=unsafe:" in result.stdout:
+            if has_grant_warning(result.stdout):
                 row["status"] = "warn"
         return {"ok": True, "detail": detail, "results": [row]}
 
@@ -775,14 +790,23 @@ class ServiceAccountBootstrapService:
             if account_created
             else f"Provisioned {payload.service_user} on {payload.host}"
         )
+        if policy_unverified:
+            detail = "The requested sudo policy installation could not be verified. Account setup may have completed."
+        else:
+            detail = (f"{provisioned} using one-time setup credentials. "
+                      "Those bootstrap credentials were used only for this action and were not written to config.yaml.")
+            if no_slots:
+                detail += " Installed read-only permissions. Identify lights are unavailable: no SES slots found."
+            if payload.platform in {"linux", "quantastor"}:
+                detail += grant_notes(result.stdout, after_setup=True)
         if restricted:
-            provisioned = (
-                "Warning: service login is restricted by existing SSH key options. "
-                "Verify the restrictions or choose a different service key and run setup again. "
-                "No unrestricted copy was added"
+            detail += (
+                "\nWarning: service login may be restricted by existing SSH key options. "
+                "No unrestricted copy was added. Verify the restrictions or choose a different service key and run setup again."
             )
         return {
             "ok": not policy_unverified,
+            "sudo_warning": no_slots or has_grant_warning(result.stdout),
             "key_restricted": restricted,
             "host": payload.host,
             "platform": payload.platform,
@@ -797,14 +821,7 @@ class ServiceAccountBootstrapService:
             "sudoers_path": details.get("sudoers_path"),
             "permission_target": details.get("permission_target") or details.get("sudoers_path"),
             "key_source": key_source,
-            "detail": (
-                (f"{provisioned}. " if restricted else f"{provisioned} using one-time setup credentials. ")
-                + "Those bootstrap credentials were used only for this action and were not written to config.yaml."
-                + (" Installed read-only permissions. Identify lights are unavailable: no SES slots found." if no_slots else "")
-                + (grant_notes(result.stdout) if payload.platform in {"linux", "quantastor"} else "")
-                if not policy_unverified else
-                "The requested sudo policy installation could not be verified. Account setup may have completed."
-            ),
+            "detail": detail,
         }
 
     def _check_manual_key_path(self, path: str | None) -> None:
@@ -1042,15 +1059,15 @@ class ServiceAccountBootstrapService:
         # command regexes contain punctuation and escaped quotes, not shell text.
         query = json.dumps([["username", "=", service_user], ["local", "=", True]], separators=(",", ":"))
         fields = [
-            "id", "uid", "username", "local", "builtin", "immutable", "home", "group", "groups",
+            "id", "uid", "username", "local", "builtin", "immutable", "home", "group", "groups", "roles",
             "sudo_commands", "sudo_commands_nopasswd",
         ]
         # Recognize our previous write grants even when downgrading to read-only.
         allowed = _replaceable("scale", install)
         options = json.dumps({"select": fields}, separators=(",", ":"))
         parse_account = r"""
-import json, sys
-username, expected, admin_group, allowed = sys.argv[1:]
+import json, subprocess, sys
+username, expected, allowed = sys.argv[1:]
 
 def refuse(code):
     print(code)
@@ -1075,13 +1092,31 @@ if type(user["uid"]) is not int or user["uid"] <= 0:
     sys.exit(1)
 if user["uid"] == 950:
     refuse("scale_admin_uid")
-# SCALE reports middleware group IDs, not Unix GIDs. Check primary and auxiliary membership.
-admin, = json.loads(admin_group)
+if "roles" in user:
+    roles = user["roles"]
+    if not isinstance(roles, list) or not all(isinstance(role, str) for role in roles):
+        refuse("scale_roles_unverified")
+    if "FULL_ADMIN" in roles:
+        refuse("scale_admin_group")
+# SCALE membership uses middleware IDs, not Unix GIDs. Request only these
+# groups and the built-in admin group, never the full directory or its grants.
 groups = user["groups"] + [user["group"]["id"]]
-if not all(type(group) is int and group > 0 for group in [admin["id"], *groups]):
-    sys.exit(1)
-if admin["id"] in groups:
-    refuse("scale_admin_group")
+if not all(type(group) is int and group > 0 for group in groups):
+    refuse("scale_groups_unverified")
+filters = [["local", "=", True], ["OR", [["name", "=", "builtin_administrators"], ["id", "in", groups]]]]
+options = {"select": ["id", "name", "sudo_commands", "sudo_commands_nopasswd"]}
+try:
+    rows = json.loads(subprocess.check_output(["midclt", "call", "group.query", json.dumps(filters), json.dumps(options)]))
+    by_id = {row["id"]: row for row in rows if type(row["id"]) is int and row["id"] > 0}
+    if len(by_id) != len(rows) or not set(groups) <= by_id.keys():
+        refuse("scale_groups_unverified")
+    admin, = (row["id"] for row in rows if row["name"] == "builtin_administrators")
+    for group in groups:
+        row = by_id[group]
+        if group == admin or row["sudo_commands"] != [] or row["sudo_commands_nopasswd"] != []:
+            refuse("scale_admin_group")
+except (OSError, subprocess.CalledProcessError, ValueError, KeyError, TypeError):
+    refuse("scale_groups_unverified")
 if user["sudo_commands"] != []:
     refuse("scale_password_sudo")
 commands = user["sudo_commands_nopasswd"]
@@ -1097,10 +1132,8 @@ print(f"{identifier}:{home}")
             f"scale_allowed={shlex.quote(allowed)}",
             "scale_account() {",
             '  rows=$(midclt call user.query "$svc_query" "$svc_options") || return 1',
-            '  admin=$(midclt call group.query \'[["name","=","builtin_administrators"],["local","=",true]]\' '
-            '\'{"select":["id"]}\') || return 1',
             f'  printf \'%s\\n\' "$rows" | python3 -I -c {shlex.quote(parse_account)} '
-            '"$svc_user" "$1" "$admin" "$scale_allowed"',
+            '"$svc_user" "$1" "$scale_allowed"',
             "}",
             "if ! svc_account=$(scale_account ''); then",
             f'  printf \'{_BOOTSTRAP_REFUSAL_PREFIX}%s\\n\' "${{svc_account:-scale_account_required}}" >&2',
@@ -1242,8 +1275,11 @@ print(str(user["id"]) + ":" + home)
         # Support only direct, unquoted includedir directives in the conventional
         # Linux root policy, not arbitrary include graphs. The default visudo
         # report must confirm the root and final file, not just fragment syntax.
+        patterns = "\n".join((*LINUX_SG_SES_SUDO_COMMANDS, *SMARTCTL_SUDO_COMMANDS, *LINUX_NVME_SUDO_COMMANDS))
+        patterns = patterns.replace(r"\,", ",")
         return [
             "  sudoers_dir=",
+            f"  managed_patterns={shlex.quote(patterns)}",
             "  export LC_ALL=C",
             f"  command -v visudo >/dev/null 2>&1 || {_refusal_command('sudo_visudo_required')}",
             f"  command -v timeout >/dev/null 2>&1 || {_refusal_command('sudo_timeout_required')}",
@@ -1252,7 +1288,7 @@ print(str(user["id"]) + ":" + home)
             "  policy=${policy%.}",
             f"  [ ${{#policy}} -le 65536 ] || {_refusal_command('sudo_root_too_large')}",
             "  included_dirs=$(printf '%s\\n' \"$policy\" | awk '",
-            r"    /\\$/ && $0 !~ /^[ \t]*#([^0-9]|$)/ { bad=1 }",
+            r"    /\\$/ && ($0 !~ /^[ \t]*#/ || $0 ~ /^[ \t]*#[+-]?[0-9]/) { bad=1 }",
             "    $1 ~ /^[@#]include/ {",
             "      if (($1 != \"#includedir\" && $1 != \"@includedir\") ||",
             "          ($2 != \"/etc/sudoers.d\" && $2 != \"/usr/local/etc/sudoers.d\") ||",
@@ -1437,7 +1473,7 @@ done""",
             '  grep -Fxq "$sudoers_path: parsed OK" "$policy_check" ||',
             f"    {_refusal_command('sudo_fragment_unconfirmed')}",
             '  effective_grants; require_dedicated',
-            '  if [ "$effective" != none ]; then echo "TNJ_EFFECTIVE=$effective"; fi',
+            '  echo "TNJ_EFFECTIVE=$effective"',
             '  trap - EXIT HUP INT TERM',
             '  committed=1',
             '  finish_policy',
