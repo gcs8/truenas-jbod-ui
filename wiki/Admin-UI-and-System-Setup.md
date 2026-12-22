@@ -122,6 +122,11 @@ Click a saved system's button to load it into the editor, and check the
 Use **New system** when you want to create a new system entry instead of
 editing an existing one.
 
+Changing the **System ID** saves a copy, not a rename. Saved API keys and
+passwords stay with the old ID, so enter them again for the copy. Admin marks
+the boxes and asks before it saves a copy without them. Check that the copy
+works before you delete the old system.
+
 Use **Delete** when you want to remove the saved config entry. Pair it
 with the **Also delete its history** checkbox when you really want a clean break
 instead of keeping the old sidecar rows around for later adoption or orphan

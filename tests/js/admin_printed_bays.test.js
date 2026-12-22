@@ -75,7 +75,7 @@ function printedAfterSave(body, siteFirstBay) {
 const form = (id, columns) => [["id", id], ["label", id], ["columns", columns], ["slot-count", columns]];
 for (const [name, steps, printed, sent] of [
   ["another card while editing", [["load", "shifted"], ["typed"], ["card", "one"]], [1, 2, 3, 4]],
-  ["a copy after clicking another card", [["load", "shifted"], ["id", "new"], ["typed"], ["card", "one"]], [1, 2, 3, 4], 0],
+  ["a copy after clicking another card", [["load", "shifted"], ["id", "new"], ["typed"], ["card", "one"]], [1, 2, 3, 4]],
   ["an ID typed through an existing one", [["load", "shifted"], ["typed"], ["keys", "one-b"]], [1, 2, 3, 4]],
   ["saving over a layout that counts differently", [["load", "zero"], ["id", " One_ "]], [0, 1, 2, 3], 0],
   ["a drawer that loses a bay", [["load", "drawer"], ["typed"], ["slot-count", 3], ["layout-text", "45 --\n43 44"]], [45, 43, 44]],

@@ -514,7 +514,7 @@ function mutationProbe(name, fetchResult, extra = {}) {
     refreshState: async () => {refreshes++;},
     setBanner(text, kind) {banners.push({text, kind});},
     collectSetupPayload: () => ({label: "Synthetic", truenas_host: "https://nas.example.test", default_profile_id: elements.setupProfile.value}),
-    updateCreateButton() {}, fetchStorageViewCandidates: async () => {}, getSystemById: () => null, renderAll() {},
+    updateCreateButton() {}, syncApiSecretReentry: () => "", fetchStorageViewCandidates: async () => {}, getSystemById: () => null, renderAll() {},
     currentBuilderSourceProfile: () => ({id: "source"}),
     inheritedFirstBay: () => 0,
     readProfileBuilderDraft: () => ({id: "custom-draft", label: "Custom Draft", source_profile_id: "source", rows: 1, columns: 2, slot_count: 2}),

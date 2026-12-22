@@ -594,6 +594,7 @@ function reentryHarness(system, { apiKey = "", apiPassword = "" } = {}) {
       "apiEndpointIdentity",
       "apiCredentialSettingsChanged",
       "syncApiSecretReentry",
+      "savedSecretPlaceholder",
     ],
     { elements, state, collectTlsServerName: () => elements.setupTlsServerName.value.trim() }
   );
@@ -683,7 +684,7 @@ test("TLS, host, platform, and API credential edits refresh the re-entry marker"
   );
   assert.match(
     bind,
-    /\[elements\.setupApiKey, elements\.setupApiPassword, elements\.setupApiUser\]\.forEach\(\(field\) => \{\s*field\?\.addEventListener\("input", \(\) => \{\s*syncApiSecretReentry\(\);/,
+    /\[elements\.setupSystemId, elements\.setupApiKey, elements\.setupApiPassword, elements\.setupApiUser,[^\]]*\]\.forEach\(\(field\) => \{\s*field\?\.addEventListener\("input", \(\) => \{\s*syncApiSecretReentry\(\);/,
     "typing a replacement API key, password, or user must refresh the re-entry marker"
   );
   assert.match(functionSource("loadSystemIntoForm"), /syncApiSecretReentry\(\);/);

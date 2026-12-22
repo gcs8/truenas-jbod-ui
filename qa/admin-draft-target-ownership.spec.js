@@ -1429,3 +1429,5 @@ for (const operation of ["TLS trust", "HA discovery", "key refresh", "custom pro
     await acknowledge(r); await finished(page); clean(p); await expectCleanReset(page);
   });
 }
+
+require("./fixture-suites/admin-owner-mixups")({ test, expect, root, renderFixture });
