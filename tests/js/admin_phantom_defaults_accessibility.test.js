@@ -402,7 +402,9 @@ test("SSH and bootstrap host follow load, enable, edit, and submit sequences", (
         isEditingLoadedSystem: () => Boolean(state.loadedSystemId && elements.setupSystemId.value === state.loadedSystemId),
         loadSetupSshKey: noop,
         loadSshCommandState: noop,
-        maybeLoadRecommendedSshUser: noop,
+        maybeLoadRecommendedSshUser: () => {
+          if (!elements.setupSshUser.value.trim()) elements.setupSshUser.value = "jbodmap";
+        },
         normalizeHaNodes: (nodes) => nodes,
         normalizeKeyMode: (value) => value || "reuse",
         normalizeKeyName: (value) => String(value || "").trim(),

@@ -688,6 +688,7 @@ test("syncSshFields looks the SSH fields up once and toggles them on every call"
     syncBootstrapFields() {},
     syncEsxiHostPrepFields() {},
     syncKeyMode() {},
+    syncSshHostBmcWarning() {},
   });
 
   functions.syncSshFields();
