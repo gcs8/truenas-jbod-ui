@@ -4596,6 +4596,7 @@
     state.snapshot = snapshot || state.snapshot;
     state.selectedSystemId = state.snapshot.selected_system_id || state.selectedSystemId;
     state.selectedEnclosureId = state.snapshot.selected_enclosure_id || state.selectedEnclosureId;
+    pruneSmartCache();
   }
 
   function applyFabric(fabric) {

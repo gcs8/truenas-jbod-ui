@@ -735,6 +735,7 @@ test("alias ownership: failed same-scope refresh stays inert and mismatched succ
   submitFabricAlias(page, form);
   assert.equal(page.requests.filter((request) => request.options.method === "POST").length, 0);
   assert.equal(page.elements.get("fabric-map-panel").inert, true);
+  const smartCountBeforeMismatch = page.requests.filter((request) => request.url.includes("/smart")).length;
   navigateFabric(page, "enclosure", "enc-2");
   const pending = page.requests.filter((request) => request.url.includes("force=false") && !request.settled);
   pending.find((request) => request.url.includes("inventory")).resolve({
@@ -743,7 +744,7 @@ test("alias ownership: failed same-scope refresh stays inert and mismatched succ
   pending.find((request) => request.url.includes("sas-fabric")).resolve(fabricResponse("demo", "enc-1"));
   await drainFabricTasks();
   assert.equal(page.elements.get("fabric-map-panel").inert, true, "displayed and selected enclosure must agree");
-  assert.equal(page.requests.filter((request) => request.url.includes("/smart")).length, 0, "mismatched scope must not request SMART");
+  assert.equal(page.requests.filter((request) => request.url.includes("/smart")).length, smartCountBeforeMismatch, "mismatched scope must not request SMART");
   submitFabricAlias(page, form);
   assert.equal(page.requests.filter((request) => request.options.method === "POST").length, 0);
 });
@@ -756,12 +757,12 @@ for (const kind of ["enclosure", "system"]) {
       backLink,
       writePolicy: { enabled: true, mode: "basic", reason: "" },
     });
-    const scopedFabric = (system, enclosure, serialPrefix) => {
+    const scopedFabric = (system, enclosure, tag) => {
       const next = fabricResponse(system, enclosure);
       next.snapshot.slots = next.snapshot.slots.map((slot) => ({
         ...slot,
         enclosure_id: enclosure,
-        serial: `${serialPrefix}-${String(slot.slot).padStart(4, "0")}`,
+        serial: `SANITIZED-${tag}-${String(slot.slot).padStart(4, "0")}`,
       }));
       return next;
     };
@@ -785,7 +786,7 @@ for (const kind of ["enclosure", "system"]) {
       selected_enclosure_id: nextEnclosure,
       systems: [{ id: "demo", label: "First System" }, { id: "second", label: "Second System" }],
       enclosures: [{ id: "enc-1", label: "First Shelf" }, { id: "enc-2", label: "Second Shelf" }],
-      slots: scopedFabric(nextSystem, nextEnclosure, "NEWDISK").snapshot.slots,
+      slots: scopedFabric(nextSystem, nextEnclosure, "NEXT").snapshot.slots,
     });
     switchRequests.find((request) => request.url.includes("/api/sas-fabric")).reject(new Error("Synthetic map failure"));
     switchRequests.forEach((request) => { request.settled = true; });
@@ -847,7 +848,7 @@ for (const kind of ["enclosure", "system"]) {
 
     // Recovery refresh unlocks the new scope, updates links, and loads its own SMART.
     page.elements.get("fabric-refresh-button").eventHandlers.get("click")();
-    resolveFabricRefresh(page, scopedFabric(nextSystem, nextEnclosure, "NEWDISK"));
+    resolveFabricRefresh(page, scopedFabric(nextSystem, nextEnclosure, "NEXT"));
     await drainFabricTasks();
     assert.equal(page.state.loadError, null);
     assert.equal(page.state.error, null);
@@ -860,7 +861,7 @@ for (const kind of ["enclosure", "system"]) {
     await drainFabricTasks();
     for (const panelId of ["fabric-map-panel", "fabric-inspector-body"]) {
       const html = page.elements.get(panelId).innerHTML;
-      assert.match(html, /NEWDISK-0000/);
+      assert.match(html, /SANITIZED-NEXT-0000/);
       assert.match(html, /RECOVERED-SMART/);
       assert.doesNotMatch(html, /LATE-OLD-SMART/);
     }
