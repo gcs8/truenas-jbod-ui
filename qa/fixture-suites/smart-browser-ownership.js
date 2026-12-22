@@ -298,12 +298,20 @@ test(`a before-change answer is read again until the server is done and ${failed
     snapshot: { ...fixture.snapshot, stale_notice: notice, warnings: [...http.snapshot.warnings, stale] },
     warning: failed ? stale : `The light is still on. ${stale}`,
   } }));
+  // A later redraw clears "Up to date.", so keep every text.
+  await page.locator("#status-text").evaluate(node => {
+    window.statusTexts = [];
+    new MutationObserver(() => window.statusTexts.push(node.textContent)).observe(node, { childList: true, characterData: true, subtree: true });
+  });
   await page.locator(saveButton).click();
   await expect(page.locator("#inventory-scope-note")).toContainText(stale);
   await expect(page.locator("main.content-grid")).toBeHidden();
   await expect(page.locator("#detail-kv-grid")).toContainText("SANITIZED-OWNER-B", { timeout: 15000 });
   await expect(page.locator("#status-text")).toHaveText(failed ? "" : "The light is still on.");
-  if (failed) await expect(page.locator("#inventory-stale-notice")).toContainText("These bays were read at");
+  if (failed) {
+    await expect(page.locator("#inventory-stale-notice")).toContainText("These bays were read at");
+    expect(await page.evaluate(() => window.statusTexts)).not.toContain("Up to date.");
+  }
   expect(http.errors).toEqual([]);
 });
 }
