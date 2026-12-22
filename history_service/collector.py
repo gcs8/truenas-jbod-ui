@@ -793,8 +793,7 @@ class HistoryCollector:
             # times: a summary may carry one without the other.
             failure_at = dict.fromkeys(smart_failure_health_observed, observed_at)
             temperature_at = dict.fromkeys(smart_temperature_observed, observed_at)
-            smart_evidence_unread.update(storcli_unread)
-            for key in smart_evidence_unread - smart_evidence_expected:
+            for key in (smart_evidence_unread | storcli_unread) - smart_evidence_expected:
                 if (failure := self._smart_failure_by_disk.get(key)) is not None:
                     smart_failure_health_observed.add(key)
                     if failure[0]:
@@ -804,7 +803,7 @@ class HistoryCollector:
                     smart_temperature_observed.add(key)
                     smart_temperatures[key] = temperature[0]
                     temperature_at[key] = temperature[1]
-            evidence_disks = smart_evidence_expected | smart_evidence_unread
+            evidence_disks = smart_evidence_expected | storcli_unread
             if evidence_disks.issubset(smart_failure_health_observed):
                 self._smart_failure_by_disk = {
                     key: (key in smart_failure_evidence, failure_at[key]) for key in smart_failure_health_observed
@@ -932,7 +931,7 @@ class HistoryCollector:
         if not root_only:
             if not has_trusted_scopes and untrusted_scopes:
                 self._scope_collection_degraded_reason = "No bays could be read because StorCLI is not installed on ESXi."
-            elif storcli_unread - self._smart_failure_by_disk.keys():
+            elif storcli_unread - (self._smart_failure_by_disk.keys() & self._smart_temperature_by_disk.keys()):
                 self._scope_collection_degraded_reason = (
                     "Some history inventory scopes were unavailable; collection was partial."
                 )

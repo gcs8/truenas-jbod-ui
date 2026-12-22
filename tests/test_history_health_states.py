@@ -124,6 +124,134 @@ class DegradedDefinitionTests(unittest.TestCase):
         self.assertEqual(restarted.last_smart_failure_evidence_disks, 1)
         self.assertIsNotNone(restarted.last_smart_evidence_at)
 
+    def test_restart_with_non_esxi_unread_bay_still_counts_other_host_failure(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        path = str(Path(temp.name) / "history.db")
+        store = HistoryStore(path)
+        lin_ok = ScopeSnapshot("lin", None, "lin-bay", None, {
+            "selected_system_id": "lin", "selected_system_platform": "linux",
+            "selected_enclosure_id": "lin-bay",
+            "sources": {"ssh": {"enabled": True, "ok": True, "required_ok": True}},
+            "slots": [
+                {"slot": 0, "present": True, "serial": "SYN-LIN-0", "state": "healthy"},
+                {"slot": 1, "present": True, "serial": "SYN-LIN-1", "state": "healthy"},
+            ],
+        })
+        lin_unread = ScopeSnapshot("lin", None, "lin-bay", None, {
+            "selected_system_id": "lin", "selected_system_platform": "linux",
+            "selected_enclosure_id": "lin-bay",
+            "sources": {"ssh": {"enabled": True, "ok": True, "required_ok": True}},
+            "slots": [
+                {"slot": 0, "present": True, "serial": "SYN-LIN-0", "state": "healthy"},
+                {"slot": 1, "present": False, "presence_known": False, "state": "unknown"},
+            ],
+        })
+        lin2 = ScopeSnapshot("lin2", None, "lin2-bay", None, {
+            "selected_system_id": "lin2", "selected_system_platform": "linux",
+            "selected_enclosure_id": "lin2-bay",
+            "sources": {"ssh": {"enabled": True, "ok": True, "required_ok": True}},
+            "slots": [{"slot": 0, "present": True, "serial": "SYN-LIN2-0", "state": "healthy"}],
+        })
+
+        async def smart_ok(scope, _slots, **_kwargs):
+            if scope.system_id == "lin":
+                return {
+                    0: {"available": True, "smart_health_status": "PASSED", "temperature_c": 30},
+                    1: {"available": True, "smart_health_status": "PASSED", "temperature_c": 30},
+                }
+            return {0: {"available": True, "smart_health_status": "PASSED", "temperature_c": 30}}
+
+        async def smart_fail(scope, _slots, **_kwargs):
+            if scope.system_id == "lin":
+                return {0: {"available": True, "smart_health_status": "PASSED", "temperature_c": 30}}
+            return {0: {"available": True, "smart_health_status": "FAILED", "temperature_c": 71}}
+
+        first = HistoryCollector(HistorySettings(sqlite_path=path), store)
+        with (patch.object(first, "_enumerate_scopes", return_value=[lin_ok, lin2]),
+              patch.object(first, "_fetch_smart_summaries", side_effect=smart_ok)):
+            asyncio.run(first.run_once(force_fast=True, include_due_intervals=False))
+        self.assertEqual(first.last_smart_failure_evidence_disks, 0)
+        self.assertEqual(first.last_max_temperature_celsius, 30)
+        self.assertIsNone(first.degraded_reason())
+
+        with (patch.object(first, "_enumerate_scopes", return_value=[lin_unread, lin2]),
+              patch.object(first, "_fetch_smart_summaries", side_effect=smart_fail)):
+            asyncio.run(first.run_once(force_fast=True, include_due_intervals=False))
+        self.assertEqual(first.last_smart_failure_evidence_disks, 1)
+        self.assertEqual(first.last_max_temperature_celsius, 71)
+        self.assertIsNone(first.degraded_reason())
+
+        restarted = HistoryCollector(HistorySettings(sqlite_path=path), store)
+        with (patch.object(restarted, "_enumerate_scopes", return_value=[lin_unread, lin2]),
+              patch.object(restarted, "_fetch_smart_summaries", side_effect=smart_fail)):
+            asyncio.run(restarted.run_once(force_fast=True, include_due_intervals=False))
+        self.assertEqual(restarted.last_smart_failure_evidence_disks, 1)
+        self.assertEqual(restarted.last_max_temperature_celsius, 71)
+        self.assertIsNotNone(restarted.last_smart_failure_evidence_at)
+        self.assertIsNotNone(restarted.last_temperature_evidence_at)
+        self.assertIsNotNone(restarted.last_smart_evidence_at)
+        self.assertIsNone(restarted.degraded_reason())
+
+    def test_missing_storcli_disk_without_temperature_degrades_instead_of_freezing_max_temp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        path = str(Path(temp.name) / "history.db")
+        store = HistoryStore(path)
+        esx_ok = ScopeSnapshot("esx", None, "esx-bay", None, {
+            "selected_system_id": "esx", "selected_system_platform": "esxi",
+            "selected_enclosure_id": "esx-bay",
+            "sources": {"ssh": {"enabled": True, "ok": True, "required_ok": True}},
+            "slots": [{"slot": 0, "present": True, "serial": "SYN-ESX-0", "state": "healthy"}],
+        })
+        esx_missing = ScopeSnapshot("esx", None, "esx-bay", None, {
+            "selected_system_id": "esx", "selected_system_platform": "esxi",
+            "selected_enclosure_id": "esx-bay",
+            "sources": {"ssh": {"enabled": True, "ok": False, "required_ok": False,
+                                "unavailable_reason": "storcli_missing"}},
+        })
+        nvr = ScopeSnapshot("nvr", None, "nvr-bay", None, {
+            "selected_system_id": "nvr", "selected_system_platform": "linux",
+            "selected_enclosure_id": "nvr-bay",
+            "sources": {"ssh": {"enabled": True, "ok": True, "required_ok": True}},
+            "slots": [{"slot": 0, "present": True, "serial": "SYN-NVR-0", "state": "healthy"}],
+        })
+
+        async def smart_no_temp(scope, _slots, **_kwargs):
+            if scope.system_id == "esx":
+                return {0: {"available": True, "smart_health_status": "PASSED"}}
+            return {0: {"available": True, "smart_health_status": "PASSED", "temperature_c": 30}}
+
+        async def smart_hot(scope, _slots, **_kwargs):
+            if scope.system_id == "esx":
+                return {0: {"available": True, "smart_health_status": "PASSED", "temperature_c": 40}}
+            return {0: {"available": True, "smart_health_status": "PASSED", "temperature_c": 71}}
+
+        collector = HistoryCollector(HistorySettings(sqlite_path=path), store)
+        with (patch.object(collector, "_enumerate_scopes", return_value=[esx_ok, nvr]),
+              patch.object(collector, "_fetch_smart_summaries", side_effect=smart_no_temp)):
+            asyncio.run(collector.run_once(force_fast=True, include_due_intervals=False))
+
+        with (patch.object(collector, "_enumerate_scopes", return_value=[esx_missing, nvr]),
+              patch.object(collector, "_fetch_smart_summaries", side_effect=smart_hot)):
+            asyncio.run(collector.run_once(force_fast=True, include_due_intervals=False))
+        self.assertEqual(collector.degraded_reason(), "Some history inventory scopes were unavailable; collection was partial.")
+        self.assertIsNone(collector.last_max_temperature_celsius)
+        self.assertIsNone(collector.last_temperature_evidence_at)
+        self.assertIsNone(collector.last_smart_evidence_at)
+
+        with patch.object(collector, "_enumerate_scopes", return_value=[esx_missing, nvr]):
+            asyncio.run(collector.run_once(include_due_intervals=False))
+        self.assertEqual(collector.degraded_reason(), "Some history inventory scopes were unavailable; collection was partial.")
+
+        with (patch.object(collector, "_enumerate_scopes", return_value=[esx_ok, nvr]),
+              patch.object(collector, "_fetch_smart_summaries", side_effect=smart_hot)):
+            asyncio.run(collector.run_once(force_fast=True, include_due_intervals=False))
+        self.assertIsNone(collector.degraded_reason())
+        self.assertEqual(collector.last_max_temperature_celsius, 71)
+        self.assertIsNotNone(collector.last_temperature_evidence_at)
+        self.assertIsNotNone(collector.last_smart_evidence_at)
+
     def test_a_failed_manual_refresh_alone_is_not_degraded(self) -> None:
         collector = _collector()
         collector.last_error = "History full refresh failed; see service logs."
