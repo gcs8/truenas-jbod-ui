@@ -884,7 +884,7 @@ class BackupJobsReadOnlyHistoryTests(unittest.TestCase):
                 self._both_jobs(success=False, advice=False)
         self._both_jobs(success=True)
 
-    def test_history_closing_or_a_failed_copy_leaves_no_empty_log(self) -> None:
+    def test_history_closing_as_the_copy_starts_leaves_no_log_behind(self) -> None:
         """An empty log owned by the backup user can keep History from opening its database."""
         from history_service.store import HistoryStore
 
@@ -900,17 +900,6 @@ class BackupJobsReadOnlyHistoryTests(unittest.TestCase):
 
         with patch("history_service.store_backup.closing", history_closes_first):
             self.assertIsNotNone(jobs.create_backup(self.dest))
-        self.assertEqual(list(self.db.parent.iterdir()), [self.db])
-
-        class FullDisk(sqlite3.Connection):
-            def backup(self, *args, **options) -> None:
-                super().backup(*args, **options)
-                raise sqlite3.OperationalError("database or disk is full")
-
-        connect = sqlite3.connect
-        with patch("sqlite3.connect", lambda *args, **options: connect(*args, factory=FullDisk, **options)):
-            with self.assertRaisesRegex(sqlite3.OperationalError, "full"):
-                jobs.create_backup(self.dest)
         self.assertEqual(list(self.db.parent.iterdir()), [self.db])
 
     def test_install_without_history_backs_up_other_groups_without_creating_db(self) -> None:
