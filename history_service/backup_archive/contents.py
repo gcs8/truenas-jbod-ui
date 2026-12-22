@@ -13,10 +13,10 @@ from contextlib import closing
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .catalog import ArtifactRecord
-
 if TYPE_CHECKING:
     from history_service.store import HistoryStore
+
+    from .catalog import ArtifactRecord
 
 CONFIG_GROUP = "config_file"
 HISTORY_GROUP = "history_db"
