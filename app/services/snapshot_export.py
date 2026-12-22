@@ -2567,7 +2567,7 @@ class SnapshotExportService:
             f"<style>\n{inline_css}\n</style>",
         )
         # Preserve the base template's load order in an offline copy.
-        for name in ("app_smart_formatters.js", "app_storage_view_tiles.js"):
+        for name in ("app_smart_formatters.js", "app_storage_view_tiles.js", "app_history_view_helpers.js"):
             src = f"{request.url_for('static', path=name)}?v={__version__}"
             html = self._replace_once(
                 html,
