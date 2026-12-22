@@ -441,28 +441,76 @@ class ProxmoxInventoryTests(unittest.IsolatedAsyncioTestCase):
                 sock.sendall.assert_called_once()
 
     def test_a_slow_member_cannot_spend_the_others_time(self):
-        self.client.config.timeout_seconds = 60
-        clock = Mock()
-        clock.monotonic.return_value = 0
+        # Real time: both members would share one simulated clock, and the pool waits on it.
+        self.client.config.timeout_seconds = 2
+        hung = "/nodes/paper-moon/status"
         real_get = self.client.get
-        calls = []
 
         def get(route, secret, *, timeout, context=None, deadline=None):
-            calls.append((route, clock.monotonic.return_value, deadline))
-            if route == "/nodes/paper-moon/status":
-                clock.monotonic.return_value = deadline  # this member uses all the time it was given
+            if route == hung:
+                time.sleep(max(0, deadline - time.monotonic()))  # this member uses all the time it was given
                 raise pve.ReadFailure("timed out")
             return real_get(route, secret, timeout=timeout, context=context, deadline=deadline)
 
-        with patch.object(pve, "time", clock), patch.object(self.client, "get", side_effect=get):
+        with patch.object(self.client, "get", side_effect=get):
             cluster = self.client.collect()
 
-        routes = [route for route, _, _ in calls]
-        self.assertNotIn("/nodes/paper-moon/disks/list?skipsmart=1", routes)
-        self.assertIn("/nodes/velvet-kite/disks/list?skipsmart=1", routes)
+        self.assertNotIn("/nodes/paper-moon/disks/list?skipsmart=1", self.sent)
+        self.assertIn("/nodes/velvet-kite/disks/list?skipsmart=1", self.sent)
         member = next(member for member in cluster.members if member.name == "velvet-kite")
         self.assertEqual(member.disk_census, "observed")
         self.assertEqual(len(member.disks), 1)
+
+    def test_a_slow_disk_list_keeps_reading_while_the_next_member_starts(self):
+        # First row of the maintainer's table: the first member needs more than its share.
+        self.client.config.timeout_seconds = 2
+        slow = "/nodes/paper-moon/disks/list?skipsmart=1"
+        real_get = self.client.get
+
+        def get(route, secret, *, timeout, context=None, deadline=None):
+            if route == slow:
+                if time.monotonic() + 1.2 > deadline:  # the read would overrun the time it was given
+                    time.sleep(max(0, deadline - time.monotonic()))
+                    raise pve.ReadFailure("timed out")
+                time.sleep(1.2)
+            return real_get(route, secret, timeout=timeout, context=context, deadline=deadline)
+
+        with patch.object(self.client, "get", side_effect=get):
+            cluster = self.client.collect()
+
+        members = {member.name: member for member in cluster.members}
+        self.assertEqual(members["paper-moon"].disk_census, "observed")
+        self.assertEqual(len(members["paper-moon"].disks), 1)
+        self.assertEqual(members["velvet-kite"].disk_census, "observed")
+
+    def test_a_hung_smart_read_does_not_hide_a_later_failed_disk(self):
+        # Last row of the maintainer's table: the disk after the hung one is still asked.
+        self.client.config.timeout_seconds = 2
+        prefix = "/nodes/paper-moon"
+        self.responses[prefix + "/disks/list?skipsmart=1"] = [
+            dict(devpath="/dev/nvme7n4", transport="nvme", type="nvme", serial="INVENTED-HUNG",
+                 model="Synthetic disk", size=4096),
+            dict(devpath="/dev/nvme8n1", transport="nvme", type="nvme", serial="INVENTED-FAILED",
+                 model="Synthetic disk", size=4096),
+        ]
+        hung = prefix + "/disks/smart?disk=%2Fdev%2Fnvme7n4&healthonly=1"
+        self.responses[hung] = {"health": "PASSED"}
+        self.responses[prefix + "/disks/smart?disk=%2Fdev%2Fnvme8n1&healthonly=1"] = {"health": "FAILED!"}
+        real_get = self.client.get
+
+        def get(route, secret, *, timeout, context=None, deadline=None):
+            if route == hung:
+                time.sleep(min(1.2, max(0, deadline - time.monotonic())))
+                raise pve.ReadFailure("timed out")
+            return real_get(route, secret, timeout=timeout, context=context, deadline=deadline)
+
+        with patch.object(self.client, "get", side_effect=get):
+            cluster = self.client.collect()
+
+        member = next(member for member in cluster.members if member.name == "paper-moon")
+        failed = next(disk for disk in member.disks if disk.device_name == "nvme8n1")
+        self.assertEqual(failed.health, "FAILED")
+        self.assertEqual(failed.smart_state, "observed")
 
     def test_an_offline_member_is_kept_but_not_read(self):
         self.responses["/cluster/resources"] = [

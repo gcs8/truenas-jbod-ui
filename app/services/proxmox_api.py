@@ -12,6 +12,7 @@ import ssl
 import stat
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -28,6 +29,7 @@ DEVICE = r"(?:sd[a-z]{1,4}|nvme[0-9]{1,5}n[0-9]{1,8})"
 MAX_BODY = 4 * 1024 * 1024
 MAX_MEMBERS = 64
 MAX_DISKS = 512
+MAX_PARALLEL_MEMBERS = 8
 # One cluster read can wake disks on every member. Space even forced reads apart.
 MIN_CLUSTER_REFRESH_SECONDS = 30
 
@@ -290,32 +292,25 @@ class ProxmoxClient:
             cluster.storage = definitions
         except ReadFailure as exc:
             cluster.warnings.append(f"Storage definitions: {exc}.")
-        # A member that hangs must not spend the time of the members after it: each
-        # readable member gets an equal share of what is left of the collection deadline.
+        # A member that hangs must not spend the time of the members after it, and one
+        # that is slow must not lose disks that would still fit: every member is started,
+        # waiting at most an equal share of the remaining time for it, and a slow read
+        # runs on until the overall deadline instead of being cut at its share.
         # A node the cluster already reports offline is kept in the inventory but not read.
         pending = []
         for member in cluster.members:
             if member.cached_status == "offline":
                 member.disk_census = "offline"
+                cluster.warnings.append(f"{member.name}: offline, disks not read.")
             else:
                 pending.append(member)
-        remaining = len(pending)
-        starved = []
-        status_failed = set()
-        for member in pending:
-            prefix = "/nodes/" + member.name
-            now = time.monotonic()
-            left = deadline - now
-            remaining -= 1
-            if left <= 0:
-                member.disk_census = "timed out"
-                cluster.warnings.append(f"{member.name}: collection deadline exhausted.")
-                starved.append(member)
-                continue
-            member_deadline = now + left / (remaining + 1)
 
-            def get_member(route, member_deadline=member_deadline):
-                return self.get(route, secret, timeout=10, context=context, deadline=member_deadline)
+        def read_member(member: Member) -> list[str]:
+            warnings: list[str] = []
+            prefix = "/nodes/" + member.name
+
+            def get_member(route):
+                return self.get(route, secret, timeout=10, context=context, deadline=deadline)
 
             try:
                 status = get_member(prefix + "/status")
@@ -324,19 +319,13 @@ class ProxmoxClient:
                 member.uptime = unsigned(status.get("uptime"))
             except ReadFailure as exc:
                 member.disk_census = str(exc)
-                cluster.warnings.append(f"{member.name}: node status {exc}.")
-                status_failed.add(member.name)
-                if str(exc) == "timed out":
-                    starved.append(member)
-                continue  # a member that did not answer its status is not asked for disks
+                warnings.append(f"{member.name}: node status {exc}.")
+                return warnings  # a member that did not answer its status is not asked for disks
             try:
-                self._read_disks(get_member, prefix, member, cluster.warnings)
+                self._read_disks(get_member, prefix, member, warnings)
             except ReadFailure as exc:
                 member.disk_census = str(exc)
-                cluster.warnings.append(f"{member.name}: disk census {exc}.")
-            if member.disk_census == "timed out" or any(
-                    disk.smart_state == "timed out" for disk in member.disks):
-                starved.append(member)
+                warnings.append(f"{member.name}: disk census {exc}.")
             if san_reader is not None:
                 try:
                     member.san = san_reader(member.name)
@@ -344,37 +333,16 @@ class ProxmoxClient:
                     member.san = str(exc)
                 except Exception:
                     member.san = "unavailable"
-        # The time a fast member did not need goes to the members that ran out of their share.
-        for index, member in enumerate(starved):
-            now = time.monotonic()
-            left = deadline - now
-            if left <= 0:
-                break
-            member_deadline = now + left / (len(starved) - index)
+            return warnings
 
-            def get_member(route, member_deadline=member_deadline):
-                return self.get(route, secret, timeout=10, context=context, deadline=member_deadline)
-
-            prefix = "/nodes/" + member.name
-            if member.name in status_failed:
-                try:
-                    status = get_member(prefix + "/status")
-                    if not isinstance(status, dict):
-                        raise ReadFailure("invalid response")
-                    member.uptime = unsigned(status.get("uptime"))
-                except ReadFailure as exc:
-                    cluster.warnings.append(f"{member.name}: node status {exc}.")
-                    continue
-            if member.disk_census == "timed out" and not member.disks:
-                try:
-                    self._read_disks(get_member, prefix, member, cluster.warnings)
-                except ReadFailure as exc:
-                    member.disk_census = str(exc)
-                    cluster.warnings.append(f"{member.name}: disk census {exc}.")
-                continue
-            for disk in member.disks:
-                if disk.smart_state == "timed out":
-                    _read_smart(get_member, prefix, member, disk, cluster.warnings)
+        with ThreadPoolExecutor(max_workers=MAX_PARALLEL_MEMBERS) as pool:
+            jobs = []
+            for index, member in enumerate(pending):
+                jobs.append((member, pool.submit(read_member, member)))
+                left = max(0.0, deadline - time.monotonic())
+                wait([jobs[-1][1]], timeout=left / (len(pending) - index))
+        for member, job in jobs:
+            cluster.warnings.extend(job.result())
         return cluster
 
     @staticmethod
