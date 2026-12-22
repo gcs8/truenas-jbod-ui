@@ -1,15 +1,21 @@
-"""A v1 FULL restore can retain a damaged generation instead of a SQL snapshot."""
+"""Let a FULL restore replace a v1 history database that cannot be snapshotted.
+
+A healthy database, or one SQLite can recover, never gets here. Anything else is
+renamed, never copied or deleted, and the incoming database takes its place.
+"""
 
 from __future__ import annotations
 
 import errno
 import os
 import re
+import shutil
 import sqlite3
 import stat
 from contextlib import ExitStack, closing, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
 from history_service.segment_catalog import path_entry_exists
@@ -20,140 +26,97 @@ if TYPE_CHECKING:
 
 
 _PREFIX = ".damaged-before-restore-"
-_SIDECARS = ("-wal", "-shm")
-_UNSUPPORTED = "History repair requires a filesystem that supports rename without overwriting."
+_SUFFIXES = ("", "-journal", "-wal", "-shm")
+# These say that the check could not run, not that the database is damaged.
+_NOT_DAMAGE = frozenset({
+    sqlite3.SQLITE_PERM, sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_NOMEM,
+    sqlite3.SQLITE_READONLY, sqlite3.SQLITE_INTERRUPT, sqlite3.SQLITE_IOERR, sqlite3.SQLITE_FULL,
+    sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_PROTOCOL, sqlite3.SQLITE_AUTH,
+})
+
+
+def _is_record(main: Path, name: str) -> bool:
+    stamp = r"[0-9]{8}T[0-9]{6}\.[0-9]{6}Z"
+    return re.fullmatch(re.escape(main.name + _PREFIX) + stamp + r"\.pending", name) is not None
 
 
 def check_restore_intent(main: Path, name: str) -> None:
-    # The name alone fences startup, including after a short write. History
-    # need not be able to read a private intent created by a different UID.
-    if not name.startswith(main.name + _PREFIX) or not name.endswith(".pending"):
-        return
-    stem = name.removesuffix(".pending")
-    if re.fullmatch(r"[0-9]{8}T[0-9]{6}\.[0-9]{6}Z", stem[len(main.name + _PREFIX):]):
+    # The name alone stops startup, including after a short write. History
+    # need not be able to read a private record created by a different UID.
+    if _is_record(main, name):
         raise HistoryStartupError(
-            f"History recovery required: interrupted FULL restore. Inspect {main.name}, "
-            f"{stem}, {stem}-wal, {stem}-shm and {stem}.rollback before clearing {name}."
+            "History recovery required: a FULL restore was interrupted. Restore the backup again in Admin. "
+            f"The earlier files are kept as {name.removesuffix('.pending')}*."
         )
 
 
-class _DamagedSource(Exception):
-    """A read-only SQLite check, not a snapshot failure, confirmed damage."""
-
-    def __init__(self, files: dict[Path, os.stat_result]) -> None:
-        self.files = files
+def _present(main: Path) -> list[Path]:
+    return [path for suffix in _SUFFIXES if path_entry_exists(path := Path(f"{main}{suffix}"))]
 
 
-def _rollback_source(store: HistoryStore) -> sqlite3.Connection:
-    from history_service.store import history_write_lock
-
-    with history_write_lock(store.file_path, blocking=True):
-        store._require_no_pending_quarantine_intent()
-        store._require_no_pending_lifecycle_markers()
-        files = _generation(store.file_path)
-        # A normal open can enable WAL (rewriting a DELETE-mode header) or
-        # recover a hot journal. Check the WAL-aware source before either.
-        wal = Path(f"{store.file_path}-wal")
-        reader = store._readonly_connection() if wal in files else closing(
-            sqlite3.connect(store.file_path.absolute().as_uri() + "?mode=ro&immutable=1", uri=True)
-        )
-        with reader as live:
-            try:
-                result = live.execute("PRAGMA quick_check(1)").fetchone()[0]
-            except sqlite3.DatabaseError as error:
-                code = (getattr(error, "sqlite_errorcode", None) or 0) & 0xFF
-                if code not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
-                    raise
-                damaged = True
-            else:
-                # B-tree corruption can be returned as a diagnostic row rather
-                # than an exception. Never accept a failed I/O as corruption.
-                codes = re.findall(r"returns error code (\d+)", result)
-                if result != "ok" and (
-                    not result.startswith("*** in database main ***")
-                    or any(int(code) & 0xFF != sqlite3.SQLITE_CORRUPT for code in codes)
-                ):
-                    raise ValueError("History did not pass its pre-restore integrity check.")
-                damaged = result != "ok"
-        observed = _generation(store.file_path)
-        if (wal in files) != (wal in observed):
-            raise ValueError("History WAL changed during inspection.")
-        for path, info in files.items():
-            if path == store.file_path or path == wal:
-                _require(path, info)
-            elif not store._path_matches_metadata(path, info):
-                raise ValueError("History SHM changed during inspection.")
-        if damaged:
-            raise _DamagedSource(observed)
-        # Only after a clean check: use the normal read-write open and WAL checkpoint.
-        return store._connect_locked()
+def _same(path: Path, expected: os.stat_result | None) -> bool:
+    """Whether ``path`` is still the file seen earlier, or still absent."""
+    try:
+        found = path.lstat()
+    except FileNotFoundError:
+        return expected is None
+    return expected is not None and os.path.samestat(found, expected)
 
 
-def copy_snapshot(store: HistoryStore, descriptor: int, *, rollback: bool):
+def _reports_damage(connection: sqlite3.Connection) -> bool:
     from history_service.store import count_oversized_restored_timestamps
 
-    source = _rollback_source(store) if rollback else store._connect()
-    with closing(source), closing(sqlite3.connect(f"/proc/self/fd/{descriptor}")) as target:
-        target.execute("PRAGMA journal_mode=MEMORY")
-        source.backup(target)
-        target.commit()
-        return count_oversized_restored_timestamps(target) if rollback else None
+    try:
+        result = str(connection.execute("PRAGMA quick_check(1)").fetchone()[0])
+        # The rollback snapshot scans these. quick_check can miss what stops it.
+        count_oversized_restored_timestamps(connection)
+    except UnicodeDecodeError:
+        return True
+    except sqlite3.Error as error:
+        return (getattr(error, "sqlite_errorcode", None) or 0) & 0xFF not in _NOT_DAMAGE
+    codes = re.findall(r"error code[ =](\d+)", result)
+    return result != "ok" and not any(int(code) & 0xFF in _NOT_DAMAGE for code in codes)
 
 
-def _regular(path: Path) -> os.stat_result:
-    info = path.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-        raise ValueError(f"History restore requires a single-link regular file: {path.name}.")
-    return info
+def _is_damaged(main: Path, scratch: Path) -> bool:
+    """Check History without changing it or leaving a file next to it.
 
+    With a log or journal the check runs on a private copy, where SQLite can
+    replay it. If the check cannot run, or a running writer changes the files
+    each time, the ordinary snapshot decides, as it does without this check.
+    """
+    def state() -> dict[Path, tuple[int, int, int]]:
+        found = {path: path.stat() for path in _present(main) if not path.name.endswith("-shm")}
+        return {path: (info.st_ino, info.st_size, info.st_mtime_ns) for path, info in found.items()}
 
-def _identity(info: os.stat_result) -> tuple[int, ...]:
-    return (
-        info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
-        info.st_uid, info.st_gid, info.st_mode,
-    )
-
-
-def _refuse_journal(main: Path) -> None:
-    journal = Path(f"{main}-journal")
-    if path_entry_exists(journal):
-        raise ValueError(f"SQLite rollback journal {journal.name} blocks this History restore.")
-
-
-def require_no_orphan_sidecars(main: Path) -> None:
-    _refuse_journal(main)
-    for suffix in _SIDECARS:
-        if path_entry_exists(f"{main}{suffix}"):
-            raise ValueError(f"History restore blocked by orphaned sidecars: {main.name}{suffix} has no database.")
-
-
-def _generation(main: Path) -> dict[Path, os.stat_result]:
-    _refuse_journal(main)
-    files = {main: _regular(main)}
-    for suffix in _SIDECARS:
-        path = Path(f"{main}{suffix}")
-        if path_entry_exists(path):
-            files[path] = _regular(path)
-    return files
-
-
-def _require(path: Path, expected: os.stat_result) -> None:
-    if _identity(_regular(path)) != _identity(expected):
-        raise ValueError(f"History file changed during restore: {path.name}.")
+    try:
+        for _ in range(3):
+            before = state()
+            with TemporaryDirectory(dir=scratch, ignore_cleanup_errors=True) as folder:
+                source = main.absolute().as_uri() + "?mode=ro&immutable=1"
+                if len(before) > 1:
+                    for path in before:
+                        shutil.copyfile(path, Path(folder, path.name))
+                    source = Path(folder, main.name).as_uri()
+                with closing(sqlite3.connect(source, uri=True)) as connection:
+                    damaged = _reports_damage(connection)
+            if not damaged:
+                return False
+            if state() == before:
+                return True
+    except (OSError, sqlite3.Error):
+        pass
+    return False
 
 
 def rollback_copy(store: HistoryStore, directory: Path) -> tuple[Path | None, DamagedHistory | None]:
-    try:
-        snapshot = store._create_rollback_snapshot(directory)
-    except _DamagedSource as damage:
-        return None, DamagedHistory(store, damage.files)
-    except OSError as error:
-        if error.errno in (errno.ENOSYS, errno.EOPNOTSUPP) or (error.errno == errno.EINVAL and error.filename):
-            raise ValueError(_UNSUPPORTED) from error
-        raise
-    if snapshot is None:
-        raise ValueError("Unable to create rollback snapshot for the live history database.")
-    return Path(snapshot), None
+    main = store.file_path
+    present = _present(main)
+    checked = main.lstat() if main in present else None
+    interrupted = main.parent.exists() and any(_is_record(main, name) for name in os.listdir(main.parent))
+    if interrupted or (present and (checked is None or _is_damaged(main, directory.parent))):
+        return None, DamagedHistory(store, checked)
+    return (store._create_rollback_snapshot(directory) if present else None), None
 
 
 def finish_restore(
@@ -176,19 +139,25 @@ def finish_restore(
 
 
 class DamagedHistory:
-    """Retain the originals through the import decision. Only move known files."""
+    """Set the live files aside until the import is decided. Only move known files.
 
-    def __init__(self, store: HistoryStore, files: dict[Path, os.stat_result]) -> None:
+    ``checked`` is the database file the check looked at, or None if only its
+    log or journal was left. A ``.pending`` record stops History from starting
+    while files are moved; the next restore sets everything aside again.
+    """
+
+    def __init__(self, store: HistoryStore, checked: os.stat_result | None) -> None:
         self.store = store
-        self.files = files
         self.main = store.file_path
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
-        stem = f"{self.main}{_PREFIX}{stamp}"
-        self.asides = {path: Path(stem + path.name[len(self.main.name):]) for path in files}
-        self.intent = Path(stem + ".pending")
+        self.checked = checked
+        self.stem = f"{self.main}{_PREFIX}{datetime.now(timezone.utc):%Y%m%dT%H%M%S.%fZ}"
+        self.intent = Path(self.stem + ".pending")
         self.intent_info: os.stat_result | None = None
         self.candidate: os.stat_result | None = None
-        self.moved: list[Path] = []
+        self.moved: dict[Path, os.stat_result] = {}
+        self.cleared = False
+        self.earlier: list[Path] = []
+        self.kept: list[str] = []
         self.locks = ExitStack()
 
     def hold_for_decision(self, store: HistoryStore) -> nullcontext:
@@ -200,9 +169,8 @@ class DamagedHistory:
         self.locks.enter_context(history_write_lock(self.main, blocking=False))
         return nullcontext()
 
-    @property
-    def kept(self) -> list[str]:
-        return [str(path) for path in self.asides.values()]
+    def _aside(self, live: Path) -> Path:
+        return Path(self.stem + live.name[len(self.main.name):])
 
     def publish(
         self, path: Path, descriptor: int, content: tuple[int, str],
@@ -220,71 +188,71 @@ class DamagedHistory:
         private = HistoryStore(str(path), initialize=False)
         finish_restore(private, seeds, initialize=store._initialize_enabled, validated=True)
         store._refuse_private_copy_side_files(path)
-        original = self.files[self.main]
-        os.fchown(descriptor, original.st_uid, original.st_gid)
-        os.fchmod(descriptor, stat.S_IMODE(original.st_mode))
-        os.fsync(descriptor)
+        owner = self.checked or self.main.parent.stat()
+        os.fchown(descriptor, owner.st_uid, owner.st_gid)
+        if self.checked is not None:
+            os.fchmod(descriptor, stat.S_IMODE(owner.st_mode))
         prepared = store._hash_private_publication_descriptor(descriptor)
         self.candidate = os.fstat(descriptor)
-        if (self.candidate.st_uid, self.candidate.st_gid, self.candidate.st_mode) != (
-            original.st_uid, original.st_gid, original.st_mode
-        ):
-            raise ValueError("History replacement could not preserve ownership and mode.")
-        _require(path, self.candidate)
-        store._require_no_pending_quarantine_intent()
+        store._require_no_pending_quarantine_intent(restoring=True)
         store._require_no_pending_lifecycle_markers()
-        if _generation(self.main).keys() != self.files.keys():
-            raise ValueError("History sidecars changed while preparing the restore.")
-        for live, metadata in self.files.items():
-            _require(live, metadata)
-        for suffix in ("", *_SIDECARS, "-journal"):
-            if path_entry_exists(f"{self.asides[self.main]}{suffix}"):
-                raise ValueError("Damaged history destination already exists. Retry the restore.")
+        if not _same(self.main, self.checked):
+            raise ValueError("The History database was replaced during the restore. Restore the backup again.")
+        names = sorted(os.listdir(self.main.parent))
+        self.earlier = [self.main.with_name(name) for name in names if _is_record(self.main, name)]
+        stems = tuple(record.name.removesuffix(".pending") for record in self.earlier)
+        self.kept = [str(self.main.with_name(name)) for name in names
+                     if stems and name.startswith(stems) and not name.endswith(".pending")]
         self._record_intent()
         try:
-            for live in reversed(self.files):
-                _require(live, self.files[live])
-                store._rename_at2(live, self.asides[live], flags=RENAME_NOREPLACE)
-                self.moved.append(live)
+            for live in reversed(_present(self.main)):
+                info = live.lstat()
+                store._rename_at2(live, self._aside(live), flags=RENAME_NOREPLACE)
+                self.moved[live] = info
+            self.cleared = True
             store._fsync_directory(self.main.parent)
-            self._require_empty_sidecars()
+            self._require_only()
             store._publish_replacement(
-                path, self.main, temp_descriptor=os.dup(descriptor),
-                expected_content=prepared, require_absent=True,
+                path, self.main, temp_descriptor=os.dup(descriptor), expected_content=prepared,
             )
         except OSError as error:
             if error.errno in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
-                raise ValueError(_UNSUPPORTED) from error
+                raise ValueError("History needs a filesystem that supports rename without overwriting.") from error
             raise
         store._journal_mode_identity = None
+        self.kept[:0] = [str(self._aside(live)) for live in reversed(self.moved)]
 
     def _record_intent(self) -> None:
         try:
-            self.intent_info = self.store._publish_quarantine_intent(self.intent, cleanup_on_failure=not self.moved)
+            self.store._publish_quarantine_intent(self.intent)
         except OSError as error:
+            if not self.moved and not isinstance(error, FileExistsError):
+                self.intent.unlink(missing_ok=True)
             raise ValueError(f"Cannot save History recovery record {self.intent.name}: {error.strerror}.") from error
-        _require(self.intent, self.intent_info)
+        self.intent_info = self.intent.lstat()
 
-    def _require_empty_sidecars(self) -> None:
-        for suffix in (*_SIDECARS, "-journal"):
-            if path_entry_exists(f"{self.main}{suffix}"):
-                raise ValueError(f"Unexpected history sidecar during restore: {self.main.name}{suffix}.")
+    def _require_only(self, *expected: Path) -> None:
+        if unexpected := set(_present(self.main)) - set(expected):
+            raise ValueError(f"Unexpected History file during restore: {min(unexpected).name}.")
 
-    def _clear(self) -> None:
-        assert self.intent_info is not None
-        _require(self.intent, self.intent_info)
-        self.intent.unlink()
+    def _require_kept(self) -> None:
+        for path, info in ((self.intent, self.intent_info), *((self._aside(p), i) for p, i in self.moved.items())):
+            if not _same(path, info):
+                raise ValueError(f"History file changed during restore: {path.name}.")
+
+    def _clear(self, *records: Path) -> None:
+        for record in (*records, self.intent):
+            record.unlink()
         self.intent_info = None
         self.store._fsync_directory(self.main.parent)
 
     def commit(self) -> None:
         with self.store._lock:
-            assert self.candidate is not None
-            _require(self.main, self.candidate)
-            self._require_empty_sidecars()
-            for live, aside in self.asides.items():
-                _require(aside, self.files[live])
-            self._clear()
+            self._require_only(self.main)
+            if not _same(self.main, self.candidate):
+                raise ValueError(f"History file changed during restore: {self.main.name}.")
+            self._require_kept()
+            self._clear(*self.earlier)
 
     def rollback(self) -> None:
         if not self.moved and self.intent_info is None:
@@ -294,46 +262,31 @@ class DamagedHistory:
                 self._undo_locked()
         except Exception as error:
             raise RuntimeError(
-                f"History recovery required. Inspect {self.main} and {', '.join(self.kept)}: {error}"
+                f"History recovery required. Restore the backup again. Earlier files are kept as {self.stem}*: {error}"
             ) from error
 
     def _undo_locked(self) -> None:
-        from history_service.store import RENAME_EXCHANGE, RENAME_NOREPLACE
+        from history_service.store import RENAME_NOREPLACE
 
         store = self.store
         if self.intent_info is None:
             # Re-arm the startup fence if the final commit barrier failed.
             self._record_intent()
-        assert self.intent_info is not None
-        _require(self.intent, self.intent_info)
-        for live in self.moved:
-            _require(self.asides[live], self.files[live])
-        if self.main in self.moved:
-            self._require_empty_sidecars()
-        displaced = None
+        self._require_kept()
+        incoming = Path(self.stem + ".rollback")
+        published = self.cleared and _same(self.main, self.candidate)
+        if self.cleared:
+            self._require_only(*([self.main] if published else []))
+        if published:
+            # Away from the old log's name: a crash must not pair the two.
+            store._rename_at2(self.main, incoming, flags=RENAME_NOREPLACE)
         for live in reversed(self.moved):
-            aside = self.asides[live]
-            if live == self.main and path_entry_exists(live):
-                assert self.candidate is not None
-                _require(live, self.candidate)
-                # Never exchange the incoming database onto the old WAL's
-                # stem, even briefly: a crash could make inspection replay it.
-                displaced = self.intent.with_suffix(".rollback")
-                store._refuse_private_copy_side_files(displaced)
-                store._rename_at2(aside, displaced, flags=RENAME_NOREPLACE)
-                _require(displaced, self.files[live])
-                _require(live, self.candidate)
-                store._rename_at2(displaced, live, flags=RENAME_EXCHANGE)
-            else:
-                store._rename_at2(aside, live, flags=RENAME_NOREPLACE)
-            _require(live, self.files[live])
+            store._rename_at2(self._aside(live), live, flags=RENAME_NOREPLACE)
         store._journal_mode_identity = None
         store._hot_summary_counts.clear()
-        # Never undo the return of an original after a late barrier failure.
         store._fsync_directory(self.main.parent)
-        if displaced is not None:
-            assert self.candidate is not None
-            _require(displaced, self.candidate)
-            displaced.unlink()
-            store._fsync_directory(self.main.parent)
-        self._clear()
+        if published:
+            incoming.unlink()
+        # Earlier interrupted restores still need their record, or this one.
+        if all(map(path_entry_exists, self.earlier)):
+            self._clear()

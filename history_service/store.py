@@ -1459,7 +1459,7 @@ class HistoryStore:
         finally:
             os.close(descriptor)
 
-    def _quarantine_intent_paths(self) -> list[Path]:
+    def _quarantine_intent_paths(self, *, restoring: bool = False) -> list[Path]:
         prefix = f"{self.file_path.name}{QUARANTINE_INTENT_PREFIX}"
         parent = self.file_path.parent
         initial_parent = parent.lstat()
@@ -1489,7 +1489,8 @@ class HistoryStore:
                             errno.E2BIG,
                             "History quarantine evidence directory exceeds the inspection bound.",
                         )
-                    restore_damaged_history.check_restore_intent(self.file_path, entry.name)
+                    if not restoring:
+                        restore_damaged_history.check_restore_intent(self.file_path, entry.name)
                     if not entry.name.startswith(prefix) or not entry.name.endswith(QUARANTINE_INTENT_SUFFIX):
                         continue
                     encoded = entry.name[len(prefix) : -len(QUARANTINE_INTENT_SUFFIX)]
@@ -1501,9 +1502,9 @@ class HistoryStore:
         finally:
             os.close(directory_descriptor)
 
-    def _require_no_pending_quarantine_intent(self) -> None:
+    def _require_no_pending_quarantine_intent(self, *, restoring: bool = False) -> None:
         try:
-            intents = self._quarantine_intent_paths()
+            intents = self._quarantine_intent_paths(restoring=restoring)
         except OSError as exc:
             raise HistoryStartupError(
                 "History database quarantine state could not be inspected. History storage "
@@ -1670,8 +1671,6 @@ class HistoryStore:
         `readonly=True` reads through a `mode=ro` connection (recovery CLI).
         """
 
-        if readonly and not probe:
-            self._require_no_pending_quarantine_intent()
         if probe:
             reader = self._probe_recovery_connection()
         else:
@@ -2522,24 +2521,23 @@ class HistoryStore:
             return broken_path, quarantined_at
         raise FileExistsError("Could not allocate a unique history quarantine evidence name.")
 
-    def _publish_quarantine_intent(self, intent_path: Path, *, cleanup_on_failure: bool = False) -> os.stat_result:
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    def _publish_quarantine_intent(self, intent_path: Path) -> None:
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
         descriptor = os.open(intent_path, flags, 0o600)
         try:
-            created = os.fstat(descriptor)
-            try:
-                if os.write(descriptor, QUARANTINE_INTENT_BYTES) != len(QUARANTINE_INTENT_BYTES):
-                    raise OSError(errno.EIO, "History quarantine intent write was incomplete.")
-                os.fsync(descriptor)
-                self._fsync_directory(intent_path.parent)
-                return os.fstat(descriptor)
-            except OSError:
-                if cleanup_on_failure and self._path_matches_metadata(intent_path, created):
-                    intent_path.unlink()
-                    self._fsync_directory(intent_path.parent)
-                raise
+            written = os.write(descriptor, QUARANTINE_INTENT_BYTES)
+            if written != len(QUARANTINE_INTENT_BYTES):
+                raise OSError(errno.EIO, "History quarantine intent write was incomplete.")
+            os.fsync(descriptor)
         finally:
             os.close(descriptor)
+        self._fsync_directory(intent_path.parent)
 
     @staticmethod
     def _fsync_directory(directory: Path) -> None:
@@ -2710,9 +2708,17 @@ class HistoryStore:
             # re-checked under the publication lock; a copy of a replaced file is
             # discarded instead of published as a current backup.
             source_identity = self._database_file_identity()
-            oversized_timestamps = restore_damaged_history.copy_snapshot(
-                self, temp_fd, rollback=count_oversized_timestamps
-            )
+            with closing(self._connect()) as source_connection, closing(
+                sqlite3.connect(f"/proc/self/fd/{temp_fd}")
+            ) as backup_connection:
+                backup_connection.execute("PRAGMA journal_mode=MEMORY")
+                source_connection.backup(backup_connection)
+                backup_connection.commit()
+                oversized_timestamps = (
+                    count_oversized_restored_timestamps(backup_connection)
+                    if count_oversized_timestamps
+                    else None
+                )
             with history_write_lock(self.file_path, blocking=True):
                 with self._lock:
                     if source_identity is None or self._database_file_identity() != source_identity:
@@ -4956,7 +4962,6 @@ class HistoryStore:
         *,
         temp_descriptor: int | None = None,
         expected_content: tuple[int, str] | None = None,
-        require_absent: bool = False,
     ) -> None:
         with ExitStack() as descriptor_stack:
             if temp_descriptor is None:
@@ -4981,8 +4986,6 @@ class HistoryStore:
             target_descriptor: int | None = None
             target_metadata: os.stat_result | None = None
             if initial_target_metadata is not None:
-                if require_absent:
-                    raise ValueError("A database appeared during history restore.")
                 if not stat.S_ISREG(initial_target_metadata.st_mode):
                     raise ValueError(f"History replacement refuses non-regular target path {target_path}.")
                 try:
@@ -4999,7 +5002,7 @@ class HistoryStore:
                 ):
                     raise ValueError(f"History replacement refuses changed target path {target_path}.")
 
-            target_mode = self.shared_file_mode if self.permission_repair_enabled and not require_absent else None
+            target_mode = self.shared_file_mode if self.permission_repair_enabled else None
             if target_metadata is not None and not self.permission_repair_enabled:
                 target_mode = stat.S_IMODE(target_metadata.st_mode)
             if target_mode is not None and stat.S_IMODE(temp_metadata.st_mode) != target_mode:

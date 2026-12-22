@@ -25,7 +25,7 @@ from collections.abc import Sequence
 
 from history_service.config import get_history_settings
 from history_service.startup import HistoryStartupError
-from history_service.store import HistoryStore, history_write_lock
+from history_service.store import HistoryStore
 
 EXIT_OK = 0
 EXIT_REFUSED = 2
@@ -47,6 +47,7 @@ def _status(store: HistoryStore) -> dict[str, object]:
     paused, paused_at = store.read_collection_pause()
     check = store.quick_check()
     try:
+        store._require_no_pending_quarantine_intent()
         # mode=ro: inspection must not switch the journal mode or write (#604).
         recovery = store.quarantine_recovery_status(readonly=True)
     except Exception:  # noqa: BLE001 - a damaged database still gets a status line.
@@ -84,16 +85,14 @@ def main(argv: Sequence[str] | None = None, *, store: HistoryStore | None = None
         )
         return EXIT_REFUSED
     try:
-        with history_write_lock(store.file_path, blocking=True):
-            store._require_no_pending_quarantine_intent()
-            acknowledged_quarantine = (
-                store.acknowledge_quarantine_recovery(migration_lock_held=True)
-                if before["recovery_required"] else False
-            )
-            cleared_pause = store.clear_collection_pause()
+        store._require_no_pending_quarantine_intent()
     except HistoryStartupError as error:
         print(f"Refusing to acknowledge: {error}", file=sys.stderr)
         return EXIT_REFUSED
+    cleared_pause = store.clear_collection_pause()
+    acknowledged_quarantine = (
+        store.acknowledge_quarantine_recovery() if before["recovery_required"] else False
+    )
     after = _status(store)
     print(
         json.dumps(
