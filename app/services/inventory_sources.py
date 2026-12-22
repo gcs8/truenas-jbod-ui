@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import shlex
 import time
 from collections import Counter
 from contextvars import copy_context
@@ -26,7 +27,7 @@ from datetime import datetime, timezone
 from types import ModuleType
 from typing import Any, Iterable, Literal
 
-from app.models.domain import SlotView, SourceStatus
+from app.models.domain import SlotView, SmartSummaryView, SourceStatus
 from app.perf import perf_stage
 from app.services.core_expander_counters import (
     CAPABILITY_DENIED,
@@ -59,7 +60,9 @@ from app.services.parsers import (
     esxi_storcli_fallback_command,
     fixed_device_sg_ses_note,
     fixed_device_sg_ses_reads,
+    normalize_device_name,
     normalize_text,
+    parse_esxcli_smart_get,
 )
 from app.services.proxmox_api import MIN_CLUSTER_REFRESH_SECONDS, Cluster, ReadFailure
 from app.services.sas_fabric import (
@@ -561,6 +564,72 @@ class InventorySourceCollectionMixin:
             for slot in slots:
                 if not isinstance(slot.raw_status.get("storcli_physical_drive"), dict):
                     slot.raw_status["storcli_missing"] = True
+
+    async def _fetch_esxi_host_smart_summary(self, slot_view: SlotView) -> SmartSummaryView | None:
+        if self.system.truenas.platform != "esxi" or not self.system.ssh.enabled:
+            return None
+
+        raw_drive = slot_view.raw_status.get("storcli_physical_drive") if isinstance(slot_view.raw_status, dict) else None
+        if not isinstance(raw_drive, dict):
+            return None
+
+        drive_type = normalize_text(raw_drive.get("esxi_drive_type"))
+        raid_level = normalize_text(raw_drive.get("esxi_raid_level"))
+        if drive_type and drive_type.lower() != "physical":
+            return None
+        if raid_level and raid_level.upper() not in {"NA", "NONE"}:
+            return None
+
+        logical_block_size = slot_view.logical_block_size or self._int_like(raw_drive.get("logical_block_size"))
+        device_commands = [
+            (
+                device_name,
+                shlex.join(["esxcli", "storage", "core", "device", "smart", "get", "-d", device_name]),
+            )
+            for device_name in self._esxi_host_smart_device_candidates(slot_view, raw_drive)
+        ]
+        results = {
+            result.command: result
+            for result in await self._run_ssh_commands(
+                [command for _device_name, command in device_commands]
+            )
+        }
+        for _device_name, command in device_commands:
+            result = results.get(command)
+            if result is None:
+                continue
+            if not result.stdout.strip():
+                continue
+            summary = SmartSummaryView.model_validate(
+                parse_esxcli_smart_get(result.stdout, logical_block_size)
+            )
+            if summary.available:
+                return summary
+        return None
+
+    @staticmethod
+    def _esxi_host_smart_device_candidates(slot_view: SlotView, raw_drive: dict[str, Any]) -> list[str]:
+        candidates: list[str] = []
+        seen: set[str] = set()
+
+        def append(value: str | None) -> None:
+            normalized = normalize_device_name(value)
+            if not normalized:
+                return
+            lowered = normalized.lower()
+            if lowered in seen:
+                return
+            seen.add(lowered)
+            candidates.append(normalized)
+
+        append(normalize_text(raw_drive.get("esxi_device_id")))
+        other_uids = normalize_text(raw_drive.get("esxi_other_uids"))
+        if other_uids:
+            for token in re.split(r"[\s,]+", other_uids):
+                append(token)
+        for device_name in slot_view.smart_device_names or []:
+            append(device_name)
+        return candidates
 
     @staticmethod
     def _storcli_absence(

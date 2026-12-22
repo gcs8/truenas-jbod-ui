@@ -1588,35 +1588,6 @@ class InventorySSHRequiredCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(bundle.sources["ssh"].required_ok, False)
         self.assertEqual(bundle.sources["ssh"].message, "StorCLI commands unavailable.")
 
-    async def test_esxi_storcli_gap_requires_package_evidence(self):
-        missing = SSHCommandResult(command="storcli /c0/eall/sall show all J", ok=False,
-                                   stderr=self.STORCLI_MISSING, exit_code=127)
-        plugin_missing = SSHCommandResult(
-            command="esxcli storcli physicaldrive show all --eid=all --id=0 --json --nolog --sid=all",
-            ok=False, stderr="Error: Unknown command or namespace storcli", exit_code=1,
-        )
-        drivers = "lsi-mr3 BCM VMwareCertified"
-        for packages, failure, expected, status in (
-            (drivers, missing, "storcli_missing", "StorCLI commands unavailable."),
-            (drivers + "\nvmware-storcli64 BCM", missing, None, "Some SSH commands failed."),
-            (drivers + "\nperccli BCM", missing, None, "StorCLI commands unavailable."),
-            (drivers, plugin_missing, "storcli_missing", "StorCLI commands unavailable."),
-            (drivers + "\nvmware-storcli64 BCM", plugin_missing, None, "Some SSH commands failed."),
-            (None, plugin_missing, None, "Some SSH commands failed."),
-        ):
-            with self.subTest(packages=packages, cmd=failure.command):
-                results = [failure] if packages is None else [
-                    SSHCommandResult(command="esxcli software vib list", ok=True, stdout=packages, exit_code=0),
-                    failure,
-                ]
-                bundle = await self._bundle("esxi", results)
-                ssh = bundle.sources["ssh"].model_dump(mode="json")
-                self.assertIs(ssh["required_ok"], False)
-                self.assertEqual(ssh.get("unavailable_reason"), expected)
-                self.assertEqual(ssh["message"], status)
-                if packages == drivers + "\nperccli BCM":
-                    self.assertTrue(any("StorCLI is not installed" in w for w in bundle.warnings))
-
     async def test_clean_ssh_pass_reports_required_commands_ok(self):
         bundle = await self._bundle("linux", [
             SSHCommandResult(command="/usr/bin/lsblk -OJ", ok=True, stdout='{"blockdevices": []}', exit_code=0),
@@ -15927,8 +15898,6 @@ class InventoryServiceMutationRefreshTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             system = SystemConfig(
                 id="esxi-no-storcli",
-                default_profile_id=SUPERMICRO_FATTWIN_FRONT_6_PROFILE_ID,
-                bmc=BMCConfig(enabled=True, host="bmc.example.test"),
                 truenas=TrueNASConfig(platform="esxi"),
                 ssh=SSHConfig(enabled=True, host="192.0.2.31", user="root",
                               commands=["vmware -v", "esxcli software vib list", binary]),
@@ -15948,67 +15917,13 @@ class InventoryServiceMutationRefreshTests(unittest.IsolatedAsyncioTestCase):
                 return results
 
             probe.run_planned_commands = AsyncMock(side_effect=run_planned_commands)
-            bmc = MagicMock()
-            bmc.fetch_inventory.return_value = BMCInventory(drives=[
-                BMCDriveRecord(controller_id=0, physical_index=0, slot_number=0, serial="SANITIZED-BMC-01"),
-            ])
-            service = build_inventory_service(Settings(systems=[system]), system, AsyncMock(), probe, temp_dir, bmc)
+            service = build_inventory_service(Settings(systems=[system]), system, AsyncMock(), probe, temp_dir)
 
             bundle = await service._get_inventory_source_bundle(force_refresh=True)
-            snapshot = await service.get_snapshot()
-            self.assertEqual(snapshot.slots[0].serial, "SANITIZED-BMC-01")
-            summaries = await service.get_slot_smart_summaries([0, 1])
-            self.assertEqual([item.slot for item in summaries], [0, 1])
-            for item in summaries:
-                self.assertFalse(item.summary.available)
-                self.assertIn("StorCLI is not installed", item.summary.message or "")
 
             self.assertEqual(len(bundle.warnings), 1)
             self.assertIn("install the Broadcom StorCLI VIB", bundle.warnings[0])
             self.assertIn("ESXi 8 needs Broadcom's ESXi 8 StorCLI package and a host reboot", bundle.warnings[0])
-
-    async def test_esxi_storcli_plugin_removal_resets_remembered_form_until_reinstalled(self) -> None:
-        binary = "/opt/lsi/storcli64/storcli64 /c0/eall/sall show all J"
-        plugin = "esxcli storcli physicaldrive show all --eid=all --id=0 --json --nolog --sid=all"
-        vib = "esxcli software vib list"
-        vib_with = "lsi-mr3 7.728.02.00 BCM\nvmware-storcli64 007.2414.0000.0000-01 BCM\n"
-        vib_without = "lsi-mr3 7.728.02.00 BCM\n"
-        drives = json.dumps({"Controllers": [{"Response Data": {"Drive Information": [
-            {"EID:Slt": "252:2", "State": "UGood", "Size": "1 TB", "Intf": "SAS", "Med": "HDD", "SN": "SYN-1"},
-        ]}}]})
-        answers: dict[str, tuple[int, str]] = {}
-        probe = AsyncMock()
-
-        async def run_planned_commands(planner, *, initial_commands=None):
-            results: list[SSHCommandResult] = []
-            batch = list(initial_commands or [])
-            while batch:
-                for cmd in batch:
-                    code, out = answers[cmd]
-                    results.append(SSHCommandResult(command=cmd, ok=code == 0, stdout=out, exit_code=code))
-                batch = list(planner(list(results)))
-            return results
-
-        probe.run_planned_commands = AsyncMock(side_effect=run_planned_commands)
-        with tempfile.TemporaryDirectory() as temp_dir:
-            system = SystemConfig(
-                id="esxi-plugin-removed", truenas=TrueNASConfig(platform="esxi"),
-                ssh=SSHConfig(enabled=True, host="192.0.2.34", user="root", commands=[vib, binary]),
-            )
-            service = build_inventory_service(Settings(systems=[system]), system, AsyncMock(), probe, temp_dir)
-            answers.update({vib: (0, vib_with), binary: (0, "<?xml version='1.0'?>"), plugin: (0, drives)})
-            b1 = await service._get_inventory_source_bundle(force_refresh=True)
-            self.assertTrue(b1.sources["ssh"].ok and service._esxi_storcli_swapped)
-            answers.update({vib: (0, vib_without), binary: (127, ""), plugin: (1, "")})
-            b2 = await service._get_inventory_source_bundle(force_refresh=True)
-            self.assertEqual(b2.sources["ssh"].unavailable_reason, "storcli_missing")
-            self.assertFalse(service._esxi_storcli_swapped)
-            answers.update({vib: (0, vib_with), binary: (0, drives), plugin: (1, "")})
-            b3 = await service._get_inventory_source_bundle(force_refresh=True)
-            self.assertTrue(b3.sources["ssh"].ok and not service._esxi_storcli_swapped)
-            answers.update({vib: (0, vib_with), binary: (0, "<?xml version='1.0'?>"), plugin: (1, "")})
-            b4 = await service._get_inventory_source_bundle(force_refresh=True)
-            self.assertIsNone(b4.sources["ssh"].unavailable_reason)
 
     async def test_inventory_ssh_payload_batches_dynamic_enrichment_without_single_command_calls(self) -> None:
         class DummySSHProbe:

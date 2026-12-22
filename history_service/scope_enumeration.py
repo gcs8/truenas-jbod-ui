@@ -113,6 +113,35 @@ def scope_skip_reason(snapshot: dict[str, Any]) -> str | None:
     return None
 
 
+def skipped_scope_entry(scope: ScopeSnapshot, reason: str) -> dict[str, Any]:
+    return skip_entry(
+        reason,
+        system_id=scope.system_id,
+        system_label=scope.system_label,
+        enclosure_id=scope.enclosure_id,
+        enclosure_label=scope.enclosure_label,
+    )
+
+
+def skip_entry(
+    reason: str,
+    *,
+    system_id: str,
+    system_label: str | None = None,
+    enclosure_id: str | None = None,
+    enclosure_label: str | None = None,
+) -> dict[str, Any]:
+    # The fixed sentence, never the exception text: that can name hosts.
+    return {
+        "system_id": system_id,
+        "system_label": system_label,
+        "enclosure_id": enclosure_id,
+        "enclosure_label": enclosure_label,
+        "reason": reason,
+        "detail": SCOPE_SKIP_REASONS[reason],
+    }
+
+
 def build_storage_view_scopes(
     system_id: str,
     system_snapshot: dict[str, Any],

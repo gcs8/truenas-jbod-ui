@@ -31,6 +31,8 @@ from history_service.scope_enumeration import (
     can_reuse_root_snapshot,
     fresh_read_key,
     scope_skip_reason,
+    skip_entry,
+    skipped_scope_entry,
 )
 from history_service.diagnostics import (
     RETENTION_FAILURE_SENTENCES,
@@ -2263,34 +2265,8 @@ class HistoryCollector:
         ]
         self.last_skipped_scopes = [*kept, *skipped]
 
-    @staticmethod
-    def _skipped_scope_entry(scope: ScopeSnapshot, reason: str) -> dict[str, Any]:
-        return HistoryCollector._skip_entry(
-            reason,
-            system_id=scope.system_id,
-            system_label=scope.system_label,
-            enclosure_id=scope.enclosure_id,
-            enclosure_label=scope.enclosure_label,
-        )
-
-    @staticmethod
-    def _skip_entry(
-        reason: str,
-        *,
-        system_id: str,
-        system_label: str | None = None,
-        enclosure_id: str | None = None,
-        enclosure_label: str | None = None,
-    ) -> dict[str, Any]:
-        # The fixed sentence, never the exception text: that can name hosts.
-        return {
-            "system_id": system_id,
-            "system_label": system_label,
-            "enclosure_id": enclosure_id,
-            "enclosure_label": enclosure_label,
-            "reason": reason,
-            "detail": SCOPE_SKIP_REASONS[reason],
-        }
+    _skipped_scope_entry = staticmethod(skipped_scope_entry)
+    _skip_entry = staticmethod(skip_entry)
 
     def _unread_bay_recorded_disks(self, slot_records: list[SlotStateRecord]) -> list[SlotStateRecord]:
         """Recorded occupied rows for the bays whose occupancy was not read."""
