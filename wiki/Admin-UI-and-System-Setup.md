@@ -195,6 +195,15 @@ Use the SSH section when you want to:
 - generate a fresh Ed25519 keypair
 - inspect the recommended runtime command list for the target host
 
+Admin never fills the SSH host or the one-time account setup host from the BMC
+address. When SSH is enabled and the SSH host is blank, saving is refused on
+`ipmi` systems and when the main address matches the BMC address (ignoring case,
+scheme, port, path, and trailing dot), unless a QuantaStor HA system has node
+entries with SSH hosts. Turning SSH off saves a blank SSH host. A typed SSH or
+account setup address always takes precedence. The account setup host follows
+the SSH host until edited. When the SSH host matches the BMC address in the
+form, Admin displays `This is also the BMC's address.` beside the field.
+
 For an existing system, check **SSH Key Source**. Admin preselects the key
 marked **Provided by the platform** when the shared config names it with
 `ssh.key_id: reader` or gives its matching path. Enter the separate one-time
