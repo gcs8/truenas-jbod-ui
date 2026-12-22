@@ -371,8 +371,8 @@ Choose **Show certificate** to inspect the presented certificate and compare
 its SHA-256 fingerprint on the storage box itself.
 
 - For an unpinned system, choose **Pin this certificate** to save and verify
-  only that leaf certificate, then save the system. Certificates already
-  valid under your normal trusted CAs do not need pinning so renewals keep
+  only that leaf certificate, then save the system. Certificates from a public
+  CA (or a private CA bundle you imported) do not need pinning so renewals keep
   working.
 - For a pinned system, choose **Show certificate** first, then pick
   **Replace saved certificate** to replace the pin or **Add for other

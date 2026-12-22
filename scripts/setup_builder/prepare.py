@@ -310,7 +310,8 @@ def prepare(force):
             if (data is None and previous) or previous == data:
                 continue
             installer_config_change = (
-                name == 'config/config.yaml' and reconfirmed_leaf and previous in (base_config, unpinned_config)
+                name == 'config/config.yaml' and reconfirmed_leaf
+                and previous == (base_config if managed_ca_digest is None else unpinned_config)
             )
             installer_ca_change = (
                 name == 'config/storage-ca.pem' and reconfirmed_leaf

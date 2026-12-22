@@ -117,8 +117,15 @@ def check_certificate_confirmation(test, helper):
                 )
             test.assertFalse(ca_pinned)
             test.assertEqual(ssl.PEM_cert_to_DER_cert(ca_saved.decode()), ssl.PEM_cert_to_DER_cert(ca_pem.decode()))
-            test.assertIn('config/storage-ca.pem', ca_out.getvalue())
-            test.assertNotIn('skipping', ca_out.getvalue())
+            ca_text = ca_out.getvalue()
+            ca_digest = hashlib.sha256(ssl.PEM_cert_to_DER_cert(ca_pem.decode())).hexdigest().upper()
+            test.assertIn('Fixture ca', ca_text)
+            test.assertIn(':'.join(ca_digest[i:i+2] for i in range(0, len(ca_digest), 2)), ca_text)
+            test.assertIn('config/storage-ca.pem', ca_text)
+            test.assertIn('public CA', ca_text)
+            test.assertIn('./install.sh', ca_text)
+            test.assertNotIn('skipping', ca_text)
+            test.assertNotIn('renewals from trusted CAs', ca_text)
             with server([ca_leaf, ca_other]) as host, test.assertRaisesRegex(ValueError, 'changed|verify'):
                 tool.confirm_leaf(
                     host, None, lambda: test.fail('must not prompt for CA-trusted cert'), ca_out, pins_leaf=True,
@@ -331,6 +338,12 @@ fs.writeFileSync(process.argv[3],archive.zip(await archive.seal(pack.files,m)));
                 (install / '.accepted-storage.pem').unlink()
                 moved = _run_install(folder, env)
                 assert moved.returncode == 0, _out(moved)
+                moved_out = _out(moved)
+                host_digest = hashlib.sha256(_der(host_1_pem)).hexdigest().upper()
+                assert 'Fixture host-ca' in moved_out
+                assert ':'.join(host_digest[i:i+2] for i in range(0, len(host_digest), 2)) in moved_out
+                assert 'public CA' in moved_out and './install.sh' in moved_out
+                assert 'renewals from trusted CAs' not in moved_out
                 assert 'tls_pin_leaf' not in (install / 'config/config.yaml').read_text()
                 assert not (install / '.accepted-storage.pem').exists()
                 assert _der((install / 'config/storage-ca.pem').read_bytes()) == _der(host_1_pem)
@@ -371,6 +384,32 @@ fs.writeFileSync(process.argv[3],archive.zip(await archive.seal(pack.files,m)));
             refused = _run_install(folder, env)
             assert refused.returncode != 0 and 'An installed file has changed' in _out(refused)
             assert ca_path.read_bytes() == edited
+
+        # N3: a pin line added by hand on a host-trusted install stays protected on rerun.
+        for label, first_ctx, first_pem, second_ctx in [
+            ('n3-pub', pub_1, pub_1_pem, pub_2),
+            ('n3-host', host_1, host_1_pem, host_2),
+        ]:
+            folder, home, binary = _setup_pkg(root, label)
+            env = make_env(home, binary)
+            with server([first_ctx, first_ctx, second_ctx, second_ctx]) as origin:
+                build_and_unpack(folder, pin_manifest, origin, f'{label}.zip')
+                assert _run_install(folder, env).returncode == 0
+                install = folder / 'installation'
+                cfg_path = install / 'config/config.yaml'
+                ca_path = install / 'config/storage-ca.pem'
+                assert 'tls_pin_leaf' not in cfg_path.read_text()
+                cfg_path.write_text(cfg_path.read_text() + '  tls_pin_leaf: true\n')
+                edited = cfg_path.read_bytes()
+                assert edited == (folder / 'config/config.yaml').read_bytes()
+                assert _app_connects(install, first_ctx, container_bundle, empty_dir)
+                assert not _app_connects(install, second_ctx, container_bundle, empty_dir)
+                refused = _run_install(folder, env)
+                assert refused.returncode != 0 and 'An installed file has changed' in _out(refused)
+                assert cfg_path.read_bytes() == edited
+                assert _der(ca_path.read_bytes()) == _der(first_pem)
+                assert _app_connects(install, first_ctx, container_bundle, empty_dir)
+                assert not _app_connects(install, second_ctx, container_bundle, empty_dir)
 
 
 if __name__ == '__main__':

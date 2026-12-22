@@ -18,6 +18,14 @@ def confirm_leaf(address, cached, answer, output, *, pins_leaf=False):
             with context.wrap_socket(raw, server_hostname=url.hostname) as conn:
                 return conn.getpeercert(binary_form=True)
 
+    def describe(der):
+        issuer = subprocess.check_output(['openssl', 'x509', '-inform', 'DER', '-noout', '-issuer', '-nameopt', 'RFC2253'],
+                                         input=der, stderr=subprocess.DEVNULL, timeout=5).decode('ascii', 'backslashreplace')
+        safe_issuer = ''.join(c if ' ' <= c <= '~' else '?' for c in issuer.strip())[:512]
+        digest = hashlib.sha256(der).hexdigest().upper()
+        print('Storage box:', address, '\nIssued by:', safe_issuer.removeprefix('issuer='), '\nSHA-256 fingerprint:',
+              ':'.join(digest[i:i+2] for i in range(0, len(digest), 2)), file=output)
+
     if cached is None:
         default = ssl.create_default_context()
         try:
@@ -40,12 +48,7 @@ def confirm_leaf(address, cached, answer, output, *, pins_leaf=False):
                 raise ValueError('Could not inspect the storage certificate. Check its HTTPS address and port.') from None
             if not leaf:
                 raise ValueError('The box did not present a certificate.')
-            issuer = subprocess.check_output(['openssl', 'x509', '-inform', 'DER', '-noout', '-issuer', '-nameopt', 'RFC2253'],
-                                             input=leaf, stderr=subprocess.DEVNULL, timeout=5).decode('ascii', 'backslashreplace')
-            safe_issuer = ''.join(c if ' ' <= c <= '~' else '?' for c in issuer.strip())[:512]
-            digest = hashlib.sha256(leaf).hexdigest().upper()
-            print('Storage box:', address, '\nIssued by:', safe_issuer.removeprefix('issuer='), '\nSHA-256 fingerprint:',
-                  ':'.join(digest[i:i+2] for i in range(0, len(digest), 2)), file=output)
+            describe(leaf)
             print('Compare the fingerprint with the certificate shown by your storage box or its administrator. '
                   'If it matches, type yes to trust it:', file=output, flush=True)
             if answer().strip() != 'yes':
@@ -76,8 +79,12 @@ def confirm_leaf(address, cached, answer, output, *, pins_leaf=False):
     except OSError:
         raise ValueError('Could not reconnect to verify the storage certificate. Nothing was started.') from None
     if not pinned:
-        note = ('saving it to config/storage-ca.pem without pinning so renewals from trusted CAs keep working.'
-                if pins_leaf else 'saving it to config/storage-ca.pem.')
-        print('Storage box:', address, f"\nThe certificate is valid under this host's trusted CAs; {note}",
-              file=output, flush=True)
+        describe(leaf)
+        pin_note = ' without pinning' if pins_leaf else ''
+        print(
+            f"The certificate is valid under this host's trusted CAs; saving it to config/storage-ca.pem{pin_note}. "
+            'After a renewal, a certificate from a public CA keeps working; one from a CA only this host knows needs a rerun of ./install.sh.',
+            file=output,
+            flush=True,
+        )
     return pem, pinned
