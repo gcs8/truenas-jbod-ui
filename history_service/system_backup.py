@@ -3156,8 +3156,11 @@ class SystemBackupService:
         archive_path: str | Path,
         *,
         passphrase: str,
-        expected_groups: list[str],
+        expected_groups: list[str] | None,
+        archived_at: datetime | None = None,
     ) -> dict[str, Any]:
+        """Check a scheduled archive as a restore would. An older one, with
+        ``archived_at``, passes None as ``expected_groups``: it had its own selection."""
         manifest, extracted, _packaging, archive_meta = self._read_archive_file(
             Path(archive_path),
             passphrase=passphrase,
@@ -3173,6 +3176,8 @@ class SystemBackupService:
                 for key, entry in group_entries.items()
                 if self._manifest_group_selected(entry)
             ]
+            if expected_groups is None:
+                expected_groups = selected_groups
             if set(selected_groups) != set(expected_groups) or len(selected_groups) != len(expected_groups):
                 raise ValueError("Scheduled backup selected groups do not match its configuration.")
             self._validate_manifest_member_metadata(manifest, extracted)
@@ -3185,7 +3190,11 @@ class SystemBackupService:
             history = extracted.get((self._first_group_member(manifest, HISTORY_DB_KEY) or {}).get("key", ""))
             present = set(selected_groups) - set(absent_groups)
             return {
-                "contents": sorted(backup_contents.archived_contents(present, history, self.store)),
+                "contents": sorted(backup_contents.archived_contents(present, history, self.store, archived_at)),
+                # Only used History is ever segmented.
+                "history_empty": history is not None and backup_contents.history_is_empty(history)
+                and manifest.get("schema_version") != SEGMENTED_BACKUP_SCHEMA_VERSION,
+                "sha256": archive_meta.get("_archive_sha256"),
                 "manifest": manifest,
                 "selected_groups": selected_groups,
                 "absent_groups": absent_groups,
