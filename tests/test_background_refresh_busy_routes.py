@@ -209,7 +209,7 @@ class UserActionsDuringBackgroundRefreshTests(unittest.IsolatedAsyncioTestCase):
             query=f"system_id={SYSTEM_ID}&enclosure_id={SHELF}",
             body={"expected_revision": revision, "serial": "SYNTH-SN-0001", "notes": "synthetic"},
         ))
-        # The save has stored the assignment and now waits for its readback.
+        # The save joins the running refresh before storing the assignment.
         await wait_until(lambda: self.service._snapshot_activity.get(SHELF))
         self.assertFalse(save.done())
         release.set()
@@ -221,8 +221,8 @@ class UserActionsDuringBackgroundRefreshTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(payload["ok"])
         bay = next(slot for slot in payload["snapshot"]["slots"] if slot["slot"] == 0)
         self.assertEqual(bay["serial"], "SYNTH-SN-0001")
-        # The page refresh's read and the save's own forced read, one at a time.
-        self.assert_budget_respected(reads=3)
+        # Setup and the page refresh; the readback reuses its sources.
+        self.assert_budget_respected(reads=2)
 
     async def test_bay_assignment_save_while_the_page_refresh_rebuilds_the_snapshot(self) -> None:
         release = asyncio.Event()
@@ -257,7 +257,8 @@ class UserActionsDuringBackgroundRefreshTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200, content)
         bay = next(slot for slot in json.loads(content)["snapshot"]["slots"] if slot["slot"] == 0)
         self.assertEqual(bay["serial"], "SYNTH-SN-0002")
-        # The background read, then the save's forced read.
+        # The background read finished before the save began. Only the view
+        # was still building, so the save must read the enclosure again.
         self.assert_budget_respected(reads=3)
 
     async def test_page_reload_after_a_rename_while_the_readback_still_runs(self) -> None:
