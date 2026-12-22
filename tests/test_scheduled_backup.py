@@ -1200,6 +1200,11 @@ class BackupJobsReadOnlyHistoryTests(unittest.TestCase):
         self.assertIn("history_db", absent)
         self.assertNotIn("config_file", absent)
         self.assertFalse(self.db.exists())
+        # The record of an interrupted rotation has a hidden name, and is the only trace left here.
+        marker = self.db.with_name(".history.db.segmented-activation-pending.json")
+        marker.touch()
+        self._both_jobs(success=False, advice=False)
+        marker.unlink()
         # Only used History is ever segmented, so an empty folder is then a loss.
         with patch.dict(os.environ, HISTORY_SEGMENT_CATALOG_PATH=str(self.db.parent / "segments" / "catalog.json")):
             get_history_settings.cache_clear()
