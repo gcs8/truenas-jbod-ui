@@ -5,6 +5,7 @@ Every fixture is synthetic and lives in a temporary directory.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
@@ -994,8 +995,31 @@ os._exit(0)
         self.assertIn(kept.name, str(caught.exception))
         self.assertFalse(self.live.exists())
 
+    def test_failed_record_write_keeps_the_original_and_allows_retry(self) -> None:
+        original = b"damaged history" * 20
+        self.live.write_bytes(original)
+        with self.assertRaisesRegex(ValueError, "recovery record"), _ImportActivationTransaction(
+            {"history": self.incoming}
+        ) as tx, patch.object(os, "write", side_effect=OSError(errno.ENOSPC, "No space left on device")):
+            tx.activate_history(self.store, "history")
+        self.assertEqual(self.live.read_bytes(), original)
+        self.assertFalse(list(self.root.glob("*.pending")))
+        with _ImportActivationTransaction({"history": self.incoming}) as tx:
+            tx.activate_history(self.store, "history")
+            tx.commit()
+        self.assertEqual(_metric_rows(self.live), _metric_rows(self.incoming))
+
     def test_damaged_restore_preserves_owner_group_and_mode(self) -> None:
-        self.live.write_bytes(b"damaged history" * 20)
+        # Keep a valid DELETE-mode header: enabling WAL before checking this
+        # damaged leaf would rewrite the evidence and trip the identity check.
+        with closing(sqlite3.connect(self.live)) as db:
+            db.execute("PRAGMA journal_mode=DELETE")
+            page = db.execute("SELECT rootpage FROM sqlite_master WHERE name='metric_samples'").fetchone()[0]
+            size = db.execute("PRAGMA page_size").fetchone()[0]
+        with self.live.open("r+b") as stream:
+            stream.seek((page - 1) * size)
+            stream.write(b"X" * 64)
+        original = self.live.read_bytes()
         group = next((gid for gid in os.getgroups() if gid != self.root.stat().st_gid), os.getgid())
         os.chown(self.live, -1, group)
         self.live.chmod(0o660)
@@ -1003,6 +1027,8 @@ os._exit(0)
         with _ImportActivationTransaction({"history": self.incoming}) as tx:
             tx.activate_history(self.store, "history")
             tx.commit()
+        kept, = self.root.glob("live.db.damaged-before-restore-*Z")
+        self.assertEqual(kept.read_bytes(), original)
         after = self.live.stat()
         self.assertEqual((after.st_uid, after.st_gid, after.st_mode),
                          (before.st_uid, before.st_gid, before.st_mode))

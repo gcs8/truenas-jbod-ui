@@ -1918,7 +1918,7 @@ class HistoryStore:
         with closing(self._connect()) as owned_connection:
             yield owned_connection
 
-    def _connect_locked(self, *, rollback: bool = False) -> sqlite3.Connection:
+    def _connect_locked(self) -> sqlite3.Connection:
         """Open and fully configure a connection while the lifecycle lock is held."""
 
         self._require_no_pending_quarantine_intent()
@@ -1932,10 +1932,8 @@ class HistoryStore:
             connection.execute(f"PRAGMA temp_store={SQLITE_TEMP_STORE}")
             connection.execute(f"PRAGMA cache_size=-{SQLITE_CACHE_SIZE_KIB}")
             self._ensure_journal_mode_locked(connection)
-        except BaseException as error:
-            with closing(connection):
-                if rollback and isinstance(error, sqlite3.DatabaseError) and restore_damaged_history.corruption(error):
-                    connection.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+        except BaseException:
+            connection.close()
             raise
         return connection
 
@@ -2527,23 +2525,24 @@ class HistoryStore:
             return broken_path, quarantined_at
         raise FileExistsError("Could not allocate a unique history quarantine evidence name.")
 
-    def _publish_quarantine_intent(self, intent_path: Path, payload: bytes = QUARANTINE_INTENT_BYTES) -> None:
-        flags = (
-            os.O_WRONLY
-            | os.O_CREAT
-            | os.O_EXCL
-            | getattr(os, "O_CLOEXEC", 0)
-            | getattr(os, "O_NOFOLLOW", 0)
-        )
+    def _publish_quarantine_intent(self, intent_path: Path, *, cleanup_on_failure: bool = False) -> os.stat_result:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
         descriptor = os.open(intent_path, flags, 0o600)
         try:
-            written = os.write(descriptor, payload)
-            if written != len(payload):
-                raise OSError(errno.EIO, "History quarantine intent write was incomplete.")
-            os.fsync(descriptor)
+            created = os.fstat(descriptor)
+            try:
+                if os.write(descriptor, QUARANTINE_INTENT_BYTES) != len(QUARANTINE_INTENT_BYTES):
+                    raise OSError(errno.EIO, "History quarantine intent write was incomplete.")
+                os.fsync(descriptor)
+                self._fsync_directory(intent_path.parent)
+                return os.fstat(descriptor)
+            except OSError:
+                if cleanup_on_failure and self._path_matches_metadata(intent_path, created):
+                    intent_path.unlink()
+                    self._fsync_directory(intent_path.parent)
+                raise
         finally:
             os.close(descriptor)
-        self._fsync_directory(intent_path.parent)
 
     @staticmethod
     def _fsync_directory(directory: Path) -> None:

@@ -116,7 +116,7 @@ from history_service.segmented_restore import (
     tree_matches as restore_tree_matches,
     write_restore_journal,
 )
-from history_service.restore_damaged_history import DamagedHistory, rollback_copy
+from history_service.restore_damaged_history import DamagedHistory, require_no_orphan_sidecars, rollback_copy
 from history_service.startup import HistorySchemaVersionError
 from history_service.store import (
     SQLITE_CONNECT_TIMEOUT_SECONDS,
@@ -1842,6 +1842,7 @@ class _ImportActivationTransaction:
                 self._fsync_directory(self.rollback_root)
         elif store.file_path.parent.exists():
             store._require_no_pending_quarantine_intent()
+            require_no_orphan_sidecars(store.file_path)
         return entry
 
     def _restore_target(self, entry: _ImportRollbackEntry) -> None:

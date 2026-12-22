@@ -126,6 +126,7 @@ from app.services.ssh_key_manager import SSHKeyManager  # noqa: F401  (kept impo
 from app.services.system_setup import _CONFIG_WRITE_LOCK, SystemSetupService
 from app.services.tls_context import host_uses_tls  # noqa: F401  (kept importable here)
 from history_service import backup_capacity
+from history_service.startup import HistoryStartupError
 
 
 def _is_storage_capacity_error(exc: OSError) -> bool:
@@ -594,7 +595,6 @@ def build_router(admin_settings: Any) -> APIRouter:
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             archive_path = await archive_source(request, "Backup import")
-            response: dict[str, Any] | None = None
             try:
                 if archive_path.stat().st_size == 0:
                     raise HTTPException(status_code=400, detail="Backup import request body was empty.")
@@ -637,7 +637,7 @@ def build_router(admin_settings: Any) -> APIRouter:
                     )
                 except RuntimeBusyError as exc:
                     raise HTTPException(status_code=409, detail=str(exc)) from exc
-                except (ValueError, DockerRuntimeError) as exc:
+                except (ValueError, DockerRuntimeError, HistoryStartupError) as exc:
                     raise HTTPException(status_code=400, detail=str(exc)) from exc
 
                 history_changed()
@@ -657,31 +657,25 @@ def build_router(admin_settings: Any) -> APIRouter:
                     runtime_service.mark_restart_required,
                     tuple(key for key in impacted if key not in restarted),
                 )
-                response = {
-                    **result,
-                    "systems": serialize_systems(settings),
-                    "default_system_id": settings.default_system_id,
-                    "stopped_containers": maintenance.stopped_containers,
-                    "restarted_containers": maintenance.restarted_containers,
-                    "restart_failures": dict(maintenance.restart_failures),
-                    "final_running_containers": getattr(
-                        maintenance,
-                        "final_running_containers",
-                        [],
-                    ),
-                    "runtime": await build_runtime_payload(runtime_service),
-                }
+                return JSONResponse(
+                    {
+                        **result,
+                        "systems": serialize_systems(settings),
+                        "default_system_id": settings.default_system_id,
+                        "stopped_containers": maintenance.stopped_containers,
+                        "restarted_containers": maintenance.restarted_containers,
+                        "restart_failures": dict(maintenance.restart_failures),
+                        "final_running_containers": getattr(
+                            maintenance,
+                            "final_running_containers",
+                            [],
+                        ),
+                        "runtime": await build_runtime_payload(runtime_service),
+                    }
+                )
             finally:
-                try:
-                    archive_path.unlink(missing_ok=True)
-                    archive_path.parent.rmdir()
-                except OSError:
-                    if not response or not response.get("set_aside_history_files"):
-                        raise
-                    response["cleanup_warning"] = (
-                        response.get("cleanup_warning", "") + f" Upload cleanup failed; inspect {archive_path.parent}."
-                    ).strip()
-            return JSONResponse(response)
+                archive_path.unlink(missing_ok=True)
+                archive_path.parent.rmdir()
         finally:
             if admission is not None:
                 receipt_store.release_admission(admission)

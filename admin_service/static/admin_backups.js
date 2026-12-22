@@ -1053,26 +1053,16 @@
                 ? Object.keys(payload.restart_failures).join(",")
                 : "",
             });
-            const setAsideHistoryFiles = Array.isArray(payload.set_aside_history_files)
-              ? payload.set_aside_history_files.filter(Boolean)
-              : [];
-            const setAsideDetail = setAsideHistoryFiles.length
-              ? ` Set aside damaged history files: ${setAsideHistoryFiles.join(", ")}.`
-              : "";
-            const cleanupDetail = payload.cleanup_warning ? ` ${payload.cleanup_warning}` : "";
-            const detail = `${setAsideDetail}${cleanupDetail}`;
+            const detail = payload.restoreDetail;
             const node = scope.result("");
             if (node) {
               deps.renderMaintenanceResult(node, "Restored", outcome);
-              if (detail) {
-                if (typeof node.append === "function") node.append(detail);
-                else node.textContent = `${node.textContent || ""}${detail}`;
-              }
+              if (detail) node.append(detail);
             }
             if (!outcome.ok) {
               setBanner(`Backup restored, but ${outcome.sentence}${detail}`, "error");
             } else if (detail) {
-              setBanner(`Backup restored.${detail}`, cleanupDetail ? "error" : "info");
+              setBanner(`Backup restored.${detail}`, payload.cleanup_warning ? "error" : "info");
             } else {
               setBanner("Backup restored.", "success");
             }

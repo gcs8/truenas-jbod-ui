@@ -6503,7 +6503,9 @@
     try {
       const payload = await fetchJson(url, options);
       requireMutationResult(validBackupRestoreResult(payload), "backup restore");
-      return payload;
+      const kept = Array.isArray(payload.set_aside_history_files) ? payload.set_aside_history_files.filter(Boolean) : [];
+      const detail = kept.length ? ` Set aside damaged history files: ${kept.join(", ")}.` : "";
+      return { ...payload, restoreDetail: payload.cleanup_warning ? `${detail} ${payload.cleanup_warning}` : detail };
     } catch (error) {
       // An ok:false 2xx is not the route's documented pre-apply refusal.
       if ((error.status >= 200 && error.status < 300)
@@ -7642,14 +7644,7 @@
       const preservedAbsentDetail = preservedAbsentGroups.length
         ? ` Preserved live data for source-absent groups: ${preservedAbsentGroups.join(", ")}.`
         : "";
-      const setAsideHistoryFiles = Array.isArray(payload.set_aside_history_files)
-        ? payload.set_aside_history_files.filter(Boolean)
-        : [];
-      const setAsideDetail = setAsideHistoryFiles.length
-        ? ` Set aside damaged history files: ${setAsideHistoryFiles.join(", ")}.`
-        : "";
-      const cleanupDetail = payload.cleanup_warning ? ` ${payload.cleanup_warning}` : "";
-      const extraDetail = `${preservedAbsentDetail}${setAsideDetail}${cleanupDetail}`;
+      const extraDetail = preservedAbsentDetail + payload.restoreDetail;
       renderMaintenanceResult(elements.backupImportResult, `Imported ${file.name}`, outcome);
       if (elements.backupImportResult && extraDetail) {
         elements.backupImportResult.append(extraDetail);
@@ -7657,7 +7652,7 @@
       if (!outcome.ok) {
         setBanner(`Full backup imported from ${file.name}, but ${outcome.sentence} Use the Start button in the import result.${extraDetail}`, "error");
       } else if (extraDetail) {
-        setBanner(`Full backup imported from ${file.name}.${extraDetail}`, cleanupDetail ? "error" : "info");
+        setBanner(`Full backup imported from ${file.name}.${extraDetail}`, payload.cleanup_warning ? "error" : "info");
       } else {
         setBanner(`Full backup imported from ${file.name}.`, "success");
       }

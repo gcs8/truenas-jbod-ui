@@ -23,7 +23,8 @@ import sys
 from collections.abc import Sequence
 
 from history_service.config import get_history_settings
-from history_service.store import HistoryStore
+from history_service.startup import HistoryStartupError
+from history_service.store import HistoryStore, history_write_lock
 
 EXIT_OK = 0
 EXIT_REFUSED = 2
@@ -81,10 +82,17 @@ def main(argv: Sequence[str] | None = None, *, store: HistoryStore | None = None
             file=sys.stderr,
         )
         return EXIT_REFUSED
-    cleared_pause = store.clear_collection_pause()
-    acknowledged_quarantine = (
-        store.acknowledge_quarantine_recovery() if before["recovery_required"] else False
-    )
+    try:
+        with history_write_lock(store.file_path, blocking=True):
+            store._require_no_pending_quarantine_intent()
+            acknowledged_quarantine = (
+                store.acknowledge_quarantine_recovery(migration_lock_held=True)
+                if before["recovery_required"] else False
+            )
+            cleared_pause = store.clear_collection_pause()
+    except HistoryStartupError as error:
+        print(f"Refusing to acknowledge: {error}", file=sys.stderr)
+        return EXIT_REFUSED
     after = _status(store)
     print(
         json.dumps(
