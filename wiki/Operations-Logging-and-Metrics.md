@@ -82,6 +82,13 @@ for `HISTORY_READINESS_BUSY_GRACE_SECONDS` (default 900). Shorter lock waits,
 collection failures and cleanup failures are `degraded` with HTTP 200.
 Admin `/healthz` is `ok` while the process runs.
 
+When several copies of History use one database, one of them collects. The
+others stay `ok`, name that in `detail` and `collector.collector_standby_notice`,
+and repeat the collecting copy's last times and readings in their status and
+metrics, so the starter alerts follow the readings and not a copy that waits. If
+no copy can collect, each one keeps reporting its own failure. See
+[Running more than one copy](Troubleshooting.md#running-more-than-one-copy-on-the-same-folder).
+
 ## Read local logs
 
 Follow all services:
@@ -312,6 +319,7 @@ These gauges use only the `service` label:
 | Metric | Meaning |
 | --- | --- |
 | `truenas_jbod_ui_history_collection_interval_seconds` | Configured background collection interval |
+| `truenas_jbod_ui_history_collector_standby` | 1 while another copy of History collects for the same database, otherwise 0 |
 | `truenas_jbod_ui_history_collection_consecutive_failures` | Current consecutive background failure count |
 | `truenas_jbod_ui_history_collection_failure_backoff_seconds` | Retry delay after the latest failure |
 | `truenas_jbod_ui_history_collection_failure_backoff_max_seconds` | Configured retry-delay limit |
