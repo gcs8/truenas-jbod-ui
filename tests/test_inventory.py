@@ -23530,7 +23530,7 @@ class InventoryDefaultRegressionTests(unittest.IsolatedAsyncioTestCase):
                             and target.slice.value in {"mapping_source", "mapping_resolution_source"}
                         ):
                             values |= leaves(node.value)
-                elif isinstance(node, ast.FunctionDef) and node.name == "_resolve_disk_for_slot":
+                elif isinstance(node, ast.FunctionDef) and node.name in {"_resolve_disk_for_slot", "bay_readings"}:
                     for inner in ast.walk(node):
                         if isinstance(inner, ast.Assign) and any(
                             isinstance(target, ast.Name) and target.id == "source" for target in inner.targets
@@ -23551,6 +23551,7 @@ class InventoryDefaultRegressionTests(unittest.IsolatedAsyncioTestCase):
         root = Path(__file__).resolve().parents[1]
         backend = (
             emitted(root / "app/services/inventory.py")
+            | emitted(root / "app/services/bay_lights.py")
             | emitted(root / "app/services/inventory_projection.py")
             | emitted(root / "app/services/public_demo_fixture.py")
         )

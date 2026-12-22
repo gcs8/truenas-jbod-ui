@@ -247,10 +247,12 @@ test("clean or confirmed dirty mapping manual refresh remains available", async 
   let dirty = false;
   let confirms = 0;
   let refreshes = 0;
+  const notices = [];
   const requestManualRefresh = loadFunction("requestManualRefresh", {
     mappingEditorHasUnsavedChanges: () => dirty,
     window: { confirm: () => { confirms += 1; return true; } },
     setStatus() {},
+    showLightNotice: (notice) => notices.push(notice),
     async refreshSnapshot(force, reason) {
       assert.equal(force, true);
       assert.equal(reason, "manual-refresh");
@@ -264,6 +266,7 @@ test("clean or confirmed dirty mapping manual refresh remains available", async 
   assert.equal(await requestManualRefresh(), true);
   assert.equal(confirms, 1);
   assert.equal(refreshes, 2);
+  assert.deepEqual(notices, [null, null], "a refresh by hand removes the light notice");
 });
 
 test("mapping input and change events mark the calibration editor dirty", () => {

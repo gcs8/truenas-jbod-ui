@@ -973,6 +973,10 @@ textarea {
   color: #ffadad;
 }
 
+.status-text[data-tone="warning"] {
+  color: #ffe49b;
+}
+
 .status-text[data-tone="info"] {
   color: var(--muted);
 }
@@ -6139,6 +6143,16 @@ button.fabric-trace-crumb:hover {
   gap: 8px;
 }
 
+.detail-light-notice {
+  margin: 0 0 16px;
+  scroll-margin-bottom: 12px;
+  overflow-wrap: anywhere;
+}
+
+.detail-light-notice:empty {
+  display: none;
+}
+
 .detail-led-controls {
   margin: 0;
   border: 0;
@@ -7195,6 +7209,10 @@ button.fabric-trace-crumb:hover {
     color: #000;
   }
 
+  .status-text[data-tone="warning"] {
+    color: #000;
+  }
+
   .topbar,
   .summary-strip,
   .panel {
@@ -7217,6 +7235,7 @@ button.fabric-trace-crumb:hover {
   .status-strip .status-chip,
   .detail-panel-actions,
   .detail-led-controls,
+  .detail-light-notice,
   .detail-panel button,
   .history-drawer-actions,
   .slot-tooltip {
