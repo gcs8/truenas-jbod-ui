@@ -370,6 +370,32 @@ class HostRepairInstructionTests(unittest.TestCase):
 
 
 class WriterAdmissionTests(unittest.TestCase):
+    def test_locked_takeover_recovers_future_heartbeat_and_zeroed_owner(self):
+        import subprocess
+        import sys
+        import time
+
+        claim = """
+import logging
+import sys
+from pathlib import Path
+from unittest.mock import patch
+from app import writer_claim
+logging.basicConfig(level=logging.WARNING)
+with patch.object(writer_claim.time, 'sleep'):
+    writer_claim.claim_writer(Path(sys.argv[1]), 'ui')
+"""
+        with tempfile.TemporaryDirectory() as temp:
+            marker = Path(temp) / ".tnj-ui.lock"
+            for data, stamp in ((b"tnj:" + b"a" * 32, time.time() + 3600), (bytes(36), 1)):
+                with self.subTest(stamp=stamp):
+                    marker.write_bytes(data)
+                    os.utime(marker, (stamp, stamp))
+                    result = subprocess.run([sys.executable, "-c", claim, temp], capture_output=True, timeout=10)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(b"WARNING", result.stderr)
+                    self.assertEqual(marker.read_bytes(), b"")
+
     def test_ui_and_history_refuse_live_peers_then_recover_after_crash_and_clean_exit(self) -> None:
         import select
         import subprocess

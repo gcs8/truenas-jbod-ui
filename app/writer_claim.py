@@ -89,14 +89,21 @@ def claim_writer(directory: Path, role: Literal["ui", "history"]) -> None:
                 # last heartbeat *under* the lock; age alone never evicts a peer.
                 previous = os.fstat(fd)
                 if previous.st_size:
-                    if not re.fullmatch(rb"tnj:[0-9a-f]{32}", os.pread(fd, 37, 0)):
+                    marker = os.pread(fd, 37, 0)
+                    if previous.st_size <= 36 and marker == bytes(previous.st_size):
+                        logging.getLogger(__name__).warning("Recovering a zero-filled writer claim (%s).", role)
+                    elif not re.fullmatch(rb"tnj:[0-9a-f]{32}", marker):
                         raise WriterClaimError("Unexpected writer claim contents. Check the data directory.")
                     stale_at = previous.st_mtime + _STALE_SECONDS
                     remaining = stale_at - time.time()
                     if remaining > 0:
                         time.sleep(min(remaining, _STALE_SECONDS))
-                    if os.fstat(fd).st_mtime_ns != previous.st_mtime_ns or time.time() < stale_at:
-                        raise WriterClaimError("Writer heartbeat is still fresh. Check the clock and restart.")
+                    if os.fstat(fd).st_mtime_ns != previous.st_mtime_ns:
+                        raise WriterClaimError("Writer heartbeat changed during startup.")
+                    if time.time() < stale_at:
+                        logging.getLogger(__name__).warning(
+                            "Writer heartbeat is still fresh after the bounded wait (%s). Check the clock.", role,
+                        )
                 if not os.path.samestat(previous, path.lstat()) or os.fstat(fd).st_nlink != 1:
                     raise WriterClaimError("The writer claim changed during startup.")
                 owner = f"tnj:{uuid.uuid4().hex}".encode("ascii")

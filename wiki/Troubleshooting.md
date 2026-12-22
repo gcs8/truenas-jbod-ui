@@ -55,10 +55,12 @@ A second process stays live (`/livez` returns 200) but not ready (`/healthz`
 returns 503 with the reason). It does not start serving application requests.
 Stop the duplicate. To transfer ownership, stop the old writer, confirm it has
 exited and restart the intended service. A normal exit clears the ID. After a
-crash the new process must acquire the kernel lock and wait until the last
-heartbeat is at least 15 seconds old. An old heartbeat never overrides a live
-lock. If the claim cannot be opened or locked, check directory permissions,
-the service user and filesystem locking before restarting.
+crash the new process must acquire the kernel lock and wait up to 15 seconds
+for the last heartbeat to expire. A zero-filled instance ID or a clock that
+moved backwards produces a warning, not a permanent refusal. A live lock or
+a heartbeat that changes during the wait still blocks startup. If the claim
+cannot be opened or locked, check directory permissions, the service user
+and filesystem locking before restarting.
 
 - **Compose:** Check for a second project sharing the same bind mounts. Stop
   it before restarting `enclosure-ui` or `enclosure-history` in the intended
