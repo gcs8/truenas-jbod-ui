@@ -1206,6 +1206,7 @@ class SystemSetupRequest(BaseModel):
     api_password: str | None = None
     verify_ssl: bool = False
     tls_ca_bundle_path: str | None = None
+    tls_pin_leaf: bool = False
     tls_server_name: str | None = None
     enclosure_filter: str | None = None
     timeout_seconds: int = 15
@@ -1419,10 +1420,13 @@ class TLSCertificateImportRequest(BaseModel):
 
 class TLSRemoteCertificateTrustRequest(BaseModel):
     host: str
+    expected_fingerprint: str | None = Field(default=None, max_length=95)
     timeout_seconds: int = 10
     bundle_name: str | None = None
     system_id: str | None = None
     tls_server_name: str | None = None
+    mode: Literal["replace", "add"] = "replace"
+    existing_bundle_path: str | None = Field(default=None, max_length=512)
 
     @field_validator("host", "bundle_name", "system_id", "tls_server_name")
     @classmethod
@@ -1448,6 +1452,7 @@ class QuantastorNodeDiscoveryRequest(BaseModel):
     api_password: str
     verify_ssl: bool = False
     tls_ca_bundle_path: str | None = None
+    tls_pin_leaf: bool = False
     tls_server_name: str | None = None
     timeout_seconds: int = 15
     ssh_enabled: bool = False

@@ -102,6 +102,11 @@ truenas:
   # certificate name differs from the host in the URL.
   verify_ssl: false
   tls_ca_bundle_path: null
+  # For CORE, SCALE and QuantaStor, require the exact leaf on every connection.
+  # Set verify_ssl: true and tls_ca_bundle_path (PEM, 1 to 4 certificates,
+  # 128 KiB total). Manage pins and HA pairs in Admin with Pin this certificate,
+  # Replace saved certificate, and Add for other controller after Show certificate.
+  tls_pin_leaf: false
   tls_server_name: null
   timeout_seconds: 15
   # Most middleware calls the app keeps in flight against this appliance at
