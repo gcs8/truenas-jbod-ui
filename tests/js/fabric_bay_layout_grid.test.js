@@ -536,3 +536,46 @@ test("the chassis renderer and the fabric grid share one layout source", () => {
     "the layout grid must not truncate the enclosure"
   );
 });
+
+test("the fabric bay grid scales minimum widths with columns and label length", () => {
+  function readMinimums(layout) {
+    const loaded = loadFunctions([...LAYOUT_FUNCTIONS, ...RENDER_FUNCTIONS], {
+      ...bayGridContext(layout, { impactedSlots: [0] }),
+      document: { createElement: fakeElement },
+      grid: fakeElement("div"),
+    });
+    const markup = loaded.renderSasFabricBayChips([0], 72);
+    const chipMatch = markup.match(/--sas-chip-min:\s*(\d+)px/);
+    const laneMatch = markup.match(/--sas-lane-min:\s*(\d+)px/);
+    assert.ok(chipMatch, `${layout.name} must emit --sas-chip-min`);
+    assert.ok(laneMatch, `${layout.name} must emit --sas-lane-min`);
+    const chipMin = Number(chipMatch[1]);
+    const laneMin = Number(laneMatch[1]);
+    assert.ok(Number.isFinite(chipMin) && chipMin >= 24, `${layout.name} chip min must be >= 24px`);
+    assert.ok(Number.isFinite(laneMin) && laneMin > 0, `${layout.name} lane min must be positive`);
+    return { chipMin, laneMin };
+  }
+
+  const layout14 = {
+    name: "14-col 2-digit layout",
+    profile: { profileId: "generic-front-84-6x14", edgeLabel: "Front", faceStyle: "front-drive", latchEdge: "top", baySize: "3.5", rowGroups: [] },
+    layoutRows: [range(0, 14)],
+  };
+  const layout24 = {
+    name: "24-col 1x24 layout",
+    profile: { profileId: "generic-front-24-1x24", edgeLabel: "Front", faceStyle: "front-drive", latchEdge: "top", baySize: "2.5", rowGroups: [] },
+    layoutRows: [range(0, 24)],
+  };
+
+  const front24 = readMinimums(FRONT_24);
+  const top60 = readMinimums(CSE_946);
+  const wide14 = readMinimums(layout14);
+  const combined14 = readMinimums(COMBINED_PAIR);
+  const wide24 = readMinimums(layout24);
+
+  assert.ok(wide14.laneMin > front24.laneMin, "14-col non-top-loader lane min exceeds narrow 4-col front");
+  assert.ok(wide24.laneMin > wide14.laneMin, "24-col non-top-loader lane min exceeds 14-col layout");
+  assert.ok(top60.laneMin > front24.laneMin, "60-bay top-loader lane min exceeds narrow 4-col front");
+  assert.ok(combined14.chipMin > wide14.chipMin, "3-digit labels widen --sas-chip-min over 2-digit labels");
+  assert.ok(combined14.laneMin > wide14.laneMin, "3-digit labels widen --sas-lane-min over equal-column 2-digit layout");
+});
