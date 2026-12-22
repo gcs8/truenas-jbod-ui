@@ -425,10 +425,16 @@
     return formatOptionalCount(smartEntry?.data?.interface_crc_errors, smartEntry, "interface_crc_errors");
   }
 
+  // The server turns every source's failure words into FAILED and keeps the
+  // original words beside it. Words it does not know are no clear result.
   function formatSmartHealthStatusValue(smartEntry) {
     const status = smartEntry?.data?.smart_health_status;
+    const words = smartEntry?.data?.smart_health_words;
     if (status) {
-      return status;
+      if (!["FAILED", "PASSED", "PASS", "OK", "HEALTHY"].includes(status.toUpperCase())) {
+        return `no clear result (${status})`;
+      }
+      return words && !/^failed!?$/i.test(words) ? `${status} (${words})` : words || status;
     }
     if (smartFieldNotRead(smartEntry, "smart_health_status")) {
       return "not read";

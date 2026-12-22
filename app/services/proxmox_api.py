@@ -334,7 +334,7 @@ class ProxmoxClient:
                 health = text(data.get("health")) if isinstance(data, dict) else None
                 if health == "FAILED!":
                     health = "FAILED"
-                if health not in ("PASSED", "OK", "FAILED", "SMART Disabled", "UNKNOWN"):
+                if not health:
                     raise ReadFailure("unknown")
                 disk.smart_state = "observed"
                 disk.health = health

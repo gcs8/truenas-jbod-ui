@@ -55,6 +55,24 @@ test("in a browser realm the module sets one global and touches nothing else", (
   assert.deepEqual(Object.keys(sandbox.AppSmartFormatters).sort(), [...NAMES].sort());
 });
 
+test("the SMART status names the result and keeps the source's words", () => {
+  const api = require(MODULE_PATH);
+  const predicted = "FAILURE PREDICTION THRESHOLD EXCEEDED [asc=5d, ascq=0]";
+  for (const [status, words, shown] of [
+    ["PASSED", undefined, "PASSED"],
+    ["OK", undefined, "OK"],
+    ["FAILED", undefined, "FAILED"],
+    ["FAILED", "FAILED!", "FAILED!"],
+    ["FAILED", predicted, `FAILED (${predicted})`],
+    ["PASSED", "Uncorrected read errors detected.", "PASSED (Uncorrected read errors detected.)"],
+    ["UNKNOWN!", undefined, "no clear result (UNKNOWN!)"],
+    ["STANDBY", undefined, "no clear result (STANDBY)"],
+    [null, undefined, "n/a"],
+  ]) {
+    assert.equal(api.formatSmartHealthStatusValue(entry({ smart_health_status: status, smart_health_words: words })), shown);
+  }
+});
+
 test("the formatters keep their unread, absent, zero and loading text", () => {
   const api = require(MODULE_PATH);
   assert.equal(api.formatPowerOnValue(entry({ power_on_hours: 48, power_on_days: 2 })), "48 hr (2 d)");

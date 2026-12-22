@@ -9,6 +9,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from app.models.smart_health import smart_health_result
 from app.slot_layout import normalize_slot_layout, validate_slot_layout
 
 
@@ -267,7 +268,11 @@ class SmartSummaryView(BaseModel):
     temperature_c: int | None = None
     warning_temperature_c: int | None = None
     critical_temperature_c: int | None = None
+    # FAILED for every source's failure words; any other word stays as it came
+    # and is healthy only if ``smart_health_result`` says so (#2072).
     smart_health_status: str | None = None
+    # The source's own words, when the status above does not repeat them.
+    smart_health_words: str | None = Field(default=None, exclude_if=lambda value: value is None)
     last_test_type: str | None = None
     last_test_status: str | None = None
     last_test_lifetime_hours: int | None = None
@@ -328,6 +333,30 @@ class SmartSummaryView(BaseModel):
     # absent field the source did report it, and it is never a zero.
     unread_fields: list[str] = Field(default_factory=list)
     message: str | None = None
+
+    @model_validator(mode="after")
+    def read_smart_health_words(self) -> SmartSummaryView:
+        words = (self.smart_health_status or "").strip()
+        if words.startswith("[") and words.endswith("]"):
+            words = words[1:-1].strip()  # QuantaStor's CLI writes [PASSED].
+        # N/A is no result. QuantaStor shows it for most good SATA disks.
+        self.smart_health_status = words if words and words.upper() != "N/A" else None
+        if words != "FAILED" and smart_health_result(words) == "failed":
+            self.smart_health_status = "FAILED"
+            self.smart_health_words = self.smart_health_words or words
+        return self
+
+    def add_smart_health(self, other: SmartSummaryView) -> None:
+        """Take another source's result unless this one is already clear, and keep both sources' words."""
+        if other.smart_health_status is None or smart_health_result(self.smart_health_status):
+            return
+        if self.smart_health_status is None:
+            self.smart_health_words = other.smart_health_words
+        elif smart_health_result(other.smart_health_status):
+            self.smart_health_words = "; ".join(filter(None, (self.smart_health_status, other.smart_health_words)))
+        else:
+            return
+        self.smart_health_status = other.smart_health_status
 
 
 # Match the largest enclosure profile accepted by configuration while keeping
