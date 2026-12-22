@@ -60,33 +60,34 @@ BMC, StorCLI, appliance APIs, and vendor tools do not enter the SES merge at an 
 
 A live SES empty result is checked before a stored manual mapping. The mapping remains in the mapping store, but the slot renders empty, omits the mapping's disk identity, reports `mapping_source="ses-empty"`, and includes a stale-mapping annotation. An operator can then inspect or recalibrate the preserved mapping.
 
-A saved serial matches only a serial, never a device name, model, or GPTID.
-Assignments without a serial can still use a GPTID or device name. A missing
-serial in a report is not evidence of a different disk. A UniFi report of no
-disk, like explicit SES absence, does not put the saved disk on an empty bay.
+Compare the saved serial only with a reported serial or, for older assignments,
+the disk's LUN ID. A device name, model or GPTID is not a fallback for a
+missing serial. A missing serial is not a contradiction. Two readings naming
+the same device describe one disk, even if their serial text differs.
 
-Before drawing a drawer, correlation compares assignments with the entire
-physical shelf. An incompatible serial here or the assigned disk reported in
-another bay flags a dispute. A confirmed bay keeps its reading even when a
-second assignment claims its disk. CORE, SCALE, Linux and QuantaStor withhold
-the disputed identity; ESXi and IPMI keep the hardware reading. The warning
-names the conflicting evidence. A saved note belongs to its assignment, not
-to a different occupant. History retains its last known disk when the current
-identity is withheld. SMART readings are not borrowed from the saved disk.
+Resolve hardware for the whole shelf before drawing a drawer. An exact API
+slot or SES device takes precedence over bare slots and weaker hints. A
+different serial here, or the saved disk reported elsewhere on this system,
+marks an assignment disputed. Show the unique hardware disk with its own
+health, SMART and History, not the saved disk or its note. If location or
+identity is ambiguous, show Unknown and explain why. An unread poll cannot
+reinstate a contradicted assignment. This memory lasts until agreement, a
+changed assignment or service restart. Explicit absence still means empty.
 
-Check the physical serial before correcting a dispute. If the hardware numbers
-bays incorrectly, save the same assigned serial again against the displayed
-hardware serial. This confirms only that pair in this bay. The assigned disk
-then appears here instead of at the conflicting hardware position. A different
-reported serial reopens the dispute. A missing identity alone cannot authorize
-a correction. Clear or change an obsolete assignment instead. Imported
-assignments need confirmation again on the destination shelf. Identify is
-disabled on disputed and corrected positions; Clear can still turn off the
-original light without redirecting it to another target.
+If the enclosure numbers bays incorrectly, verify the physical serial and use
+**Keep my assignment** in the dispute notice. Saving a note does not confirm.
+The correction is specific to the reported serial in this bay. **Remove
+assignment** clears it. Imported assignments need confirmation again.
+
+**Locate belongs to the bay.** Identify and Clear use its own hardware target,
+including during disputes and after corrections. Where the BMC is matched by
+serial, only a unique hardware observation can supply that position. Without
+one, use the bay's available API or SES controls, or explain why Locate is
+unavailable. Assignments never enable lights on an unvalidated layout.
 
 ## Disk-resolution order and labels
 
-Hardware selection follows this order. Additional admitted claims remain available for the shelf-wide contradiction check:
+The table lists display precedence. Resolve hardware independently of saved assignments.
 
 | Order | Evidence | `mapping_source` |
 |---:|---|---|

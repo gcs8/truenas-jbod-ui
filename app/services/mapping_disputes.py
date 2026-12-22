@@ -1,5 +1,4 @@
-"""Decide saved assignments against physical evidence before building any bay."""
-
+"""Resolve disk claims on the physical shelf before projecting a drawer (#1957)."""
 from __future__ import annotations
 
 from collections import defaultdict
@@ -7,8 +6,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TypeVar
 
-from app.models.domain import ManualMapping, SlotView
-from app.services.parsers import normalize_lookup_keys, normalize_text
+from app.models.domain import ManualMapping, SlotView, slot_occupancy
+from app.services.parsers import (
+    extract_enclosure_slot_candidates, extract_enclosure_slot_count, normalize_device_name,
+    normalize_lookup_keys, normalize_text,
+)
+from app.services.quantastor_smart import canonical_lun
 
 if TYPE_CHECKING:
     from app.services.inventory import DiskRecord
@@ -20,21 +23,58 @@ def serial_key(value: str | None) -> str:
     return (normalize_text(value) or "").casefold()
 
 
+def disk_key(disk: DiskRecord) -> str:
+    # A device is only comparable within this poll on the same node.
+    return serial_key(disk.serial) or "device:" + serial_key(disk.device_name or disk.identifier or disk.lunid)
+
+
 def match_manual_mapping(mapping: ManualMapping | None, records: Mapping[str, RecordT]) -> RecordT | None:
     if not mapping:
         return None
     if mapping.serial:
-        # The general index also contains models, device names and path fragments.
-        # A device-looking substring of a serial is never an alias for that serial.
+        # Older releases stored a LUN ID in the serial field. Never interpret
+        # a device-looking serial (or a substring of it) as a path or model.
         record = records.get(mapping.serial.lower())
-        if record and serial_key(record.serial) == serial_key(mapping.serial):
-            return record
+        if record:
+            lun = record.logical_unit_id if isinstance(record, SlotView) else record.lunid
+            if serial_key(record.serial) == serial_key(mapping.serial) or (
+                canonical_lun(lun) and canonical_lun(lun) == canonical_lun(mapping.serial)
+            ):
+                return record
         return None
     for value in (mapping.gptid, mapping.device_name):
         for key in normalize_lookup_keys(value):
             if record := records.get(key):
                 return record
     return None
+
+
+def other_shelves(scope, ssh, enclosures, by_key, by_sas, api_base, *, allowed=None):
+    """Use shelf identities, not a second view or path to this same shelf."""
+    foreign = set()
+    local = set((scope or "").split("+"))
+
+    def collect(names, serial=None, sas=None):
+        records = [by_key.get(serial_key(normalize_device_name(name))) for name in names if name]
+        if sas and sas in by_sas:
+            records.append(by_sas[sas])
+        foreign.update(disk_key(disk) for disk in records if disk)
+        if serial and not any(records):
+            foreign.add(serial_key(serial))
+
+    for shelf in ssh.ses_enclosures:
+        if not shelf.enclosure_id or shelf.enclosure_id in local or (allowed is not None and shelf.enclosure_id not in allowed):
+            continue
+        for bay in shelf.slots.values():
+            if slot_occupancy(bay) != "empty":
+                collect(bay.device_names, bay.serial, bay.sas_address)
+    for row in enclosures:
+        if row.get("id") and str(row["id"]) not in local:
+            count = extract_enclosure_slot_count(row, api_base) or 0
+            candidates, _ = extract_enclosure_slot_candidates([row], None, count, api_base)
+            for bay in candidates.values():
+                collect([bay.get("device_hint")], bay.get("serial_hint"))
+    return foreign
 
 
 @dataclass(slots=True)
@@ -45,167 +85,136 @@ class DiskResolution:
     mapping: ManualMapping | None = None
     manual: DiskRecord | None = None
     hardware: DiskRecord | None = None
+    unscoped: bool = False
     claims: dict[str, str] = field(default_factory=dict)
     status: dict[str, Any] = field(default_factory=dict)
 
-    def claim(self, serial: str | None) -> None:
-        if isinstance(serial, str) and serial:
-            self.claims[serial_key(serial)] = serial
-
     @property
-    def assigned(self) -> str | None:
-        return (self.mapping.serial if self.mapping else None) or (self.manual.serial if self.manual else None)
+    def assigned(self) -> str:
+        if self.manual:
+            return disk_key(self.manual)
+        return serial_key(self.mapping.serial) if self.mapping else ""
 
     @property
     def disputed_manual_mapping(self) -> bool:
-        return self.status.get("mapping_disputed") is True
+        return bool(self.status.get("mapping_disputed"))
 
-    def override(self) -> bool:
-        return bool(
-            self.manual and self.mapping and self.mapping.serial and self.mapping.overrides_serial
-            and (not self.claims or self.claims.keys() == {serial_key(self.mapping.overrides_serial)})
-            and serial_key(self.assigned) not in self.claims
-        )
-
-    def apply_status(self, target: dict[str, Any]) -> None:
-        if self.source != "unknown" or not target.get("mapping_resolution_source"):
-            target["mapping_resolution_source"] = self.source
-        target["stale_manual_mapping"] = self.stale_manual_mapping
-        if self.mapping and (self.stale_manual_mapping or self.status.get("mapping_displaced")):
-            target["saved_assignment"] = mapping_fields(self.mapping)
-        if self.mapping and self.mapping.overrides_serial and not self.claims:
-            # No serial this poll does not validate a previously wrong target.
-            # Preserve the confirmed pair without claiming a fresh observation.
-            target["mapping_override"] = True
-            target["override_against"] = {"serial": self.mapping.overrides_serial}
-            target["saved_assignment"] = mapping_fields(self.mapping)
-        target.update(self.status)
-        if self.status.get("mapping_override"):
-            # Preserve physical controls for CLEAR, not the old disk's facts.
-            # Identify stays disabled, even if these coordinates are valid.
+    def apply_status(self, raw: dict[str, Any]) -> None:
+        if self.source != "unknown" or not raw.get("mapping_resolution_source"):
+            raw["mapping_resolution_source"] = self.source
+        raw["stale_manual_mapping"] = self.stale_manual_mapping
+        if self.mapping and (self.status or self.stale_manual_mapping):
+            raw["saved_assignment"] = self.mapping.model_dump(include={"serial", "device_name", "gptid", "notes"})
+        if self.status.get("mapping_override") or self.status.get("mapping_displaced"):
+            # These coordinates belong to the bay. Facts from a displaced
+            # occupant do not belong to the displayed disk.
             keep = {"enclosure_id", "enclosure_label", "enclosure_name", "mapping_resolution_source",
                     "ses_targets", "ses_device", "ses_element_id", "ses_slot_number", "identify_active",
-                    "bmc_controller_id", "bmc_physical_index", "bmc_slot_number", "vendor_slot_number"}
-            for name in target.keys() - keep - self.status.keys() - {"override_against"}:
-                del target[name]
-            target["present"] = True
+                    "bmc_controller_id", "bmc_physical_index", "bmc_slot_number", "vendor_slot_number",
+                    "saved_assignment", "stale_manual_mapping", "bmc_identify_active", "bmc_enclosure_id"}
+            for name in raw.keys() - keep:
+                del raw[name]
+            raw["present"] = True if self.disk else None
+        raw.update(self.status)
 
 
-def decide_shelf(
-    bays: dict[int, DiskResolution], warnings: list[str], *, label_base: int,
-    hardware_first: bool = False, foreign_serials: set[str] | None = None,
-) -> None:
-    """Index observations, not rendered disks. A disagreement never erases evidence."""
-    locations: dict[str, set[int]] = defaultdict(set)
-    assignments: dict[str, set[int]] = defaultdict(set)
-    overrides: dict[str, set[int]] = defaultdict(set)
-    confirmed: dict[str, set[int]] = defaultdict(set)
-    for slot, bay in bays.items():
-        for key in bay.claims:
-            locations[key].add(slot)
-        if bay.assigned and not bay.stale_manual_mapping:
-            key = serial_key(bay.assigned)
-            assignments[key].add(slot)
-            if bay.claims.keys() == {key}:
-                confirmed[key].add(slot)
-            if bay.override():
-                overrides[key].add(slot)
-
-    # A stale correction cannot evict a second assignment the hardware now
-    # confirms. The operator must clear the competing assignment first.
-    corrected = {key: next(iter(owners)) for key, owners in overrides.items()
-                 if len(owners) == 1 and not confirmed[key] and key not in (foreign_serials or ())}
-
-    def label(number: int) -> str:
-        return f"{number + label_base:02d}"
-
-    for slot, bay in bays.items():
-        mapping = bay.mapping
-        saved = bay.assigned
-        key = serial_key(saved)
-        others = locations.get(key, set()) - {slot}
-        elsewhere = bool(foreign_serials and key in foreign_serials)
-        contrary = [value for token, value in bay.claims.items() if token != key]
-        # A deliberate correction of wrong numbering moves the disk, not the
-        # hardware light. Never offer the old coordinates for the corrected disk.
-        if mapping and corrected.get(key) == slot:
-            bay.disk, bay.source = bay.manual, mapping.source or "manual"
-            bay.status.update(mapping_override=True, saved_assignment=mapping_fields(mapping),
-                              observed_disk={"serial": next(iter(bay.claims.values()), None)})
-            continue
-        moved = next((token for token in bay.claims if token in corrected), None)
-        if moved and (not saved or not contrary):
-            bay.disk, bay.source = None, "unknown"
-            bay.status["mapping_displaced"] = True
-            warnings.append(f"Bay {label(slot)}: a confirmed assignment places {bay.claims[moved]} "
-                            f"in bay {label(corrected[moved])}. Verify bay numbering.")
-            continue
-        # One hardware record can also be reached by a weaker path alias in
-        # another bay. Never draw a second copy beside a confirmed assignment.
-        hardware_key = serial_key(bay.hardware.serial) if bay.hardware else ""
-        if (hardware_key and not saved and confirmed.get(hardware_key)
-                and any(bays[n].hardware is bay.hardware for n in confirmed[hardware_key])):
-            bay.disk, bay.source = None, "unknown"
-            bay.status["mapping_displaced"] = True
-            warnings.append(f"Bay {label(slot)}: the same disk is already confirmed in another bay.")
-            continue
-        if saved and key in corrected and not bay.claims:
-            bay.disk, bay.source = None, "unknown"
-            bay.status["mapping_displaced"] = True
-            warnings.append(f"Bay {label(slot)}: {saved} is already assigned to bay {label(corrected[key])}.")
-            continue
-        if not mapping or (bay.stale_manual_mapping and not (others or elsewhere)):
-            continue
-        contradiction = contrary or (key not in bay.claims and (others or elsewhere))
-        if not saved or not contradiction:
-            if bay.manual and key and not bay.claims and len(assignments[key]) > 1:
-                # Two unverified assignments are not contrary hardware evidence.
-                # Neither can establish a unique location.
+def decide_shelf(bays: dict[int, DiskResolution], warnings: list[str], *, label_base: int,
+                 scope: str | None, conflicts: dict, foreign: set[str]) -> None:
+    # A weak bare slot may be offset from the actual shelf numbering. Do not
+    # let it create a second location for an already placed disk.
+    placed = {k for b in bays.values() if not b.unscoped for k in b.claims}
+    locations = defaultdict(set)
+    assignments = defaultdict(set)
+    corrections = defaultdict(set)
+    agreed = defaultdict(set)
+    for n, bay in bays.items():
+        if bay.unscoped and (placed.intersection(bay.claims) or ((scope, n) in conflicts and bay.assigned in bay.claims)):
+            bay.hardware = None
+            bay.claims.clear()
+            if not bay.manual:
                 bay.disk, bay.source = None, "unknown"
-                bay.status["mapping_displaced"] = True
-                warnings.append(f"Bay {label(slot)}: several saved assignments name {saved}. Verify its bay.")
+        for token in bay.claims:
+            locations[token].add(n)
+        key, mapping = bay.assigned, bay.mapping
+        if not mapping or not key or bay.stale_manual_mapping:
+            continue
+        assignments[key].add(n)
+        if bay.claims.keys() == {key}:
+            agreed[key].add(n)
+        elif (mapping.overrides_serial and bay.manual and not bay.unscoped and len(bay.claims) == 1
+              and serial_key(mapping.overrides_serial) in bay.claims):
+            corrections[key].add(n)
+    corrected = {k: next(iter(ns)) for k, ns in corrections.items()
+                 if len(ns) == 1 and k not in agreed and k not in foreign
+                 and all(len(locations[t]) == 1 and t not in foreign for n in ns for t in bays[n].claims)}
+
+    for n, bay in bays.items():
+        mapping, key = bay.mapping, bay.assigned
+        address = (scope, n)
+        saved = (mapping.serial or mapping.device_name or mapping.gptid) if mapping else None
+        if not saved or conflicts.get(address) != saved or (not bay.unscoped and bay.claims.keys() == {key}):
+            conflicts.pop(address, None)
+        if bay.stale_manual_mapping:
+            continue
+        observed = next(iter(bay.claims), None) if len(bay.claims) == 1 else None
+        unique = bool(observed and len(locations[observed]) == 1 and observed not in foreign)
+        if not unique:
+            bay.hardware = None  # Ambiguous serials cannot select a BMC position, either.
+        here = bay.claims.get(observed) if observed and not observed.startswith("device:") else None
+        other = locations[key] - {n}
+        moved = any(token in corrected for token in bay.claims)
+        if mapping and corrected.get(key) == n:
+            conflicts[address] = saved
+            bay.disk, bay.source = bay.manual, mapping.source
+            bay.status.update(mapping_override=True, observed_disk={"serial": here}, mapping_dispute_reason=(
+                f"Assignment confirmed against {here}. Clear it with Remove assignment to use the hardware reading."))
             continue
         evidence = []
-        if contrary:
-            evidence.append(f"{', '.join(contrary)} here")
-        if others:
-            evidence.append(f"{saved} in bay {', '.join(label(n) for n in sorted(others))}")
-        if elsewhere:
-            evidence.append(f"{saved} on another shelf")
-        reason = (f"Bay {label(slot)} is assigned to {saved}, but the enclosure reports "
-                  f"{' and '.join(evidence)}. Identify is off. ")
-        if mapping.notes:
-            reason += f"The saved note belongs to {saved}. "
-        observed = next(iter(bay.claims.values())) if len(bay.claims) == 1 else None
-        allow_override = bool(observed and mapping.serial and bay.manual and not elsewhere
-                              and not confirmed[key] and len(overrides[key]) <= 1)
-        if confirmed[key]:
-            reason += "Clear the other confirmed assignment before correcting bay numbering. "
-        if allow_override:
-            reason += (f"If the enclosure numbers bays incorrectly, verify the disk and save {saved} again "
-                       f"to override {observed} while it is reported here. ")
-            reason += "Otherwise update or clear the assignment."
+        if saved and key:
+            if any(k != key and not k.startswith("device:") for k in bay.claims):
+                evidence.append(f"{', '.join(bay.claims.values())} reported here")
+            if key not in bay.claims and other:
+                evidence.append(f"{saved} reported in bay {', '.join(f'{s + label_base:02d}' for s in sorted(other))}")
+            if key in foreign:
+                evidence.append(f"{saved} reported on another shelf")
+            if evidence:
+                conflicts[address] = saved
+            elif conflicts.get(address) == saved:
+                evidence.append("No new reading has resolved the previous conflict")
+        if evidence and mapping:
+            bay.source = "disputed"
+            bay.disk = bay.hardware if unique and here and not moved else None
+            bay.status.update(mapping_disputed=True, observed_disk={"serial": here}, mapping_override_allowed=bool(
+                bay.disk and mapping.serial and bay.manual and key not in agreed and key not in foreign
+                and key != observed and len(corrections[key]) <= 1))
+            reason = f"Saved assignment: {saved}. {'; '.join(evidence)}."
+            if mapping.notes:
+                reason += f" The saved note is for {saved}."
+        elif (moved or (bay.manual and len(assignments[key]) > 1 and not bay.claims)
+              or (observed in agreed and not unique and (not saved or len(agreed[observed]) > 1))):
+            bay.disk, bay.source = None, "unknown"
+            reason = "Conflicting positions for the same disk. Verify the bay numbering."
         else:
-            reason += "Update or clear the assignment."
-        warnings.append(reason)
-        bay.disk = bay.hardware if hardware_first and not moved else None
-        bay.source = "disputed"
-        bay.status.update(mapping_disputed=True, mapping_dispute_reason=reason,
-                          saved_assignment=mapping_fields(mapping), observed_disk={"serial": observed},
-                          mapping_override_allowed=allow_override,
-                          mapping_displaced=bool(moved))
+            continue
+        if not bay.disk and evidence and unique and here and not moved and not bay.hardware:
+            # A serial-only enclosure reading establishes identity, not a SMART path.
+            bay.status.update(serial_hint=here, present=True, device_hint=None, device_names=[])
+        elif not bay.disk:
+            bay.status["mapping_displaced"] = True
+            reason += " The disk in this bay is unknown."
+        bay.status["mapping_dispute_reason"] = reason
+        warnings.append(f"Bay {n + label_base:02d}: {reason}")
 
 
-def mapping_fields(mapping: ManualMapping) -> dict[str, str | None]:
-    return {"serial": mapping.serial, "device_name": mapping.device_name, "gptid": mapping.gptid,
-            "notes": mapping.notes}
-
-
-def confirmation(slot: SlotView | None, mapping: ManualMapping) -> str | None:
-    """A save may confirm only the same assignment against the displayed disk."""
+def confirmation(slot: SlotView | None, mapping: ManualMapping, *, requested: bool = False) -> str | None:
     raw = slot.raw_status if slot else {}
-    if not (raw.get("mapping_override_allowed") or raw.get("mapping_override")):
+    if not slot or slot_occupancy(slot) != "present" or raw.get("mapping_displaced"):
+        return None
+    if raw.get("mapping_disputed"):
+        if not requested or not raw.get("mapping_override_allowed"):
+            return None
+    elif not raw.get("mapping_override"):
         return None
     if mapping.serial and serial_key(mapping.serial) == serial_key(raw["saved_assignment"]["serial"]):
-        return (raw.get("observed_disk") or {}).get("serial") or (raw.get("override_against") or {}).get("serial")
+        return raw["observed_disk"]["serial"]
     return None

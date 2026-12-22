@@ -285,10 +285,10 @@ test("Storage Fabric renders an unread bay as unknown, not no", () => {
 });
 
 test("mapping health reports disputed bays, duplicates, and unplaced disks", () => {
-  const { summarizeMappingHealth, stateLabel, slotPrimaryLabel, mappingSourceLabel } = load([
+  const { summarizeMappingHealth, stateLabel, liveSlotSecondaryLabel, mappingSourceLabel } = load([
     "summarizeMappingHealth",
     "stateLabel",
-    "slotPrimaryLabel",
+    "liveSlotSecondaryLabel",
     "mappingSourceLabel",
     "platformMappingSourceLabel",
   ]);
@@ -319,7 +319,8 @@ test("mapping health reports disputed bays, duplicates, and unplaced disks", () 
   assert.equal(multi.tone, "ok");
   assert.equal(multi.headline, "All 2 disks are in known bays.");
   assert.equal(stateLabel(disputedSlot), "Disputed");
-  assert.equal(slotPrimaryLabel(disputedSlot), "DISPUTED");
+  assert.match(liveSlotSecondaryLabel({ ...disputedSlot, state: "healthy", pool_name: "fast" }), /Disputed.*healthy/);
+  assert.equal(summarizeMappingHealth([], 0, { unplaced_bay_disk_count: 1 }).tone, "warning");
   assert.equal(mappingSourceLabel("disputed"), "disputed assignment");
   const unread = { state: "unknown", presence_known: false };
   const mixed = summarizeMappingHealth([unread], 1, { duplicate_disk_view_count: 1 });

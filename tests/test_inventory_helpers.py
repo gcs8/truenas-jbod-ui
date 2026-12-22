@@ -2604,64 +2604,17 @@ class SavedMappingDisputeTests(unittest.TestCase):
             truenas=TrueNASConfig(platform=platform),
             ssh=SSHConfig(enabled=True),
         )
-        return build_inventory_service(Settings(systems=[system]), system, MagicMock(), MagicMock(), temp_dir)
+        return build_inventory_service(Settings(systems=[system]), system, AsyncMock(), MagicMock(), temp_dir, bmc_service=MagicMock())
 
-    def test_saved_serial_does_not_fall_back_to_reused_device_name(self) -> None:
-        from app.services.inventory import _ManualOnlyStorageViewSlots
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            service = self._make_service("core", temp_dir)
-            disk_a = service._build_disk_records(
-                [{"name": "da0", "devname": "da0", "serial": "SER-A", "identifier": "{serial}SER-A"}],
-                ParsedSSHData(), {}, {},
-            )[0]
-            by_key = {key: disk_a for key in disk_a.lookup_keys}
-            stale_mapping = ManualMapping(system_id=service.system.id, enclosure_id="enc-1", slot=0, serial="SANITIZED-DA0-OLD", device_name="da0")
-            res_missing = service._resolve_disk_for_slot(0, "enc-1", stale_mapping, by_key, {}, {}, {}, ParsedSSHData())
-            self.assertIsNone(res_missing.disk)
-            self.assertEqual(res_missing.source, "unknown")
-            # Sibling manual-only storage-view lookup obeys the same rule.
-            live_slot = SlotView(slot=0, slot_label="00", row_index=0, column_index=0, device_name="da0", serial="SER-A", present=True)
-            helper = _ManualOnlyStorageViewSlots(
-                mappings={0: stale_mapping},
-                live_slots_by_key={"da0": live_slot, "ser-a": live_slot},
-            )
-            runtime = helper.runtime_slot(0, "M2-1", None)
-            self.assertFalse(runtime.occupied)
-            self.assertEqual(runtime.state, "unmapped")
-
-    def test_valid_manual_mapping_without_hardware_evidence_is_unchanged(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            service = self._make_service("core", temp_dir)
-            raw_disks = [{"name": "da0", "devname": "da0", "serial": "SER-A", "identifier": "{serial}SER-A", "status": "ONLINE"}]
-            service.mapping_store.save_mapping(
-                ManualMapping(system_id=service.system.id, enclosure_id="enc-1", slot=0, serial="SER-A")
-            )
-            raw_data = TrueNASRawData(
-                disks=raw_disks,
-                pools=[],
-                enclosures=[{"id": "enc-1", "name": "Shelf", "label": "Shelf", "elements": []}],
-                disk_temperatures={},
-                smart_test_results={},
-            )
-            warnings: list[str] = []
-            slots, *_ = service._correlate(raw_data, ParsedSSHData(), warnings, "enc-1")
-            slot0 = next(slot for slot in slots if slot.slot == 0)
-            self.assertEqual(slot0.serial, "SER-A")
-            self.assertEqual(slot0.mapping_source, "manual")
-            self.assertEqual(slot0.state, SlotState.healthy)
-            self.assertFalse(slot0.raw_status.get("mapping_disputed", False))
-            self.assertEqual(warnings, [])
-
-    def test_disputed_assignment_across_platforms_refuses_locate(self) -> None:
-        from app.models.domain import LedAction
+    def test_bay_lights_and_disk_readings_follow_different_evidence(self) -> None:
+        from app.models.domain import LedAction, SmartSummaryView
         from app.services.profile_registry import UNIFI_UNVR_FRONT_4_PROFILE_ID
         from app.services.supermicro_bmc import BMCDriveRecord, BMCInventory
+        from history_service.domain import SlotStateRecord
 
         def fixture(platform, shelf):
             raw = TrueNASRawData(disks=[], enclosures=[], pools=[], smart_test_results=[], disk_temperatures={})
             ssh = ParsedSSHData()
-            bmc = None
             for n, letter in enumerate("AB"):
                 serial, device = f"SER-{letter}", f"sd{letter.lower()}"
                 if platform in {"core", "scale"}:
@@ -2686,131 +2639,79 @@ class SavedMappingDisputeTests(unittest.TestCase):
             elif platform == "quantastor":
                 raw.systems = [dict(id="node", name="Node")]
                 raw.hw_enclosures = [dict(id=name, name=name, storageSystemId="node") for name in (shelf, "other")]
-            elif platform == "ipmi":
-                bmc = BMCInventory(drives=[BMCDriveRecord(controller_id=0, physical_index=n, slot_number=n,
-                                                          serial=f"SER-{letter}") for n, letter in enumerate("AB")])
+            bmc = BMCInventory(drives=[BMCDriveRecord(
+                controller_id=2, physical_index=7 + n, slot_number=n, enclosure_id="252",
+                serial=f"SER-{letter}", model=f"BMC-{letter}") for n, letter in enumerate("AB")])
             return raw, ssh, bmc
 
         for platform, profile in [
             ("core", None), ("scale", None), ("linux", UNIFI_UNVR_FRONT_4_PROFILE_ID),
             ("quantastor", "supermicro-ssg-2028r-shared-front-24"),
-            ("esxi", "generic-front-12-3x4"), ("ipmi", "generic-front-12-3x4"),
+            ("esxi", SUPERMICRO_FATTWIN_FRONT_6_PROFILE_ID), ("ipmi", SUPERMICRO_FATTWIN_FRONT_6_PROFILE_ID),
         ]:
             with self.subTest(platform=platform), tempfile.TemporaryDirectory() as root:
                 service = self._make_service(platform, root, default_profile_id=profile)
                 shelf = profile if platform in {"linux", "ipmi", "esxi"} else "enc"
                 raw, ssh, bmc = fixture(platform, shelf)
-                for n in (0, 1):  # The confirmed assignment must survive the stale duplicate.
-                    service.mapping_store.save_mapping(ManualMapping(system_id=service.system.id, enclosure_id=shelf,
-                                                                    slot=n, serial="SER-B", notes="for B"))
-                warnings = []
-                slots = service._correlate(raw, ssh, warnings, shelf, bmc_inventory=bmc)[0]
-                self.assertEqual(slots[0].serial, "SER-A" if platform in {"ipmi", "esxi"} else None)
-                self.assertTrue(slots[0].raw_status["mapping_disputed"])
-                self.assertFalse(slots[0].led_supported)
-                self.assertIsNone(slots[0].notes)
-                self.assertTrue(any("SER-A" in w and "SER-B" in w for w in warnings), warnings)
-                self.assertEqual(slots[1].serial, "SER-B")
-                self.assertFalse(slots[1].raw_status.get("mapping_disputed"))
-                if platform == "core":
-                    snap = InventorySnapshot(slots=slots, selected_enclosure_id=shelf, refresh_interval_seconds=30)
-                    service._remember_led_snapshot(shelf, snap)
-                    service.truenas_client.set_slot_status = AsyncMock()
-                    with self.assertRaises(TrueNASAPIError):
-                        asyncio.run(service.set_slot_led(0, LedAction.identify, shelf))
-                    asyncio.run(service.set_slot_led(0, LedAction.clear, shelf))
-                    service.truenas_client.set_slot_status.assert_awaited_once_with(shelf, 1, "CLEAR")
+                def snapshot():
+                    slots = service._correlate(raw, ssh, [], shelf, bmc_inventory=bmc)[0]
+                    return InventorySnapshot(slots=service._attach_mapping_revisions(slots),
+                                             selected_enclosure_id=shelf, refresh_interval_seconds=30)
 
-    def test_confirmed_pair_moves_once_and_reopens_when_hardware_changes(self) -> None:
+                def save(serial, keep=False):
+                    before = snapshot()
+                    service._get_pre_write_snapshot = AsyncMock(return_value=before)
+                    asyncio.run(service.save_mapping(0, dict(serial=serial, notes="my note", keep_assignment=keep),
+                                                     shelf, expected_revision=before.slots[0].mapping_revision))
+
+                for case, serial, expected in [("healthy", "SER-A", "SER-A"), ("stale", "GONE", "SER-A"),
+                                                ("disputed", "SER-B", "SER-A"), ("confirmed", "SER-B", "SER-B")]:
+                    with self.subTest(case=case):
+                        save(serial, case == "confirmed")
+                        current = snapshot()
+                        slot = current.slots[0]
+                        self.assertEqual(slot.serial, expected)
+                        self.assertEqual(sum(s.serial == expected for s in current.slots), 1)
+                        self.assertEqual(bool(slot.raw_status.get("mapping_disputed")), case in {"stale", "disputed"})
+                        if case == "disputed":
+                            save(serial)  # An ordinary note save cannot confirm an assignment.
+                            self.assertEqual(snapshot().slots[0].serial, "SER-A")
+                            self.assertIsNone(slot.notes)
+                            self.assertEqual(SlotStateRecord.from_snapshot_slot({}, slot.model_dump()).serial, "SER-A")
+                            entry = service._build_slot_detail_entry(slot, smart_summary=SmartSummaryView(
+                                available=True, power_on_hours=800))
+                            service.slot_detail_store.save_entries([entry])
+                            self.assertEqual(service.slot_detail_store.get_entry(service.system.id, shelf, 0).slot_fields["serial"], "SER-A")
+                            self.assertEqual(service._build_persisted_smart_summary(slot).power_on_hours, 800)
+                        service._remember_led_snapshot(shelf, current)
+                        service.get_snapshot = AsyncMock(return_value=current)
+                        service.bmc_service.reset_mock()
+                        result = SSHCommandResult(command="fixture", ok=True, stdout="", exit_code=0)
+                        service._run_led_ssh_sequence = AsyncMock(return_value=[(result, 0.0), (result, 0.0)])
+                        for action in (LedAction.identify, LedAction.clear):
+                            asyncio.run(service.set_slot_led(0, action, shelf, invalidate_snapshot=False))
+                        if platform == "linux":
+                            on, off = service._run_led_ssh_sequence.await_args_list
+                            self.assertIn("set_fault(1, True)", on.args[1][0])
+                            self.assertIn("set_fault(1, False)", off.args[1][0])
+                        else:
+                            calls = service.bmc_service.set_drive_identify.call_args_list
+                            self.assertEqual([c.args for c in calls], [(2, 7, True), (2, 7, False)])
+
+    def test_ambiguous_or_missed_read_cannot_reinstate_the_saved_disk(self):
         with tempfile.TemporaryDirectory() as root:
             service = self._make_service("core", root)
-            service.mapping_store.save_mapping(ManualMapping(
-                system_id=service.system.id, enclosure_id="enc", slot=0, serial="SER-B", notes="for B"))
-            raw = TrueNASRawData(disks=[dict(name=f"da{n}", serial=f"SER-{letter}") for n, letter in enumerate("ABC")],
-                                 enclosures=[dict(id="enc", label="Shelf", elements=[])], pools=[],
-                                 disk_temperatures={}, smart_test_results=[])
-
-            def snapshot(device):
-                ssh = ParsedSSHData(ses_slot_candidates={
-                    0: dict(present=True, device_names=[device]), 1: dict(present=True, device_names=["da1"])})
-                slots = service._correlate(raw, ssh, [], "enc")[0][:2]
-                return InventorySnapshot(slots=service._attach_mapping_revisions(slots), refresh_interval_seconds=30)
-
-            first = snapshot("da0")
-            self.assertNotEqual(first.slots[0].mapping_revision, snapshot("da2").slots[0].mapping_revision)
-            service._get_pre_write_snapshot = AsyncMock(return_value=first)
-            asyncio.run(service.save_mapping(0, dict(serial="SER-B", notes="for B"), "enc",
-                                             expected_revision=first.slots[0].mapping_revision))
-            service = self._make_service("core", root)
-            corrected = snapshot("da0").slots
-            self.assertEqual([s.serial for s in corrected], ["SER-B", None])
-            self.assertFalse(any(s.led_supported for s in corrected))
-            self.assertEqual(corrected[0].notes, "for B")
-            unread = snapshot("unreported").slots
-            self.assertFalse(unread[0].led_supported)
-            self.assertEqual([s.serial for s in unread], ["SER-B", None])
-            changed = snapshot("da2").slots
-            self.assertEqual([s.serial for s in changed], [None, "SER-B"])
-            self.assertTrue(changed[0].raw_status["mapping_disputed"])
-
-    def test_a_dispute_does_not_hide_the_hardware_claim_or_carry_smart(self) -> None:
-        from app.models.domain import SmartSummaryView
-
-        with tempfile.TemporaryDirectory() as root:
-            service = self._make_service("core", root)
-            raw = TrueNASRawData(disks=[dict(name="da0", serial="SER-A"), dict(name="da1", serial="SER-B")],
-                                 enclosures=[dict(id="enc", label="Shelf", elements=[])], pools=[], disk_temperatures={},
-                                 smart_test_results=[dict(disk="da0", tests=[dict(status="FAILED")])])
-            for n, serial in enumerate(("SER-B", "SER-A")):
-                service.mapping_store.save_mapping(ManualMapping(
-                    system_id=service.system.id, enclosure_id="enc", slot=n, serial=serial))
-            old = service._correlate(raw, ParsedSSHData(), [], "enc")[0][1]
-            service.slot_detail_store.save_entries([service._build_slot_detail_entry(
-                old, smart_summary=SmartSummaryView(available=True, power_on_hours=800))])
-            ssh = ParsedSSHData(ses_slot_candidates={0: dict(present=True, device_names=["da0"])})
-            slots = service._correlate(raw, ssh, [], "enc")[0][:2]
-            asyncio.run(service._apply_and_persist_snapshot_slot_details(slots))
-            for bay in slots:
-                self.assertEqual(bay.mapping_source, "disputed")
-                self.assertFalse(bay.led_supported)
-                self.assertIsNone(bay.last_smart_test_status)
-            restarted = self._make_service("core", root)
-            self.assertIsNone(restarted.get_cached_slot_smart_summary_without_layout(1, "enc"))
-
-    def test_cross_bay_duplicate_marks_manual_bay_disputed_and_clear_still_works(self) -> None:
-        import asyncio
-        from unittest.mock import AsyncMock
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            service = self._make_service("core", temp_dir)
-            service.mapping_store.save_mapping(
-                ManualMapping(system_id=service.system.id, enclosure_id="enc-1", slot=0, serial="SER-B")
-            )
-            raw_data = TrueNASRawData(
-                disks=[{"name": "da1", "devname": "da1", "serial": "SER-B", "identifier": "{serial}SER-B", "status": "ONLINE"}],
-                pools=[],
-                enclosures=[{"id": "enc-1", "name": "Shelf", "label": "Shelf", "elements": []}],
-                disk_temperatures={},
-                smart_test_results={},
-            )
-            ssh_data = ParsedSSHData(ses_slot_candidates={
-                1: {"present": True, "presence_source": "sesutil_map", "device_names": ["da1"], "ses_device": "/dev/ses0", "ses_element_id": 2},
-            })
-            warnings: list[str] = []
-            slots, *_ = service._correlate(raw_data, ssh_data, warnings, "enc-1")
-            slot0, slot1 = slots[0], slots[1]
-            self.assertTrue(slot0.raw_status.get("mapping_disputed"))
-            self.assertEqual(slot0.mapping_source, "disputed")
-            self.assertFalse(slot0.led_supported)
-            self.assertEqual(slot1.serial, "SER-B")
-            self.assertFalse(slot1.raw_status.get("mapping_disputed", False))
-            self.assertTrue(any("bay 01" in w and "SER-B" in w for w in warnings), warnings)
-            # Clearing a disputed bay with unknown occupancy must still succeed.
-            revised = service._attach_mapping_revisions([slot0])[0]
-            service._get_pre_write_snapshot = AsyncMock(  # type: ignore[method-assign]
-                return_value=InventorySnapshot(slots=[revised], refresh_interval_seconds=30)
-            )
-            cleared = asyncio.run(
-                service.clear_mapping(0, "enc-1", expected_revision=revised.mapping_clear_revision)
-            )
-            self.assertTrue(cleared)
+            raw = TrueNASRawData(disks=[dict(name=f"da{n}", serial=f"SER-{x}") for n, x in enumerate("AB")],
+                                 enclosures=[dict(id="enc", elements=[])], pools=[], disk_temperatures={}, smart_test_results=[])
+            service.mapping_store.save_mapping(ManualMapping(system_id=service.system.id, enclosure_id="enc",
+                                                            slot=0, serial="SER-B", device_name="da0"))
+            for devices, expected in [(["da0"], "SER-A"), ([], None), (["da0", "da0"], None),
+                                      (["da1"], "SER-B"), ([], "SER-B")]:
+                ssh = ParsedSSHData(ses_slot_candidates={n: dict(present=True, device_names=[name])
+                                                         for n, name in enumerate(devices)})
+                slots = service._correlate(raw, ssh, [], "enc")[0]
+                self.assertEqual(slots[0].serial, expected)
+                if expected is None:
+                    self.assertEqual(slots[0].state, SlotState.unknown)
+                    self.assertFalse(slots[0].presence_known)
+                    self.assertIn("SER-B", slots[0].raw_status["mapping_dispute_reason"])

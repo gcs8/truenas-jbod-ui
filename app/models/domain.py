@@ -689,6 +689,7 @@ class MappingRequest(BaseModel):
     gptid: str | None = None
     notes: str | None = None
     clear_identify_after_save: bool = True
+    keep_assignment: bool = Field(default=False, strict=True)
 
     @field_validator("serial", "device_name", "gptid", "notes")
     @classmethod

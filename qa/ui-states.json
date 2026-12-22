@@ -200,7 +200,7 @@
       "id": "main.mapping.form", "page": "main", "safety": "read", "ci": true,
       "description": "A storage-view slot has no bay assignment form, so on a storage-view scope (a system whose first scope is a view) this state is not applicable.",
       "steps": [{"selectBay": "healthy"}, {"requireVisible": "#mapping-form:not(.hidden)", "timeoutMs": 20000}],
-      "covers": ["#prefill-mapping-button", "[name=serial]", "[name=device_name]", "[name=gptid]", "[name=notes]", "[name=clear_identify_after_save]", "button\"Save assignment\"@#mapping-form", "#clear-mapping-button", "#export-mappings-button", "#import-mappings-button"]
+      "covers": ["#keep-assignment", "#prefill-mapping-button", "[name=serial]", "[name=device_name]", "[name=gptid]", "[name=notes]", "[name=clear_identify_after_save]", "button\"Save assignment\"@#mapping-form", "#clear-mapping-button", "#export-mappings-button", "#import-mappings-button"]
     },
     {
       "id": "main.mapping.notes", "page": "main", "safety": "app-write-revert",
@@ -608,6 +608,7 @@
   ],
   "runtime_controls": [],
   "render_gaps": [
+    {"key": "#keep-assignment", "reason": "Requires a saved serial contradicted by one unique hardware reading. The normal fixture has no disputed assignment. Covered by the mapping scope fixture."},
     {"key": "#setup-trust-host-key", "reason": "Only shown after an unknown SSH key refusal. Check setup uses one-time credentials and is forbidden during the crawl."},
     {"key": "#setup-replace-host-key", "reason": "Only shown after a changed SSH key refusal. Check setup uses one-time credentials and is forbidden during the crawl."},
     {"key": "#export-estimate-retry", "reason": "Shown after the export estimate exhausts its busy retries; the crawl fixture returns an estimate."},

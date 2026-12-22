@@ -739,6 +739,28 @@ async function refreshMappingFixture(page, snapshot, dirty = false) {
   await expect(page.locator("#status-text")).toHaveText("Up to date.");
 }
 
+test("only Keep my assignment confirms the displayed conflict", async ({page}) => {
+  const h = await openMappingFixture(page);
+  const slot = h.snapshot.slots[0];
+  slot.serial = "SANITIZED-HARDWARE";
+  slot.raw_status = {mapping_disputed: true, mapping_override_allowed: true,
+    saved_assignment: h.original.mapping, mapping_dispute_reason: "Saved assignment: SANITIZED-MAPPING-OLD"};
+  await refreshMappingFixture(page, h.snapshot);
+  await expect(page.locator("#assignment-notice")).toContainText(h.original.mapping.serial);
+  const writes = [];
+  await page.route("**/api/slots/0/mapping?**", route => {
+    writes.push(route.request().postDataJSON());
+    return route.fulfill({json: {snapshot: h.snapshot}});
+  });
+  await h.field("notes").fill("Updated note");
+  await page.getByRole("button", {name: "Save assignment", exact: true}).click();
+  await expect(page.locator("#status-text")).toContainText("Saved mapping");
+  expect(writes[0].keep_assignment).toBeFalsy();
+  await page.getByRole("button", {name: "Keep my assignment"}).click();
+  await expect.poll(() => writes.length).toBe(2);
+  expect(writes[1]).toMatchObject({keep_assignment: true, serial: h.original.mapping.serial});
+});
+
 for (const dirty of [false, true]) {
   test(`mapping generation ${dirty ? "dirty manual refresh retains original CAS" : "clean notes-only save cannot restore departed serial"}`, async ({page}) => {
     const h = await openMappingFixture(page);

@@ -3360,6 +3360,8 @@ def extract_enclosure_slot_candidates(
                     "value": candidate.get("value"),
                     "value_raw": candidate.get("value_raw"),
                     "device_hint": device_hint,
+                    **({"serial_hint": candidate["serial"].strip()} if isinstance(candidate.get("serial"), str)
+                       and candidate["serial"].strip() else {}),
                     "ancestry": list(ancestry),
                     "enclosure_id": enclosure_id,
                 },
