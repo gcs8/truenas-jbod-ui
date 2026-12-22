@@ -21,6 +21,7 @@ from history_service.scheduled_backup import (
     ScheduledBackupSettings,
     read_scheduled_backup_status,
 )
+from history_service.scheduled_rotation import OneShotRotation
 from history_service.system_backup import FileBackupArtifact
 
 
@@ -339,6 +340,7 @@ class ScheduledBackupRunnerTests(unittest.TestCase):
             "retention_count": 2,
             "app_gid": self.status_dir.stat().st_gid,
             "clock": lambda: self.now,
+            "rotation": OneShotRotation,
         }
         payload.update(overrides)
         return ScheduledBackupRunner(**payload)
@@ -810,7 +812,7 @@ class OneShotRotationTests(unittest.TestCase):
         ScheduledBackupRunner(
             service, destination_dir=self.dest, status_file=self.status_file, passphrase_file=self.phrase,
             included_groups=["config_file", "history_db"], retention_count=keep, app_gid=os.getegid(),
-            clock=lambda: self.now,
+            clock=lambda: self.now, rotation=OneShotRotation,
         ).run_once()
         return self.left()
 

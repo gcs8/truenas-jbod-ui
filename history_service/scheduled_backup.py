@@ -18,7 +18,6 @@ from typing import Any
 from pydantic import BaseModel, Field, model_validator
 
 from history_service.backup_capacity import require_space
-from history_service.scheduled_rotation import OneShotRotation
 
 _ARCHIVE_PREFIX = "jbod-scheduled-backup-"
 _ARCHIVE_SUFFIX = ".tar.zst.enc"
@@ -269,6 +268,7 @@ class ScheduledBackupRunner:
         app_gid: int,
         clock: Callable[[], datetime] | None = None,
         apply_retention: bool = True,
+        rotation: Callable[..., Any] | None = None,
         archive_format: str = DEFAULT_FULL_ARCHIVE_FORMAT,
         before_publish: Callable[[Path, Path], None] | None = None,
     ) -> None:
@@ -287,7 +287,11 @@ class ScheduledBackupRunner:
         self.last_manifest: dict[str, Any] | None = None
         self.last_contents: frozenset[str] | None = None
         self.before_publish = before_publish
-        self._rotation: OneShotRotation | None = None
+        # Passed in, because the main UI imports this module only to read the status.
+        if self.apply_retention and rotation is None:
+            raise ValueError("Scheduled backup retention needs the one-shot rotation.")
+        self._rotation_factory = rotation
+        self._rotation: Any = None
 
     def _now(self) -> datetime:
         value = self._clock()
@@ -490,10 +494,11 @@ class ScheduledBackupRunner:
     def _write_status(self, status: dict[str, Any]) -> None:
         self._write_shared(self.status_file, status, _MAX_STATUS_BYTES)
 
-    def _open_rotation(self) -> OneShotRotation:
+    def _open_rotation(self) -> Any:
+        assert self._rotation_factory is not None
         # A second file, because app versions that are already installed refuse a status file with new fields.
         path = self.status_file.with_name(f"{self.status_file.stem}-files.json")
-        return OneShotRotation(
+        return self._rotation_factory(
             self.backup_service, self.destination_dir, self.retention_count, self._owned_archive,
             load=lambda: _read_json_object(path, _MAX_FILES_BYTES),
             save=lambda payload: self._write_shared(path, payload, _MAX_FILES_BYTES),

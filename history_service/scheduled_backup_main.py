@@ -10,6 +10,7 @@ from history_service.scheduled_backup import (
     ScheduledBackupRunner,
     ScheduledBackupSettings,
 )
+from history_service.scheduled_rotation import OneShotRotation
 from history_service.store import HistoryStore
 from history_service.system_backup import SystemBackupService
 
@@ -50,6 +51,7 @@ def main() -> int:
             retention_count=settings.retention_count,
             app_gid=settings.app_gid,
             archive_format=settings.archive_format,
+            rotation=OneShotRotation,
         )
         result = runner.run_once()
         logger.info(
