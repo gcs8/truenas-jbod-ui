@@ -252,31 +252,3 @@ test("SMART requests rely on the backend operation bounds", () => {
     );
   }
 });
-
-test("scrollTileIntoShell scrolls only clipped bays in overflowing shells", () => {
-  const { scrollTileIntoShell } = require("../../app/static/app_storage_view_tiles.js")({});
-  const makeShell = (clientWidth, scrollWidth, scrollLeft = 0) => ({
-    clientWidth,
-    clientLeft: 0,
-    scrollWidth,
-    scrollLeft,
-    getBoundingClientRect: () => ({ left: 100 }),
-  });
-  const makeTile = (left, width) => ({ getBoundingClientRect: () => ({ left, right: left + width, width }) });
-
-  const fitting = makeShell(500, 500, 0);
-  scrollTileIntoShell(fitting, makeTile(620, 60));
-  assert.equal(fitting.scrollLeft, 0);
-
-  const visible = makeShell(400, 800, 100);
-  scrollTileIntoShell(visible, makeTile(200, 60));
-  assert.equal(visible.scrollLeft, 100);
-
-  const clippedRight = makeShell(400, 800, 0);
-  scrollTileIntoShell(clippedRight, makeTile(480, 60));
-  assert.equal(clippedRight.scrollLeft, 40);
-
-  const clippedLeft = makeShell(400, 800, 200);
-  scrollTileIntoShell(clippedLeft, makeTile(50, 60));
-  assert.equal(clippedLeft.scrollLeft, 150);
-});

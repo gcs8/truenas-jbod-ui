@@ -3837,7 +3837,7 @@ button.fabric-trace-crumb:hover {
   --slot-grid-justify: flex-start;
   --slot-grid-gap: 8px;
   --slot-bay-width: 172px;
-  --slot-bay-height-fixed: 116px;
+  --slot-bay-height-fixed: 128px;
   --service-zone-min-height: 72px;
   --service-zone-margin-bottom: 10px;
   padding: 14px 12px 12px;
@@ -4199,6 +4199,7 @@ button.fabric-trace-crumb:hover {
   height: auto;
   min-height: var(--slot-bay-height-fixed);
   aspect-ratio: auto;
+  gap: 3px;
   padding: 5px 4px 15px;
   border-radius: 2px;
   border-color: rgba(198, 208, 219, 0.24);
