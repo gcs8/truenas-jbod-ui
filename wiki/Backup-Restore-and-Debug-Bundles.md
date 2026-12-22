@@ -564,10 +564,11 @@ read again, up to three per location in each run, starting with the ones not
 tried for longest. If it matches, it counts as verified again. If it is damaged
 it is deleted, and if it is missing its entry is removed, but only when a newer
 copy that contains everything in it matches in the same run. Otherwise it stays
-and the result names it, unless the newer copies there lack something it had:
-then it only counts in the notice above. A settings backup does not download a
-FULL again for this. It repeats a failure that is already known, and the next
-FULL backup or clean-up from Admin reads the copy again.
+and the result names it. The one exception is a copy that was read, is damaged
+or missing, and had something that the newer copies there lack: it only counts
+in the notice above. A copy that cannot be read is always a failure. A settings
+backup does not download a FULL again for this. It repeats what the last read
+found, and the next FULL backup or clean-up from Admin reads the copy again.
 
 Local copies are hashed in place. A remote copy is downloaded, up to its
 recorded size, and the remote folder is never listed. Besides the retries above,

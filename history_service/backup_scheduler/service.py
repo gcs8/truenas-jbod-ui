@@ -65,6 +65,8 @@ from history_service.backup_archive.journal import (
     CoalescerResult,
 )
 from history_service.backup_archive.lifecycle import (
+    DEFAULT_UNVERIFIED_GRACE,
+    ApplyResult,
     GroomableTarget,
     GroomingPlan,
     KeeperCheckUnavailable,
@@ -1349,7 +1351,8 @@ class BackupScheduler:
         labels = {LOCAL_LOCATION: "Local", **{t.target_id: t.label for t in self.policy.enabled_targets()}}
         notices: list[str] = []
         with self._state_lock:
-            manager = self._manager()
+            plan = self._manager().plan(self._clock())
+            irreplaceable = {item.record.artifact_id for item in (*plan.items, *plan.guarded) if item.irreplaceable}
             claimed = {record.artifact_id for record, _, _ in self.catalog.claimed_deletions()}
             for location, label in labels.items():
                 for backup_class, name in (("full", "full backup"), ("config", "settings backup")):
@@ -1365,10 +1368,15 @@ class BackupScheduler:
                     if missing:
                         names = ", ".join(GROUP_LABELS.get(group, group) for group in sorted(missing))
                         notice = f"{label}: the newest {name} does not contain {names}."
-                        if any(groups and missing & groups and not r.preserved for r, groups in zip(records, contents)):
+                        kept_for = (
+                            groups for r, groups in zip(records, contents) if groups and r.artifact_id in irreplaceable
+                        )
+                        # A pinned or unverified newest copy replaces nothing, whatever it contains.
+                        counts = records[-1].verified and not records[-1].preserved
+                        if counts and missing <= frozenset().union(*kept_for):
                             notice += " Older copies that do are kept for that reason."
                         notices.append(notice)
-            stay = manager.plan(self._clock()).irreplaceable
+            stay = plan.irreplaceable
         if stay:
             notices.append(
                 f"{stay} older {'copy stays' if stay == 1 else 'copies stay'} because newer ones "
@@ -1464,16 +1472,27 @@ class BackupScheduler:
         manager = self._manager(local_digests, retry_fulls=retry_fulls)
         plan = manager.plan(self._clock())
         if not plan.items:
-            self._record_grooming(ok=True, deleted=0, detail=None, failed_locations={})
+            self._record_grooming_result(ApplyResult((), ()), retry_fulls=retry_fulls)
             return None
         with self._resolver() as resolver:
             result = manager.apply(plan, resolver, actor="scheduler", now=self._clock)
         if result.error:
             logger.warning("Backup grooming stopped early (%s).", result.error.split(":", 1)[0])
-        self._record_grooming_result(result)
+        self._record_grooming_result(result, retry_fulls=retry_fulls)
         return result
 
-    def _record_grooming_result(self, result: Any) -> None:
+    def _recent_failed_fulls(self) -> set[str]:
+        """FULLs found damaged or missing that are still too new for clean-up to try again."""
+        failed, now = self.catalog.failed_checks(), self._clock()
+        return {
+            record.artifact_id
+            for record in self.catalog.list(backup_class="full")
+            if record.artifact_id in failed
+            and not record.preserved
+            and now - record.created_at <= DEFAULT_UNVERIFIED_GRACE
+        }
+
+    def _record_grooming_result(self, result: Any, *, retry_fulls: bool = True) -> None:
         with self._state_lock:
             for item in (*result.deleted, *result.already_missing):
                 self._meta.pop(item.record.artifact_id, None)
@@ -1485,16 +1504,21 @@ class BackupScheduler:
             failed_locations[result.failed.record.location] = result.error
         detail = result.error
         downgraded = getattr(result, "downgraded", ())
-        if downgraded:
+        count = len(downgraded)
+        if not retry_fulls:
+            # A settings backup does not read these again, so it must not clear the finding either.
+            count += len(self._recent_failed_fulls() - {record.artifact_id for record in downgraded})
+        if count:
             # #1188: a kept copy failed its payload check; say so even when the
             # replanned run otherwise completed.
-            count = len(downgraded)
             # "N of the copies it kept", so the count cannot read as a tally of kept copies.
             note = (
                 f"{count} of the copies it kept failed the size and SHA-256 "
                 f"check and {'was' if count == 1 else 'were'} marked unverified."
             )
             detail = note if detail is None else f"{detail} {note}"
+        if downgraded:
+            count = len(downgraded)
             logger.warning(
                 "Backup grooming marked %d kept %s unverified.", count, "copy" if count == 1 else "copies"
             )

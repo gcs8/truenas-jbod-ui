@@ -51,6 +51,8 @@ KEEPER_ALL_MISSING = "keeper-all-missing"
 # What a copy whose contents were never recorded is assumed to hold at least.
 _CORE_GROUPS = {"config": frozenset({CONFIG_GROUP}), "full": frozenset({CONFIG_GROUP, HISTORY_GROUP})}
 _MATCH, _MISMATCH, _MISSING = "match", "mismatch", "missing"
+# What an earlier run found. It is reported again but never justifies a deletion.
+_STILL_BAD, _STILL_UNREAD = "still damaged or missing", "still unverified"
 
 PlanKind = Literal["retention", "unverified"]
 
@@ -421,8 +423,10 @@ class LifecycleManager:
                 run.blocked[location] = describe_error(exc)
                 run.refuse(item, run.blocked[location])
                 return isinstance(exc, (ConnectionError, TimeoutError))
-        elif item.kind == "unverified" and read != _MATCH and not item.irreplaceable:
-            # An irreplaceable one is no failure: it stays until a newer copy has what it had.
+        elif item.kind == "unverified" and read != _MATCH and not (
+            # Damaged or gone, and nothing newer has what it had: no later run can settle that.
+            item.irreplaceable and read in (_MISMATCH, _MISSING, _STILL_BAD)
+        ):
             run.refuse(item, f"{item.record.name}: {read}; no confirmed replacement.")
         elif item.kind == "retention" and group in run.failures:
             run.refuse(item, run.failures[group])
@@ -444,7 +448,12 @@ class LifecycleManager:
         if not self.retry_fulls:
             fulls = [record for record in due if record.backup_class == "full"]
             # Still reported, so a settings backup does not hide a failure it did not check.
-            run.reads.update((r.artifact_id, "still unverified") for r in fulls if r.artifact_id in order)
+            bad = self.catalog.failed_checks()
+            run.reads.update(
+                (r.artifact_id, _STILL_BAD if r.artifact_id in bad else _STILL_UNREAD)
+                for r in fulls
+                if r.artifact_id in order
+            )
             due = [record for record in due if record not in fulls]
         for record in due[:UNVERIFIED_READS_PER_LOCATION]:
             self.catalog.record_probe(record.artifact_id)
@@ -522,6 +531,8 @@ class LifecycleManager:
             found = (self.payload_digest or local_payload_digest)(record, run.targets[record.location])
         except FileNotFoundError:
             run.reads[artifact_id] = _MISSING
+            if not record.verified:
+                self.catalog.mark_unverified(artifact_id)
         except (ConnectionError, TimeoutError):
             raise
         except KeeperCheckUnavailable as exc:
@@ -537,8 +548,9 @@ class LifecycleManager:
                     )
             else:
                 run.reads[artifact_id] = _MISMATCH
+                marked = self.catalog.mark_unverified(artifact_id)
                 if record.verified:
-                    run.downgraded.append(self.catalog.mark_unverified(artifact_id))
+                    run.downgraded.append(marked)
 
     def _delete(self, item: PlanItem, run: _Run, actor: str, clock: Callable[[], datetime]) -> None:
         record = item.record

@@ -75,6 +75,7 @@ _SCHEMA = (
         cataloged_at TEXT NOT NULL,
         contents TEXT,
         probe_order INTEGER,
+        check_failed INTEGER,
         UNIQUE (location, name)
     )
     """,
@@ -336,6 +337,8 @@ class ArtifactCatalog:
                 connection.execute("ALTER TABLE artifacts ADD COLUMN contents TEXT")
                 connection.execute("ALTER TABLE artifacts ADD COLUMN probe_order INTEGER")
                 connection.execute("ALTER TABLE tombstones ADD COLUMN contents TEXT")
+            if "check_failed" not in columns:
+                connection.execute("ALTER TABLE artifacts ADD COLUMN check_failed INTEGER")
 
     def probe_order(self) -> dict[str, int]:
         with self._lock:
@@ -343,12 +346,20 @@ class ArtifactCatalog:
                 "SELECT artifact_id, probe_order FROM artifacts WHERE probe_order IS NOT NULL"
             ))
 
+    def failed_checks(self) -> set[str]:
+        """Unverified copies whose last read found them damaged or missing, not just unreadable."""
+        with self._lock:
+            return {row[0] for row in self._connection.execute(
+                "SELECT artifact_id FROM artifacts WHERE verified = 0 AND check_failed = 1"
+            )}
+
     def record_probe(self, artifact_id: str) -> None:
+        """Note that a read is starting; until it ends, nothing is known about the copy."""
         # Logical time keeps retries fair across restarts and wall-clock changes.
         with self._write() as connection:
             connection.execute(
-                "UPDATE artifacts SET probe_order = (SELECT COALESCE(MAX(probe_order), 0)+1 FROM artifacts) "
-                "WHERE artifact_id = ?", (artifact_id,)
+                "UPDATE artifacts SET check_failed = NULL, "
+                "probe_order = (SELECT COALESCE(MAX(probe_order), 0)+1 FROM artifacts) WHERE artifact_id = ?", (artifact_id,)
             )
 
     def schema_version(self) -> int:
@@ -574,7 +585,7 @@ class ArtifactCatalog:
                 raise CatalogError("Readback size does not match the catalogued artifact.")
             if (
                 connection.execute(
-                    "UPDATE artifacts SET verified = 1, probe_order = NULL, verified_at = ? "
+                    "UPDATE artifacts SET verified = 1, probe_order = NULL, check_failed = NULL, verified_at = ? "
                     "WHERE artifact_id = ? AND deletion_claimed_at IS NULL",
                     (stamp, artifact_id),
                 ).rowcount
@@ -595,7 +606,8 @@ class ArtifactCatalog:
             self._require_unclaimed(connection, artifact_id, "marked unverified")
             if (
                 connection.execute(
-                    "UPDATE artifacts SET verified = 0, verified_at = NULL "
+                    "UPDATE artifacts SET verified = 0, verified_at = NULL, check_failed = 1, "
+                    "probe_order = (SELECT COALESCE(MAX(probe_order), 0)+1 FROM artifacts) "
                     "WHERE artifact_id = ? AND deletion_claimed_at IS NULL",
                     (artifact_id,),
                 ).rowcount

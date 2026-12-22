@@ -15,6 +15,7 @@ import hashlib
 import http.client
 import json
 import os
+import shutil
 import threading
 import unittest
 from datetime import timedelta
@@ -1332,6 +1333,100 @@ class CoverageSchedulerTests(SchedulerTestBase):
         self.assertEqual(len(notices), 4)
         self.assertTrue(all(notice.endswith("does not contain Mappings.") for notice in notices), notices)
 
+    def test_a_copy_nothing_can_replace_is_quiet_only_when_damaged_or_missing(self):
+        from app.services.backup_health import backup_archive_problems
+        from history_service.backup_archive.lifecycle import KeeperCheckUnavailable
+
+        both = {"enabled": True, "local_keep": 1, "remote_keep": 1}
+        scheduler = self.make({"full": both, "config": both, "targets": [TARGET]})
+        name = self.night(scheduler)
+        only = scheduler.catalog.list(backup_class="full", location="nas")[0]
+        scheduler.catalog.mark_unverified(only.artifact_id)
+        inner = scheduler._keeper_digest
+        state = ""
+
+        def digest(local_digests=None):
+            def read(record, target):
+                if record.artifact_id == only.artifact_id:
+                    if state == "unreadable":
+                        raise KeeperCheckUnavailable("keeper-readback-failed")
+                    if state == "missing":
+                        raise FileNotFoundError(record.name)
+                    return record.size, "0" * 64
+                return inner(local_digests)(record, target)
+
+            return read
+
+        with patch.object(scheduler, "_keeper_digest", digest):
+            for state in ("damaged", "unreadable", "missing", "unreadable", "damaged"):
+                newest = self.night(scheduler, "mapping_file")
+                # The settings backups after it repeat what that run found.
+                for kind in ("full", "config", "config"):
+                    if kind == "config":
+                        self.night(scheduler, kind=kind)
+                    with self.subTest(state=state, kind=kind):
+                        problems = " ".join(backup_archive_problems(self._paths.status_file))
+                        (self.assertIn if state == "unreadable" else self.assertNotIn)(name, problems)
+                        self.assertEqual(bool(problems), state == "unreadable")
+        self.survivors(scheduler, [name, newest], locations=("nas",))
+
+    def test_a_settings_backup_keeps_the_finding_that_the_newest_full_is_damaged(self):
+        from app.services.backup_health import backup_archive_problems
+
+        rule = {"enabled": True, "local_keep": 9, "remote_keep": 2}
+        policy = {"full": rule, "config": {**rule, "remote_keep": 9}, "targets": [TARGET]}
+        scheduler = self.make(policy)
+        names = [self.night(scheduler) for _ in range(2)]
+        scheduler.close()
+        rule["remote_keep"] = 1
+        scheduler = self.make(policy)
+        path = self.remote_root / "nas" / names[1]
+        path.write_bytes(b"X" * path.stat().st_size)
+        self.assertEqual(scheduler.apply(scheduler.plan()[0]).deleted, ())
+        finding = scheduler.library()["grooming"]
+        self.assertIn("1 of the copies it kept failed", finding["detail"])
+        for hours in (1, 5, 17):
+            self.now += timedelta(hours=hours)
+            scheduler.run_now("config")
+            after = scheduler.library()["grooming"]
+            self.assertEqual((after["ok"], after["detail"]), (finding["ok"], finding["detail"]), hours)
+        # A day old: from now on it is a copy without a replacement.
+        for _ in range(3):
+            self.night(scheduler, kind="config")
+            self.assertIn(names[1], " ".join(backup_archive_problems(self._paths.status_file)))
+        newest = self.night(scheduler)
+        self.survivors(scheduler, [newest], locations=("nas",))
+        self.night(scheduler, kind="config")
+        self.assertEqual(backup_archive_problems(self._paths.status_file), [])
+        self.assertIsNone(scheduler.library()["grooming"]["detail"])
+
+    def test_the_notice_gives_the_reason_only_when_it_is_the_reason(self):
+        lacks = "Office NAS: the newest full backup does not contain "
+        reason = " Older copies that do are kept for that reason."
+        # What each night lacks, oldest first; "^" pins that copy afterwards.
+        m, h = "mapping_file", "history_db"
+        for label, keep, nights, expected in (
+            ("over the limit", 1, ("", m), "Mappings." + reason),
+            ("below the keep number", 3, ("", m), "Mappings."),
+            ("no limit", None, ("", m, m), "Mappings."),
+            ("only a pinned copy has it", 1, ("^", m), "Mappings."),
+            ("one of two parts only in a pinned copy", 1, (f"^{m}", h, f"{m} {h}"), "History, Mappings."),
+            ("both parts in ordinary copies", 1, (m, h, f"{m} {h}"), "History, Mappings." + reason),
+            ("the newest is pinned", 1, ("", h, f"^{m}"), "Mappings."),
+        ):
+            with self.subTest(label):
+                shutil.rmtree(self._paths.state_dir, ignore_errors=True)
+                rule = {"enabled": True, "local_keep": 9} | ({"remote_keep": keep} if keep else {})
+                scheduler = self.make({"full": rule, "targets": [TARGET]})
+                for night in nights:
+                    self.night(scheduler, *night.strip("^").split())
+                    if "^" in night:
+                        newest = scheduler.catalog.list(backup_class="full", location="nas")[-1]
+                        scheduler.preserve(newest.artifact_id, reason="hold", actor="test")
+                notices = [n for n in scheduler.library()["notices"] if n.startswith("Office NAS")]
+                self.assertEqual(notices, [lacks + expected])
+                scheduler.close()
+
     def test_ordinary_limits_leave_no_notice(self):
         for policy in (self.policy(2), {"full": {"enabled": True, "local_keep": 2, "remote_max_age_days": 1},
                                         "targets": [TARGET]}):
@@ -1442,6 +1537,7 @@ class CoverageSchedulerTests(SchedulerTestBase):
         with contextlib.closing(sqlite3.connect(self._paths.state_dir / "catalog.sqlite3")) as db, db:
             db.execute("ALTER TABLE artifacts DROP COLUMN contents")
             db.execute("ALTER TABLE artifacts DROP COLUMN probe_order")
+            db.execute("ALTER TABLE artifacts DROP COLUMN check_failed")
             db.execute("ALTER TABLE tombstones DROP COLUMN contents")
         scheduler = self.make(self.policy(3))
         without_history = [self.night(scheduler, "history_db") for _ in range(3)]
