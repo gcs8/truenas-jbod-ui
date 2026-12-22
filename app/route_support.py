@@ -1242,9 +1242,8 @@ def refresh_storage_problems(request: Request) -> list[str]:
             return list(previous)
         known_hosts_files = tuple(getattr(app_state, "known_hosts_files", None) or ())
         directory_problems = probe_writable_directories(directories)
-        writer = getattr(app_state, "writer", None)
-        if writer and not writer.probe_ui():
-            directory_problems.append(writer.reason)
+        if writer := getattr(app_state, "writer", None):
+            writer.probe_ui(directory_problems)
         known_hosts_problems, known_hosts_read_only = check_known_hosts_files(known_hosts_files)
         current = tuple([*directory_problems, *known_hosts_problems])
         for problem in current:

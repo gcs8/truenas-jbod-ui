@@ -130,6 +130,7 @@ def create_app() -> FastAPI:
     writable_directories = tuple(ui_writable_directories(startup_settings))
     # On first run, create the data folder before checking its pin file.
     directory_problems = probe_writable_directories(writable_directories)
+    writer.probe_ui(directory_problems)
     _, files = split_known_hosts_paths(startup_settings)
     known_hosts_files = tuple(files)
     known_hosts_problems, known_hosts_read_only = check_known_hosts_files(known_hosts_files)

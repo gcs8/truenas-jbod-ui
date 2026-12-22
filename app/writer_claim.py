@@ -10,6 +10,8 @@ from contextlib import asynccontextmanager, suppress
 from functools import cache
 from pathlib import Path
 
+from app.services.storage_writability import describe_capacity_failure, describe_unwritable_directory
+
 
 class WriterLock:
     def __init__(self, directory: Path, role: str):
@@ -63,11 +65,15 @@ class WriterLock:
                 if self.fd is None:
                     os.close(fd)
 
-    def probe_ui(self) -> bool:
+    def probe_ui(self, problems: list[str]) -> None:
         try:
-            return self.acquire()
-        except OSError:
-            return True  # The folder probe and save handlers own storage errors.
+            if not self.acquire():
+                problems.append(self.reason)
+        except OSError as exc:
+            if exc.errno in (errno.ENOLCK, errno.EOPNOTSUPP, errno.ENOSYS):
+                return  # As before, unsupported locks refuse saves, not readiness.
+            if not problems:  # The folder can be writable even when the lock is not.
+                problems.append(describe_capacity_failure(exc, self.path.parent) or describe_unwritable_directory(self.path))
 
     @asynccontextmanager
     async def refused(self, app):
@@ -98,7 +104,9 @@ _ui_dirs: dict[Path, WriterLock] = {}
 
 def admit_ui(paths) -> WriterLock:
     writer = writer_lock(Path(paths.mapping_file).absolute().parent, "ui")
-    if writer.probe_ui() and writer.fd is None:
+    try:
+        writer.acquire()
+    except OSError:
         for path in (paths.mapping_file, paths.sas_fabric_alias_file, paths.slot_detail_cache_file):
             _ui_dirs[Path(path).absolute().parent] = writer
     return writer
