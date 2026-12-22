@@ -29,12 +29,7 @@
     esxiHostPrep: bootstrap.esxi_host_prep || { temp_dir: "", staged_packages: [] },
     runtime: bootstrap.runtime || { available: false, detail: null, containers: [] },
     get restoreWithoutDocker() {
-      return Boolean(this.runtime?.mode) && this.runtime.mode !== "docker";
-    },
-    get restoreUnavailable() {
-      return this.runtime?.mode === "docker" && !this.runtime.available
-        ? "Restore unavailable. Admin needs Docker control to verify that writers have stopped. Check Docker access and refresh this page."
-        : "";
+      return !this.runtime?.available;
     },
     runtimeBehavior: bootstrap.runtime_behavior || { fields: [] },
     backupDefaults: bootstrap.backup_defaults || {},
@@ -171,9 +166,8 @@
     debugExportRestartToggle: document.getElementById("debug-export-restart-toggle"),
     debugExportButton: document.getElementById("debug-export-button"),
     debugExportResult: document.getElementById("debug-export-result"),
-    backupImportControls: document.getElementById("backup-import-controls"),
     backupImportPauseControls: document.getElementById("backup-import-pause-controls"),
-    backupImportUnavailable: document.getElementById("backup-import-unavailable"),
+    backupImportNote: document.getElementById("backup-import-note"),
     backupLibraryRestoreNote: document.getElementById("backup-library-restore-note"),
     backupUnpausedRestoreDialog: document.getElementById("backup-unpaused-restore-dialog"),
     backupUnpausedRestoreRisk: document.getElementById("backup-unpaused-restore-risk"),
@@ -5239,18 +5233,16 @@
     });
     const debugPolicy = getDebugExportPolicy();
     const backupPolicy = getBackupExportPolicy();
-    const blocked = Boolean(state.restoreUnavailable);
     const withoutDocker = Boolean(state.restoreWithoutDocker);
-    elements.backupImportControls?.classList.toggle("hidden", blocked);
     elements.backupImportPauseControls?.classList.toggle("hidden", withoutDocker);
-    if (elements.backupImportUnavailable) {
-      const importNotice = state.restoreUnavailable || (withoutDocker ? UNPAUSED_RESTORE_NOTE : "");
-      elements.backupImportUnavailable.textContent = importNotice;
-      elements.backupImportUnavailable.hidden = !importNotice;
+    if (elements.backupImportNote) {
+      const importNotice = withoutDocker ? UNPAUSED_RESTORE_NOTE : "";
+      elements.backupImportNote.textContent = importNotice;
+      elements.backupImportNote.hidden = !importNotice;
     }
     if (elements.backupLibraryRestoreNote) {
       const baseLibraryNote = "Have a backup file that isn't listed? Use Restore on the Setup + Maintenance page to upload it.";
-      const note = state.restoreUnavailable || (withoutDocker ? `${UNPAUSED_RESTORE_NOTE} ${baseLibraryNote}` : baseLibraryNote);
+      const note = withoutDocker ? `${UNPAUSED_RESTORE_NOTE} ${baseLibraryNote}` : baseLibraryNote;
       const modeChanged = state.lastBackupLibraryWithoutDocker !== withoutDocker;
       state.lastBackupLibraryWithoutDocker = withoutDocker;
       if (elements.backupLibraryRestoreNote.textContent !== note || modeChanged) {
@@ -5259,7 +5251,7 @@
       }
     }
     if (elements.backupImportButton) {
-      elements.backupImportButton.disabled = blocked || Boolean(state.operationPromises?.importBackup);
+      elements.backupImportButton.disabled = Boolean(state.operationPromises?.importBackup);
     }
     if (elements.backupExportButton) {
       elements.backupExportButton.disabled = Boolean(state.operationPromises?.exportBackup) || !state.selectedBackupPaths.length || !backupPolicy.allowed;
@@ -7660,10 +7652,6 @@
   }
 
   async function runImportBackup() {
-    if (state.restoreUnavailable) {
-      setBanner(state.restoreUnavailable, "error");
-      return;
-    }
     const file = readSelectedImportFile();
     const passphrase = readOptionalSecretValue(elements.backupImportPassphrase);
     if (!file) {
@@ -7704,7 +7692,6 @@
       ) {
         throw new Error("The backup check did not finish. Try the restore again.");
       }
-      if (state.restoreUnavailable) throw new Error(state.restoreUnavailable);
       const confirmed = window.confirm(describeBackupRestoreConfirmation(inspection));
       if (!confirmed) {
         return;
@@ -7718,7 +7705,6 @@
           }
           return;
         }
-        if (state.restoreUnavailable) throw new Error(state.restoreUnavailable);
       }
       if (elements.backupImportResult) {
         elements.backupImportResult.textContent = `Importing inspected ${file.name}...`;
@@ -7777,7 +7763,7 @@
       setBanner(message, "error");
     } finally {
       if (elements.backupImportButton) {
-        elements.backupImportButton.disabled = Boolean(state.sessionStopped || state.restoreUnavailable);
+        elements.backupImportButton.disabled = Boolean(state.sessionStopped);
       }
     }
   }
@@ -9431,7 +9417,6 @@
     describeMaintenanceOutcome,
     renderMaintenanceResult,
     refreshAdminState: (options = {}) => refreshState({ ...options, quiet: true }),
-    restoreUnavailable: () => state.restoreUnavailable,
     restoreWithoutDocker: () => state.restoreWithoutDocker,
     isStopped: () => state.sessionStopped,
     isVisible: () => state.currentAdminView === "backups" && document.visibilityState !== "hidden",

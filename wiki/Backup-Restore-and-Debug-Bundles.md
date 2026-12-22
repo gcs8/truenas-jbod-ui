@@ -52,23 +52,29 @@ Run the first restore in a disposable stack with separate ports and state direct
 
 ### Pause writers before restoring
 
-With Docker control, both `Restore from backup` and `Restore` in the backup
-library verify that writers are stopped. By default Admin pauses the running UI
-and History containers and starts them again afterwards. Leave both options
-checked for normal restores.
+Admin has Docker control only when it can read the containers. With Docker
+control, both `Restore from backup` and `Restore` in the backup library verify
+that writers are stopped. By default Admin stops both the main UI and History
+in any state other than `created` or `exited` (including a container in a
+restart loop) and starts only the ones that were active before afterwards. A
+missing container does not block a restore. Leave both options checked for
+normal restores.
 If you clear the pause option, stop the writers yourself first. Admin checks
-Docker again before replacing data, even with `stop_services=false`. Check the
-container names, including History if deployed. Don't run other writers or
-start containers from outside Admin during a restore. If a stop or check fails,
-verify which services are running and inspect the backup again before retrying.
+Docker again before replacing data, even with `stop_services=false`, and an
+extra confirmation never replaces stopping a running service that Docker
+reports. Check the container names, including History if deployed. Don't run
+other writers or start containers from outside Admin during a restore. If a
+stop or check fails, verify which services are running and inspect the backup
+again before retrying.
 
-**Kubernetes and installations without Docker control:** Both `Restore from
-backup` and `Restore` in the backup library stay available in Admin. The
-archive check before anything is changed and rollback after a failure work the
-same as with Docker. Because Admin cannot pause or verify the main UI and
-History there, health checks never prove they stopped, and the pause/restart
-checkboxes are hidden. Admin asks for one extra confirmation that names the
-risk (with Cancel focused), and the server requires that confirmation
+**Without Docker control (Kubernetes, no socket, denied or unresponsive socket,
+a folder at that path, or none of the configured containers known):** Both
+`Restore from backup` and `Restore` in the backup library stay available in
+Admin. The archive check before anything is changed and rollback after a
+failure work the same as with Docker. Because Admin cannot pause or verify the
+main UI and History there, health checks never prove they stopped, and the
+pause/restart checkboxes are hidden. Admin asks for one extra confirmation that
+names the risk (with Cancel focused), and the server requires that confirmation
 (`stop_services=false&confirm_unpaused=true`). Do not give Admin cluster
 permissions or point it at an unrelated Docker socket. Issue #2054 will let
 Admin pause its own parts before a restore.

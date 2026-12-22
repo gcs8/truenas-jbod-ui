@@ -5,6 +5,7 @@ import errno
 import json
 import os
 import secrets
+import sqlite3
 import sys
 import tempfile
 import time
@@ -234,6 +235,18 @@ async def _check_admin_key(settings: Settings, path: str | None, *, saving: bool
             await asyncio.to_thread(SSHKeyManager(settings.config_file).external.check_path, path, saving=saving)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _is_history_busy_error(exc: sqlite3.OperationalError) -> bool:
+    code = getattr(exc, "sqlite_errorcode", None)
+    if isinstance(code, int) and code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+        return True
+    message = str(exc).lower()
+    return (
+        "history migration lock is held" in message
+        or "database is locked" in message
+        or "database table is locked" in message
+    )
 
 
 def build_router(admin_settings: Any) -> APIRouter:
@@ -646,6 +659,13 @@ def build_router(admin_settings: Any) -> APIRouter:
                     )
                 except RuntimeBusyError as exc:
                     raise HTTPException(status_code=409, detail=str(exc)) from exc
+                except sqlite3.OperationalError as exc:
+                    if _is_history_busy_error(exc):
+                        raise HTTPException(
+                            status_code=409,
+                            detail="History was busy, nothing was changed. Try again.",
+                        ) from exc
+                    raise
                 except (ValueError, DockerRuntimeError) as exc:
                     raise HTTPException(status_code=400, detail=str(exc)) from exc
 

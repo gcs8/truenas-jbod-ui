@@ -504,28 +504,33 @@ test.describe("admin backups library", () => {
     await expect(page.locator("#admin-status-banner")).toContainText("Backup restored.");
   });
 
-  test("restore without Docker asks for one extra confirmation with Cancel focused", async ({ page }) => {
-    const seen = await fakeBackupApi(page);
-    await openBackups(page);
-    await showRuntime(page, { mode: "kubernetes", available: false, containers: [] });
-    const restoreBtn = page.locator('tr[data-artifact-id="full-1"]').getByRole("button", { name: "Restore" });
-    await expect(restoreBtn).toBeEnabled();
-    await restoreBtn.click();
-    const dialog = page.getByRole("dialog", { name: "Restore from this backup" });
-    await expect(dialog.locator("#backup-restore-stop")).toHaveCount(0);
-    await dialog.getByRole("button", { name: "Check backup" }).click();
-    await dialog.getByRole("button", { name: "Restore", exact: true }).click();
-    await expect(dialog).toContainText("Admin can't pause the main UI and History here. If they write during the restore, recent readings can be lost or the restore can fail.");
-    await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
-    expect(seen.some((call) => call.key.endsWith("/restore/import"))).toBe(false);
-    const refreshed = page.waitForResponse("**/api/admin/state");
-    await dialog.getByRole("button", { name: "Restore anyway" }).click();
-    await refreshed;
-    await expect(dialog).toContainText("Restored.");
-    await expect(page.locator("#admin-status-banner")).toContainText("Backup restored.");
-    const imported = seen.find((call) => call.key.endsWith("/restore/import"));
-    expect(imported.search).toBe("?stop_services=false&restart_services=false&confirm_unpaused=true");
-  });
+  for (const runtime of [
+    { mode: "kubernetes", available: false, containers: [] },
+    { mode: "docker", available: false, detail: "Docker denied access to the socket. Check its permissions.", containers: [] },
+  ]) {
+    test(`restore without Docker control (${runtime.mode}) asks for one extra confirmation with Cancel focused`, async ({ page }) => {
+      const seen = await fakeBackupApi(page);
+      await openBackups(page);
+      await showRuntime(page, runtime);
+      const restoreBtn = page.locator('tr[data-artifact-id="full-1"]').getByRole("button", { name: "Restore" });
+      await expect(restoreBtn).toBeEnabled();
+      await restoreBtn.click();
+      const dialog = page.getByRole("dialog", { name: "Restore from this backup" });
+      await expect(dialog.locator("#backup-restore-stop")).toHaveCount(0);
+      await dialog.getByRole("button", { name: "Check backup" }).click();
+      await dialog.getByRole("button", { name: "Restore", exact: true }).click();
+      await expect(dialog).toContainText("Admin can't pause the main UI and History here. If they write during the restore, recent readings can be lost or the restore can fail.");
+      await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
+      expect(seen.some((call) => call.key.endsWith("/restore/import"))).toBe(false);
+      const refreshed = page.waitForResponse("**/api/admin/state");
+      await dialog.getByRole("button", { name: "Restore anyway" }).click();
+      await refreshed;
+      await expect(dialog).toContainText("Restored.");
+      await expect(page.locator("#admin-status-banner")).toContainText("Backup restored.");
+      const imported = seen.find((call) => call.key.endsWith("/restore/import"));
+      expect(imported.search).toBe("?stop_services=false&restart_services=false&confirm_unpaused=true");
+    });
+  }
 
   test("clean up previews the plan and applies exactly its token", async ({ page }) => {
     const seen = await fakeBackupApi(page);

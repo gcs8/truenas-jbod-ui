@@ -140,10 +140,12 @@ class AdminMaintenanceService:
         initially_running: list[str],
         *,
         restart_on_failure: bool,
+        active_keys: Callable[[list[str]], list[str]] | None = None,
     ) -> list[str]:
         """Stop every running clean-backup target, failing closed."""
 
         stopped: list[str] = []
+        observe_active = active_keys or self.runtime_service.running_container_keys
         for key in initially_running:
             try:
                 self.runtime_service.stop_container(key)
@@ -154,7 +156,7 @@ class AdminMaintenanceService:
                 final_running: list[str] = []
                 try:
                     observed_running: set[str] | None = set(
-                        self.runtime_service.running_container_keys(initially_running)
+                        observe_active(initially_running)
                     )
                 except DockerRuntimeError:
                     observed_running = None
@@ -238,6 +240,8 @@ class AdminMaintenanceService:
         *,
         stop_services: bool,
         restart_services: bool,
+        stop_targets: tuple[str, ...] | None = None,
+        stop_any_unstopped: bool = False,
     ) -> tuple[Any, MaintenanceOutcome]:
         stopped_containers: list[str] = []
         restarted_containers: list[str] = []
@@ -245,12 +249,21 @@ class AdminMaintenanceService:
         final_running_containers: list[str] = []
         initially_running: list[str] = []
         if stop_services:
-            initially_running = self.runtime_service.running_container_keys(
-                self.clean_backup_targets
+            targets = self.clean_backup_targets if stop_targets is None else stop_targets
+            active_keys = (
+                getattr(
+                    self.runtime_service,
+                    "unstopped_container_keys",
+                    self.runtime_service.running_container_keys,
+                )
+                if stop_any_unstopped
+                else self.runtime_service.running_container_keys
             )
+            initially_running = active_keys(targets)
             stopped_containers = self._stop_targets(
                 initially_running,
                 restart_on_failure=restart_services,
+                active_keys=active_keys,
             )
         try:
             result = operation(stopped_containers)
@@ -421,6 +434,8 @@ class AdminMaintenanceService:
                     operation,
                     stop_services=stop_services,
                     restart_services=restart_services,
+                    stop_targets=("ui", "history"),
+                    stop_any_unstopped=True,
                 )
             except Exception as exc:
                 primary_error = exc

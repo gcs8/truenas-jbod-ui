@@ -186,26 +186,38 @@ class DockerRuntimeService:
             if key in requested and str(by_name.get(meta["name"], {}).get("State")).lower() == "running"
         ]
 
+    def unstopped_container_keys(self, keys: list[str] | tuple[str, ...] | None = None) -> list[str]:
+        by_name = self._docker_inventory()
+        requested = set(self.managed_containers if keys is None else keys)
+        return [
+            key for key, meta in self.managed_containers.items()
+            if key in requested
+            and (container := by_name.get(meta["name"])) is not None
+            and str(container.get("State") or "").lower() not in ("created", "exited")
+        ]
+
     def require_restore_quiescence(
         self,
         stopped: list[str],
         *,
         confirm_unpaused: bool = False,
     ) -> None:
-        if self.mode != "docker":
-            if confirm_unpaused:
-                return
-            raise DockerRuntimeError(
-                "Restore refused: Admin can't pause or verify that the main UI and History "
-                "are stopped without Docker control. Confirm the unpaused restore to continue."
-            )
-        # Only Docker inventory can distinguish stopped writers from failed
-        # health probes. History is optional and may never have been created.
-        by_name = self._docker_inventory()
+        # Admin has Docker control only when it can read the containers.
+        try:
+            by_name = self._docker_inventory()
+        except DockerRuntimeError as exc:
+            if not stopped:
+                if confirm_unpaused:
+                    return
+                raise DockerRuntimeError(
+                    "Restore refused: Admin can't pause or verify that the main UI and History "
+                    "are stopped without Docker control. Confirm the unpaused restore to continue."
+                ) from exc
+            raise
         for key in ("ui", "history"):
             meta = self.managed_containers[key]
             container = by_name.get(meta["name"])
-            if container is None and key == "history" and key not in stopped:
+            if container is None and key not in stopped:
                 continue
             if not container or str(container.get("State") or "").lower() not in ("created", "exited"):
                 raise DockerRuntimeError(

@@ -423,8 +423,8 @@
           action: "restore",
           id,
           cls: "danger small",
-          disabled: !id || !restorable || Boolean(deps.restoreUnavailable?.()),
-          title: restorable ? deps.restoreUnavailable?.() || undefined : "This copy can't be restored",
+          disabled: !id || !restorable,
+          title: restorable ? undefined : "This copy can't be restored",
         }));
       return el("tr", { dataset: { artifactId: id, restorable: restorable ? "true" : "false" }, className: restorable ? "" : "is-not-restorable" },
         el("td", { text: fmtTime(artifact.created_at) }),
@@ -966,7 +966,7 @@
     // inspection receipt; only the archive comes from the server, not a file.
     function openRestore(id, trigger) {
       const artifact = findArtifact(id);
-      if (!artifact || !isRestorable(artifact) || deps.restoreUnavailable?.()) return;
+      if (!artifact || !isRestorable(artifact)) return;
       const withoutDocker = Boolean(deps.restoreWithoutDocker?.());
       state.dialogArtifactId = id;
       state.restoreInspection = null;
@@ -1042,12 +1042,6 @@
       if (!inspection || !scope.live()) return Promise.resolve();
       return once(`restore:${id}`, async () => {
         if (!scope.live() || state.restoreInspection !== inspection) return;
-        const blocked = deps.restoreUnavailable?.();
-        if (blocked) {
-          scope.result(blocked, "is-bad");
-          scope.actions(cancelButton("Close"));
-          return;
-        }
         const withoutDocker = Boolean(deps.restoreWithoutDocker?.());
         if (withoutDocker && !confirmUnpaused) {
           restoreConfirmUnpaused();
