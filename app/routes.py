@@ -125,6 +125,7 @@ from app.services.inventory import (
     shared_wait_budget,
     user_refresh,
 )
+from app.services.inventory_snapshot_reads import health_snapshot, inventory_reply
 from app.services.mapping_store import (
     MappingImportDigestMismatch,
     MappingRevisionConflict,
@@ -728,6 +729,7 @@ def build_router() -> APIRouter:
     ) -> tuple[Any, Any, Any, Any, Any, Any]:
         # The views this export reads share one wait bound behind a running
         # background refresh, then fall back to their cached views (#1144).
+        notes: dict[int, str] = {}
         with shared_wait_budget():
             snapshot, smart_summary_cache = await _load_snapshot_export_source(
                 service=service,
@@ -735,7 +737,7 @@ def build_router() -> APIRouter:
                 enclosure_id=enclosure_id,
                 stage_prefix=stage_prefix,
                 settings=settings,
-                preview=preview,
+                preview=preview, notes=notes,
             )
             storage_view_runtime, storage_view_smart_summary_cache = await _load_storage_view_export_source(
                 service=service,
@@ -752,8 +754,17 @@ def build_router() -> APIRouter:
                 enclosure_id=enclosure_id,
                 stage_prefix=stage_prefix,
                 settings=settings,
-                preview=preview,
+                preview=preview, notes=notes,
             )
+        if preview is None:
+            # Keep the original objects through view assembly. Only the rendered
+            # download needs the warnings, including each secondary shelf's own.
+            if live_enclosure_snapshots:
+                live_enclosure_snapshots = {
+                    key: inventory_reply(service, item, notes.get(id(item)))
+                    for key, item in live_enclosure_snapshots.items()
+                }
+            snapshot = inventory_reply(service, snapshot, notes.get(id(snapshot)))
         return (
             snapshot,
             smart_summary_cache,
@@ -828,13 +839,14 @@ def build_router() -> APIRouter:
                     snapshot=snapshot,
                 )
         startup_problems = await asyncio.to_thread(runtime_warnings_for, request)
-        if startup_problems:
-            snapshot = snapshot.model_copy(update={"warnings": [*startup_problems, *snapshot.warnings]})
         upgrade_notice_payload = await asyncio.to_thread(
             upgrade_notice.current_notice,
             upgrade_notice_data_dir(current_settings),
             auth_mode=resolve_read_ui_write_policy(request)["mode"],
         )
+        snapshot = inventory_reply(service, snapshot)
+        if startup_problems:
+            snapshot = snapshot.model_copy(update={"warnings": [*startup_problems, *snapshot.warnings]})
         context = build_index_context(
             request=request,
             snapshot=snapshot,
@@ -849,6 +861,7 @@ def build_router() -> APIRouter:
             upgrade_notice_payload=upgrade_notice_payload,
             system_notice=system_notice,
         )
+        context["inventory_server_time"] = datetime.now(timezone.utc).isoformat()
         context["write_policy"] = live_write_policy(request)
         context["write_policy_json"] = json.dumps(context["write_policy"])
         return templates.TemplateResponse(request, "index.html", context)
@@ -905,6 +918,7 @@ def build_router() -> APIRouter:
         fabric = await service.get_sas_fabric_snapshot(
             selected_enclosure_id=snapshot.selected_enclosure_id or enclosure_id,
         )
+        snapshot = inventory_reply(service, snapshot)
         bootstrap = {
             "snapshot": snapshot.model_dump(mode="json"),
             "fabric": fabric.model_dump(mode="json"),
@@ -974,7 +988,7 @@ def build_router() -> APIRouter:
         # leaves the page stuck on stale policy or stale JavaScript.
         return await cached_inventory_response(
             request,
-            snapshot,
+            inventory_reply(service, snapshot),
             retention=retention,
             runtime_warnings=runtime_warnings,
             write_policy=live_write_policy(request),
@@ -1319,6 +1333,7 @@ def build_router() -> APIRouter:
     ) -> JSONResponse:
         registry = get_inventory_registry()
         service = registry.get_service(system_id)
+        refreshed_since_request = service.track_running_source_refresh()
         await ensure_slot_bounds(slot, service, enclosure_id)
         add_perf_metadata(system_id=service.system.id, platform=service.system.truenas.platform, slot=slot, enclosure_id=enclosure_id)
         mapping_payload = {
@@ -1347,7 +1362,9 @@ def build_router() -> APIRouter:
         # The view before this change, in case the readback cannot finish (#1125).
         before_change = service.peek_cached_snapshot(selected_enclosure_id=enclosure_id, exact=True)
         led_warning = None
-        led_changed = False
+        # A dispatched clear needs fresh sources even if the pre-write read
+        # joined a refresh. Only a confirmed pre-dispatch refusal is exempt.
+        led_may_have_changed = payload.clear_identify_after_save
         if payload.clear_identify_after_save:
             try:
                 led_result = await service.set_slot_led(
@@ -1356,25 +1373,26 @@ def build_router() -> APIRouter:
                     selected_enclosure_id=enclosure_id,
                     invalidate_snapshot=False,
                 )
-                led_changed = True
                 if led_result.get("partial"):
                     led_warning = (
                         "Saved mapping, but the identify LED clear was only partially confirmed; "
                         "another path failed and may still be lit."
                     )
             except Exception as exc:  # noqa: BLE001 - surface as non-fatal warning.
+                led_may_have_changed = getattr(exc, "not_dispatched", False) is not True
                 log_failure(logger, "Mapping identify-light clear", exc, identifiers={"bay": str(slot)})
                 led_warning = "Saved mapping, but failed to clear the identify LED; see application logs."
 
         service.invalidate_physical_enclosure_snapshot_cache(
             reason="route.save_mapping",
             enclosure_id=mapping.enclosure_id,
-            invalidate_source_bundle=led_changed,
+            invalidate_source_bundle=led_may_have_changed,
         )
         snapshot, readback_warning = await readback_after_write(
             service,
             enclosure_id=enclosure_id,
             force_refresh=True,
+            reuse_sources=not led_may_have_changed and refreshed_since_request(),
             fallback=before_change,
             change="Saved the bay assignment.",
         )
@@ -1382,7 +1400,7 @@ def build_router() -> APIRouter:
             {
                 "ok": True,
                 "mapping": mapping.model_dump(mode="json"),
-                "snapshot": snapshot.model_dump(mode="json"),
+                "snapshot": inventory_reply(service, snapshot).model_dump(mode="json"),
                 "warning": " ".join(filter(None, [led_warning, readback_warning])) or None,
             }
         )
@@ -1399,6 +1417,7 @@ def build_router() -> APIRouter:
     ) -> JSONResponse:
         registry = get_inventory_registry()
         service = registry.get_service(system_id)
+        refreshed_since_request = service.track_running_source_refresh()
         await ensure_slot_bounds(slot, service, enclosure_id)
         add_perf_metadata(system_id=service.system.id, platform=service.system.truenas.platform, slot=slot, enclosure_id=enclosure_id)
         try:
@@ -1426,10 +1445,11 @@ def build_router() -> APIRouter:
             service,
             enclosure_id=enclosure_id,
             force_refresh=cleared,
+            reuse_sources=cleared and refreshed_since_request(),
             fallback=before_change,
             change="Cleared the bay assignment." if cleared else "The bay assignment was already clear.",
         )
-        response: dict[str, Any] = {"ok": cleared, "snapshot": snapshot.model_dump(mode="json")}
+        response: dict[str, Any] = {"ok": cleared, "snapshot": inventory_reply(service, snapshot).model_dump(mode="json")}
         if readback_warning:
             response["warning"] = readback_warning
         return JSONResponse(response)
@@ -1521,7 +1541,7 @@ def build_router() -> APIRouter:
         response = {
             "ok": True,
             **result,
-            "snapshot": snapshot.model_dump(mode="json"),
+            "snapshot": inventory_reply(service, snapshot).model_dump(mode="json"),
         }
         if readback_warning:
             response["warning"] = readback_warning
@@ -1890,7 +1910,7 @@ def build_router() -> APIRouter:
             asyncio.to_thread(history_service_problem, get_settings()),
             asyncio.to_thread(backup_archive_problems),
         )
-        default_snapshot = service.peek_cached_snapshot()
+        default_snapshot = health_snapshot(service)
         payload = build_health_payload(
             default_snapshot,
             startup_problems=storage_problems,
@@ -1909,7 +1929,7 @@ def build_router() -> APIRouter:
                 snapshot = default_snapshot
             else:
                 other = registry.peek_service(system.id)
-                snapshot = other.peek_cached_snapshot() if other is not None else None
+                snapshot = health_snapshot(other) if other is not None else None
             systems.append(build_system_health_entry(system.id, system.label, snapshot, default=is_default))
         if history_problem == HISTORY_OFF_DETAIL:
             payload["history"] = history_problem

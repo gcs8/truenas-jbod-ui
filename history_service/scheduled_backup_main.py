@@ -4,6 +4,7 @@ import logging
 import os
 
 from app.logging_config import configure_service_logging
+from history_service.backup_archive.errors import describe_error
 from history_service.config import get_history_settings
 from history_service.scheduled_backup import (
     ScheduledBackupRunner,
@@ -35,6 +36,8 @@ def main() -> int:
             history_settings,
             HistoryStore(
                 history_settings.sqlite_path,
+                recover_unreadable_database=False,
+                initialize=False,
                 segment_catalog_path=history_settings.segment_catalog_path,
             ),
         )
@@ -56,7 +59,7 @@ def main() -> int:
         )
         return 0
     except Exception as exc:  # noqa: BLE001 - CLI must return a bounded failure status
-        logger.error("Scheduled state backup failed with %s.", type(exc).__name__)
+        logger.error("Scheduled state backup failed: %s", describe_error(exc))
         return 1
 
 
