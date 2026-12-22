@@ -233,7 +233,9 @@ def bootstrap_ssh_target(settings: Settings, host: str, system_id: str | None) -
     # A draft (or older client) may omit the ID. Don't guess between trust files.
     matches = [(saved, ssh.known_hosts_path) for ssh in targets if (saved := spelling(ssh))]
     if len({path for _, path in matches}) > 1:
-        raise HTTPException(status_code=409, detail="Select the saved system before checking SSH trust.")
+        raise HTTPException(status_code=409, detail=(
+            "Save this system first. If it already exists, select the saved system before checking SSH trust."
+        ))
     return matches[0] if matches else (spelling(settings.ssh) or host, settings.ssh.known_hosts_path)
 
 

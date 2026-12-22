@@ -83,6 +83,9 @@ class BootstrapWriteCapabilityTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await post("ssh-keys/trust-host", system_id="b", **trust))[0], 200)
             self.assertFalse(first.exists())
             self.assertTrue(paramiko.HostKeys(str(second)).check(host, key))
+            # Both setup paths must still read pins from projected files.
+            projected = second.rename(second.with_name("projected"))
+            second.symlink_to(projected)
             for route in ("preflight", "bootstrap"):
                 with self.subTest(route=route):
                     _, report = await post("system-setup/" + route, system_id="b", platform="linux",

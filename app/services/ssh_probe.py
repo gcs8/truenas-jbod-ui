@@ -329,6 +329,10 @@ def _load_endpoint_pins(pins: paramiko.HostKeys, name: str, spelling: str):
     return pins.lookup(name)
 
 
+class TrustGroupReadError(PermissionError):
+    """Replacing the trust file would cost its original group read access."""
+
+
 class HostKeyReview(paramiko.SSHException):
     """A refused handshake, never a source of credentials or remote text."""
 
@@ -439,6 +443,8 @@ def _set_trust_permissions(fd, staged, existing, directory):
         except PermissionError:
             if os.geteuid() == 0 or existing.st_uid != os.geteuid() or staged.st_uid != existing.st_uid:
                 raise
+            if mode & stat.S_IRGRP and not mode & stat.S_IROTH:
+                raise TrustGroupReadError from None
             # Do not transfer the old group's privileges to a different group.
             mode &= 0o707 | ((mode & 0o007) << 3)
     os.fchmod(fd, mode)
@@ -1742,9 +1748,6 @@ class SSHProbe:
                 key_fd = self._platform_key_file(self.config.key_id)
                 key_path = f"/proc/self/fd/{key_fd}"
             if self.config.strict_host_key_checking:
-                if bootstrap and trust_snapshot is None and self.config.known_hosts_path:
-                    with _trust_snapshot(None, Path(self.config.known_hosts_path)) as (_, data):
-                        trust_snapshot = data
                 if trust_snapshot is not None:
                     _snapshot_pins(trust_snapshot, client.get_host_keys())
                 elif self.config.known_hosts_path:

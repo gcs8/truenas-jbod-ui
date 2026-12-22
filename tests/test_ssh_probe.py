@@ -131,6 +131,17 @@ class SSHProbeTests(unittest.TestCase):
             self.assertEqual(chown.call_args.args[1:], owner)
             self.assertTrue(paramiko.HostKeys(str(path)).check("nas.test", key))
 
+    def test_trust_refuses_to_drop_group_read_when_chown_is_denied(self):
+        staged = MagicMock(st_uid=1001, st_gid=1001)
+        existing = MagicMock(st_uid=1001, st_gid=1002, st_mode=0o640)
+        with (tempfile.TemporaryFile() as stage, patch("os.geteuid", return_value=1001),
+              patch("os.fchown", side_effect=PermissionError)):
+            with self.assertRaises(PermissionError):
+                ssh_probe._set_trust_permissions(stage.fileno(), staged, existing, None)
+            existing.st_mode = 0o664
+            ssh_probe._set_trust_permissions(stage.fileno(), staged, existing, None)
+            self.assertEqual(stat.S_IMODE(os.fstat(stage.fileno()).st_mode), 0o644)
+
     def test_trust_refuses_linked_or_oversized_files_without_changing_them(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "known_hosts"

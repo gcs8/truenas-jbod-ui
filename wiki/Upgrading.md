@@ -5,6 +5,13 @@ Use this page when a new release is out. The main UI header shows
 
 ## Before you start
 
+**Admin API clients:** When saved systems share an SSH hostname but use
+separate `ssh.known_hosts_path` files, send the selected system's `system_id`
+in the JSON body of `POST /api/admin/system-setup/preflight`,
+`POST /api/admin/system-setup/bootstrap` and `POST /api/admin/ssh-keys/trust-host`
+(Trust and Replace). An ambiguous request without an ID or a request with a
+stale ID returns HTTP 409. Save a new system first if its hostname is ambiguous.
+
 For [v0.24.7](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.7.md):
 
 - Remove `ADMIN_CLEAN_BACKUP_TARGETS_JSON=[]` before updating. Admin now
