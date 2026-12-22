@@ -1034,8 +1034,9 @@ class BackupScheduler:
         attempts = len(prior)
         downgraded = False
         missing: list[ArtifactRecord] = []
-        saw_present = False
         for artifact in reversed(self.catalog.list(backup_class="full", location=LOCAL_LOCATION)):
+            if len(verified) >= HISTORY_REPLACEMENT_COPIES:
+                break
             reused = artifact.artifact_id in prior
             unused.discard(artifact.artifact_id)
             if not reused and attempts >= HISTORY_REPLACEMENT_COPIES:
@@ -1051,7 +1052,6 @@ class BackupScheduler:
                 observed = prior[artifact.artifact_id]
                 if observed is None:
                     continue  # grooming could not read it; already counted
-                saw_present = True
             else:
                 attempts += 1
                 try:
@@ -1062,7 +1062,6 @@ class BackupScheduler:
                 except KeeperCheckUnavailable as exc:
                     logger.warning("A local FULL earned no history sidecar credit (%s).", exc.reason)
                     continue
-                saw_present = True
             if observed != (artifact.size, artifact.sha256):
                 try:
                     self.catalog.mark_unverified(artifact.artifact_id)
@@ -1072,7 +1071,7 @@ class BackupScheduler:
                 downgraded = True
                 continue
             verified.append(artifact)
-        if saw_present:
+        if verified:
             for artifact in missing:
                 try:
                     self.catalog.mark_unverified(artifact.artifact_id)
@@ -1473,6 +1472,13 @@ class BackupScheduler:
                 count,
                 "copy" if count == 1 else "copies",
             )
+        if age_notes := getattr(result, "age_floor_notes", ()):
+            note = " ".join(age_notes)
+            detail = note if detail is None else f"{detail} {note}"
+            logger.warning("%s", note)
+        if deferred := getattr(result, "deferred_unverified", ()):
+            n = len(deferred)
+            logger.info("Backup grooming deferred %d unverified %s to a later run.", n, "copy" if n == 1 else "copies")
         self._record_grooming(
             ok=not result.error,
             deleted=len(result.deleted) + len(result.already_missing),

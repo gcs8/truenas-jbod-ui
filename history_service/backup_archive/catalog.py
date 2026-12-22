@@ -108,6 +108,12 @@ _SCHEMA = (
     """,
 )
 
+# Additive v1 table (no foreign key, no schema_version bump) for rollback safety.
+_UNVERIFIED_PROBE_TABLE_SQL = (
+    "CREATE TABLE IF NOT EXISTS unverified_probe_attempts ("
+    "artifact_id TEXT PRIMARY KEY, attempted_at TEXT NOT NULL, attempt_seq INTEGER NOT NULL)"
+)
+
 
 class CatalogError(ValueError):
     """The catalog refused an operation (bad input, unknown or duplicate id)."""
@@ -314,6 +320,7 @@ class ArtifactCatalog:
             if exists is None:
                 for statement in _SCHEMA:
                     connection.execute(statement)
+                connection.execute(_UNVERIFIED_PROBE_TABLE_SQL)
                 connection.execute(
                     "INSERT INTO schema_version (version) VALUES (?)", (CATALOG_SCHEMA_VERSION,)
                 )
@@ -325,6 +332,7 @@ class ArtifactCatalog:
                 raise CatalogError("Backup catalog was written by a newer version of the app.")
             if rows[0][0] < 1:
                 raise CatalogError("Backup catalog schema version is unsupported.")
+            connection.execute(_UNVERIFIED_PROBE_TABLE_SQL)
 
     def schema_version(self) -> int:
         with self._lock:
@@ -554,8 +562,33 @@ class ArtifactCatalog:
                 == 0
             ):
                 raise CatalogError("Artifact is being deleted and can no longer be verified.")
+            connection.execute("DELETE FROM unverified_probe_attempts WHERE artifact_id = ?", (artifact_id,))
             record = self._record_for_id(connection, artifact_id)
         return record
+
+    def record_unverified_probe_attempt(self, artifact_id: str, *, now: datetime | None = None) -> None:
+        """Record a skipped unverified probe for least-recently-tried ordering."""
+        stamp = _timestamp_text(now or datetime.now(timezone.utc))
+        with self._write() as connection:
+            seq = int(connection.execute("SELECT COALESCE(MAX(attempt_seq), 0) + 1 FROM unverified_probe_attempts").fetchone()[0])
+            connection.execute(
+                "INSERT OR REPLACE INTO unverified_probe_attempts VALUES (?, ?, ?)", (artifact_id, stamp, seq)
+            )
+
+    def unverified_probe_attempts(self, artifact_ids: Iterable[str]) -> dict[str, int]:
+        """Return ``{artifact_id: attempt_seq}`` for previously skipped unverified copies."""
+        unique = list(dict.fromkeys(artifact_ids))
+        result: dict[str, int] = {}
+        with self._lock:
+            for offset in range(0, len(unique), 500):
+                batch = unique[offset : offset + 500]
+                rows = self._connection.execute(
+                    f"SELECT artifact_id, attempt_seq FROM unverified_probe_attempts "
+                    f"WHERE artifact_id IN ({', '.join('?' for _ in batch)})",
+                    batch,
+                ).fetchall()
+                result.update((row[0], int(row[1])) for row in rows)
+        return result
 
     def mark_unverified(self, artifact_id: str) -> ArtifactRecord:
         """Record a failed readback: clear the copy's ``verified`` catalogue flag.
@@ -731,6 +764,7 @@ class ArtifactCatalog:
                     actor,
                 ),
             )
+            connection.execute("DELETE FROM unverified_probe_attempts WHERE artifact_id = ?", (artifact_id,))
             connection.execute("DELETE FROM artifacts WHERE artifact_id = ?", (artifact_id,))
         return Tombstone(record=record, deleted_at=deleted_at, reason=reason, actor=actor)
 

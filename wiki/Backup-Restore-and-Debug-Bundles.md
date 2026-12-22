@@ -487,16 +487,18 @@ Some copies are never deleted:
   completed check is always kept. For an FTP copy that check can be the
   upload's size check, and for an S3 copy the store's checksum; its Verified
   column says so until **Verify** re-reads it.
-- `remote_max_age_days` never removes copies below a floor of the newest 3
-  unpreserved copies of that class at that location that passed their last
-  completed check, so a long backup gap or a forward clock jump cannot reduce
-  a target to one copy. An explicit `remote_keep` count limit still applies.
-- Unverified copies past the 24-hour grace period are read back before
-  deletion. A copy whose size and SHA-256 still match has its verified flag
-  restored and is kept; a copy that fails verification is deleted; a copy
-  reported missing is tombstoned only after a flagged copy at that location is
-  confirmed intact (otherwise the location is refused with
-  `keeper-all-missing`).
+- `remote_max_age_days` keeps a floor of the newest 3 unpreserved copies of
+  that class at that location that passed their last completed check (an
+  explicit `remote_keep` still applies). Rotating one aged-out copy checks the
+  newest kept copy; deleting more than one by age reads all 3 floor copies at
+  apply time and deletes nothing by age (saying why) if fewer than 3 match.
+- Unverified copies past the 24-hour grace period are re-read before deletion
+  (at most 3 per location per run, least recently tried first, never twice in
+  one run). Matches restore `verified`; corrupt copies are deleted; missing
+  copies are tombstoned only after another copy in the same `(class, location)`
+  pair matched in that run (a corrupt copy is not proof). Failed or
+  unconfirmed missing reads skip only that copy (named in status); only
+  connection or sign-in failures skip the whole location.
 - Only catalogued copies are deleted. Files you put in the archive folder
   yourself are left alone.
 
@@ -505,9 +507,10 @@ least one copy it is keeping is still good. Of the copies that stay, it reads
 back the newest one that passed its last completed check, and checks its size
 and SHA-256 against the catalog. If that copy matches, the check ends and the
 deletions go ahead. If it is missing or no longer matches, it is marked
-unverified, the plan is worked out again (which can only remove deletions,
-never add one), and the next newest such copy is read. The check stops as soon
-as nothing is left to delete. The clean-up result
+unverified, eligibility is recomputed from the current catalog (which can
+only remove deletions, never add one), and the next newest such copy is read.
+If a kept copy is missing, clean-up checks up to 3 kept copies before deciding
+between damage and an outage. The clean-up result
 and the backup page's "Last clean-up" status line both say how many copies were
 marked unverified, even when the clean-up otherwise finished, in the same words
 ("3 of the copies it kept failed the size and SHA-256 check and were marked
@@ -556,8 +559,9 @@ the status names the reason, when:
   did not match (`keeper-check-budget-exhausted`). Running out of reads never
   allows a deletion;
 - every kept copy checked for that class and location was missing at once
-  (`keeper-all-missing`). That is treated as a target outage rather than
-  damage, so no copy is marked unverified and nothing is deleted;
+  (`keeper-all-missing`). That refuses only that class/location pair as an
+  outage rather than damage, so no copy is marked unverified, nothing is
+  deleted for it, and other classes at that location still clean up;
 - there is not enough free space to stage a remote readback
   (`keeper-scratch-capacity`, see below).
 
@@ -568,12 +572,13 @@ found is marked unverified, and any other download failure stops deletion at
 that location with `keeper-readback-failed`. A filesystem or NFS copy that is
 not a regular file (for example a FIFO) is refused without waiting on it.
 
-So on one grooming run, each class at a remote location with something to
-delete downloads one archive when its newest kept copy is good and at most
-three when it is not. Nothing is remembered between runs: every grooming run
-that deletes something reads its keeper again, and grooming also runs after
-configuration backups, so a large FULL keeper can be downloaded many times a
-day.
+So per grooming run, each remote class with deletions downloads up to 3 kept
+copies (1 on match, up to 3 for missing/damaged copies or multi-copy age
+deletions) plus at most 3 unverified re-reads per location, never reading a
+copy twice in one run. This fits within the 14-read local FULL budget, one
+scratch file (`size + 64 MiB` free), the 10-minute admin wait, and the
+15-minute page limit. Only the least-recently-tried order for skipped
+unverified copies persists across runs; grooming also runs after config backups.
 
 The download is staged in one private `keeper-check-*` directory under the
 scheduler state directory and deleted as soon as it is hashed, so the extra

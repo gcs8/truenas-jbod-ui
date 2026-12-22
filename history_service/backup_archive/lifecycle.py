@@ -18,26 +18,21 @@ candidate, oldest first. The guarantees, in order:
   check, so a backup gap or a forward clock jump cannot leave a single copy.
   An explicit ``keep_count`` limit still applies as configured.
 * Unverified copies (partial or failed readback) do not count toward
-  ``keep_count``; once older than the grace period they become candidates of
-  kind ``"unverified"``, listed separately from retention deletions. Before
-  acting on one, ``apply`` reads it back: a matching copy has its ``verified``
-  flag restored and is kept, a corrupt copy is deleted, and a missing copy is
-  tombstoned only after a flagged copy in the same pair is confirmed intact
-  (otherwise the location is refused with ``keeper-all-missing``).
+  ``keep_count``; past the grace period, each run re-reads at most
+  ``UNVERIFIED_READS_PER_LOCATION`` per location (least recently tried first,
+  never reading the same file twice in one run). A match restores ``verified``;
+  a mismatch is deleted; a missing copy is tombstoned only after another copy
+  in the same pair matched in the same run. A failed or unconfirmed missing
+  read skips only that copy, names it in status, and carries on.
 * A (class, location) pair without a rule is left alone entirely.
-* A retention deletion never relies on a kept copy that was not just checked
-  (#1188). Before the first retention deletion of a (class, location) pair,
-  ``apply`` reads back the newest kept copy with the ``verified`` flag set and
-  compares size and SHA-256 with the catalog. One matching copy is enough. A
-  missing or mismatching one is marked unverified, the pair is replanned (only
-  planned items that are still due stay) and the next newest flagged copy is tried,
-  at most ``KEEPER_READS_PER_GROUP`` reads per pair, stopping as soon as no
-  deletion remains. Missing keepers are held back until at least one checked
-  copy in the pair is confirmed present; if every checked copy is missing at
-  once, the location is treated as an outage and refused with
-  ``keeper-all-missing`` without downgrading any copy. A keeper that cannot be
-  checked, or a read budget spent without a match, refuses the location with a
-  named reason.
+* Before deleting in a (class, location) pair, ``apply`` recomputes
+  eligibility from the catalog (never widening the preview) and checks kept
+  copies (#1188). Count-driven deletions and ordinary one-copy age rotation
+  require one match (up to ``KEEPER_READS_PER_GROUP`` reads). Deleting more
+  than one copy by age requires all ``MIN_AGE_KEEP_COUNT`` floor copies to
+  match. Missing keepers are held back until another copy in the pair matches;
+  if every checked copy is missing at once, only that pair is refused with
+  ``keeper-all-missing`` and no copy is downgraded.
 
 ``LifecycleManager.plan(now)`` is a dry run that reads only the catalog.
 ``apply(plan, resolver)`` deletes at most the planned items, tombstoning each
@@ -82,6 +77,9 @@ KEEPER_ALL_MISSING = "keeper-all-missing"
 # Smallest safe floor for the age rule (max_age): keeps redundancy across a
 # long gap or a forward clock jump without defeating short age policies.
 MIN_AGE_KEEP_COUNT = 3
+# Re-reads of unverified candidates per location in one apply (on top of the
+# kept-copy checks), least recently tried first.
+UNVERIFIED_READS_PER_LOCATION = 3
 
 PlanKind = Literal["retention", "unverified"]
 _ProbeStatus = Literal["match", "mismatch", "missing"]
@@ -125,6 +123,37 @@ TargetResolver = Callable[[str], GroomableTarget]
 # FileNotFoundError when the copy is gone and KeeperCheckUnavailable when it
 # cannot be checked; reading stops once more than the recorded size arrived.
 PayloadDigest = Callable[[ArtifactRecord, GroomableTarget], tuple[int, str]]
+
+
+class _ApplyProbeState:
+    """Per-apply probe cache, matched pairs, and keeper read counters."""
+    def __init__(self, prober: Callable[[ArtifactRecord, GroomableTarget], _ProbeStatus]) -> None:
+        self._prober = prober
+        self.cache: dict[str, _ProbeStatus | KeeperCheckUnavailable] = {}
+        self.matched: dict[tuple[str, str], set[str]] = {}
+        self.reads: dict[tuple[str, str], int] = {}
+
+    def probe(self, record: ArtifactRecord, target: GroomableTarget) -> _ProbeStatus:
+        if (cached := self.cache.get(record.artifact_id)) is not None:
+            if isinstance(cached, KeeperCheckUnavailable):
+                raise cached
+            return cached
+        try:
+            status = self._prober(record, target)
+        except KeeperCheckUnavailable as exc:
+            self.cache[record.artifact_id] = exc
+            raise
+        self.cache[record.artifact_id] = status
+        if status == "match":
+            self.matched.setdefault((record.backup_class, record.location), set()).add(record.artifact_id)
+        return status
+
+    def read_keeper(self, group: tuple[str, str], record: ArtifactRecord, target: GroomableTarget) -> _ProbeStatus | None:
+        if record.artifact_id not in self.cache:
+            if self.reads.get(group, 0) >= KEEPER_READS_PER_GROUP:
+                return None
+            self.reads[group] = self.reads.get(group, 0) + 1
+        return self.probe(record, target)
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,6 +212,10 @@ class ApplyResult:
     kept_after_replan: tuple[PlanItem, ...] = ()
     # Unverified candidates whose readback matched and whose flag was restored.
     restored: tuple[ArtifactRecord, ...] = ()
+    # Reasons age-driven deletions were skipped when the floor could not be confirmed.
+    age_floor_notes: tuple[str, ...] = ()
+    # Unverified candidates deferred to a later run by the per-location read cap.
+    deferred_unverified: tuple[PlanItem, ...] = ()
 
     @property
     def complete(self) -> bool:
@@ -245,40 +278,55 @@ class LifecycleManager:
 
     # -- planning ------------------------------------------------------------
 
-    def _plan_group(
+    def _retention_sets(
         self, rule: RetentionRule, records: list[ArtifactRecord], now: datetime
-    ) -> tuple[list[PlanItem], list[PlanItem]]:
-        items: list[PlanItem] = []
-        guarded: list[PlanItem] = []
-        verified = [record for record in records if record.verified]
+    ) -> tuple[list[ArtifactRecord], set[str], set[str], ArtifactRecord | None]:
+        """Return ``(counted, count_due, age_due, newest_verified)`` excluding claimed rows."""
+
+        live = [record for record in records if not self.catalog.is_deletion_claimed(record.artifact_id)]
+        verified = [record for record in live if record.verified]
         newest_verified = max(
             verified, key=lambda record: (record.created_at, record.artifact_id), default=None
         )
-        # Newest first so the index is the copy's rank for keep_count.
+        # Newest first so the index is the copy's rank for keep_count and age floor.
         counted = sorted(
             (record for record in verified if not record.preserved),
             key=lambda record: (record.created_at, record.artifact_id),
             reverse=True,
         )
+        count_due: set[str] = set()
+        age_due: set[str] = set()
         for rank, record in enumerate(counted, start=1):
-            reasons: list[str] = []
+            if newest_verified is not None and record.artifact_id == newest_verified.artifact_id:
+                continue
             if rule.keep_count is not None and rank > rule.keep_count:
-                reasons.append(f"beyond keep_count {rule.keep_count} (newest #{rank})")
+                count_due.add(record.artifact_id)
             if (
                 rule.max_age is not None
                 and rank > MIN_AGE_KEEP_COUNT
                 and now - record.created_at > rule.max_age
             ):
-                reasons.append(
-                    f"older than max_age {_describe(rule.max_age)} "
-                    f"(age {_describe(now - record.created_at)})"
-                )
-            if not reasons or self.catalog.is_deletion_claimed(record.artifact_id):
+                age_due.add(record.artifact_id)
+        return counted, count_due, age_due, newest_verified
+
+    def _plan_group(
+        self, rule: RetentionRule, records: list[ArtifactRecord], now: datetime
+    ) -> tuple[list[PlanItem], list[PlanItem]]:
+        items: list[PlanItem] = []
+        guarded: list[PlanItem] = []
+        counted, count_due, age_due, newest_verified = self._retention_sets(rule, records, now)
+        for rank, record in enumerate(counted, start=1):
+            reasons = []
+            if rule.keep_count is not None and rank > rule.keep_count:
+                reasons.append(f"beyond keep_count {rule.keep_count} (newest #{rank})")
+            if rule.max_age is not None and rank > MIN_AGE_KEEP_COUNT and now - record.created_at > rule.max_age:
+                reasons.append(f"older than max_age {_describe(rule.max_age)} (age {_describe(now - record.created_at)})")
+            if not reasons:
                 continue
             item = PlanItem(record=record, reason="; ".join(reasons), kind="retention")
             if newest_verified is not None and record.artifact_id == newest_verified.artifact_id:
                 guarded.append(item)
-            else:
+            elif record.artifact_id in count_due or record.artifact_id in age_due:
                 items.append(item)
         for record in records:
             if record.verified or record.preserved or self.catalog.is_deletion_claimed(record.artifact_id):
@@ -288,10 +336,7 @@ class LifecycleManager:
                 items.append(
                     PlanItem(
                         record=record,
-                        reason=(
-                            f"unverified for longer than grace {_describe(self.unverified_grace)} "
-                            f"(age {_describe(age)})"
-                        ),
+                        reason=f"unverified for longer than grace {_describe(self.unverified_grace)} (age {_describe(age)})",
                         kind="unverified",
                     )
                 )
@@ -352,131 +397,137 @@ class LifecycleManager:
             return "missing"
         return "match" if size == record.size and sha256 == record.sha256 else "mismatch"
 
-    def _confirm_target_populated(
-        self, backup_class: str, location: str, target: GroomableTarget
-    ) -> None:
-        """Confirm at least one flagged copy in the pair still matches on ``target``."""
-
-        records = self.catalog.list(backup_class=backup_class, location=location)
-        candidates = sorted(
+    def _verified_candidates(
+        self, backup_class: str, location: str, exclude_ids: set[str]
+    ) -> list[ArtifactRecord]:
+        return sorted(
             (
-                record
-                for record in records
-                if record.verified and not self.catalog.is_deletion_claimed(record.artifact_id)
+                r
+                for r in self.catalog.list(backup_class=backup_class, location=location)
+                if r.verified and r.artifact_id not in exclude_ids and not self.catalog.is_deletion_claimed(r.artifact_id)
             ),
-            key=lambda record: (record.created_at, record.artifact_id),
+            key=lambda r: (r.created_at, r.artifact_id),
             reverse=True,
         )
-        for candidate in candidates[:KEEPER_READS_PER_GROUP]:
-            if self._probe_payload(candidate, target) == "match":
-                return
-        raise KeeperCheckUnavailable(KEEPER_ALL_MISSING)
+
+    def _confirm_pair_match(
+        self, group: tuple[str, str], exclude_id: str, target: GroomableTarget, state: _ApplyProbeState
+    ) -> bool:
+        """True only when another copy in ``group`` matched in this same run."""
+        if state.matched.get(group, set()) - {exclude_id}:
+            return True
+        for candidate in self._verified_candidates(*group, {exclude_id}):
+            try:
+                status = state.read_keeper(group, candidate, target)
+            except KeeperCheckUnavailable:
+                continue
+            if status is None:
+                break
+            if status == "match":
+                return True
+        return False
 
     def _confirm_keepers(
         self,
-        backup_class: str,
-        location: str,
-        pending: set[str],
+        group: tuple[str, str],
+        planned_by_id: Mapping[str, ArtifactRecord],
         target: GroomableTarget,
         planned_at: datetime,
         downgraded: list[ArtifactRecord],
-    ) -> tuple[set[str], bool]:
-        """Find one kept copy that matches; return ``(safe_pending, target_present)``.
-
-        The newest flagged copy that stays is read first. If it matches, the
-        check ends and ``pending`` may be deleted. A mismatching copy is marked
-        unverified (and appended to ``downgraded``) at once; a missing copy is
-        held back until another checked copy in the pair is confirmed present.
-        In both cases the pair is replanned in memory (which can only shrink
-        ``pending``) and the next newest flagged copy is tried, up to
-        ``KEEPER_READS_PER_GROUP`` reads. If every checked copy is missing at
-        once, no copy is marked unverified and ``keeper-all-missing`` is raised.
-        Spending the read budget with deletions still pending raises
-        ``keeper-check-budget-exhausted``.
-        """
-
-        rule = self._rules.get((backup_class, location))
-        reads = 0
-        checked_ids: set[str] = set()
+        state: _ApplyProbeState,
+        age_floor_notes: list[str],
+    ) -> set[str]:
+        """Recompute eligibility from the catalog and confirm kept copies (never widens)."""
+        backup_class, location = group
+        rule = self._rules.get(group)
+        pending = set(planned_by_id)
+        if rule is None or not pending:
+            return set()
+        held_unverified: set[str] = set()
         missing_keepers: list[ArtifactRecord] = []
-        saw_present = False
+        saw_match = saw_any_present = bool(state.matched.get(group))
 
-        def commit_missing() -> None:
-            for record in missing_keepers:
-                downgraded.append(self.catalog.mark_unverified(record.artifact_id))
-            missing_keepers.clear()
-
-        def replan_pending() -> set[str]:
-            if rule is None:
-                return set()
-            current = self._with_unverified(
-                self.catalog.list(backup_class=backup_class, location=location), checked_ids
-            )
-            replanned, _guarded = self._plan_group(rule, current, planned_at)
-            # Never add a deletion the reviewed plan did not contain.
-            return pending & {item.record.artifact_id for item in replanned if item.kind == "retention"}
-
-        while reads < KEEPER_READS_PER_GROUP and pending:
-            records = self._with_unverified(
-                self.catalog.list(backup_class=backup_class, location=location), checked_ids
-            )
-            keeper = self._newest_keeper(records, pending)
-            if keeper is None:
-                # Nothing checked stays, so nothing may be deleted.
-                pending = set()
-                break
-            reads += 1
-            status = self._probe_payload(keeper, target)
-            checked_ids.add(keeper.artifact_id)
+        def record_result(record: ArtifactRecord, status: _ProbeStatus) -> None:
+            nonlocal saw_match, saw_any_present
             if status == "match":
-                saw_present = True
-                commit_missing()
-                return pending, True
+                saw_match = saw_any_present = True
+                for held in missing_keepers:
+                    downgraded.append(self.catalog.mark_unverified(held.artifact_id))
+                missing_keepers.clear()
+                return
+            held_unverified.add(record.artifact_id)
             if status == "mismatch":
-                saw_present = True
-                commit_missing()
-                downgraded.append(self.catalog.mark_unverified(keeper.artifact_id))
-                pending = replan_pending()
+                saw_any_present = True
+                downgraded.append(self.catalog.mark_unverified(record.artifact_id))
+            elif saw_match:
+                downgraded.append(self.catalog.mark_unverified(record.artifact_id))
             else:
-                if saw_present:
-                    downgraded.append(self.catalog.mark_unverified(keeper.artifact_id))
-                else:
-                    missing_keepers.append(keeper)
-                pending = replan_pending()
+                missing_keepers.append(record)
 
-        if missing_keepers and not saw_present:
-            records = self.catalog.list(backup_class=backup_class, location=location)
-            candidates = sorted(
-                (
-                    record
-                    for record in records
-                    if record.verified
-                    and record.artifact_id not in checked_ids
-                    and not self.catalog.is_deletion_claimed(record.artifact_id)
-                ),
-                key=lambda record: (record.created_at, record.artifact_id),
-                reverse=True,
-            )
-            for candidate in candidates:
-                if reads >= KEEPER_READS_PER_GROUP:
+        def live_state() -> tuple[list[ArtifactRecord], list[ArtifactRecord], set[str], set[str], set[str]]:
+            raw = self.catalog.list(backup_class=backup_class, location=location)
+            current = self._with_unverified(raw, held_unverified)
+            counted, count_due, age_due, _newest = self._retention_sets(rule, current, planned_at)
+            by_id = {r.artifact_id: r for r in raw}
+            changed = {aid for aid in pending if by_id.get(aid) != planned_by_id[aid]}
+            return current, counted, pending & count_due, pending & age_due, changed
+
+        current, counted, count_due, age_due, changed = live_state()
+        age_only = age_due - count_due
+        if not (count_due or age_only or changed):
+            return set()
+
+        if len(age_only) > 1:
+            floor = [r for r in counted if r.artifact_id not in (count_due | age_only)][:MIN_AGE_KEEP_COUNT]
+            matched_floor = 0
+            for candidate in floor:
+                status = state.read_keeper(group, candidate, target)
+                if status is None:
                     break
-                reads += 1
-                status = self._probe_payload(candidate, target)
-                checked_ids.add(candidate.artifact_id)
                 if status == "match":
-                    saw_present = True
-                    commit_missing()
-                    break
-                if status == "mismatch":
-                    saw_present = True
-                    commit_missing()
-                    downgraded.append(self.catalog.mark_unverified(candidate.artifact_id))
-                    break
-            if not saw_present:
+                    matched_floor += 1
+                record_result(candidate, status)
+            if not saw_any_present:
                 raise KeeperCheckUnavailable(KEEPER_ALL_MISSING)
+            _cur, _cnt, count_due, age_due, changed = live_state()
+            if matched_floor == MIN_AGE_KEEP_COUNT:
+                return count_due | age_due | changed
+            age_floor_notes.append(
+                f"Age clean-up skipped for {backup_class} at {location}: "
+                f"only {matched_floor} of {MIN_AGE_KEEP_COUNT} floor copies matched."
+            )
+            if count_due and matched_floor == 0:
+                raise KeeperCheckUnavailable(KEEPER_BUDGET_EXHAUSTED)
+            return (count_due | changed) if count_due else changed
 
-        if not pending:
-            return pending, saw_present
+        due = count_due | age_only
+        while due:
+            keeper = self._newest_keeper(current, due)
+            if keeper is None:
+                due = set()
+                break
+            status = state.read_keeper(group, keeper, target)
+            if status is None:
+                break
+            record_result(keeper, status)
+            if status == "match":
+                _cur, _cnt, count_due, age_due, changed = live_state()
+                return count_due | age_due | changed
+            current, _cnt, count_due, age_due, changed = live_state()
+            due = count_due | age_due
+
+        if missing_keepers and not saw_any_present:
+            for candidate in self._verified_candidates(backup_class, location, held_unverified):
+                status = state.read_keeper(group, candidate, target)
+                if status is None:
+                    break
+                record_result(candidate, status)
+                if status == "match":
+                    break
+            if not saw_any_present:
+                raise KeeperCheckUnavailable(KEEPER_ALL_MISSING)
+        if not due:
+            return changed
         raise KeeperCheckUnavailable(KEEPER_BUDGET_EXHAUSTED)
 
     # -- applying ------------------------------------------------------------
@@ -518,134 +569,143 @@ class LifecycleManager:
         """
 
         clock = now or (lambda: datetime.now(timezone.utc))
-        deleted: list[PlanItem] = []
-        missing: list[PlanItem] = []
+        deleted, missing, skipped, deferred_unverified = [], [], [], []
+        downgraded, kept, restored, age_floor_notes = [], [], [], []
         targets: dict[str, GroomableTarget] = {}
         failed_locations: dict[str, str] = {}
-        first_failure: tuple[PlanItem, str] | None = None
-        skipped: list[PlanItem] = []
-        downgraded: list[ArtifactRecord] = []
-        kept: list[PlanItem] = []
-        restored: list[ArtifactRecord] = []
+        blocked_locations: set[str] = set()
+        blocked_groups: set[tuple[str, str]] = set()
         confirmed: dict[tuple[str, str], set[str]] = {}
-        target_present: set[tuple[str, str]] = set()
+        first_failure: tuple[PlanItem, str] | None = None
+        state = _ApplyProbeState(self._probe_payload)
         items = list(plan.items)
+
+        unverified_by_loc: dict[str, list[PlanItem]] = {}
+        for item in items:
+            if item.kind == "unverified":
+                unverified_by_loc.setdefault(item.record.location, []).append(item)
+        attempts = self.catalog.unverified_probe_attempts(
+            item.record.artifact_id for entries in unverified_by_loc.values() for item in entries
+        ) if unverified_by_loc else {}
+        selected_unverified = {
+            loc: {
+                e.record.artifact_id
+                for e in sorted(
+                    entries,
+                    key=lambda e: (e.record.artifact_id in attempts, attempts.get(e.record.artifact_id, 0), e.record.created_at, e.record.artifact_id),
+                )[:UNVERIFIED_READS_PER_LOCATION]
+            }
+            for loc, entries in unverified_by_loc.items()
+        }
+
         for index, item in enumerate(items):
             record = item.record
+            group = (record.backup_class, record.location)
+
+            def skip_item(note: str, *, block_loc: bool = False, block_group: bool = False) -> None:
+                nonlocal first_failure
+                if block_loc:
+                    blocked_locations.add(record.location)
+                if block_group:
+                    blocked_groups.add(group)
+                existing = failed_locations.get(record.location)
+                if not existing:
+                    failed_locations[record.location] = note
+                elif note not in existing:
+                    failed_locations[record.location] = f"{existing} {note}"
+                first_failure = first_failure or (item, note)
+                skipped.append(item)
 
             def stop(message: str) -> ApplyResult:
                 return ApplyResult(
-                    deleted=tuple(deleted),
-                    already_missing=tuple(missing),
-                    failed=item,
-                    error=message,
-                    not_attempted=tuple(skipped + items[index + 1 :]),
-                    failed_locations=failed_locations,
-                    downgraded=tuple(downgraded),
-                    kept_after_replan=tuple(kept),
-                    restored=tuple(restored),
+                    tuple(deleted), tuple(missing), item, message, tuple(skipped + items[index + 1 :]),
+                    failed_locations, tuple(downgraded), tuple(kept), tuple(restored),
+                    tuple(age_floor_notes), tuple(deferred_unverified),
                 )
 
-            if record.location in failed_locations:
+            if record.location in blocked_locations or group in blocked_groups:
                 skipped.append(item)
+                continue
+            if item.kind == "unverified" and record.artifact_id not in selected_unverified.get(record.location, ()):
+                deferred_unverified.append(item)
                 continue
             if record.location not in targets:
                 try:
                     targets[record.location] = target_resolver(record.location)
                 except Exception as exc:  # noqa: BLE001 - reported per location, not swallowed
-                    failed_locations[record.location] = describe_error(exc)
-                    first_failure = first_failure or (item, failed_locations[record.location])
-                    skipped.append(item)
+                    skip_item(describe_error(exc), block_loc=True)
                     continue
             target = targets[record.location]
-            group = (record.backup_class, record.location)
             skip_target_delete = False
             if item.kind == "retention":
                 if group not in confirmed:
-                    pending = {
-                        entry.record.artifact_id
-                        for entry in items
-                        if entry.kind == "retention"
-                        and (entry.record.backup_class, entry.record.location) == group
+                    planned_by_id = {
+                        e.record.artifact_id: e.record
+                        for e in items
+                        if e.kind == "retention" and (e.record.backup_class, e.record.location) == group
                     }
                     try:
-                        safe_pending, present = self._confirm_keepers(
-                            *group, pending, target, plan.generated_at, downgraded
+                        confirmed[group] = self._confirm_keepers(
+                            group, planned_by_id, target, plan.generated_at, downgraded, state, age_floor_notes
                         )
                     except KeeperCheckUnavailable as exc:
-                        message = str(exc)
+                        if exc.reason == KEEPER_ALL_MISSING:
+                            skip_item(f"{exc} [{record.backup_class}]", block_group=True)
+                        else:
+                            skip_item(str(exc), block_loc=True)
+                        continue
                     except (ConnectionError, TimeoutError) as exc:
-                        message = describe_error(exc)
+                        skip_item(describe_error(exc), block_loc=True)
+                        continue
                     except Exception as exc:  # noqa: BLE001 - refuse the location, never delete unchecked
-                        message = f"{KeeperCheckUnavailable('keeper-check-failed')} {describe_error(exc)}"
-                    else:
-                        confirmed[group] = safe_pending
-                        if present:
-                            target_present.add(group)
-                        message = None
-                    if message is not None:
-                        failed_locations[record.location] = message
-                        first_failure = first_failure or (item, message)
-                        skipped.append(item)
+                        skip_item(f"{KeeperCheckUnavailable('keeper-check-failed')} {describe_error(exc)}", block_loc=True)
                         continue
                 if record.artifact_id not in confirmed[group]:
                     kept.append(item)
                     continue
             elif item.kind == "unverified":
                 try:
-                    status = self._probe_payload(record, target)
-                    if status == "missing" and group not in target_present:
-                        self._confirm_target_populated(*group, target)
-                        target_present.add(group)
-                except KeeperCheckUnavailable as exc:
-                    message = str(exc)
+                    status = state.probe(record, target)
                 except (ConnectionError, TimeoutError) as exc:
-                    message = describe_error(exc)
-                except Exception as exc:  # noqa: BLE001 - refuse the location, never delete unchecked
-                    message = f"{KeeperCheckUnavailable('keeper-check-failed')} {describe_error(exc)}"
-                else:
-                    message = None
-                if message is not None:
-                    failed_locations[record.location] = message
-                    first_failure = first_failure or (item, message)
-                    skipped.append(item)
+                    skip_item(describe_error(exc), block_loc=True)
+                    continue
+                except Exception as exc:  # noqa: BLE001 - skip only this copy, never delete unchecked
+                    self.catalog.record_unverified_probe_attempt(record.artifact_id, now=clock())
+                    reason = exc.reason if isinstance(exc, KeeperCheckUnavailable) else f"keeper-check-failed: {describe_error(exc)}"
+                    skip_item(f"Skipped unverified {record.name} ({reason}).")
                     continue
                 if status == "match":
-                    target_present.add(group)
                     try:
                         restored.append(
-                            self.catalog.mark_verified(
-                                record.artifact_id,
-                                sha256=record.sha256,
-                                size=record.size,
-                                now=clock(),
-                            )
+                            self.catalog.mark_verified(record.artifact_id, sha256=record.sha256, size=record.size, now=clock())
                         )
                     except Exception as exc:  # noqa: BLE001 - reported, not swallowed
                         return stop(describe_error(exc))
                     continue
-                if status == "mismatch":
-                    target_present.add(group)
-                else:
+                if status == "missing":
+                    try:
+                        has_match = self._confirm_pair_match(group, record.artifact_id, target, state)
+                    except (ConnectionError, TimeoutError) as exc:
+                        skip_item(describe_error(exc), block_loc=True)
+                        continue
+                    if not has_match:
+                        self.catalog.record_unverified_probe_attempt(record.artifact_id, now=clock())
+                        skip_item(f"Skipped unverified {record.name} ({KEEPER_ALL_MISSING}).")
+                        continue
                     skip_target_delete = True
             try:
                 self.catalog.claim_deletion(record, actor=actor, now=clock())
             except Exception as exc:  # noqa: BLE001 - reported, not swallowed
                 return stop(describe_error(exc))
-            gone = False
-            if skip_target_delete:
-                gone = True
-            else:
+            gone = skip_target_delete
+            if not skip_target_delete:
                 try:
                     target.delete(record.name)
                 except FileNotFoundError:
                     gone = True
                 except (ConnectionError, TimeoutError) as exc:
                     self.catalog.release_deletion(record.artifact_id)
-                    message = describe_error(exc)
-                    failed_locations[record.location] = message
-                    first_failure = first_failure or (item, message)
-                    skipped.append(item)
+                    skip_item(describe_error(exc), block_loc=True)
                     continue
                 except Exception as exc:  # noqa: BLE001 - reported, not swallowed
                     self.catalog.release_deletion(record.artifact_id)
@@ -655,26 +715,16 @@ class LifecycleManager:
                         self.catalog.release_deletion(record.artifact_id)
                     raise
             try:
-                reason = f"{item.kind}: {item.reason}"
-                if gone:
-                    reason += "; object was already missing"
-                self.catalog.record_deletion(
-                    record.artifact_id, reason=reason, actor=actor, now=clock(), expected=record
-                )
+                reason = f"{item.kind}: {item.reason}" + ("; object was already missing" if gone else "")
+                self.catalog.record_deletion(record.artifact_id, reason=reason, actor=actor, now=clock(), expected=record)
             except Exception as exc:  # noqa: BLE001 - reported, not swallowed
                 return stop(describe_error(exc))
             (missing if gone else deleted).append(item)
         failed, error = first_failure or (None, None)
         return ApplyResult(
-            deleted=tuple(deleted),
-            already_missing=tuple(missing),
-            failed=failed,
-            error=error,
-            not_attempted=tuple(entry for entry in skipped if entry is not failed),
-            failed_locations=failed_locations,
-            downgraded=tuple(downgraded),
-            kept_after_replan=tuple(kept),
-            restored=tuple(restored),
+            tuple(deleted), tuple(missing), failed, error, tuple(e for e in skipped if e is not failed),
+            failed_locations, tuple(downgraded), tuple(kept), tuple(restored),
+            tuple(age_floor_notes), tuple(deferred_unverified),
         )
 
 

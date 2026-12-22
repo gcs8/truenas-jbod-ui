@@ -906,6 +906,22 @@ class FtpTargetTests(_TempCase):
         self.assertEqual(size, len(data))
         self.assertNotEqual(digest, _sha(data))
 
+    def test_oversized_get_reconnects_before_next_command(self) -> None:
+        for use_tls in (False, True):
+            with self.subTest(use_tls=use_tls):
+                FakeFTP.instances = []
+                with open_target(self.settings(use_tls=use_tls)) as target:
+                    target.put(self.source(b"x" * 100), "full/oversized.tar.zst")
+                    with self.assertRaises(transport.ArchiveDownloadTooLargeError):
+                        target.get("full/oversized.tar.zst", self.tmp / "out.bin", limit=10)
+                    target.delete("full/oversized.tar.zst")
+                self.assertEqual(len(FakeFTP.instances), 2)
+                self.assertNotIn("quit", FakeFTP.instances[0].log)
+                if use_tls:
+                    self.assertIn("prot_p", FakeFTP.instances[1].log)
+                self.assertEqual(FakeFTP.instances[1].log[-1], "quit")
+                self.assertEqual(FakeFTP.instances[1].files, {})
+
 
 # --------------------------------------------------------------------------
 # SFTP (fake paramiko client)
