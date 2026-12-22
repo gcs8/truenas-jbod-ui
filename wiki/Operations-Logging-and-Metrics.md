@@ -327,7 +327,7 @@ These gauges use only the `service` label:
 | `truenas_jbod_ui_history_max_temperature_celsius` | Maximum disk temperature in the latest complete evidence pass |
 | `truenas_jbod_ui_history_smart_evidence_timestamp_seconds` | Completion time of the evidence pass represented by the SMART and temperature gauges |
 
-The collector deduplicates references to the same physical disk. The failed-disk count follows each disk's own last reading and survives a restart (see [Failed disks that cannot be read](History-Maintenance-and-Recovery#failed-disks-that-cannot-be-read)). It updates the maximum temperature and the evidence time only after a complete evidence pass. When a pass is partial, it retains the last complete values and timestamp instead of clearing failure evidence.
+The collector deduplicates references to the same physical disk. The failed-disk count follows each disk's own last reading and survives a restart (see [Failed disks that cannot be read](History-Maintenance-and-Recovery.md#failed-disks-that-cannot-be-read)). It updates the maximum temperature and the evidence time only after a complete evidence pass. When a pass is partial, it retains the last complete values and timestamp instead of clearing failure evidence.
 
 ### Prometheus example
 
