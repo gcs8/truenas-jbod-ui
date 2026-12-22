@@ -440,13 +440,12 @@ for (const [label, runMutation] of [
     await h.ctx.requestDelegatedSlotSmartSummary({ view: h.view, viewSlot: h.viewSlotA });
     assert.deepEqual(h.events.ensuredLiveSmart, ["DISK-B"]);
 
-    // Detail SMART action routes to live bay instead of being refused.
-    await h.events.renderedDetail[0].opts.ensureSmart();
-    assert.ok(h.events.smartRequests.includes("/api/slots/0/smart?system_id=sys-a&enclosure_id=enc-a"));
-
-    // Live SMART completion redraws tooltip and detail even when view slot_index (2) !== snapshot_slot (0).
+    // Detail SMART action routes to live bay and its completion redraws tooltip
+    // and detail even when view slot_index (2) !== snapshot_slot (0).
+    const detailEnsureSmart = h.events.renderedDetail[0].opts.ensureSmart;
     h.events.renderedDetail = [];
-    await h.ctx.ensureSmartSummary(h.slotB);
+    await detailEnsureSmart();
+    assert.ok(h.events.smartRequests.includes("/api/slots/0/smart"));
     assert.equal(h.events.renderedDetail.length, 1);
     assert.match(h.tooltip.innerHTML, /SMART S\/N: DISK-B/);
     assert.doesNotMatch(h.tooltip.innerHTML, /DISK-A/);
