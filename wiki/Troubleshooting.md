@@ -210,7 +210,7 @@ not print `OK`.** Do not run an unverified download as root.
 ```bash
 unset helper
 if download="$(mktemp)" &&
-   curl -fsS -o "$download" https://raw.githubusercontent.com/gcs8/truenas-jbod-ui/c4a0661d53e867a9e970c7e9f25c09abdc531c0d/scripts/prepare_nonroot_bind_mounts.py &&
+   curl -fsS -o "$download" https://raw.githubusercontent.com/gcs8/truenas-jbod-ui/051eafd4540d743df013295523f4703255143054/scripts/prepare_nonroot_bind_mounts.py &&
    printf '%s  %s\n' 8cccfc78659ad91581d49866742beed45b251ed6e57609c33c8f364ccdaffa4d "$download" | sha256sum --check -; then
     helper="$download"
 else
