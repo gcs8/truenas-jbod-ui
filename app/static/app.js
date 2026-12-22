@@ -323,6 +323,7 @@
   const sasFabricInspectorTitle = document.getElementById("sas-fabric-inspector-title");
   const sasFabricInspectorBody = document.getElementById("sas-fabric-inspector-body");
   const chassisShell = document.getElementById("chassis-shell");
+  const slotScrollHint = document.getElementById("slot-scroll-hint");
   const slotTooltipEl = document.getElementById("slot-tooltip");
   const detailEmpty = document.getElementById("detail-empty");
   const detailContent = document.getElementById("detail-content");
@@ -754,7 +755,7 @@
     buildNvmeRuntimeTileMarkup, buildSatadomRuntimeTileMarkup, isSatadomBootTemplate,
     buildEmbeddedBootMediaRuntimeTileMarkup, nvmeCarrierBoardLayout, nvmeCarrierSlotMetrics,
     storageViewRuntimeShortLabel, storageViewRuntimeSecondaryLabel, storageViewRuntimeTertiaryLabel,
-    chooseStateChipSpot,
+    chooseStateChipSpot, scrollTileIntoShell,
   } = window.createStorageViewTiles({ slotOccupancy, escapeHtml, stateLabel });
 
   function storageViewRuntimeMatchesFilter(slot) {
@@ -6250,6 +6251,7 @@
     }
     const legendBands = Boolean(heatmapContext.temperatureBands);
     heatmapLegend?.classList.toggle("heatmap-legend-banded", legendBands);
+    heatmapLegend?.classList.toggle("heatmap-legend-reversed", !legendBands && activeMetric.polarity === "low");
     renderHeatmapLegendBands(legendBands ? heatmapContext.bandSummary : null);
     if (heatmapLegendMin) {
       setTextIfChanged(heatmapLegendMin, Number.isFinite(heatmapContext.min) ? activeMetric.format(heatmapContext.min) : "Low");
@@ -6711,13 +6713,15 @@
     return Number.isInteger(liveSlot?.slot) ? liveSlot.slot : null;
   }
 
-  function refreshGridSelectionState() {
+  function refreshGridSelectionState({ scrollSelected = false } = {}) {
     const peerContext = getSelectedPeerContext();
     const fabricSlots = sasFabricSelectedSlotSet();
     const selectedStorageView = getSelectedStorageViewRuntime();
+    let selectedTile = null;
     grid.querySelectorAll(".slot-tile[data-slot]").forEach((tile) => {
       const slotNumber = Number(tile.dataset.slot);
       const selected = state.selectedSlot === slotNumber;
+      if (selected) selectedTile = tile;
       tile.classList.toggle("selected", selected);
       tile.setAttribute("aria-pressed", selected ? "true" : "false");
 
@@ -6734,6 +6738,7 @@
         tile.classList.remove("peer-dimmed");
       }
     });
+    if (scrollSelected && selectedTile) scrollTileIntoShell(chassisShell, selectedTile);
     // Ring tiles change with the selection, and so does the set of chips to place.
     scheduleStateChipPlacement();
   }
@@ -6929,6 +6934,7 @@
         return;
       }
       event.preventDefault();
+      scrollTileIntoShell(chassisShell, nextTile);
       nextTile.focus({ preventScroll: true });
     });
   }
@@ -7212,6 +7218,7 @@
       bays.push({ width: box.right - left - borders.right, height: box.bottom - top - borders.bottom, parts });
       tiles.push(tile);
     });
+    slotScrollHint?.classList.toggle("is-visible", bays.length > 0 && chassisShell.scrollWidth > chassisShell.clientWidth + 1);
     if (!bays.length) {
       delete chassisShell.dataset.chipSpot;
       delete chassisShell.dataset.chipSize;
@@ -10666,7 +10673,7 @@
     state.selectedSlot = slotNumber;
     state.history.panelError = null;
     syncSasFabricTraceToSlot(sasFabricSlot === undefined ? sasFabricBayForViewSlot(slotNumber) : sasFabricSlot);
-    refreshGridSelectionState();
+    refreshGridSelectionState({ scrollSelected: true });
     renderSasFabric();
     renderDetail();
     return true;
@@ -12211,7 +12218,9 @@
   bindDelegatedGridInteractions();
   bindDelegatedGridKeyboardNavigation();
   if (typeof ResizeObserver === "function") {
-    new ResizeObserver(scheduleStateChipPlacement).observe(grid);
+    const shellResizeObserver = new ResizeObserver(scheduleStateChipPlacement);
+    shellResizeObserver.observe(grid);
+    if (chassisShell) shellResizeObserver.observe(chassisShell);
   }
 
   searchBox.addEventListener("input", (event) => {

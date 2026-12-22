@@ -53,6 +53,7 @@ const currentSourceDemo = Boolean(process.env.PUBLIC_DEMO_ARTIFACT)
   && path.resolve(repoRoot, process.env.PUBLIC_DEMO_ARTIFACT) !== path.resolve(repoRoot, "public-demo/index.html");
 const savedFabric = currentSourceDemo
   || fs.readFileSync(resolvePublicDemoArtifact(), "utf8").includes('id="demo-storage-fabric"');
+const scrollHintFollowsOverflow = fs.readFileSync(resolvePublicDemoArtifact(), "utf8").includes("scrollTileIntoShell");
 for (const [width, height] of savedFabric ? [[1280, 720], [1920, 1080]] : []) {
   test(`saved Storage Fabric pages at ${width} use no network`, async ({ page }) => {
     await page.setViewportSize({ width, height });
@@ -503,7 +504,12 @@ test("public demo desktop accessibility contract holds at supported viewports", 
     await expect(page.locator("main")).toHaveCount(1);
     await expect(page.getByRole("heading", { level: 1 })).toHaveCount(1);
     await expect(page.locator("#enclosure-select")).toHaveAccessibleName(/enclosure|view/i);
-    await expect(page.locator("#slot-scroll-hint")).toBeHidden();
+    // Older saved demos show the hint only on small screens (#2011).
+    await expect.poll(() => page.evaluate((followsOverflow) => {
+      const shell = document.getElementById("chassis-shell");
+      const shown = getComputedStyle(document.getElementById("slot-scroll-hint")).display !== "none";
+      return shown === (followsOverflow && shell.scrollWidth > shell.clientWidth + 1);
+    }, scrollHintFollowsOverflow)).toBe(true);
     const geometry = await page.evaluate(() => ({
       clientWidth: document.documentElement.clientWidth,
       scrollWidth: document.documentElement.scrollWidth,
