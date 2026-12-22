@@ -4328,6 +4328,8 @@
       : "";
   }
 
+  function containerHidden() { return Boolean(elements.mapPanel?.closest?.("[hidden]")); }
+
   function renderModeChrome() {
     const copy = fabricViewCopy(state.fabric);
     const modeDetails = state.mode === "topology" ? topologyModeCopy : copy.modes[state.mode] || copy.modes.lanes;
@@ -4358,8 +4360,8 @@
     if (elements.focusStrip) {
       elements.focusStrip.hidden = state.mode === "topology";
     }
-    // Only Topology widens the page to the full window (sas_fabric_topology.css).
-    document.body?.classList?.toggle("fabric-topology-mode", state.mode === "topology");
+    // Only visible Topology widens the page to the full window (sas_fabric_topology.css).
+    document.body?.classList?.toggle("fabric-topology-mode", state.mode === "topology" && !containerHidden());
   }
 
   // pageScroll: the page's scroll position render keeps, for Topology to put
@@ -4402,6 +4404,9 @@
       elements.mapPanel.innerHTML = renderTraceMode(fabric);
     } else if (state.mode === "disk") {
       elements.mapPanel.innerHTML = renderDiskPathMode(fabric);
+    } else if (state.mode === "topology" && containerHidden()) {
+      window.SasFabricTopology?.release();
+      elements.mapPanel.innerHTML = "";
     } else if (state.mode === "topology") {
       // The drawing pins what the inspector shows; serials and disk identities
       // for its search come from the inventory snapshot of the same scope.
@@ -4555,6 +4560,18 @@
     elements.focusStrip.inert = inert;
   }
 
+  let topologyAttached = false;
+  function clearFabricSelection() {
+    state.selectedTraceId = null;
+    state.selectedNodeId = null;
+    state.selectionTrail = [];
+  }
+  function attachTopology() {
+    if (topologyAttached || containerHidden() || !window.SasFabricTopology) return;
+    topologyAttached = true;
+    window.SasFabricTopology.attach(elements.mapPanel, elements.topologySearch, elements.topologySearchStatus, { clearSelection: clearFabricSelection, requestRender: render });
+  }
+
   function render() {
     const focusMemory = rememberFocus();
     const scrollMemory = [rememberScroll(elements.mapPanel), rememberScroll(elements.inspectorBody)];
@@ -4571,6 +4588,7 @@
     renderModeChrome();
     renderFabricWritePolicyNotice();
     renderFabricReadUiAuth();
+    if (state.mode === "topology" && state.fabric && state.fabric.available !== false) attachTopology();
     renderMap(pageScroll);
     ensureSelectedSmartSummary();
     syncLocation();
@@ -4970,16 +4988,6 @@
     });
   }
 
-  function clearFabricSelection() {
-    state.selectedTraceId = null;
-    state.selectedNodeId = null;
-    state.selectionTrail = [];
-  }
-
-  window.SasFabricTopology?.attach(elements.mapPanel, elements.topologySearch, elements.topologySearchStatus, {
-    clearSelection: clearFabricSelection,
-    requestRender: render,
-  });
   ensureSelectionForMode(state.fabric);
   render();
   if (!state.fabric) {
