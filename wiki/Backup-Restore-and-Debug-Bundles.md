@@ -9,8 +9,8 @@ Open Admin on port `8082` to create backups, restore application state, or colle
 | `Full Backup` | restore-grade archive | yes | Migration and disaster recovery |
 | `Debug Bundle` | support archive | no | Sharing selected, scrubbed diagnostic files |
 | `Export Snapshot` | self-contained HTML file | no | Sharing one enclosure or storage view offline |
-| `Purge Orphaned Data` | maintenance action | not an export | Removing history for deleted systems |
-| `Adopt Removed System History` | maintenance action | not an export | Moving orphaned history to a current saved system ID |
+| `Preview Orphan Purge` | maintenance action | not an export | Removing history for deleted systems |
+| `Move history` | maintenance action | not an export | Moving orphaned history to a current saved system ID |
 
 Use `Full Backup` if you may need to restore the data. Use `Debug Bundle` only for inspection. Use `Export Snapshot` when the recipient needs an offline bay map rather than application state.
 
@@ -41,7 +41,7 @@ For a migration:
 2. Start the target Docker deployment with separate local directories.
 3. Choose the bundle in Admin on the target deployment.
    Supply the original passphrase if the archive is encrypted.
-4. Select `Import Backup`. The Admin service inspects the exact bytes and shows
+4. Select `Restore from backup`. The Admin service inspects the exact bytes and shows
    the observed encryption mode, selected groups, and aggregate counts.
 5. Confirm that inspection. Import then requires the short-lived, single-use
    receipt and rehashes the same bytes before any service stop or restore parse.
@@ -457,6 +457,14 @@ journal. Restart the scheduler to apply a save:
 | `s3` | By default (HTTPS); no with an `http://` custom endpoint | S3 and compatible stores: `bucket`, `region`, optional `endpoint_url`. When the store's checksum (ETag) matches the bytes sent, nothing is read back and the backup's details say "Checked by the provider's checksum at upload"; otherwise the upload is read back and hashed. Earlier versions recorded both cases the same way, so an S3 copy recorded as read back says "by the provider's checksum or by read-back". So does any remote copy recorded as read back whose record does not name the provider that took the upload (copies made by earlier versions): the target's current provider does not decide it. Each says so until **Verify** downloads it and matches size and SHA-256 |
 | `nfs` | No | Needs the NFS overlay below |
 | `filesystem` | n/a | An absolute path, for example a mounted USB disk |
+
+If an FTP download breaks after it starts (for example because the file is
+larger than recorded, the local write fails, or the data channel closes
+uncleanly), the scheduler drops that connection. The next command signs in
+again with the same security settings and folder, restoring data encryption for
+FTPS. S3 readback reports a connection, incomplete-stream, clock-skew, or
+sign-in failure for the location, not as evidence that a particular object is
+missing.
 
 A `filesystem` target must be a different place from the local archive
 (`BACKUP_ARCHIVE_DIR`, `/app/backups/archive` by default). The scheduler refuses

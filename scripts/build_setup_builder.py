@@ -13,7 +13,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / 'scripts/setup_builder'
 # The post-publish wrap, unlike the tag itself, records the immutable registry index and commit.
-TAG = 'v0.24.0'
+TAG = 'v0.24.7'
 
 
 def release_identity():
@@ -21,10 +21,13 @@ def release_identity():
     rows = [line.split('|') for line in wrap.splitlines() if line.startswith('| GHCR publish verification |')]
     if len(rows) != 1 or [s.strip() for s in rows[0][1:3]] != ['GHCR publish verification', 'yes'] or rows[0][4].strip() != 'Pass':
         raise ValueError('No unique passing GHCR publication receipt for this release.')
-    matches = re.findall(r'`(ghcr\.io/[a-z0-9./_-]+@sha256:[0-9a-f]{64})`, revision `([0-9a-f]{40})`', rows[0][3])
-    if len(matches) != 1:
+    evidence = rows[0][3]
+    images = set(re.findall(r'`(ghcr\.io/[a-z0-9./_-]+@sha256:[0-9a-f]{64})`', evidence))
+    revisions = set(re.findall(r'`([0-9a-f]{40})`', evidence))
+    named = set(re.findall(r'(?i)\brevision\s+`([0-9a-f]{40})`', evidence))
+    if len(images) != 1 or len(revisions) != 1 or revisions != named:
         raise ValueError('The release receipt must name exactly one registry index and source commit.')
-    return matches[0]
+    return next(iter(images)), next(iter(revisions))
 
 
 @contextlib.contextmanager
