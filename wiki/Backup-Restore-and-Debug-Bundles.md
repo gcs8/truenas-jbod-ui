@@ -55,10 +55,10 @@ Run the first restore in a disposable stack with separate ports and state direct
 Admin has Docker control only when it can read the containers. With Docker
 control, both `Restore from backup` and `Restore` in the backup library verify
 that writers are stopped. By default Admin stops both the main UI and History
-in any state other than `created` or `exited` (including a container in a
-restart loop) and starts only the ones that were active before afterwards. A
-missing container does not block a restore. Leave both options checked for
-normal restores.
+in any state other than `created`, `exited`, `dead` or `removing` (including a
+container in a restart loop) and starts only the ones that were active before
+afterwards. A missing container does not block a restore. Leave both options
+checked for normal restores.
 If you clear the pause option, stop the writers yourself first. Admin checks
 Docker again before replacing data, even with `stop_services=false`, and an
 extra confirmation never replaces stopping a running service that Docker
@@ -78,6 +78,21 @@ names the risk (with Cancel focused), and the server requires that confirmation
 (`stop_services=false&confirm_unpaused=true`). Do not give Admin cluster
 permissions or point it at an unrelated Docker socket. Issue #2054 will let
 Admin pause its own parts before a restore.
+
+**If History is busy,** the restore stops and Admin says what happened:
+
+- `History was busy, nothing was changed. Try again.` Settings that were already
+  replaced are back, History was not touched, and saved readings are still there.
+- `History was busy and the restore was undone.` The new history was already in
+  place. The copy made just before is back, so readings saved during the restore
+  can be missing.
+- `History was busy and the restore could not be fully undone.` Settings and
+  history may not match. The message names the folder in the Admin container
+  that keeps the earlier files; the Backups page hides the path, so look in the
+  Admin log there. Copy the folder before you recreate the container.
+
+Check the backup again before you retry. After a refused restore the page reads
+the container state again and offers what works now.
 
 ### Which backups this deployment accepts
 
