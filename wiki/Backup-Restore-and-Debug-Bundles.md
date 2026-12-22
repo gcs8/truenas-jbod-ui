@@ -252,9 +252,42 @@ this run; you do not need to list `backup` in `COMPOSE_PROFILES` for a timer:
 docker compose run --rm enclosure-backup
 ```
 
-The runner writes private `0600` archives, validates the archive through restore preflight, avoids overwriting an existing name, writes `0640` status, and prunes only files that match its owned filename pattern.
+The runner writes private `0600` archives, validates the archive through restore preflight, avoids overwriting an existing name, writes `0640` status, and then removes old archives as described in [Which old archives the one-shot runner removes](#which-old-archives-the-one-shot-runner-removes).
 
 When `history_db` is selected, the runner creates `.tar.zst.enc` (or `.7z` with `BACKUP_FULL_ARCHIVE_FORMAT=7z`). Without `history_db`, it creates a validated inner system backup and encrypts the `.tar.zst.enc` envelope with AES-256-GCM, a per-file salt, and a per-file nonce. Import either format through the admin restore path with the same passphrase.
+
+### Which old archives the one-shot runner removes
+
+The newest `SCHEDULED_BACKUP_RETENTION_COUNT` archives always stay. An older one
+is removed only when that many newer archives contain everything it contains, and
+one of those has just been read back. This is the same rule the backup scheduler
+uses. A run of backups without History therefore never pushes out the last ones
+that have it.
+
+- **What an archive contains** is checked when it is made and remembered in a
+  small file beside the status file, for example `scheduled-backup-files.json`.
+- **Archives that are already there** are read once with the current passphrase,
+  up to three per run, newest first. With 30 old archives this takes about ten
+  runs, and up to eight more archives than the limit can be there meanwhile. One
+  read takes about as long, and as much temporary space, as checking the new
+  backup. If there is no room, the runner tries again next time.
+- **An archive that cannot be read stays,** and does not count as a replacement.
+  That is so for a `.7z` file the runner did not remember, a hard-linked file,
+  another passphrase, or damage. Delete such files yourself when you no longer
+  need them.
+- **A History without a single reading or event does not count as History.** An
+  installation that never used History rotates as usual, and an empty database
+  that replaced a lost one does not push out the good backups.
+- Links and files with other names are never touched.
+
+If more archives than the limit stay, the log and `scheduled-backup-files.json`
+say how many, since when, why, and what to do. `scheduled-backup.json` keeps its
+format, so an older app version can still read it. If you stopped using a file or
+History on purpose, move or delete the listed archives yourself. To have the
+runner read all archives again, for example after correcting the passphrase,
+delete `scheduled-backup-files.json`; `.7z` archives are then unknown.
+
+If the disk is full, the backup fails before anything is removed.
 
 ### If History is missing, empty or damaged
 
@@ -315,7 +348,7 @@ according to your retention rules. It is off by default. Nothing changes on an
 existing install until you enable a backup class.
 
 The one-shot runner in [Optional scheduled state backups](#optional-scheduled-state-backups)
-(`SCHEDULED_BACKUP_*`, started by a host timer) still works exactly as before.
+(`SCHEDULED_BACKUP_*`, started by a host timer) still works.
 Use one or the other.
 
 ### Backup classes

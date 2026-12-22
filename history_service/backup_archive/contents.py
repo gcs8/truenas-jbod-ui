@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import sqlite3
 import tempfile
-from collections.abc import Collection, Mapping
-from contextlib import closing
+from collections.abc import Collection, Iterator, Mapping
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from datetime import datetime
+
     from history_service.store import HistoryStore
 
     from .catalog import ArtifactRecord
@@ -31,28 +33,50 @@ GROUP_LABELS = {
 }
 
 
-def archived_contents(present: Collection[str], history: Path | bytes | None, store: HistoryStore) -> frozenset[str]:
+def archived_contents(
+    present: Collection[str], history: Path | bytes | None, store: HistoryStore, archived_at: datetime | None = None
+) -> frozenset[str]:
     """The groups in a checked archive. History counts only if it needed no recovery.
 
     ``history`` is the extracted member, so acknowledging recovery on the live
-    database after the copy was taken changes nothing here.
+    database after the copy was taken changes nothing here. ``archived_at`` says
+    that the archive is an older one. An error then says nothing about it, so it
+    is raised instead of being taken for a copy without usable History.
     """
-    if history is not None and _history_usable(history, store):
-        return frozenset(present)
-    return frozenset(present) - {HISTORY_GROUP}
+    if history is None:
+        return frozenset(present) - {HISTORY_GROUP}
+    try:
+        with _open_history(history) as connection:
+            usable = store.read_quarantine_recovery(archived=connection, archived_at=archived_at) is None
+    except (OSError, ValueError, sqlite3.Error):
+        if archived_at is not None:
+            raise
+        usable = False
+    return frozenset(present) - (frozenset() if usable else {HISTORY_GROUP})
 
 
-def _history_usable(history: Path | bytes, store: HistoryStore) -> bool:
+def history_is_empty(history: Path | bytes) -> bool:
+    """True for a database without a single reading or event, as a new installation has."""
+    try:
+        with _open_history(history) as connection:
+            tables = connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite!_%' ESCAPE '!' "
+                "AND name NOT IN ('history_maintenance_state', 'history_table_counts')"
+            ).fetchall()
+            return not any(connection.execute(f'SELECT 1 FROM "{name}" LIMIT 1').fetchone() for (name,) in tables)
+    except (OSError, sqlite3.Error):
+        return False
+
+
+@contextmanager
+def _open_history(history: Path | bytes) -> Iterator[sqlite3.Connection]:
     with tempfile.TemporaryDirectory() as folder:
         path = history
         if not isinstance(path, Path):
             path = Path(folder) / "history.sqlite3"
             path.write_bytes(history)
-        try:
-            with closing(sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro&immutable=1", uri=True)) as connection:
-                return store.read_quarantine_recovery(archived=connection) is None
-        except (OSError, ValueError, sqlite3.Error):
-            return False
+        with closing(sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro&immutable=1", uri=True)) as connection:
+            yield connection
 
 
 def known_contents(record: ArtifactRecord, meta: Mapping[str, Any]) -> frozenset[str] | None:
