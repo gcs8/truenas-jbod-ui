@@ -81,7 +81,7 @@ class GroomableTarget(Protocol):
     ``transport.py`` are idempotent) or raise ``FileNotFoundError`` when the
     object is already gone; only the latter is reported as ``already_missing``.
     Connection and timeout errors make that location unavailable. Any other
-    exception leaves only that copy in place.
+    exception is treated as unexpected and stops ``apply``.
     """
 
     def list(self, prefix: str = "") -> list[Any]: ...
@@ -367,9 +367,10 @@ class LifecycleManager:
     ) -> ApplyResult:
         """Delete what ``plan`` lists, as far as the rule and fresh reads still allow it.
 
-        Each location is checked first, then its copies are deleted one by one.
-        One bad copy leaves the others alone; a lost connection leaves the rest
-        of that location alone.
+        Each location is checked first, then the copies are deleted one by one,
+        oldest first. A copy that fails its check leaves the others alone, a lost
+        connection ends its location, and any other error while deleting ends
+        the run.
         """
         clock = now or (lambda: datetime.now(timezone.utc))
         run = _Run(utc(clock()), frozenset(item.record for item in plan.items))
@@ -383,11 +384,14 @@ class LifecycleManager:
             except Exception as exc:  # noqa: BLE001 - reported per location, nothing there is deleted
                 run.blocked.add(location)
                 run.failures[location] = describe_error(exc)
-        for item in plan.items:
-            self._finish(item, run, actor, clock)
+        for index, item in enumerate(plan.items):
+            if not self._finish(item, run, actor, clock):
+                run.refused.extend((rest, "not attempted") for rest in plan.items[index + 1 :])
+                break
         return run.result()
 
-    def _finish(self, item: PlanItem, run: _Run, actor: str, clock: Callable[[], datetime]) -> None:
+    def _finish(self, item: PlanItem, run: _Run, actor: str, clock: Callable[[], datetime]) -> bool:
+        """Delete or keep one planned copy. False when an unexpected error must end the run."""
         artifact_id, location = item.record.artifact_id, item.record.location
         read = run.reads.get(artifact_id, _MATCH)
         if location in run.blocked:
@@ -396,16 +400,17 @@ class LifecycleManager:
             try:
                 self._delete(run.allowed[artifact_id], run, actor, clock)
             except Exception as exc:  # noqa: BLE001 - reported, not swallowed
-                if isinstance(exc, (ConnectionError, TimeoutError)):
-                    run.blocked.add(location)
-                    run.failures[location] = describe_error(exc)
+                run.failures[location] = describe_error(exc)
                 run.refuse(item, describe_error(exc))
+                run.blocked.add(location)
+                return isinstance(exc, (ConnectionError, TimeoutError))
         elif item.kind == "unverified" and read != _MATCH:
             run.refuse(item, f"{item.record.name}: {read}; no confirmed replacement.")
         elif item.kind == "retention" and location in run.failures:
             run.refuse(item, run.failures[location])
         else:
             run.kept.append(item)
+        return True
 
     def _retry_unverified(self, location: str, run: _Run) -> None:
         """Read a few old unverified copies again, those not tried for longest first."""

@@ -646,7 +646,7 @@ class LifecycleApplyTests(CatalogCase):
         tombstones = {t.record.artifact_id: t.reason for t in self.catalog.tombstones()}
         self.assertIn("already missing", tombstones[gone.artifact_id])
 
-    def test_an_undeletable_copy_leaves_only_itself(self) -> None:
+    def test_apply_stops_on_first_unexpected_error(self) -> None:
         plan = self.manager.plan(NOW)
         failing = self.remote_records[6]
         self.remote.fail_on.add(failing.name)
@@ -654,12 +654,12 @@ class LifecycleApplyTests(CatalogCase):
         self.assertFalse(result.complete)
         self.assertEqual(result.failed.record.artifact_id, failing.artifact_id)
         self.assertIn("PermissionError", result.error)
-        self.assertFalse(result.location_complete("nas-1"))
-        self.assertTrue(result.location_complete("local"))
-        self.assertEqual(result.deleted, tuple(item for item in plan.items if item.record != failing))
-        self.assertEqual(result.not_attempted, ())
+        index = [i.record.artifact_id for i in plan.items].index(failing.artifact_id)
+        self.assertEqual(result.deleted, plan.items[:index])
+        self.assertEqual(result.not_attempted, plan.items[index + 1:])
         self.assertIsNotNone(self.catalog.get(failing.artifact_id))
-        self.assertFalse(self.catalog.is_deletion_claimed(failing.artifact_id))
+        for item in result.not_attempted:
+            self.assertIsNotNone(self.catalog.get(item.record.artifact_id))
 
     def test_unreachable_location_skips_only_its_own_items(self) -> None:
         plan = self.manager.plan(NOW)
@@ -731,7 +731,7 @@ class LifecycleApplyTests(CatalogCase):
         self.assertFalse(stranded.location_complete("local"))
         self.assertTrue(ApplyResult(deleted=local_items, already_missing=()).location_complete("local"))
 
-    def test_apply_keeps_an_item_pinned_after_planning(self) -> None:
+    def test_apply_refuses_item_pinned_after_planning(self) -> None:
         plan = self.manager.plan(NOW)
         first = plan.items[0].record
         self.catalog.set_preserve(first.artifact_id, reason="late pin", actor="admin")
@@ -752,10 +752,10 @@ class LifecycleApplyTests(CatalogCase):
 
         self.catalog.claim_deletion = pin_then_claim  # type: ignore[method-assign]
         result = self.manager.apply(plan, self.resolver)
-        self.assertIn("covering copy changed", result.failed_locations["local"])
+        self.assertIn("covering copy changed", result.error)
+        self.assertEqual(result.deleted, ())
         self.assertCountEqual([p.name for p in (self.backup_dir / "config").iterdir()],
                               [Path(r.name).name for r in self.local_records])
-        self.assertCountEqual(self.remote.objects, [r.name for r in self.remote_records[:5]])
 
     def test_random_damage_never_costs_the_last_good_copy(self) -> None:
         import random
