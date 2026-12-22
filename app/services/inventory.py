@@ -221,7 +221,6 @@ from app.services.parsers import (
     normalize_lookup_keys,
     normalize_text,
     parse_enclosure_sysfs_map,
-    parse_esxcli_smart_get,
     parse_pool_query_topology,
     parse_nvme_id_ctrl_summary,
     parse_nvme_id_ns_summary,
@@ -7234,6 +7233,8 @@ class InventoryService(
             return self._replaced_disk_smart_summary()
         if self.system.truenas.platform == "proxmox":
             return proxmox_inventory.smart_summary(slot_view)
+        if self.system.truenas.platform == "esxi" and slot_view.raw_status.get("storcli_missing"):
+            return SmartSummaryView(available=False, message="SMART unavailable: StorCLI is not installed on ESXi.")
         candidates = list(cache_key[4])
         self._evict_expired_smart_cache_entries()
         cache_until = self._smart_cache_until.get(cache_key, datetime.min.replace(tzinfo=timezone.utc))
@@ -8589,6 +8590,7 @@ class InventoryService(
         elif self.system.truenas.platform == "esxi":
             with perf_stage("inventory.esxi.build_platform_context"):
                 platform_context = self._build_esxi_platform_context(ssh_data)
+                self._annotate_esxi_smart_availability(slots, sources.get("ssh"))
         elif self.system.truenas.platform == "scale" and selected_meta.get("unmapped_ses_elements"):
             platform_context = {
                 "unmapped_ses_elements": selected_meta["unmapped_ses_elements"],
@@ -12234,72 +12236,6 @@ class InventoryService(
         else:
             summary.message = "SMART data comes from ESXi and the RAID controller (StorCLI)."
         return summary
-
-    async def _fetch_esxi_host_smart_summary(self, slot_view: SlotView) -> SmartSummaryView | None:
-        if self.system.truenas.platform != "esxi" or not self.system.ssh.enabled:
-            return None
-
-        raw_drive = slot_view.raw_status.get("storcli_physical_drive") if isinstance(slot_view.raw_status, dict) else None
-        if not isinstance(raw_drive, dict):
-            return None
-
-        drive_type = normalize_text(raw_drive.get("esxi_drive_type"))
-        raid_level = normalize_text(raw_drive.get("esxi_raid_level"))
-        if drive_type and drive_type.lower() != "physical":
-            return None
-        if raid_level and raid_level.upper() not in {"NA", "NONE"}:
-            return None
-
-        logical_block_size = slot_view.logical_block_size or self._int_like(raw_drive.get("logical_block_size"))
-        device_commands = [
-            (
-                device_name,
-                shlex.join(["esxcli", "storage", "core", "device", "smart", "get", "-d", device_name]),
-            )
-            for device_name in self._esxi_host_smart_device_candidates(slot_view, raw_drive)
-        ]
-        results = {
-            result.command: result
-            for result in await self._run_ssh_commands(
-                [command for _device_name, command in device_commands]
-            )
-        }
-        for _device_name, command in device_commands:
-            result = results.get(command)
-            if result is None:
-                continue
-            if not result.stdout.strip():
-                continue
-            summary = SmartSummaryView.model_validate(
-                parse_esxcli_smart_get(result.stdout, logical_block_size)
-            )
-            if summary.available:
-                return summary
-        return None
-
-    @staticmethod
-    def _esxi_host_smart_device_candidates(slot_view: SlotView, raw_drive: dict[str, Any]) -> list[str]:
-        candidates: list[str] = []
-        seen: set[str] = set()
-
-        def append(value: str | None) -> None:
-            normalized = normalize_device_name(value)
-            if not normalized:
-                return
-            lowered = normalized.lower()
-            if lowered in seen:
-                return
-            seen.add(lowered)
-            candidates.append(normalized)
-
-        append(normalize_text(raw_drive.get("esxi_device_id")))
-        other_uids = normalize_text(raw_drive.get("esxi_other_uids"))
-        if other_uids:
-            for token in re.split(r"[\s,]+", other_uids):
-                append(token)
-        for device_name in slot_view.smart_device_names or []:
-            append(device_name)
-        return candidates
 
     def _build_quantastor_smart_summary(self, slot_view: SlotView) -> SmartSummaryView:
         raw_disk = slot_view.raw_status.get("disk_raw") if isinstance(slot_view.raw_status, dict) else None

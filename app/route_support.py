@@ -1418,6 +1418,7 @@ def build_health_payload(
 
     unwritable = [str(problem) for problem in startup_problems]
     remote: list[str] = []
+    capability_note = None
     if snapshot is None:
         dependency_status = "unknown"
         last_updated = None
@@ -1439,6 +1440,10 @@ def build_health_payload(
         for name in ("ssh", "bmc"):
             status = snapshot.sources.get(name)
             if status is not None and status.enabled and not status.ok:
+                if (name == "ssh" and snapshot.selected_system_platform == "esxi"
+                        and status.required_ok is False and status.unavailable_reason == "storcli_missing"):
+                    capability_note = "ESXi bay map unavailable because StorCLI is not installed."
+                    continue
                 message = status.message or "no details recorded"
                 remote.append(f"{HEALTH_SOURCE_LABELS[name]} degraded: {message}")
         # An incomplete refresh that no source above explains still degrades
@@ -1457,7 +1462,7 @@ def build_health_payload(
         summary = remote[0] if len(remote) == 1 else f"{remote[0]} (and {len(remote) - 1} more)"
     else:
         status_text = "ok"
-        summary = HEALTH_SUMMARY_WAITING if snapshot is None else HEALTH_SUMMARY_ALL_OK
+        summary = HEALTH_SUMMARY_WAITING if snapshot is None else capability_note or HEALTH_SUMMARY_ALL_OK
     return {
         "status": status_text,
         "summary": summary,
