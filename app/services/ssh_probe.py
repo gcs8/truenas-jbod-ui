@@ -87,6 +87,8 @@ def _install_paramiko_channel_filter() -> None:
 
 
 _install_paramiko_channel_filter()
+# Paramiko includes raw malformed lines and unknown key types in INFO messages.
+logging.getLogger("paramiko.hostkeys").addFilter(lambda record: record.levelno > logging.INFO)
 
 # Bound each command's combined stdout/stderr before it can enter synchronous
 # parser paths. Four MiB still covers the largest supported SES page.
@@ -327,6 +329,10 @@ def _load_endpoint_pins(pins: paramiko.HostKeys, name: str, spelling: str):
     return pins.lookup(name)
 
 
+class TrustGroupReadError(PermissionError):
+    """Replacing the trust file would cost its original group read access."""
+
+
 class HostKeyReview(paramiko.SSHException):
     """A refused handshake, never a source of credentials or remote text."""
 
@@ -350,6 +356,7 @@ class _NoLoginClient(paramiko.SSHClient):
         raise paramiko.SSHException("Host key already trusted")
 
 
+_MAX_TRUST_BYTES = 4 * 1024 * 1024
 # os.replace shares rename's dir_fd support but is not itself in supports_dir_fd.
 _TRUST_DIR_FD = (os.name == "posix" and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW")
                  and {os.open, os.rename, os.unlink, os.stat} <= os.supports_dir_fd)
@@ -381,10 +388,12 @@ def _trust_snapshot(directory, target):
         return
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ValueError("Invalid trust file")
         with open(fd, "rb", closefd=False) as stream:
-            data = stream.read()
+            data = stream.read(_MAX_TRUST_BYTES + 1)
+        if len(data) > _MAX_TRUST_BYTES:
+            raise ValueError("Trust file too large")
         if directory is not None:
             yield info, data
             return
@@ -414,44 +423,67 @@ def _snapshot_pins(data: bytes, pins: paramiko.HostKeys) -> None:
                     seen.add(pair)
 
 
+def _set_trust_permissions(fd, staged, existing, directory):
+    if existing is None:
+        # Compose Admin runs as root even when the UI runs as the app user.
+        if os.geteuid() == 0:
+            parent = os.fstat(directory) if directory is not None else staged
+            uid = int(os.getenv("APP_UID") or parent.st_uid)
+            gid = int(os.getenv("APP_GID") or parent.st_gid)
+            if uid < 0 or gid < 0:
+                raise ValueError("Invalid trust file owner")
+            os.fchown(fd, uid, gid)
+        os.fchmod(fd, 0o644)
+        return
+    mode = stat.S_IMODE(existing.st_mode)
+    owner = existing.st_uid, existing.st_gid
+    if (staged.st_uid, staged.st_gid) != owner:
+        try:
+            os.fchown(fd, *owner)
+        except PermissionError:
+            if os.geteuid() == 0 or existing.st_uid != os.geteuid() or staged.st_uid != existing.st_uid:
+                raise
+            if mode & stat.S_IRGRP and not mode & stat.S_IROTH:
+                raise TrustGroupReadError from None
+            # Do not transfer the old group's privileges to a different group.
+            mode &= 0o707 | ((mode & 0o007) << 3)
+    os.fchmod(fd, mode)
+
+
 def _publish_pins(directory, target, existing, before, updated):
+    if len(updated) > _MAX_TRUST_BYTES:
+        raise ValueError("Trust file too large")
     stage = temporary_path_for(target)
     create = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _TRUST_FLAGS
     fd = os.open(stage, create, 0o600, dir_fd=directory)
     staged = None
     try:
-        with os.fdopen(fd, "wb") as stream:
+        try:
             staged = os.fstat(fd)
+            stream = os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with stream:
             stream.write(updated)
             stream.flush()
             os.fsync(fd)
             with _trust_snapshot(directory, target) as (current, data):
                 if ((existing is None) != (current is None) or data != before
-                        or (existing is not None and not os.path.samestat(existing, current))):
+                        or (existing is not None and (
+                            not os.path.samestat(existing, current) or existing.st_mode != current.st_mode
+                            or existing.st_uid != current.st_uid or existing.st_gid != current.st_gid))):
                     raise ValueError("Trust file changed during verification")
-            if os.name == "posix" and existing is not None:
-                owner = existing.st_uid, existing.st_gid
-                if (staged.st_uid, staged.st_gid) != owner:
-                    os.fchown(fd, *owner)
-                os.fchmod(fd, stat.S_IMODE(existing.st_mode))
-            elif os.name == "posix":
-                # An empty file gives us the ordinary creation mode under this
-                # umask and directory ACL without changing the process umask.
-                empty = temporary_path_for(target)
-                mode_fd = os.open(empty, create, 0o666, dir_fd=directory)
-                try:
-                    os.unlink(empty, dir_fd=directory)
-                    os.fchmod(fd, stat.S_IMODE(os.fstat(mode_fd).st_mode))
-                finally:
-                    os.close(mode_fd)
+            if os.name == "posix":
+                _set_trust_permissions(fd, staged, existing, directory)
         if not os.path.samestat(staged, os.lstat(stage, dir_fd=directory)):
             raise ValueError("Trust staging file changed")
         os.replace(stage, target, src_dir_fd=directory, dst_dir_fd=directory)
     except BaseException:
         try:
-            if staged is None or os.path.samestat(staged, os.lstat(stage, dir_fd=directory)):
+            if staged is not None and os.path.samestat(staged, os.lstat(stage, dir_fd=directory)):
                 os.unlink(stage, dir_fd=directory)
-        except FileNotFoundError:
+        except OSError:
             pass
         raise
     if directory is not None:

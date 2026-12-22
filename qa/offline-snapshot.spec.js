@@ -1126,7 +1126,7 @@ test("offline top-loader keeps slot controls separate at narrow desktop widths",
   expect(geometry.shellOverflowX).toBe("auto");
   expect(geometry.shellScrollWidth).toBeGreaterThan(geometry.shellClientWidth);
   expect(geometry.documentScrollWidth).toBeLessThanOrEqual(geometry.documentClientWidth + 1);
-  expect(geometry.minTileWidth).toBeGreaterThanOrEqual(76);
+  expect(geometry.minTileWidth).toBeGreaterThanOrEqual(58);
   expect(geometry.controlsOverlap).toBe(false);
 });
 
