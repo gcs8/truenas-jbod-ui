@@ -390,7 +390,14 @@ answered HTTP 200 with `status: ok`. **Down** means the check returned a server
 error (HTTP 5xx). **Unknown** means Admin could not verify health, for example
 a timeout, a redirect or an invalid reply. It does not mean the container
 stopped. Cards show the reported version and response time when available.
-There are no service controls in this mode.
+There are no service controls in this mode. Backup and debug exports run
+without pausing services. Debug snapshots report the container state as
+**Unknown** because a health check cannot confirm that a writer stopped.
+
+The optional backup scheduler has its own read-only card in this mode.
+Admin checks `/internal/healthz` on the shared `BACKUP_SCHEDULER_SOCKET`
+within the same deadline. A missing or unreachable socket means **Unknown**.
+A successful check means the scheduler answers, not that backups are current.
 
 On Kubernetes (including k3s), a nonblank `KUBERNETES_SERVICE_HOST` selects
 same-pod checks even with a mounted socket. Set `ADMIN_RUNTIME=kubernetes` to
@@ -407,6 +414,9 @@ container restart counts.
 
 Override these URLs in Admin's environment if the services run elsewhere.
 Compose uses its internal service names, not the host's published ports.
+Outside Compose and Kubernetes the same Compose defaults apply, so set the
+URLs below explicitly. Also set `HISTORY_SOURCE_BASE_URL` for History to the
+UI base URL it can reach, without `/livez`.
 On Kubernetes, missing, blank or unchanged Compose defaults copied from an
 older `.env.example` select loopback. Admin checks port `8002`, not the host
 port published by `ADMIN_PORT`. If Admin listens on a different port, set
@@ -422,7 +432,7 @@ Replace `storage` and `example.test` with your namespace and cluster domain.
 
 Use direct HTTP or HTTPS URLs without credentials. Only the read-only health
 checks described here use these limits, not the version lookup when Docker
-controls work. Health checks send a GET, never follow redirects and accept
+controls work. The `/livez` checks send a GET, never follow redirects and accept
 at most 16 KiB. They run together on refresh.
 `ADMIN_CONTAINER_VERSION_PROBE_TIMEOUT_SECONDS` defaults to 1.5
 seconds, limited to 0.1 through 5 seconds for these checks.

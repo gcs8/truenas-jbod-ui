@@ -90,6 +90,18 @@ Use `--live` whenever the service is running, regardless of sidecars: a deployme
 whose filesystem refused WAL mode leaves none, and an immutable open beside a live
 writer skips locking and can return torn or stale rows.
 
+## Kubernetes maintenance
+
+The migration, rotation and recovery examples below use Compose. On Kubernetes,
+stop every writer through its controller, suspend scheduled jobs and verify the
+pods have terminated. A failed health check does not prove a writer stopped.
+Keep writers stopped until checks and recovery finish. Use a one-off Job with
+retries disabled, the same image, user, environment and volume mounts as History,
+and run `python` with the script and arguments shown after `enclosure-history`.
+For configuration restore checks use Admin's mounts and `APP_SERVICE_ROLE=admin`
+instead. Inspect the dry run before applying anything. Verify the result before
+resuming workloads and schedules.
+
 ## Offline migration
 
 Stop or otherwise quiesce the history service. Confirm the SQLite main file has
