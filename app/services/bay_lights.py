@@ -1,18 +1,23 @@
 """What the hardware itself reports about a bay, and which BMC position is its own.
 
-The locate light belongs to the bay (#2048). Nothing here reads a saved
-assignment, so an assignment can never pick, move or disable a light.
+The locate light belongs to the bay (#2048): its position comes from what the
+hardware reads there, never from a saved assignment. Only a bay without any
+reading and without another light keeps the light of its assigned disk, and
+only while nothing contradicts that assignment.
 """
 
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+from app.models.domain import SlotState, SlotView
 from app.services.mapping_store import resolve_physical_mapping_scope
 from app.services.parsers import (
     ParsedSSHData,
+    SESMapEnclosure,
+    extract_enclosure_slot_candidates,
     normalize_device_name,
     normalize_hex_identifier,
     normalize_lookup_keys,
@@ -25,6 +30,14 @@ if TYPE_CHECKING:
 BMC_POSITION_KEYS = (
     "bmc_controller_id", "bmc_physical_index", "bmc_slot_number", "bmc_enclosure_id", "bmc_identify_active",
 )
+# Which of the bay's readings describes the position that a light backend uses.
+LED_READING_SOURCES = {
+    "supermicro_bmc": "bmc", "api": "api", "unifi_fault": "api",
+    "ssh": "ses", "scale_sg_ses": "ses", "quantastor_sg_ses": "ses",
+}
+# Readings used only for lights and notices. A page never shows them as a mapping source.
+API_ROW, SERIAL_TEXT = "api-enclosure-row", "serial-text"
+CHECK_SERIAL = "Check the serial number before you pull a drive."
 
 
 class BayReading(NamedTuple):
@@ -130,16 +143,7 @@ def slot_has_live_empty_evidence(raw_slot_status: Mapping[str, Any]) -> bool:
     )
 
 
-def clearly_placed_disks(
-    slots: Iterable[int],
-    bays: Mapping[int, Mapping[str, Any]],
-    enclosure_id: str | None,
-    disks_by_key: Mapping[str, DiskRecord],
-    disks_by_slot: Mapping[tuple[str | None, int], DiskRecord],
-    disks_by_sas: Mapping[str, DiskRecord],
-    ssh_data: ParsedSSHData,
-    platform: str,
-) -> dict[int, DiskRecord]:
+def clearly_placed_disks(readings: Mapping[int, Iterable[BayReading]]) -> dict[int, DiskRecord]:
     """Return the disk of each bay whose readings agree and are not shared with another bay.
 
     When the API and SES number the bays differently, a bay reads two disks or
@@ -148,15 +152,9 @@ def clearly_placed_disks(
     """
     scoped: dict[int, dict[int, DiskRecord]] = {}
     unscoped: dict[int, DiskRecord] = {}
-    for slot in slots:
+    for slot, bay in readings.items():
         scoped[slot] = {}
-        bay = bays.get(slot, {})
-        if slot_has_live_empty_evidence(bay):
-            continue
-        for reading in bay_readings(
-            slot, enclosure_id or normalize_text(bay.get("enclosure_id")), bay,
-            disks_by_key, disks_by_slot, disks_by_sas, ssh_data, platform,
-        ):
+        for reading in bay:
             if reading.unscoped:
                 unscoped.setdefault(slot, reading.disk)
             else:
@@ -177,3 +175,188 @@ def point_light_at(raw_slot_status: dict[str, Any], drive: DiskRecord | None, *,
     """Give the bay the BMC position of its own drive, or none when that is unknown."""
     raw_slot_status.update({key: drive.raw.get(key) if drive else None for key in BMC_POSITION_KEYS})
     raw_slot_status["identify_active"] = bool(identify_active) or bool(raw_slot_status["bmc_identify_active"])
+
+
+def _plain(serial: str | None) -> str:
+    return "".join(filter(str.isalnum, (serial or "").casefold()))
+
+
+def _same_disk(one: DiskRecord, other: DiskRecord) -> bool:
+    if one is other:
+        return True
+    return any(left and left == right for left, right in (
+        (_plain(one.serial), _plain(other.serial)),
+        (normalize_hex_identifier(one.lunid), normalize_hex_identifier(other.lunid)),
+    ))
+
+
+def _other_serial(reported: str | None, serial: str | None) -> bool:
+    """Whether two serials differ in more than punctuation, or in a prefix or suffix that one source leaves out."""
+    one, other = _plain(reported), _plain(serial)
+    return bool(one and other) and one not in other and other not in one
+
+
+def note_other_disk(view: SlotView, source: str, read: Iterable[DiskRecord], shown: DiskRecord | None) -> None:
+    """Remember what to say when this light is turned on at a bay that holds another disk than the page shows."""
+    disks = list(read)
+    if not view.led_supported or shown is None or not disks or any(_same_disk(disk, shown) for disk in disks):
+        return
+    found = disks[0].serial or disks[0].device_name
+    _note_other_name(view, source, f"disk {found}" if found else "another disk", shown)
+
+
+def _note_other_name(view: SlotView, source: str, found: str, shown: DiskRecord) -> None:
+    page = shown.serial or shown.device_name or "another disk"
+    view.led_notices[source] = (
+        f"Bay {view.slot_label}: the hardware reports {found} at this light, but the page shows {page}. {CHECK_SERIAL}"
+    )
+
+
+def note_bay_readings(view: SlotView, readings: Iterable[BayReading], shown: DiskRecord | None) -> None:
+    """Judge the API's and the enclosure's light each by its own reading: their bay numbers can differ."""
+    api: list[DiskRecord] = []
+    ses: list[DiskRecord] = []
+    for reading in readings:
+        (api if reading.mapping_source.startswith("api-") else ses).append(reading.disk)
+    note_other_disk(view, "api", api or ses, shown)
+    note_other_disk(view, "ses", ses or api, shown)
+
+
+class BayLights:
+    """The lights of one shelf, and the disk the page shows in each of its bays."""
+
+    def __init__(
+        self,
+        slots: Iterable[int],
+        bays: Mapping[int, Mapping[str, Any]],
+        enclosure_id: str | None,
+        disks_by_key: Mapping[str, DiskRecord],
+        disks_by_slot: Mapping[tuple[str | None, int], DiskRecord],
+        disks_by_sas: Mapping[str, DiskRecord],
+        ssh_data: ParsedSSHData,
+        platform: str,
+        *,
+        bmc_drive_of: Callable[[DiskRecord | None], DiskRecord | None],
+        api_bays: Mapping[int, Mapping[str, Any]] | None = None,
+        api_shelves: Iterable[dict[str, Any]] = (),
+        ses_shelves: Iterable[SESMapEnclosure] | None = None,
+    ) -> None:
+        self._by_key, self._by_slot, self._by_sas = disks_by_key, disks_by_slot, disks_by_sas
+        self._ses_shelves = ssh_data.ses_enclosures if ses_shelves is None else ses_shelves
+        self._ses_slot_devices, self._api_shelves = ssh_data.ses_slot_to_device, api_shelves
+        self._enclosure_id = enclosure_id
+        self._bmc_drive_of = bmc_drive_of
+        self._serial_hints: dict[int, str | None] = {}
+        self._by_text: dict[str, list[DiskRecord]] | None = None
+        self.readings: dict[int, list[BayReading]] = {}
+        for slot in slots:
+            bay = bays.get(slot, {})
+            self._serial_hints[slot] = normalize_text(bay.get("serial_hint"))
+            self.readings[slot] = [] if slot_has_live_empty_evidence(bay) else list(bay_readings(
+                slot, enclosure_id or normalize_text(bay.get("enclosure_id")), bay,
+                disks_by_key, disks_by_slot, disks_by_sas, ssh_data, platform,
+            ))
+            if disk := self._by_serial_text(self._serial_hints[slot]):
+                self.readings[slot].append(BayReading(disk, SERIAL_TEXT))
+        self.placed = {
+            slot: disk for slot, disk in clearly_placed_disks(self.readings).items()
+            if any(reading.mapping_source != SERIAL_TEXT for reading in self.readings[slot])
+        }
+        self.drives = {slot: bmc_drive_of(disk) for slot, disk in self.placed.items()}
+        self.shown: dict[int, DiskRecord | None] = {}
+        for slot, bay in (api_bays or {}).items():
+            # The merged bay keeps the stronger SES name, or fills in the API's when SES has none.
+            # The API's own light goes by the API's name, and the SES light doesn't.
+            if slot in self.readings and (disk := self._named(bay.get("device_hint"))):
+                from_ses = bool(bays.get(slot, {}).get("device_names_source"))
+                self.readings[slot] = [
+                    reading for reading in self.readings[slot]
+                    if from_ses or reading.disk is not disk or reading.mapping_source not in {"device-name", "device-hint"}
+                ] + [BayReading(disk, API_ROW)]
+
+    def _named(self, device: Any) -> DiskRecord | None:
+        name = normalize_device_name(device) if isinstance(device, str) else None
+        return self._by_key.get(name.lower()) if name else None
+
+    def _by_serial_text(self, serial: str | None) -> DiskRecord | None:
+        """The one known disk with these letters and digits. Good enough for a light, never for whose data it is (#987)."""
+        text = _plain(serial)
+        if not text:
+            return None
+        if self._by_text is None:
+            self._by_text = {}
+            for disk in {id(disk): disk for disk in self._by_key.values()}.values():
+                self._by_text.setdefault(_plain(disk.serial), []).append(disk)
+        known = self._by_text.get(text, [])
+        return known[0] if len(known) == 1 else None
+
+    def _placed_elsewhere(self, disk: DiskRecord) -> bool:
+        """The disk's own record names a slot, which is not in the unread bay, or another shelf."""
+        def shelf(value: str | None) -> str:
+            return (resolve_physical_mapping_scope(value) or "").casefold().removeprefix("0x")
+
+        # QuantaStor files a disk without a shelf under its system.
+        unshelved = disk.enclosure_id in {None, normalize_text(str(disk.raw.get("storageSystemId") or ""))}
+        return disk.slot is not None or (not unshelved and shelf(disk.enclosure_id) != shelf(self._enclosure_id))
+
+    def _read_anywhere(self) -> set[int]:
+        """Every disk that any API row or SES bay of this system places, on this shelf or another."""
+        disks = [reading.disk for bay in self.readings.values() for reading in bay]
+        disks += self._by_slot.values()
+        disks += map(self._named, self._ses_slot_devices.values())
+        for shelf in self._ses_shelves:
+            for bay in (*shelf.slots.values(), *shelf.unmapped_slots):
+                disks += map(self._named, bay.device_names)
+                disks.append(self._by_sas.get(normalize_hex_identifier(bay.sas_address) or ""))
+        for shelf in self._api_shelves:
+            rows, _meta = extract_enclosure_slot_candidates([shelf], None, 1 << 16, 0)
+            disks += (self._named(row.get("device_hint")) for row in rows.values())
+        return {id(disk) for disk in disks if disk is not None}
+
+    def finish(self, views: Iterable[SlotView], *, bmc_available: bool) -> None:
+        """Add the notices, and keep the assigned disk's light where nothing else is known."""
+        unlit: list[tuple[SlotView, DiskRecord]] = []
+        for view in views:
+            shown = self.shown.get(view.slot)
+            if view.led_supported:
+                self._note(view, shown)
+            elif shown is not None and bmc_available and not self.readings.get(view.slot, True):
+                unlit.append((view, shown))
+        if not unlit:
+            return
+        read = self._read_anywhere()
+        shown_in = Counter(id(disk) for disk in self.shown.values() if disk is not None)
+        drives = {id(drive): drive for drive in (
+            *self.drives.values(), *(self._bmc_drive_of(disk) for disk in self.shown.values()),
+        ) if drive is not None}
+        positions = Counter(_position(drive) for drive in drives.values())
+        for view, shown in unlit:
+            drive, hint = self._bmc_drive_of(shown), self._serial_hints[view.slot]
+            if (
+                drive is None or None in _position(drive) or positions[_position(drive)] != 1
+                or id(shown) in read or shown_in[id(shown)] != 1 or self._placed_elsewhere(shown)
+                or _other_serial(hint, shown.serial)
+            ):
+                continue
+            point_light_at(view.raw_status, drive, identify_active=view.identify_active)
+            view.identify_active = view.raw_status["identify_active"]
+            if view.identify_active:
+                view.state = SlotState.identify
+            view.led_supported, view.led_backend, view.led_reason = True, "supermicro_bmc", None
+            view.led_notices["bmc"] = (
+                f"Bay {view.slot_label} couldn't be read. Its light follows your saved assignment. {CHECK_SERIAL}"
+            )
+
+    def _note(self, view: SlotView, shown: DiskRecord | None) -> None:
+        readings, hint = self.readings.get(view.slot, []), self._serial_hints.get(view.slot)
+        note_bay_readings(view, readings, shown)
+        if view.slot in self.placed:
+            note_other_disk(view, "bmc", [self.placed[view.slot]], shown)
+        if hint and not readings and shown is not None and _other_serial(hint, shown.serial):
+            # The bay reported a serial that belongs to no known disk.
+            for source in ("api", "ses"):
+                _note_other_name(view, source, f"disk {hint}", shown)
+
+
+def _position(drive: DiskRecord) -> tuple[Any, Any]:
+    return drive.raw.get("bmc_controller_id"), drive.raw.get("bmc_physical_index")

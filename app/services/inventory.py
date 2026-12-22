@@ -95,7 +95,15 @@ from app.services.inventory_ssh_failures import (
     SSH_CONNECTION_STARTUP_FAILURE_REASONS as SSH_CONNECTION_STARTUP_FAILURE_REASONS,
     InventorySSHFailureMixin,
 )
-from app.services.bay_lights import bay_readings, clearly_placed_disks, point_light_at, slot_has_live_empty_evidence
+from app.services.bay_lights import (
+    LED_READING_SOURCES,
+    BayLights,
+    bay_readings,
+    note_bay_readings,
+    note_other_disk,
+    point_light_at,
+    slot_has_live_empty_evidence,
+)
 from app.services import inventory_projection as _inventory_projection
 from app.services import inventory_sources as _inventory_sources
 from app.services.inventory_sources import (
@@ -6226,6 +6234,7 @@ class InventoryService(
             "readback_supported": False,
             "paths": [],
         }
+        reading = LED_READING_SOURCES.get(slot_view.led_backend)
         if slot_view.led_backend == "api":
             api_slot_number = slot + self.settings.layout.api_slot_number_base
             started = time.perf_counter()
@@ -6237,6 +6246,7 @@ class InventoryService(
                     action=action, exit_status="error", started=started,
                 )
                 if slot_view.ssh_ses_device and slot_view.ssh_ses_element_id is not None:
+                    reading = "ses"
                     try:
                         confirmation = await dispatch_sudo_led()
                     except BootstrapWritesUnavailable as exc:
@@ -6301,11 +6311,13 @@ class InventoryService(
                 enclosure_id=slot_view.enclosure_id,
                 invalidate_source_bundle=True,
             )
+        notice = slot_view.led_notices.get(reading or "") if requested_active else None
         return {
             "slot": slot_view.slot,
             "slot_label": slot_view.slot_label,
             "requested_active": requested_active,
             **confirmation,
+            **({"warning": notice} if notice else {}),
         }
 
     def _resolve_led_slot(self, slot: int, selected_enclosure_id: str | None) -> SlotView | None:
@@ -8899,7 +8911,7 @@ class InventoryService(
         bmc_disks_by_serial = self._build_bmc_serial_disk_index(bmc_inventory, disk_records)
         bay_lights = self._find_bay_lights(
             bmc_disks_by_serial, frame.actual_slot_ids(), slot_candidates, selected_meta.get("id"),
-            disks_by_key, disks_by_slot, disks_by_sas, ssh_data,
+            disks_by_key, disks_by_slot, disks_by_sas, ssh_data, api_bays=api_candidates, api_shelves=raw_data.enclosures,
         )
         loaded_mappings = frame.loaded_mappings
 
@@ -8934,7 +8946,7 @@ class InventoryService(
             disk = resolution.disk
             candidate["mapping_resolution_source"] = resolution.source
             candidate["stale_manual_mapping"] = resolution.stale_manual_mapping
-            self._apply_bay_bmc(candidate, disk, bmc_disks_by_serial, bay_lights.get(slot), frame.selected_profile)
+            self._apply_bay_bmc(candidate, slot, disk, bmc_disks_by_serial, bay_lights, frame.selected_profile)
             slot_view = self._build_slot_view(
                 slot=slot,
                 row_index=row_index,
@@ -8956,6 +8968,7 @@ class InventoryService(
                     warnings.append(conflict_warning)
             slot_views.append(slot_view)
 
+        bay_lights.finish(slot_views, bmc_available=self.bmc_service is not None)
         return frame.result(slot_views)
 
     def _build_system_disk_virtual_enclosure(
@@ -9451,6 +9464,9 @@ class InventoryService(
                 api_enclosure_ids=set(),
             )
             _warn_unmatched_mapping(warnings, mapping, disk, slot, "Linux device")
+            note_bay_readings(slot_view, bay_readings(
+                slot, selected_option.id, raw_slot_status, disks_by_key, disks_by_slot, {}, ssh_data, "linux",
+            ), disk)
             slot_views.append(slot_view)
 
         return frame.result(slot_views, selected_meta=selected_meta)
@@ -9702,6 +9718,8 @@ class InventoryService(
                 api_enclosure_ids=set(),
             )
             _warn_unmatched_mapping(warnings, mapping, disk, slot, "ESXi StorCLI member")
+            if bmc_disk is not None:
+                note_other_disk(slot_view, "bmc", [bmc_disk], disk)
             slot_views.append(slot_view)
 
         return frame.result(slot_views)
@@ -9900,7 +9918,7 @@ class InventoryService(
         slots_to_render = frame.actual_slot_ids()
         bay_lights = self._find_bay_lights(
             bmc_disks_by_serial, slots_to_render, slot_candidates, mapping_enclosure_id,
-            disks_by_key, disks_by_slot, disks_by_sas, ssh_data,
+            disks_by_key, disks_by_slot, disks_by_sas, ssh_data, api_bays=api_candidates, api_shelves=raw_data.enclosures,
         )
         if is_sub_view:
             slot_count = len(slots_to_render)
@@ -9935,7 +9953,7 @@ class InventoryService(
             disk = resolution.disk
             candidate["mapping_resolution_source"] = resolution.source
             candidate["stale_manual_mapping"] = resolution.stale_manual_mapping
-            self._apply_bay_bmc(candidate, disk, bmc_disks_by_serial, bay_lights.get(slot), frame.selected_profile)
+            self._apply_bay_bmc(candidate, slot, disk, bmc_disks_by_serial, bay_lights, frame.selected_profile)
             mapping_meta = {**selected_meta, "id": mapping_enclosure_id}
             slot_view = self._build_slot_view(
                 slot=slot,
@@ -9953,6 +9971,7 @@ class InventoryService(
             _warn_unmatched_mapping(warnings, mapping, disk, slot, "disk")
             slot_views.append(slot_view)
 
+        bay_lights.finish(slot_views, bmc_available=self.bmc_service is not None)
         return frame.result(
             slot_views,
             selected_meta=selected_meta,
@@ -10044,7 +10063,7 @@ class InventoryService(
             self._merge_quantastor_ses_candidate(bay_hints[slot], quantastor_ses_candidates.get(slot, {}))
         bay_lights = self._find_bay_lights(
             bmc_disks_by_serial, bay_hints, bay_hints, selected_option.id,
-            disks_by_key, disks_by_slot, disks_by_sas, empty_ssh,
+            disks_by_key, disks_by_slot, disks_by_sas, empty_ssh, ses_shelves=quantastor_ses_data.ses_enclosures,
         )
         loaded_mappings = frame.loaded_mappings
         slot_views: list[SlotView] = []
@@ -10086,10 +10105,7 @@ class InventoryService(
                 disk is None and (bool(ses_candidate) or disputed_bay)
                 and not self._slot_has_live_empty_evidence(slot_hints)
             )
-            bay_light = bay_lights.get(slot)
-            light_disk = bay_light[0] if bay_light else None
-            if _profile_is_manual_only(selected_profile):
-                light_disk = disk
+            light_disk = disk if _profile_is_manual_only(selected_profile) else bay_lights.placed.get(slot)
             raw_slot_status = {
                 "present": None if occupancy_undecided else disk is not None,
                 "status": disk.health if disk else (None if occupancy_undecided else "Empty"),
@@ -10109,7 +10125,7 @@ class InventoryService(
             self._merge_quantastor_ses_candidate(raw_slot_status, ses_candidate)
             raw_slot_status["mapping_resolution_source"] = resolution.source
             raw_slot_status["stale_manual_mapping"] = resolution.stale_manual_mapping
-            self._apply_bay_bmc(raw_slot_status, disk, bmc_disks_by_serial, bay_light, frame.selected_profile)
+            self._apply_bay_bmc(raw_slot_status, slot, disk, bmc_disks_by_serial, bay_lights, frame.selected_profile)
 
             slot_view = self._build_slot_view(
                 slot=slot,
@@ -10126,6 +10142,7 @@ class InventoryService(
             _warn_unmatched_mapping(warnings, mapping, disk, slot, "Quantastor disk")
             slot_views.append(slot_view)
 
+        bay_lights.finish(slot_views, bmc_available=self.bmc_service is not None)
         return frame.result(slot_views)
 
     def _build_quantastor_enclosure_options(
@@ -14002,26 +14019,30 @@ class InventoryService(
             }
         )
 
-    def _find_bay_lights(
-        self, bmc_disks_by_serial: dict[str, DiskRecord], slots: Iterable[int], *evidence: Any,
-    ) -> dict[int, tuple[DiskRecord, DiskRecord | None]]:
-        """The disk the hardware places in each bay and its BMC drive, whatever is assigned there (#2048)."""
-        unused = dict(bmc_disks_by_serial)
-        placed = clearly_placed_disks(slots, *evidence, self.system.truenas.platform)
-        return {slot: (disk, self._match_bmc_disk_by_serial(disk, unused)) for slot, disk in placed.items()}
+    def _find_bay_lights(self, bmc_disks_by_serial: dict[str, DiskRecord], *evidence: Any, **api: Any) -> BayLights:
+        index = dict(bmc_disks_by_serial)  # Matching the disks on screen empties the original.
+
+        def bmc_drive_of(disk: DiskRecord | None) -> DiskRecord | None:
+            keys = self._disk_record_serial_identity_keys(disk)
+            return index.get(next(iter(keys))) if len(keys) == 1 else None
+
+        return BayLights(*evidence, self.system.truenas.platform, bmc_drive_of=bmc_drive_of, **api)
 
     def _apply_bay_bmc(
-        self, raw_slot_status: dict[str, Any], shown_disk: DiskRecord | None, bmc_disks_by_serial: dict[str, DiskRecord],
-        bay_light: tuple[DiskRecord, DiskRecord | None] | None, profile: EnclosureProfileView | None,
+        self, raw_slot_status: dict[str, Any], slot: int, shown_disk: DiskRecord | None,
+        bmc_disks_by_serial: dict[str, DiskRecord], bay_lights: BayLights, profile: EnclosureProfileView | None,
     ) -> None:
         """BMC details describe the disk shown; the BMC position and its light belong to the bay."""
         bay_identify_active = raw_slot_status.get("identify_active")
         shown_drive = self._match_bmc_disk_by_serial(shown_disk, bmc_disks_by_serial)
         if shown_drive is not None:
             self._apply_bmc_serial_match_to_raw_slot_status(raw_slot_status, shown_drive, shown_disk)
-        bay_drive = bay_light[1] if bay_light else None
         # A manual-only layout (#1068) has no bay light, only its disk's own.
-        if (shown_drive or bay_drive) and not _profile_is_manual_only(profile):
+        if _profile_is_manual_only(profile):
+            return
+        bay_lights.shown[slot] = shown_disk
+        bay_drive = bay_lights.drives.get(slot)
+        if shown_drive or bay_drive:
             point_light_at(raw_slot_status, bay_drive, identify_active=bay_identify_active)
 
     @staticmethod

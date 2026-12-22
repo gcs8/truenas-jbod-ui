@@ -1,4 +1,4 @@
-"""The locate light belongs to the bay, not to the disk assigned there (#2048)."""
+"""The locate light belongs to the bay, and says so when the page shows another disk there (#2048)."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from app.services.parsers import ParsedSSHData, SESMapEnclosure, SESMapSlot
 from app.services.profile_registry import SUPERMICRO_FATTWIN_FRONT_6_PROFILE_ID, UNIFI_UNVR_FRONT_4_PROFILE_ID
 from app.services.ssh_probe import SSHCommandResult
 from app.services.supermicro_bmc import BMCDriveRecord, BMCInventory
-from app.services.truenas_ws import TrueNASRawData
+from app.services.truenas_ws import TrueNASAPIError, TrueNASRawData
 from tests.inventory_fixtures import build_inventory_service
 
 SHELF = "shelf-a"
@@ -39,7 +39,8 @@ def sas(letter: str) -> str:
 class BayLightTests(unittest.IsolatedAsyncioTestCase):
     """Disk A is in bay 0 and disk B in bay 1. `ses` and `api` say what each source reads there."""
 
-    def bays(self, platform, assigned=None, *, ses="AB", api="", bmc=True, ssh=True, listed=False, lit=""):
+    def bays(self, platform, assigned=None, *, ses="AB", api="", bmc=True, ssh=True, listed=False, lit="", other_shelf="", no_shelf="",
+             serial_text=False):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         system = SystemConfig(
@@ -66,7 +67,7 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
             elif platform == "quantastor":
                 raw.disks.append(dict(
                     id=letter, serialNumber=serial, devicePath=f"/dev/{name}", storageSystemId="node",
-                    enclosureId=SHELF, sasAddress=sas(letter), isBlinking=letter in lit))
+                    enclosureId="shelf-b" if letter in other_shelf else None if letter in no_shelf else SHELF, sasAddress=sas(letter), isBlinking=letter in lit))
                 if letter in api:
                     raw.disks[-1]["slot"] = api.index(letter)
             elif platform == "linux":
@@ -82,7 +83,7 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
                 bay: SESMapSlot(
                     slot_number=bay, element_id=bay + 10, ses_device=device, present=True if letter != " " else None,
                     **({} if letter == " " else dict(sas_address=sas(letter)) if platform == "quantastor"
-                       else dict(device_names=[f"sd{letter.lower()}"])),
+                       else dict(serial=f"SER_{letter}") if serial_text else dict(device_names=[f"sd{letter.lower()}"])),
                 ) for bay, letter in enumerate(ses)}))
         if listed or (platform == "core" and not ses.strip()):
             raw.enclosures.append(dict(id=SHELF, label="Shelf", elements=[]))
@@ -101,9 +102,10 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
         service.get_snapshot = AsyncMock(return_value=self.snapshot)
         return slots
 
-    async def commands(self, slot: int) -> list:
+    async def commands(self, slot: int, *, api_fails: bool = False) -> list:
         """Run Identify and Clear for real and return what each one sent."""
         service, sent = self.service, []
+        self.replies = []
 
         async def session(_host, commands, *, then=None):
             shelves = {target.get("ses_device"): target.get("enclosure_id") for target in self.snapshot.slots[slot].ssh_ses_targets}
@@ -126,8 +128,10 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
         service._run_led_ssh_sequence = session
         service.bmc_service.set_drive_identify.side_effect = lambda *args: sent.append(args)
         service.truenas_client.set_slot_status.side_effect = lambda shelf, number, action: sent.append((shelf, number, action))
+        if api_fails:
+            service.truenas_client.set_slot_status.side_effect = TrueNASAPIError("synthetic API failure")
         for action in (LedAction.identify, LedAction.clear):
-            await service.set_slot_led(slot, action, self.shelf, invalidate_snapshot=False)
+            self.replies.append(await service.set_slot_led(slot, action, self.shelf, invalidate_snapshot=False))
         return sent
 
     async def test_every_light_names_its_own_bay_whatever_is_assigned(self) -> None:
@@ -153,9 +157,10 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
             ("quantastor SES", "quantastor", dict(bmc=False), sg_ses),
             ("UniFi", "linux", dict(bmc=False), lambda bay: [f"set_fault({bay + 1}, {on})" for on in (True, False)]),
         ]
+        noticed: set[tuple[str, str, int]] = set()
         for label, platform, setup, expected in paths:
             for case, assigned in ASSIGNMENTS.items():
-                self.bays(platform, assigned, **setup)
+                slots = self.bays(platform, assigned, **setup)
                 for bay in (0, 1):
                     with self.subTest(path=label, assignment=case, bay=bay):
                         sent = await self.commands(bay)
@@ -163,6 +168,71 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual([want in got for want, got in zip(expected(bay), sent, strict=True)], [True, True])
                         else:
                             self.assertEqual(sent, expected(bay))
+                        # Only a light at another disk than the page shows says so, and only when turned on.
+                        shown, held = slots[bay].serial, f"SER-{'AB'[bay]}"
+                        self.assertEqual(self.replies[0].get("warning"), None if shown == held else (
+                            f"Bay {slots[bay].slot_label}: the hardware reports disk {held} at this light, but the page shows {shown}. "
+                            "Check the serial number before you pull a drive."))
+                        self.assertNotIn("warning", self.replies[1])
+                        noticed.add((label, case, bay)) if shown != held else None
+
+        # A StorCLI or BMC row outranks an assignment on ESXi and BMC-only hosts, so the page shows the bay's disk.
+        for label, *_ in paths:
+            if label not in {"esxi BMC", "esxi BMC, no StorCLI rows", "ipmi BMC"}:
+                for case, bay in (("disk of the next bay", 0), ("disks swapped", 0), ("disks swapped", 1)):
+                    self.assertIn((label, case, bay), noticed)
+        self.assertFalse([entry for entry in noticed if entry[1] in {"none", "right", "disk gone"}])
+
+    async def test_the_notice_goes_by_the_reading_behind_the_light_in_use(self) -> None:
+        # SES and the page agree that bay 1 holds B. The API calls the place of disk A bay 1.
+        setup = dict(api=" AB", bmc=False)
+        for platform in ("core", "scale"):
+            with self.subTest(platform=platform):
+                slot = self.bays(platform, {1: "SER-B"}, **setup)[1]
+                await self.commands(1)
+                self.assertEqual((slot.serial, self.replies[0].get("warning")), ("SER-B", None))
+        self.bays("core", {1: "SER-B"}, listed=True, **setup)
+        self.assertEqual((await self.commands(1))[0], (SHELF, 2, "IDENTIFY"))
+        self.assertIn("reports disk SER-A at this light, but the page shows SER-B", self.replies[0]["warning"])
+        # SES names disk B with other punctuation, and the page follows the API's number.
+        slot = self.bays("core", api=" AB", bmc=False, serial_text=True)[1]
+        await self.commands(1)
+        self.assertEqual((slot.serial, slot.led_backend), ("SER-A", "ssh"))
+        self.assertIn("reports disk SER-B at this light, but the page shows SER-A", self.replies[0]["warning"])
+        # When the API call fails and SES switches the light, the SES reading counts.
+        self.bays("core", {1: "SER-B"}, listed=True, **setup)
+        sent = await self.commands(1, api_fails=True)
+        self.assertIn("sesutil locate -u /dev/ses0 11 on", sent[0])
+        self.assertNotIn("warning", self.replies[0])
+
+    def test_notices_stay_out_of_snapshots(self) -> None:
+        slot = self.bays("core", {0: "SER-B"})[0]
+        self.assertTrue(slot.led_notices)
+        self.assertNotIn("led_notices", slot.model_dump())
+        self.assertNotIn("led_notices", self.snapshot.model_dump_json())
+
+    async def test_an_unread_bay_without_another_light_keeps_the_light_of_its_assigned_disk(self) -> None:
+        unread = dict(ses="", ssh=False)
+        for no_shelf in ("", "A"):
+            slot = self.bays("quantastor", {0: "SER-A"}, no_shelf=no_shelf, **unread)[0]
+            self.assertEqual((slot.serial, slot.led_backend), ("SER-A", "supermicro_bmc"))
+            self.assertEqual(await self.commands(0), [(2, BMC_INDEX, True), (2, BMC_INDEX, False)])
+        self.assertEqual(
+            self.replies[0]["warning"],
+            "Bay 00 couldn't be read. Its light follows your saved assignment. "
+            "Check the serial number before you pull a drive.")
+        self.assertNotIn("warning", self.replies[1])
+        for case, assigned, setup in [
+            ("another bay reads the disk", {0: "SER-A"}, dict(api=" A")),
+            ("two bays are assigned the disk", {0: "SER-A", 1: "SER-A"}, {}),
+            ("the appliance places the disk on another shelf", {0: "SER-A"}, dict(other_shelf="A")),
+            ("the disk has no BMC position", {0: "SER-A"}, dict(bmc=False)),
+            ("nothing is assigned", {}, {}),
+        ]:
+            with self.subTest(case=case):
+                slot = self.bays("quantastor", assigned, **unread, **setup)[0]
+                self.assertEqual((slot.led_supported, slot.led_backend), (False, None))
+                self.assertIn("SSH is disabled", slot.led_reason)
 
     def test_an_assignment_still_decides_which_disk_is_shown(self) -> None:
         for platform in ("core", "scale", "quantastor"):
@@ -172,7 +242,7 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(slot.raw_status["bmc_serial"], "SER-B")
                 self.assertEqual(self.warnings, [])
 
-    async def test_a_bay_without_a_reading_never_uses_the_assigned_disks_bmc_position(self) -> None:
+    async def test_an_unread_bay_uses_its_own_api_or_ses_light_first(self) -> None:
         for platform, setup, backend, sent in [
             ("core", dict(ses=" B"), "ssh", "sesutil locate -u /dev/ses0 10 on"),
             ("core", dict(ses=" B", listed=True), "api", 1),
@@ -183,9 +253,6 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
                 slot = self.bays(platform, {0: "SER-A"}, **setup)[0]
                 self.assertEqual((slot.serial, slot.led_backend), ("SER-A", backend))
                 self.assertIn(sent, (await self.commands(0))[0])
-        slot = self.bays("quantastor", {0: "SER-A"}, ses="", ssh=False)[0]
-        self.assertEqual((slot.serial, slot.led_supported), ("SER-A", False))
-        self.assertIn("SSH is disabled", slot.led_reason)
 
     async def test_api_and_ses_numbers_one_apart_use_the_ses_light(self) -> None:
         # SES: A in bay 0, B in bay 1. The API counts from one bay further on.
