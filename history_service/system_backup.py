@@ -38,7 +38,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
 from history_service import backup_7z, backup_capacity, backup_known_hosts, backup_tar
-from history_service.backup_archive import stream_envelope
+from history_service.backup_archive import contents as backup_contents, stream_envelope
 from history_service.backup_archive.documents import MAX_STRUCTURED_YAML_MEMBER_BYTES
 # The six JSON limits are re-exported so existing imports keep working. The
 # reader and the duplicate-key tracker read them in history_service.backup_json;
@@ -365,7 +365,6 @@ class _MemberContent(NamedTuple):
     size_bytes: int
     sha256: str
     import_seeds: tuple[tuple[str, int], ...] | None = None
-    history_usable: bool = False
 
 
 PASSPHRASE_REQUIRED_MESSAGE = "This backup is encrypted. Enter its passphrase to continue."
@@ -3196,13 +3195,16 @@ class SystemBackupService:
                 raise ValueError("Scheduled backup selected groups do not match its configuration.")
             self._validate_manifest_member_metadata(manifest, extracted)
             self._preflight_selected_group_members(manifest, group_entries, extracted)
-            checked = self._preflight_import_members(manifest, group_entries, extracted, scheduled=True)
-            present = [k for k in selected_groups if self._manifest_group_present(group_entries[k])]
-            contents = set(present)
-            if not any(member.history_usable for member in checked.values()):
-                contents.discard(HISTORY_DB_KEY)
-            return {"manifest": manifest, "selected_groups": selected_groups, "contents": sorted(contents),
-                    "absent_groups": [k for k in expected_groups if k not in present]}
+            self._preflight_import_members(manifest, group_entries, extracted)
+            absent_groups = [key for key in expected_groups if not self._manifest_group_present(group_entries.get(key))]
+            history = extracted.get((self._first_group_member(manifest, HISTORY_DB_KEY) or {}).get("key", ""))
+            present = set(selected_groups) - set(absent_groups)
+            return {
+                "contents": sorted(backup_contents.archived_contents(present, history, self.store)),
+                "manifest": manifest,
+                "selected_groups": selected_groups,
+                "absent_groups": absent_groups,
+            }
         except Exception as exc:
             primary_error = exc
             raise
@@ -4122,7 +4124,6 @@ class SystemBackupService:
         extracted_members: dict[str, ExtractedMember],
         *,
         history_integrity_checked: bool = False,
-        scheduled: bool = False,
     ) -> dict[str, _MemberContent]:
         """Validate the selected members; return the validated history content."""
         validated: dict[str, _MemberContent] = {}
@@ -4159,7 +4160,6 @@ class SystemBackupService:
                         content,
                         integrity_checked=history_integrity_checked,
                         check_counts=manifest.get("schema_version") != SEGMENTED_BACKUP_SCHEMA_VERSION,
-                        recovery_store=self.store if scheduled else None,
                     )
                 # In memory or on disk, the same streaming validator (#1286):
                 # one verdict, whatever the representation.
@@ -4618,7 +4618,6 @@ class SystemBackupService:
         *,
         integrity_checked: bool = False,
         check_counts: bool = True,
-        recovery_store: HistoryStore | None = None,
     ) -> _MemberContent:
         """Check a history member; return the size and SHA-256 it was judged at.
 
@@ -4642,13 +4641,12 @@ class SystemBackupService:
                 with closing(sqlite3.connect(database_uri, uri=True)) as connection:
                     seeds = validated_import_counts(connection) if check_counts else None
                     sha256 = hash_descriptor(descriptor, opened, changed=changed)
-                    SystemBackupService._check_history_connection(connection, integrity_checked=integrity_checked)
-                    try:
-                        usable = recovery_store is not None and recovery_store.quarantine_marker(connection) is None
-                    except (OSError, ValueError, sqlite3.Error):
-                        usable = False
+                    SystemBackupService._check_history_connection(
+                        connection,
+                        integrity_checked=integrity_checked,
+                    )
                 require_unchanged(candidate_path, descriptor, opened, changed=changed)
-        return _MemberContent(opened.st_size, sha256, seeds, history_usable=usable)
+        return _MemberContent(opened.st_size, sha256, seeds)
 
     @staticmethod
     def _check_history_connection(
@@ -4657,7 +4655,10 @@ class SystemBackupService:
         integrity_checked: bool = False,
     ) -> None:
         """Import validation's checks of a history member, on an open database."""
-        SystemBackupService._check_history_structure(connection, integrity_checked=integrity_checked)
+        SystemBackupService._check_history_structure(
+            connection,
+            integrity_checked=integrity_checked,
+        )
         require_bounded_restored_timestamps(connection)
 
     @staticmethod

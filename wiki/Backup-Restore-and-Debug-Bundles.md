@@ -474,25 +474,29 @@ targets still get their copy and the local copy is kept.
 
 ### Retention and preserve
 
-Clean-up runs after every backup. You can also preview and apply it from
-Admin. Settings and FULL backups are separate. Each location must keep its
-own replacements. A copy can replace an older one only if it contains every
-group the older one holds. Two backups that each contain half do not count.
+Clean-up runs after every backup, and you can preview and start it from Admin.
+One rule decides every deletion: **a copy may go only when enough newer copies
+of the same class in the same place contain everything it contains.** Settings
+and FULL backups are judged separately, and so is each location. Two backups
+that each hold half of the old one do not replace it.
 
-- For `local_keep` or `remote_keep` set to N, N newer copies must cover the
-  old one. For `remote_max_age_days`, three newer copies must cover it.
-  Either rule can apply. With a count limit, each combination of groups
-  needs at most N ordinary copies. Pins and unresolved checks can add more.
-- The scheduler records the groups in the checked archive, not just the
-  selections. History counts only if that snapshot did not need recovery.
-  Only FULLs with History can replace History's own daily and weekly copies.
-- On upgrade, old details can establish Config from the selection and
-  History from the replacement flag, not optional groups. Unknown contents
-  give no credit. To remove an unknown copy, its replacements must each
-  contain every group seen there for that class.
-- If the newest FULL lacks a group held by an older copy, Admin and health
-  name the location and group. Removing a group on purpose can leave this
-  warning in place. Disabled locations are ignored.
+- **How many is enough:** N with `local_keep` or `remote_keep` set to N, and
+  three once a copy is older than `remote_max_age_days`. With both set, either
+  is enough. With a count limit, at most N ordinary copies stay for each
+  different set of contents.
+- **What a copy contains** is recorded when its archive is checked, not taken
+  from the selection. History counts only if the copy inside the archive did
+  not need recovery. Only such a FULL can replace History's own daily and
+  weekly copies.
+- **Unknown contents never replace anything.** To remove a copy with unknown
+  contents, each replacement must hold every group seen in that class and
+  place, and at least Config, plus History for a FULL. Backups from before this
+  rule count for Config, and for History if their details say so. Their
+  optional files are not counted.
+- **When the newest FULL in a place lacks something an older one there has,**
+  Admin and `/healthz` name the place and what is missing. The older copies stay
+  until newer ones hold it again. If you removed a file on purpose, the note
+  stays until the last copy that has it is gone.
 
 Some copies are never deleted:
 
@@ -505,19 +509,20 @@ Some copies are never deleted:
 - Only catalogued copies are deleted. Files you put in the archive folder
   yourself are left alone.
 
-Applying a preview checks the rules again under the job reservation. It can
-remove fewer copies but never add a deletion. Copies already claimed for
-deletion do not count. Before deleting, the scheduler compares a covering
-copy's size and SHA-256 with the catalogue. For more than one removal by age
-in a class at a location, all three covering copies must match in this run.
-A missing file says nothing about other files. If no copy matches, nothing
-is removed. The clean-up result
+A preview reads only the catalogue. When you apply it, the rule is worked out
+again and only copies allowed by both are deleted, so it can delete fewer than
+it listed but never more. Before anything goes, a newer copy that replaces it
+is read back and must match its recorded size and SHA-256. If several copies go
+because of their age, or a copy that was relied on failed its check, all three
+replacements must match. A copy that does not match is marked unverified and
+replaces nothing. A missing copy is marked only if another one there matches,
+because an empty mount says nothing about the files. The clean-up result
 and the backup page's "Last clean-up" status line both say how many copies were
 marked unverified, even when the clean-up otherwise finished, in the same words
 ("3 of the copies it kept failed the size and SHA-256 check and were marked
 unverified."). The clean-up result also says how many planned deletions were
-not carried out because the copies that would have stayed could not be
-confirmed good, and what to do next: run Verify on the copies marked
+not carried out, because those copies are still needed or were not checked this
+time, and what to do next: run Verify on the copies marked
 unverified, then clean up again if they pass, or back up again to replace them
 if they do not. In the clean-up dialog that result is shown in the problem
 colour, directly under the plan's introduction, which changes to say the
@@ -551,20 +556,28 @@ A clean-up started while a backup or another clean-up is running does not
 start and deletes nothing; the dialog says so and asks you to open Clean up
 again after it finishes.
 
-After the 24-hour grace period, clean-up retries up to three unverified
-copies per location, least recently tried first. A match restores the flag.
-A mismatch may be removed, or a confirmed absence forgotten without sending
-a delete, only after another covering copy matches in the same run. A corrupt
-copy alone does not prove a replacement exists. One bad object does not stop
-checks of other backups. Connection and sign-in failures stop that location.
+A copy that has been unverified for more than 24 hours since it was made is
+read again, up to three per location in each run, starting with the ones not
+tried for longest. If it matches, it counts as verified again. If it is damaged
+it is deleted, and if it is missing its entry is removed, but only when a newer
+copy that contains everything in it matches in the same run. Otherwise it stays
+and the result names it.
 
-Local copies are hashed in place. Remote readback streams at most the
-recorded size into scratch and never lists the folder. In addition to the
-retries, each class at each location has at most three keeper reads per run.
-No check reads a file twice. An empty location (`keeper-all-missing`), an
-unreadable file (`keeper-unreadable`, `keeper-unverifiable` or
-`keeper-readback-failed`) or a spent budget (`keeper-check-budget-exhausted`)
-never grants permission to delete. A new run must check its keepers again.
+Local copies are hashed in place. A remote copy is downloaded, up to its
+recorded size, and the remote folder is never listed. Besides the retries above,
+one run reads at most three copies per class and location. Nothing is remembered
+between runs, so a large FULL can be downloaded after every backup. The result
+names the location and one of these reasons when a check did not finish, and
+the copies that depend on it stay:
+
+- `keeper-unreadable`, `keeper-unverifiable`, `keeper-readback-failed` or
+  `keeper-check-failed`: a copy could not be read;
+- `keeper-all-missing`: none of the copies tried was there;
+- `keeper-check-budget-exhausted`: three reads did not confirm enough copies;
+- `keeper-scratch-capacity`: no room for the download, see below.
+
+One bad copy does not stop the clean-up of others. A failed connection or
+sign-in stops it for that location.
 
 The download is staged in one private `keeper-check-*` directory under the
 scheduler state directory and deleted as soon as it is hashed, so the extra
@@ -574,9 +587,6 @@ download without storing it. Before each remote readback grooming removes any
 `keeper-scratch-capacity` unless the state directory's filesystem has room for
 the archive plus 64 MiB. In the published Compose layout the state directory
 shares a filesystem with the local archives.
-
-A preview reads only the catalog, so applying it can delete fewer copies than
-it listed.
 
 ### Deploy
 

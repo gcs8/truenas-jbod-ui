@@ -24,9 +24,9 @@ from history_service.backup_archive.lifecycle import (
     LifecycleManager,
     LocalBackupDirectory,
     RetentionRule,
+    deletion_plan,
     local_target_resolver,
     reconcile,
-    deletion_plan,
 )
 
 NOW = datetime(2026, 9, 24, 12, 0, tzinfo=timezone.utc)
@@ -371,51 +371,112 @@ class LifecyclePlanTests(CatalogCase):
     def planned_ids(self, plan: GroomingPlan) -> list[str]:
         return [item.record.artifact_id for item in plan.items]
 
-    def test_covering_copies_table(self):
-        # Newest to oldest. '?' is unknown; a and b together cannot replace ab.
-        for series, keep, age, expected in [
-            (["a", "b", "ab"], 1, None, []), (["ab", "a", "b"], 1, None, [1, 2]),
-            (["?", "a", "a"], 1, None, [2]), (["a", "b", "?"], 1, None, []),
-            (["ab", "?", "b"], 1, None, [1, 2]), (["a", "a", "b", "a"], 2, None, [3]),
-            (["a", "ab", "a", "a", "b"], None, 1, [3]),
-        ]:
-            with self.subTest(series=series, keep=keep):
-                records = [make_record(i) for i in range(len(series))]
-                groups = {r.artifact_id: frozenset(g) for r, g in zip(records, series) if g != "?"}
-                rule = RetentionRule("config", "local", keep, timedelta(days=age) if age else None)
-                plan = deletion_plan(records, groups, rule, NOW)
-                self.assertCountEqual([i.record for i in plan.items], [records[i] for i in expected])
+    def test_covering_copies_table(self) -> None:
+        # One word per FULL, newest first and a day apart. Lower-case letters are
+        # the groups in it: c Config, h History, m Mappings; "-" is known to be
+        # empty and "?" is unknown. A suffix marks it: ! unverified, ^ pinned,
+        # x claimed, ~ not readable just now. The last column is what stays.
+        groups = {"c": "config_file", "h": "history_db", "m": "mapping_file"}
+        for series, keep, age, stays in (
+            ("ch ch ch", 2, None, "0 1"),
+            ("ch ch ch", 0, None, "0"),
+            ("ch ch ch", None, None, "0 1 2"),
+            # A newer copy with more replaces one with less, never the reverse.
+            ("chm ch ch", 1, None, "0"),
+            ("ch chm ch", 1, None, "0 1"),
+            # Two halves do not make a whole.
+            ("ch hm chm", 1, None, "0 1 2"),
+            # Emptied History: any number of them leaves the last good copies.
+            ("c c c ch ch ch", 2, None, "0 1 3 4"),
+            ("- - - ch", 1, None, "0 3"),
+            # Unknown contents replace nothing and need every group seen here,
+            # and Config and History even when no copy here has them.
+            ("? ? ch", 1, None, "0 1 2"),
+            ("ch ? h", 1, None, "0"),
+            ("ch ? chm", 1, None, "0 1 2"),
+            ("c c ?", 1, None, "0 2"),
+            ("- ? ?", 1, None, "0 1 2"),
+            ("? ? ?", 1, None, "0 1 2"),
+            # Unverified, pinned, claimed and unreadable copies replace nothing.
+            ("ch! ch ch", 1, None, "0 1"),
+            ("ch^ ch ch^", 1, None, "0 1 2"),
+            ("chx ch ch", 1, None, "0 1"),
+            ("ch~ ch ch", 1, None, "0 1"),
+            ("ch~ ch~ ch~", 1, None, "0 1 2"),
+            # Past the age limit, three newer copies must cover it.
+            ("ch ch ch", None, 1, "0 1 2"),
+            ("ch ch ch ch ch", None, 1, "0 1 2"),
+            ("ch c ch ch ch", None, 1, "0 1 2 3"),
+            ("ch ch ch ch ch", None, 30, "0 1 2 3 4"),
+            # Either limit is enough.
+            ("ch ch ch ch ch", 2, 30, "0 1"),
+            ("ch ch ch ch ch ch", 5, 1, "0 1 2"),
+        ):
+            with self.subTest(series=series, keep=keep, age=age):
+                records, contents, claimed, unreadable = [], {}, set(), set()
+                for index, word in enumerate(series.split()):
+                    letters, mark = word.rstrip("!^x~"), word[-1]
+                    record = make_record(
+                        index, backup_class="full", age=timedelta(days=index, hours=2),
+                        verified=mark != "!", preserved=mark == "^",
+                    )
+                    records.append(record)
+                    if letters != "?":
+                        contents[record.artifact_id] = frozenset(groups[c] for c in letters.strip("-"))
+                    if mark in "x~":
+                        (claimed if mark == "x" else unreadable).add(record.artifact_id)
+                rule = RetentionRule("full", "local", keep, timedelta(days=age) if age else None)
+                others = [make_record(0, backup_class="full", location="nas-1"), make_record(0)]
+                for other in others:
+                    contents[other.artifact_id] = frozenset(groups.values())
+                plan = deletion_plan(others + records[::-1], contents, rule, NOW, claimed=claimed, unreadable=unreadable)
+                gone = {item.record for item in plan.retention_items}
+                self.assertEqual(plan.unverified_items, (), "still within the grace period")
+                self.assertEqual(" ".join(str(i) for i, r in enumerate(records) if r not in gone), stays)
+                self.assertLessEqual(gone, set(records), "another class or location was touched")
 
-    def test_random_rotations_against_brute_force(self):
+    def test_an_unverified_copy_needs_a_newer_replacement(self) -> None:
+        old = [make_record(index, verified=index in (0, 4)) for index in range(2, 6)]
+        contents = {record.artifact_id: record.contents for record in old}
+        plan = deletion_plan(old, contents, RetentionRule("config", "local", 1), NOW)
+        self.assertEqual({i.record: i.witnesses for i in plan.unverified_items},
+                         {old[0]: (), old[1]: (), old[3]: (old[2],)})
+
+    def test_random_rotations_against_a_simple_count(self) -> None:
         import random
 
+        core = {"config_file", "history_db"}
         rng = random.Random(1965)
-        for _ in range(100):
+        for _ in range(150):
             keep = rng.choice([None, 1, 2, 4])
             age = timedelta(days=rng.randrange(1, 6)) if not keep or rng.randrange(2) else None
-            rule = RetentionRule("config", "local", keep, age)
-            live, contents, claimed = [], {}, set()
+            rule = RetentionRule("full", "local", keep, age)
+            live, contents, claimed, unreadable = [], {}, set(), set()
             for day in range(30, 0, -1):
-                r = make_record(day, preserved=rng.random() < .1)
-                live.append(r)
-                if rng.random() < .1:
-                    claimed.add(r.artifact_id)
+                new = make_record(day, backup_class="full", preserved=rng.random() < .1, verified=rng.random() > .1)
+                live.append(new)
+                for marked, chance in ((claimed, .1), (unreadable, .05)):
+                    if rng.random() < chance:
+                        marked.add(new.artifact_id)
                 if rng.random() < .9:
-                    contents[r.artifact_id] = frozenset(g for g in "abc" if rng.randrange(2))
-                now = r.created_at
-                plan = deletion_plan(live, contents, rule, now, claimed=claimed)
-                victims = {i.record for i in plan.items}
-                active = [x for x in live if x.artifact_id not in claimed]
-                seen = set().union(*(contents.get(x.artifact_id, ()) for x in active))
-                for x in active:
-                    need = contents.get(x.artifact_id, seen)
-                    newer = [k for k in active if k.created_at > x.created_at and not k.preserved
-                             and k.artifact_id in contents and need <= contents[k.artifact_id]]
-                    required = min(keep or 99, 3 if age and now - x.created_at > age else 99)
-                    self.assertEqual(x in victims, not x.preserved and len(newer) >= required)
-                    if x in victims:
-                        self.assertGreaterEqual(len(set(newer) - victims), required)
-                self.assertTrue(victims <= set(active))
+                    contents[new.artifact_id] = frozenset(g for g in (*core, "mapping_file") if rng.random() < .7)
+                rng.shuffle(live)
+                now = new.created_at
+                plan = deletion_plan(live, contents, rule, now, claimed=claimed, unreadable=unreadable)
+                victims = {item.record for item in plan.retention_items}
+                here = [x for x in live if x.artifact_id not in claimed]
+                seen = core.union(*(contents.get(x.artifact_id, ()) for x in here))
+                usable = [x for x in here if x.verified and not x.preserved and x.artifact_id not in unreadable]
+                for x in live:
+                    held = contents.get(x.artifact_id, seen)
+                    newer = {k for k in usable if k.created_at > x.created_at
+                             and k.artifact_id in contents and held <= contents[k.artifact_id]}
+                    enough = [n for n, applies in ((keep, keep), (3, age and now - x.created_at > age)) if applies]
+                    may_go = x in usable and any(len(newer) >= n for n in enough)
+                    self.assertEqual(x in victims, may_go)
+                    if may_go:
+                        # Carry out the whole plan: the replacements are still there.
+                        self.assertTrue(any(len(newer - victims) >= n for n in enough))
                 live = [x for x in live if x not in victims]
 
     def test_keep_30_local_and_90_remote(self) -> None:
@@ -476,6 +537,7 @@ class LifecyclePlanTests(CatalogCase):
         records = self.add_series(5)
         plan = self.manager(RetentionRule("config", "local", max_age=timedelta(hours=1))).plan(NOW + timedelta(days=30))
         self.assertEqual(self.planned_ids(plan), [records[4].artifact_id, records[3].artifact_id])
+        self.assertEqual([item.record for item in plan.guarded], records[:3])
         zero = self.manager(RetentionRule("config", "local", keep_count=0)).plan(NOW)
         self.assertEqual([i.record for i in zero.guarded], [records[0]])
 
@@ -584,27 +646,20 @@ class LifecycleApplyTests(CatalogCase):
         tombstones = {t.record.artifact_id: t.reason for t in self.catalog.tombstones()}
         self.assertIn("already missing", tombstones[gone.artifact_id])
 
-    def test_apply_stops_on_first_unexpected_error(self) -> None:
+    def test_an_undeletable_copy_leaves_only_itself(self) -> None:
         plan = self.manager.plan(NOW)
         failing = self.remote_records[6]
-        original = self.remote.delete
-
-        def unexpected(name):
-            if name == failing.name:
-                raise RuntimeError("unexpected target failure")
-            original(name)
-
-        self.remote.delete = unexpected
+        self.remote.fail_on.add(failing.name)
         result = self.manager.apply(plan, self.resolver)
         self.assertFalse(result.complete)
         self.assertEqual(result.failed.record.artifact_id, failing.artifact_id)
-        self.assertIn("RuntimeError", result.error)
-        index = [i.record.artifact_id for i in plan.items].index(failing.artifact_id)
-        self.assertEqual(result.deleted, plan.items[:index])
-        self.assertEqual(result.not_attempted, plan.items[index + 1:])
+        self.assertIn("PermissionError", result.error)
+        self.assertFalse(result.location_complete("nas-1"))
+        self.assertTrue(result.location_complete("local"))
+        self.assertEqual(result.deleted, tuple(item for item in plan.items if item.record != failing))
+        self.assertEqual(result.not_attempted, ())
         self.assertIsNotNone(self.catalog.get(failing.artifact_id))
-        for item in result.not_attempted:
-            self.assertIsNotNone(self.catalog.get(item.record.artifact_id))
+        self.assertFalse(self.catalog.is_deletion_claimed(failing.artifact_id))
 
     def test_unreachable_location_skips_only_its_own_items(self) -> None:
         plan = self.manager.plan(NOW)
@@ -676,15 +731,78 @@ class LifecycleApplyTests(CatalogCase):
         self.assertFalse(stranded.location_complete("local"))
         self.assertTrue(ApplyResult(deleted=local_items, already_missing=()).location_complete("local"))
 
-    def test_apply_refuses_item_pinned_after_planning(self) -> None:
+    def test_apply_keeps_an_item_pinned_after_planning(self) -> None:
         plan = self.manager.plan(NOW)
         first = plan.items[0].record
         self.catalog.set_preserve(first.artifact_id, reason="late pin", actor="admin")
         result = self.manager.apply(plan, self.resolver)
-        self.assertEqual(result.failed.record.artifact_id, first.artifact_id)
-        self.assertIn("changed", str(result.error))
-        self.assertEqual(result.deleted, ())
-        self.assertEqual(self.catalog.tombstones(), [])
+        self.assertEqual(result.kept_after_replan, plan.items[:1])
+        self.assertEqual(result.deleted, plan.items[1:])
+        self.assertIn(first.name, [*self.remote.objects, *(r.name for r in self.catalog.list(location="local"))])
+
+    def test_a_replacement_pinned_during_the_run_stops_the_deletions_that_need_it(self) -> None:
+        plan = self.manager.plan(NOW)
+        newest = self.local_records[0]
+        claim = self.catalog.claim_deletion
+
+        def pin_then_claim(*args, **kwargs):
+            if not self.catalog.get(newest.artifact_id).preserved:
+                self.catalog.set_preserve(newest.artifact_id, reason="hold", actor="admin")
+            return claim(*args, **kwargs)
+
+        self.catalog.claim_deletion = pin_then_claim  # type: ignore[method-assign]
+        result = self.manager.apply(plan, self.resolver)
+        self.assertIn("covering copy changed", result.failed_locations["local"])
+        self.assertCountEqual([p.name for p in (self.backup_dir / "config").iterdir()],
+                              [Path(r.name).name for r in self.local_records])
+        self.assertCountEqual(self.remote.objects, [r.name for r in self.remote_records[:5]])
+
+    def test_random_damage_never_costs_the_last_good_copy(self) -> None:
+        import random
+
+        rng = random.Random(1964)
+        deletions = 0
+        for case in range(150):
+            location = f"nas-{case + 10}"
+            files: dict[str, str] = {}
+            keep = rng.choice([None, 1, 2, 3])
+            rule = RetentionRule("full", location, keep, None if keep else timedelta(days=2))
+            for index in range(rng.randrange(2, 9)):
+                groups = frozenset(g for g in ("config_file", "history_db") if rng.random() < .8)
+                record = self.catalog.add(replace(
+                    make_record(index, backup_class="full", location=location, verified=rng.random() < .8),
+                    contents=groups if rng.random() < .9 else None,
+                ), now=NOW)
+                files[record.name] = rng.choice(["good"] * 5 + ["bad", "missing", "unreadable"])
+
+            def digest(record, _target):
+                state = files.get(record.name, "missing")
+                if state == "missing":
+                    raise FileNotFoundError(record.name)
+                if state == "unreadable":
+                    raise PermissionError(record.name)
+                return record.size, record.sha256 if state == "good" else "0" * 64
+
+            manager = LifecycleManager(self.catalog, (rule,), payload_digest=digest)
+            target = FakeTarget({name: 1 for name, state in files.items() if state != "missing"})
+            for _ in range(4):
+                before = {r.name: r for r in self.catalog.list(location=location)}
+                plan = manager.plan(NOW)
+                manager.apply(plan, lambda _location: target, now=lambda: NOW)
+                left = {r.name: r for r in self.catalog.list(location=location)}
+                gone = [record for name, record in before.items() if name not in left]
+                good = [r for name, r in left.items() if files[name] == "good" and r.contents is not None]
+                seen = frozenset({"config_file", "history_db"})
+                for victim in gone:
+                    held = seen if victim.contents is None else victim.contents
+                    newer = [r for r in good if r.created_at > victim.created_at and held <= r.contents]
+                    several_by_age = keep is None and sum(r.verified for r in gone) > 1
+                    needed = 3 if several_by_age and victim.verified else 1
+                    self.assertGreaterEqual(len(newer), needed, (case, victim.name, files))
+                    if not victim.verified:
+                        self.assertIn(files[victim.name], ("bad", "missing"))
+                deletions += len(gone)
+        self.assertGreater(deletions, 100, "the damage must not simply stop every clean-up")
 
     def test_apply_refuses_to_delete_newest_verified(self) -> None:
         self.catalog.add(make_record(1, location="solo"), now=NOW)
@@ -766,8 +884,7 @@ class LifecycleApplyTests(CatalogCase):
         plan = self.manager.plan(NOW)
         failing = self.remote_records[6]
         self.remote.fail_on.add(failing.name)
-        result = self.manager.apply(plan, self.resolver)
-        self.assertEqual([i for i in plan.items if i.record != failing], list(result.deleted))
+        self.manager.apply(plan, self.resolver)
         self.assertFalse(self.catalog.is_deletion_claimed(failing.artifact_id))
         pinned = self.catalog.set_preserve(failing.artifact_id, reason="keep", actor="admin")
         self.assertTrue(pinned.preserved)

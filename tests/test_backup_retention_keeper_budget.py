@@ -10,6 +10,7 @@ remote target is the real filesystem transport over a temporary directory.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import hashlib
 import http.client
 import json
@@ -1272,7 +1273,7 @@ class CoverageSchedulerTests(SchedulerTestBase):
     def survivors(self, scheduler, names, *, locations=("local", "nas"), kind="full"):
         for location in locations:
             root = self._paths.local_dir if location == "local" else self.remote_root / location
-            files = [p.relative_to(root).as_posix() for p in (root / kind).iterdir() if p.is_file()]
+            files = [p.relative_to(root).as_posix() for p in (root / kind).glob("jbod-*")]
             self.assertCountEqual(files, names, location)
             rows = scheduler.catalog.list(location=location, backup_class=kind)
             self.assertCountEqual([r.name for r in rows], names, location)
@@ -1349,6 +1350,99 @@ class CoverageSchedulerTests(SchedulerTestBase):
         recovered = [self.night(scheduler, "mapping_file") for _ in range(3)]
         self.survivors(scheduler, recovered + without_history + without_config)
 
+    def test_upgrade_with_lost_details_never_trades_history_for_config(self):
+        import sqlite3
+
+        scheduler = self.make(self.policy(3))
+        old = [self.night(scheduler) for _ in range(3)]
+        scheduler.close()
+        with contextlib.closing(sqlite3.connect(self._paths.state_dir / "catalog.sqlite3")) as db, db:
+            db.execute("UPDATE artifacts SET contents = NULL")
+        (self._paths.state_dir / "artifact-meta.json").unlink()
+        scheduler = self.make(self.policy(3))
+        # Nothing here says what the old FULLs hold, and no new one has History.
+        reset = [self.night(scheduler, "history_db") for _ in range(6)]
+        self.survivors(scheduler, old + reset[-3:])
+        whole = [self.night(scheduler) for _ in range(3)]
+        self.survivors(scheduler, whole)
+
+    def test_the_newest_three_hidden_for_a_night_or_damaged_after_a_gap(self):
+        scheduler = self.make({"full": {"enabled": True, "local_keep": 3, "remote_max_age_days": 90},
+                               "targets": [TARGET]})
+        names = [self.night(scheduler) for _ in range(8)]
+        remote = self.remote_root / "nas"
+        self.now += timedelta(days=100)
+        for name in names[-3:]:
+            (remote / name).rename(self.root / Path(name).name)
+        self.assertEqual(scheduler.apply(scheduler.plan()[0]).deleted, ())
+        for name in names[-3:]:
+            (self.root / Path(name).name).rename(remote / name)
+        self.survivors(scheduler, names, locations=("nas",))
+        # Copies 2 and 3 are damaged: the floor is not whole, so nothing goes
+        # until three others are confirmed in later runs.
+        for name in names[-3:-1]:
+            (remote / name).write_bytes(b"X" * (remote / name).stat().st_size)
+        self.assertEqual(scheduler.apply(scheduler.plan()[0]).deleted, ())
+        self.survivors(scheduler, names, locations=("nas",))
+        for _ in range(3):
+            scheduler.apply(scheduler.plan()[0])
+        self.survivors(scheduler, [names[3], names[4], names[7]], locations=("nas",))
+
+    def test_copies_pinned_after_an_age_preview_are_not_spent(self):
+        scheduler = self.make({"full": {"enabled": True, "local_keep": 9, "remote_max_age_days": 90},
+                               "targets": [TARGET]})
+        names = [self.night(scheduler) for _ in range(5)]
+        self.now += timedelta(days=120)
+        token, _, plan = scheduler.plan()
+        self.assertEqual([item.record.name for item in plan.items], names[:2])
+        for record in scheduler.catalog.list(location="nas")[2:4]:
+            scheduler.preserve(record.artifact_id, reason="hold", actor="test")
+        self.assertEqual(scheduler.apply(token).deleted, ())
+        self.survivors(scheduler, names, locations=("nas",))
+
+    def test_a_segmented_full_counts_history_unless_the_archived_copy_needs_recovery(self):
+        from types import SimpleNamespace
+
+        from tests import test_system_backup
+
+        service, *_ = test_system_backup.SystemBackupServiceTests._build_segmented_debug_service(
+            SimpleNamespace(temp_dir=self.root)
+        )
+        for step, expected in (
+            (lambda: None, ["history_db"]),
+            (lambda: service.store.record_quarantine_recovery(self.now), []),
+            (service.store.acknowledge_quarantine_recovery, ["history_db"]),
+        ):
+            step()
+            scope = {"passphrase": "synthetic-contents-test"}
+            artifact = service.export_scheduled_bundle_to_file(
+                **scope, included_paths=["history_db"], archive_format="tar.zst"
+            )
+            self.addCleanup(artifact.cleanup)
+            result = service.preflight_scheduled_bundle_file(artifact.path, **scope, expected_groups=["history_db"])
+            with self.subTest(expected=expected):
+                self.assertEqual((result["contents"], result["absent_groups"]), (expected, []))
+
+    def test_what_older_details_prove(self):
+        from history_service.backup_archive.contents import known_contents
+        from tests.test_backup_archive_lifecycle import make_record
+
+        record = make_record(1, backup_class="full")
+        self.assertEqual(known_contents(record, {}), record.contents)
+        record = dataclasses.replace(record, contents=None)
+        both = ["config_file", "mapping_file", "history_db"]
+        for meta, expected in (
+            ({}, None),
+            ({"history_replacement": False}, None),
+            ({"groups": both}, None),  # before the History flag existed
+            ({"groups": ["mapping_file"]}, None),
+            ({"groups": both, "history_replacement": False}, {"config_file"}),
+            ({"groups": both, "history_replacement": True}, {"config_file", "history_db"}),
+            ({"groups": ["config_file", "mapping_file"]}, {"config_file"}),
+        ):
+            with self.subTest(meta=meta):
+                self.assertEqual(known_contents(record, meta), expected)
+
     def test_stale_preview_after_pin_or_interrupted_claim_never_spends_the_same_slot(self):
         scheduler = self.make(self.policy(3))
         names = [self.night(scheduler) for _ in range(3)]
@@ -1422,6 +1516,8 @@ class CoverageSchedulerTests(SchedulerTestBase):
             self.assertEqual(scheduler.catalog.list(location="local")[-1].contents, {"config_file"})
             self.assertEqual(scheduler._verified_local_full_count(), 1)
             self.assertIn("Local: newest FULL lacks History.", scheduler.library()["full_warnings"])
+            # Looking for the marker leaves nothing beside the live database.
+            self.assertEqual([p.name for p in self.root.glob("history.db-*")], [])
             self.survivors(scheduler, [self.night(scheduler)])
 
 
