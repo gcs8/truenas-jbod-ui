@@ -189,7 +189,7 @@ test("selection passes, renders and heat-map refreshes all re-place the chips", 
   assert.match(renderGrid, /const finishGridRender = \(\) => \{[^}]*refreshGridSelectionState\(\);/s);
   assert.match(functionSource("refreshGridSelectionState"), /scheduleStateChipPlacement\(\)/);
   assert.match(functionSource("refreshHeatmapTileOverlays"), /scheduleStateChipPlacement\(\)/);
-  assert.match(APP_SOURCE, /new ResizeObserver\(scheduleStateChipPlacement\)\.observe\(grid\)/);
+  assert.match(APP_SOURCE, /const shellResizeObserver = new ResizeObserver\(scheduleStateChipPlacement\);\s*shellResizeObserver\.observe\(grid\);/);
   // #925: selected, peer and Connections bays keep their chip too, so every bay
   // steers the spot and no bay is skipped.
   const place = functionSource("placeStateChips");

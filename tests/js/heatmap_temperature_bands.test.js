@@ -405,7 +405,7 @@ test("heat-map legend bar reverses for every low-polarity metric and matches til
   const lowPolarity = metrics.filter((metric) => metric.polarity === "low");
   assert.ok(lowPolarity.length >= 2, "expected at least two low-polarity metrics");
   assert.deepEqual(
-    lowPolarity.map((metric) => metric.id).sort(),
+    Array.from(lowPolarity, (metric) => metric.id).sort(),
     ["endurance_remaining_percent", "estimated_remaining_bytes_written"],
   );
 
