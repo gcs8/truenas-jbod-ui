@@ -2030,6 +2030,7 @@ class ActionPathLogTests(_InventoryFixture):
             return_value=ManualMapping(system_id="synthetic-route", enclosure_id="enc-a", slot=2, serial="SANITIZED")
         )
         service.set_slot_led = AsyncMock(side_effect=error)
+        service.printed_bay.return_value = "03"
         service.peek_cached_snapshot.return_value = None
         service.get_snapshot = AsyncMock(return_value=InventorySnapshot(slots=[], refresh_interval_seconds=30))
         registry = MagicMock()
@@ -2052,7 +2053,7 @@ class ActionPathLogTests(_InventoryFixture):
     async def test_mapping_save_light_clear_failure_logs_structured_fields(self) -> None:
         remote = TrueNASAPIError("SSH LED action failed.", reason=LONG_HOSTILE_VALUE)
         cases = (
-            (remote, logging.WARNING, "Mapping identify-light clear failed (category=remote_error, exception=TrueNASAPIError, bay=2)"),
+            (remote, logging.WARNING, "Mapping identify-light clear failed (category=remote_error, exception=TrueNASAPIError, bay=03)"),
             (RuntimeError(LONG_HOSTILE_VALUE), logging.ERROR, None),
         )
         for error, level, expected in cases:
@@ -2068,7 +2069,7 @@ class ActionPathLogTests(_InventoryFixture):
                     self.assertEqual(records[0].getMessage(), expected)
                 else:
                     LogOriginTests.assert_internal_record(
-                        self, records[0], "Mapping identify-light clear", "exception=RuntimeError, bay=2"
+                        self, records[0], "Mapping identify-light clear", "exception=RuntimeError, bay=03"
                     )
                 for record in logs.records:
                     _assert_record_value_free(self, record)
@@ -2189,6 +2190,7 @@ class ActionPathLogTests(_InventoryFixture):
         service = MagicMock()
         service.system = SystemConfig(id="synthetic-route", truenas=TrueNASConfig(platform="core"))
         service.set_slot_led = AsyncMock(side_effect=refusal)
+        service.printed_bay.return_value = "00"
         registry = MagicMock()
         registry.get_service.return_value = service
         with (
@@ -2204,7 +2206,7 @@ class ActionPathLogTests(_InventoryFixture):
         self.assertEqual(
             [record.getMessage() for record in logs.matching("Locate light refusal")],
             [
-                "Locate light refusal system=synthetic-route bay 0 action=IDENTIFY "
+                "Locate light refusal system=synthetic-route bay 00 action=IDENTIFY "
                 "reason=LED control is not available for slot 00 on this system. "
                 "(category=remote_error, exception=TrueNASAPIError)"
             ],

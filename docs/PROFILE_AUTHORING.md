@@ -79,10 +79,10 @@ Optional fields:
 - `slot_layout`: explicit row-by-row slot ordering
 - `slot_number_base`: optional bay-label base for chassis whose silk-screen
   numbering differs from the 0-based SES device slot numbers (the Dell MD1280
-  labels bays 1-84, the UniFi NVRs print 1-4 and 1-7); honored on the
-  SCALE/Linux SES path and the generic Linux path, and omitted profiles
-  inherit the global `layout.slot_number_base`. It changes only the printed
-  label; slot indices, saved mappings and history keys stay 0-based
+  labels bays 1-84, the UniFi NVRs print 1-4 and 1-7). Every platform uses it,
+  and omitted profiles inherit the global `layout.slot_number_base`. It changes
+  only the printed label; slot indices, saved mappings and history keys stay
+  0-based
 - `row_groups`: per-row grouping hints used to render divider blocks
 - `slot_hints`: per-slot matching hints for SSH-only or generic Linux systems
   that need controller, device, or transport-address correlation

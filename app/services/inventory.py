@@ -22,6 +22,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar, copy_context
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from itertools import chain
 from typing import Any, Generic, Iterable, Literal, NoReturn, TypeVar
 from urllib.parse import urlsplit
@@ -155,6 +156,8 @@ from app.services.storage_view_templates import get_storage_view_template
 from app.services.storage_views import (
     build_storage_view_rows,
     ordered_storage_view_slot_indices,
+    printed_bay_number,
+    printed_bay_of_shelf,
     resolve_storage_view_profile,
     resolve_system_storage_views,
     storage_view_profile_is_pinned,
@@ -200,7 +203,7 @@ from app.services import proxmox_inventory
 from app.services.proxmox_api import ProxmoxClient, proxmox_request_destination
 from app.services.quantastor_api import QuantastorRESTClient, quantastor_request_destination
 from app.services.placement_index import AMBIGUOUS, AliasClaims
-from app.services.platform_pool_members import build_esxi_topology_members, build_linux_topology_members
+from app.services.platform_pool_members import build_esxi_topology_members, build_linux_topology_members, storcli_printed_bays
 from app.services.quantastor_smart import canonical_lun, is_placeholder_lun, quantastor_lun, reported_lun, smart_map_lookup
 from app.services.quantastor_placement import quantastor_bay_claims
 from app.services.parsers import (
@@ -1161,11 +1164,11 @@ def _warn_unmatched_mapping(
     warnings: list[str],
     mapping: ManualMapping | None,
     disk: DiskRecord | None,
-    slot: int,
+    slot_label: str,
     target: str,
 ) -> None:
     if mapping and not disk:
-        warnings.append(f"Manual mapping for slot {slot:02d} did not match any current {target}.")
+        warnings.append(f"Manual mapping for slot {slot_label} did not match any current {target}.")
 
 
 def _index_disk_records(
@@ -4331,7 +4334,7 @@ class InventoryService(
             raise LocalServiceError(f'The saved view "{view_id}" does not exist on this system.')
         runtime_slot = next((slot for slot in runtime_view.slots if slot.slot_index == slot_index), None)
         if not runtime_slot:
-            raise LocalServiceError(f"Storage view slot {slot_index} is not present in {runtime_view.label}.")
+            raise LocalServiceError(f"This bay is not part of {runtime_view.label}.")
 
         smart_enclosure_id = selected_enclosure_id or runtime_view.backing_enclosure_id
         if runtime_slot.snapshot_slot is not None and runtime_slot.snapshot_enclosure_id in {None, smart_enclosure_id}:
@@ -4465,7 +4468,7 @@ class InventoryService(
             raise StorageViewHistoryTargetNotFound(f'The saved view "{view_id}" does not exist on this system.')
         runtime_slot = next((slot for slot in runtime_view.slots if slot.slot_index == slot_index), None)
         if not runtime_slot:
-            raise StorageViewHistoryTargetNotFound(f"Storage view slot {slot_index} is not present in {runtime_view.label}.")
+            raise StorageViewHistoryTargetNotFound(f"This bay is not part of {runtime_view.label}.")
         if runtime_slot.held_for_missing_drive:
             raise StorageViewHistoryTargetNotFound(runtime_slot.description)
 
@@ -4649,6 +4652,8 @@ class InventoryService(
         slots_by_number = {slot.slot: slot for slot in snapshot.slots}
         runtime_slots: list[StorageViewRuntimeSlot] = []
         manual_only_slots = self._manual_only_storage_view_slots(storage_view_profile, snapshot)
+        # A bay without a reading counts like the live ones, so no number repeats or is left out (#2061).
+        numbering = snapshot.selected_profile if slots_by_number else None
         for slot_value in [value for row in layout_rows for value in row if isinstance(value, int)]:
             if manual_only_slots is not None:
                 runtime_slots.append(
@@ -4663,7 +4668,7 @@ class InventoryService(
             label = (
                 slot.slot_label
                 if slot
-                else storage_view_slot_label(storage_view, slot_value, selected_profile=storage_view_profile, default_slot_number_base=self.settings.layout.slot_number_base)
+                else storage_view_slot_label(storage_view, slot_value, selected_profile=numbering or storage_view_profile, default_slot_number_base=self.settings.layout.slot_number_base)
             )
             # A layout bay the backing snapshot has no row for was not read: the
             # snapshot lists the live layout's bays, so this one is unknown, not
@@ -6194,6 +6199,12 @@ class InventoryService(
             return len(value) == 0
         return False
 
+    def printed_bay(self, slot: int, enclosure_id: str | None, *, guess: bool = False) -> str | None:
+        """The number printed on a bay of any shelf of this system (#2061)."""
+        shelf_id = enclosure_id or self._canonical_default_enclosure_id
+        options = self._canonical_enclosure_options or {}
+        return printed_bay_of_shelf(self.profile_registry, self.system, slot, shelf_id, options, guess=guess)
+
     SUDO_LED_BACKENDS = frozenset({"ssh", "scale_sg_ses", "quantastor_sg_ses"})
 
     def require_bootstrap_writes(self) -> None:
@@ -6217,11 +6228,11 @@ class InventoryService(
             snapshot = await self.get_snapshot(selected_enclosure_id=selected_enclosure_id)
             slot_view = next((item for item in snapshot.slots if item.slot == slot), None)
         if not slot_view:
-            raise self._led_pre_dispatch_error(f"Slot {slot:02d} is not present in the current snapshot.")
+            raise self._led_pre_dispatch_error(f"Slot {self.printed_bay(slot, selected_enclosure_id, guess=True)} is not present in the current snapshot.")
         if not slot_view.led_supported or not slot_view.led_backend:
             raise self._led_pre_dispatch_error(
                 slot_view.led_reason
-                or f"LED control is not available for slot {slot:02d} on this system."
+                or f"LED control is not available for slot {slot_view.slot_label} on this system."
             )
 
         async def dispatch_sudo_led() -> dict[str, Any]:
@@ -6287,7 +6298,7 @@ class InventoryService(
             if not isinstance(controller_id, int) or not isinstance(physical_index, int):
                 raise self._led_pre_dispatch_error(
                     slot_view.led_reason
-                    or f"Slot {slot:02d} is missing the BMC controller metadata required for identify LED control."
+                    or f"Slot {slot_view.slot_label} is missing the BMC controller metadata required for identify LED control."
                 )
             if requested_active is None:
                 raise self._led_pre_dispatch_error(
@@ -6306,7 +6317,7 @@ class InventoryService(
         else:
             raise self._led_pre_dispatch_error(
                 slot_view.led_reason
-                or f"LED backend {slot_view.led_backend!r} is not supported for slot {slot:02d}."
+                or f"LED backend {slot_view.led_backend!r} is not supported for slot {slot_view.slot_label}."
             )
         if invalidate_snapshot:
             self.invalidate_physical_enclosure_snapshot_cache(
@@ -7029,7 +7040,7 @@ class InventoryService(
             )
             slot_view = next((item for item in snapshot.slots if item.slot == slot), None)
             if not slot_view:
-                raise LocalServiceError(f"Slot {slot:02d} is not present in the current snapshot.")
+                raise LocalServiceError(f"Slot {self.printed_bay(slot, selected_enclosure_id, guess=True)} is not present in the current snapshot.")
             return await self._get_slot_smart_summary_for_slot_view(
                 slot_view,
                 allow_stale_cache=allow_stale_cache,
@@ -8604,7 +8615,7 @@ class InventoryService(
                 self._annotate_quantastor_slot_context(slots, raw_data, selected_system_id, platform_context)
         elif self.system.truenas.platform == "esxi":
             with perf_stage("inventory.esxi.build_platform_context"):
-                platform_context = self._build_esxi_platform_context(ssh_data)
+                platform_context = self._build_esxi_platform_context(ssh_data, slots)
                 self._annotate_esxi_smart_availability(slots, sources.get("ssh"))
         elif self.system.truenas.platform == "scale" and selected_meta.get("unmapped_ses_elements"):
             platform_context = {
@@ -8963,7 +8974,7 @@ class InventoryService(
                 api_enclosure_query_failed=raw_data.enclosure_query_failed,
                 bay_peer_devices=_bay_peer_devices(candidate, disk, disks_by_key),
             )
-            _warn_unmatched_mapping(warnings, mapping, disk, slot, "disk")
+            _warn_unmatched_mapping(warnings, mapping, disk, slot_view.slot_label, "disk")
             if slot_view.raw_status.get("pool_membership_conflict") is True:
                 conflict_warning = _CORE_POOL_MEMBERSHIP_CONFLICT_WARNING.format(slot_label=slot_view.slot_label)
                 if conflict_warning not in warnings:
@@ -9375,11 +9386,6 @@ class InventoryService(
         loaded_mappings = frame.loaded_mappings
         slot_views: list[SlotView] = []
         selected_meta = frame.selected_meta
-        if selected_profile.slot_number_base is not None:
-            # Same rule as the SES path: a chassis that prints its bays from 1
-            # (the UniFi NVRs, #1068) carries the label base on its profile.
-            # Only the label changes; slot indices and mapping keys do not.
-            selected_meta = {**selected_meta, "slot_number_base": selected_profile.slot_number_base}
         vendor_slot_candidates = (
             {} if layout_only else self._build_linux_vendor_slot_candidates(ssh_data, selected_option)
         )
@@ -9465,7 +9471,7 @@ class InventoryService(
                 api_topology_members=linux_topology_members,
                 api_enclosure_ids=set(),
             )
-            _warn_unmatched_mapping(warnings, mapping, disk, slot, "Linux device")
+            _warn_unmatched_mapping(warnings, mapping, disk, slot_view.slot_label, "Linux device")
             note_bay_readings(slot_view, bay_readings(
                 slot, selected_option.id, raw_slot_status, disks_by_key, disks_by_slot, {}, ssh_data, "linux",
             ), disk)
@@ -9473,7 +9479,7 @@ class InventoryService(
                 note_empty_bay(slot_view, "api", disk)
             slot_views.append(slot_view)
 
-        return frame.result(slot_views, selected_meta=selected_meta)
+        return frame.result(slot_views)
 
     def _correlate_esxi_host(
         self,
@@ -9721,7 +9727,7 @@ class InventoryService(
                 api_topology_members=esxi_topology_members,
                 api_enclosure_ids=set(),
             )
-            _warn_unmatched_mapping(warnings, mapping, disk, slot, "ESXi StorCLI member")
+            _warn_unmatched_mapping(warnings, mapping, disk, slot_view.slot_label, "ESXi StorCLI member")
             if bmc_disk is not None:
                 note_other_disk(slot_view, "bmc", [bmc_disk], disk)
             slot_views.append(slot_view)
@@ -9839,7 +9845,7 @@ class InventoryService(
                 api_topology_members={},
                 api_enclosure_ids=set(),
             )
-            _warn_unmatched_mapping(warnings, mapping, disk, slot, "BMC disk")
+            _warn_unmatched_mapping(warnings, mapping, disk, slot_view.slot_label, "BMC disk")
             slot_views.append(slot_view)
 
         return frame.result(slot_views)
@@ -9864,7 +9870,6 @@ class InventoryService(
         selected_option = frame.selected_option
         if selected_option is None:
             return frame.result([])
-        selected_profile = frame.selected_profile
         allow_legacy_mapping_fallback = frame.allow_legacy_mapping_fallback
         slot_count = frame.layout_slot_count
         # The candidate builders drop every slot index at or above the bound
@@ -9890,14 +9895,9 @@ class InventoryService(
             self.settings.layout.api_slot_number_base,
             resolve_physical_mapping_scope(selected_option.id),
         )
-        selected_meta = merge_enclosure_meta(self._enclosure_option_meta(selected_option), api_selected_meta)
+        selected_meta = merge_enclosure_meta(frame.selected_meta, api_selected_meta)
         selected_meta = merge_enclosure_meta(selected_meta, ssh_meta)
         selected_meta.update(self._enclosure_option_meta(selected_option))
-        if selected_profile is not None and selected_profile.slot_number_base is not None:
-            # Chassis such as the Dell MD1280 silk-screen their bays 1-based
-            # while SES device slot numbers stay 0-based; the profile carries
-            # the label base so the rendered bay numbers match the metal.
-            selected_meta["slot_number_base"] = selected_profile.slot_number_base
         slot_candidates = merge_slot_candidate_maps(ssh_candidates, api_candidates)
         api_topology_members = parse_pool_query_topology(raw_data.pools)
         api_enclosure_ids: set[str] = set()
@@ -9972,7 +9972,7 @@ class InventoryService(
                 api_enclosure_ids=api_enclosure_ids,
                 api_enclosure_query_failed=raw_data.enclosure_query_failed,
             )
-            _warn_unmatched_mapping(warnings, mapping, disk, slot, "disk")
+            _warn_unmatched_mapping(warnings, mapping, disk, slot_view.slot_label, "disk")
             slot_views.append(slot_view)
 
         bay_lights.finish(slot_views, bmc_available=self.bmc_service is not None)
@@ -10143,7 +10143,7 @@ class InventoryService(
                 api_topology_members=api_topology_members,
                 api_enclosure_ids=set(),
             )
-            _warn_unmatched_mapping(warnings, mapping, disk, slot, "Quantastor disk")
+            _warn_unmatched_mapping(warnings, mapping, disk, slot_view.slot_label, "Quantastor disk")
             slot_views.append(slot_view)
 
         bay_lights.finish(slot_views, bmc_available=self.bmc_service is not None)
@@ -11925,7 +11925,7 @@ class InventoryService(
             normalize_text(path.get("id")) or "",
         ))
 
-    def _build_esxi_platform_context(self, ssh_data: ParsedSSHData) -> dict[str, Any]:
+    def _build_esxi_platform_context(self, ssh_data: ParsedSSHData, slots: Iterable[SlotView] = ()) -> dict[str, Any]:
         sections: list[dict[str, Any]] = []
         controller = ssh_data.esxi_storcli_controller if isinstance(ssh_data.esxi_storcli_controller, dict) else {}
         basics = controller.get("Basics") if isinstance(controller.get("Basics"), dict) else {}
@@ -12083,6 +12083,7 @@ class InventoryService(
             sections.append(datastores)
 
         member_groups: list[dict[str, Any]] = []
+        printed_bays = storcli_printed_bays(slots)
         sed_capable_count = 0
         opal_like_count = 0
         for drive in sorted(
@@ -12096,7 +12097,7 @@ class InventoryService(
             slot = drive.get("slot") if isinstance(drive.get("slot"), int) else None
             slot_key = normalize_text(drive.get("slot_key"))
             title = (
-                f"Slot {slot:02d} ({slot_key})"
+                f"Slot {printed_bays.get(slot_key) or f'{slot:02d}'} ({slot_key})"
                 if slot is not None and slot_key
                 else f"Slot {slot:02d}" if slot is not None else slot_key or "Physical Member"
             )
@@ -14328,6 +14329,7 @@ class InventoryService(
             bay_counts={enclosure_id: option.slot_count for enclosure_id, option in offered.items()},
             has_assignment=assigned,
             reopenable_ids=reopenable,
+            printed_bay=partial(printed_bay_of_shelf, self.profile_registry, self.system, options=offered, guess=True),
         )
         if offered:
             # With no shelf reported there is nothing to compare against.
@@ -15877,6 +15879,7 @@ class InventoryService(
         stale_manual_mapping: bool = False,
         bay_peer_devices: Iterable[str] = (),
     ) -> SlotView:
+        slot_label = printed_bay_number(slot, enclosure_meta.get("slot_number_base"), self.settings.layout.slot_number_base)
         resolution_source = resolution_source or normalize_text(raw_slot_status.get("mapping_resolution_source"))
         stale_manual_mapping = stale_manual_mapping or raw_slot_status.get("stale_manual_mapping") is True
         device_names = raw_slot_status.get("device_names", []) if isinstance(raw_slot_status.get("device_names"), list) else []
@@ -16186,7 +16189,7 @@ class InventoryService(
             led_supported = False
             led_backend = None
             led_reason = (
-                f"Bay {slot:02d} is not tied to exactly one enclosure element, so its light cannot be switched safely."
+                f"Bay {slot_label} is not tied to exactly one enclosure element, so its light cannot be switched safely."
             )
         elif not enclosure_id and not ses_device:
             led_supported = False
@@ -16239,13 +16242,9 @@ class InventoryService(
             )
             enriched_raw_status["transport_address"] = linux_scsi_summary.get("transport_address")
 
-        label_base = enclosure_meta.get("slot_number_base")
-        if not isinstance(label_base, int):
-            label_base = self.settings.layout.slot_number_base
-
         return SlotView(
             slot=slot,
-            slot_label=f"{slot + label_base:02d}",
+            slot_label=slot_label,
             row_index=row_index,
             column_index=column_index,
             enclosure_id=enclosure_id,
@@ -16321,7 +16320,7 @@ class InventoryService(
                 filter(
                     None,
                     [
-                        f"{slot + label_base:02d}",
+                        slot_label,
                         device_name or "",
                         multipath.device_name if multipath else "",
                         " ".join(member.device_name for member in multipath.members) if multipath else "",

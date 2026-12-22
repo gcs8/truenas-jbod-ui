@@ -18,7 +18,7 @@ const layout = (id, slot_layout, slot_number_base = null) => ({
 });
 const PROFILES = [layout("zero", [[0, 1, 2, 3]], 0), layout("one", [[0, 1, 2, 3]], 1), layout("shifted", [[1, 2, 3, 4]], 0),
   layout("inherits", [[2, 3], [0, 1]]), layout("drawer", [[44, 45], [42, 43]], 1), layout("five", [[0, 1, 2]], 5),
-  layout("swapped", [[1, 0]], 0), layout("pair", [[0, 1]], 1)];
+  layout("swapped", [[1, 0]], 0), layout("pair", [[0, 1]], 1), { ...layout("by-hand", [[0, 1, 2, 3]], 1), manual_mapping_only: true }];
 
 function page({ siteFirstBay = 0, view = null } = {}) {
   const nodes = new Map(), bodies = [];
@@ -60,7 +60,7 @@ function page({ siteFirstBay = 0, view = null } = {}) {
     node("setup-storage-view-profile").value = view.profile_id || "";
   }
   const run = (steps) => steps.forEach(([name, value]) => (act[name] ? act[name](value) : set(`profile-builder-${name}`, value)));
-  return { node, run, set, bodies, state, paint: flushStorageViewRender,
+  return { node, run, set, bodies, state, renderStorageViews, paint: flushStorageViewRender,
     cells: () => [...node("profile-builder-preview-grid").innerHTML.matchAll(/cell">(-?\d+)</g)].map((match) => Number(match[1])) };
 }
 
@@ -153,4 +153,32 @@ test("bay names and M.2 sizes use the printed numbers and stay on their bay", ()
   assert.equal(card.node(SIZES).value, "2=2242");
   card.set(SIZES, "1=2230\n2=22110");
   assert.deepEqual(saved(card).slot_sizes, { 0: "2230", 1: "22110" });
+});
+
+test("a saved chassis view prints the numbers of the live shelf behind it (#2061)", () => {
+  // The main page draws the live shelf's bays, whatever layout the view has.
+  const view = { kind: "ses_enclosure", template_id: "ses-auto", profile_id: "zero", layout_overrides: { slot_labels: { 1: "Second" } } };
+  const printed = (live, { siteFirstBay = 0, profile_id = "zero" } = {}) => {
+    const p = page({ siteFirstBay, view: { ...view, profile_id } });
+    p.set(NAMES, `${p.node(NAMES).value}\n${Number(p.node(NAMES).value.split("=")[0]) + 1}=Third`);
+    p.state.systems = [{ id: "nas" }];
+    p.state.loadedSystemId = p.state.liveEnclosuresSystemId = "nas";
+    p.state.liveEnclosures = live.map((profile, index) => (profile === "virtual"
+      ? { id: "virtual-system:nas" } : { id: `shelf-${index}`, profile_id: profile }));
+    p.renderStorageViews();
+    p.paint();
+    // Names stay on their bay when the shelf's number arrives.
+    assert.deepEqual(JSON.parse(JSON.stringify(p.state.storageViews[0].layout_overrides.slot_labels)), { 1: "Second", 2: "Third" });
+    const html = p.node("setup-storage-view-preview-grid").innerHTML;
+    const first = Number(p.node(NAMES).value.split("=")[0]) - 1;
+    assert.match(html, new RegExp(`slot-label">${String(first).padStart(2, "0")}<[^]*slot ${first}<[^]*>Second<[^]*slot ${first + 1}<`));
+    return first;
+  };
+  assert.equal(printed([]), 0, "no shelf known: the view's own layout");
+  assert.equal(printed(["one"]), 1);
+  assert.equal(printed(["virtual", "one"]), 1);
+  assert.equal(printed(["runtime-shelf"], { siteFirstBay: 1 }), 1, "a shelf without a layout follows the site-wide setting");
+  assert.equal(printed(["inherits"], { profile_id: "one" }), 0);
+  assert.equal(printed(["one", "zero"]), 0, "shelves that count differently: the view's own layout");
+  assert.equal(printed(["zero"], { profile_id: "by-hand" }), 1, "bays assigned by hand don't follow the shelf");
 });

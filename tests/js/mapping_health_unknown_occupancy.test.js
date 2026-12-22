@@ -240,7 +240,7 @@ test("missing runtime rows are drawn unknown, not empty", () => {
 });
 
 test("the restore preview never calls an unread bay empty", () => {
-  const { mappingImportPreviewMessage } = load(["mappingImportPreviewMessage"]);
+  const { mappingImportPreviewMessage } = load(["mappingImportPreviewMessage"], "const formatSlotLabel = (slot) => String(slot).padStart(2, '0');");
   const warning = { enclosure_id: "enc-a", slot: 0, field: "serial", backup: "SANITIZED-BACKUP", current: null };
   const unread = mappingImportPreviewMessage({ disk_warnings: [{ ...warning, occupancy: "unknown" }] });
   assert.doesNotMatch(unread, /bay now empty|now holds a different disk/);

@@ -131,6 +131,7 @@ SHARDS: dict[str, tuple[str, ...]] = {
         "test_perf_harness_readiness",
         "test_placement_index",
         "test_platform_parity_fixtures",
+        "test_printed_bay_numbers",
         "test_private_qa_restore",
         "test_process_secrets",
         "test_profile_builder",

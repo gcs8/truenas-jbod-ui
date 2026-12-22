@@ -1213,7 +1213,7 @@ def build_router() -> APIRouter:
             logger.info(
                 "Locate light busy system=%s bay %s action=%s",
                 service.system.id,
-                slot,
+                service.printed_bay(slot, enclosure_id, guess=True),
                 payload.action.value,
             )
             headers = {"Retry-After": "2"}
@@ -1226,7 +1226,7 @@ def build_router() -> APIRouter:
             logger.info(
                 "Locate light refusal system=%s bay %s action=%s reason=%s (%s)",
                 service.system.id,
-                slot,
+                service.printed_bay(slot, enclosure_id, guess=True),
                 payload.action.value,
                 exc,
                 failure_log_fields(exc),
@@ -1380,7 +1380,8 @@ def build_router() -> APIRouter:
                     )
             except Exception as exc:  # noqa: BLE001 - surface as non-fatal warning.
                 led_may_have_changed = getattr(exc, "not_dispatched", False) is not True
-                log_failure(logger, "Mapping identify-light clear", exc, identifiers={"bay": str(slot)})
+                printed = service.printed_bay(slot, enclosure_id, guess=True)
+                log_failure(logger, "Mapping identify-light clear", exc, identifiers={"bay": str(printed)})
                 led_warning = "Saved mapping, but failed to clear the identify LED; see application logs."
 
         service.invalidate_physical_enclosure_snapshot_cache(
@@ -1632,9 +1633,9 @@ def build_router() -> APIRouter:
             layout_slots, layout_bounds = await resolve_read_layout_slots(service, enclosure_id)
         for slot in payload.slots:
             if slot < 0:
-                check_slot_bounds(slot, ())
+                check_slot_bounds(slot, (), service, enclosure_id)
             if layout_slots is not None:
-                check_slot_bounds(slot, layout_slots)
+                check_slot_bounds(slot, layout_slots, service, enclosure_id)
         add_perf_metadata(
             system_id=service.system.id,
             platform=service.system.truenas.platform,
