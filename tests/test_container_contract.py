@@ -18,6 +18,7 @@ import yaml
 
 from app.config import BMCConfig, TrueNASConfig
 from app.models.domain import QuantastorNodeDiscoveryRequest, SystemSetupRequest
+from scripts.check_public_docs import latest_published_release
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -397,7 +398,8 @@ class ContainerResourceContractTests(unittest.TestCase):
 
     def test_published_install_guides_stay_on_v0222_until_v0230_is_published(self) -> None:
         # Keep the historical test ID; advance both first-install pins together.
-        release = "v0.24.0"
+        release = latest_published_release(REPO_ROOT)
+        assert release is not None
         for relative_path in (
             "README.md",
             "wiki/Quick-Start.md",
@@ -498,7 +500,7 @@ class ContainerResourceContractTests(unittest.TestCase):
         restore_steps = " ".join(restore.split())
         ordered_markers = (
             "Supply the original passphrase",
-            "Select `Import Backup`",
+            "Select `Restore from backup`",
             "inspects the exact bytes",
             "Confirm that inspection",
             "short-lived, single-use receipt",
