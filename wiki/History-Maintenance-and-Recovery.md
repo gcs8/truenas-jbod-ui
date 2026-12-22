@@ -85,7 +85,8 @@ refresh does not overwrite fleet health with that message. If History restarts
 or lacks carried-forward failure or temperature evidence while previously
 recorded ESXi disks cannot be read, it leaves the affected fleet SMART evidence
 time empty and reports `degraded` until those disks are read again. A failed
-BMC read on the same host also degrades health (`bmc_untrusted`). To restore
+BMC read on the same host also degrades health (`bmc_untrusted`), and History
+skips the bay map if a bay that only the BMC can report was not read. To restore
 the map, install the matching Broadcom StorCLI VIB and, on ESXi 8, reboot the
 host.
 

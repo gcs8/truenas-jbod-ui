@@ -91,6 +91,28 @@ Good next steps:
 - confirm the SSH user can run the exact inventory commands shown in the admin
   setup page
 
+### BMC bays are unknown
+
+On `ipmi` systems, and on ESXi layouts that use the BMC's bay numbers, a bay
+is `Empty` only when a complete disk list was read. Otherwise it is `Unknown`,
+and a warning says what is missing:
+
+- **The BMC could not be read, or did not return the disks of a RAID
+  controller:** open the BMC's own storage page to see if it lists them, then
+  refresh.
+- **Disks fit no bay in this layout:** the BMC or RAID card uses other bay
+  numbers than the layout. Choose another enclosure layout in Admin, or find
+  the disk by its serial number at the chassis and assign the bay by hand.
+
+History keeps the last known disk of a bay that was not read.
+
+The app signs in to the BMC web page once per inventory refresh, light status
+check or light change, and signs out again. It waits at most three seconds for the
+sign-out. If the BMC doesn't answer it, that session stays open until the
+BMC's own session timeout. How many sessions a BMC allows depends on its
+firmware and is not documented here. If you can't sign in to a BMC page while
+the app is running, check its session list or session timeout.
+
 ### Legacy unscoped mappings after an upgrade
 
 Legacy `default:{slot}` mappings are used only when one system is configured and

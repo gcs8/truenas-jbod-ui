@@ -277,7 +277,7 @@ OCCUPANCY_READ_ALLOWLIST = {
     ("app/services/inventory.py", "InventoryService._build_slot_view"): (2, "producer: decides occupancy from raw evidence and sets presence_known"),
     ("app/services/ses_presence.py", "DescriptorPresence.append_address"): (1, "producer: combines votes in a raw SES descriptor, before any slot view"),
     ("app/services/inventory.py", "InventoryService._correlate_linux_host"): (1, "light notice only for an explicit empty reading; unread says nothing"),
-    ("app/services/inventory.py", "InventoryService._correlate_esxi_host"): (1, "producer: a whole StorCLI census decides raw empty evidence"),
+    ("app/services/bmc_bays.py", "DriveListCheck.settle"): (2, "producer: a whole BMC or StorCLI drive list decides raw empty evidence"),
     ("app/services/inventory.py", "InventoryService._merge_quantastor_ses_candidate"): (2, "producer: copies the SES candidate decision as one"),
     ("app/services/bay_lights.py", "slot_has_live_empty_evidence"): (2, "producer: raw hint dict feeding the empty gate"),
     ("app/services/inventory.py", "InventoryService._slot_identity_state"): (1, "identity key; unread groups with no-disk-known"),

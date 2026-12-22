@@ -7,7 +7,10 @@ import json
 import logging
 import re
 import ssl
+import threading
 import xml.etree.ElementTree as ET
+from collections.abc import Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
@@ -32,6 +35,9 @@ logger = logging.getLogger(__name__)
 
 SUPER_MICRO_STORAGE_PAGE = "/cgi/url_redirect.cgi?url_name=sys_storage"
 SUPER_MICRO_LOGIN_PATH = "/cgi/login.cgi"
+SUPER_MICRO_LOGOUT_PATH = "/cgi/logout.cgi"
+# The longest a page or a light change waits for the sign-out that follows it.
+BMC_SIGN_OUT_SECONDS = 3
 # Only the Redfish error object's message is kept, as the error's separate
 # remote reason; the body is never part of the error message.
 REDFISH_ERROR_BODY_LIMIT = 64 * 1024
@@ -114,6 +120,27 @@ class BMCInventory:
     drives: list[BMCDriveRecord] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     source_details: dict[str, Any] = field(default_factory=dict)
+    # Controllers the BMC counted but gave no drive list for.
+    unread_controllers: list[int] = field(default_factory=list)
+
+    @property
+    def drive_list_gap(self) -> str | None:
+        """What is missing from the drive list, or None when all of it was read.
+
+        The Redfish fallback names two fixed resources and can miss a RAID
+        controller, so it adds drives but never completes the list (#1979).
+        """
+        if self.unread_controllers:
+            plural = "s" if len(self.unread_controllers) > 1 else ""
+            return f"the BMC did not return the disks of RAID controller{plural} {', '.join(map(str, self.unread_controllers))}"
+        if self.source_details.get("web_xml_ok") is False:
+            return "the BMC did not return its disk list"
+        return None
+
+    @property
+    def drive_list_partial(self) -> bool:
+        """Drives are known to be missing from between the listed ones."""
+        return self.source_details.get("simple_storage_ok", not self.unread_controllers) is not True
 
 
 def _normalize_bmc_host(host: str) -> str:
@@ -379,37 +406,37 @@ class SupermicroBMCService:
         return uid_node.get("uid_status") == "1"
 
     def get_uid_status(self) -> bool:
-        opener, csrf = self._open_web_session()
-        return self._read_uid_status(opener, csrf)
+        with self._web_session() as (opener, csrf):
+            return self._read_uid_status(opener, csrf)
 
     def set_uid_active(self, active: bool) -> bool:
-        opener, csrf = self._open_web_session()
-        response = self._post_web_text(
-            opener,
-            "/cgi/op.cgi",
-            {"op": "misc_uid", "uid_setting": "1" if active else "0"},
-            csrf=csrf,
-            referer=self.base_url + SUPER_MICRO_STORAGE_PAGE,
-        )
-        if "ok" not in response.lower():
-            raise LocalServiceError("Supermicro BMC UID control did not confirm success.", category="response_invalid")
-        return self._read_uid_status(opener, csrf)
+        with self._web_session() as (opener, csrf):
+            response = self._post_web_text(
+                opener,
+                "/cgi/op.cgi",
+                {"op": "misc_uid", "uid_setting": "1" if active else "0"},
+                csrf=csrf,
+                referer=self.base_url + SUPER_MICRO_STORAGE_PAGE,
+            )
+            if "ok" not in response.lower():
+                raise LocalServiceError("Supermicro BMC UID control did not confirm success.", category="response_invalid")
+            return self._read_uid_status(opener, csrf)
 
     def set_drive_identify(self, controller_id: int, physical_index: int, active: bool) -> None:
-        opener, csrf = self._open_web_session()
-        root = self._post_web_xml(
-            opener,
-            csrf,
-            "/cgi/ipmi.cgi",
-            {
-                "op": "Set_BrcmStorCtrlPhyDrvLocate.XML",
-                "r": f"({int(controller_id)},{int(physical_index)})",
-                "active": "1" if active else "0",
-            },
-        )
-        result = root.find("RESULT")
-        if result is None or normalize_text(result.get("STATUS")) != "SUCCESS":
-            raise LocalServiceError("Supermicro BMC drive identify request did not return success.", category="response_invalid")
+        with self._web_session() as (opener, csrf):
+            root = self._post_web_xml(
+                opener,
+                csrf,
+                "/cgi/ipmi.cgi",
+                {
+                    "op": "Set_BrcmStorCtrlPhyDrvLocate.XML",
+                    "r": f"({int(controller_id)},{int(physical_index)})",
+                    "active": "1" if active else "0",
+                },
+            )
+            result = root.find("RESULT")
+            if result is None or normalize_text(result.get("STATUS")) != "SUCCESS":
+                raise LocalServiceError("Supermicro BMC drive identify request did not return success.", category="response_invalid")
 
     def _populate_redfish_inventory(self, inventory: BMCInventory) -> None:
         system_path = "/redfish/v1/Systems/1"
@@ -513,8 +540,8 @@ class SupermicroBMCService:
         # its byte budget with the inventory XML.
         token = _WEB_INVENTORY_BYTES.set(_ReplyByteBudget(BMC_MAX_INVENTORY_RESPONSE_BYTES))
         try:
-            opener, csrf = self._open_web_session()
-            self._read_web_inventory(inventory, opener, csrf)
+            with self._web_session() as (opener, csrf):
+                self._read_web_inventory(inventory, opener, csrf)
         finally:
             _WEB_INVENTORY_BYTES.reset(token)
 
@@ -544,6 +571,7 @@ class SupermicroBMCService:
         if uid_node is not None:
             inventory.uid_active = uid_node.get("uid_status") == "1"
 
+        inventory.unread_controllers = list(range(controller_count))
         for controller_id in range(controller_count):
             ctrl_info_root = self._post_web_xml(
                 opener,
@@ -603,6 +631,7 @@ class SupermicroBMCService:
                 drive = self._parse_web_drive_node(controller_id, physical_index, drive_node)
                 if drive is not None:
                     inventory.drives.append(drive)
+            inventory.unread_controllers.remove(controller_id)
 
         inventory.source_details["web_xml_ok"] = True
 
@@ -722,10 +751,55 @@ class SupermicroBMCService:
             )
         return payload
 
+    @contextmanager
+    def _web_session(self) -> Iterator[tuple[Any, str]]:
+        """One web session for one pass or one light change, always signed out (#2042)."""
+        opener, csrf = self._open_web_session()
+        try:
+            yield opener, csrf
+        finally:
+            self._close_web_session(opener, csrf)
+
+    def _close_web_session(self, opener: Any, csrf: str | None = None) -> None:
+        """Sign out and wait a few seconds at most. Never raises: the caller's result or error stands.
+
+        A socket timeout restarts with every byte, so a BMC that answers slowly
+        is left to a thread of its own. The page is only read by its headers.
+        """
+
+        def sign_out() -> None:
+            try:
+                headers = {"Referer": self.base_url + SUPER_MICRO_STORAGE_PAGE}
+                if csrf:
+                    headers["CSRF-TOKEN"] = csrf
+                request = Request(bmc_request_url(self.base_url, SUPER_MICRO_LOGOUT_PATH), headers=headers)
+                with opener.open(request, timeout=min(self.config.timeout_seconds, BMC_SIGN_OUT_SECONDS)):
+                    pass
+            except Exception as exc:  # noqa: BLE001 - the BMC ends the session on its own later.
+                logger.info("BMC web sign-out did not complete (%s).", type(exc).__name__)
+
+        worker = threading.Thread(target=sign_out, name="bmc-sign-out", daemon=True)
+        try:
+            worker.start()
+        except RuntimeError:
+            logger.info("BMC web sign-out could not start.")
+            return
+        worker.join(BMC_SIGN_OUT_SECONDS)
+
     def _open_web_session(self):
+        """Sign in and read the CSRF token. ``_web_session`` signs out again."""
         base_url = self._require_base_url(SUPER_MICRO_LOGIN_PATH)
         cookie_jar = http.cookiejar.CookieJar()
         opener = self._build_https_opener(cookie_jar)
+        try:
+            return opener, self._sign_in(opener, cookie_jar, base_url)
+        except BaseException:
+            # The cookie can arrive with a reply that is then refused or cut off.
+            if len(cookie_jar):
+                self._close_web_session(opener)
+            raise
+
+    def _sign_in(self, opener: Any, cookie_jar: http.cookiejar.CookieJar, base_url: str) -> str:
         login_body = urlencode({"name": self.config.username, "pwd": self.config.password}).encode("utf-8")
         request = Request(
             bmc_request_url(base_url, SUPER_MICRO_LOGIN_PATH),
@@ -749,7 +823,7 @@ class SupermicroBMCService:
         csrf_match = re.search(r'SmcCsrfInsert\s*\(\s*"CSRF-TOKEN"\s*,\s*"([^"]+)"', page)
         if not csrf_match:
             raise LocalServiceError("Supermicro BMC storage page did not expose a CSRF token.", category="response_invalid")
-        return opener, csrf_match.group(1)
+        return csrf_match.group(1)
 
     def _post_web_xml(self, opener, csrf: str, path: str, params: dict[str, Any]) -> ET.Element:
         text = self._post_web_text(opener, path, params, csrf=csrf, referer=self.base_url + SUPER_MICRO_STORAGE_PAGE)

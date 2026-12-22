@@ -1,0 +1,237 @@
+"""Which bays a BMC or RAID card drive list fills, and which it proves empty.
+
+A bay is empty only when the drive list that covers it was read in full and
+names no disk there. A list that was not read, or whose numbers don't fit the
+layout, leaves the bay unknown, and a warning says what is missing (#1979).
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable, Iterable, Mapping
+from typing import TYPE_CHECKING, Any
+
+from app.models.domain import SlotState, SlotView, slot_occupancy
+from app.services.parsers import canonicalize_ssh_command
+
+if TYPE_CHECKING:
+    from app.config import StorageViewConfig
+    from app.models.domain import StorageViewRuntimeView
+    from app.services.inventory import DiskRecord
+    from app.services.supermicro_bmc import BMCInventory
+
+BMC_SLOT_HINT_REGEX = re.compile(r"^bmc-slot:(\d+)$", re.IGNORECASE)
+BMC, RAID_CARD = "the BMC", "the RAID card"
+BMC_UNREAD = "the BMC could not be read"
+LIST_MISFIT = "the listed disks don't match this layout's bay numbers"
+RAID_LIST_UNREAD = "the RAID card's disk list was not read completely"
+# On the bays of a layout that the listed disks could not be placed in. They can
+# still be assigned by hand, unlike a bay that nobody read.
+UNPLACED_DISKS_KEY = "listed_disks_unplaced"
+SHOWN_ITEMS = 12
+
+
+def bmc_slot_numbers(hints: Iterable[Any]) -> list[int]:
+    matches = (BMC_SLOT_HINT_REGEX.fullmatch(str(hint).strip()) for hint in hints)
+    return [int(match.group(1)) for match in matches if match]
+
+
+def profile_bmc_slot_numbers(profile: Any) -> dict[int, int]:
+    """The BMC's number for each bay of a layout that names them."""
+    return {
+        slot: numbers[0]
+        for slot, hints in (getattr(profile, "slot_hints", {}) or {}).items()
+        if isinstance(slot, int) and isinstance(hints, list) and (numbers := bmc_slot_numbers(hints))
+    }
+
+
+def admit_bmc_bays(
+    bmc_disk_records: Iterable[DiskRecord],
+) -> tuple[dict[int, DiskRecord], dict[int, list[DiskRecord]]]:
+    """Split BMC drives into bay numbers one drive owns and bay numbers several report.
+
+    A bare ``bmc-slot:N`` hint names a bay number, not a controller or
+    shelf, so a number reported more than once identifies no single drive.
+    """
+    observed: dict[int, list[DiskRecord]] = {}
+    for disk in bmc_disk_records:
+        if isinstance(disk.slot, int):
+            observed.setdefault(disk.slot, []).append(disk)
+    admitted = {slot: rows[0] for slot, rows in observed.items() if len(rows) == 1}
+    ambiguous = {slot: rows for slot, rows in observed.items() if len(rows) > 1}
+    return admitted, ambiguous
+
+
+def record_ambiguous_bmc_bay(
+    raw_slot_status: dict[str, Any], warnings: list[str], bmc_slot_number: int, rows: list[DiskRecord],
+) -> None:
+    # Keep every rejected observation for diagnosis, but no top-level BMC
+    # coordinates: those are what make a bay offer the identify light.
+    raw_slot_status["bmc_observations"] = [
+        {"source": "supermicro_bmc", "serial": observed.serial,
+         "controller_id": observed.raw.get("bmc_controller_id"),
+         "enclosure_id": observed.raw.get("bmc_enclosure_id"), "slot": observed.slot,
+         "admission": "ambiguous-bay"}
+        for observed in rows
+    ]
+    warning = (
+        f"The BMC reported {len(rows)} drives at bay number {bmc_slot_number}, so that number is ambiguous: "
+        "it places no drive and offers no identify light."
+    )
+    if warning not in warnings:
+        warnings.append(warning)
+
+
+def bmc_list_gap(inventory: BMCInventory | None) -> str | None:
+    """What is missing from the BMC's drive list, or None when all of it was read."""
+    return BMC_UNREAD if inventory is None else inventory.drive_list_gap
+
+
+def raid_list_gap(drive_lists: Mapping[str, bool], ssh_commands: Iterable[str]) -> str | None:
+    """None when every StorCLI drive listing configured and run passed the parser's census check.
+
+    A bay such a list names no disk in is then empty, as before #1218. A
+    listing that failed that check or did not answer proves no absence.
+    """
+    configured = {
+        command for command in map(canonicalize_ssh_command, ssh_commands)
+        if re.fullmatch(r"storcli /(?:c\d+|call)/eall/sall show all J", command)
+    }
+    complete = bool(drive_lists) and all(drive_lists.values()) and configured <= drive_lists.keys()
+    return None if complete else RAID_LIST_UNREAD
+
+
+def mark_unread_view_bays(
+    views: Iterable[StorageViewConfig], runtime_views: Iterable[StorageViewRuntimeView],
+    bays: Iterable[SlotView], gap: str | None, raid_only_slots: Iterable[int | None], *, all_views: bool,
+) -> None:
+    """Saved views filled by BMC bay number: an open bay is empty only if the list behind it was complete.
+
+    ``raid_only_slots`` are the RAID card's own numbers where no BMC is set up.
+    They prove a bay taken, but the view can't show which disk it is.
+    """
+    gap = gap or (LIST_MISFIT if any(bay.raw_status.get(UNPLACED_DISKS_KEY) for bay in bays) else None)
+    numbers = {view.id: set(bmc_slot_numbers(view.binding.device_names)) for view in views}
+    raid_only = set(raid_only_slots)
+    for view in runtime_views:
+        named = numbers.get(view.id, set())
+        if view.source != "inventory_binding" or not (named or all_views):
+            continue
+        reason = gap or ("the RAID card lists a disk there that needs the BMC to be matched" if named & raid_only else None)
+        open_bays = [slot for slot in view.slots if slot_occupancy(slot) == "empty"]
+        if reason and open_bays:
+            for slot in open_bays:
+                slot.presence_known, slot.state = False, SlotState.unknown.value
+            view.warnings.append(f"{view.label}: {_unknown_text([slot.slot_label for slot in open_bays], reason)}")
+
+
+def bays_with_disk(slots: Iterable[SlotView]) -> int:
+    """Bays drawn with a disk. A BMC disk has no device name to count by (#2039)."""
+    return sum(
+        slot_occupancy(slot) == "present" and slot.non_identify_state != SlotState.empty.value for slot in slots
+    )
+
+
+def _some(items: Iterable[Any]) -> str:
+    texts = [str(item) for item in items]
+    more = len(texts) - SHOWN_ITEMS
+    return ", ".join(texts[:SHOWN_ITEMS]) + (f" and {more} more" if more > 0 else "")
+
+
+def _unknown_text(bays: list[str], reason: str) -> str:
+    one = len(bays) == 1
+    return (
+        f"Bay{'' if one else 's'} {_some(bays)} {'is' if one else 'are'} unknown, not empty: {reason}. "
+        "Check at the chassis before you pull or add a disk."
+    )
+
+
+def _lister(disk: DiskRecord) -> str:
+    return BMC if disk.raw.get("platform") == "bmc" else RAID_CARD
+
+
+class DriveListCheck:
+    """The drive list behind a layout, against the bay numbers of that layout.
+
+    ``bay_numbers`` has every bay the list covers; None is a bay whose number
+    isn't known. Only disks from ``assignable`` can be matched to an assignment
+    by hand. ``other_disks`` come from a source that numbers its bays
+    differently: they can lack a bay, but say nothing about this layout.
+    """
+
+    def __init__(
+        self,
+        disks: Iterable[DiskRecord],
+        bay_numbers: Mapping[int, int | None],
+        gap: str | None,
+        *,
+        proves_empty: bool = True,
+        assignable: str = BMC,
+        other_disks: Iterable[DiskRecord] = (),
+        views: Iterable[StorageViewConfig] = (),
+        shown_in_view: Callable[[DiskRecord], bool] = lambda _disk: False,
+    ) -> None:
+        self._numbers, self._gap, self._proves_empty = bay_numbers, gap, proves_empty
+        self._assignable = assignable
+        disks = list(disks)
+        self._listed = {disk.slot for disk in disks}
+        known = {number for number in bay_numbers.values() if number is not None}
+        known.update(number for view in views for number in bmc_slot_numbers(view.binding.device_names))
+        homeless = [disk for disk in disks if disk.slot not in known and not shown_in_view(disk)]
+        # A disk without a number can be in any bay. If no number fits, the
+        # list counts the bays in another way than this layout.
+        self.unplaceable = any(disk.slot is None for disk in homeless) or bool(disks and len(homeless) == len(disks))
+        self._homeless = homeless + [disk for disk in other_disks if not shown_in_view(disk)]
+
+    def occupancy(self, slot: int) -> bool | None:
+        """False for a bay that the list proves empty, None when it can't tell."""
+        number = self._numbers.get(slot)
+        if not self._proves_empty or self._gap or self.unplaceable or number is None or number in self._listed:
+            return None
+        return False
+
+    def settle(self, slot: int, raw_slot_status: dict[str, Any], disk: DiskRecord | None) -> None:
+        """Judge the bay once its reading and its saved assignment have been tried."""
+        if self.unplaceable:
+            raw_slot_status[UNPLACED_DISKS_KEY] = True
+        if disk is None:
+            if raw_slot_status["present"] is None:
+                raw_slot_status["present"] = self.occupancy(slot)
+        elif raw_slot_status["present"] is False and any(disk is other for other in self._homeless):
+            # The hardware puts this disk in no bay here, so nothing contradicts the assignment.
+            raw_slot_status["present"] = None
+
+    def warn(self, views: Iterable[SlotView], warnings: list[str]) -> None:
+        views = list(views)
+        shown = {
+            text.casefold() for view in views if slot_occupancy(view) == "present"
+            for text in (view.serial, view.device_name) if text
+        }
+        missing: dict[str, list[DiskRecord]] = {}
+        for disk in self._homeless:
+            if not any(text and text.casefold() in shown for text in (disk.serial, disk.device_name)):
+                missing.setdefault(_lister(disk), []).append(disk)
+        for lister, disks in missing.items():
+            numbers = [disk.slot for disk in disks if disk.slot is not None]
+            by_hand = lister == self._assignable and all(disk.serial for disk in disks)
+            if numbers:
+                one = len(numbers) == 1
+                warnings.append(
+                    f"{len(numbers)} disk{'' if one else 's'} listed by {lister} {'fits' if one else 'fit'} no bay in this "
+                    f"layout: number{'' if one else 's'} {_some(sorted(numbers))}. "
+                    f"Check the enclosure layout in Admin{', or assign the bay by hand' if by_hand else ''}."
+                )
+            if unnumbered := len(disks) - len(numbers):
+                one = unnumbered == 1
+                warnings.append(
+                    f"{unnumbered} disk{'' if one else 's'} listed by {lister} {'has' if one else 'have'} no bay number. "
+                    f"Find {'its bay' if one else 'their bays'} at the chassis{' and assign the bay by hand' if by_hand else ''}."
+                )
+        reason = self._gap or (LIST_MISFIT if self.unplaceable else None)
+        unread = [
+            view.slot_label for view in views
+            if view.slot in self._numbers and slot_occupancy(view) == "unknown"
+            and "bmc_observations" not in view.raw_status
+        ]
+        if reason and unread:
+            warnings.append(_unknown_text(unread, reason))
