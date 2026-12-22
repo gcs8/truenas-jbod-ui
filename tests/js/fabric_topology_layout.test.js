@@ -84,7 +84,7 @@ test("only Topology widens the page; the other four modes keep the capped column
   const css = topologyCss();
   assert.match(css, /body\.fabric-topology-mode \.fabric-page-shell\s*\{[^}]*max-width:\s*none/);
   const source = fs.readFileSync(path.join(H.ROOT, "app/static/sas_fabric_view.js"), "utf8");
-  assert.match(source, /classList\?\.toggle\("fabric-topology-mode", state\.mode === "topology"\)/);
+  assert.match(source, /classList\?\.toggle\("fabric-topology-mode", state\.mode === "topology" && !containerHidden\(\)\)/);
   assert.doesNotMatch(ROOT_CSS, /fabric-topology/, "style.css carries no Topology rules");
 });
 
