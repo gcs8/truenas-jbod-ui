@@ -276,3 +276,239 @@ test("public demo hides Storage Fabric by releasing Topology and clearing body m
   assert.equal(env.releaseCalls(), 2);
   assert.equal(env.body.classList.contains("fabric-topology-mode"), false);
 });
+
+const SAS_FABRIC_VIEW_SOURCE = fs.readFileSync(
+  path.join(ROOT, "app/static/sas_fabric_view.js"),
+  "utf8",
+);
+
+test("public demo loaded at ?mode=topology defers Topology init until #demo-storage-fabric is visible", () => {
+  const windowListeners = new Map();
+  const attachCalls = [];
+  const renderCalls = [];
+  const mountCalls = [];
+  let releaseCalls = 0;
+
+  function makeStubElement(id) {
+    const attrs = {};
+    const listeners = new Map();
+    return {
+      id,
+      innerHTML: "",
+      textContent: "",
+      value: "",
+      title: "",
+      hidden: false,
+      disabled: false,
+      inert: false,
+      href: "",
+      scrollTop: 0,
+      scrollLeft: 0,
+      dataset: {},
+      className: "",
+      style: { setProperty() {}, removeProperty() {} },
+      classList: makeClassList(),
+      options: [],
+      getAttribute(name) { return Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null; },
+      setAttribute(name, value) { attrs[name] = String(value); },
+      hasAttribute(name) { return Object.prototype.hasOwnProperty.call(attrs, name); },
+      addEventListener(type, handler) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(handler);
+      },
+      click() {
+        for (const handler of listeners.get("click") || []) handler({ currentTarget: this, target: this });
+      },
+      closest() { return null; },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+      focus() {},
+    };
+  }
+
+  const elements = new Map();
+  const getEl = (id) => {
+    if (!elements.has(id)) elements.set(id, makeStubElement(id));
+    return elements.get(id);
+  };
+
+  const page = getEl("demo-storage-fabric");
+  page.hidden = true;
+  const enclosure = makeStubElement("app-shell");
+  enclosure.hidden = false;
+  const backLink = getEl("fabric-back-button");
+  const refreshButton = getEl("fabric-refresh-button");
+  page.querySelectorAll = (selector) => (selector === "[data-fabric-back-link]" ? [backLink] : []);
+  page.querySelector = (selector) => (selector === "#fabric-refresh-button" ? refreshButton : null);
+
+  const systems = getEl("system-select");
+  systems.value = "demo-core";
+  const shelves = getEl("enclosure-select");
+  shelves.value = "enclosure:demo-enclosure-60";
+
+  const mapPanel = getEl("fabric-map-panel");
+  mapPanel.closest = (selector) => (selector === "[hidden]" && page.hidden ? page : null);
+  Object.defineProperty(mapPanel, "clientWidth", {
+    get() { return page.hidden ? 0 : 1440; },
+  });
+
+  const modeButtons = ["lanes", "impact", "trace", "disk", "topology"].map((mode) => {
+    const btn = getEl(`fabric-mode-${mode}`);
+    btn.dataset = { fabricMode: mode };
+    btn.setAttribute("aria-pressed", mode === "lanes" ? "true" : "false");
+    if (mode === "lanes") btn.classList.add("active");
+    return btn;
+  });
+  const topologyButton = getEl("fabric-mode-topology");
+
+  const body = { classList: makeClassList() };
+  const document = {
+    body,
+    activeElement: null,
+    baseURI: "http://example.test/demo/",
+    getElementById: (id) => getEl(id),
+    querySelector: (selector) => (selector === "body > .app-shell" ? enclosure : null),
+    querySelectorAll(selector) {
+      if (selector === "[data-fabric-mode]") return modeButtons;
+      if (selector === "[data-fabric-back-link]") return [backLink];
+      return [];
+    },
+    addEventListener() {},
+  };
+
+  const fabric = {
+    available: true,
+    platform: "core",
+    system_id: "demo-core",
+    selected_enclosure_id: "demo-enclosure-60",
+    controllers: [],
+    paths: [],
+    expanders: [],
+    enclosures: [],
+    nodes: [],
+    links: [],
+    traces: [],
+    aliases: [],
+    warnings: [],
+    sources: {},
+    raw: {},
+  };
+  const snapshot = {
+    selected_system_id: "demo-core",
+    selected_enclosure_id: "demo-enclosure-60",
+    systems: [{ id: "demo-core", label: "Demo" }],
+    enclosures: [{ id: "demo-enclosure-60", label: "Demo 60" }],
+    slots: [],
+  };
+
+  const location = {
+    search: "?mode=topology",
+    hash: "",
+    pathname: "/demo/",
+    href: "http://example.test/demo/?mode=topology",
+    origin: "http://example.test",
+  };
+  const history = {
+    state: null,
+    replaceState(_state, _title, url) {
+      location.hash = url;
+    },
+  };
+  const windowObj = {
+    location,
+    history,
+    innerHeight: 900,
+    scrollX: 0,
+    scrollY: 0,
+    scrollTo() {},
+    requestAnimationFrame(cb) { cb(); },
+    APP_BOOTSTRAP: {
+      snapshot,
+      preloadedSasFabric: fabric,
+      preloadedSmartSummariesBySlot: {},
+    },
+    SasFabricTopology: {
+      attach(...args) { attachCalls.push({ pageHidden: page.hidden, args }); },
+      render(_payload, options) {
+        renderCalls.push({ pageHidden: page.hidden, width: options.width, height: options.height });
+        return '<div class="fabric-topology"></div>';
+      },
+      mount() { mountCalls.push({ pageHidden: page.hidden }); },
+      release() { releaseCalls += 1; },
+      inspectorDetail() { return null; },
+    },
+    addEventListener(type, handler) {
+      if (!windowListeners.has(type)) windowListeners.set(type, []);
+      windowListeners.get(type).push(handler);
+    },
+  };
+
+  const dispatch = (type) => {
+    for (const handler of windowListeners.get(type) || []) handler({ persisted: false });
+  };
+
+  const sandbox = vm.createContext({
+    URLSearchParams,
+    URL,
+    console,
+    setTimeout,
+    clearTimeout,
+    AbortSignal,
+    AbortController,
+    HTMLInputElement: class {},
+    HTMLFormElement: class {},
+    HTMLSelectElement: class {},
+    HTMLDetailsElement: class {},
+    Element: class {},
+    fetch: () => new Promise(() => {}),
+    window: windowObj,
+    document,
+    location,
+    history,
+  });
+
+  vm.runInContext(PUBLIC_DEMO_FABRIC_SOURCE, sandbox, { filename: "public_demo_fabric.js" });
+  vm.runInContext(SAS_FABRIC_VIEW_SOURCE, sandbox, { filename: "sas_fabric_view.js" });
+
+  // 1. Immediately after load while #demo-storage-fabric is hidden: deferred.
+  assert.equal(page.hidden, true);
+  assert.equal(enclosure.hidden, false);
+  assert.equal(body.classList.contains("fabric-topology-mode"), false);
+  assert.equal(attachCalls.length, 0);
+  assert.equal(renderCalls.length, 0);
+  assert.equal(mountCalls.length, 0);
+  assert.equal(topologyButton.getAttribute("aria-pressed"), "true");
+  assert.equal(topologyButton.classList.contains("active"), true);
+
+  // 2. Open #demo-storage-fabric: attaches and renders at first visible dimensions.
+  location.hash = "#demo-storage-fabric";
+  dispatch("hashchange");
+  assert.equal(page.hidden, false);
+  assert.equal(enclosure.hidden, true);
+  assert.equal(body.classList.contains("fabric-topology-mode"), true);
+  assert.equal(attachCalls.length, 1);
+  assert.equal(attachCalls[0].pageHidden, false);
+  assert.deepEqual(renderCalls, [{ pageHidden: false, width: 1440, height: 900 * 0.78 }]);
+  assert.equal(mountCalls.length, 1);
+
+  // 3. Return to Enclosure, then re-open #demo-storage-fabric.
+  const releaseBeforeHide = releaseCalls;
+  location.hash = "#demo-open-fabric";
+  dispatch("hashchange");
+  assert.equal(page.hidden, true);
+  assert.equal(enclosure.hidden, false);
+  assert.equal(body.classList.contains("fabric-topology-mode"), false);
+  assert.equal(releaseCalls, releaseBeforeHide + 1);
+
+  location.hash = "#demo-storage-fabric";
+  dispatch("hashchange");
+  assert.equal(page.hidden, false);
+  assert.equal(enclosure.hidden, true);
+  assert.equal(body.classList.contains("fabric-topology-mode"), true);
+  assert.equal(attachCalls.length, 1);
+  assert.deepEqual(renderCalls, [
+    { pageHidden: false, width: 1440, height: 900 * 0.78 },
+    { pageHidden: false, width: 1440, height: 900 * 0.78 },
+  ]);
+  assert.equal(mountCalls.length, 2);
+});
