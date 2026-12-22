@@ -433,6 +433,52 @@ test("late LED completion cannot replace a newer shelf or its draft", async ({pa
  expect(errors).toEqual([]);
 });
 
+test("a light notice stands out, survives a failed automatic refresh and leaves with the shelf", async ({page}) => {
+  await page.clock.install();
+  await page.addInitScript(() => {
+    Object.defineProperty(window, "APP_BOOTSTRAP", {configurable: true, set(value) {
+      value.writePolicy = {enabled: true, mode: "network", reason: "Synthetic fixture write policy"};
+      value.snapshot.capabilities.write_rules_installed = {status: "available"};
+      value.snapshot.slots[0].led_supported = true;
+      value.snapshot.enclosures.push({...value.snapshot.enclosures[0], id: "enc-b", label: "Second Shelf"});
+      Object.defineProperty(window, "APP_BOOTSTRAP", {value, writable: true, configurable: true});
+    }});
+  });
+  await openFixture(page);
+  const original = await page.evaluate(() => structuredClone(window.APP_BOOTSTRAP.snapshot));
+  const notice = "Bay 00: the hardware reports disk SYNTHETIC-A at this light, but the page shows SYNTHETIC-B.";
+  await page.route("**/api/slots/0/led?**", route => {
+    const on = route.request().postDataJSON().action === "IDENTIFY";
+    return route.fulfill({contentType: "application/json", body: JSON.stringify({
+      ok: true, slot: 0, requested_active: on, identify_active: on, confirmed: true, ...(on ? {warning: notice} : {}),
+    })});
+  });
+  let failing = true, failed = 0;
+  await page.route("**/api/inventory?**", route => {
+    if (failing) { failed++; return route.fulfill({status: 500, contentType: "application/json", body: '{"detail":"synthetic"}'}); }
+    const selected = new URL(route.request().url()).searchParams.get("enclosure_id") || "enc-a";
+    return route.fulfill({contentType: "application/json", body: JSON.stringify({
+      ...original, selected_enclosure_id: selected, slots: original.slots.map(slot => ({...slot, enclosure_id: selected})),
+    })});
+  });
+  const status = page.locator("#status-text");
+  await page.locator('[data-led-action="IDENTIFY"]').click();
+  await expect(status).toContainText(notice);
+  await expect(status).toHaveCSS("color", "rgb(255, 228, 155)");
+  await page.clock.fastForward(15 * 60 * 1000);
+  await expect.poll(() => failed).toBeGreaterThan(0);
+  await page.clock.runFor(1000);
+  await expect(status).toContainText(notice);
+  await page.locator('[data-led-action="CLEAR"]').click();
+  await expect(status).toContainText("Locate light off");
+  await expect(status).not.toContainText(notice);
+  failing = false;
+  await page.locator('[data-led-action="IDENTIFY"]').click();
+  await expect(status).toContainText(notice);
+  await page.locator("#enclosure-select").selectOption("enclosure:enc-b");
+  await expect(status).toHaveText("Up to date.");
+});
+
 for (const underlying of ["healthy", "fault", "empty", "unknown", "unmapped"]) {
  for (const phase of ["local-toggle", "initial-prelit", "refresh-prelit",
    ...(underlying === "unknown" ? ["legacy-prelit", "invalid-prelit"] : [])]) {

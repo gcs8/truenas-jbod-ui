@@ -836,3 +836,53 @@ for (const [name, backing, slot, expected] of [
     assert.equal(target.enclosure_label, expected.enclosure_id.startsWith("storage-view:") ? "Boot" : "Backing Shelf");
   });
 }
+
+for (const [action, warning] of [["IDENTIFY", "Bay 00: synthetic notice."], ["IDENTIFY", undefined], ["CLEAR", undefined]]) {
+  test(`the page shows the notice of a light reply: ${action} ${warning}`, async () => {
+    const statuses = [];
+    const slot = {slot: 0, slot_label: "00", led_supported: true, state: "healthy", present: true};
+    const state = {snapshotMode: false, snapshot: {selected_system_id: "a", selected_enclosure_id: "one", slots: [slot]},
+      selectedSystemId: "a", selectedEnclosureId: "one", selectedSlot: 0, latestRefreshToken: 1, selectionEpoch: 0,
+      mappingDraftRevision: 0, snapshotReuseCache: {}, mutationsInFlight: {}, mutationResults: {}};
+    const c = load(["cloneJsonValue", "snapshotReuseCacheKey", "snapshotUpdatedMs", ...guardNames, "sendLedAction"], {
+      state, URLSearchParams, writeBlockedByPolicy: () => false, getSlotById: () => slot, renderAll() {}, handleWriteRejection() {},
+      setStatus: (message, tone) => statuses.push([message, tone]), locateLightSourceLabel: () => "synthetic enclosure",
+      sendScopedRequest: async () => ({ok: true, slot: 0, requested_active: action === "IDENTIFY", identify_active: action === "IDENTIFY", confirmed: true, warning}),
+    });
+    await c.sendLedAction(action);
+    assert.equal(statuses.at(-1)[0].endsWith("Bay 00: synthetic notice."), Boolean(warning));
+    assert.equal(statuses.at(-1)[1], warning ? "warning" : undefined);
+  });
+}
+
+test("only the person replaces a light notice, by acting or by picking another bay or shelf", () => {
+  const statusText = {textContent: "", dataset: {}};
+  const state = {selectedSystemId: "a", selectedEnclosureId: "one", selectedSlot: 0};
+  const c = load(["currentUiScopeKey", "setStatus", "dropLightNoticeOfAnotherBay"], {
+    state, statusText, setTextIfChanged: (node, text) => { node.textContent = text; },
+  });
+  const show = () => {
+    Object.assign(state, {selectedEnclosureId: "one", selectedSlot: 0});
+    c.setStatus("Light on. Synthetic notice.", "warning");
+    state.lightNotice = {scope: c.currentUiScopeKey(), slot: 0};
+  };
+  show();
+  c.setStatus("Refresh failed: synthetic", "error", true);
+  c.dropLightNoticeOfAnotherBay();
+  assert.deepEqual([statusText.textContent, statusText.dataset.tone], ["Light on. Synthetic notice.", "warning"]);
+  c.setStatus("Refreshing...");
+  c.setStatus("Up to date.", "info", true);
+  assert.equal(statusText.textContent, "Up to date.");
+  for (const move of [{selectedSlot: 1}, {selectedEnclosureId: "two"}]) {
+    show();
+    Object.assign(state, move);
+    c.dropLightNoticeOfAnotherBay();
+    assert.equal(statusText.textContent, "Ready.");
+  }
+  for (const name of ["selectSlot", "clearSelectedSlot"]) assert.match(helpers.functionSource(source, name), /renderDetail\(\)/);
+  assert.match(helpers.functionSource(source, "renderDetail"), /dropLightNoticeOfAnotherBay\(\)/);
+  for (const text of ["Up to date.", "Refresh failed", "Refresh result set aside"]) {
+    const call = helpers.functionSource(source, "refreshSnapshot").split("\n").find(line => line.includes(text));
+    assert.match(call, /, true\);$/);
+  }
+});

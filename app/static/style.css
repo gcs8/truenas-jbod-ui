@@ -962,6 +962,10 @@ textarea {
   color: #ffadad;
 }
 
+.status-text[data-tone="warning"] {
+  color: #ffe49b;
+}
+
 .status-text[data-tone="info"] {
   color: var(--muted);
 }
@@ -7174,6 +7178,10 @@ button.fabric-trace-crumb:hover {
 
   body {
     background: #fff;
+    color: #000;
+  }
+
+  .status-text[data-tone="warning"] {
     color: #000;
   }
 

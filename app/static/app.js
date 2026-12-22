@@ -3045,9 +3045,17 @@
     replaceLocationIfChanged(query ? `/?${query}` : "/");
   }
 
-  function setStatus(message, tone = "info") {
+  // `automatic` messages never replace the notice of a light that needs a check.
+  function setStatus(message, tone = "info", automatic = false) {
+    if (automatic && state.lightNotice) return;
+    state.lightNotice = null;
     setTextIfChanged(statusText, message);
     statusText.dataset.tone = tone;
+  }
+
+  function dropLightNoticeOfAnotherBay() {
+    const { scope, slot } = state.lightNotice || {};
+    if (scope && (scope !== currentUiScopeKey() || ![null, slot].includes(state.selectedSlot))) setStatus("Ready.");
   }
 
   function noteServerAppVersion(serverVersion) {
@@ -3062,7 +3070,7 @@
     state.appUpdated = updated;
     renderAppVersionNote();
     if (updated) {
-      setStatus("The app was updated. Reload this page.", "error");
+      setStatus("The app was updated. Reload this page.", "error", true);
     }
   }
 
@@ -9239,6 +9247,7 @@
   }
 
   function renderDetail() {
+    dropLightNoticeOfAnotherBay();
     const selectedStorageView = getSelectedStorageViewRuntime();
     const storageViewSlot = selectedStorageView ? getSelectedStorageViewRuntimeSlot(state.selectedSlot) : null;
     if (selectedStorageView) {
@@ -10923,7 +10932,7 @@
         return;
       }
       state.storageViewsRuntimeError = error.message || String(error);
-      setStatus(`Storage view refresh failed: ${state.storageViewsRuntimeError}. Retry storage views.`, "error");
+      setStatus(`Storage view refresh failed: ${state.storageViewsRuntimeError}. Retry storage views.`, "error", quiet);
     } finally {
       if (isCurrent()) {
         state.storageViewsRuntimeLoading = false;
@@ -11060,7 +11069,7 @@
         ? await readInventory()
         : await retryBusyRead(readInventory, {
           isCurrent: () => refreshToken === state.latestRefreshToken && (!completionIsCurrent || completionIsCurrent()),
-          onRetry: (attempt, delayMs) => setStatus(`${refreshStatusMessage(force, reason)} ${busyReadRetryMessage(attempt, delayMs)}`),
+          onRetry: (attempt, delayMs) => setStatus(`${refreshStatusMessage(force, reason)} ${busyReadRetryMessage(attempt, delayMs)}`, "info", true),
         });
       if (refreshToken !== state.latestRefreshToken || (completionIsCurrent && !completionIsCurrent())) {
         if (perfRun && state.uiPerf.currentRun?.id === perfRun.id) {
@@ -11072,7 +11081,7 @@
         if (perfRun && state.uiPerf.currentRun?.id === perfRun.id) {
           archiveUiPerfRun(perfRun, "mapping-draft");
         }
-        setStatus("Refresh result set aside because you started editing a bay while it ran.");
+        setStatus("Refresh result set aside because you started editing a bay while it ran.", "info", true);
         // A system or enclosure switch left the storage views loading; finish
         // that reload so the selector does not stay on "(previous)".
         if (state.storageViewsRuntimeLoading) {
@@ -11118,7 +11127,7 @@
       ensureHeatmapData();
       maybeFinalizeUiPerfRun(perfRun);
       if (!background) {
-        setStatus("Up to date.");
+        setStatus("Up to date.", "info", true);
       }
     } catch (error) {
       if (completionIsCurrent && !completionIsCurrent()) {
@@ -11139,7 +11148,7 @@
         markHistoryCachesStale(error);
         renderHistoryPanel();
         renderHeatmapControls();
-        setStatus(`Refresh failed: ${error.message || error}`, "error");
+        setStatus(`Refresh failed: ${error.message || error}`, "error", true);
       }
     } finally {
       state.refreshesInFlight = Math.max(0, state.refreshesInFlight - 1);
@@ -11183,11 +11192,14 @@
       originSnapshot?.selected_system_label || originSnapshot?.selected_system_id || mutation.systemId,
       originSnapshot?.selected_enclosure_label || originSnapshot?.selected_enclosure_id,
     ].filter(Boolean).join(" / ");
+    let notice = "";
     // Slot labels repeat across shelves. A result that lands after the
     // operator moved to another system or enclosure names where it came from.
     const reportLocate = (message, tone) => {
       const stillCurrent = mutation.scope === currentUiScopeKey() && inventoryScopeMatchesSelection();
-      setStatus(stillCurrent || !originLabel ? message : `${originLabel}: ${message}`, tone);
+      const text = notice ? `${message} ${notice}` : message;
+      setStatus(stillCurrent || !originLabel ? text : `${originLabel}: ${text}`, notice ? "warning" : tone);
+      if (notice) state.lightNotice = { scope: currentUiScopeKey(), slot: state.selectedSlot };
     };
     let retainedSnapshot = null;
     let succeeded = false;
@@ -11199,6 +11211,7 @@
         body: JSON.stringify({ action }),
       });
       succeeded = true;
+      notice = payload.warning || "";
       const patchResult = (snapshot) => {
         if (!snapshot || !Array.isArray(snapshot.slots) || typeof payload.identify_active !== "boolean") {
           return snapshot;

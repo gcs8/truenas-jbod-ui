@@ -202,10 +202,10 @@ def note_other_disk(view: SlotView, source: str, read: Iterable[DiskRecord], sho
     if not view.led_supported or shown is None or not disks or any(_same_disk(disk, shown) for disk in disks):
         return
     found = disks[0].serial or disks[0].device_name
-    _note_other_name(view, source, f"disk {found}" if found else "another disk", shown)
+    note_disk_name(view, source, f"disk {found}" if found else "another disk", shown)
 
 
-def _note_other_name(view: SlotView, source: str, found: str, shown: DiskRecord) -> None:
+def note_disk_name(view: SlotView, source: str, found: str, shown: DiskRecord) -> None:
     page = shown.serial or shown.device_name or "another disk"
     view.led_notices[source] = (
         f"Bay {view.slot_label}: the hardware reports {found} at this light, but the page shows {page}. {CHECK_SERIAL}"
@@ -220,6 +220,17 @@ def note_bay_readings(view: SlotView, readings: Iterable[BayReading], shown: Dis
         (api if reading.mapping_source.startswith("api-") else ses).append(reading.disk)
     note_other_disk(view, "api", api or ses, shown)
     note_other_disk(view, "ses", ses or api, shown)
+
+
+def note_empty_bay(view: SlotView, source: str, shown: DiskRecord | None) -> None:
+    """For a bay that this light's own source calls empty, not for one it didn't read."""
+    if view.led_supported and shown is not None:
+        note_disk_name(view, source, "no disk", shown)
+
+
+def _api_row_says_empty(row: Mapping[str, Any]) -> bool:
+    text = " ".join(str(row.get(key) or "") for key in ("status", "value", "value_raw")).lower()
+    return not row.get("device_hint") and any(word in text for word in ("not installed", "empty", "absent"))
 
 
 class BayLights:
@@ -264,6 +275,7 @@ class BayLights:
         }
         self.drives = {slot: bmc_drive_of(disk) for slot, disk in self.placed.items()}
         self.shown: dict[int, DiskRecord | None] = {}
+        self._api_empty = {slot for slot, bay in (api_bays or {}).items() if _api_row_says_empty(bay)}
         for slot, bay in (api_bays or {}).items():
             # The merged bay keeps the stronger SES name, or fills in the API's when SES has none.
             # The API's own light goes by the API's name, and the SES light doesn't.
@@ -333,7 +345,8 @@ class BayLights:
         for view, shown in unlit:
             drive, hint = self._bmc_drive_of(shown), self._serial_hints[view.slot]
             if (
-                drive is None or None in _position(drive) or positions[_position(drive)] != 1
+                view.slot in self._api_empty
+                or drive is None or None in _position(drive) or positions[_position(drive)] != 1
                 or id(shown) in read or shown_in[id(shown)] != 1 or self._placed_elsewhere(shown)
                 or _other_serial(hint, shown.serial)
             ):
@@ -350,12 +363,14 @@ class BayLights:
     def _note(self, view: SlotView, shown: DiskRecord | None) -> None:
         readings, hint = self.readings.get(view.slot, []), self._serial_hints.get(view.slot)
         note_bay_readings(view, readings, shown)
+        if view.slot in self._api_empty and not any(reading.mapping_source.startswith("api-") for reading in readings):
+            note_empty_bay(view, "api", shown)
         if view.slot in self.placed:
             note_other_disk(view, "bmc", [self.placed[view.slot]], shown)
-        if hint and not readings and shown is not None and _other_serial(hint, shown.serial):
+        if hint and not readings and view.slot not in self._api_empty and shown is not None and _other_serial(hint, shown.serial):
             # The bay reported a serial that belongs to no known disk.
             for source in ("api", "ses"):
-                _note_other_name(view, source, f"disk {hint}", shown)
+                note_disk_name(view, source, f"disk {hint}", shown)
 
 
 def _position(drive: DiskRecord) -> tuple[Any, Any]:

@@ -100,6 +100,7 @@ from app.services.bay_lights import (
     BayLights,
     bay_readings,
     note_bay_readings,
+    note_empty_bay,
     note_other_disk,
     point_light_at,
     slot_has_live_empty_evidence,
@@ -9467,6 +9468,8 @@ class InventoryService(
             note_bay_readings(slot_view, bay_readings(
                 slot, selected_option.id, raw_slot_status, disks_by_key, disks_by_slot, {}, ssh_data, "linux",
             ), disk)
+            if raw_slot_status.get("present") is False:
+                note_empty_bay(slot_view, "api", disk)
             slot_views.append(slot_view)
 
         return frame.result(slot_views, selected_meta=selected_meta)

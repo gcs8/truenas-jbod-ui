@@ -40,7 +40,7 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
     """Disk A is in bay 0 and disk B in bay 1. `ses` and `api` say what each source reads there."""
 
     def bays(self, platform, assigned=None, *, ses="AB", api="", bmc=True, ssh=True, listed=False, lit="", other_shelf="", no_shelf="",
-             serial_text=False):
+             serial_text=False, bay_1=None):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         system = SystemConfig(
@@ -72,7 +72,8 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
                     raw.disks[-1]["slot"] = api.index(letter)
             elif platform == "linux":
                 data.linux_blockdevices.append(dict(name=name, type="disk", path=f"/dev/{name}", serial=serial))
-                data.ubntstorage_disks.append(dict(node=name, slot=bay + 1, state="normal"))
+                data.ubntstorage_disks.append(dict(slot=2, state=bay_1) if bay_1 and bay else dict(
+                    node=name, slot=bay + 1, state="normal"))
             elif platform == "esxi" and letter in ses:
                 data.esxi_storcli_physical_drives.append(
                     dict(slot=bay, slot_key=f"252:{bay}", enclosure_id="252", serial=serial, state="Onln"))
@@ -86,7 +87,7 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
                        else dict(serial=f"SER_{letter}") if serial_text else dict(device_names=[f"sd{letter.lower()}"])),
                 ) for bay, letter in enumerate(ses)}))
         if listed or (platform == "core" and not ses.strip()):
-            raw.enclosures.append(dict(id=SHELF, label="Shelf", elements=[]))
+            raw.enclosures.append(dict(id=SHELF, label="Shelf", elements=[dict(slot=2, status=bay_1)] if bay_1 else []))
         if platform == "quantastor":
             raw.systems = [dict(id="node", name="Node")]
             raw.hw_enclosures = [dict(id=name, name=name, logicalId=name, storageSystemId="node") for name in (SHELF, "shelf-b")]
@@ -203,6 +204,24 @@ class BayLightTests(unittest.IsolatedAsyncioTestCase):
         self.bays("core", {1: "SER-B"}, listed=True, **setup)
         sent = await self.commands(1, api_fails=True)
         self.assertIn("sesutil locate -u /dev/ses0 11 on", sent[0])
+        self.assertNotIn("warning", self.replies[0])
+
+    async def test_a_light_at_an_empty_bay_says_so_only_when_the_hardware_does(self) -> None:
+        for platform, status, empty in [
+            ("core", "Not Installed", True), ("core", "Unknown", False), ("core", None, False),
+            ("linux", "nodisk", True), ("linux", " ", False),
+        ]:
+            with self.subTest(platform=platform, status=status):
+                slot = self.bays(platform, {1: "SER-A"}, ses="", bmc=False, listed=platform == "core", bay_1=status)[1]
+                await self.commands(1)
+                self.assertEqual(slot.serial, "SER-A")
+                self.assertEqual(self.replies[0].get("warning"), (
+                    f"Bay {slot.slot_label}: the hardware reports no disk at this light, but the page shows SER-A. "
+                    "Check the serial number before you pull a drive.") if empty else None)
+                self.assertNotIn("warning", self.replies[1])
+        # Without a disk on the page there is nothing to compare.
+        self.bays("core", ses="", bmc=False, listed=True, bay_1="Not Installed")
+        await self.commands(1)
         self.assertNotIn("warning", self.replies[0])
 
     def test_notices_stay_out_of_snapshots(self) -> None:
