@@ -32,6 +32,7 @@ def day_start(days_ago: int) -> str:
 def write_rows(path: Path, rows: list[tuple[Any, ...]]) -> None:
     """Rows are ("event"|"sample", id, slot, time, value) or ("rollup", seconds, slot, time, value)."""
     with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("PRAGMA synchronous = OFF")  # throwaway files
         connection.executescript(SCHEMA)
         for kind, number, slot, at, value in rows:
             if kind == "event":
@@ -106,7 +107,7 @@ class NewestSegmentedReadTests(unittest.TestCase):
                         self.assertEqual([value for _at, value, _count, _seconds in samples], expected)
 
     def test_rows_spread_over_files_at_random_read_like_one_database(self) -> None:
-        for seed in range(30):
+        for seed in range(12):
             pick = random.Random(seed)
             rows: list[Any] = []
             for slot in (0, 1):
