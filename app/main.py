@@ -52,6 +52,14 @@ from app.services.storage_writability import (
 )
 
 
+def _start_presence_lock(app: FastAPI) -> FolderPresenceLock:
+    presence_lock = FolderPresenceLock(".tnj-ui.lock")
+    app.state.ui_presence_lock = presence_lock
+    if presence_lock.check(app.state.data_directories):
+        logger.warning("%s", UI_SHARED_FOLDER_NOTICE)
+    return presence_lock
+
+
 def create_app() -> FastAPI:
     # A misspelled APP_SERVICE_ROLE stops startup, not every later API call (#1072).
     current_service_role()
@@ -70,10 +78,7 @@ def create_app() -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
-        presence_lock = FolderPresenceLock(".tnj-ui.lock")
-        app.state.ui_presence_lock = presence_lock
-        if presence_lock.check(app.state.data_directories):
-            logger.warning("%s", UI_SHARED_FOLDER_NOTICE)
+        presence_lock = _start_presence_lock(app)
         warm_task: asyncio.Task[None] | None = None
         release_task: asyncio.Task[None] | None = None
         if startup_settings.app.startup_warm_cache_enabled:
