@@ -45,19 +45,22 @@ except ValueError as exc:
     error = str(exc)
 settings = load_settings(create_directories=False)
 print(json.dumps({"saved": saved, "error": error, "systems": serialize_systems(settings), "profiles": serialize_profiles(settings),
-    "stored": {s.id: [s.truenas.api_key, s.ssh.password, s.bmc.password] for s in settings.systems}}))
+    "stored": {s.id: [s.truenas.api_key, s.ssh.password, s.bmc.password] for s in settings.systems},
+    "more": {s.id: [s.truenas.api_password, s.ssh.sudo_password] for s in settings.systems}}))
 `, config], { cwd: root, input: JSON.stringify(body), encoding: "utf8" }));
   }
 
   let start;
-  async function open(page, testInfo, { load = "a" } = {}) {
+  async function open(page, testInfo, { load = "a", keys = null, edit = null } = {}) {
+    const systems = [system("a"), system("b")];
+    edit?.(systems[0]);
     const config = testInfo.outputPath("config.yaml");
-    fs.writeFileSync(config, JSON.stringify({ systems: [system("a"), system("b")], default_system_id: "a" }));
+    fs.writeFileSync(config, JSON.stringify({ systems, default_system_id: "a" }));
     fs.writeFileSync(path.join(path.dirname(config), "profiles.yaml"), JSON.stringify({ profiles: Object.entries(layouts).map(([id, rows]) => layout(id, rows)) }));
-    const p = { live: [], candidates: [], posts: [], holdSaves: false, held: [], errors: [], config: (start ||= configStep(config)) };
+    const p = { live: [], candidates: [], posts: [], holdSaves: false, held: [], errors: [], keys, config: edit ? configStep(config) : (start ||= configStep(config)) };
     const state = () => ({ systems: p.config.systems, profiles: p.config.profiles, default_system_id: "a", ssh_keys: p.keys || [], admin: {}, runtime: { available: true, containers: [] },
       storage_view_templates: [{ id: "nvme-carrier-4", label: "Carrier 4", kind: "nvme_carrier", rows: 1, columns: 4, slot_count: 4 }] });
-    const html = (start.html ||= renderFixture(state()));
+    const html = edit || keys ? renderFixture(state()) : (start.html ||= renderFixture(state()));
     secrets.forEach((secret) => expect(html).not.toContain(secret));
     page.on("pageerror", (error) => p.errors.push(error.message));
     await page.route("**/*", async (route) => {
@@ -78,15 +81,17 @@ print(json.dumps({"saved": saved, "error": error, "systems": serialize_systems(s
       if (route.request().method() === "POST" && ["/api/admin/system-setup", "/api/admin/profiles"].includes(url.pathname)) {
         const body = route.request().postDataJSON();
         p.posts.push(body);
-        const answer = () => {
+        const answer = (refusal = null) => {
+          if (refusal) return json({ detail: refusal }, 400);
           p.config = configStep(config, body);
           if (p.config.error) return json({ detail: p.config.error }, 400);
           const row = (list) => list.find((item) => item.id === p.config.saved);
-          return json({ ok: true, updated_existing: false, system: row(p.config.systems), systems: p.config.systems, profile: row(p.config.profiles), profiles: p.config.profiles });
+          const { id, label, platform } = row(p.config.systems) || {};
+          return json({ ok: true, updated_existing: false, system: { id, label, platform }, systems: p.config.systems, profile: row(p.config.profiles), profiles: p.config.profiles });
         };
         return p.holdSaves ? void p.held.push(answer) : answer();
       }
-      if (url.pathname === "/api/admin/state") return json(state());
+      if (url.pathname === "/api/admin/state") return p.stateFails ? json({ detail: "Synthetic timeout" }, 503) : json(state());
       return json({ keys: p.keys || [], artifacts: [], orphaned_systems: [], content: "" });
     });
     await page.goto("https://admin.example.test/");
@@ -289,6 +294,176 @@ print(json.dumps({"saved": saved, "error": error, "systems": serialize_systems(s
     await expect(page.locator("#setup-ssh-key-path")).toHaveValue(/^\/synthetic\//);
     await p.save();
     expect(p.posts[0].ssh_key_path).toMatch(/^\/synthetic\//);
+    expect(p.errors).toEqual([]);
+  });
+
+  const listed = { name: "id_system_a", algorithm: "ssh-ed25519", fingerprint: "SHA256:synthetic", private_path: "/synthetic/id_system_a", runtime_private_path: "/synthetic/id_system_a", public_key: "synthetic" };
+  const saved = "Saved value retained unless replaced";
+
+  for (const [name, savedPath, shownMode] of [["a new system", null, "reuse"], ["a saved key", listed.private_path, "reuse"], ["a typed path", "/synthetic/typed", "manual"]]) {
+    test(`owner mixups: Create a new key never saves another key (${name}, #1971)`, async ({ page }, testInfo) => {
+      const p = await open(page, testInfo, { keys: [listed], edit: (a) => { a.ssh.key_path = savedPath || ""; } });
+      const [mode, box, banner] = ["#setup-ssh-key-mode", "#setup-ssh-key-path", "#admin-status-banner"].map((id) => page.locator(id));
+      if (!savedPath) {
+        await page.locator("#existing-system-reset-button").click();
+        await page.locator("#setup-system-label").fill("Fresh");
+        await page.locator("#setup-truenas-host").fill("https://fresh.example.test");
+        await page.locator("#setup-ssh-enabled").check();
+      }
+      // A new system starts with the first key of the list, a saved one with its own.
+      await expect(mode).toHaveValue(shownMode);
+      await expect(box).toHaveValue(savedPath || listed.private_path);
+      if (savedPath) {
+        await p.save();
+        expect(p.config.systems[0].ssh_key_path).toBe(savedPath);
+      }
+      const before = p.posts.length;
+      await mode.selectOption("generate");
+      await expect(box).toHaveValue(savedPath || "");
+      await page.locator("#setup-create-button").click();
+      await expect(banner).toContainText("Press Create key first");
+      expect(p.posts.length).toBe(before);
+      if (savedPath) {
+        // With SSH off there is no key to make, and the saved one stays.
+        await page.locator("#setup-ssh-enabled").uncheck();
+        await p.save();
+        expect(p.config.systems[0].ssh_key_path).toBe(savedPath);
+        await page.locator("#setup-ssh-enabled").check();
+      }
+      await mode.selectOption(shownMode);
+      await expect(box).toHaveValue(savedPath || listed.private_path);
+      await p.save();
+      expect(p.posts.pop().ssh_key_path).toBe(savedPath || listed.private_path);
+      expect(p.errors).toEqual([]);
+    });
+  }
+
+  test("owner mixups: a changed ID is a new system without the old shelves and drives (#2002)", async ({ page }, testInfo) => {
+    const p = await open(page, testInfo, { edit: (a) => {
+      a.view_order = ["view:a-one", "enclosure:shelf-a", "view:a-two"];
+      a.storage_views[0].binding = { mode: "serial", serials: ["SANITIZED-SAVED"] };
+    } });
+    const [id, order, serials, addAll, wide] = ["#setup-system-id", "#setup-view-order-list", "#setup-storage-view-serials", "#setup-storage-view-candidates-add-all-button", '#setup-storage-view-template option[value="profile:layout-wide"]'].map((name) => page.locator(name));
+    const drives = async (request) => request.respond({ system_id: "a", candidates: [{ candidate_id: "own", label: "Own A", recommended_binding: { serials: ["SANITIZED-A"] } }] });
+    const shown = async (yes) => {
+      await (yes ? expect(order) : expect(order).not).toContainText("Shelf a");
+      await expect(wide).toHaveCount(yes ? 0 : 1);
+      await expect(addAll).toBeEnabled({ enabled: yes });
+    };
+    await (await p.request(p.live, 0)).respond(p.shelf("a", "layout-wide"));
+    await drives(await p.request(p.candidates, 0));
+    await shown(true);
+    await serials.fill("SANITIZED-SAVED\nSANITIZED-TYPED");
+    await id.fill("a2");
+    await shown(false);
+    let asked = [p.live.length, p.candidates.length];
+    await page.locator("#setup-storage-view-template").selectOption("nvme-carrier-4");
+    await page.locator("#refresh-state-button").click();
+    await expect(page.locator("#admin-status-banner")).toContainText("Refreshed");
+    await settle(page);
+    expect([p.live.length, p.candidates.length]).toEqual(asked);
+    // The old ID brings its shelves and drives back; nothing typed is lost.
+    await id.fill("a");
+    await (await p.request(p.live, asked[0])).respond(p.shelf("a", "layout-wide"));
+    await drives(await p.request(p.candidates, asked[1]));
+    await shown(true);
+    await expect(serials).toHaveValue("SANITIZED-SAVED\nSANITIZED-TYPED");
+    page.on("dialog", (dialog) => dialog.accept());
+    await page.locator("#setup-bmc-enabled").uncheck();
+    await id.fill("a2");
+    await shown(false);
+    await order.locator('[data-view-order-key="view:a-one"][data-view-order-action="down"]').click();
+    for (let round = 0; round < 2; round += 1) {
+      await p.save();
+      expect(p.config.error).toBe(null);
+      const copy = p.config.systems.find((item) => item.id === "a2");
+      expect(copy.view_order).toEqual(["view:a-two", "view:a-one"]);
+      expect(copy.storage_views[0].binding.serials).toEqual(["SANITIZED-SAVED", "SANITIZED-TYPED"]);
+    }
+    expect(p.config.systems[0].view_order).toEqual(["view:a-one", "enclosure:shelf-a", "view:a-two"]);
+    expect(p.errors).toEqual([]);
+  });
+
+  test("owner mixups: saved secrets leave the boxes, unsaved text stays (#1971)", async ({ page }, testInfo) => {
+    const p = await open(page, testInfo);
+    const ids = ["api-key", "api-password", "ssh-password", "ssh-sudo-password", "bmc-password"];
+    const boxes = ids.map((name) => page.locator(`#setup-${name}`));
+    const dialogs = [];
+    page.on("dialog", (dialog) => { dialogs.push(dialog.message()); return dialog.dismiss(); });
+    const type = async (word) => { for (const [index, box] of boxes.entries()) await box.fill(`synthetic-${word}-${ids[index]}`); };
+    const values = () => Promise.all(boxes.map((box) => box.inputValue()));
+    const stored = () => [p.config.stored.a[0], p.config.more.a[0], p.config.stored.a[1], p.config.more.a[1], p.config.stored.a[2]];
+    const typed = (word) => ids.map((name) => `synthetic-${word}-${name}`);
+
+    p.holdSaves = true;
+    await type("refused");
+    await page.locator("#setup-create-button").click();
+    await expect.poll(() => p.held.length).toBe(1);
+    await p.held[0]("Synthetic refusal");
+    await expect(page.locator("#admin-status-banner")).toContainText("System setup failed");
+    expect(await values()).toEqual(typed("refused"));
+
+    // Text typed while the save runs belongs to the next save.
+    await page.locator("#setup-create-button").click();
+    await expect.poll(() => p.held.length).toBe(2);
+    await boxes[0].fill("synthetic-later-api-key");
+    await p.held[1]();
+    await expect(page.locator("#setup-create-button")).toBeEnabled();
+    await expect(boxes[0]).toHaveValue("synthetic-later-api-key");
+
+    p.holdSaves = false;
+    p.stateFails = true;
+    await type("new");
+    await p.save();
+    expect(await values()).toEqual(["", "", "", "", ""]);
+    for (const box of boxes) await expect(box).toHaveAttribute("placeholder", saved);
+    expect(stored()).toEqual(typed("new"));
+    // Also when the page could not refresh after that save.
+    await p.save();
+    expect(p.config.error).toBe(null);
+    expect(stored()).toEqual(typed("new"));
+
+    await page.locator("#setup-system-id").fill("a2");
+    const posts = p.posts.length;
+    await page.locator("#setup-create-button").click();
+    await expect.poll(() => dialogs.length).toBe(1);
+    expect(dialogs[0]).toContain("API key, SSH password, sudo password and BMC password");
+    expect(p.posts.length).toBe(posts);
+    expect(p.errors).toEqual([]);
+  });
+
+  test("owner mixups: a copy asks only for secrets it uses (#1971)", async ({ page }, testInfo) => {
+    const p = await open(page, testInfo, { edit: (a) => { a.ssh.sudo_password = "synthetic-sudo"; a.truenas.api_password = "synthetic-qs"; } });
+    const note = page.locator("#setup-api-secret-reentry-note");
+    const [ssh, bmc, platform] = ["#setup-ssh-enabled", "#setup-bmc-enabled", "#setup-platform"].map((id) => page.locator(id));
+    await page.locator("#setup-system-id").fill("a2");
+    await expect(note).toContainText("saved API key, SSH password, sudo password and BMC password can't");
+    await bmc.uncheck();
+    await expect(note).toContainText("saved API key, SSH password and sudo password can't");
+    await expect(page.locator("#setup-bmc-password")).toHaveAttribute("placeholder", "");
+    await ssh.uncheck();
+    await expect(note).toContainText("saved API key can't");
+    for (const [name, words] of [["quantastor", "saved API password can't"], ["linux", ""], ["ipmi", "saved BMC password can't"], ["proxmox", ""], ["core", "saved API key and BMC password can't"]]) {
+      await platform.selectOption(name);
+      await (words ? expect(note).toContainText(words) : expect(note).toBeEmpty());
+    }
+    expect(p.errors).toEqual([]);
+  });
+
+  test("owner mixups: another system starts without the last one's setup leftovers (#2002)", async ({ page }, testInfo) => {
+    const p = await open(page, testInfo);
+    page.on("dialog", (dialog) => dialog.accept());
+    await page.locator("#setup-ssh-key-mode").selectOption("generate");
+    await expect(page.locator("#setup-generate-key-name")).toHaveValue("id_a");
+    await page.locator("#setup-system-id").fill("a2");
+    await expect(page.locator("#setup-generate-key-name")).toHaveValue("id_a2");
+    await page.locator("#setup-bootstrap-user").evaluate((field) => { field.value = "admin-of-a"; });
+    await page.locator("#setup-tls-inspection-result").evaluate((line) => { line.textContent = "Inspected a.example.test."; });
+    await page.locator('[data-existing-system-id="b"]').click();
+    await page.locator("#setup-ssh-key-mode").selectOption("generate");
+    await expect(page.locator("#setup-generate-key-name")).toHaveValue("id_b");
+    await expect(page.locator("#setup-bootstrap-user")).toHaveValue("root");
+    await expect(page.locator("#setup-tls-inspection-result")).toContainText("Shows the certificate the server sends");
     expect(p.errors).toEqual([]);
   });
 };

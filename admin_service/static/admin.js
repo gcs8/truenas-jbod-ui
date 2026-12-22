@@ -1368,6 +1368,26 @@
     field.placeholder = savedSecretPlaceholder(configured);
   }
 
+  // Each saved secret: box, saved flag, plain key, name, and whether the form uses it now.
+  function secretFields() {
+    const platform = currentSetupPlatform();
+    const ssh = platform !== "proxmox" && Boolean(elements.setupSshEnabled?.checked);
+    const bmc = platform === "ipmi" || (platform !== "proxmox" && Boolean(elements.setupBmcEnabled?.checked));
+    return [
+      [elements.setupApiKey, "api_key_configured", "api_key", "API key", ["core", "scale"].includes(platform)],
+      [elements.setupApiPassword, "api_password_configured", "api_password", "API password", platform === "quantastor"],
+      [elements.setupSshPassword, "ssh_password_configured", "ssh_password", "SSH password", ssh],
+      [elements.setupSshSudoPassword, "ssh_sudo_password_configured", "ssh_sudo_password", "sudo password", ssh && platformSupportsSavedSudo()],
+      [elements.setupBmcPassword, "bmc_password_configured", "bmc_password", "BMC password", bmc],
+    ];
+  }
+
+  function redactSecretFields(system) {
+    secretFields().forEach(([field, configuredKey, legacyKey]) => {
+      setRedactedSecretField(field, savedSecretConfigured(system, configuredKey, legacyKey));
+    });
+  }
+
   function savedSecretPlaceholder(configured) {
     return configured ? "Saved value retained unless replaced"
       : state.loadedSystemId ? "Not visible to Admin" : "";
@@ -1428,29 +1448,24 @@
   function syncApiSecretReentry() {
     const system = getSystemById(state.loadedSystemId);
     const copying = Boolean(system) && !isEditingLoadedSystem();
-    const changed = copying || apiCredentialSettingsChanged(system);
+    const changed = !copying && apiCredentialSettingsChanged(system);
     const pending = [];
-    [
-      [elements.setupApiKey, "api_key_configured", "api_key", "API key", changed],
-      [elements.setupApiPassword, "api_password_configured", "api_password", "API password", changed],
-      [elements.setupSshPassword, "ssh_password_configured", "ssh_password", "SSH password", copying],
-      [elements.setupSshSudoPassword, "ssh_sudo_password_configured", "ssh_sudo_password", "sudo password", copying],
-      [elements.setupBmcPassword, "bmc_password_configured", "bmc_password", "BMC password", copying],
-    ].forEach(([field, configuredKey, legacyKey, label, unusable]) => {
+    secretFields().forEach(([field, configuredKey, legacyKey, label, used]) => {
       if (!field) {
         return;
       }
       const saved = savedSecretConfigured(system, configuredKey, legacyKey);
       const wasMarked = field.classList.contains("needs-reentry");
+      const unusable = copying ? used : changed && configuredKey.startsWith("api_");
       const needsReentry = Boolean(unusable && saved && !String(field.value || "").trim());
       field.classList.toggle("needs-reentry", needsReentry);
       if (needsReentry) {
         field.setAttribute("aria-invalid", "true");
         field.placeholder = `Enter the ${label} again before saving`;
         pending.push(label);
-      } else if (wasMarked) {
+      } else if (system || wasMarked) {
         field.removeAttribute("aria-invalid");
-        field.placeholder = savedSecretPlaceholder(saved);
+        field.placeholder = copying && saved ? "" : savedSecretPlaceholder(saved);
       }
     });
     const names = pending.join(", ").replace(/, ([^,]*)$/, " and $1");
@@ -1782,6 +1797,13 @@
       return `This certificate is not valid until ${formatTlsValidityDate(leaf.not_valid_before)}. Pinning it won't work yet. Check the server's clock or certificate dates, then trust it again.`;
     }
     return "";
+  }
+
+  function clearTlsInspection() {
+    state.tlsInspection = null;
+    if (elements.setupTlsInspectionResult) {
+      elements.setupTlsInspectionResult.textContent = "Shows the certificate the server sends so you can compare its fingerprint before trusting it.";
+    }
   }
 
   function renderTlsInspection() {
@@ -3377,27 +3399,34 @@
     return merged;
   }
 
+  // A copy can't show the old system's shelves, so it doesn't save them either.
+  function draftViewOrder() {
+    const saved = Array.isArray(state.viewOrder) ? state.viewOrder : [];
+    return saved.filter((key) => !state.loadedSystemId || isEditingLoadedSystem() || !key.startsWith("enclosure:"));
+  }
+
   function renderViewOrderEditor() {
     if (!elements.setupViewOrderList) return;
+    const savedOrder = draftViewOrder();
     const automaticOrder = currentAutomaticViewOrder();
     const entries = orderedAdminViewEntries(
       currentLiveEnclosures(),
       state.storageViews,
-      state.viewOrder,
+      savedOrder,
       automaticOrder || [],
     );
     // Without a saved order the list is only meaningful once the automatic
     // order has loaded; discovery order is not what the main page opens.
-    const movable = state.viewOrder.length > 0 || Array.isArray(automaticOrder);
+    const movable = savedOrder.length > 0 || Array.isArray(automaticOrder);
     if (elements.setupViewOrderStatus) {
-      elements.setupViewOrderStatus.textContent = state.viewOrder.length
+      elements.setupViewOrderStatus.textContent = savedOrder.length
         ? "Custom order. The first available entry opens by default."
         : movable
           ? "Automatic order: most occupied disks first; enclosures win ties."
           : "Automatic order: most occupied disks first. You can reorder once live enclosures load.";
     }
     if (elements.setupViewOrderResetButton) {
-      elements.setupViewOrderResetButton.disabled = state.viewOrder.length === 0;
+      elements.setupViewOrderResetButton.disabled = savedOrder.length === 0;
     }
     elements.setupViewOrderList.innerHTML = entries.length
       ? entries.map((entry, index) => `
@@ -3822,10 +3851,10 @@
     state.storageViewEditorValues = storageViewEditorValues();
   }
 
-  // Only the loaded system. The picker and a typed ID can name a system whose
-  // settings are not in this form (#2037).
+  // Only the loaded system, and only under its own ID: a changed ID is a new
+  // system (#2002). The picker can name one that is not in this form (#2037).
   function currentStorageViewSystemId() {
-    return getSystemById(state.loadedSystemId)?.id || "";
+    return isEditingLoadedSystem() ? getSystemById(state.loadedSystemId)?.id || "" : "";
   }
 
   function currentStorageViewTargetSystemId(storageView = getSelectedStorageView()) {
@@ -4777,6 +4806,15 @@
     return "id_truenas";
   }
 
+  // The name offered for a new key follows this form until someone types one.
+  function offerKeyName() {
+    const field = elements.setupGenerateKeyName;
+    if (field && elements.setupSshKeyMode?.value === "generate"
+      && (!normalizeKeyName(field.value) || field.value === state.offeredKeyName)) {
+      field.value = state.offeredKeyName = suggestedKeyName();
+    }
+  }
+
   function sshKeyOption(key) {
     return key.source === "external" ? `external:${key.name}` : key.name;
   }
@@ -4794,6 +4832,7 @@
     state.missingSshKeyId = id && !matching ? id : "";
     if (elements.setupSshExistingKey) elements.setupSshExistingKey.value = "";
     if (elements.setupSshKeyPath) elements.setupSshKeyPath.value = path;
+    if (elements.setupGenerateKeyName) elements.setupGenerateKeyName.value = "";
     if (!elements.setupSshKeyMode) return;
     if (!system) {
       elements.setupSshKeyMode.value = defaultKeyMode();
@@ -4926,13 +4965,15 @@
     }
     if (elements.setupSshKeyPath) {
       elements.setupSshKeyPath.readOnly = mode !== "manual";
-      if (mode === "none") {
+      // The list filled the box in; a typed path stays for "Type a path".
+      const listedKey = mode === "generate" && state.shownSshKeyMode === "reuse"
+        && elements.setupSshKeyPath.value !== (isEditingLoadedSystem() && getSystemById(state.loadedSystemId)?.ssh_key_path);
+      if (mode === "none" || listedKey) {
         elements.setupSshKeyPath.value = "";
       }
     }
-    if (elements.setupGenerateKeyName && mode === "generate" && !elements.setupGenerateKeyName.value.trim()) {
-      elements.setupGenerateKeyName.value = suggestedKeyName();
-    }
+    state.shownSshKeyMode = mode;
+    offerKeyName();
     renderSshKeyOptions(selected);
     if (mode === "reuse") {
       applySelectedKey();
@@ -5407,7 +5448,7 @@
     state.loadedSystemId = null;
     state.trustedLeafPath = null;
     state.selectedProfileId = "";
-    state.tlsInspection = null;
+    clearTlsInspection();
     state.lastTlsValidation = null;
     state.haNodes = [];
     state.haNodesLoading = false;
@@ -5451,11 +5492,10 @@
     }
     if (elements.setupProxmoxToken) elements.setupProxmoxToken.value = "";
     if (elements.setupProxmoxPin) elements.setupProxmoxPin.value = "";
-    setRedactedSecretField(elements.setupApiKey, false);
+    redactSecretFields(null);
     if (elements.setupApiUser) {
       elements.setupApiUser.value = "";
     }
-    setRedactedSecretField(elements.setupApiPassword, false);
     if (elements.setupBmcEnabled) {
       elements.setupBmcEnabled.checked = false;
     }
@@ -5465,7 +5505,6 @@
     if (elements.setupBmcUsername) {
       elements.setupBmcUsername.value = "";
     }
-    setRedactedSecretField(elements.setupBmcPassword, false);
     if (elements.setupBmcVerifySsl) {
       elements.setupBmcVerifySsl.checked = false;
     }
@@ -5488,8 +5527,6 @@
       elements.setupSshPort.value = "22";
     }
     loadSetupSshKey(null);
-    setRedactedSecretField(elements.setupSshPassword, false);
-    setRedactedSecretField(elements.setupSshSudoPassword, false);
     if (elements.setupSshStrictHostKey) {
       elements.setupSshStrictHostKey.checked = true;
     }
@@ -5627,17 +5664,10 @@
     if (elements.setupEnclosureFilter) {
       elements.setupEnclosureFilter.value = system.enclosure_filter || "";
     }
-    setRedactedSecretField(
-      elements.setupApiKey,
-      savedSecretConfigured(system, "api_key_configured", "api_key")
-    );
+    redactSecretFields(system);
     if (elements.setupApiUser) {
       elements.setupApiUser.value = system.api_user || "";
     }
-    setRedactedSecretField(
-      elements.setupApiPassword,
-      savedSecretConfigured(system, "api_password_configured", "api_password")
-    );
     if (elements.setupBmcEnabled) {
       elements.setupBmcEnabled.checked = Boolean(system.bmc_enabled);
     }
@@ -5647,10 +5677,6 @@
     if (elements.setupBmcUsername) {
       elements.setupBmcUsername.value = system.bmc_username || "";
     }
-    setRedactedSecretField(
-      elements.setupBmcPassword,
-      savedSecretConfigured(system, "bmc_password_configured", "bmc_password")
-    );
     if (elements.setupBmcVerifySsl) {
       elements.setupBmcVerifySsl.checked = Boolean(system.bmc_verify_ssl);
     }
@@ -5677,14 +5703,6 @@
     if (elements.setupSshPort) {
       elements.setupSshPort.value = String(system.ssh_port || 22);
     }
-    setRedactedSecretField(
-      elements.setupSshPassword,
-      savedSecretConfigured(system, "ssh_password_configured", "ssh_password")
-    );
-    setRedactedSecretField(
-      elements.setupSshSudoPassword,
-      savedSecretConfigured(system, "ssh_sudo_password_configured", "ssh_sudo_password")
-    );
     if (elements.setupSshStrictHostKey) {
       elements.setupSshStrictHostKey.checked = system.ssh_strict_host_key_checking !== false;
     }
@@ -5699,6 +5717,9 @@
     }
     if (elements.setupBootstrapEnabled) {
       elements.setupBootstrapEnabled.checked = false;
+    }
+    if (elements.setupBootstrapUser) {
+      elements.setupBootstrapUser.value = "root";
     }
     if (elements.setupBootstrapInstallSudo) {
       elements.setupBootstrapInstallSudo.checked = true;
@@ -5727,7 +5748,7 @@
     if (elements.setupEsxiHostPrepDetail) {
       elements.setupEsxiHostPrepDetail.textContent = "";
     }
-    state.tlsInspection = null;
+    clearTlsInspection();
     state.lastTlsValidation = null;
     if (elements.setupTlsCaFile) {
       elements.setupTlsCaFile.value = "";
@@ -5769,9 +5790,10 @@
     const sshEnabled = Boolean(elements.setupSshEnabled?.checked);
     const sshHost = normalizeConnectionHost(elements.setupSshHost?.value) || null;
     const sshKeyMode = normalizeKeyMode(elements.setupSshKeyMode?.value);
+    // A key that is still to be created has no path; the box can hold another key's (#1971).
     const sshKeyPath = sshKeyMode === "none"
       ? ""
-      : (elements.setupSshKeyPath?.value?.trim() || null);
+      : (sshKeyMode !== "generate" && elements.setupSshKeyPath?.value?.trim() || null);
     const bmcHost = normalizeConnectionHost(elements.setupBmcHost?.value) || null;
     const bmcEnabled = setupPlatformUsesBmcOnlyHost(platform) || Boolean(elements.setupBmcEnabled?.checked);
     const sshUser = elements.setupSshUser?.value?.trim() || null;
@@ -5809,7 +5831,7 @@
       ssh_user: sshUser,
       // Omission preserves an unbound or unavailable selection on unrelated
       // edits. Password only still sends an explicit empty string.
-      ssh_key_path: loadedSystem && sshKeyMode === "reuse" && !sshKeyPath ? undefined : sshKeyPath,
+      ssh_key_path: loadedSystem && ["reuse", "generate"].includes(sshKeyMode) && !sshKeyPath ? undefined : sshKeyPath,
       ssh_password: collectSecretField(elements.setupSshPassword, loadedSystem, "ssh_password_configured", "ssh_password", {
         preserve: preserveRedactedSecrets,
       }),
@@ -5866,7 +5888,7 @@
                 }
               : null,
         })),
-      view_order: Array.isArray(state.viewOrder) ? state.viewOrder.slice() : [],
+      view_order: draftViewOrder(),
       ...(platform === "proxmox" ? {
         token_id: elements.setupProxmoxToken?.value.trim(),
         tls_leaf_sha256: elements.setupProxmoxPin?.value.trim(),
@@ -8482,7 +8504,7 @@
       setBanner("System label and host are required before saving.", "error");
       return;
     }
-    if (payload.ssh_enabled && !payload.ssh_key_path && normalizeKeyMode(elements.setupSshKeyMode?.value) === "generate") {
+    if (payload.ssh_enabled && normalizeKeyMode(elements.setupSshKeyMode?.value) === "generate") {
       setBanner("Press Create key first, or choose another SSH key source.", "error");
       return;
     }
@@ -8524,11 +8546,16 @@
         body: JSON.stringify(payload),
       });
       requireMutationResult(validSystemSaveResult(result), "system save");
-      if (ownsDraft()) {
+      const savedThisDraft = ownsDraft();
+      // The next Save reads from this list which secrets are kept, also if the refresh below fails.
+      state.systems = result.systems;
+      if (savedThisDraft) {
         state.setupDirty = false;
         state.loadedSystemId = result.system?.id || state.loadedSystemId;
         // The server fills in or tidies the ID; the next Save must name this system.
         if (elements.setupSystemId) elements.setupSystemId.value = state.loadedSystemId;
+        state.viewOrder = payload.view_order;
+        redactSecretFields(getSystemById(state.loadedSystemId));
         state.trustedLeafPath = null;
         if (state.selectedExistingSystemId === selectedSystemId) {
           state.selectedExistingSystemId = result.system?.id || state.selectedExistingSystemId;
@@ -9083,7 +9110,8 @@
       syncApiSecretReentry();
     });
     [elements.setupSystemId, elements.setupApiKey, elements.setupApiPassword, elements.setupApiUser,
-      elements.setupSshPassword, elements.setupSshSudoPassword, elements.setupBmcPassword].forEach((field) => {
+      elements.setupSshEnabled, elements.setupSshPassword, elements.setupSshSudoPassword,
+      elements.setupBmcEnabled, elements.setupBmcPassword].forEach((field) => {
       field?.addEventListener("input", () => {
         syncApiSecretReentry();
       });
@@ -9460,15 +9488,12 @@
     elements.setupGenerateKeyName?.addEventListener("input", syncKeyHelp);
     elements.setupSshKeyPath?.addEventListener("input", syncKeyHelp);
     elements.setupTruenasHost?.addEventListener("change", () => {
-      state.tlsInspection = null;
+      clearTlsInspection();
       syncTlsServerNameHelp();
       renderTlsServerNameSuggestions();
       syncTlsTrustStatus();
       syncApiSecretReentry();
       renderTlsInspection();
-      if (elements.setupTlsInspectionResult) {
-        elements.setupTlsInspectionResult.textContent = "Shows the certificate the server sends so you can compare its fingerprint before trusting it.";
-      }
       const suggestedHost = suggestedConnectionHost();
       if (elements.setupSshEnabled?.checked && elements.setupSshHost && !elements.setupSshHost.value.trim()) {
         elements.setupSshHost.value = suggestedHost;
@@ -9479,9 +9504,7 @@
       if (elements.setupSshHostBmcWarning) {
         syncSshHostBmcWarning();
       }
-      if (elements.setupSshKeyMode?.value === "generate" && elements.setupGenerateKeyName && !normalizeKeyName(elements.setupGenerateKeyName.value)) {
-        elements.setupGenerateKeyName.value = suggestedKeyName();
-      }
+      offerKeyName();
       syncKeyHelp();
     });
     const handleSshHostEdit = () => {
@@ -9499,13 +9522,19 @@
     });
     [elements.setupSystemLabel, elements.setupSystemId].forEach((field) => {
       field?.addEventListener("input", () => {
-        if (elements.setupSshKeyMode?.value === "generate" && elements.setupGenerateKeyName && !normalizeKeyName(elements.setupGenerateKeyName.value)) {
-          elements.setupGenerateKeyName.value = suggestedKeyName();
-        }
+        offerKeyName();
         syncKeyHelp();
         updateCreateButton();
         renderExistingSystems();
       });
+    });
+    elements.setupSystemId?.addEventListener("input", () => {
+      if (!state.loadedSystemId) return;
+      // Its shelves and drives leave with the loaded ID and come back with it (#2002).
+      if (isEditingLoadedSystem() && state.liveEnclosuresSystemId !== state.loadedSystemId) {
+        void fetchLiveEnclosures({ quiet: true });
+      }
+      renderStorageViews();
     });
     elements.setupLoadRecommendedButton?.addEventListener("click", () => {
       const draftBefore = setupDraftSnapshot();
@@ -9566,7 +9595,7 @@
     elements.setupSshKeyPath.value = "";
   }
   if (elements.setupGenerateKeyName) {
-    elements.setupGenerateKeyName.value = suggestedKeyName();
+    elements.setupGenerateKeyName.value = state.offeredKeyName = suggestedKeyName();
   }
   if (elements.setupBootstrapUser && !elements.setupBootstrapUser.value.trim()) {
     elements.setupBootstrapUser.value = "root";
