@@ -377,7 +377,8 @@ its SHA-256 fingerprint on the storage box itself.
 - For a pinned system, choose **Show certificate** first, then pick
   **Replace saved certificate** to replace the pin or **Add for other
   controller** for an HA pair (up to four certificates in the pin file,
-  128 KiB total). Nobody needs to edit a PEM file by hand.
+  128 KiB total). Nobody needs to edit a PEM file by hand. On QuantaStor,
+  save the system first before running HA node discovery.
 - Importing a CA bundle, changing platform, switching to HTTP, or turning off
   certificate checks clears pinning when you save. Admin warns before a save
   turns pinning off.

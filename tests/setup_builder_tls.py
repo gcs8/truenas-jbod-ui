@@ -1,14 +1,19 @@
-"""Exercise the installer's real TLS handshakes against two ephemeral, localhost-only leaf certificates."""
+"""Exercise the installer's real TLS handshakes and container-style app verification."""
+import asyncio
 from contextlib import contextmanager
 import hashlib
 import importlib.util
 import io
+import json
+import os
 from pathlib import Path
 import socket
 import ssl
 import subprocess
+import sys
 import tempfile
 import threading
+from unittest.mock import patch
 
 
 def certificate(root, n, *, ca=None):
@@ -33,10 +38,10 @@ def certificate(root, n, *, ca=None):
     return context, pem.read_bytes()
 
 
-def ca_pair(root):
-    cert, key = root / 'ca.pem', root / 'ca.key'
+def ca_pair(root, name='ca'):
+    cert, key = root / f'{name}.pem', root / f'{name}.key'
     subprocess.run(['openssl', 'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256',
-                    '-nodes', '-days', '2', '-subj', '/CN=Fixture CA',
+                    '-nodes', '-days', '2', '-subj', f'/CN=Fixture {name}',
                     '-addext', 'basicConstraints=critical,CA:TRUE',
                     '-addext', 'keyUsage=critical,keyCertSign,cRLSign',
                     '-keyout', str(key), '-out', str(cert)],
@@ -48,9 +53,10 @@ def ca_pair(root):
 def server(contexts):
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
-        sock.listen(2)
+        sock.listen(4)
         sock.settimeout(15)
         calls = []
+
         def serve():
             for ctx in contexts:
                 peer, _ = sock.accept()
@@ -74,150 +80,298 @@ def check_certificate_confirmation(test, helper):
     assert spec and spec.loader
     tool = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(tool)
-    import os
     with tempfile.TemporaryDirectory() as temp:
-        a, pem = certificate(Path(temp), 1)
-        b, _ = certificate(Path(temp), 2)
+        root = Path(temp)
+        a, pem = certificate(root, 1)
+        b, _ = certificate(root, 2)
         shown = io.StringIO()
         with server([a, a, a]) as host:
-            saved = tool.confirm_leaf(host, None, lambda: 'yes', shown)
+            saved, pinned = tool.confirm_leaf(host, None, lambda: 'yes', shown)
+        test.assertTrue(pinned)
         test.assertEqual(ssl.PEM_cert_to_DER_cert(saved.decode()), ssl.PEM_cert_to_DER_cert(pem.decode()))
         digest = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem.decode())).hexdigest().upper()
         test.assertIn(':'.join(digest[i:i+2] for i in range(0, len(digest), 2)), shown.getvalue())
         test.assertIn('Example fixture 1', shown.getvalue())
-        with server([a, a, b]) as host, test.assertRaisesRegex(ValueError, 'changed|verify'):
-            tool.confirm_leaf(host, None, lambda: 'yes', shown)
+        with server([a, a, b]) as host, test.assertRaisesRegex(ValueError, "Trust this server's certificate"):
+            try:
+                tool.confirm_leaf(host, None, lambda: 'yes', shown, pins_leaf=False)
+            except ValueError as exc:
+                test.assertNotIn('Replace saved certificate', str(exc))
+                raise
+        with server([a, a, b]) as host, test.assertRaisesRegex(ValueError, 'Replace saved certificate.*Add for other controller'):
+            tool.confirm_leaf(host, None, lambda: 'yes', shown, pins_leaf=True)
         with server([a, a]) as host, test.assertRaisesRegex(ValueError, 'not accepted'):
             tool.confirm_leaf(host, None, lambda: 'no', shown)
         with server([b]) as host, test.assertRaisesRegex(ValueError, 'changed|verify'):
             tool.confirm_leaf(host, saved, lambda: test.fail('must not reprompt'), shown)
-        ca = ca_pair(Path(temp))
-        ca_leaf, _ = certificate(Path(temp), 3, ca=ca)
-        old_env = os.environ.get('SSL_CERT_FILE')
-        os.environ['SSL_CERT_FILE'] = str(ca[0])
+        ca = ca_pair(root)
+        ca_leaf, ca_pem = certificate(root, 3, ca=ca)
+        ca_other, _ = certificate(root, 4, ca=ca)
+        empty_dir = root / 'empty-certs'
+        empty_dir.mkdir()
+        ca_out = io.StringIO()
+        with patch.dict(os.environ, {'SSL_CERT_FILE': str(ca[0]), 'SSL_CERT_DIR': str(empty_dir)}):
+            with server([ca_leaf, ca_leaf]) as host:
+                ca_saved, ca_pinned = tool.confirm_leaf(
+                    host, None, lambda: test.fail('must not prompt for CA-trusted cert'), ca_out, pins_leaf=True,
+                )
+            test.assertFalse(ca_pinned)
+            test.assertEqual(ssl.PEM_cert_to_DER_cert(ca_saved.decode()), ssl.PEM_cert_to_DER_cert(ca_pem.decode()))
+            test.assertIn('config/storage-ca.pem', ca_out.getvalue())
+            test.assertNotIn('skipping', ca_out.getvalue())
+            with server([ca_leaf, ca_other]) as host, test.assertRaisesRegex(ValueError, 'changed|verify'):
+                tool.confirm_leaf(
+                    host, None, lambda: test.fail('must not prompt for CA-trusted cert'), ca_out, pins_leaf=True,
+                )
+
+
+def _setup_pkg(root, name):
+    folder = root / name
+    folder.mkdir(mode=0o700)
+    home = root / f'home-{name}'
+    home.mkdir(mode=0o700)
+    binary = folder / 'fake-bin'
+    binary.mkdir()
+    (binary / 'docker').write_text('#!/bin/sh\nprintf "called\\n" >> "$HOME/calls"\n')
+    (binary / 'docker').chmod(0o700)
+    return folder, home, binary
+
+
+def _run_install(folder, env, *, tty=False):
+    if tty:
+        return subprocess.run(['script', '-qefc', './install.sh', '/dev/null'], cwd=folder,
+                              input=b'yes\n', capture_output=True, timeout=15, env=env)
+    return subprocess.run(['./install.sh'], cwd=folder, stdin=subprocess.DEVNULL,
+                          capture_output=True, timeout=15, env=env)
+
+
+def _out(result):
+    return (result.stdout + result.stderr).decode('utf-8', 'replace')
+
+
+def _der(pem):
+    return ssl.PEM_cert_to_DER_cert(pem.decode('ascii') if isinstance(pem, bytes) else pem)
+
+
+def _app_connects(install_dir, server_ctx, container_ca, empty_dir):
+    from app.config import load_settings
+    from app.services import tls_context
+
+    dotenv = dict(
+        line.split('=', 1) for line in (install_dir / '.env').read_text().splitlines()
+        if line and not line.startswith('#')
+    )
+    if dotenv.get('TRUENAS_TLS_CA_BUNDLE_PATH') == '/app/config/storage-ca.pem':
+        dotenv['TRUENAS_TLS_CA_BUNDLE_PATH'] = str(install_dir / 'config/storage-ca.pem')
+    dotenv.update({
+        'APP_CONFIG_PATH': str(install_dir / 'config/config.yaml'),
+        'TRUENAS_API_KEY_FILE': str(install_dir / 'secrets/truenas_api_key'),
+        'SSL_CERT_FILE': str(container_ca),
+        'SSL_CERT_DIR': str(empty_dir),
+    })
+    tls_context._TLS_CONTEXT_CACHE.clear()
+    tls_context._pinned_context.cache_clear()
+    with patch.dict(os.environ, dotenv, clear=True):
+        cfg = load_settings(create_directories=False).systems[0].truenas
+        if cfg.tls_ca_bundle_path == '/app/config/storage-ca.pem':
+            cfg = cfg.model_copy(update={'tls_ca_bundle_path': str(install_dir / 'config/storage-ca.pem')})
+        ctx = tls_context.build_tls_client_context(cfg)
+
+    with server([server_ctx, server_ctx]) as origin:
+        port = int(origin.rsplit(':', 1)[1])
         try:
-            with server([ca_leaf]) as host:
-                test.assertIsNone(tool.confirm_leaf(host, None, lambda: test.fail('must not prompt for CA-trusted cert'), shown))
-        finally:
-            if old_env is None:
-                os.environ.pop('SSL_CERT_FILE', None)
-            else:
-                os.environ['SSL_CERT_FILE'] = old_env
+            with socket.create_connection(('127.0.0.1', port), timeout=5) as raw:
+                with ctx.wrap_socket(raw, server_hostname='127.0.0.1'):
+                    sock_ok = True
+        except ssl.SSLError:
+            sock_ok = False
+
+        async def connect_ssl_object():
+            try:
+                _reader, writer = await asyncio.open_connection('127.0.0.1', port, ssl=ctx, server_hostname='127.0.0.1')
+            except ssl.SSLError:
+                return False
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except OSError:
+                pass
+            return True
+
+        obj_ok = asyncio.run(connect_ssl_object())
+    assert sock_ok == obj_ok, f'SSLSocket={sock_ok} disagreed with SSLObject={obj_ok}'
+    return sock_ok
 
 
 def check_downloaded_installer(manifest):
-    import json
-    import os
     repo = Path(__file__).resolve().parents[1]
+    if str(repo) not in sys.path:
+        sys.path.insert(0, str(repo))
     make_zip = """
 const fs=require('node:fs'), model=require('./scripts/setup_builder/model'), archive=require('./scripts/setup_builder/zip');
 (async()=>{const m=JSON.parse(fs.readFileSync(process.argv[1],'utf8'));
 const pack=model.build(m,{...model.defaults(m),host:process.argv[2],key:'fixture only'},'unused');
 fs.writeFileSync(process.argv[3],archive.zip(await archive.seal(pack.files,m)));})().catch(()=>process.exit(1));
 """
+    base_data = json.loads(Path(manifest).read_text())
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
-        a, expected = certificate(root, 1)
-        b, rotated = certificate(root, 2)
-        for name, ctx, success in [('accepted', a, True), ('changed', b, False)]:
-            folder = root / name
-            folder.mkdir(mode=0o700)
-            home = root / ('home-' + name)
-            home.mkdir(mode=0o700)
-            binary = folder / 'fake-bin'
-            binary.mkdir()
-            (binary / 'docker').write_text('#!/bin/sh\nprintf "called\\n" >> "$HOME/calls"\n')
-            (binary / 'docker').chmod(0o700)
-            with server(([a, a, a, b, b, b, b] if success else [a, a, ctx])) as origin:
-                subprocess.run(['node', '-e', make_zip, manifest, origin, str(root / 'setup.zip')], cwd=repo, check=True)
-                subprocess.run(['unzip', '-q', str(root / 'setup.zip')], cwd=folder, check=True)
-                def install():
-                    return subprocess.run(['script', '-qefc', './install.sh', '/dev/null'], cwd=folder,
-                                          input=b'yes\n', capture_output=True, timeout=12,
-                                          env={'HOME': str(home), 'PATH': str(binary) + os.pathsep + '/usr/bin:/bin'})
-                result = install()
-                if success:
-                    installed = folder / 'installation/config/storage-ca.pem'
-                    witness = folder / 'installation/.accepted-storage.pem'
-                    assert installed.read_bytes() == expected == witness.read_bytes()
-                    blocked = install()
-                    assert blocked.returncode != 0 and installed.read_bytes() == expected == witness.read_bytes()
-                    witness.unlink()  # operator explicitly requests re-acceptance
-                    replacement = install()
-                    assert replacement.returncode == 0, 're-acceptance must work without --force'
-                    assert b'installation/.accepted-storage.pem' in blocked.stdout and b'./install.sh' in blocked.stdout
-                    assert installed.read_bytes() == rotated == witness.read_bytes()
-            installed = folder / 'installation/config/storage-ca.pem'
-            assert (result.returncode == 0) == success, result.stdout[-600:]
-            assert b'Example fixture 1' in result.stdout and b'SHA-256 fingerprint' in result.stdout
-            assert (home / 'calls').exists() == success
-            assert installed.exists() == success
-            if success:
-                assert ssl.PEM_cert_to_DER_cert(installed.read_text()) == ssl.PEM_cert_to_DER_cert(rotated.decode())
-                settings = (folder / 'installation/config/config.yaml').read_text()
-                assert 'verify_ssl: true' in settings and 'verify_ssl: false' not in settings
-                assert 'tls_pin_leaf' not in settings
-            else:
-                assert b'certificate changed' in result.stdout and b'Compare the new fingerprint' in result.stdout
-                assert b'Replace saved certificate' in result.stdout and b'Add for other controller' in result.stdout
-                assert not (folder / 'installation/.accepted-storage.pem').exists()
+        empty_dir = root / 'empty-certs'
+        empty_dir.mkdir()
+        public_ca = ca_pair(root, 'public-ca')
+        host_ca = ca_pair(root, 'host-ca')
+        host_bundle = root / 'host-ca-bundle.pem'
+        host_bundle.write_bytes(public_ca[0].read_bytes() + host_ca[0].read_bytes())
+        container_bundle = public_ca[0]  # omits host_ca on purpose
 
-        pin_manifest = root / 'pin-contract.json'
-        pin_data = json.loads(Path(manifest).read_text())
-        pin_data['pinsLeaf'] = True
-        pin_manifest.write_text(json.dumps(pin_data))
+        ss_1, ss_1_pem = certificate(root, 1)
+        ss_2, ss_2_pem = certificate(root, 2)
+        pub_1, pub_1_pem = certificate(root, 3, ca=public_ca)
+        pub_2, pub_2_pem = certificate(root, 4, ca=public_ca)
+        host_1, host_1_pem = certificate(root, 5, ca=host_ca)
+        host_2, host_2_pem = certificate(root, 6, ca=host_ca)
 
-        # Supporting release + self-signed cert pins it.
-        ss_folder = root / 'pin-self-signed'
-        ss_folder.mkdir(mode=0o700)
-        ss_home = root / 'home-pin-ss'
-        ss_home.mkdir(mode=0o700)
-        ss_bin = ss_folder / 'fake-bin'
-        ss_bin.mkdir()
-        (ss_bin / 'docker').write_text('#!/bin/sh\nprintf "called\\n" >> "$HOME/calls"\n')
-        (ss_bin / 'docker').chmod(0o700)
-        with server([a, a, a]) as origin:
-            subprocess.run(['node', '-e', make_zip, str(pin_manifest), origin, str(root / 'pin-ss.zip')], cwd=repo, check=True)
-            subprocess.run(['unzip', '-q', str(root / 'pin-ss.zip')], cwd=ss_folder, check=True)
-            res = subprocess.run(['script', '-qefc', './install.sh', '/dev/null'], cwd=ss_folder,
-                                 input=b'yes\n', capture_output=True, timeout=12,
-                                 env={'HOME': str(ss_home), 'PATH': str(ss_bin) + os.pathsep + '/usr/bin:/bin'})
-        assert res.returncode == 0, res.stdout[-600:]
-        ss_settings = (ss_folder / 'installation/config/config.yaml').read_text()
-        assert 'tls_pin_leaf: true' in ss_settings and (ss_folder / 'installation/config/storage-ca.pem').is_file()
+        def build_and_unpack(folder, mpath, origin, zip_name):
+            z = root / zip_name
+            subprocess.run(['node', '-e', make_zip, str(mpath), origin, str(z)], cwd=repo, check=True)
+            subprocess.run(['unzip', '-q', str(z)], cwd=folder, check=True)
 
-        # Supporting release + CA-trusted cert skips pinning so renewals keep working.
-        ca = ca_pair(root)
-        ca_1, _ = certificate(root, 4, ca=ca)
-        ca_2, _ = certificate(root, 5, ca=ca)
-        ca_folder = root / 'pin-ca-trusted'
-        ca_folder.mkdir(mode=0o700)
-        ca_home = root / 'home-pin-ca'
-        ca_home.mkdir(mode=0o700)
-        ca_bin = ca_folder / 'fake-bin'
-        ca_bin.mkdir()
-        (ca_bin / 'docker').write_text('#!/bin/sh\nprintf "called\\n" >> "$HOME/calls"\n')
-        (ca_bin / 'docker').chmod(0o700)
-        with server([ca_1, ca_2]) as origin:
-            subprocess.run(['node', '-e', make_zip, str(pin_manifest), origin, str(root / 'pin-ca.zip')], cwd=repo, check=True)
-            subprocess.run(['unzip', '-q', str(root / 'pin-ca.zip')], cwd=ca_folder, check=True)
-            ca_env = {'HOME': str(ca_home), 'SSL_CERT_FILE': str(ca[0]),
-                      'PATH': str(ca_bin) + os.pathsep + '/usr/bin:/bin'}
-            first_run = subprocess.run(['./install.sh'], cwd=ca_folder, stdin=subprocess.DEVNULL,
-                                       capture_output=True, timeout=12, env=ca_env)
-            rerun = subprocess.run(['./install.sh'], cwd=ca_folder, stdin=subprocess.DEVNULL,
-                                   capture_output=True, timeout=12, env=ca_env)
-        assert first_run.returncode == 0 and rerun.returncode == 0, (first_run.stderr, rerun.stderr)
-        ca_settings = (ca_folder / 'installation/config/config.yaml').read_text()
-        ca_dotenv = (ca_folder / 'installation/.env').read_text()
-        assert 'verify_ssl: true' in ca_settings
-        assert 'tls_pin_leaf' not in ca_settings
-        assert 'tls_ca_bundle_path' not in ca_settings
-        assert 'TRUENAS_TLS_CA_BUNDLE_PATH' not in ca_dotenv
-        assert not (ca_folder / 'installation/config/storage-ca.pem').exists()
-        assert not (ca_folder / 'installation/.accepted-storage.pem').exists()
+        def make_env(home, binary):
+            return {
+                'HOME': str(home),
+                'SSL_CERT_FILE': str(host_bundle),
+                'SSL_CERT_DIR': str(empty_dir),
+                'PATH': str(binary) + os.pathsep + '/usr/bin:/bin',
+            }
+
+        for tag, pins_leaf in [('v024', False), ('pin', True)]:
+            mpath = root / f'contract-{tag}.json'
+            mpath.write_text(json.dumps({**base_data, 'pinsLeaf': pins_leaf}))
+
+            # 1. Self-signed: install, renewal blocked, delete witness and re-accept without --force.
+            folder, home, binary = _setup_pkg(root, f'{tag}-ss')
+            env = make_env(home, binary)
+            with server([ss_1, ss_1, ss_1, ss_2, ss_2, ss_2, ss_2]) as origin:
+                build_and_unpack(folder, mpath, origin, f'{tag}-ss.zip')
+                first = _run_install(folder, env, tty=True)
+                assert first.returncode == 0, _out(first)
+                install = folder / 'installation'
+                ca_file, witness = install / 'config/storage-ca.pem', install / '.accepted-storage.pem'
+                assert _der(ca_file.read_bytes()) == _der(ss_1_pem) == _der(witness.read_bytes())
+                cfg = (install / 'config/config.yaml').read_text()
+                assert ('tls_pin_leaf: true' in cfg) == pins_leaf
+                assert 'verify_ssl: true' in cfg and 'verify_ssl: false' not in cfg
+                assert _app_connects(install, ss_1, container_bundle, empty_dir)
+                assert not _app_connects(install, ss_2, container_bundle, empty_dir)
+                blocked = _run_install(folder, env, tty=True)
+                assert blocked.returncode != 0
+                bout = _out(blocked)
+                assert 'installation/.accepted-storage.pem' in bout and './install.sh' in bout
+                if pins_leaf:
+                    assert 'Replace saved certificate' in bout and 'Add for other controller' in bout
+                else:
+                    assert "Trust this server's certificate" in bout and 'Replace saved certificate' not in bout
+                witness.unlink()
+                rerun = _run_install(folder, env, tty=True)
+                assert rerun.returncode == 0, _out(rerun)
+                assert _der(ca_file.read_bytes()) == _der(ss_2_pem) == _der(witness.read_bytes())
+                assert _app_connects(install, ss_2, container_bundle, empty_dir)
+                assert not _app_connects(install, ss_1, container_bundle, empty_dir)
+
+            # 2. Public CA (simulated): saved to storage-ca.pem without pinning; renewal works before and after rerun.
+            folder, home, binary = _setup_pkg(root, f'{tag}-pub')
+            env = make_env(home, binary)
+            with server([pub_1, pub_1, pub_2, pub_2]) as origin:
+                build_and_unpack(folder, mpath, origin, f'{tag}-pub.zip')
+                first = _run_install(folder, env)
+                assert first.returncode == 0, _out(first)
+                assert 'config/storage-ca.pem' in _out(first) and 'skipping' not in _out(first)
+                install = folder / 'installation'
+                ca_file, witness = install / 'config/storage-ca.pem', install / '.accepted-storage.pem'
+                assert _der(ca_file.read_bytes()) == _der(pub_1_pem) and not witness.exists()
+                cfg, dotenv = (install / 'config/config.yaml').read_text(), (install / '.env').read_text()
+                assert 'tls_pin_leaf' not in cfg and 'tls_ca_bundle_path: "/app/config/storage-ca.pem"' in cfg
+                assert 'TRUENAS_TLS_CA_BUNDLE_PATH=/app/config/storage-ca.pem' in dotenv
+                assert _app_connects(install, pub_1, container_bundle, empty_dir)
+                assert _app_connects(install, pub_2, container_bundle, empty_dir)  # renewal before rerun
+                rerun = _run_install(folder, env)
+                assert rerun.returncode == 0, _out(rerun)
+                assert _der(ca_file.read_bytes()) == _der(pub_2_pem) and not witness.exists()
+                assert _app_connects(install, pub_2, container_bundle, empty_dir)
+
+            # 3. Host-only CA (absent from container): saved to storage-ca.pem; app connects initially and after rerun.
+            folder, home, binary = _setup_pkg(root, f'{tag}-host')
+            env = make_env(home, binary)
+            with server([host_1, host_1, host_2, host_2]) as origin:
+                build_and_unpack(folder, mpath, origin, f'{tag}-host.zip')
+                first = _run_install(folder, env)
+                assert first.returncode == 0, _out(first)
+                assert 'config/storage-ca.pem' in _out(first) and 'skipping' not in _out(first)
+                install = folder / 'installation'
+                ca_file, witness = install / 'config/storage-ca.pem', install / '.accepted-storage.pem'
+                assert _der(ca_file.read_bytes()) == _der(host_1_pem) and not witness.exists()
+                cfg, dotenv = (install / 'config/config.yaml').read_text(), (install / '.env').read_text()
+                assert 'tls_pin_leaf' not in cfg and 'tls_ca_bundle_path: "/app/config/storage-ca.pem"' in cfg
+                assert 'TRUENAS_TLS_CA_BUNDLE_PATH=/app/config/storage-ca.pem' in dotenv
+                assert _app_connects(install, host_1, container_bundle, empty_dir)
+                assert not _app_connects(install, host_2, container_bundle, empty_dir)
+                rerun = _run_install(folder, env)
+                assert rerun.returncode == 0, _out(rerun)
+                assert _der(ca_file.read_bytes()) == _der(host_2_pem) and not witness.exists()
+                assert _app_connects(install, host_2, container_bundle, empty_dir)
+
+            # 4. N2: self-signed -> delete witness -> host-only CA succeeds without --force.
+            folder, home, binary = _setup_pkg(root, f'{tag}-n2')
+            env = make_env(home, binary)
+            extra = [ss_1, ss_1, ss_1] if pins_leaf else []
+            with server([ss_1, ss_1, ss_1, host_1, host_1, *extra]) as origin:
+                build_and_unpack(folder, mpath, origin, f'{tag}-n2.zip')
+                assert _run_install(folder, env, tty=True).returncode == 0
+                install = folder / 'installation'
+                (install / '.accepted-storage.pem').unlink()
+                moved = _run_install(folder, env)
+                assert moved.returncode == 0, _out(moved)
+                assert 'tls_pin_leaf' not in (install / 'config/config.yaml').read_text()
+                assert not (install / '.accepted-storage.pem').exists()
+                assert _der((install / 'config/storage-ca.pem').read_bytes()) == _der(host_1_pem)
+                assert _app_connects(install, host_1, container_bundle, empty_dir)
+                if pins_leaf:
+                    # Transition back: host-trusted -> self-signed restores pin without --force.
+                    back = _run_install(folder, env, tty=True)
+                    assert back.returncode == 0, _out(back)
+                    assert 'tls_pin_leaf: true' in (install / 'config/config.yaml').read_text()
+                    assert _der((install / '.accepted-storage.pem').read_bytes()) == _der(ss_1_pem)
+                    assert _app_connects(install, ss_1, container_bundle, empty_dir)
+                    assert not _app_connects(install, ss_2, container_bundle, empty_dir)
+
+        # 5. Person-edited files stay protected without --force.
+        pin_manifest = root / 'contract-pin.json'
+        folder, home, binary = _setup_pkg(root, 'protect-cfg')
+        env = make_env(home, binary)
+        with server([ss_1, ss_1, ss_1, host_1, host_1, ss_2, ss_2, ss_2]) as origin:
+            build_and_unpack(folder, pin_manifest, origin, 'protect-cfg.zip')
+            assert _run_install(folder, env, tty=True).returncode == 0
+            cfg_path = folder / 'installation/config/config.yaml'
+            cfg_path.write_text(cfg_path.read_text() + '# operator edit\n')
+            edited = cfg_path.read_bytes()
+            (folder / 'installation/.accepted-storage.pem').unlink()
+            for tty in (False, True):
+                refused = _run_install(folder, env, tty=tty)
+                assert refused.returncode != 0 and 'An installed file has changed' in _out(refused)
+                assert cfg_path.read_bytes() == edited
+
+        folder, home, binary = _setup_pkg(root, 'protect-ca')
+        env = make_env(home, binary)
+        with server([host_1, host_1, host_2, host_2]) as origin:
+            build_and_unpack(folder, pin_manifest, origin, 'protect-ca.zip')
+            assert _run_install(folder, env).returncode == 0
+            ca_path = folder / 'installation/config/storage-ca.pem'
+            ca_path.write_text(ca_path.read_text() + '# operator edit\n')
+            edited = ca_path.read_bytes()
+            refused = _run_install(folder, env)
+            assert refused.returncode != 0 and 'An installed file has changed' in _out(refused)
+            assert ca_path.read_bytes() == edited
 
 
 if __name__ == '__main__':
-    import sys
     check_downloaded_installer(sys.argv[1])

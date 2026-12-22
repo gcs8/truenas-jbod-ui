@@ -896,7 +896,10 @@ def build_router(admin_settings: Any) -> APIRouter:
         saved = next((item.truenas for item in settings.systems if item.id == payload.system_id), None)
         pin_leaf = saved is not None and saved.tls_pin_leaf
         if pin_leaf and (not payload.verify_ssl or payload.tls_ca_bundle_path != saved.tls_ca_bundle_path):
-            raise HTTPException(status_code=400, detail="Discovery requires the saved TLS certificate pin.")
+            raise HTTPException(
+                status_code=400,
+                detail="Discovery requires the saved TLS certificate pin. Save the system first to use a changed certificate.",
+            )
         try:
             config = TrueNASConfig(
                 host=payload.truenas_host,
