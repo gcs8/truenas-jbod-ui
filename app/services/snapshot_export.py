@@ -1712,6 +1712,10 @@ class SnapshotExportService:
             "window": history_window_hours if history_window_hours is not None else "all",
             "storage_view_runtime": self._dump_model_cached(storage_view_runtime, _dump_cache),
         }
+        storage_view_runtime = storage_view_runtime.model_copy(update={"views": [
+            view.model_copy(update={"slots": [slot for slot in view.slots if not slot.held_for_missing_drive]})
+            for view in storage_view_runtime.views
+        ]})
         history_cache_key = "storage-views|" + hashlib.sha1(
             json.dumps(cache_key_basis, sort_keys=True, separators=(",", ":")).encode("utf-8")
         ).hexdigest()
@@ -2567,7 +2571,7 @@ class SnapshotExportService:
             f"<style>\n{inline_css}\n</style>",
         )
         # Preserve the base template's load order in an offline copy.
-        for name in ("app_smart_formatters.js", "app_storage_view_tiles.js"):
+        for name in ("app_smart_formatters.js", "app_storage_view_tiles.js", "app_history_view_helpers.js"):
             src = f"{request.url_for('static', path=name)}?v={__version__}"
             html = self._replace_once(
                 html,
