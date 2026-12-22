@@ -1253,64 +1253,6 @@ class SavedViewStableSlotTests(unittest.TestCase):
             ],
         )
 
-        # Mixed bindings join aliases per live drive without positional zipping.
-        mixed_dev = self._view(mode="hybrid", serials=["SER-A"], device_names=["ada0", "ada1"])
-        r_dev = service._build_candidate_storage_view_runtime(
-            mixed_dev, snap, [
-                {"candidate_id": "a", "serial": "SER-A", "device_names": ["ada0"], "transport_address": "p0", "health": "ONLINE"},
-                {"candidate_id": "d1", "serial": None, "device_names": ["ada1"], "transport_address": "p1", "health": "ONLINE"},
-            ], set(),
-        )
-        self.assertEqual([(s.serial, s.device_name, s.state) for s in r_dev.slots[:2]], [("SER-A", "ada0", "matched"), (None, "ada1", "matched")])
-        self.assertEqual(r_dev.warnings, [])
-
-        mixed_pcie = self._view(mode="hybrid", serials=["SER-B"], pcie_addresses=["pA", "pB"])
-        r_pcie = service._build_candidate_storage_view_runtime(
-            mixed_pcie, snap, [
-                {"candidate_id": "pa", "serial": None, "device_names": ["ada0"], "transport_address": "pA", "health": "ONLINE"},
-                {"candidate_id": "b", "serial": "SER-B", "device_names": ["ada1"], "transport_address": "pB", "health": "ONLINE"},
-            ], set(),
-        )
-        self.assertEqual([(s.serial, s.transport_address, s.state) for s in r_pcie.slots[:2]], [("SER-B", "pB", "matched"), (None, "pA", "matched")])
-        self.assertEqual(r_pcie.warnings, [])
-
-        equal_len = self._view(mode="hybrid", serials=["SER-A"], pcie_addresses=["0000:51:00.0"])
-        r_eq = service._build_candidate_storage_view_runtime(
-            equal_len, snap, [
-                {"candidate_id": "a", "serial": "SER-A", "device_names": ["ada0"], "transport_address": "0000:50:00.0", "health": "ONLINE"},
-                {"candidate_id": "b", "serial": "SER-B", "device_names": ["ada1"], "transport_address": "0000:51:00.0", "health": "ONLINE"},
-            ], set(),
-        )
-        self.assertEqual([s.serial for s in r_eq.slots[:2]], ["SER-A", "SER-B"])
-
-        # Serial-less replacement on a saved device name never silently replaces an absent saved serial.
-        rep_view = self._view(mode="hybrid", serials=["SER-A"], device_names=["ada0"])
-        r_rep = service._build_candidate_storage_view_runtime(
-            rep_view, snap, [
-                {"candidate_id": "rep", "serial": None, "device_names": ["ada0"], "transport_address": "p0", "health": "ONLINE"},
-            ], set(),
-        )
-        self.assertEqual(
-            [(s.serial, s.device_name, s.state, s.presence_known) for s in r_rep.slots[:2]],
-            [("SER-A", None, "unknown", False), (None, "ada0", "matched", True)],
-        )
-        self.assertEqual(r_rep.warnings, ["NVMe Card (M2-1): saved drive SER-A not found."])
-
-        # In a tight 2-slot view, an unmatched secondary alias placeholder must not push a live drive off-screen.
-        two_slot = StorageViewConfig.model_validate({
-            "id": "pair-2", "label": "Pair", "kind": "boot_devices", "template_id": "satadom-pair-2",
-            "binding": {"mode": "hybrid", "serials": ["SER-A"], "device_names": ["ada0", "ada1"]},
-        })
-        r_two = service._build_candidate_storage_view_runtime(
-            two_slot, snap, [
-                {"candidate_id": "d1", "serial": None, "device_names": ["ada1"], "transport_address": "p1", "health": "ONLINE"},
-            ], set(),
-        )
-        self.assertEqual(
-            [(s.serial, s.device_name, s.state, s.presence_known) for s in r_two.slots],
-            [("SER-A", None, "unknown", False), (None, "ada1", "matched", True)],
-        )
-
         # A drive already claimed by an earlier view (even disabled) says "shown in another view".
         first = StorageViewConfig.model_validate({
             "id": "first", "label": "First", "kind": "nvme_carrier", "template_id": "nvme-carrier-4",
@@ -1323,6 +1265,87 @@ class SavedViewStableSlotTests(unittest.TestCase):
         views = service._serialize_storage_views_runtime(snap, [first, second], {snap.selected_enclosure_id: snap}, {snap.selected_enclosure_id: [all_cands[0]]})
         self.assertIn("shown in another view", views[1].slots[0].description or "")
         self.assertEqual(views[1].warnings, ["Second (M2-1): saved drive SER-A is shown in another view."])
+
+    def test_live_placement_transitions(self) -> None:
+        # A letter is the live candidate id, ? a display-only reservation, - a spare.
+        a, b, c, d = disks = [self._candidate(ch, i) for i, ch in enumerate("ABCD")]
+        n, m = self._candidate("N", 1), self._candidate("M", 3)
+        unnamed = dict(b, serial=None)
+        serials = [x["serial"] for x in disks]
+        paths = [x["transport_address"] for x in disks]
+        names = [x["device_names"][0] for x in disks]
+        full = dict(serials=serials, pcie_addresses=paths, device_names=names)
+        pair = dict(serials=serials[:2], pcie_addresses=paths[:2], device_names=names[:2])
+        mixed = dict(serials=serials[:1], device_names=names[:2])
+        pool = dict(mode="pool", pool_names=["fast"], serials=["OLD"])
+        esxi = dict(pcie_addresses=["C0 x4", "C1 x4"], device_names=["13:0", "13:1"])
+        left = dict(a, device_names=["13:0"], transport_address="C0 x4")
+        right = dict(b, device_names=["13:1"], transport_address="C1 x4")
+        # name, binding, before, initial slots, after, final slots, required warning fragments
+        cases: list[tuple[str, dict[str, Any], list[dict[str, Any]], str, list[dict[str, Any]], str, list[str]]] = [
+            ("death", full, disks, "ABCD", [d, a, c], "A?CD", ["SER-B"]),
+            ("replacement", full, disks, "ABCD", [n, c, d, a], "ANCD", ["SER-B"]),
+            ("two replacements, independent alias order", dict(full, pcie_addresses=paths[::-1], device_names=names[::-1]),
+             disks, "ABCD", [a, m, c, n], "ANCM", ["SER-B", "SER-D"]),
+            ("rename", pair, [a, b], "AB--", [dict(a, device_names=["nvd2"]), dict(b, device_names=["nvd3"])], "AB--", []),
+            ("move", pair, [a, b], "AB--", [a, dict(b, transport_address=paths[3])], "AB--", []),
+            ("one report per disk", pair, [a, b], "AB--", [b], "?B--", ["SER-A"]),
+            ("boot pair", pair, [a, b], "AB", [a, n], "AN", ["SER-B"]),
+            ("partial address", esxi, [left, right], "AB", [right, dict(left, transport_address=None)], "AB", []),
+            ("mixed names", mixed, [a, unnamed], "AB--", [unnamed], "?B--", ["SER-A"]),
+            ("tight mixed names", mixed, [a, unnamed], "AB", [unnamed], "?B", ["SER-A"]),
+            ("partial serial", mixed, [a, unnamed], "AB--", [dict(a, serial=None), unnamed], "AB--", ["SER-A"]),
+            ("independent addresses", dict(serials=["SER-B"], pcie_addresses=paths[:2]), [a, b], "BA--", [b, a], "BA--", []),
+            ("equal lengths", dict(serials=["SER-A"], pcie_addresses=[paths[1]]), [a, b], "AB--", [b, a], "AB--", []),
+            ("cold mixed", mixed, [unnamed], "?B", [a, unnamed], "AB", []),
+            ("cold replacement", full, [a, n, c, d], "ANCD", [a, n, c, d], "ANCD", ["SER-B", "different live drive"]),
+            ("cold ambiguous pair", full, [a, n, c, m], "ANCM", [c, a, m, n], "ANCM", ["SER-B", "SER-D", "Verify"]),
+            ("partial and death", esxi, [left, right], "AB", [dict(left, transport_address=None)], "A?", ["C1 x4"]),
+            ("device only", dict(device_names=names), disks, "ABCD", [a, d], "A??D", names[1:3]),
+            ("address only", dict(pcie_addresses=paths), disks, "ABCD", [a, d], "A??D", paths[1:3]),
+            ("serial-less replacement", dict(serials=serials[:1], device_names=names[:1]), [a], "A---",
+             [dict(n, serial=None, device_names=names[:1])], "N---", ["SER-A", "not reported"]),
+            ("single named pool", dict(mode="pool", pool_names=["fast"], serials=["OLD"]), [a], "A", [n], "N", []),
+            ("two holes, one replacement", full, disks, "ABCD", [a, n, c], "ANC?", ["SER-B", "SER-D"]),
+            ("pool death", pool, disks, "ABCD", [a, c, d], "A-CD", []),
+            ("pool replacement", pool, disks, "ABCD", [a, c, d, n], "ANCD", []),
+            ("unnamed pool", dict(mode="pool", serials=serials[1::-1]), [a, b], "BA", [a], "?A", ["SER-B"]),
+            ("addresses plus pool", dict(pcie_addresses=paths, pool_names=["fast"]), disks, "ABCD",
+             [a, c, d, dict(n, transport_address=None)], "ANCD", [paths[1]]),
+            ("mixed holes", dict(serials=serials[:1], pcie_addresses=paths[1:], pool_names=["fast"]), disks, "ABCD",
+             [c, d, dict(n, transport_address=None)], "?NCD", ["SER-A"]),
+            ("serial overflow", dict(serials=["OLD", *serials]), [a, b, c], "?ABC", disks, "DABC", ["OLD"]),
+            ("live overflow", pool, disks, "ABCD", [*disks, self._candidate("E", 4)], "ABCD", ["SER-E", "not shown"]),
+            ("claimed", dict(full, pool_names=["fast"]), disks, "ABCD", [*disks, n], "?N??", ["shown in another view"]),
+        ]
+        for mode in ("auto", "hybrid"):
+            cases.append((mode, dict(mode=mode, serials=serials, pool_names=["fast"]),
+                          disks, "ABCD", [a, n, c, d], "ANCD", ["SER-B"]))
+        for name, binding, before, initial, after, final, expected in cases:
+            with self.subTest(transition=name):
+                service = self._service()
+                view = self._view(**{"mode": "hybrid", **binding})
+                if len(initial) == 1:
+                    view.kind, view.template_id = "boot_devices", "embedded-boot-media-1"
+                if len(initial) == 2:
+                    view.kind, view.template_id = ("boot_devices", "satadom-pair-2") if binding != esxi else (
+                        "nvme_carrier", "aoc-slg4-2h8m2-2")
+                for live, slots in ((before, initial), (after, final)):
+                    claimed = set(serials) if name == "claimed" and live is after else set()
+                    runtime = service._build_candidate_storage_view_runtime(view, _snapshot(), live, claimed)
+                    self.assertEqual("".join(slot.candidate_id[-1] if slot.candidate_id else
+                                             "?" if slot.state == "unknown" else "-" for slot in runtime.slots), slots)
+                    for slot in runtime.slots:
+                        if slot.candidate_id:
+                            row = next(item for item in live if item["candidate_id"] == slot.candidate_id)
+                            self.assertEqual((slot.serial, slot.device_name), (row["serial"], row["device_names"][0]))
+                warnings = " ".join(runtime.warnings)
+                for fragment in expected:
+                    self.assertIn(fragment, warnings)
+                if not expected or name == "partial serial":
+                    self.assertNotIn("not found", warnings)
+                if name in {"death", "one report per disk", "mixed names", "tight mixed names"}:
+                    self.assertEqual(warnings.count("not found"), 1)
 
     def test_pool_matched_drives_fill_only_spare_slots(self) -> None:
         service = self._service()
@@ -1408,6 +1431,16 @@ class SavedViewStableSlotTests(unittest.TestCase):
         redactor = SnapshotRedactor(snap, {}, {}, extra_payloads=[payload.model_dump(mode="json")])
         redacted = redactor.redact_object(payload.model_dump(mode="json"))["views"][0]
         self.assertNotIn("SERBRAVO2002", json.dumps(redacted))
+
+        # An overflow serial occurs only in the warning and structured
+        # unplaced identities. A redacted export must mask it there too.
+        extra = self._candidate("EXTRA5005", 4)
+        overflow = service._build_candidate_storage_view_runtime(
+            self._view(mode="pool", pool_names=["fast"]), snap, [*cands, extra], set(),
+        ).model_dump(mode="json")
+        self.assertIn(extra["serial"], " ".join(overflow["warnings"]))
+        redactor = SnapshotRedactor(snap, {}, {}, extra_payloads=[overflow])
+        self.assertNotIn(extra["serial"], json.dumps(redactor.redact_object(overflow)))
 
         # Missing saved-drive placeholders are display-only across SMART, history and export.
         missing_view = StorageViewRuntimeView(
