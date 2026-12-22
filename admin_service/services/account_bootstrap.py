@@ -133,7 +133,14 @@ _BOOTSTRAP_REFUSALS = {
     "scale_immutable": "This TrueNAS SCALE account is immutable. Use a dedicated service account.",
     "scale_admin_uid": "UID 950 is reserved for the TrueNAS SCALE administrator. Use a dedicated service account.",
     "scale_admin_group": (
-        "This user belongs to builtin_administrators. Use a dedicated service account without full admin access."
+        "Use a dedicated service account without full admin access, builtin_administrators membership or group sudo grants."
+    ),
+    "scale_roles_unverified": (
+        "Could not read the service user's roles from TrueNAS SCALE user.query. Nothing was changed on the host."
+    ),
+    "scale_groups_unverified": (
+        "Could not verify builtin_administrators or the service user's local group sudo grants from TrueNAS SCALE middleware. "
+        "Nothing was changed on the host."
     ),
     "scale_password_sudo": "This user has password-required sudo commands. Use a dedicated service account.",
     "scale_foreign_sudo": (
@@ -1042,15 +1049,15 @@ class ServiceAccountBootstrapService:
         # command regexes contain punctuation and escaped quotes, not shell text.
         query = json.dumps([["username", "=", service_user], ["local", "=", True]], separators=(",", ":"))
         fields = [
-            "id", "uid", "username", "local", "builtin", "immutable", "home", "group", "groups",
+            "id", "uid", "username", "local", "builtin", "immutable", "home", "group", "groups", "roles",
             "sudo_commands", "sudo_commands_nopasswd",
         ]
         # Recognize our previous write grants even when downgrading to read-only.
         allowed = _replaceable("scale", install)
         options = json.dumps({"select": fields}, separators=(",", ":"))
         parse_account = r"""
-import json, sys
-username, expected, admin_group, allowed = sys.argv[1:]
+import json, subprocess, sys
+username, expected, allowed = sys.argv[1:]
 
 def refuse(code):
     print(code)
@@ -1075,13 +1082,31 @@ if type(user["uid"]) is not int or user["uid"] <= 0:
     sys.exit(1)
 if user["uid"] == 950:
     refuse("scale_admin_uid")
-# SCALE reports middleware group IDs, not Unix GIDs. Check primary and auxiliary membership.
-admin, = json.loads(admin_group)
+if "roles" in user:
+    roles = user["roles"]
+    if not isinstance(roles, list) or not all(isinstance(role, str) for role in roles):
+        refuse("scale_roles_unverified")
+    if "FULL_ADMIN" in roles:
+        refuse("scale_admin_group")
+# SCALE membership uses middleware IDs, not Unix GIDs. Request only these
+# groups and the built-in admin group, never the full directory or its grants.
 groups = user["groups"] + [user["group"]["id"]]
-if not all(type(group) is int and group > 0 for group in [admin["id"], *groups]):
-    sys.exit(1)
-if admin["id"] in groups:
-    refuse("scale_admin_group")
+if not all(type(group) is int and group > 0 for group in groups):
+    refuse("scale_groups_unverified")
+filters = [["local", "=", True], ["OR", [["name", "=", "builtin_administrators"], ["id", "in", groups]]]]
+options = {"select": ["id", "name", "sudo_commands", "sudo_commands_nopasswd"]}
+try:
+    rows = json.loads(subprocess.check_output(["midclt", "call", "group.query", json.dumps(filters), json.dumps(options)]))
+    by_id = {row["id"]: row for row in rows if type(row["id"]) is int and row["id"] > 0}
+    if len(by_id) != len(rows) or not set(groups) <= by_id.keys():
+        refuse("scale_groups_unverified")
+    admin, = (row["id"] for row in rows if row["name"] == "builtin_administrators")
+    for group in groups:
+        row = by_id[group]
+        if group == admin or row["sudo_commands"] != [] or row["sudo_commands_nopasswd"] != []:
+            refuse("scale_admin_group")
+except (OSError, subprocess.CalledProcessError, ValueError, KeyError, TypeError):
+    refuse("scale_groups_unverified")
 if user["sudo_commands"] != []:
     refuse("scale_password_sudo")
 commands = user["sudo_commands_nopasswd"]
@@ -1097,10 +1122,8 @@ print(f"{identifier}:{home}")
             f"scale_allowed={shlex.quote(allowed)}",
             "scale_account() {",
             '  rows=$(midclt call user.query "$svc_query" "$svc_options") || return 1',
-            '  admin=$(midclt call group.query \'[["name","=","builtin_administrators"],["local","=",true]]\' '
-            '\'{"select":["id"]}\') || return 1',
             f'  printf \'%s\\n\' "$rows" | python3 -I -c {shlex.quote(parse_account)} '
-            '"$svc_user" "$1" "$admin" "$scale_allowed"',
+            '"$svc_user" "$1" "$scale_allowed"',
             "}",
             "if ! svc_account=$(scale_account ''); then",
             f'  printf \'{_BOOTSTRAP_REFUSAL_PREFIX}%s\\n\' "${{svc_account:-scale_account_required}}" >&2',
