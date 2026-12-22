@@ -348,11 +348,11 @@
             button(isPending(testKey) ? "Testing..." : "Test", { action: "test-target", id: target.id, disabled: isPending(testKey) }),
             tested ? el("span", { className: `backup-test-result ${tested.ok ? "is-ok" : "is-bad"}`, role: "status", text: ` ${tested.text}` }) : null));
       });
-      els.targets.replaceChildren(el("table", { className: "backup-table" },
+      els.targets.replaceChildren(el("div", { className: "backup-table-scroll", role: "region", "aria-label": "Backup targets", tabindex: "0" }, el("table", { className: "backup-table" },
         el("caption", { className: "visually-hidden", text: "Backup targets" }),
         el("thead", {}, el("tr", {},
           ["Target", "Type", "Status", "Last run", ""].map((label) => el("th", { scope: "col", text: label })))),
-        el("tbody", {}, rows)));
+        el("tbody", {}, rows))));
     }
 
     function renderStorage() {
@@ -364,7 +364,7 @@
         return;
       }
       keys.sort((a, b) => (a === "local" ? -1 : b === "local" ? 1 : a.localeCompare(b)));
-      els.storage.replaceChildren(el("table", { className: "backup-table" },
+      els.storage.replaceChildren(el("div", { className: "backup-table-scroll", role: "region", "aria-label": "Space used per location", tabindex: "0" }, el("table", { className: "backup-table" },
         el("caption", { className: "visually-hidden", text: "Space used per location" }),
         el("thead", {}, el("tr", {}, ["Location", "Settings", "Full", "Copies"].map((label) => el("th", { scope: "col", text: label })))),
         el("tbody", {}, keys.map((key) => {
@@ -374,7 +374,7 @@
             el("td", { text: fmtBytes(usage.config_bytes) }),
             el("td", { text: fmtBytes(usage.full_bytes) }),
             el("td", { text: String(Number(usage.count) || 0) }));
-        }))));
+        })))));
     }
 
     function renderArtifacts() {
@@ -388,10 +388,10 @@
         const rows = groups[backupClass];
         const headingId = `backup-artifacts-${backupClass}`;
         const body = rows.length
-          ? el("table", { className: "backup-table backup-artifact-table", "aria-labelledby": headingId },
+          ? el("div", { className: "backup-table-scroll", role: "region", "aria-labelledby": headingId, tabindex: "0" }, el("table", { className: "backup-table backup-artifact-table", "aria-labelledby": headingId },
             el("thead", {}, el("tr", {},
               ["Date", "Size", "Location", "Verified", "State", "Kept", "Actions"].map((label) => el("th", { scope: "col", text: label })))),
-            el("tbody", {}, rows.map(renderArtifactRow)))
+            el("tbody", {}, rows.map(renderArtifactRow))))
           : el("p", { className: "subtle", text: "None yet." });
         return el("section", { className: "backup-artifact-group", dataset: { backupClass } },
           el("h3", { id: headingId, text: `${CLASS_LABELS[backupClass]} (${rows.length})` }),
@@ -567,6 +567,9 @@
         input.dataset.policyKey = key;
         return fieldLabel(id, key === "enabled" ? "Turned on" : humanKey(key), input, lockedBy ? `Set by ${lockedBy} in the environment; change it there.` : "");
       });
+      if (!rows.length) {
+        return null;
+      }
       return el("fieldset", { className: "backup-edit-class" }, el("legend", { text: CLASS_LABELS[backupClass] }), rows);
     }
 

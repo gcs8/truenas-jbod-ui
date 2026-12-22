@@ -257,7 +257,10 @@ class DockerRuntimeService:
         connection = UnixSocketHTTPConnection(self.socket_path, timeout=effective_timeout)
         try:
             connection.request(method, path, body=body, headers={"Content-Type": "application/json"})
-            response = connection.getresponse()
+            try:
+                response = connection.getresponse()
+            except ValueError as exc:
+                raise DockerRuntimeError("Docker runtime returned an invalid Content-Length.", status=502) from exc
             payload = response.read()
         except (OSError, http.client.HTTPException) as exc:
             raise DockerRuntimeError(f"Unable to talk to the Docker runtime: {exc}.") from exc
