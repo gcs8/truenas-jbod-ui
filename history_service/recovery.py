@@ -1,6 +1,7 @@
 """Operator recovery for the history database (#417).
 
-Run inside the history container:
+In the History container, run ``python -m history_service.recovery status``
+or ``python -m history_service.recovery acknowledge``. With Compose:
 
     docker compose exec enclosure-history python -m history_service.recovery status
     docker compose exec enclosure-history python -m history_service.recovery acknowledge
