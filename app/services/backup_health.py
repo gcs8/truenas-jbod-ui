@@ -4,6 +4,7 @@ The backup scheduler writes a secret-free status file
 (``BACKUP_ARCHIVE_STATUS_FILE``, default ``/app/backup-status/backup-archive.json``).
 A failed last run for a class, or a failed last copy to a remote target, is a
 *degraded* reason: the UI keeps serving and ``/healthz`` still answers 200.
+So is a lost History, until someone restores it or starts over (#2059).
 A missing status file means backups are not in use and is not a problem.
 """
 
@@ -31,6 +32,7 @@ def _short(text: object) -> str:
 
 def backup_archive_problems(path: str | Path | None = None) -> list[str]:
     from history_service.backup_scheduler.service import read_archive_status
+    from history_service.lost_history import describe
 
     try:
         payload = read_archive_status(path or _status_path())
@@ -55,4 +57,7 @@ def backup_archive_problems(path: str | Path | None = None) -> list[str]:
     grooming = payload.get("grooming")
     if isinstance(grooming, dict) and grooming.get("ok") is False:
         problems.append(f"Backup grooming stopped: {_short(grooming.get('detail'))}")
+    lost = payload.get("lost_history")
+    if isinstance(lost, dict):
+        problems.append(describe(lost))
     return problems

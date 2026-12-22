@@ -185,6 +185,34 @@ To recover:
    quarantine. Collection resumes on the next pass. It does not touch
    `*.broken-*` files or history rows, and it adds no network endpoint.
 
+## The earlier History is gone
+
+If the History folder is suddenly empty, for example because a drive or share
+wasn't mounted, History starts a new database. The History page, the admin
+**Backups** page and `/healthz` then say "The earlier History is gone" and name
+the date of the newest backup that has it. History looks for earlier backups,
+for its own copies in `backups/` and for leftover files in its folder. A real
+first start shows nothing.
+
+Until you decide, no backup that has the earlier History is deleted because of
+newer ones, and neither are History's own older copies. Settings are still
+backed up.
+
+1. **Check the folder first.** If it is on a drive or share, mount it and
+   restart History. The old database is then back. Readings that went into the
+   new one in the meantime are not in it.
+2. **Or restore.** Open **Backups** in Admin and restore the backup with the date
+   in the message. If only one of History's own copies is left, stop History,
+   put the copy in place as `history.db` and start History again.
+3. **Or start over.** Choose **Start over** on the same page. History goes on
+   with the new readings, and the usual limits can then delete the older
+   backups. To have one for good, choose **Keep** on it first. If History is
+   off, start it once before you start over. Without Admin, run
+   `python -m history_service.recovery acknowledge` in the History container.
+
+If History can't see the status files of the backup jobs, for example with an
+older Compose file, only the Backups page and the main UI's `/healthz` say so.
+
 ## Roll back after an incompatible history change
 
 So far every history schema change only adds to the database, and the previous

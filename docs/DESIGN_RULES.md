@@ -66,6 +66,7 @@ If you need a rule that isn't here, write it as your own proposal and say so. Do
 ## History and backups
 
 - **Damaged history is kept and collection pauses. [M]** The app never carries on with an empty database. (#463)
+- **A missing History isn't a first start. [C]** If earlier backups, History's own copies or files in its folder show that there was one, History collects into a new database, and History, Admin and health say that the earlier one is gone. Until someone restores it or starts over, backups of the new database don't count as History. A real first start shows nothing. (#2059)
 - **There are two kinds of backup: small settings backups after a change, and scheduled full ones. [M]** History's own daily database copies are a safety net, not a third kind. [C]
 - **Keys and certificates go into encrypted full backups only. [M]** Scheduled ones don't include them yet. (#1966)
 - **A backup may go only when enough newer ones in the same place contain everything it contains. [M]** (#1965) One of those is read back and compared first. [C] (#1188) When older copies stay for this reason, the Backups page says so. It isn't a health problem. The one-shot job uses the same rule and says it in its log and in a file beside its status file. (#2065)

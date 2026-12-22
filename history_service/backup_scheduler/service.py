@@ -92,6 +92,7 @@ from history_service.backup_archive.transport import (
     open_target,
     transport_encrypted,
 )
+from history_service.lost_history import Signs, is_another_history, live_history, newest_own_copy
 from history_service.rename_noreplace import rename_noreplace_in as _rename_noreplace_in
 from history_service.scheduled_backup import ScheduledBackupRunner
 
@@ -113,6 +114,10 @@ KEEPER_SCRATCH_PREFIX = "keeper-check-"
 # (size, sha256), or None for a read that did not complete.
 _LocalReads = dict[str, tuple[int, str] | None]
 KEEPER_SCRATCH_HEADROOM_BYTES = 64 * 1024 * 1024
+# Older FULLs that one run reads to see whether they really have History. The
+# last one may go over it. Archives without History are small.
+HISTORY_CHECK_BYTES = 256 * 1024 * 1024
+LOST_HISTORY_CHECK_SECONDS = 60.0
 # Verify and download read a remote copy into a ``backup-fetch-*`` directory
 # under the state directory (#1290). One whose clean-up failed is reclaimed by
 # a later fetch once it is shown to be this account's, unused and of the
@@ -262,6 +267,8 @@ class BackupScheduler:
         self._plans: dict[str, _PlanEntry] = {}
         self._active_fetch_reservations: dict[str, int] = {}
         self._status: dict[str, Any] = {"classes": {}, "targets": {}}
+        self._published_loss: dict[str, Any] | None = None
+        self._loss_checked = 0.0
         paths.local_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         paths.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.catalog = ArtifactCatalog(paths.state_dir / "catalog.sqlite3")
@@ -580,6 +587,8 @@ class BackupScheduler:
             self._status["targets"] = dict(payload.get("targets") or {})
             if isinstance(payload.get("grooming"), dict):
                 self._status["grooming"] = payload["grooming"]
+            if isinstance(payload.get("lost_history"), dict):
+                self._published_loss = payload["lost_history"]
             persisted_receipt = payload.get("verified_full")
             verified_full = self._validated_verified_full_receipt(persisted_receipt)
             if verified_full is not None:
@@ -651,6 +660,15 @@ class BackupScheduler:
                 payload["verified_full"] = verified_full
             else:
                 self._status.pop("verified_full", None)
+            with_history = self._fulls_with_history(checked=True)
+            store = getattr(self.backup_service, "store", None)
+            if with_history and store is not None:
+                # For History's next start: an empty folder is then not a first start (#2059).
+                payload["history_backup"] = {
+                    "at": _iso(with_history[0][0].created_at), "database": str(store.file_path.absolute()),
+                }
+            payload["lost_history"] = self._published_loss = self._lost_history()
+            self._loss_checked = self._monotonic()
         try:
             write_shared_status(path, payload, app_gid=self.app_gid)
         except Exception as exc:  # noqa: BLE001 - status is advisory; never fail a backup on it
@@ -727,6 +745,10 @@ class BackupScheduler:
                 self._coalescer_prior_run = None
                 if restore:
                     self._write_status()
+        if self._published_loss and self._monotonic() - self._loss_checked >= LOST_HISTORY_CHECK_SECONDS:
+            if self._lost_history() != self._published_loss:
+                self._write_status()  # Someone restored it or started over.
+            self._loss_checked = self._monotonic()
         now = self._clock()
         if self.next_full_at is not None and now >= self.next_full_at:
             self.next_full_at = self._compute_next_full(now)
@@ -881,6 +903,9 @@ class BackupScheduler:
                 ),
             )
             status = runner.run_once()
+            contents, history_started_at = runner.last_contents, getattr(runner, "last_history_started_at", None)
+            if backup_class == "full":
+                contents = self._without_another_history(runner, contents, history_started_at)
             name = f"{backup_class}/{status['last_artifact_name']}"
             record = ArtifactRecord(
                 artifact_id=artifact_id,
@@ -891,7 +916,7 @@ class BackupScheduler:
                 size=int(status["last_size_bytes"]),
                 sha256=str(status["last_sha256"]),
                 verified=True,  # the runner preflighted and hashed the published file
-                contents=runner.last_contents,
+                contents=contents,
                 change_ids=tuple(change_ids),
             )
             self.catalog.add(record, now=started)
@@ -899,6 +924,8 @@ class BackupScheduler:
             can_replace_history = backup_class == "full" and HISTORY_GROUP in groups
             artifact_meta = _manifest_meta(runner.last_manifest or {}, groups)
             artifact_meta["history_replacement"] = can_replace_history
+            if can_replace_history:
+                artifact_meta |= {"history_checked": True, "history_started_at": history_started_at}
             with self._state_lock:
                 self._meta[record.artifact_id] = artifact_meta
                 self._save_meta()
@@ -920,6 +947,80 @@ class BackupScheduler:
         )
         self._clean_up_after_backup(record, can_replace_history)
         return record
+
+    # -- a lost History (#2059) ---------------------------------------------------------
+
+    def _fulls_with_history(self, *, checked: bool = False) -> list[tuple[ArtifactRecord, dict[str, Any]]]:
+        """FULLs with History, newest first. ``checked`` leaves out what only older details claim."""
+        metadata = self._metadata_snapshot()
+        found = [(r, metadata.get(r.artifact_id) or {}) for r in reversed(self.catalog.list(backup_class="full"))]
+        return [
+            (record, meta) for record, meta in found
+            if HISTORY_GROUP in (known_contents(record, meta) or ()) and (meta.get("history_checked") is True or not checked)
+        ]
+
+    def _without_another_history(
+        self, runner: Any, contents: frozenset[str] | None, started_at: str | None
+    ) -> frozenset[str] | None:
+        """Take History out of a new FULL's contents if older FULLs hold a different, lost one."""
+        if contents is None or (HISTORY_GROUP in contents and started_at is None):
+            return contents
+        try:
+            self._check_claimed_history(runner)
+        except Exception as exc:  # noqa: BLE001 - an older copy that cannot be read keeps counting as History
+            logger.warning("An older FULL could not be checked for History (%s).", type(exc).__name__)
+        earlier = [(record.created_at, meta.get("history_started_at")) for record, meta in self._fulls_with_history()]
+        return contents - {HISTORY_GROUP} if is_another_history(started_at, earlier) else contents
+
+    def _check_claimed_history(self, runner: Any) -> None:
+        """Read older FULLs that claim History, newest first, until one really has it.
+
+        Earlier releases also counted an empty database, which the backup job itself
+        had made for an installation that never used History.
+        """
+        read = 0
+        while claims := self._fulls_with_history():
+            record, meta = claims[0]
+            if meta.get("history_checked") is True or read > HISTORY_CHECK_BYTES:
+                return
+            read += record.size
+            with self.materialize(record.artifact_id) as (_, handle):
+                found = self.backup_service.preflight_scheduled_bundle_file(
+                    Path(f"/proc/self/fd/{handle.fileno()}").resolve(), passphrase=runner._read_passphrase(),
+                    expected_groups=None, archived_at=record.created_at,
+                )
+            self.catalog.record_contents(record.name, record.sha256, frozenset(found["contents"]))
+            with self._state_lock:
+                for copy_ in self.catalog.list(backup_class="full"):
+                    if (copy_.name, copy_.sha256) == (record.name, record.sha256):
+                        self._meta.setdefault(copy_.artifact_id, {}).update(
+                            history_checked=True, history_started_at=found["history_started_at"],
+                        )
+                self._save_meta()
+
+    def _lost_history(self) -> dict[str, str | None] | None:
+        """What is left of a History that new FULLs no longer contain, until someone decides."""
+        metadata = self._metadata_snapshot()
+        fulls = [known_contents(r, metadata.get(r.artifact_id) or {}) for r in self.catalog.list(backup_class="full")]
+        newest = next((contents for contents in reversed(fulls) if contents is not None), None)
+        store = getattr(self.backup_service, "store", None)
+        if store is None or newest is None or HISTORY_GROUP in newest:
+            return None
+        live = live_history(store)
+        checked = self._fulls_with_history(checked=True)
+        another = is_another_history(live.started_at, [(r.created_at, m.get("history_started_at")) for r, m in checked])
+        if live.kind not in ("missing", "lost") and not (checked and live.kind == "empty") and not another:
+            return None
+        copy_at = newest_own_copy(
+            self.paths.history_backup_dir, self.paths.history_long_term_backup_dir,
+            self.paths.history_database_stem, live.since,
+        )
+        usable = [
+            record.created_at for record, _ in checked
+            if record.verified and (record.location == LOCAL_LOCATION or self.policy.target(record.location))
+        ]
+        found = Signs(max(usable, default=None), copy_at)
+        return found.as_dict() if found or checked or live.kind == "lost" else None
 
     def _clean_up_after_backup(self, record: ArtifactRecord, can_replace_history: bool) -> None:
         grooming_succeeded = False
@@ -1346,7 +1447,7 @@ class BackupScheduler:
             }
         return {artifact_id: groups for artifact_id, groups in proven.items() if groups is not None}
 
-    def _notices(self) -> list[str]:
+    def _notices(self, history_lost: bool = False) -> list[str]:
         """Why older copies stay: for the Backups page only, never a health problem (#1965)."""
         labels = {LOCAL_LOCATION: "Local", **{t.target_id: t.label for t in self.policy.enabled_targets()}}
         notices: list[str] = []
@@ -1365,6 +1466,8 @@ class BackupScheduler:
                     if not records or contents[-1] is None:
                         continue
                     missing = frozenset().union(*(groups for groups in contents if groups)) - contents[-1]
+                    # The page already says that History is gone, and what to do.
+                    missing -= {HISTORY_GROUP} if history_lost else set()
                     if missing:
                         names = ", ".join(GROUP_LABELS.get(group, group) for group in sorted(missing))
                         notice = f"{label}: the newest {name} does not contain {names}."
@@ -1718,6 +1821,7 @@ class BackupScheduler:
                 pending = 0
         config = self.policy.config
         full = self.policy.full
+        lost = self._lost_history()
         return {
             "available": True,
             "detail": (
@@ -1763,7 +1867,8 @@ class BackupScheduler:
                 for record in reversed(records)
             ],
             "storage": storage,
-            "notices": self._notices(),
+            "notices": self._notices(lost is not None),
+            "lost_history": lost,
             "grooming": grooming,
         }
 
@@ -2065,7 +2170,9 @@ _VERIFY_OUTCOMES = frozenset({"matched", "mismatch", "not_read"})
 
 
 # Metadata that describes the archive content and so holds for every copy of it.
-_ARCHIVE_DESCRIPTION_KEYS = ("app_version", "schema_version", "packaging", "groups", "history_replacement")
+_ARCHIVE_DESCRIPTION_KEYS = (
+    "app_version", "schema_version", "packaging", "groups", "history_replacement", "history_checked", "history_started_at",
+)
 
 
 def _manifest_meta(manifest: Mapping[str, Any], groups: list[str]) -> dict[str, Any]:

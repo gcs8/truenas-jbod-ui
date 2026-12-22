@@ -189,9 +189,18 @@
     // Recovery is a separate observation from collector liveness. Missing or
     // malformed evidence must not turn an accepted poll into a fresh "no".
     const recoveryRequired = collector.history_recovery_required;
+    const lostNotice = typeof collector.history_lost_notice === "string" ? collector.history_lost_notice : "";
+    const lostBanner = document.getElementById("history-lost-notice");
+    // An unknown state keeps the last known notice.
+    if (lostBanner && typeof recoveryRequired === "boolean") {
+      lostBanner.textContent = recoveryRequired ? lostNotice : "";
+      lostBanner.hidden = !lostBanner.textContent;
+    }
     setText(
       "status-history-recovery-required",
-      recoveryRequired === true
+      recoveryRequired === true && lostNotice
+        ? "yes, the earlier history is gone and this database started empty"
+        : recoveryRequired === true
         ? "yes, earlier history was quarantined and this database started empty"
         : recoveryRequired === false ? "no" : "unknown",
     );

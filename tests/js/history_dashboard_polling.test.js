@@ -245,6 +245,23 @@ test(`recovery ${recoveryFixture}: missing bootstrap fields become unknown, not 
   assert.doesNotMatch(d.element("history-collector-freshness").textContent, /checked successfully/);
 });
 
+for (const channel of ["health", "overview"]) {
+  test(`recovery ${recoveryFixture}: ${channel} shows a lost History until someone decides (#2059)`, async () => {
+    const lost = { ...recoveryCollector(true, quarantineA), history_lost_notice: "The earlier History is gone." };
+    const d = recoveryDashboard({ initial: recoveryCollector(false, null) });
+    const banner = d.element("history-lost-notice");
+    await sendRecovery(d, channel, lost);
+    assert.deepEqual([banner.hidden, banner.textContent], [false, "The earlier History is gone."]);
+    assert.equal(d.element("status-history-recovery-required").textContent,
+      "yes, the earlier history is gone and this database started empty");
+    // A busy database is no answer: the last known notice stays.
+    await sendRecovery(d, channel, recoveryCollector(null, null));
+    assert.equal(banner.hidden, false);
+    await sendRecovery(d, channel, recoveryCollector(false, null));
+    assert.deepEqual([banner.hidden, banner.textContent], [true, ""]);
+  });
+}
+
 for (const older of ["health", "overview"]) {
   test(`recovery ${recoveryFixture}: older ${older} cannot repaint newer state or warning`, async () => {
     for (const required of [true, false]) {

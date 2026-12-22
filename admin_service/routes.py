@@ -46,6 +46,7 @@ from admin_service.route_support import (
     get_backup_scheduler_client,
     get_backup_service,
     get_esxi_host_prep_service,
+    get_history_settings,
     get_history_store,
     get_maintenance_service,
     get_runtime_service,
@@ -88,6 +89,7 @@ from admin_service.services.runtime_control import (
 from admin_service.services.tls_trust import TLSTrustStoreService  # noqa: F401  (kept importable here)
 from admin_service.transport_routes import add_transport_routes
 from app import __version__
+from history_service.lost_history import describe, known_loss, live_history, start_over
 from app.config import (
     Settings,
     TrueNASConfig,
@@ -1194,6 +1196,29 @@ def build_router(admin_settings: Any) -> APIRouter:
             }
         )
 
+    @router.post("/api/admin/history/start-over")
+    async def start_over_with_new_history(payload: dict[str, Any]) -> JSONResponse:
+        if payload.get("confirm") is not True:
+            raise HTTPException(status_code=400, detail="Confirm that you want to go on without the earlier History.")
+
+        def decide() -> None:
+            store = get_history_store()
+            live = live_history(store)
+            if live.kind == "missing":
+                raise ValueError("There is no new History yet. Start History first, then start over.")
+            if live.kind in ("unknown", "set aside") or store.quick_check() != "ok":
+                raise ValueError("History could not be read or needs recovery. Restore a backup, or check the History page.")
+            store.clear_collection_pause()
+            start_over(store)
+
+        try:
+            await run_retained_thread_worker(decide)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except sqlite3.OperationalError as exc:
+            raise HTTPException(status_code=409, detail="History is busy. Try again in a minute.") from exc
+        return JSONResponse({"ok": True, "detail": "History goes on with the new readings."})
+
     @router.get("/api/admin/history/orphaned")
     async def list_orphaned_history(wait_for_preview: bool = False) -> JSONResponse:
         settings = reload_app_settings()
@@ -1575,10 +1600,14 @@ def build_router(admin_settings: Any) -> APIRouter:
         try:
             response = await asyncio.to_thread(client.request, "GET", "/internal/backups")
         except SchedulerUnavailableError:
-            return JSONResponse({**_UNAVAILABLE_LIBRARY, "detail": scheduler_unavailable_detail})
-        if response.status >= 400 or not isinstance(response.payload, dict):
-            return JSONResponse({**_UNAVAILABLE_LIBRARY, "detail": "The backup scheduler could not list backups."})
-        return JSONResponse(response.payload)
+            payload = {**_UNAVAILABLE_LIBRARY, "detail": scheduler_unavailable_detail}
+        else:
+            payload = response.payload
+            if response.status >= 400 or not isinstance(payload, dict):
+                payload = {**_UNAVAILABLE_LIBRARY, "detail": "The backup scheduler could not list backups."}
+        # The scheduler knows the backups. Without it, the mark in the database still shows a lost History (#2059).
+        loss = payload.get("lost_history") or await asyncio.to_thread(known_loss, get_history_store(), get_history_settings())
+        return JSONResponse({**payload, "lost_history": describe(loss) if loss is not None else None})
 
     @router.post("/api/admin/backups/run")
     async def run_backup(payload: dict[str, Any]) -> JSONResponse:

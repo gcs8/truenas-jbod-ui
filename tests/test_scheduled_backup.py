@@ -1537,14 +1537,18 @@ class BackupJobsReadOnlyHistoryTests(unittest.TestCase):
         HistoryStore(str(self.db))
         with closing(sqlite3.connect(self.db)) as history, history:
             history.execute("INSERT INTO history_maintenance_state VALUES ('synthetic', '', 'ready')")
+            history.execute(
+                "INSERT INTO slot_events (observed_at, system_id, enclosure_key, slot, slot_label, event_type, details_json) "
+                "VALUES ('2025-01-01T00:00:00+00:00', 'primary', 'enc1', 1, '1', 'state_change', '{}')"
+            )
         healthy = self.db.read_bytes()
         damaged = healthy[:100] + b"\xff" * 100 + healthy[200:]
         aside = f"{self.db}.damaged-before-restore-20260901T000000.000000Z"
 
-        def copies() -> tuple[dict[str, bool], list[str]]:
+        def copies() -> tuple[dict[str, bool], dict]:
             with closing(build_scheduler(load_backup_policy(self.config, os.environ))) as scheduler:
                 records = scheduler.catalog.list(backup_class="full", location="local")
-                return {r.name: "history_db" in (r.contents or ()) for r in records}, scheduler.library()["notices"]
+                return {r.name: "history_db" in (r.contents or ()) for r in records}, scheduler.library()
 
         def restore(source: Path) -> None:
             SystemBackupService(get_history_settings(), HistoryStore(
@@ -1590,11 +1594,15 @@ class BackupJobsReadOnlyHistoryTests(unittest.TestCase):
 
                 def check_jobs() -> None:
                     self._both_jobs(success=success, advice=label != "restore interrupted")
-                    kept, notices = copies()
+                    kept, library = copies()
+                    lost = label == "folder empty"
                     self.assertEqual(good in kept, not contains, "only a FULL with History replaces one with it")
                     self.assertEqual(list(kept.values()), [True] if contains or not success else [True, False])
-                    self.assertEqual(bool(backup_archive_problems(self.archive)), not success)
-                    self.assertEqual(any("does not contain History" in n for n in notices), success and not contains)
+                    self.assertEqual(bool(backup_archive_problems(self.archive)), lost or not success)
+                    self.assertEqual(library["lost_history"] is not None, lost)
+                    self.assertEqual(
+                        any("does not contain History" in n for n in library["notices"]), success and not contains and not lost
+                    )
 
                 check_jobs()
                 with patch.object(SystemBackupService, "_activate_import_bundle", fail_late):

@@ -23,6 +23,7 @@ import json
 import sys
 from collections.abc import Sequence
 
+from history_service import lost_history
 from history_service.config import get_history_settings
 from history_service.startup import HistoryStartupError
 from history_service.store import HistoryStore
@@ -90,9 +91,7 @@ def main(argv: Sequence[str] | None = None, *, store: HistoryStore | None = None
         print(f"Refusing to acknowledge: {error}", file=sys.stderr)
         return EXIT_REFUSED
     cleared_pause = store.clear_collection_pause()
-    acknowledged_quarantine = (
-        store.acknowledge_quarantine_recovery() if before["recovery_required"] else False
-    )
+    acknowledged_quarantine = lost_history.start_over(store)
     after = _status(store)
     print(
         json.dumps(

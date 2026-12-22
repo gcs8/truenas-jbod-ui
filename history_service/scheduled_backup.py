@@ -165,6 +165,12 @@ def _read_json_object(path: str | Path, limit: int) -> dict[str, Any] | None:
     return payload if isinstance(payload, dict) else None
 
 
+def files_path(status_file: str | Path) -> Path:
+    """A second file, because app versions that are already installed refuse a status file with new fields."""
+    path = Path(status_file)
+    return path.with_name(f"{path.stem}-files.json")
+
+
 def read_scheduled_backup_status(path: str | Path) -> dict[str, Any] | None:
     payload = _read_json_object(path, _MAX_STATUS_BYTES)
     if payload is None:
@@ -286,6 +292,7 @@ class ScheduledBackupRunner:
         self.archive_format = archive_format
         self.last_manifest: dict[str, Any] | None = None
         self.last_contents: frozenset[str] | None = None
+        self.last_history_started_at: str | None = None
         self.before_publish = before_publish
         # Passed in, because the main UI imports this module only to read the status.
         if self.apply_retention and rotation is None:
@@ -496,8 +503,7 @@ class ScheduledBackupRunner:
 
     def _open_rotation(self) -> Any:
         assert self._rotation_factory is not None
-        # A second file, because app versions that are already installed refuse a status file with new fields.
-        path = self.status_file.with_name(f"{self.status_file.stem}-files.json")
+        path = files_path(self.status_file)
         return self._rotation_factory(
             self.backup_service, self.destination_dir, self.retention_count, self._owned_archive,
             load=lambda: _read_json_object(path, _MAX_FILES_BYTES),
@@ -593,6 +599,7 @@ class ScheduledBackupRunner:
             )
             contents = preflight.get("contents") if isinstance(preflight, dict) else None
             self.last_contents = frozenset(contents) if isinstance(contents, list) else None
+            self.last_history_started_at = preflight.get("history_started_at") if isinstance(preflight, dict) else None
             source_metadata = temporary.lstat()
             # Scheduler ownership must be durable before the final name exists.
             # The standalone runner keeps its existing retention/status contract.

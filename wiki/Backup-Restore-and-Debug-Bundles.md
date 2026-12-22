@@ -280,6 +280,9 @@ that have it.
 - **A History without a single reading or event does not count as History.** An
   installation that never used History rotates as usual, and an empty database
   that replaced a lost one does not push out the good backups.
+- **A new History that replaced a lost one does not count either,** also once it
+  has readings, until you
+  [[start over|History-Maintenance-and-Recovery#the-earlier-history-is-gone]].
 - Links and files with other names are never touched.
 
 If other archives stay besides the newest readable ones, the log and
@@ -604,7 +607,10 @@ that each hold half of the old one do not replace it.
   different set of contents.
 - **What a copy contains** is recorded when its archive is checked, not taken
   from the selection. History counts only if the copy inside the archive did
-  not need recovery. Only such a FULL can replace History's own daily and
+  not need recovery and has at least one reading or event. A new History that
+  replaced a lost one counts only after you
+  [[start over|History-Maintenance-and-Recovery#the-earlier-history-is-gone]].
+  Only such a FULL can replace History's own daily and
   weekly copies.
 - **Unknown contents never replace anything.** To remove a copy with unknown
   contents, each replacement must hold every group seen in that class and
@@ -774,7 +780,9 @@ CI contract test checks this.
 A failed backup, or a failed copy to a remote target, is reported on the main
 UI's `/healthz` as `degraded` with a reason such as
 `Backup target Office NAS degraded: ...`. It never makes `/healthz` return
-503. The next successful run clears it.
+503. The next successful run clears it. `The earlier History is gone` is
+reported the same way, until you
+[[restore it or start over|History-Maintenance-and-Recovery#the-earlier-history-is-gone]].
 
 ### Admin API
 

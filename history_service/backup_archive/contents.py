@@ -13,6 +13,8 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from history_service import lost_history
+
 if TYPE_CHECKING:
     from datetime import datetime
 
@@ -37,39 +39,32 @@ GROUP_LABELS = {
 
 
 def archived_contents(
-    present: Collection[str], history: Path | bytes | None, store: HistoryStore, archived_at: datetime | None = None
-) -> frozenset[str]:
-    """The groups in a checked archive. History counts only if it needed no recovery.
+    present: Collection[str], history: Path | bytes | None, store: HistoryStore, archived_at: datetime | None = None,
+    *, segmented: bool = False,
+) -> dict[str, Any]:
+    """The groups in a checked archive, and when the History in it began if nobody has decided about it.
 
-    ``history`` is the extracted member, so acknowledging recovery on the live
-    database after the copy was taken changes nothing here. ``archived_at`` says
-    that the archive is an older one. An error then says nothing about it, so it
-    is raised instead of being taken for a copy without usable History.
+    History counts only if it needed no recovery and holds something, or someone
+    chose to start over with it. ``history`` is the extracted member, so a decision
+    about the live database after the copy was taken changes nothing here.
+    ``archived_at`` says that the archive is an older one. An error then says nothing
+    about it, so it is raised instead of being taken for a copy without usable History.
     """
-    if history is None:
-        return frozenset(present) - {HISTORY_GROUP}
-    try:
-        with _open_history(history) as connection:
-            usable = store.read_quarantine_recovery(archived=connection, archived_at=archived_at) is None
-    except (OSError, ValueError, sqlite3.Error):
-        if archived_at is not None:
-            raise
-        usable = False
-    return frozenset(present) - (frozenset() if usable else {HISTORY_GROUP})
-
-
-def history_is_empty(history: Path | bytes) -> bool:
-    """True for a database without a single reading or event, as a new installation has."""
-    try:
-        with _open_history(history) as connection:
-            tables = connection.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite!_%' ESCAPE '!' "
-                "AND name NOT IN ('history_maintenance_state', 'history_table_counts')"
-            ).fetchall()
-            quoted = [name.replace('"', '""') for (name,) in tables]
-            return not any(connection.execute(f'SELECT 1 FROM "{name}" LIMIT 1').fetchone() for name in quoted)
-    except (OSError, sqlite3.Error):
-        return False
+    usable, started_at = False, None
+    if history is not None:
+        try:
+            with _open_history(history) as connection:
+                usable = store.read_quarantine_recovery(archived=connection, archived_at=archived_at) is None and (
+                    # Only used History is ever segmented.
+                    segmented or lost_history.decided(connection) or not lost_history.never_used(connection)
+                )
+                started_at = lost_history.undecided_start(connection)
+        except (OSError, ValueError, sqlite3.Error):
+            if archived_at is not None:
+                raise
+            usable = False
+    contents = frozenset(present) - (frozenset() if usable else {HISTORY_GROUP})
+    return {"contents": sorted(contents), "history_started_at": started_at if usable else None}
 
 
 @contextmanager

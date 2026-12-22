@@ -2228,6 +2228,37 @@ test("the page says why older copies stay, without the problem colour, and drops
   assert.doesNotMatch(elements.status.textContent, /older copies|Older copies/);
 });
 
+test("a lost History is shown until someone decides, and starting over asks first (#2059)", async () => {
+  const text = "The earlier History is gone. The newest backup that has it is from 2026-12-20 02:00 UTC.";
+  let lost = text;
+  let answer = () => { throw Object.assign(new Error("Start History first, then start over."), { status: 409 }); };
+  const calls = [];
+  for (const available of [true, false]) {
+    lost = text;
+    const { elements, library } = mount({ api: fakeApi({
+      "GET /api/admin/backups": () => ({ ...syntheticLibrary(), available, lost_history: lost }),
+      "POST /api/admin/history/start-over": ({ options }) => { calls.push(JSON.parse(options.body)); return answer(); },
+    }) });
+    await library.load();
+    const note = Array.from(elements.status.children).find((child) => child.textContent === text);
+    assert.match(note.className, /is-bad/);
+    action(elements.status, "start-over").click();
+    assert.match(elements.dialog.textContent, /Go on without the earlier History\?.*can delete the older backups/s);
+    assert.equal(elements.dialog.ownerDocument.activeElement.dataset.backupAction, "dialog-cancel");
+    assert.equal(calls.length, 0, "opening the question sends nothing");
+    answer = () => { throw Object.assign(new Error("Start History first, then start over."), { status: 409 }); };
+    action(elements.dialog, "start-over-confirm").click();
+    await settle();
+    assert.match(elements.dialog.textContent, /Couldn't start over: Start History first/);
+    answer = () => { lost = null; return { ok: true }; };
+    action(elements.dialog, "start-over-confirm").click();
+    await settle();
+    assert.equal(elements.dialog.open, false);
+    assert.doesNotMatch(elements.status.textContent, /earlier History|Start over/);
+    assert.deepEqual(calls.splice(0), [{ confirm: true }, { confirm: true }]);
+  }
+});
+
 test("the model script keeps the library's source rules", () => {
   const source = fs.readFileSync(MODEL_PATH, "utf8");
   const strings = (source.match(/text: "[^"]*"|`[A-Z][^`]*`/g) || []).join("\n").replace(/\$\{[^}]*\}/g, "");

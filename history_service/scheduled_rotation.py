@@ -32,6 +32,8 @@ from history_service.backup_archive.lifecycle import (
     local_payload_digest,
 )
 from history_service.backup_capacity import NoSpaceError
+from history_service.lost_history import is_another_history, parse_time
+from history_service.scheduled_backup import _MAX_FILES_BYTES, _read_json_object, files_path
 
 SCHEMA_VERSION = 1
 # Older archives read per run, and when a run stops starting another one.
@@ -98,7 +100,9 @@ def _valid(name: str, entry: object) -> bool:
         return False
     if entry.keys() == {"size", "tries"}:
         return type(entry["tries"]) is int and 0 <= entry["tries"] <= MAX_TRIES
-    if entry.keys() != {"size", "sha256", "contents"}:
+    if entry.keys() - {"history_started_at"} != {"size", "sha256", "contents"}:
+        return False
+    if "history_started_at" in entry and parse_time(entry["history_started_at"]) is None:
         return False
     contents, digest = entry["contents"], entry["sha256"]
     try:
@@ -115,13 +119,29 @@ def _valid(name: str, entry: object) -> bool:
 
 
 def _entry(name: str, size: int, checked: object) -> dict[str, Any]:
-    """What one checked archive contains. A History without a single reading is nothing to lose."""
+    """What one checked archive contains."""
     found = checked if isinstance(checked, dict) else {}
-    contents = found.get("contents")
-    if isinstance(contents, list) and found.get("history_empty"):
-        contents = [group for group in contents if group != HISTORY_GROUP]
-    entry = {"size": size, "sha256": found.get("sha256"), "contents": contents}
+    entry = {"size": size, "sha256": found.get("sha256"), "contents": found.get("contents")}
+    if found.get("history_started_at"):
+        entry["history_started_at"] = found["history_started_at"]
     return entry if _valid(name, entry) else {"size": size, "tries": 0}
+
+
+def _histories(archives: dict[str, dict[str, Any]]) -> list[tuple[datetime, str | None]]:
+    """The date of each archive with History, and when the History in it began."""
+    return [
+        (_created_at(name), entry.get("history_started_at"))
+        for name, entry in archives.items() if HISTORY_GROUP in entry.get("contents", ())
+    ]
+
+
+def read_history_dates(status_file: str | Path) -> list[datetime] | None:
+    """Dates of the one-shot job's backups that have History, or None if it left no such file."""
+    payload = _read_json_object(files_path(status_file), _MAX_FILES_BYTES) or {}
+    archives = payload.get("archives")
+    if payload.get("schema_version") != SCHEMA_VERSION or not isinstance(archives, dict):
+        return None
+    return [made for made, _ in _histories({k: v for k, v in archives.items() if _valid(k, v)})]
 
 
 def _since(kept: object) -> str | None:
@@ -217,6 +237,11 @@ class OneShotRotation:
             if size is not None:
                 entry = self.archives.get(path.name)
                 found[path.name] = entry if entry and entry["size"] == size else {"size": size, "tries": 0}
+        histories = _histories(found)
+        for name, entry in found.items():
+            # A History that began after an older backup was made does not replace the one in it.
+            if is_another_history(entry.get("history_started_at"), histories):
+                found[name] = entry | {"contents": [group for group in entry["contents"] if group != HISTORY_GROUP]}
         return found
 
     def _records(self, files: dict[str, dict[str, Any]], published: str) -> list[ArtifactRecord]:
