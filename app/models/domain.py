@@ -53,6 +53,24 @@ def trim_optional_text(value: str | None, *, max_length: int) -> str | None:
     return cleaned[:max_length] if cleaned else None
 
 
+def comparable_host(value: str | None) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    host = re.sub(r"^[a-z][a-z0-9+.-]*://", "", raw, flags=re.IGNORECASE)
+    host = re.split(r"[/?#]", host, maxsplit=1)[0]
+    if host.startswith("[") and "]" in host:
+        host = host[1 : host.index("]")]
+    elif host.count(":") == 1:
+        host = host.split(":", 1)[0]
+    return host.rstrip(".").lower()
+
+
+def same_host(left: str | None, right: str | None) -> bool:
+    normalized_left = comparable_host(left)
+    return bool(normalized_left and normalized_left == comparable_host(right))
+
+
 def preserve_optional_secret(value: str | None, *, max_length: int) -> str | None:
     if value is None:
         return None
@@ -1337,7 +1355,10 @@ class SystemSetupRequest(BaseModel):
             self.truenas_host = primary_host
         if bmc_only_host_platform and not self.truenas_host:
             self.truenas_host = primary_host
-        if self.ssh_enabled and not self.ssh_host:
+        has_ha_ssh_hosts = self.platform == "quantastor" and any(node.host for node in self.ha_nodes)
+        if self.ssh_enabled and not self.ssh_host and not has_ha_ssh_hosts:
+            if bmc_only_host_platform or same_host(primary_host, self.bmc_host):
+                raise ValueError("Enter an SSH host.")
             self.ssh_host = primary_host
         if self.ssh_enabled and not self.ssh_user:
             raise ValueError("An SSH user is required when SSH enrichment is enabled.")

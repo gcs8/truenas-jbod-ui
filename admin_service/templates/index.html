@@ -515,7 +515,8 @@
             <div class="form-grid setup-ssh-body">
               <label class="field">
                 <span id="setup-ssh-host-label">SSH Host</span>
-                <input id="setup-ssh-host" data-ssh-field type="text" placeholder="Defaults to the same host">
+                <input id="setup-ssh-host" data-ssh-field type="text" placeholder="Defaults to the same host" aria-describedby="setup-ssh-host-bmc-warning">
+                <small id="setup-ssh-host-bmc-warning" class="subtle secret-reentry-note hidden" role="status"></small>
               </label>
               <label class="field">
                 <span>SSH User</span>
