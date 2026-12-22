@@ -97,7 +97,7 @@ from app.services.inventory_ssh_failures import (
     InventorySSHFailureMixin,
 )
 from app.services.bmc_bays import (
-    BMC_SLOT_HINT_REGEX, RAID_CARD, UNPLACED_DISKS_KEY, DriveListCheck, admit_bmc_bays, bays_with_disk, bmc_list_gap,
+    BMC_SLOT_HINT_REGEX, UNPLACED_DISKS_KEY, DriveListCheck, admit_bmc_bays, bays_with_disk, bmc_list_gap,
     mark_unread_view_bays, profile_bmc_slot_numbers, raid_list_gap, record_ambiguous_bmc_bay,
 )
 from app.services.bay_lights import (
@@ -9576,7 +9576,7 @@ class InventoryService(
             self._bay_list_gap(ssh_data, bmc_inventory) if bmc_slot_hints
             else raid_list_gap(ssh_data.esxi_storcli_drive_lists, self.system.ssh.commands) if raid_card_layout else None,
             proves_empty=bool(bmc_slot_hints) or raid_card_layout,
-            assignable=RAID_CARD, other_disks=() if bmc_slot_hints else bmc_only,
+            assignable=disk_records, other_disks=() if bmc_slot_hints else bmc_only,
         )
         loaded_mappings = frame.loaded_mappings
         slot_views: list[SlotView] = []

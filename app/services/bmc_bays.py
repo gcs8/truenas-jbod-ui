@@ -150,12 +150,16 @@ def _lister(disk: DiskRecord) -> str:
     return BMC if disk.raw.get("platform") == "bmc" else RAID_CARD
 
 
+def _serial(disk: DiskRecord) -> str:
+    return (disk.serial or "").casefold()
+
+
 class DriveListCheck:
     """The drive list behind a layout, against the bay numbers of that layout.
 
     ``bay_numbers`` has every bay the list covers; None is a bay whose number
-    isn't known. Only disks from ``assignable`` can be matched to an assignment
-    by hand. ``other_disks`` come from a source that numbers its bays
+    isn't known. ``assignable`` are the records that an assignment by hand is
+    matched to, if not these. ``other_disks`` come from a source that numbers its bays
     differently: they can lack a bay, but say nothing about this layout.
     """
 
@@ -166,14 +170,14 @@ class DriveListCheck:
         gap: str | None,
         *,
         proves_empty: bool = True,
-        assignable: str = BMC,
+        assignable: Iterable[DiskRecord] | None = None,
         other_disks: Iterable[DiskRecord] = (),
         views: Iterable[StorageViewConfig] = (),
         shown_in_view: Callable[[DiskRecord], bool] = lambda _disk: False,
     ) -> None:
         self._numbers, self._gap, self._proves_empty = bay_numbers, gap, proves_empty
-        self._assignable = assignable
         disks = list(disks)
+        self._assignable = {_serial(disk) for disk in (disks if assignable is None else assignable)} - {""}
         self._listed = {disk.slot for disk in disks}
         known = {number for number in bay_numbers.values() if number is not None}
         known.update(number for view in views for number in bmc_slot_numbers(view.binding.device_names))
@@ -197,7 +201,9 @@ class DriveListCheck:
         if disk is None:
             if raw_slot_status["present"] is None:
                 raw_slot_status["present"] = self.occupancy(slot)
-        elif raw_slot_status["present"] is False and any(disk is other for other in self._homeless):
+        elif raw_slot_status["present"] is False and any(
+            disk is other or _serial(disk) == _serial(other) != "" for other in self._homeless
+        ):
             # The hardware puts this disk in no bay here, so nothing contradicts the assignment.
             raw_slot_status["present"] = None
 
@@ -213,7 +219,7 @@ class DriveListCheck:
                 missing.setdefault(_lister(disk), []).append(disk)
         for lister, disks in missing.items():
             numbers = [disk.slot for disk in disks if disk.slot is not None]
-            by_hand = lister == self._assignable and all(disk.serial for disk in disks)
+            by_hand = all(_serial(disk) in self._assignable for disk in disks)
             if numbers:
                 one = len(numbers) == 1
                 warnings.append(

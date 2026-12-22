@@ -122,23 +122,30 @@ class UnreadBmcBayTests(BmcHost):
 
     @unittest.skipUnless(os.name == "posix", "persisting a mapping requires POSIX descriptor modes")
     async def test_disks_that_fit_no_bay_are_named_and_can_be_assigned_by_hand(self) -> None:
-        service = self.build("esxi", None, storcli=[8, 9, 10])
-        bays, snapshot = await self.read(service)
-        self.assertEqual(bays, "??????")
-        self.assert_warns(snapshot, "3 disks listed by the RAID card fit no bay", "8, 9, 10")
-        await service.save_mapping(0, {"serial": "SANITIZED-8"}, FATTWIN)
-        bays, snapshot = await self.read(service)
-        self.assertEqual((bays, snapshot.slots[0].serial, snapshot.slots[0].state.value), ("D?????", "SANITIZED-8", "healthy"))
-        self.assert_warns(snapshot, "2 disks listed by the RAID card fit no bay", "9, 10")
-        self.assertEqual(service._build_esxi_smart_summary(snapshot.slots[0]).available, True)
+        for lister, bmc in (("the RAID card", None), ("the BMC", FakeBMC([[8, 9, 10]]))):
+            with self.subTest(lister):
+                self.root = Path(tempfile.mkdtemp(dir=self.root))
+                service = self.build("esxi", bmc, storcli=[8, 9, 10])
+                bays, snapshot = await self.read(service)
+                self.assertEqual(bays, "??????")
+                self.assert_warns(snapshot, f"3 disks listed by {lister} fit no bay", "8, 9, 10", "assign the bay by hand")
+                await service.save_mapping(0, {"serial": "SANITIZED-8"}, FATTWIN)
+                bays, snapshot = await self.read(service)
+                bay = snapshot.slots[0]
+                self.assertEqual((bays, bay.serial, bay.state.value), ("D?????", "SANITIZED-8", "healthy"))
+                self.assert_warns(snapshot, f"2 disks listed by {lister} fit no bay", "9, 10")
+                self.assertTrue(service._build_esxi_smart_summary(bay).available)
 
     @unittest.skipUnless(os.name == "posix", "persisting a mapping requires POSIX descriptor modes")
     async def test_an_assigned_disk_without_a_bay_is_not_shown_empty_beside_disks_that_fit(self) -> None:
-        service = self.build("esxi", None, storcli=[0, 8])
-        service.mapping_store.save_mapping(ManualMapping(system_id="synthetic", enclosure_id=FATTWIN, slot=3, serial="SANITIZED-8"))
-        bays, snapshot = await self.read(service)
-        self.assertEqual((bays, snapshot.slots[3].state.value, snapshot.warnings), ("D--D--", "healthy", []))
-        self.assertEqual((snapshot.summary.disk_count, snapshot.summary.mapped_slot_count), (2, 2))
+        for name, bmc in (("RAID card", None), ("BMC and RAID card", FakeBMC([[0, 8]]))):
+            with self.subTest(name):
+                service = self.build("esxi", bmc, storcli=[0, 8])
+                service.mapping_store.save_mapping(
+                    ManualMapping(system_id="synthetic", enclosure_id=FATTWIN, slot=3, serial="SANITIZED-8"))
+                bays, snapshot = await self.read(service)
+                self.assertEqual((bays, snapshot.slots[3].state.value, snapshot.warnings), ("D--D--", "healthy", []))
+                self.assertEqual((snapshot.summary.disk_count, snapshot.summary.mapped_slot_count), (2, 2))
 
     @unittest.skipUnless(os.name == "posix", "persisting a mapping requires POSIX descriptor modes")
     async def test_an_assignment_to_a_bay_that_the_bmc_reports_empty_adds_no_disk_to_the_counts(self) -> None:
