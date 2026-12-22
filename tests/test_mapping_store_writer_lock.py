@@ -461,6 +461,8 @@ def bare_inventory_service(store: MappingStore):
     from app.services.inventory import InventoryService
 
     service = object.__new__(InventoryService)
+    service._source_bundle_refresh_task = None
+    service._source_bundle_published_sequence = 0
     service.system = SystemConfig(id="a")
     service.mapping_store = store
     service._retained_reads, service._cache_until = {}, {}

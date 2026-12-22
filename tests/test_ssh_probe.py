@@ -1146,7 +1146,9 @@ class SSHProbeTests(unittest.TestCase):
         another is in flight gets EBUSY and the mprutil/mpsutil process exits 1.
         Every other command takes the same time and never conflicts.
         """
-        lock = threading.Lock()
+        # Re-entrant: a channel freed by the cycle collector runs close_counted
+        # from inside this fixture's locked sections on the same thread.
+        lock = threading.RLock()
         state = {"controller_busy": 0, "controller_peak": 0, "other_open": 0, "other_peak": 0, "ebusy": 0}
 
         def exec_command(command: str, timeout: int):
