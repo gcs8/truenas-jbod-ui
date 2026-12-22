@@ -1108,6 +1108,11 @@ class StorageViewRuntimeSlot(BaseModel):
     led_supported: bool = False
     slot_size: str | None = None
 
+    @property
+    def held_for_missing_drive(self) -> bool:
+        """A saved view keeps this slot for a drive that was not found (#1956): display only."""
+        return self.source == "placeholder" and slot_occupancy(self) == "unknown" and not self.manual_mapping_only
+
 
 class StorageViewRuntimeView(BaseModel):
     id: str
@@ -1138,6 +1143,9 @@ class StorageViewRuntimeView(BaseModel):
     backing_enclosure_id: str | None = None
     backing_enclosure_label: str | None = None
     notes: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list, exclude_if=lambda value: not value)
+    # Structured, so that a redacted export can mask the serials named in a warning.
+    unplaced_drives: list[dict[str, str | None]] = Field(default_factory=list, exclude_if=lambda value: not value)
     matched_count: int = 0
     slot_count: int = 0
     slots: list[StorageViewRuntimeSlot] = Field(default_factory=list)
