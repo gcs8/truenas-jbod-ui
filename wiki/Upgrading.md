@@ -48,7 +48,8 @@ For [v0.24.6](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/archive/REL
   upgrading sudo. Mapper renumbering alone needs no new grants. Regex grants for
   sudo 1.9.10 and newer are unchanged. See
   [[SSH setup and sudo|SSH-Setup-and-Sudo]].
-- QuantaStor uses the SCSI ID for the LUN when the WWN and SCSI ID conflict.
+- For an unparseable or conflicting WWN, QuantaStor uses the SCSI ID for the
+  LUN if the SCSI ID is usable.
   Expect one logged identity change if the old Persistent ID was a placeholder
   WWN. A placeholder slot LUN no longer blocks valid SMART data on any platform.
 - **SATA/ATA disks on every platform:** If `smartctl` JSON omits
@@ -56,7 +57,8 @@ For [v0.24.6](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/archive/REL
   and compares it with the bay's expected LUN. It rejects mismatched SMART
   readings and marks the ID unread for malformed or non-NAA-5 `wwn` objects. If
   SMART data disappears after upgrading, compare the disk's WWN with the bay's
-  LUN and report any mismatch.
+  LUN and report any mismatch. A synthetic LUN assigned by an HBA can
+  differ from the ATA WWN, in which case the reading is rejected.
 - **Docker:** Maintenance that pauses services now refuses to run unless at
   least one of `ADMIN_CONTAINER_UI_NAME`, `ADMIN_CONTAINER_HISTORY_NAME` or
   `ADMIN_CONTAINER_ADMIN_NAME` matches a container in Docker's inventory.
