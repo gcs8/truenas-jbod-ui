@@ -34,7 +34,10 @@ class DegradedDefinitionTests(unittest.TestCase):
         self.assertIsNone(_collector().degraded_reason())
 
     def test_only_missing_storcli_scopes_explain_why_no_bays_were_read(self) -> None:
-        collector = _collector()
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        path = str(Path(temp.name) / "history.db")
+        collector = HistoryCollector(HistorySettings(sqlite_path=path), HistoryStore(path))
         scope = ScopeSnapshot("esx", None, None, None, {
             "selected_system_platform": "esxi",
             "sources": {"ssh": {"enabled": True, "ok": False, "required_ok": False,
