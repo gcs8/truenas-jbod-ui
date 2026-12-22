@@ -6541,7 +6541,9 @@
     try {
       const payload = await fetchJson(url, options);
       requireMutationResult(validBackupRestoreResult(payload), "backup restore");
-      return payload;
+      const kept = Array.isArray(payload.set_aside_history_files) ? payload.set_aside_history_files.filter(Boolean) : [];
+      const detail = kept.length ? ` Set aside damaged history files: ${kept.join(", ")}.` : "";
+      return { ...payload, restoreDetail: detail };
     } catch (error) {
       // An ok:false 2xx is not the route's documented pre-apply refusal.
       if ((error.status >= 200 && error.status < 300)
@@ -7739,21 +7741,22 @@
       const preservedAbsentDetail = preservedAbsentGroups.length
         ? ` Preserved live data for source-absent groups: ${preservedAbsentGroups.join(", ")}.`
         : "";
+      const extraDetail = preservedAbsentDetail + payload.restoreDetail;
       renderMaintenanceResult(elements.backupImportResult, `Imported ${file.name}`, outcome);
-      if (elements.backupImportResult && preservedAbsentDetail) {
-        elements.backupImportResult.append(preservedAbsentDetail);
+      if (elements.backupImportResult && extraDetail) {
+        elements.backupImportResult.append(extraDetail);
       }
       if (!outcome.ok) {
-        setBanner(`Full backup imported from ${file.name}, but ${outcome.sentence} Use the Start button in the import result.${preservedAbsentDetail}`, "error");
-      } else if (preservedAbsentGroups.length) {
-        setBanner(`Full backup imported from ${file.name}.${preservedAbsentDetail}`, "info");
+        setBanner(`Full backup imported from ${file.name}, but ${outcome.sentence} Use the Start button in the import result.${extraDetail}`, "error");
+      } else if (extraDetail) {
+        setBanner(`Full backup imported from ${file.name}.${extraDetail}`, "info");
       } else {
         setBanner(`Full backup imported from ${file.name}.`, "success");
       }
       try {
         await refreshState({ quiet: true });
       } catch (_) {
-        setBanner(`Full backup imported from ${file.name}, but the page could not refresh. Refresh to check the current settings and service status.`, "error");
+        setBanner(`Full backup imported from ${file.name}, but the page could not refresh. Refresh to check the current settings and service status.${extraDetail}`, "error");
       }
     } catch (error) {
       const message = describeBackupRestoreFailure(error, file.name);

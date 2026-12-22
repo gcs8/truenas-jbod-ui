@@ -276,6 +276,12 @@ h3 {
   color: #9ed5ff;
 }
 
+#admin-status-banner,
+#backup-import-result,
+.backup-dialog-result {
+  overflow-wrap: anywhere;
+}
+
 .status-banner {
   margin: 18px 4px 0;
   padding: 14px 18px;

@@ -1087,21 +1087,27 @@
                 ? Object.keys(payload.restart_failures).join(",")
                 : "",
             });
+            const detail = payload.restoreDetail;
             const node = scope.result("");
-            if (node) deps.renderMaintenanceResult(node, "Restored", outcome);
-            setBanner(outcome.ok ? "Backup restored." : `Backup restored, but ${outcome.sentence}`, outcome.ok ? "success" : "error");
+            if (node) {
+              deps.renderMaintenanceResult(node, "Restored", outcome);
+              if (detail) node.append(detail);
+            }
+            setBanner(outcome.ok ? `Backup restored.${detail}` : `Backup restored, but ${outcome.sentence}${detail}`,
+              !outcome.ok ? "error" : detail ? "info" : "success");
             const passphrase = els.dialog?.querySelector("#backup-restore-passphrase");
             if (passphrase) passphrase.value = "";
           }
+          const failureMessage = `Backup restored, but the page could not refresh. Refresh to check the current settings and service status.${payload.restoreDetail}`;
           try {
             await deps.refreshAdminState?.({
               canPublish: scope.live,
-              failureMessage: "Backup restored, but the page could not refresh. Refresh to check the current settings and service status.",
+              failureMessage,
             });
             await load({ quiet: true, fresh: true });
           } catch (_) {
             if (scope.live()) {
-              setBanner("Backup restored, but the page could not refresh. Refresh to check the current settings and service status.", "error");
+              setBanner(failureMessage, "error");
             }
           }
         } catch (error) {

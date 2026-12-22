@@ -1795,6 +1795,19 @@ test("library restore attempts reachable local apply despite offline hint", asyn
   assert.equal(fixture.library.state.restoreInspection, null);
 });
 
+test("library restore names the damaged history file it set aside", async () => {
+  const fixture = restoreFixture({ imported: () => jsonResponse(200, restoreResult({
+    restored_history_database: true,
+    set_aside_history_files: ["history.db.damaged-before-restore-test"],
+  })) });
+  await fixture.prepare();
+  await fixture.library.actions.restoreImport();
+  assert.match(fixture.elements.dialog.querySelector(".backup-dialog-result").textContent,
+    /Restored.*damaged-before-restore-test/s);
+  assert.match(fixture.banners.at(-1)[0], /damaged-before-restore-test/);
+  assert.equal(fixture.banners.at(-1)[1], "info");
+});
+
 test("library restore deliberate retry requires a fresh inspection and confirmation", async () => {
   const fixture = restoreFixture({ imported: () => { throw new TypeError("Failed to fetch"); } });
   await fixture.prepare();

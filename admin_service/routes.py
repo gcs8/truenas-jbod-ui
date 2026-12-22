@@ -130,6 +130,7 @@ from app.services.tls_context import host_uses_tls  # noqa: F401  (kept importab
 from history_service.migration_lock import HistoryWriteLockBusy
 from history_service.segmented_restore import ImportRollbackIncompleteError
 from history_service import backup_capacity
+from history_service.startup import HistoryStartupError
 
 
 def _is_storage_capacity_error(exc: OSError) -> bool:
@@ -682,7 +683,7 @@ def build_router(admin_settings: Any) -> APIRouter:
                     raise HTTPException(status_code=409, detail=detail) from exc
                 except RuntimeBusyError as exc:
                     raise HTTPException(status_code=409, detail=str(exc)) from exc
-                except (ValueError, DockerRuntimeError) as exc:
+                except (ValueError, DockerRuntimeError, HistoryStartupError) as exc:
                     raise HTTPException(status_code=400, detail=str(exc)) from exc
 
                 history_changed()
