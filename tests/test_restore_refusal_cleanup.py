@@ -6,6 +6,7 @@ Every fixture is synthetic and lives in a temporary directory.
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import os
 import shutil
@@ -923,6 +924,10 @@ class RollbackSnapshotContentBoundTests(_ImportRootCleanup):
         )
 
 
+def _digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 class DamagedHistoryRestoreTests(_ImportRootCleanup):
     """Crash boundaries use actual SQLite files, not simulated SQLite errors."""
 
@@ -933,6 +938,13 @@ class DamagedHistoryRestoreTests(_ImportRootCleanup):
         self.live = _history_database(self.root / "live.db", [stamp])
         self.incoming = _history_database(self.root / "incoming.db", [stamp, stamp])
         self.store = HistoryStore(str(self.live), initialize=False)
+
+    def _restore(self) -> list[str]:
+        with _ImportActivationTransaction({"history": self.incoming}) as tx:
+            tx.activate_history(self.store, "history")
+            tx.commit()
+        self.assertEqual(_metric_rows(self.live), _metric_rows(self.incoming))
+        return tx.damage.kept if tx.damage else []
 
     def _crash(self, *, before: bool) -> None:
         # Exit without running any finally blocks, at the actual publication
@@ -994,20 +1006,23 @@ os._exit(0)
             HistoryStore(str(self.live))
         self.assertIn(kept.name, str(caught.exception))
         self.assertFalse(self.live.exists())
+        # The message says to restore again. That works and names the first set.
+        self.assertIn(str(kept), self._restore())
+        self.assertEqual(kept.read_bytes(), b"damaged history" * 20)
+        HistoryStore(str(self.live))
 
     def test_failed_record_write_keeps_the_original_and_allows_retry(self) -> None:
         original = b"damaged history" * 20
         self.live.write_bytes(original)
+        Path(f"{self.live}-wal").write_bytes(b"log")
+        before = sorted(self.root.glob("live.db*"))
         with self.assertRaisesRegex(ValueError, "recovery record"), _ImportActivationTransaction(
             {"history": self.incoming}
         ) as tx, patch.object(os, "write", side_effect=OSError(errno.ENOSPC, "No space left on device")):
             tx.activate_history(self.store, "history")
         self.assertEqual(self.live.read_bytes(), original)
-        self.assertFalse(list(self.root.glob("*.pending")))
-        with _ImportActivationTransaction({"history": self.incoming}) as tx:
-            tx.activate_history(self.store, "history")
-            tx.commit()
-        self.assertEqual(_metric_rows(self.live), _metric_rows(self.incoming))
+        self.assertEqual([path for path in sorted(self.root.glob("live.db*")) if path.suffix != ".lock"], before)
+        self._restore()
 
     def test_damaged_restore_preserves_owner_group_and_mode(self) -> None:
         # Keep a valid DELETE-mode header: enabling WAL before checking this
@@ -1024,9 +1039,7 @@ os._exit(0)
         os.chown(self.live, -1, group)
         self.live.chmod(0o660)
         before = self.live.stat()
-        with _ImportActivationTransaction({"history": self.incoming}) as tx:
-            tx.activate_history(self.store, "history")
-            tx.commit()
+        self._restore()
         kept, = self.root.glob("live.db.damaged-before-restore-*Z")
         self.assertEqual(kept.read_bytes(), original)
         after = self.live.stat()
@@ -1034,6 +1047,60 @@ os._exit(0)
                          (before.st_uid, before.st_gid, before.st_mode))
         self.assertEqual(_metric_rows(self.live), _metric_rows(self.incoming))
         self.assertFalse(self.store.quarantine_recovery_status()["history_recovery_required"])
+
+    def test_only_a_damaged_database_is_set_aside_with_its_journal(self) -> None:
+        healthy = self.live.read_bytes()
+        with closing(sqlite3.connect(self.live)) as db:
+            # A page the interrupted write does not touch, so no journal repairs it.
+            page, = db.execute("SELECT rootpage FROM sqlite_master WHERE name='slot_events'").fetchone()
+        for mode in ("DELETE", "TRUNCATE", "PERSIST"):
+            for finished in (True, False):
+                for damaged in (False, True):
+                    with self.subTest(mode=mode, finished=finished, damaged=damaged):
+                        for sidecar in self.root.glob("live.db-*"):
+                            sidecar.unlink()
+                        self.live.write_bytes(healthy)
+                        subprocess.run([sys.executable, "-c", """
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1], isolation_level=None)
+db.execute('PRAGMA journal_mode=' + sys.argv[2])
+db.execute('PRAGMA cache_size=1')
+db.execute('BEGIN')
+db.execute("UPDATE metric_samples SET model=hex(zeroblob(9000))")
+if sys.argv[3] == 'True':
+    db.execute('COMMIT')
+os._exit(0)
+""", self.live, mode, str(finished)], check=True, timeout=30)
+                        if damaged:
+                            with self.live.open("r+b") as stream:
+                                stream.seek((page - 1) * 4096)
+                                stream.write(b"X" * 64)
+                        files = [_digest(path) for path in (self.live, Path(f"{self.live}-journal")) if path.exists()]
+                        self.assertEqual(len(files), 1 if mode == "DELETE" and finished else 2)
+                        kept = self._restore()
+                        self.assertEqual([_digest(Path(path)) for path in kept], files if damaged else [])
+
+    def test_damage_without_the_sqlite_heading_is_set_aside(self) -> None:
+        with closing(sqlite3.connect(self.live)) as db, db:
+            db.execute("PRAGMA writable_schema=1")
+            db.execute("UPDATE sqlite_master SET sql=replace(sql, 'value_integer INTEGER', "
+                       "'value_integer INTEGER CHECK (value_integer < 0)') WHERE name='metric_samples'")
+        with closing(sqlite3.connect(self.live)) as db:
+            self.assertRegex(db.execute("PRAGMA quick_check(1)").fetchone()[0], "^CHECK constraint failed")
+        self.assertTrue(self._restore())
+
+    def test_log_without_a_database_is_kept_and_a_failed_restore_returns_it(self) -> None:
+        self.live.unlink()
+        wal = Path(f"{self.live}-wal")
+        wal.write_bytes(b"prior log")
+        with self.assertRaisesRegex(RuntimeError, "late failure"):
+            with _ImportActivationTransaction({"history": self.incoming}) as tx:
+                tx.activate_history(self.store, "history")
+                raise RuntimeError("late failure")
+        self.assertFalse(self.live.exists())
+        self.assertEqual(wal.read_bytes(), b"prior log")
+        kept, = self._restore()
+        self.assertEqual(Path(kept).read_bytes(), b"prior log")
 
     def test_rollback_never_displaces_a_different_writers_database(self) -> None:
         self.live.write_bytes(b"damaged history" * 20)

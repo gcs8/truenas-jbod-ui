@@ -132,30 +132,20 @@ The same state is used when startup had to quarantine an unreadable database
 and start an empty one (`Recovery required: yes`). The original file is kept
 next to the database as `*.broken-*` and is never deleted automatically.
 
-A FULL restore of **unsegmented** History checks the live database read-only
-before making its rollback snapshot. If SQLite confirms damage,
-Admin prepares the replacement and sets the damaged database and any WAL/SHM
-files aside together as `*.damaged-before-restore-*`. Both restore screens
-list their paths, including when the restore committed but cleanup failed.
-These files are not cleaned up automatically. Keep the set together until you
-have verified the restored data and a fresh backup, checked that collection
-resumed and decided you no longer need to recover anything from the old files.
-Only then delete the retained set manually.
+A FULL restore of **unsegmented** History first checks a private copy of the
+live database. If SQLite can read or recover it, the restore replaces it as
+usual; a leftover journal or log does not stop that. If the database is
+damaged, Admin sets it aside with its journal, WAL and SHM files as
+`*.damaged-before-restore-*`, and the restore goes on. It does the same with a
+journal or log whose database is missing. Both restore screens list the paths.
+These files are never deleted automatically. Keep each set together, and
+delete it only when you have checked the restored data and a fresh backup and
+need nothing more from the old files.
 
-A matching `.pending` file means the swap may have been interrupted. History
-refuses to start and names the files to check. Stop all writers, preserve the
-whole folder, and check the live and set-aside files against the intended
-backup. Never mix one database with another's WAL or SHM. Put a complete,
-verified generation in place and check the configuration before removing
-only that restore's `.pending` file and restarting. Do not delete the marker
-just to clear the warning. If rollback was interrupted, keep any `.rollback`
-file separate from the old log until you have identified its contents.
-This repair does not support filesystems without no-overwrite rename.
-If a rollback journal such as `history.db-journal` is present, Admin names
-it and refuses the restore without changing the database or journal. SQLite
-can roll back an interrupted write when healthy History starts. With damage,
-startup can consume the journal and still leave a corrupt database or move
-it to quarantine. A restart is not a safe general repair for this case.
+If such a restore is interrupted, a `.pending` file stays next to the database
+and History does not start. Restore the backup again in Admin. That works in
+this state, keeps and lists the earlier files, and removes the `.pending` file.
+Do not delete it by hand: History could then start with an empty database.
 
 To recover:
 

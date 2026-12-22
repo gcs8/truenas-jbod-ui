@@ -63,6 +63,10 @@ def _same(path: Path, expected: os.stat_result | None) -> bool:
     return expected is not None and os.path.samestat(found, expected)
 
 
+def _code(error: sqlite3.Error) -> int:
+    return (getattr(error, "sqlite_errorcode", None) or 0) & 0xFF
+
+
 def _reports_damage(connection: sqlite3.Connection) -> bool:
     from history_service.store import count_oversized_restored_timestamps
 
@@ -73,17 +77,18 @@ def _reports_damage(connection: sqlite3.Connection) -> bool:
     except UnicodeDecodeError:
         return True
     except sqlite3.Error as error:
-        return (getattr(error, "sqlite_errorcode", None) or 0) & 0xFF not in _NOT_DAMAGE
+        return _code(error) not in _NOT_DAMAGE
     codes = re.findall(r"error code[ =](\d+)", result)
     return result != "ok" and not any(int(code) & 0xFF in _NOT_DAMAGE for code in codes)
 
 
 def _is_damaged(main: Path, scratch: Path) -> bool:
-    """Check History without changing it or leaving a file next to it.
+    """Check a private copy, where SQLite can replay a log or journal.
 
-    With a log or journal the check runs on a private copy, where SQLite can
-    replay it. If the check cannot run, or a running writer changes the files
-    each time, the ordinary snapshot decides, as it does without this check.
+    History itself is only read, and no file appears next to it. The copy is
+    opened like the snapshot's source: SQLite checks less on a read-only file.
+    If the copy fails, or a running writer changes the files each time, the
+    snapshot decides, as it does without this check.
     """
     def state() -> dict[Path, tuple[int, int, int]]:
         found = {path: path.stat() for path in _present(main) if not path.name.endswith("-shm")}
@@ -93,12 +98,9 @@ def _is_damaged(main: Path, scratch: Path) -> bool:
         for _ in range(3):
             before = state()
             with TemporaryDirectory(dir=scratch, ignore_cleanup_errors=True) as folder:
-                source = main.absolute().as_uri() + "?mode=ro&immutable=1"
-                if len(before) > 1:
-                    for path in before:
-                        shutil.copyfile(path, Path(folder, path.name))
-                    source = Path(folder, main.name).as_uri()
-                with closing(sqlite3.connect(source, uri=True)) as connection:
+                for path in before:
+                    shutil.copyfile(path, Path(folder, path.name))
+                with closing(sqlite3.connect(Path(folder, main.name))) as connection:
                     damaged = _reports_damage(connection)
             if not damaged:
                 return False
@@ -116,7 +118,13 @@ def rollback_copy(store: HistoryStore, directory: Path) -> tuple[Path | None, Da
     interrupted = main.parent.exists() and any(_is_record(main, name) for name in os.listdir(main.parent))
     if interrupted or (present and (checked is None or _is_damaged(main, directory.parent))):
         return None, DamagedHistory(store, checked)
-    return (store._create_rollback_snapshot(directory) if present else None), None
+    try:
+        return (store._create_rollback_snapshot(directory) if present else None), None
+    except sqlite3.DatabaseError as error:
+        # Only if the check could not run, for example without space for a copy.
+        if _code(error) not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+            raise
+        return None, DamagedHistory(store, checked)
 
 
 def finish_restore(

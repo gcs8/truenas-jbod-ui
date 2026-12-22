@@ -1059,25 +1059,21 @@
               deps.renderMaintenanceResult(node, "Restored", outcome);
               if (detail) node.append(detail);
             }
-            if (!outcome.ok) {
-              setBanner(`Backup restored, but ${outcome.sentence}${detail}`, "error");
-            } else if (detail) {
-              setBanner(`Backup restored.${detail}`, payload.cleanup_warning ? "error" : "info");
-            } else {
-              setBanner("Backup restored.", "success");
-            }
+            setBanner(outcome.ok ? `Backup restored.${detail}` : `Backup restored, but ${outcome.sentence}${detail}`,
+              !outcome.ok || payload.cleanup_warning ? "error" : detail ? "info" : "success");
             const passphrase = els.dialog?.querySelector("#backup-restore-passphrase");
             if (passphrase) passphrase.value = "";
           }
+          const failureMessage = `Backup restored, but the page could not refresh. Refresh to check the current settings and service status.${payload.restoreDetail}`;
           try {
             await deps.refreshAdminState?.({
               canPublish: scope.live,
-              failureMessage: "Backup restored, but the page could not refresh. Refresh to check the current settings and service status.",
+              failureMessage,
             });
             await load({ quiet: true, fresh: true });
           } catch (_) {
             if (scope.live()) {
-              setBanner("Backup restored, but the page could not refresh. Refresh to check the current settings and service status.", "error");
+              setBanner(failureMessage, "error");
             }
           }
         } catch (error) {
