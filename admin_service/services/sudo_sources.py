@@ -21,13 +21,6 @@ function commands(spec,    i,n,parts,name,args,risky,negative) {
     gsub(/\(,\[/, "(\034[", spec)
     # Protect commas inside later runas lists before splitting compact lists.
     gsub(/,[ \t]*\([^)]*\)/, ", ()", spec)
-    # Sudo prints option values such as CWD= or ROLE= unescaped. Refuse even a literal
-    # ALL argument here rather than guess where a value ends. Wrapped lines indent by eight.
-    if (active) {
-        if ($0 !~ /^        /) value_option=0
-        if (spec ~ /(^|[ \t,])[A-Z_]+=/) value_option=1
-        if (value_option && spec ~ /(^|[^[:alnum:]_!])ALL([^[:alnum:]_]|$)/) spec="ALL"
-    }
     n=split(spec,parts,/,[ \t]*/)
     for (i=1;i<=n;i++) {
         name=parts[i]; sub(/^[ \t]*/, "", name)
@@ -84,7 +77,13 @@ effective_grants() {
         { sub(/\r$/, "") }
         /^User .* is not allowed to run sudo on / { denied=1; next }
         /^User .* may run the following commands on / { active=1; next }
-        active && NF { commands($0) }
+        active && NF {
+            # Sudo prints names, paths and arguments unescaped, so commands cannot be split reliably.
+            # Any ALL outside the leading run-as list means full access, even a literal argument.
+            sub(/^[ \t]*\([^)]*\)[ \t]*/, "")
+            if ($0 ~ /(^|[ \t,])ALL([ \t,]|$)/) { admin=1; $0="ALL" }
+            commands($0)
+        }
         END {
             if (length(names) || length(denies)) print (admin ? "admin:" : setenv ? "setenv:" : "") summary()
             else if (denied) print "none"

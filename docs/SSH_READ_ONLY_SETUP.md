@@ -161,9 +161,9 @@ The standalone check requires a trusted host key and does not add one. Inspect
 
 On Linux and QuantaStor, **Check setup** summarizes `sudo -l -U` for the
 service account. Admin refuses `ALL`, directory and wildcard command grants
-and membership in `sudo`, `wheel` or `admin`. A literal `ALL` argument is
-allowed unless the entry includes `CWD=` or `CHROOT=`. In that case the listing
-does not reliably show where the path ends, so Admin refuses setup.
+and membership in `sudo`, `wheel` or `admin`. A command with the separate word
+`ALL` as an argument is refused too, because the listing does not reliably show
+where one command ends and the next begins.
 Global `Defaults requiretty` can block this check even as root
 because setup uses SSH without a terminal. If the listing fails, setup stops.
 

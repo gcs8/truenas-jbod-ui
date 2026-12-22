@@ -100,12 +100,9 @@ def review_matrix(case):
         "L": (RULE + "ALL", "(ALL) ALL"),
         "M": (r"jbodmap ALL=(root) CWD=/a\ b NOPASSWD: ALL", "(root) CWD=/a b NOPASSWD: ALL"),
         "N": (r"jbodmap ALL=(root) CHROOT=/a\,b ALL", "(root) CHROOT=/a,b ALL"),
-        "O": (r"jbodmap ALL=(root) CWD=/a\ /b NOPASSWD: ALL", "(root) CWD=/a /b NOPASSWD: ALL"),
-        "P": (r"jbodmap ALL=(root) CWD=/a\ /b ALL", "(root) CWD=/a /b ALL"),
-        "Q": (r"jbodmap ALL=(root) CHROOT=/a\,/b ALL", "(root) CHROOT=/a,/b ALL"),
-        "R": (r"jbodmap ALL=(root) CWD=/a\ !b ALL", "(root) CWD=/a !b ALL"),
-        "S": (r"jbodmap ALL=(root) ROLE=a\ /b ALL", "(root) ROLE=a /b ALL"),
-        "T": (r"jbodmap ALL=(root) APPARMOR_PROFILE=a\,/b ALL", "(root) APPARMOR_PROFILE=a,/b ALL"),
+        "O": (r"jbodmap ALL=(root) ROLE=a\ /b ALL", "(root) ROLE=a /b ALL"),
+        "P": ('jbodmap ALL=("%Linux Admins (Tier 1)") ALL', '("%Linux Admins (Tier 1)") ALL'),
+        "Q": (RULE + "/usr/bin/id x\\\\, ALL", "(root) NOPASSWD: /usr/bin/id x\\, ALL"),
     }
     for label, (source, listing) in all_commands.items():
         with case.subTest(label=label):
@@ -122,9 +119,9 @@ def review_matrix(case):
                                          listing="(root) /bin/id -u, (root) NOPASSWD: " + command)
             case.assertIn("linux_admin", done.stderr)
             case.assertEqual(files, {"old": ID})
-    done, _, _ = case.run_policy(policy, listing="(root) !/usr/bin/*, /usr/bin/id -u ALL", preflight=True)
+    done, _, _ = case.run_policy(policy, listing="(root) !/usr/bin/*, !ALL, /usr/bin/id -u 0", preflight=True)
     case.assertEqual(done.returncode, 0, done.stderr)
-    case.assertIn("TNJ_EFFECTIVE=review:id:deny=other", done.stdout)
+    case.assertIn("TNJ_EFFECTIVE=review:id:deny=other,ALL", done.stdout)
     for tag in ("SETENV", "NOSETENV"):
         with case.subTest(tag=tag):
             files = {"early": RULE + tag + ": /usr/bin/id", "late": ID}
