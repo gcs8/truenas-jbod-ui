@@ -1663,7 +1663,7 @@ class _SGSESSlotConnections:
     """Select one connection's fields together within an ``sg_ses`` slot descriptor."""
 
     def __init__(self) -> None:
-        self._best_rank = -1
+        self._best_rank = (-1, -1)
         self._best: dict[str, str | None] = {}
         self._current: dict[str, str | None] = {}
         self._seen: set[str] = set()
@@ -1672,7 +1672,11 @@ class _SGSESSlotConnections:
         if not self._seen:
             return
         address = self._current.get("attached_sas_address")
-        rank = 2 if address not in (None, "0") else (1 if address == "0" else 0)
+        device_type = (self._current.get("sas_device_type") or "").lower()
+        sas_address = self._current.get("sas_address")
+        unused = "no sas device attached" in device_type or (not device_type and sas_address == "0")
+        addr_rank = 2 if address not in (None, "0") else (1 if address == "0" else 0)
+        rank = (0 if unused else 1, addr_rank)
         if rank > self._best_rank:
             self._best_rank = rank
             self._best = dict(self._current)
@@ -1687,8 +1691,7 @@ class _SGSESSlotConnections:
         ):
             self._flush()
         self._seen.add(field_name)
-        if field_name in ("attached_sas_address", "target_port_protocol", "phy_identifier"):
-            self._current[field_name] = value
+        self._current[field_name] = value
 
     def apply_line(
         self, slot: SESMapSlot, stripped: str, common_field: tuple[str, str | None] | None,
@@ -1705,8 +1708,8 @@ class _SGSESSlotConnections:
                 self._record(attribute, value)
             return True
         if stripped.startswith("SAS device type:"):
-            self._record("sas_device_type")
             sas_device_type = normalize_text(stripped.split(":", 1)[1])
+            self._record("sas_device_type", sas_device_type)
             if sas_device_type:
                 present = "no sas device attached" not in sas_device_type.lower()
                 absent = bool(slot.sas_device_type and "no sas device attached" in slot.sas_device_type.lower())
@@ -1715,8 +1718,8 @@ class _SGSESSlotConnections:
                 presence.append(present)
             return True
         if stripped.startswith("SAS address:"):
-            self._record("sas_address")
             sas_address = normalize_hex_identifier(stripped.split(":", 1)[1])
+            self._record("sas_address", sas_address)
             if sas_address:
                 _apply_ses_sas_address_evidence(slot, sas_address, source)
                 presence.append_address(sas_address != "0")
@@ -1725,12 +1728,12 @@ class _SGSESSlotConnections:
 
     def finish(self, slot: SESMapSlot | None, presence: DescriptorPresence, source: str) -> None:
         self._flush()
-        if slot is not None and self._best_rank >= 0:
+        if slot is not None and self._best_rank >= (0, 0):
             slot.attached_sas_address = self._best.get("attached_sas_address")
             slot.target_port_protocol = self._best.get("target_port_protocol")
             slot.phy_identifier = self._best.get("phy_identifier")
         _apply_resolved_ses_descriptor_presence(slot, presence, source)
-        self._best_rank = -1
+        self._best_rank = (-1, -1)
         self._best.clear()
 
 

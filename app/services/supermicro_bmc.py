@@ -128,7 +128,7 @@ def _normalize_bmc_host(host: str) -> str:
 def _validate_bmc_base_url(base_url: str, *, method: str | None = None) -> str:
     if not base_url:
         raise LocalServiceError("BMC host is not configured.", method=method)
-    if not all(0x21 <= ord(ch) <= 0x7E for ch in base_url):
+    if not all(0x21 <= ord(ch) <= 0x7E or 0xA1 <= ord(ch) <= 0xFF for ch in base_url):
         raise LocalServiceError("BMC host URL is invalid.", method=method)
     try:
         parsed = urlsplit(base_url)
@@ -142,8 +142,8 @@ def _validate_bmc_base_url(base_url: str, *, method: str | None = None) -> str:
         raise LocalServiceError("BMC host URL is invalid.", method=method)
     if port is not None and not 1 <= port <= 65535:
         raise LocalServiceError("BMC host URL is invalid.", method=method)
-    hostport = parsed.netloc.rpartition("@")[2]
-    if hostport.endswith(":"):
+    userinfo, _sep, hostport = parsed.netloc.rpartition("@")
+    if not all(part.isascii() for part in (userinfo, parsed.path, parsed.query, parsed.fragment)):
         raise LocalServiceError("BMC host URL is invalid.", method=method)
     if "[" in hostport or "]" in hostport:
         try:

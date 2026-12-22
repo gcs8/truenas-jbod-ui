@@ -346,15 +346,85 @@ class BMCProtocolFailureTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 service._redfish_get_json(SYSTEM_PATH)
 
+    def test_working_bmc_host_urls_are_accepted(self) -> None:
+        class _BytesSocket:
+            def __init__(self, payload: bytes) -> None:
+                self._buf = io.BytesIO(payload)
+
+            def makefile(self, _mode: str) -> io.BytesIO:
+                return self._buf
+
+        def make_ok(body: bytes):
+            raw = (
+                f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n"
+                f"Set-Cookie: SID=synthetic; Path=/\r\n\r\n"
+            ).encode("latin-1") + body
+
+            def fake_getresponse(_self):
+                resp = http.client.HTTPResponse(_BytesSocket(raw))
+                resp.begin()
+                return resp
+
+            return fake_getresponse
+
+        working_hosts = (
+            "http://192.0.2.5:",
+            "https://192.0.2.5:",
+            "http://192.0.2.5:/",
+            "http://bmc.example.test:",
+            "bmc.example.test:",
+            "http://[::1]:",
+            "http://büro-bmc.example.test",
+            "https://büro-bmc.example.test:8443",
+            "büro-bmc.example.test",
+            "http://münchen.example.test:",
+            "https://[2001:db8::1]:8443",
+            "https://bmc.example.test/proxy/bmc1?target=1",
+        )
+        with (
+            patch.object(socket, "getaddrinfo", side_effect=AssertionError("DNS called")),
+            patch.object(socket, "create_connection", side_effect=AssertionError("connect called")),
+            patch.object(http.client.HTTPConnection, "connect", lambda _self: None),
+            patch.object(http.client.HTTPSConnection, "connect", lambda _self: None),
+            patch.object(http.client.HTTPConnection, "send", lambda _self, _data: None),
+            patch.object(http.client.HTTPSConnection, "send", lambda _self, _data: None),
+        ):
+            for host in working_hosts:
+                with self.subTest(host=host):
+                    service = self._service(host)
+                    with patch.object(http.client.HTTPConnection, "getresponse", make_ok(b'{"Model": "SYNTH"}')):
+                        self.assertEqual(service._redfish_get_json(SYSTEM_PATH), {"Model": "SYNTH"})
+                    page = b'SmcCsrfInsert("CSRF-TOKEN", "tok-1")'
+                    xml_ok = b'<IPMI><RESULT STATUS="SUCCESS"/></IPMI>'
+                    with patch.object(http.client.HTTPConnection, "getresponse", make_ok(page)):
+                        opener, csrf = service._open_web_session()
+                        self.assertIsNotNone(opener)
+                        self.assertEqual(csrf, "tok-1")
+                    replies = iter((page, page, xml_ok))
+                    with patch.object(
+                        http.client.HTTPConnection,
+                        "getresponse",
+                        lambda _self: make_ok(next(replies))(_self),
+                    ):
+                        service.set_drive_identify(0, 1, True)
+
     def test_malformed_bmc_host_url_reports_local_configuration_error(self) -> None:
         bad_hosts = (
             "https://[::1",
             "https://[2001:db8::1",
+            "https://[zz]",
+            "http://::1:8080",
             "https://",
             "https:///path",
             "https://bmc..example.test",
             "https://bmc\u200b.example.test",
             "https://bmc\x00.example.test",
+            "https://bmc\x7f.example.test",
+            "https://bmc\x80.example.test",
+            "https://bmc\xa0.example.test",
+            "http://bmc.example.test/büro",
+            "http://bmc.example.test/?q=büro",
+            "http://日本語.example.test",
             "ftp://bmc.example.test",
             "https://bmc.example.test:abc",
             "https://bmc.example.test:99999",
@@ -422,6 +492,8 @@ class BMCProtocolFailureTests(unittest.TestCase):
             ("https://bmc.example.test:badport/redfish/v1/Systems/1", "remote_error", 302, None),
             ("https://bmc.example.test/bad space", "remote_error", 302, None),
             ("https://bmc.example.test/bad\x7fpath", "remote_error", 302, None),
+            ("https://[::1/x", "remote_error", 302, None),
+            ("http://[zz]/x", "remote_error", 302, None),
             (
                 "https://bmc.example.test/next",
                 "response_invalid",
@@ -459,6 +531,25 @@ class BMCProtocolFailureTests(unittest.TestCase):
                     self.assertNotIsInstance(caught.exception, LocalServiceError)
                     self.assertEqual(caught.exception.category, expected_category)
                     self.assertEqual(caught.exception.code, expected_code)
+
+                if location in ("https://[::1/x", "http://[zz]/x"):
+                    with (
+                        patch.object(socket, "getaddrinfo", side_effect=AssertionError("DNS called")),
+                        patch.object(socket, "create_connection", side_effect=AssertionError("connect called")),
+                        patch.object(http.client.HTTPSConnection, "connect", lambda _self: None),
+                        patch.object(http.client.HTTPSConnection, "send", lambda _self, _data: None),
+                        patch.object(http.client.HTTPConnection, "getresponse", make_redirect(location)),
+                    ):
+                        for op_name, call in (
+                            ("login", lambda: service._open_web_session()),
+                            ("identify", lambda: service.set_drive_identify(0, 1, True)),
+                        ):
+                            with self.subTest(location=location, op=op_name):
+                                with self.assertRaises(TrueNASAPIError) as caught:
+                                    call()
+                                self.assertNotIsInstance(caught.exception, LocalServiceError)
+                                self.assertEqual(caught.exception.category, "remote_error")
+                                self.assertEqual(caught.exception.code, 302)
 
                 web_called: list[bool] = []
                 with (

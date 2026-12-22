@@ -348,10 +348,11 @@ class SGSESConnectionPairingTests(unittest.TestCase):
         ("join", parse_sg_ses_join_filter, "Slot00 [0,0] Element type: Array device slot"),
     )
 
-    def _parse(self, name: str, parser, header: str, first: str, second: str):
+    def _parse(self, name: str, parser, header: str, *connections: str):
         output = (
             f"ExampleCo Shelf 0001\n{header}\n"
-            f"number of phys: 2, device slot number: 0\n{first}\n{second}"
+            f"number of phys: {len(connections)}, device slot number: 0\n"
+            + "\n".join(connections)
         )
         parsed = parser(output, f"sg_ses {name} /dev/sg7")
         self.assertIsNotNone(parsed)
@@ -383,18 +384,63 @@ class SGSESConnectionPairingTests(unittest.TestCase):
             "SAS address: 0x0\n"
             "phy identifier: 0x0"
         )
+        unused_leftover = (
+            "SAS device type: no SAS device attached\n"
+            "attached SAS address: 0x5009\n"
+            "SAS address: 0x0\n"
+            "phy identifier: 0x0"
+        )
+        unused_all_f = (
+            "SAS device type: no SAS device attached\n"
+            f"attached SAS address: 0x{'f' * 16}\n"
+            "SAS address: 0x0\n"
+            "phy identifier: 0x0"
+        )
+        unused_same_addr = (
+            "SAS device type: no SAS device attached\n"
+            "attached SAS address: 0x5001\n"
+            "SAS address: 0x0\n"
+            "phy identifier: 0x0"
+        )
+        unused_no_type_zero_sas = (
+            "attached SAS address: 0x5009\n"
+            "SAS address: 0x0\n"
+            "phy identifier: 0x0"
+        )
+        active_zero_attached = (
+            "SAS device type: end device\n"
+            "target port for: SSP\n"
+            "attached SAS address: 0x0\n"
+            "SAS address: 0x5011\n"
+            "phy identifier: 0x1"
+        )
+        active_no_attached = (
+            "SAS device type: end device\n"
+            "target port for: SSP\n"
+            "SAS address: 0x5011\n"
+            "phy identifier: 0x1"
+        )
         cases = (
-            ("active_then_unused", active + "phy identifier: 0x0", unused, "0x0"),
-            ("unused_then_active", unused, active + "phy identifier: 0x1", "0x1"),
-            ("unused_no_addr_then_active", unused_no_addr, active + "phy identifier: 0x1", "0x1"),
-            ("active_no_phy_then_unused", active.rstrip(), unused, None),
-            ("unused_then_active_no_phy", unused, active.rstrip(), None),
-            ("unused_then_active_phy_before_addr", unused, active_no_addr_line_order, "0x1"),
+            ("active_then_unused", (active + "phy identifier: 0x0", unused), "5001", "0x0"),
+            ("unused_then_active", (unused, active + "phy identifier: 0x1"), "5001", "0x1"),
+            ("unused_no_addr_then_active", (unused_no_addr, active + "phy identifier: 0x1"), "5001", "0x1"),
+            ("active_no_phy_then_unused", (active.rstrip(), unused), "5001", None),
+            ("unused_then_active_no_phy", (unused, active.rstrip()), "5001", None),
+            ("unused_then_active_phy_before_addr", (unused, active_no_addr_line_order), "5001", "0x1"),
+            ("unused_leftover_then_active", (unused_leftover, active + "phy identifier: 0x1"), "5001", "0x1"),
+            ("active_then_unused_leftover", (active + "phy identifier: 0x0", unused_leftover), "5001", "0x0"),
+            ("unused_all_f_then_active", (unused_all_f, active + "phy identifier: 0x1"), "5001", "0x1"),
+            ("unused_same_addr_then_active", (unused_same_addr, active + "phy identifier: 0x1"), "5001", "0x1"),
+            ("unused_leftover_then_active_zero_addr", (unused_leftover, active_zero_attached), "0", "0x1"),
+            ("unused_leftover_then_active_no_addr", (unused_leftover, active_no_attached), None, "0x1"),
+            ("notype_zero_sas_then_active", (unused_no_type_zero_sas, active + "phy identifier: 0x1"), "5001", "0x1"),
+            ("unused_unused_active", (unused_leftover, unused, active + "phy identifier: 0x1"), "5001", "0x1"),
+            ("unused_active_unused", (unused_leftover, active + "phy identifier: 0x1", unused_leftover), "5001", "0x1"),
         )
         for name, parser, header in self.READERS:
-            for label, first, second, expected_phy in cases:
+            for label, connections, expected_attached, expected_phy in cases:
                 with self.subTest(reader=name, case=label):
-                    slot = self._parse(name, parser, header, first, second)
+                    slot = self._parse(name, parser, header, *connections)
                     self.assertEqual(
                         (
                             slot.sas_device_type,
@@ -404,7 +450,42 @@ class SGSESConnectionPairingTests(unittest.TestCase):
                             slot.sas_address,
                             slot.present,
                         ),
-                        ("end device", "5001", "SSP", expected_phy, "5011", True),
+                        ("end device", expected_attached, "SSP", expected_phy, "5011", True),
+                    )
+
+    def test_unused_only_connections_keep_leftover_address_as_absent(self) -> None:
+        unused_leftover = (
+            "SAS device type: no SAS device attached\n"
+            "target port for: SATA_device\n"
+            "attached SAS address: 0x5009\n"
+            "SAS address: 0x0\n"
+            "phy identifier: 0x0"
+        )
+        unused_zero = (
+            "SAS device type: no SAS device attached\n"
+            "attached SAS address: 0x0\n"
+            "SAS address: 0x0\n"
+            "phy identifier: 0x1"
+        )
+        cases = (
+            ("single_unused_leftover", (unused_leftover,), "5009", "0x0", "SATA_device"),
+            ("two_unused_zero", (unused_zero.replace("0x1", "0x0"), unused_zero), "0", "0x0", None),
+            ("unused_leftover_then_zero", (unused_leftover, unused_zero), "5009", "0x0", "SATA_device"),
+        )
+        for name, parser, header in self.READERS:
+            for label, connections, expected_attached, expected_phy, expected_proto in cases:
+                with self.subTest(reader=name, case=label):
+                    slot = self._parse(name, parser, header, *connections)
+                    self.assertEqual(
+                        (
+                            slot.sas_device_type,
+                            slot.attached_sas_address,
+                            slot.target_port_protocol,
+                            slot.phy_identifier,
+                            slot.sas_address,
+                            slot.present,
+                        ),
+                        ("no SAS device attached", expected_attached, expected_proto, expected_phy, "0", False),
                     )
 
     def test_two_active_connections_keep_first_connection_and_clear_ambiguous_sas_address(self) -> None:
