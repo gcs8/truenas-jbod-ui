@@ -18,10 +18,15 @@ HEALTHY_WORDS = frozenset({"PASSED", "PASS", "OK", "HEALTHY"})
 # The words that history counts as a failed disk.
 FAILED_WORDS = frozenset({"BAD", "CRITICAL", "FAIL", "FAILED", "FAILING", "FAULT", "OFFLINE"})
 
+# StorCLI's words for a disk its controller calls good but doesn't use. They are
+# no SMART result, but a bad disk that gets one of them is no longer bad.
+USABLE_WORDS = frozenset({"UGOOD", "GHS", "DHS"})
+WORDS_LIMIT = 256
+
 # smartctl ends each SAS problem with its sense code. 5d is "failure
 # prediction", and 5d/ff is that message sent as a test. 0b is a warning, for
 # example about heat or the enclosure, which a good disk reports too.
-_SENSE_CODE = re.compile(r"\s*\[ASC=([0-9A-F]+),\s*ASCQ=([0-9A-F]+)\]$")
+_SENSE_CODE = re.compile(r"\[ASC=([0-9A-F]+),\s*ASCQ=([0-9A-F]+)\]$")
 # The same sentences without the code. Only complete ones count: words nobody
 # knows must not make a good disk a failed one.
 _PREDICTED_FAILURE = re.compile(
@@ -47,3 +52,18 @@ def smart_health_result(words: str | None) -> SmartHealthResult | None:
     if code:
         return "failed" if int(code[1], 16) == 0x5D and int(code[2], 16) != 0xFF else None
     return "failed" if _PREDICTED_FAILURE.fullmatch(text) else None
+
+
+def gives_reason(words: str | None) -> bool:
+    """Whether a failed disk's words say more than that it failed."""
+    return bool(words) and words.upper().removesuffix("!") not in FAILED_WORDS
+
+
+def ends_smart_failure(words: str | None) -> bool:
+    """Whether a reading without a failure ends an earlier one. An unclear word doesn't (#2072)."""
+    text = (words or "").strip().upper()
+    return not text or text in USABLE_WORDS or smart_health_result(text) == "healthy"
+
+
+def shorten_words(words: str) -> str:
+    return words if len(words) <= WORDS_LIMIT else f"{words[:WORDS_LIMIT - 1]}\u2026"

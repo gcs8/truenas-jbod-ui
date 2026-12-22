@@ -64,7 +64,7 @@ test("the SMART status names the result and keeps the source's words", () => {
     ["FAILED", undefined, "FAILED"],
     ["FAILED", "FAILED!", "FAILED!"],
     ["FAILED", predicted, `FAILED (${predicted})`],
-    ["PASSED", "Uncorrected read errors detected.", "PASSED (Uncorrected read errors detected.)"],
+    ["N/A", undefined, "N/A"],
     ["UNKNOWN!", undefined, "no clear result (UNKNOWN!)"],
     ["STANDBY", undefined, "no clear result (STANDBY)"],
     [null, undefined, "n/a"],

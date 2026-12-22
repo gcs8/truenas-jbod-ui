@@ -9,7 +9,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from app.models.smart_health import smart_health_result
+from app.models.smart_health import gives_reason, shorten_words, smart_health_result
 from app.slot_layout import normalize_slot_layout, validate_slot_layout
 
 
@@ -271,7 +271,7 @@ class SmartSummaryView(BaseModel):
     # FAILED for every source's failure words; any other word stays as it came
     # and is healthy only if ``smart_health_result`` says so (#2072).
     smart_health_status: str | None = None
-    # The source's own words, when the status above does not repeat them.
+    # The words of the source whose failure is shown, when they say more than FAILED.
     smart_health_words: str | None = Field(default=None, exclude_if=lambda value: value is None)
     last_test_type: str | None = None
     last_test_status: str | None = None
@@ -338,25 +338,30 @@ class SmartSummaryView(BaseModel):
     def read_smart_health_words(self) -> SmartSummaryView:
         words = (self.smart_health_status or "").strip()
         if words.startswith("[") and words.endswith("]"):
-            words = words[1:-1].strip()  # QuantaStor's CLI writes [PASSED].
-        # N/A is no result. QuantaStor shows it for most good SATA disks.
-        self.smart_health_status = words if words and words.upper() != "N/A" else None
+            words = words[1:-1].strip() or words  # QuantaStor's CLI writes [PASSED].
+        if words.upper() in ("N/A", "FAILED", "FAILED!"):
+            words = words.upper()
+        self.smart_health_status = shorten_words(words) or None
         if words != "FAILED" and smart_health_result(words) == "failed":
             self.smart_health_status = "FAILED"
             self.smart_health_words = self.smart_health_words or words
+        if self.smart_health_words:
+            self.smart_health_words = shorten_words(self.smart_health_words)
         return self
 
     def add_smart_health(self, other: SmartSummaryView) -> None:
-        """Take another source's result unless this one is already clear, and keep both sources' words."""
-        if other.smart_health_status is None or smart_health_result(self.smart_health_status):
-            return
-        if self.smart_health_status is None:
-            self.smart_health_words = other.smart_health_words
-        elif smart_health_result(other.smart_health_status):
-            self.smart_health_words = "; ".join(filter(None, (self.smart_health_status, other.smart_health_words)))
-        else:
-            return
-        self.smart_health_status = other.smart_health_status
+        """Add what a second source says about the same disk (#2072).
+
+        A failure from either source wins. Otherwise the first one that says
+        anything stays; N/A, which QuantaStor shows for most good SATA disks,
+        says nothing.
+        """
+        failed, other_failed = self.smart_health_status == "FAILED", other.smart_health_status == "FAILED"
+        silent = self.smart_health_status in (None, "N/A") and other.smart_health_status is not None
+        if silent or (other_failed and not failed):
+            self.smart_health_status, self.smart_health_words = other.smart_health_status, other.smart_health_words
+        elif failed and other_failed and not gives_reason(self.smart_health_words):
+            self.smart_health_words = other.smart_health_words or self.smart_health_words
 
 
 # Match the largest enclosure profile accepted by configuration while keeping

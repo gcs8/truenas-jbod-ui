@@ -49,6 +49,7 @@ from history_service.diagnostics import (
     collection_failure_log_fields,
 )
 from app.models.domain import slot_occupancy
+from app.models.smart_health import ends_smart_failure, smart_health_result
 from app.request_context import request_id_headers
 from app.services.file_lock import HeldFileLock
 from app.metrics import (
@@ -69,6 +70,7 @@ from history_service.domain import (
 from history_service.backup_scheduler.service import read_archive_status
 from history_service.migration_lock import HistoryWriteLockBusy
 from history_service.scheduled_backup import read_scheduled_backup_status
+from history_service.smart_evidence import keep_unclear_failures
 from history_service.store import (
     HistoryIndexBuildCancelled,
     HistoryIndexBuildSpaceError,
@@ -114,15 +116,6 @@ TOPOLOGY_FIELDS = ("pool_name", "vdev_name", "topology_label")
 TOPOLOGY_CHANGE_CONFIRMATION_COUNT = 2
 MASS_TOPOLOGY_DEGRADATION_MIN_SLOTS = 4
 MASS_TOPOLOGY_DEGRADATION_RATIO = 0.25
-SMART_FAILURE_STATUSES = {
-    "BAD",
-    "CRITICAL",
-    "FAIL",
-    "FAILED",
-    "FAILING",
-    "FAULT",
-    "OFFLINE",
-}
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -448,6 +441,7 @@ class HistoryCollector:
         smart_failure_health_observed: set[str] = set()
         smart_temperature_observed: set[str] = set()
         smart_failure_evidence: set[str] = set()
+        smart_failure_ended: set[str] = set()
         smart_temperatures: dict[str, float] = {}
         smart_evidence_unread: set[str] = set()
         storcli_unread: set[str] = set()
@@ -662,6 +656,8 @@ class HistoryCollector:
                     smart_failure_health_observed.add(evidence_key)
                     if self._smart_summary_indicates_failure(summary):
                         smart_failure_evidence.add(evidence_key)
+                    elif ends_smart_failure(normalize_text(summary.get("smart_health_status"))):
+                        smart_failure_ended.add(evidence_key)
                 temperature = self._smart_summary_temperature(summary)
                 if temperature is not None:
                     smart_temperature_observed.add(evidence_key)
@@ -728,6 +724,10 @@ class HistoryCollector:
             # times: a summary may carry one without the other.
             failure_at = dict.fromkeys(smart_failure_health_observed, observed_at)
             temperature_at = dict.fromkeys(smart_temperature_observed, observed_at)
+            keep_unclear_failures(
+                self._smart_failure_by_disk, failure_at,
+                failed=smart_failure_evidence, ended=smart_failure_ended, observed_at=observed_at,
+            )
             for key in (smart_evidence_unread | storcli_unread) - smart_evidence_expected:
                 if (failure := self._smart_failure_by_disk.get(key)) is not None:
                     smart_failure_health_observed.add(key)
@@ -2307,14 +2307,14 @@ class HistoryCollector:
 
     @staticmethod
     def _smart_summary_indicates_failure(summary: dict[str, Any]) -> bool:
-        health_status = (normalize_text(summary.get("smart_health_status")) or "").upper()
+        health_status = normalize_text(summary.get("smart_health_status"))
         predictive_errors = summary.get("predictive_errors")
         has_predictive_errors = (
             isinstance(predictive_errors, int | float)
             and not isinstance(predictive_errors, bool)
             and predictive_errors > 0
         )
-        return health_status in SMART_FAILURE_STATUSES or has_predictive_errors
+        return smart_health_result(health_status) == "failed" or has_predictive_errors
 
     @staticmethod
     def _smart_summary_temperature(summary: dict[str, Any]) -> float | None:

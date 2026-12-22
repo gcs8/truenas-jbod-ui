@@ -431,10 +431,10 @@
     const status = smartEntry?.data?.smart_health_status;
     const words = smartEntry?.data?.smart_health_words;
     if (status) {
-      if (!["FAILED", "PASSED", "PASS", "OK", "HEALTHY"].includes(status.toUpperCase())) {
+      if (!["FAILED", "PASSED", "PASS", "OK", "HEALTHY", "N/A"].includes(status.toUpperCase())) {
         return `no clear result (${status})`;
       }
-      return words && !/^failed!?$/i.test(words) ? `${status} (${words})` : words || status;
+      return words && words !== "FAILED!" ? `${status} (${words})` : words || status;
     }
     if (smartFieldNotRead(smartEntry, "smart_health_status")) {
       return "not read";

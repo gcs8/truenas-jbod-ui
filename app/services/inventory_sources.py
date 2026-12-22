@@ -604,6 +604,9 @@ class InventorySourceCollectionMixin:
             summary = SmartSummaryView.model_validate(
                 parse_esxcli_smart_get(result.stdout, logical_block_size)
             )
+            if raw_drive.get("virtual_drive_names"):
+                # ESXi sees the RAID volume here; its health is not this disk's (#2072).
+                summary.smart_health_status = summary.smart_health_words = None
             if summary.available:
                 return summary
         return None

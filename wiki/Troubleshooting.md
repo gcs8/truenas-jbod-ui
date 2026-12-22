@@ -466,8 +466,16 @@ in brackets is what the disk or the platform reported, for example
 healthy and isn't counted as failed. To see more, run `smartctl -x` on the
 host for that disk.
 
-`FAILED` with a text in brackets is a failed disk, and the text is the reason
-its source gave.
+`FAILED` with a text in brackets is a failed disk, and the text is what the
+source that reported the failure said.
+
+If a disk is read from two sources, for example QuantaStor and `smartctl` over
+SSH, a failure from either one counts. Otherwise the page shows what the first
+source said.
+
+A disk that failed before still counts as failed while it gives no clear
+result. It stops counting when it is read healthy, is replaced, or when History
+restarts and the disk still gives no clear result.
 
 ## The history button is missing
 

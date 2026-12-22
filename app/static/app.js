@@ -5540,7 +5540,7 @@
     }
 
     const health = String(data.smart_health_status || "").trim().toLowerCase();
-    if (health && !["passed", "pass", "ok", "healthy"].includes(health)) {
+    if (health && !["passed", "pass", "ok", "healthy", "n/a"].includes(health)) {
       score += 35;
       reasons.push(`SMART ${formatSmartHealthStatusValue(entry.smartEntry)}`);
     }
