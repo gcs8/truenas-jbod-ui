@@ -14,6 +14,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
+from app.compose_profiles import kubernetes_runtime
+
 UNWRITABLE_ERRNOS = frozenset(
     {
         errno.EACCES,
@@ -45,7 +47,9 @@ CONTAINER_BIND_SOURCES = (
 
 
 def host_repair_path(directory: Path | str) -> str:
-    """The path an operator types on the Docker host for `directory`."""
+    """Use the mounted path in Kubernetes and the bind source on a Docker host."""
+    if kubernetes_runtime():
+        return str(directory)
     text = Path(directory).as_posix()
     for container, host in CONTAINER_BIND_SOURCES:
         if text == container:
@@ -75,7 +79,12 @@ def _ownership_and_remedy(path: Path, *, access: str, recursive: bool) -> str:
     owner = f"owned by uid {owner_uid}" if owner_uid is not None else "owner unknown"
     running = f"running as uid {running_uid}" if running_uid is not None else "running as this user"
     target = host_repair_path(path)
-    if recursive:
+    if kubernetes_runtime():
+        remedy = (
+            f"Check the Kubernetes volume mount and pod security context for {access} access to {target}. "
+            "Stop all writers before repairing ownership. Do not recursively change segmented history."
+        )
+    elif recursive:
         remedy = (
             f"On the Docker host, for {access} access to {target}, follow the guarded ownership procedure in "
             "Troubleshooting (wiki/Troubleshooting.md#a-non-root-container-gets-permission-denied). "
@@ -156,9 +165,10 @@ def describe_capacity_failure(exc: BaseException, directory: Path | str) -> str 
         return None
     cause = "the filesystem capacity or quota is exhausted" if quota else "the filesystem is full"
     quota_remedy = " and check the applicable quota" if quota else ""
+    location = "In Kubernetes" if kubernetes_runtime() else "On the Docker host"
     return (
         f"Cannot write to {directory} because {cause}. "
-        "On the Docker host, free space or inodes on the volume containing "
+        f"{location}, free space or inodes on the volume containing "
         f"{host_repair_path(directory)}{quota_remedy}."
     )
 
