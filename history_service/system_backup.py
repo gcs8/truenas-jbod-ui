@@ -38,7 +38,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
 from history_service import backup_7z, backup_capacity, backup_known_hosts, backup_tar
-from history_service.backup_archive import stream_envelope
+from history_service.backup_archive import contents as backup_contents, stream_envelope
 from history_service.backup_archive.documents import MAX_STRUCTURED_YAML_MEMBER_BYTES
 # The six JSON limits are re-exported so existing imports keep working. The
 # reader and the duplicate-key tracker read them in history_service.backup_json;
@@ -3196,12 +3196,11 @@ class SystemBackupService:
             self._validate_manifest_member_metadata(manifest, extracted)
             self._preflight_selected_group_members(manifest, group_entries, extracted)
             self._preflight_import_members(manifest, group_entries, extracted)
-            absent_groups = [
-                key
-                for key in expected_groups
-                if not self._manifest_group_present(group_entries.get(key))
-            ]
+            absent_groups = [key for key in expected_groups if not self._manifest_group_present(group_entries.get(key))]
+            history = extracted.get((self._first_group_member(manifest, HISTORY_DB_KEY) or {}).get("key", ""))
+            present = set(selected_groups) - set(absent_groups)
             return {
+                "contents": sorted(backup_contents.archived_contents(present, history, self.store)),
                 "manifest": manifest,
                 "selected_groups": selected_groups,
                 "absent_groups": absent_groups,
