@@ -20,7 +20,7 @@ from app.services.profile_registry import (
 from app.services.storage_view_templates import build_sequential_layout, get_storage_view_template
 
 if TYPE_CHECKING:
-    from app.models.domain import EnclosureProfileView
+    from app.models.domain import EnclosureProfileView, StorageViewRuntimeView
     from app.services.profile_registry import ProfileRegistry
 
 
@@ -133,6 +133,11 @@ def resolve_system_storage_views(
         stored_views,
         key=lambda item: (item.order, item.label.lower(), item.id),
     )
+
+
+def storage_view_is_shown(view: "StorageViewConfig | StorageViewRuntimeView") -> bool:
+    """True when the main page lists this view."""
+    return bool(view.enabled) and view.render.show_in_main_ui is not False
 
 
 def system_storage_views_are_generated(system: SystemConfig) -> bool:

@@ -20,7 +20,10 @@ test.beforeAll(() => {
   fixture = JSON.parse(execFileSync(process.env.PYTHON || "python3", ["-c", `
 import json
 from scripts.build_current_source_browser_fixture import build_synthetic_live_snapshot, build_live_fixture_html, build_fixture_request, TEMPLATES
+from app.config import Settings, SystemConfig
 from app.models.domain import StorageViewRuntimePayload
+from app.services import proxmox_inventory
+from app.services.proxmox_api import Cluster, Member
 snapshot = build_synthetic_live_snapshot().model_dump(mode="json")
 snapshot["slots"][0]["serial"] = "SANITIZED-OWNER-A"
 snapshot["systems"].append(dict(id="synthetic-second", label="Second System", platform="linux"))
@@ -28,21 +31,25 @@ runtime = dict(system_id="synthetic-system", views=[dict(id="saved-chassis", lab
 fabric = dict(available=True, platform="linux", system_id="synthetic-system", selected_enclosure_id="enc-a", nodes=[dict(id="bay:0", kind="bay", label="Disk 1", related_slots=[0], metrics={}, raw={})], traces=[dict(id="bay:0", kind="bay", label="Disk 1", slots=[0], node_ids=["bay:0"], link_ids=[], metrics={}, evidence=[])], links=[], controllers=[], paths=[], expanders=[], enclosures=[], warnings=[], sources={}, raw={})
 html = build_live_fixture_html(StorageViewRuntimePayload.model_validate(runtime))
 fabric_html = TEMPLATES.env.get_template("sas_fabric.html").render(request=build_fixture_request(), snapshot=snapshot, fabric=fabric, app_version="synthetic", bootstrap_json=json.dumps(dict(snapshot=snapshot, fabric=fabric)))
-print(json.dumps(dict(html=html, fabricHtml=fabric_html, snapshot=snapshot, runtime=runtime, fabric=fabric)))
+def node(census):
+    return proxmox_inventory.build_snapshot(Settings(), SystemConfig(id="synthetic-system"),
+        Cluster(members=[Member("node-a", "online", disk_census=census)]), {}, [f"node-a: disk census {census}."], None).model_dump(mode="json")
+print(json.dumps(dict(html=html, fabricHtml=fabric_html, snapshot=snapshot, runtime=runtime, fabric=fabric, nodes=dict(read=node("observed"), unread=node("timed out")))))
 `], { cwd: root, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 }));
 });
 
 test.use({ viewport: { width: 1280, height: 900 }, serviceWorkers: "block" });
-async function open(page, { fabric = false, strategy = "single" } = {}) {
-  const http = { pending: [], calls: [], errors: [], snapshot: structuredClone(fixture.snapshot), runtime: structuredClone(fixture.runtime) };
+async function open(page, { fabric = false, strategy = "single", delay = 600000, snapshot = fixture.snapshot, runtime = fixture.runtime } = {}) {
+  const http = { pending: [], calls: [], errors: [], snapshot: structuredClone(snapshot), runtime: structuredClone(runtime) };
   page.on("pageerror", error => http.errors.push(error.message));
-  await page.addInitScript(({ snapshot, runtime, strategy }) => {
+  await page.addInitScript(({ snapshot, runtime, strategy, delay }) => {
     Object.defineProperty(window, "APP_BOOTSTRAP", { configurable: true, set(value) {
       value.snapshot = snapshot;
+      value.layoutRows = snapshot.layout_rows;
       value.storageViewsRuntime = runtime;
       value.initialSelectedSlot = null;
       value.smartPrefetchStrategy = strategy;
-      value.smartPrefetchDelayMs = 600000;
+      value.smartPrefetchDelayMs = delay;
       value.smartPrefetchChunkSize = 1;
       Object.defineProperty(window, "APP_BOOTSTRAP", { value, writable: true });
     } });
@@ -50,7 +57,7 @@ async function open(page, { fabric = false, strategy = "single" } = {}) {
     window.paintQueue = [];
     window.requestAnimationFrame = callback => window.holdPaint ? (window.paintQueue.push(callback), 1) : raf(callback);
     window.releasePaint = () => { window.holdPaint = false; window.paintQueue.splice(0).forEach(callback => raf(callback)); };
-  }, { snapshot: http.snapshot, runtime: http.runtime, strategy });
+  }, { snapshot: http.snapshot, runtime: http.runtime, strategy, delay });
   await page.route("**/*", async route => {
     const url = new URL(route.request().url());
     if (url.origin !== "https://synthetic.invalid") throw new Error(`Unexpected external request ${url.origin}`);
@@ -732,6 +739,196 @@ for (const saved of [false, true]) {
     await settle(http.pending[1], 32);
     await expect.poll(() => cachedTemperatures(page)).toContain(32);
     await expect(note).not.toContainText("did not answer");
+    expect(http.errors).toEqual([]);
+  });
+}
+
+// Three live bays and one saved view of them. A view slot is no bay number.
+function shelf(viewSlots, view = {}) {
+  const live = [0, 1, 2].map(slot => ({ ...fixture.snapshot.slots[0], slot, slot_label: `0${slot}`, column_index: slot,
+    device_name: `sd${slot}`, serial: `SANITIZED-LIVE-${slot}`, gptid: null, mapping_revision: "one", mapping_clear_revision: "one" }));
+  const snapshot = { ...fixture.snapshot, slots: live, layout_rows: [[0, 1, 2]], layout_slot_count: 3, layout_columns: 3 };
+  const runtime = { system_id: "synthetic-system", views: [{ id: "saved-view", label: "Saved View", kind: "ses_enclosure", template_id: "ses-auto",
+    source: "selected_enclosure_snapshot", backing_enclosure_id: "enc-a", slot_layout: [viewSlots.map(slot => slot.slot_index)], slot_count: viewSlots.length, ...view,
+    slots: viewSlots }] };
+  return { snapshot, runtime };
+}
+const viewSlot = (slot_index, serial, extra = {}) => ({ slot_index, slot_label: `0${slot_index}`, occupied: true, state: "matched",
+  device_name: `view${slot_index}`, serial, ...extra });
+const liveSlot = (slot_index, bay = slot_index) => viewSlot(slot_index, `SANITIZED-LIVE-${bay}`,
+  { device_name: `sd${bay}`, snapshot_slot: bay, snapshot_enclosure_id: "enc-a", source: "snapshot_slot" });
+const cardSlot = slot_index => viewSlot(slot_index, `SANITIZED-CARD-${slot_index}`, { source: "inventory_candidate" });
+const CARD = { kind: "nvme_carrier", template_id: "nvme-carrier-4", source: "inventory_binding" };
+const openView = page => page.locator("#enclosure-select").selectOption("view:saved-view");
+const busy = route => route.fulfill({ status: 503, headers: { "Retry-After": "1" }, json: { detail: "The inventory is still refreshing. Try again in a moment." } });
+const quiet = page => page.waitForTimeout(400);
+
+// #2036: the view loses slot 2 while the shelf still has a bay 2.
+for (const [kind, slot, view] of [["chassis", liveSlot, {}], ["card", cardSlot, CARD]]) {
+  for (const order of ["bays first", "view first"]) {
+    for (const kept of [false, true]) {
+      test(`${kind} view, ${order}: slot 2 ${kept ? "stays selected" : "is gone and bay 2 does not take its place"}`, async ({ page }) => {
+        const http = await open(page, shelf([slot(0), slot(2)], view));
+        const history = [];
+        await page.route("**/history?**", route => { history.push(route); });
+        await page.route("**/api/history/status", route => route.fulfill({ json: { available: true, configured: true } }));
+        await page.evaluate(() => { smartTest.state.history.configured = true; return smartTest.refreshSnapshot(false); });
+        await openView(page);
+        await page.locator('.slot-tile[data-slot="2"]').click();
+        await page.locator("#history-toggle-button").click();
+        await expect.poll(() => history.length).toBe(1);
+
+        if (!kept) http.runtime.views[0].slots.pop();
+        const readBays = () => page.evaluate(() => smartTest.refreshSnapshot(false));
+        const readView = async () => {
+          await page.evaluate(() => document.getElementById("storage-view-runtime-retry").click());
+          await page.waitForFunction(() => !smartTest.state.storageViewsRuntimeLoading);
+        };
+        for (const read of order === "bays first" ? [readBays, readView] : [readView, readBays]) await read();
+        await page.waitForFunction(() => !smartTest.state.storageViewsRuntimeLoading);
+        await history[0].fulfill({ json: { available: true, metrics: {}, events: [], sample_counts: {} } });
+        await quiet(page);
+
+        const paths = history.map(route => new URL(route.request().url()).pathname);
+        expect(paths.filter(path => path !== "/api/storage-views/saved-view/slots/2/history")).toEqual([]);
+        expect(http.calls.filter(path => path.startsWith("/api/slots/2/"))).toEqual([]);
+        const selected = await page.evaluate(() => smartTest.state.selectedSlot);
+        if (kept) {
+          expect(selected).toBe(2);
+          await expect(page.locator("#detail-kv-grid")).toContainText(kind === "card" ? "SANITIZED-CARD-2" : "SANITIZED-LIVE-2");
+          await expect(page.locator("#detail-history-panel")).toBeVisible();
+        } else {
+          expect(selected).toBeNull();
+          await expect(page.locator("#detail-history-panel")).toBeHidden();
+          await expect(page.locator("#history-toggle-button")).toBeHidden();
+          await expect(page.locator("#detail-content")).toBeHidden();
+          expect(await bayHistory(page)).toBeNull();
+        }
+        expect(http.errors).toEqual([]);
+      });
+    }
+  }
+}
+
+test("the assignment form of a view slot is filled from its own bay, not from the bay with the same number", async ({ page }) => {
+  await open(page, shelf([liveSlot(0, 2)]));
+  await page.evaluate(() => { smartTest.state.writePolicy = { enabled: true, mode: "network" }; smartTest.renderAll(); });
+  await openView(page);
+  await page.locator('.slot-tile[data-slot="0"]').click();
+  await page.locator("#prefill-mapping-button").click();
+  await expect(page.locator('#mapping-form [name="serial"]')).toHaveValue("SANITIZED-LIVE-2");
+});
+
+// #1999: "still refreshing" is no reading.
+for (const kind of ["live", "card"]) {
+  test(`${kind} SMART that is still refreshing is asked a limited number of times and again later`, async ({ page }) => {
+    const http = await open(page, shelf([cardSlot(0)], CARD));
+    let done = false, reads = 0;
+    await page.route("**/smart?**", route => { reads++; return done ? settle(route, 44) : busy(route); });
+    if (kind === "card") await openView(page);
+    const tile = page.locator('.slot-tile[data-slot="0"]');
+    await tile.click();
+    await expect(page.locator("#detail-smart-note")).toContainText("Trying again in 1 s (retry 1 of 3)");
+    await expect.poll(() => reads, { timeout: 8000 }).toBe(4);
+    await page.waitForTimeout(1500);
+    expect(reads).toBe(4);
+    done = true;
+    await tile.click();
+    await tile.click();
+    await expect.poll(() => cachedTemperatures(page)).toEqual([44]);
+    expect(reads).toBe(5);
+    expect(http.errors).toEqual([]);
+  });
+}
+
+test("a batch that stays busy keeps the last reading with its time and reads again at the next refresh", async ({ page }) => {
+  const http = await open(page, { ...shelf([liveSlot(0)]), delay: 1 });
+  await expect.poll(() => http.pending.length).toBe(1);
+  await settle(http.pending[0], 41);
+  await expect.poll(() => cachedTemperatures(page)).toEqual([41, 41, 41]);
+  await page.locator('.slot-tile[data-slot="0"]').click();
+  let done = false, reads = 0;
+  await page.route("**/smart-batch?**", route => { reads++; return done ? settle(route, 47) : busy(route); });
+  await page.evaluate(() => { Object.values(smartTest.state.smartSummaries).forEach(entry => { entry.requestedAt = 1; }); smartTest.scheduleSmartPrefetch(); });
+  await expect(page.locator("#detail-smart-note")).toContainText(/SMART was not read again: The inventory is still refreshing.*Showing the reading from \d/, { timeout: 8000 });
+  await page.waitForTimeout(1500);
+  expect(reads).toBe(4);
+  expect(await cachedTemperatures(page)).toEqual([41, 41, 41]);
+  done = true;
+  // The open bay and the one below the mouse ask for themselves, the batch for the others.
+  await page.route("**/slots/*/smart?**", route => settle(route, 47));
+  await page.evaluate(() => smartTest.refreshSnapshot(false));
+  await expect.poll(() => cachedTemperatures(page)).toEqual([47, 47, 47]);
+  expect(reads).toBe(5);
+  await expect(page.locator("#detail-smart-note")).not.toContainText("not read again");
+  expect(http.errors).toEqual([]);
+});
+
+test("opening a view keeps the SMART batch that is already running", async ({ page }) => {
+  const http = await open(page, { ...shelf([liveSlot(0)]), delay: 1 });
+  await expect.poll(() => http.pending.length).toBe(1);
+  await openView(page);
+  await page.evaluate(() => smartTest.refreshSnapshot(false));
+  await quiet(page);
+  await settle(http.pending[0], 41);
+  await expect.poll(() => cachedTemperatures(page)).toEqual([41, 41, 41]);
+  expect(http.calls).toEqual(["/api/slots/smart-batch"]);
+});
+
+for (const order of ["heat map first", "view first"]) {
+  test(`heat map reads every kind of slot of a chassis view once without auto-refresh, ${order}`, async ({ page }) => {
+    const manual = viewSlot(1, "SANITIZED-MANUAL", { manual_mapping_only: true });
+    const foreign = viewSlot(2, "SANITIZED-OTHER-SHELF", { snapshot_slot: 2, snapshot_enclosure_id: "enc-b" });
+    const http = await open(page, shelf([liveSlot(0), manual, foreign], { backing_enclosure_id: "enc-b" }));
+    await page.evaluate(() => { smartTest.state.autoRefresh = false; });
+    const heatMap = () => page.locator("#heatmap-toggle-button").click();
+    // The first prefetch never ran, so every bay is still unread.
+    await page.evaluate(() => { window.realTimeout = window.setTimeout; window.setTimeout = (run, ms, ...rest) => window.realTimeout(run, ms === 600000 ? 1 : ms, ...rest); });
+    if (order === "heat map first") { await heatMap(); await expect.poll(() => http.pending.length).toBe(1); await settle(http.pending[0], 40); await openView(page); }
+    else { await openView(page); await heatMap(); }
+    await expect.poll(() => http.pending.length).toBe(3);
+    await quiet(page);
+    expect([...http.calls].sort()).toEqual(["/api/slots/smart-batch", "/api/storage-views/saved-view/slots/1/smart", "/api/storage-views/saved-view/slots/2/smart"]);
+    for (const [index, route] of http.pending.entries()) if (index || order === "view first") await settle(route, 40);
+    await expect.poll(async () => (await cachedTemperatures(page)).length).toBe(5);
+
+    // A late reply with the same disks asks for nothing, one with another disk only for that one.
+    const late = async () => {
+      await page.evaluate(() => document.getElementById("storage-view-runtime-retry").click());
+      await page.waitForFunction(() => !smartTest.state.storageViewsRuntimeLoading);
+      await quiet(page);
+    };
+    await late();
+    expect(http.calls).toHaveLength(3);
+    http.runtime.views[0].slots[1].serial = "SANITIZED-MANUAL-NEW";
+    await late();
+    expect(http.calls.slice(3)).toEqual(["/api/storage-views/saved-view/slots/1/smart"]);
+    expect(http.errors).toEqual([]);
+  });
+}
+
+// #2070: a view without bays is only empty when its disks were read.
+const NOT_READ = name => `The disks of this ${name} couldn't be read. Warnings below say why.`;
+for (const [name, change, headline, tone, disks] of [
+  ["a node that was read", () => fixture.nodes.read, "No disks are reported in this view.", "ok", "0"],
+  ["a node that was not read", () => fixture.nodes.unread, NOT_READ("node"), "unknown", "not read"],
+  ["a BMC that was not read", () => ({ ...fixture.nodes.read, selected_system_platform: "ipmi", platform_context: {},
+    sources: { bmc: { enabled: true, ok: false } } }), NOT_READ("system"), "unknown", "not read"],
+  ["QuantaStor without a storage system", () => ({ ...fixture.nodes.read, selected_system_platform: "quantastor",
+    platform_context: { topology_complete: false } }), NOT_READ("system"), "unknown", "not read"],
+]) {
+  test(`${name} and has no bays says so`, async ({ page }) => {
+    const http = await open(page, { snapshot: change(), runtime: { system_id: "synthetic-system", views: [] } });
+    const summary = page.locator("#mapping-health-summary");
+    await expect(summary).toContainText(headline);
+    await expect(summary).toHaveAttribute("data-tone", tone);
+    await expect(page.locator("#summary-disk-count")).toHaveText(disks);
+    if (process.env.UNREAD_NODE_SCREENSHOT_DIR) {
+      for (const width of [390, 1366]) {
+        await page.setViewportSize({ width, height: 900 });
+        await page.screenshot({ path: path.join(process.env.UNREAD_NODE_SCREENSHOT_DIR, `${name.replaceAll(" ", "-")}-${width}.png`), fullPage: true });
+      }
+    }
     expect(http.errors).toEqual([]);
   });
 }

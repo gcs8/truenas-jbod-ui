@@ -160,6 +160,7 @@ from app.services.storage_views import (
     printed_bay_of_shelf,
     resolve_storage_view_profile,
     resolve_system_storage_views,
+    storage_view_is_shown,
     storage_view_profile_is_pinned,
     storage_view_slot_label,
     storage_view_slot_size,
@@ -3793,11 +3794,7 @@ class InventoryService(
                     and active_inputs[4] == source_generation)
 
         saved_order = () if ignore_saved_order else tuple(self.system.view_order)
-        view_counts = [
-            (view.id, view.matched_count)
-            for view in runtime_views
-            if view.enabled and view.render.show_in_main_ui is not False
-        ]
+        view_counts = [(view.id, view.matched_count) for view in runtime_views if storage_view_is_shown(view)]
         # Auto-bound and profile-inferred views resolve against the active
         # enclosure, so their counts (and the HA preference) belong in the key.
         order_context = (
@@ -4027,8 +4024,7 @@ class InventoryService(
                         )
                     )
                 except UnknownEnclosureError:
-                    shown_in_main_ui = storage_view.enabled and storage_view.render.show_in_main_ui is not False
-                    if not tolerate_hidden_view_targets or shown_in_main_ui:
+                    if not tolerate_hidden_view_targets or storage_view_is_shown(storage_view):
                         raise
                     continue
             if target_system_id not in candidate_payloads_by_target:
@@ -4256,11 +4252,7 @@ class InventoryService(
                 rendered.setdefault((scope, slot.slot), (slot, node_of(option_id)))
         for view in runtime.views:
             # The same views the main page lists (_filter_storage_view_runtime).
-            if (
-                view.source != "inventory_binding"
-                or view.enabled is False
-                or view.render.show_in_main_ui is False
-            ):
+            if view.source != "inventory_binding" or not storage_view_is_shown(view):
                 continue
             view_node = node_of(view.binding.target_system_id or default_snapshot.selected_enclosure_id)
             if not in_pair(view_node):
@@ -4572,6 +4564,9 @@ class InventoryService(
         ses_snapshots_by_view_id: dict[str, InventorySnapshot] | None = None,
     ) -> list[StorageViewRuntimeView]:
         claimed_candidate_ids: set[str] = set()
+        # A view that is not shown takes no drive from one that is (#1983). Its
+        # own slots stay as its place in the order gives them, so History sees no change.
+        hidden_claims: set[str] = set()
         runtime_views: list[StorageViewRuntimeView] = []
         ses_snapshots = ses_snapshots_by_view_id or {}
         for storage_view in storage_views:
@@ -4586,13 +4581,17 @@ class InventoryService(
 
             target_system_id = self._storage_view_target_system_id(storage_view, snapshot)
             target_snapshot = snapshots_by_target.get(target_system_id, snapshot)
+            shown = storage_view_is_shown(storage_view)
+            claims = claimed_candidate_ids if shown else claimed_candidate_ids | hidden_claims
             runtime_view = self._build_candidate_storage_view_runtime(
                 storage_view,
                 target_snapshot,
                 candidate_payloads_by_target.get(target_system_id, []),
-                claimed_candidate_ids,
+                claims,
                 target_system_id=target_system_id,
             )
+            if not shown:
+                hidden_claims |= claims
             runtime_views.append(runtime_view)
         return runtime_views
 
