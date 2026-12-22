@@ -212,13 +212,13 @@ test("paused scheduling creates no timers and visible resume creates exactly one
   assert.equal(state.timerDelayMs, 15000);
 });
 
-test("visibility return restarts a full interval without an immediate refresh", () => {
+test("visibility return asks for the next refresh at once through the normal timer", () => {
   const events = [];
   const document = { visibilityState: "hidden" };
   const handleAutoRefreshVisibilityChange = loadFunction("handleAutoRefreshVisibilityChange", {
     document,
     cancelAutoRefreshTimer() { events.push("cancel"); },
-    scheduleAutoRefresh() { events.push("schedule"); },
+    scheduleAutoRefresh(delayMs) { events.push(delayMs); },
     renderTimingSurfaces() { events.push("render"); },
   });
 
@@ -226,7 +226,7 @@ test("visibility return restarts a full interval without an immediate refresh", 
   assert.deepEqual(events, ["cancel", "render"]);
   document.visibilityState = "visible";
   handleAutoRefreshVisibilityChange();
-  assert.deepEqual(events, ["cancel", "render", "schedule"]);
+  assert.deepEqual(events, ["cancel", "render", 0]);
 });
 
 test("dirty mapping manual refresh requires confirmation and cancel performs no request", async () => {
@@ -247,10 +247,12 @@ test("clean or confirmed dirty mapping manual refresh remains available", async 
   let dirty = false;
   let confirms = 0;
   let refreshes = 0;
+  const notices = [];
   const requestManualRefresh = loadFunction("requestManualRefresh", {
     mappingEditorHasUnsavedChanges: () => dirty,
     window: { confirm: () => { confirms += 1; return true; } },
     setStatus() {},
+    showLightNotice: (notice) => notices.push(notice),
     async refreshSnapshot(force, reason) {
       assert.equal(force, true);
       assert.equal(reason, "manual-refresh");
@@ -264,6 +266,7 @@ test("clean or confirmed dirty mapping manual refresh remains available", async 
   assert.equal(await requestManualRefresh(), true);
   assert.equal(confirms, 1);
   assert.equal(refreshes, 2);
+  assert.deepEqual(notices, [null, null], "a refresh by hand removes the light notice");
 });
 
 test("mapping input and change events mark the calibration editor dirty", () => {

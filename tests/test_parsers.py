@@ -4921,12 +4921,12 @@ Element type: Array device slot
 Element index: 0
 Transport protocol: SAS
 Transport protocol: ATA
-number of phys: 1, device slot number: 0
+number of phys: 2, device slot number: 0
 target port for: SSP
-target port for: SATA_device
 attached SAS address: 0x5000000000000001
-attached SAS address: 0x5000000000000002
 phy identifier: 0x0
+target port for: SATA_device
+attached SAS address: 0x5000000000000002
 phy identifier: 0x1""",
             "sg_ses aes /dev/sg7",
         )
@@ -4935,12 +4935,12 @@ phy identifier: 0x1""",
 Slot00 [0,0] Element type: Array device slot
 Transport protocol: SAS
 Transport protocol: ATA
-number of phys: 1, device slot number: 0
+number of phys: 2, device slot number: 0
 target port for: SSP
-target port for: SATA_device
 attached SAS address: 0x5000000000000001
-attached SAS address: 0x5000000000000002
 phy identifier: 0x0
+target port for: SATA_device
+attached SAS address: 0x5000000000000002
 phy identifier: 0x1""",
             "sg_ses join /dev/sg7",
         )
@@ -4948,14 +4948,11 @@ phy identifier: 0x1""",
         self.assertIsNotNone(aes)
         self.assertIsNotNone(joined)
         assert aes is not None and joined is not None
-        self.assertEqual(aes.slots[0].transport_protocol, "ATA")
-        self.assertEqual(aes.slots[0].target_port_protocol, "SSP")
-        self.assertEqual(aes.slots[0].attached_sas_address, "5000000000000001")
-        self.assertEqual(aes.slots[0].phy_identifier, "0x0")
-        self.assertEqual(joined.slots[0].transport_protocol, "ATA")
-        self.assertEqual(joined.slots[0].target_port_protocol, "SATA_device")
-        self.assertEqual(joined.slots[0].attached_sas_address, "5000000000000002")
-        self.assertEqual(joined.slots[0].phy_identifier, "0x1")
+        for parsed in (aes, joined):
+            self.assertEqual(parsed.slots[0].transport_protocol, "ATA")
+            self.assertEqual(parsed.slots[0].target_port_protocol, "SSP")
+            self.assertEqual(parsed.slots[0].attached_sas_address, "5000000000000001")
+            self.assertEqual(parsed.slots[0].phy_identifier, "0x0")
 
     def test_simple_ssh_command_tables_cover_all_pure_prefix_rows(self) -> None:
         self.assertEqual(

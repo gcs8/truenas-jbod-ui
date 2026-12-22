@@ -544,12 +544,12 @@
     {
       "id": "admin.backup-restore", "page": "admin", "safety": "forbidden",
       "reason": "Creates, exports, imports, cleans up or restores backups and debug bundles.",
-      "covers": ["#backup-packaging", "#backup-encrypt-toggle", "#backup-export-passphrase", "#backup-export-stop-toggle", "#backup-export-restart-toggle", "#backup-export-button", "#debug-packaging", "#debug-scrub-secrets-toggle", "#debug-scrub-identifiers-toggle", "#debug-encrypt-toggle", "#debug-export-passphrase", "#debug-export-stop-toggle", "#debug-export-restart-toggle", "#debug-export-button", "#backup-import-file", "#backup-import-pick-button", "#backup-import-passphrase", "#backup-import-stop-toggle", "#backup-import-restart-toggle", "#backup-import-button", "#backup-library-cleanup-button", "[data-bundle-type]", "[data-path-key]"]
+      "covers": ["#backup-packaging", "#backup-encrypt-toggle", "#backup-export-passphrase", "#backup-export-stop-toggle", "#backup-export-restart-toggle", "#backup-export-button", "#debug-packaging", "#debug-scrub-secrets-toggle", "#debug-scrub-identifiers-toggle", "#debug-encrypt-toggle", "#debug-export-passphrase", "#debug-export-stop-toggle", "#debug-export-restart-toggle", "#debug-export-button", "#backup-import-file", "#backup-import-pick-button", "#backup-import-passphrase", "#backup-import-stop-toggle", "#backup-import-restart-toggle", "#backup-import-button", "#backup-unpaused-restore-dialog", "#backup-unpaused-restore-confirm", "#backup-unpaused-restore-cancel", "#backup-library-cleanup-button", "[data-bundle-type]", "[data-path-key]"]
     },
     {
       "id": "admin.builder", "page": "admin", "safety": "read", "ci": true,
       "steps": [{"click": "[data-admin-view-button=builder]"}, {"wait": 800}],
-      "covers": ["[data-admin-view-button=builder]", "[data-profile-id]", "#profile-builder-load-button", "#profile-builder-reset-button", "#profile-builder-id", "#profile-builder-label", "#profile-builder-eyebrow", "#profile-builder-summary", "#profile-builder-panel-title", "#profile-builder-edge-label", "#profile-builder-face-style", "#profile-builder-latch-edge", "#profile-builder-bay-size", "#profile-builder-rows", "#profile-builder-columns", "#profile-builder-slot-count", "#profile-builder-ordering", "#profile-builder-row-groups", "#profile-builder-layout-text"]
+      "covers": ["[data-admin-view-button=builder]", "[data-profile-id]", "#profile-builder-load-button", "#profile-builder-reset-button", "#profile-builder-id", "#profile-builder-label", "#profile-builder-eyebrow", "#profile-builder-summary", "#profile-builder-panel-title", "#profile-builder-edge-label", "#profile-builder-face-style", "#profile-builder-latch-edge", "#profile-builder-bay-size", "#profile-builder-rows", "#profile-builder-columns", "#profile-builder-slot-count", "#profile-builder-ordering", "#profile-builder-slot-number-base", "#profile-builder-row-groups", "#profile-builder-layout-text"]
     },
     {
       "id": "admin.builder.profile", "page": "admin", "safety": "read", "ci": true,
@@ -612,6 +612,9 @@
     {"key": "#setup-replace-host-key", "reason": "Only shown after a changed SSH key refusal. Check setup uses one-time credentials and is forbidden during the crawl."},
     {"key": "#export-estimate-retry", "reason": "Shown after the export estimate exhausts its busy retries; the crawl fixture returns an estimate."},
     {"key": "#backup-import-file", "reason": "Hidden file input; its visible pick button #backup-import-pick-button is rendered and audited."},
+    {"key": "#backup-unpaused-restore-dialog", "reason": "Only shown during restore confirmation when Admin has no Docker control; restore is forbidden during the crawl."},
+    {"key": "#backup-unpaused-restore-confirm", "reason": "Only shown during restore confirmation when Admin has no Docker control; restore is forbidden during the crawl."},
+    {"key": "#backup-unpaused-restore-cancel", "reason": "Only shown during restore confirmation when Admin has no Docker control; restore is forbidden during the crawl."},
     {"key": "#mapping-import-file", "reason": "Hidden file input; its visible button #import-mappings-button is rendered and audited."},
     {"key": "#setup-esxi-host-prep-file", "reason": "Hidden file input; its visible pick button #setup-esxi-host-prep-pick-button is rendered (admin.system-form.esxi)."},
     {"key": "#setup-tls-ca-file", "reason": "Hidden file input; its visible pick button #setup-tls-ca-pick-button is rendered and audited."},

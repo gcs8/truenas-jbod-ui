@@ -1357,7 +1357,8 @@ class RouteContractTests(unittest.TestCase):
                     )
                     self.assertNotIn("synthetic failure", json.dumps(payload))
                     service.set_slot_led.assert_awaited_once()
-                    self.assert_mapping_refresh_owner(service, led_changed=False)
+                    dispatched = any("--dev-slot-num" in command for _host, command in sent)
+                    self.assert_mapping_refresh_owner(service, led_changed=dispatched)
                     if failure == "moved":
                         self.assertNotIn(("shelf-a", 0), service._led_slot_targets)
                         service.schedule_led_snapshot_refresh.assert_called_once_with(enclosure_id="shelf-a")
@@ -1690,7 +1691,7 @@ class RouteContractTests(unittest.TestCase):
         self.assertEqual(import_admin["operationId"], "import_backup_api_admin_backup_import_post")
         self.assertEqual(
             [parameter["name"] for parameter in import_admin["parameters"]],
-            ["stop_services", "restart_services"],
+            ["stop_services", "restart_services", "confirm_unpaused"],
         )
 
     def test_sas_fabric_endpoint_name_supports_real_url_lookup(self) -> None:

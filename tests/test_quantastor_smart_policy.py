@@ -225,6 +225,27 @@ class MultipathPolicyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(getattr(error, "kind", None), "sudo_denied")
         self.assertIn("Re-run", getattr(error, "public_message", ""))
 
+    async def test_owner_identity_mismatch_survives_standby_timeout(self):
+        async def lookup(commands, host=None):
+            self.lookups.append(host)
+            if host == self.service.system.ssh.host:
+                return [SSHCommandResult(commands[0], True, "OTHERLUN sdc\n", exit_code=0)]
+            return [SSHCommandResult(commands[0], False, local_failure=SSHLocalFailure("timeout"))]
+
+        self.service.system.ssh.extra_hosts = ["standby.invalid"]
+        with patch.object(self.service, "_run_ssh_commands", lookup):
+            _, error = await self.service._fetch_smart_summary_over_ssh(
+                ["dm-3"], hosts=[self.service.system.ssh.host, "standby.invalid"], slot_view=slot(self.row))
+        self.assertEqual(self.lookups, [self.service.system.ssh.host, "standby.invalid"])
+        self.assertEqual(getattr(error, "kind", None), "unverified_dm")
+
+    async def test_opaque_lun_without_a_direct_path_never_starts_ssh(self):
+        with patch.object(self.service, "_run_ssh_planned_commands") as run:
+            _, error = await self.service._fetch_smart_summary_over_ssh(
+                ["dm-3"], slot_view=slot({"scsiId": "50:00:ab:cd:12:34:56:78"}))
+        self.assertEqual(getattr(error, "kind", None), "unverified_dm")
+        run.assert_not_awaited()
+
     async def test_lookup_requires_a_complete_reply_and_a_matching_lun(self):
         async def malformed(commands, host=None):
             return [SSHCommandResult(commands[0], True, "TESTLUN0001 sdc\nnoise", exit_code=0)]

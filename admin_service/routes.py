@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import errno
 import json
+import logging
 import os
 import secrets
+import sqlite3
 import sys
 import tempfile
 import time
@@ -125,7 +127,10 @@ from app.services.quantastor_api import QuantastorRESTClient
 from app.services.ssh_key_manager import SSHKeyManager  # noqa: F401  (kept importable here)
 from app.services.system_setup import _CONFIG_WRITE_LOCK, SystemSetupService
 from app.services.tls_context import host_uses_tls  # noqa: F401  (kept importable here)
+from history_service.migration_lock import HistoryWriteLockBusy
+from history_service.segmented_restore import ImportRollbackIncompleteError
 from history_service import backup_capacity
+from history_service.startup import HistoryStartupError
 
 
 def _is_storage_capacity_error(exc: OSError) -> bool:
@@ -217,15 +222,26 @@ class HistorySummaryScans:
 def bootstrap_ssh_target(settings: Settings, host: str, system_id: str | None) -> tuple[str, str | None]:
     """Recover the saved spelling for legacy hashes even when Admin sends lowercase."""
     name = normalize_ssh_host(host)
-    path = known_hosts_path_for_target(settings, system_id=system_id, target_host=name)
-    targets = [system.ssh for system in settings.systems if not system_id or system.id == system_id]
-    for ssh in (*targets, settings.ssh):
-        if ssh.known_hosts_path != path:
-            continue
+    targets = [system.ssh for system in settings.systems if system_id is None or system.id == system_id]
+    if system_id is not None and not targets:
+        raise HTTPException(status_code=409, detail="Reload the saved system before checking SSH trust.")
+
+    def spelling(ssh):
         for saved in (ssh.host, *ssh.extra_hosts, *(node.host for node in ssh.ha_nodes)):
-            if name and saved and normalize_ssh_host(saved) == name:
-                return saved, path
-    return host, path
+            if name and normalize_ssh_host(saved) == name:
+                return saved
+        return None
+
+    if system_id is not None:
+        ssh = targets[0]
+        return spelling(ssh) or host, ssh.known_hosts_path
+    # A draft (or older client) may omit the ID. Don't guess between trust files.
+    matches = [(saved, ssh.known_hosts_path) for ssh in targets if (saved := spelling(ssh))]
+    if len({path for _, path in matches}) > 1:
+        raise HTTPException(status_code=409, detail=(
+            "Save this system first. If it already exists, select the saved system before checking SSH trust."
+        ))
+    return matches[0] if matches else (spelling(settings.ssh) or host, settings.ssh.known_hosts_path)
 
 
 async def _check_admin_key(settings: Settings, path: str | None, *, saving: bool = False) -> None:
@@ -234,6 +250,16 @@ async def _check_admin_key(settings: Settings, path: str | None, *, saving: bool
             await asyncio.to_thread(SSHKeyManager(settings.config_file).external.check_path, path, saving=saving)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _is_history_busy_error(exc: BaseException | None) -> bool:
+    if isinstance(exc, HistoryWriteLockBusy):
+        return True
+    code = getattr(exc, "sqlite_errorcode", None)
+    if isinstance(code, int) and code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+        return True
+    message = str(exc).lower()
+    return "database is locked" in message or "database table is locked" in message
 
 
 def build_router(admin_settings: Any) -> APIRouter:
@@ -565,14 +591,23 @@ def build_router(admin_settings: Any) -> APIRouter:
         request: Request,
         stop_services: bool = Query(default=True),
         restart_services: bool = Query(default=True),
+        confirm_unpaused: bool = Query(default=False),
     ) -> JSONResponse:
-        return await import_archive(request, upload_archive_source, stop_services, restart_services)
+        return await import_archive(
+            request,
+            upload_archive_source,
+            stop_services,
+            restart_services,
+            confirm_unpaused=confirm_unpaused,
+        )
 
     async def import_archive(
         request: Request,
         archive_source: Any,
         stop_services: bool,
         restart_services: bool,
+        *,
+        confirm_unpaused: bool = False,
     ) -> JSONResponse:
         admission_started_at = int(time.time())
         expected_mode = expected_backup_encryption_mode(request)
@@ -627,6 +662,7 @@ def build_router(admin_settings: Any) -> APIRouter:
                         expected_encrypted=expected_mode == "encrypted",
                         stop_services=stop_services,
                         restart_services=restart_services,
+                        confirm_unpaused=confirm_unpaused,
                         admission_callback=consume_admission,
                     )
 
@@ -634,9 +670,31 @@ def build_router(admin_settings: Any) -> APIRouter:
                     result, maintenance = await run_retained_thread_worker(
                         admitted_import,
                     )
+                except sqlite3.OperationalError as exc:
+                    if not _is_history_busy_error(exc):
+                        raise
+                    # A held lock refuses before History is touched. SQLite can also be busy
+                    # after the swap; then the copy made just before it was put back.
+                    detail = "History was busy, nothing was changed. Try again."
+                    if not isinstance(exc, HistoryWriteLockBusy):
+                        detail = (
+                            "History was busy and the restore was undone. "
+                            "Readings saved while it ran can be missing. Try again."
+                        )
+                    raise HTTPException(status_code=409, detail=detail) from exc
+                except ImportRollbackIncompleteError as exc:
+                    # Log formats leave out exception text, and only this names the folder with the earlier files.
+                    logging.getLogger(__name__).error("Restore could not be fully undone. %s", exc, exc_info=exc)
+                    if not _is_history_busy_error(exc.__cause__):
+                        raise
+                    detail = (
+                        "History was busy and the restore could not be fully undone. "
+                        f"Check the settings and history before you continue. {exc}"
+                    )
+                    raise HTTPException(status_code=409, detail=detail) from exc
                 except RuntimeBusyError as exc:
                     raise HTTPException(status_code=409, detail=str(exc)) from exc
-                except (ValueError, DockerRuntimeError) as exc:
+                except (ValueError, DockerRuntimeError, HistoryStartupError) as exc:
                     raise HTTPException(status_code=400, detail=str(exc)) from exc
 
                 history_changed()
@@ -1263,7 +1321,7 @@ def build_router(admin_settings: Any) -> APIRouter:
 
     async def run_account_setup(payload: SystemSetupBootstrapRequest, *, check_only: bool) -> JSONResponse:
         settings = reload_app_settings()
-        host, path = bootstrap_ssh_target(settings, payload.host, payload.ssh_commands_source_system_id)
+        host, path = bootstrap_ssh_target(settings, payload.host, payload.system_id)
         payload = payload.model_copy(update={"host": host})
         bootstrap_service = ServiceAccountBootstrapService(settings.config_file, known_hosts_path=path)
         try:
@@ -1753,12 +1811,14 @@ def build_router(admin_settings: Any) -> APIRouter:
         request: Request,
         stop_services: bool = Query(default=True),
         restart_services: bool = Query(default=True),
+        confirm_unpaused: bool = Query(default=False),
     ) -> JSONResponse:
         return await import_archive(
             request,
             catalog_archive_source(backup_id_or_404(artifact_id)),
             stop_services,
             restart_services,
+            confirm_unpaused=confirm_unpaused,
         )
 
     @router.get("/healthz")

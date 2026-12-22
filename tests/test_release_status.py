@@ -15,6 +15,7 @@ import yaml
 
 from app.services.release_status import ReleaseStatusService, describe_release_status
 from app import routes as app_routes
+from scripts.check_public_docs import latest_published_release
 
 
 class ReleaseStatusTests(unittest.TestCase):
@@ -88,7 +89,7 @@ class ReleaseStatusTests(unittest.TestCase):
         release_notes_url = "https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.0.md"
         normalized_wiki_home = " ".join(wiki_home.split())
         self.assertIn(release_notes_url, wiki_home)
-        self.assertIn("beginner installation remains pinned to `v0.24.0`", normalized_wiki_home)
+        self.assertIn(f"New installations use `{latest_published_release(repository)}`", normalized_wiki_home)
         self.assertNotIn("`v0.22.2` is the latest published release", wiki_home)
 
     def test_roadmap_is_short_and_points_at_the_archived_history(self) -> None:
