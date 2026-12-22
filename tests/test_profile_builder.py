@@ -473,3 +473,247 @@ class ProfileBuilderServiceTests(unittest.TestCase):
 
             with self.assertRaisesRegex(ValueError, "still referenced"):
                 service.delete_profile("custom-front-24", settings)
+
+    def test_admin_editor_save_payloads_preserve_main_page_numbering(self) -> None:
+        import json
+        import shutil
+        import subprocess
+        from unittest.mock import AsyncMock
+        from app.config import LayoutConfig
+        from app.services.inventory import InventoryService
+        from app.services.mapping_store import MappingStore
+        from app.services.parsers import ParsedSSHData
+
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("node is required to execute shipped admin JS")
+
+        repo_root = Path(__file__).resolve().parents[1]
+        js = r"""
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const repo = process.argv[1];
+const model = require(path.join(repo, "admin_service/static/admin_profile_model.js"));
+const source = fs.readFileSync(path.join(repo, "admin_service/static/admin.js"), "utf8");
+function sourceBetween(startMarker, endMarker) {
+  const start = source.indexOf(startMarker);
+  const end = source.indexOf(endMarker, start);
+  return source.slice(start, end);
+}
+function namedFunction(name) {
+  const match = new RegExp(`(?:^|\\n)  (?:async )?function ${name}\\(`).exec(source);
+  const start = match.index + (match[0].startsWith("\n") ? 1 : 0);
+  const rest = source.slice(start);
+  const end = rest.search(/\n  (?:async )?function |\n  const [A-Z0-9_]+ = /);
+  return end < 0 ? rest : rest.slice(0, end);
+}
+function namedConstant(name) {
+  const start = source.indexOf(`  const ${name} =`);
+  const end = source.indexOf("};\n", start);
+  return source.slice(start, end + 2);
+}
+const makeEl = (value = "", kind = "input", values = null) => {
+  const listeners = new Map();
+  const el = {
+    value, checked: false, disabled: false, textContent: "", innerHTML: "", placeholder: "",
+    title: "", dataset: { previousValue: value }, style: {},
+    options: values ? values.map((v) => ({ value: v, textContent: v })) : [],
+    classList: { add() {}, remove() {}, toggle() {} }, querySelectorAll: () => [],
+    addEventListener(name, fn) { listeners.set(name, [...(listeners.get(name) || []), fn]); },
+    matches(sel) { return sel === "select" && kind === "select"; }, closest() { return null; },
+    dispatch(name, event = {}) { for (const fn of listeners.get(name) || []) fn({ target: el, ...event }); },
+  };
+  return el;
+};
+const legacy = {
+  id: "legacy-2x2", label: "Legacy 2x2", summary: "Old",
+  rows: 2, columns: 2, slot_count: 4, slot_layout: [[2, 3], [0, 1]],
+  slot_number_base: null, is_custom: true,
+};
+const unvr = {
+  id: "ubiquiti-unvr-front-4", label: "UNVR 4",
+  rows: 1, columns: 4, slot_count: 4, slot_layout: [[0, 1, 2, 3]],
+  slot_number_base: 1, is_custom: false,
+};
+const zeroBased = {
+  id: "generic-front-4", label: "Generic 4",
+  rows: 1, columns: 4, slot_count: 4, slot_layout: [[0, 1, 2, 3]],
+  slot_number_base: 0, is_custom: false,
+};
+const profiles = [legacy, unvr, zeroBased];
+const baseSelect = makeEl("0", "select", ["0", "1"]);
+const orderingSelect = makeEl("source-layout", "select", ["source-layout", "custom-layout"]);
+const elements = new Proxy({
+  adminViewButtons: [], adminViewSwitches: [],
+  profileCatalog: makeEl(), setupProfile: makeEl(legacy.id, "select", profiles.map((p) => p.id)),
+  profileBuilderId: makeEl(""), profileBuilderLabel: makeEl(""), profileBuilderSummary: makeEl(""),
+  profileBuilderRows: makeEl("1"), profileBuilderColumns: makeEl("1"), profileBuilderSlotCount: makeEl("1"),
+  profileBuilderOrdering: orderingSelect, profileBuilderSlotNumberBase: baseSelect,
+  profileBuilderLayoutEditor: makeEl(), profileBuilderLayoutText: makeEl(""),
+  profileBuilderResult: makeEl(""), profileBuilderPreviewSummary: makeEl(""),
+  profileBuilderPreviewGrid: makeEl(""), profileBuilderPreviewMeta: makeEl(""),
+  profileBuilderPreviewBadge: makeEl(""), profileBuilderBadge: makeEl(""), profileBuilderDeleteButton: makeEl(),
+}, { get: (t, k) => t[k] ?? null });
+const state = {
+  layoutSlotNumberBase: 1, profileBuilderSlotNumberBaseEdited: false,
+  profiles, selectedProfileId: legacy.id, loadedBuilderProfileId: "",
+  profileBuilderGeneration: 0, profileBuilderRevision: 0, setupDirty: false,
+  setupDraftRevision: 0, setupEditorGeneration: 1, storageViewTemplates: [], storageViews: [],
+};
+const requests = {};
+let nextKey = "";
+const context = vm.createContext({
+  URLSearchParams, console, setTimeout, clearTimeout,
+  document: { querySelectorAll: () => [] }, window: { addEventListener() {}, location: { search: "" } },
+  state, elements, ...model,
+  suggestedCustomProfileId: (p) => `custom-${p.id}`, parseRowGroupsText: () => [], profileRowGroupsText: () => "",
+  escapeHtml: String, applyProfilePreviewGeometry() {}, clearProfilePreviewGeometry() {},
+  retireAdminEditorControls() {}, setBanner() {},
+  captureAdminEditorOperation: () => ({ owns: () => true, advance() {} }),
+  fetchJson: async (_url, opts) => { requests[nextKey] = JSON.parse(opts.body); throw new Error("stop"); },
+  recordAdminEditorOutcome() {}, describeMutationFailure: (a) => `${a} failed`,
+  renderProfileOptions() {}, renderProfilePreview() {}, renderStorageViews() {},
+  setupDraftSnapshot: () => "", recordSetupDraftChange() {},
+});
+const fnNames = [
+  "builderOrderingLabel", "setProfileBuilderSlotNumberBase", "currentBuilderOrdering",
+  "resolveBuilderDraftLayout", "readProfileBuilderDraft", "builderDraftUsesSourceLayout",
+  "resetProfileBuilder", "loadProfileIntoBuilder", "renderProfileBuilder",
+  "profileReferenceCount", "describeProfileReferences", "lockActionsIfStopped",
+  "saveCustomProfile", "inferProfilePreviewLayoutMode", "buildProfilePreviewGeometry",
+  "splitProfilePreviewRowIntoGroups", "profilePreviewBreakpoints",
+  "profilePreviewFlatGroupedTemplate", "defaultProfilePreviewCell", "renderProfilePreviewCells",
+  "getProfileById", "currentPinnedProfileId", "currentPinnedProfile", "previewProfile",
+  "currentBuilderSourceProfile",
+];
+vm.runInContext([
+  namedConstant("BUILDER_ORDERING_LABELS"),
+  ...fnNames.map(namedFunction),
+  sourceBetween("  function bindEvents() {", "\n  if (elements.backupExportStopToggle)"),
+  "globalThis.__api = { bindEvents, loadProfileIntoBuilder, resetProfileBuilder, renderProfileBuilder, saveCustomProfile };",
+].join("\n"), context, { filename: "admin.js" });
+(async () => {
+  const api = context.__api;
+  api.bindEvents();
+
+  api.loadProfileIntoBuilder(legacy);
+  elements.profileBuilderSummary.value = "Updated";
+  nextKey = "untouched_inherit";
+  await api.saveCustomProfile();
+
+  elements.profileBuilderId.value = "copy-inherit";
+  nextKey = "copy_inherit";
+  await api.saveCustomProfile();
+
+  api.resetProfileBuilder();
+  state.selectedProfileId = unvr.id;
+  elements.setupProfile.value = unvr.id;
+  api.renderProfileBuilder();
+  elements.profileBuilderId.value = "copy-unvr-no-load";
+  elements.profileBuilderLabel.value = "Copy UNVR";
+  elements.profileBuilderRows.value = "1";
+  elements.profileBuilderColumns.value = "4";
+  elements.profileBuilderSlotCount.value = "4";
+  nextKey = "copy_unvr_no_load";
+  await api.saveCustomProfile();
+
+  api.loadProfileIntoBuilder(legacy);
+  elements.profileBuilderId.value = "explicit-zero";
+  baseSelect.value = "0";
+  baseSelect.dispatch("change");
+  nextKey = "explicit_zero";
+  await api.saveCustomProfile();
+
+  state.selectedProfileId = zeroBased.id;
+  elements.setupProfile.value = zeroBased.id;
+  api.loadProfileIntoBuilder(zeroBased);
+  elements.profileBuilderId.value = "explicit-one";
+  baseSelect.value = "1";
+  baseSelect.dispatch("change");
+  nextKey = "explicit_one";
+  await api.saveCustomProfile();
+
+  process.stdout.write(JSON.stringify(requests));
+})();
+"""
+        captured = json.loads(subprocess.check_output([node, "-e", js, str(repo_root)], text=True))
+        expected = {
+            "untouched_inherit": (None, {"1": "01", "0": "00"}),
+            "copy_inherit": (None, {"1": "01", "0": "00"}),
+            "copy_unvr_no_load": (1, {"1": "01", "0": "01"}),
+            "explicit_zero": (0, {"1": "00", "0": "00"}),
+            "explicit_one": (1, {"1": "01", "0": "01"}),
+        }
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            service = ProfileBuilderService(str(root / "config.yaml"), str(root / "profiles.yaml"))
+            legacy = EnclosureProfileConfig(
+                id="legacy-2x2", label="Legacy 2x2", summary="Old",
+                rows=2, columns=2, slot_count=4, slot_layout=[[2, 3], [0, 1]],
+                slot_number_base=None,
+            )
+            unvr = EnclosureProfileConfig(
+                id="ubiquiti-unvr-front-4", label="UNVR 4",
+                rows=1, columns=4, slot_count=4, slot_layout=[[0, 1, 2, 3]],
+                slot_number_base=1,
+            )
+            zero_based = EnclosureProfileConfig(
+                id="generic-front-4", label="Generic 4",
+                rows=1, columns=4, slot_count=4, slot_layout=[[0, 1, 2, 3]],
+                slot_number_base=0,
+            )
+            service._write_profiles([legacy])
+            cfg = (
+                f"layout:\n  slot_number_base: 1\n"
+                f"paths:\n  profile_file: {service.profile_path}\n"
+            )
+            service.config_path.write_text(cfg, encoding="utf-8")
+            settings = Settings(
+                config_file=str(service.config_path),
+                paths=PathConfig(profile_file=str(service.profile_path)),
+                layout=LayoutConfig(slot_number_base=1),
+                profiles=[legacy, unvr, zero_based],
+            )
+            for name, (expected_base, expected_labels) in expected.items():
+                with self.subTest(case=name):
+                    payload = captured[name]
+                    saved, _ = service.save_profile(EnclosureProfileRequest.model_validate(payload), settings)
+                    self.assertEqual(saved.slot_number_base, expected_base)
+                    with patch.dict(os.environ, {"APP_CONFIG_PATH": str(service.config_path)}, clear=True):
+                        reloaded_settings = load_settings()
+                    reloaded = next(item for item in reloaded_settings.profiles if item.id == saved.id)
+                    self.assertEqual(reloaded.slot_number_base, expected_base)
+                    view = ProfileRegistry(reloaded_settings).get(saved.id)
+                    assert view is not None
+                    meta = {"id": "enc-1"}
+                    if reloaded.slot_number_base is not None:
+                        meta["slot_number_base"] = reloaded.slot_number_base
+                    storage_view = StorageViewConfig(
+                        id="sv", label="SV", kind="ses_enclosure", template_id="ses-auto", profile_id=saved.id,
+                    )
+                    for site_base in (1, 0):
+                        expected_label = expected_labels[str(site_base)]
+                        site_settings = reloaded_settings.model_copy(
+                            update={"layout": LayoutConfig(slot_number_base=site_base)}
+                        )
+                        inventory = InventoryService(
+                            site_settings,
+                            SystemConfig(id="synthetic", label="Synthetic", truenas=TrueNASConfig(platform="core")),
+                            AsyncMock(),
+                            AsyncMock(),
+                            None,
+                            MappingStore(str(root / "mappings.json")),
+                            ProfileRegistry(site_settings),
+                        )
+                        slot_view = inventory._build_slot_view(
+                            0, 0, 0, meta, {}, None, None, ParsedSSHData(), {}, set(),
+                        )
+                        self.assertEqual(slot_view.slot_label, expected_label)
+                        self.assertEqual(
+                            storage_view_slot_label(
+                                storage_view, 0, selected_profile=view,
+                                default_slot_number_base=site_settings.layout.slot_number_base,
+                            ),
+                            expected_label,
+                        )

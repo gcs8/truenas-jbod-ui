@@ -54,23 +54,25 @@
     return layout;
   }
 
-  function profileSlotNumberBase(profileOrBase) {
+  function profileSlotNumberBase(profileOrBase, fallbackBase = 0) {
+    const fallback = Number(fallbackBase);
+    const defaultBase = Number.isInteger(fallback) ? fallback : 0;
     const raw = profileOrBase && typeof profileOrBase === "object"
       ? profileOrBase.slot_number_base
       : profileOrBase;
     if (raw === null || raw === undefined || raw === "") {
-      return 0;
+      return defaultBase;
     }
     const base = Number(raw);
-    return Number.isInteger(base) ? base : 0;
+    return Number.isInteger(base) ? base : defaultBase;
   }
 
-  function formatProfileSlotLabel(slotValue, profileOrBase = null, width = 2) {
+  function formatProfileSlotLabel(slotValue, profileOrBase = null, width = 2, fallbackBase = 0) {
     const number = Number(slotValue);
     if (!Number.isInteger(number)) {
       return String(slotValue).padStart(width, "0");
     }
-    return String(number + profileSlotNumberBase(profileOrBase)).padStart(width, "0");
+    return String(number + profileSlotNumberBase(profileOrBase, fallbackBase)).padStart(width, "0");
   }
 
   function serializeProfileLayoutText(layout, slotNumberBase = 0) {
@@ -92,11 +94,13 @@
       .join("\n");
   }
 
-  function parseProfileLayoutText(value, rows, columns, slotCount, slotNumberBase = 0) {
+  function parseProfileLayoutText(value, rows, columns, slotCount, slotNumberBase = 0, maxSlot = null) {
     const safeRows = Math.max(1, Number(rows) || 1);
     const safeColumns = Math.max(1, Number(columns) || 1);
     const safeSlotCount = Math.max(1, Number(slotCount) || 1);
     const base = profileSlotNumberBase(slotNumberBase);
+    const lastSlot = Number.isInteger(maxSlot) && maxSlot >= safeSlotCount - 1 ? maxSlot : safeSlotCount - 1;
+    const lastBay = lastSlot + base;
     const numericTokenPattern = base < 0 ? /^-?\d+$/ : /^\d+$/;
     const rawLines = String(value || "").split(/\r?\n/);
     while (rawLines.length > 1 && !rawLines[rawLines.length - 1].trim()) {
@@ -137,6 +141,12 @@
           return {
             layout: null,
             error: `Custom matrix bay ${printedNumber} is below the first bay number (${base}).`,
+          };
+        }
+        if (slotNumber > lastSlot) {
+          return {
+            layout: null,
+            error: `Custom matrix bay ${printedNumber} is past the last bay (${lastBay}).`,
           };
         }
         if (seenSlots.has(slotNumber)) {
@@ -266,18 +276,20 @@
     return normalized;
   }
 
-  function parseSlotLabelsText(value) {
+  function parseSlotLabelsText(value, slotNumberBase = 0) {
+    const base = profileSlotNumberBase(slotNumberBase);
+    const pattern = base < 0 ? /^(-?\d+)\s*[:=]\s*(.+)$/ : /^(\d+)\s*[:=]\s*(.+)$/;
     const parsed = {};
     String(value || "")
       .split(/\r?\n/)
       .map((line) => line.trim())
       .filter(Boolean)
       .forEach((line) => {
-        const match = line.match(/^(\d+)\s*[:=]\s*(.+)$/);
+        const match = line.match(pattern);
         if (!match) {
           return;
         }
-        const slotNumber = Number.parseInt(match[1], 10);
+        const slotNumber = Number.parseInt(match[1], 10) - base;
         const label = String(match[2] || "").trim();
         if (!Number.isNaN(slotNumber) && slotNumber >= 0 && label) {
           parsed[slotNumber] = label;
@@ -286,10 +298,11 @@
     return parsed;
   }
 
-  function serializeSlotLabelsText(slotLabels) {
+  function serializeSlotLabelsText(slotLabels, slotNumberBase = 0) {
+    const base = profileSlotNumberBase(slotNumberBase);
     return Object.entries(normalizeSlotLabelMap(slotLabels))
       .sort((left, right) => Number(left[0]) - Number(right[0]))
-      .map(([slotNumber, label]) => `${slotNumber}=${label}`)
+      .map(([slotNumber, label]) => `${Number(slotNumber) + base}=${label}`)
       .join("\n");
   }
 

@@ -623,8 +623,10 @@ test("renaming a storage view rewrites its saved view-order key in place", () =>
       nextStorageViewOrder: () => 20,
       parseSlotLabelsText: () => ({}),
       parseSlotSizesText: () => ({}),
+      profileSlotNumberBase: (value, fallback = 0) => (value === null || value === undefined || value === "" ? fallback : Number(value)),
       splitDelimitedLines: () => [],
       state,
+      storageViewSlotNumberBase: () => 1,
       uniqueStorageViewId: (value) => value,
       updateSelectedStorageView: (mutator) => mutator(storageView),
     }
@@ -1052,9 +1054,19 @@ test("layout editor and storage-view previews use printed bay numbers without sh
     slot_number_base: 1,
     is_custom: false,
   };
-  const savedLegacyZero = {
-    id: "saved-zero",
-    label: "Saved Zero",
+  const zeroBasedProfile = {
+    id: "generic-front-4",
+    label: "Generic 4 Bay",
+    rows: 1,
+    columns: 4,
+    slot_count: 4,
+    slot_layout: [[0, 1, 2, 3]],
+    slot_number_base: 0,
+    is_custom: false,
+  };
+  const savedLegacyInherit = {
+    id: "saved-inherit",
+    label: "Saved Inherit",
     rows: 2,
     columns: 2,
     slot_count: 4,
@@ -1072,33 +1084,104 @@ test("layout editor and storage-view previews use printed bay numbers without sh
     slot_number_base: 1,
     is_custom: true,
   };
-  const profiles = [oneBasedProfile, savedLegacyZero, savedCustomOne];
-  let sourceProfile = oneBasedProfile;
+  const drawerBottom = {
+    id: "dell-md1280-drawer-bottom-42",
+    label: "MD1280 Bottom Drawer",
+    rows: 1,
+    columns: 4,
+    slot_count: 4,
+    slot_layout: [[42, 43, 44, 45]],
+    slot_number_base: 1,
+    is_custom: false,
+  };
+  const profiles = [oneBasedProfile, zeroBasedProfile, savedLegacyInherit, savedCustomOne, drawerBottom];
   const requests = [];
-  const makeSelect = (value, values) => ({
-    value,
-    options: values.map((v) => ({ value: v, textContent: v })),
-    dataset: { previousValue: value },
-    listeners: new Map(),
-    textContent: "", innerHTML: "", disabled: false, title: "", style: {},
-    classList: { add() {}, remove() {}, toggle() {} },
-    querySelectorAll: () => [],
-    addEventListener(name, fn) { this.listeners.set(name, fn); },
-    dispatch(name) { this.listeners.get(name)?.({ target: this }); },
-  });
-  const baseSelect = makeSelect("0", ["0", "1"]);
-  const orderingSelect = makeSelect("source-layout", ["source-layout", "custom-layout"]);
+  const banners = [];
+  const makeEl = (value = "", kind = "input", values = null) => {
+    const listeners = new Map();
+    const el = {
+      value,
+      checked: false,
+      disabled: false,
+      textContent: "",
+      innerHTML: "",
+      placeholder: "",
+      title: "",
+      dataset: { previousValue: value },
+      style: {},
+      options: values ? values.map((v) => ({ value: v, textContent: v })) : [],
+      classList: { add() {}, remove() {}, toggle() {} },
+      querySelectorAll: () => [],
+      addEventListener(name, fn) {
+        const list = listeners.get(name) || [];
+        list.push(fn);
+        listeners.set(name, list);
+      },
+      matches(selector) { return selector === "select" && kind === "select"; },
+      closest() { return null; },
+      dispatch(name, event = {}) {
+        for (const fn of listeners.get(name) || []) fn({ target: el, ...event });
+      },
+    };
+    return el;
+  };
+  const baseSelect = makeEl("0", "select", ["0", "1"]);
+  const orderingSelect = makeEl("source-layout", "select", ["source-layout", "custom-layout"]);
+  const storageView = {
+    id: "sv-unvr",
+    label: "UNVR View",
+    kind: "ses_enclosure",
+    template_id: "ses-auto",
+    profile_id: oneBasedProfile.id,
+    order: 10,
+    enabled: true,
+    render: { show_in_main_ui: true, show_in_admin_ui: true, default_collapsed: false },
+    binding: { mode: "auto", enclosure_ids: [], pool_names: [], serials: [], pcie_addresses: [], device_names: [] },
+    layout_overrides: { slot_labels: { 0: "Left bay" }, slot_sizes: {} },
+  };
   const elements = new Proxy({
-    profileBuilderPreviewSummary: builderField(), profileBuilderPreviewGrid: builderField(),
-    profileBuilderPreviewMeta: builderField(), profileBuilderPreviewBadge: builderField(),
-    profileBuilderDeleteButton: builderField(), profileBuilderBadge: builderField(),
+    adminViewButtons: [], adminViewSwitches: [],
+    profileCatalog: makeEl(),
+    setupProfile: makeEl(oneBasedProfile.id, "select", profiles.map((p) => p.id)),
+    profileBuilderPreviewSummary: makeEl(), profileBuilderPreviewGrid: makeEl(),
+    profileBuilderPreviewMeta: makeEl(), profileBuilderPreviewBadge: makeEl(),
+    profileBuilderDeleteButton: makeEl(), profileBuilderBadge: makeEl(),
     profileBuilderOrdering: orderingSelect, profileBuilderSlotNumberBase: baseSelect,
-    profileBuilderLayoutEditor: builderField(), profileBuilderLayoutText: builderField(),
-    profileBuilderResult: builderField(), profileBuilderLabel: builderField(""),
-    profileBuilderId: builderField(""), profileBuilderRows: builderField("1"),
-    profileBuilderColumns: builderField("1"), profileBuilderSlotCount: builderField("1"),
+    profileBuilderLayoutEditor: makeEl(), profileBuilderLayoutText: makeEl(),
+    profileBuilderResult: makeEl(), profileBuilderLabel: makeEl(""),
+    profileBuilderId: makeEl(""), profileBuilderSummary: makeEl(""),
+    profileBuilderRows: makeEl("1"), profileBuilderColumns: makeEl("1"),
+    profileBuilderSlotCount: makeEl("1"),
+    setupStorageViewSlotLabels: makeEl(""),
+    setupStorageViewLabel: makeEl(storageView.label),
+    setupStorageViewId: makeEl(storageView.id),
+    setupStorageViewTemplateSelect: makeEl("ses-auto", "select", ["ses-auto"]),
+    setupStorageViewProfile: makeEl(oneBasedProfile.id, "select", profiles.map((p) => p.id)),
+    setupStorageViewOrder: makeEl("10"),
+    setupStorageViewEnabled: Object.assign(makeEl(), { checked: true }),
+    setupStorageViewShowMain: Object.assign(makeEl(), { checked: true }),
+    setupStorageViewCollapsed: makeEl(),
+    setupStorageViewBindingMode: makeEl("auto", "select", ["auto"]),
+    setupStorageViewEditor: makeEl(), setupStorageViewEmpty: makeEl(),
+    setupStorageViewTemplateBadge: makeEl(),
+    setupStorageViewPreviewSummary: makeEl(), setupStorageViewPreviewGrid: makeEl(),
+    setupStorageViewPreviewMeta: makeEl(), setupStorageViewKindBadge: makeEl(),
   }, { get: (target, key) => target[key] ?? null });
-  const state = { profiles, loadedBuilderProfileId: "", profileBuilderGeneration: 0, profileBuilderRevision: 0 };
+  const state = {
+    layoutSlotNumberBase: 1,
+    profileBuilderSlotNumberBaseEdited: false,
+    profiles,
+    selectedProfileId: oneBasedProfile.id,
+    loadedBuilderProfileId: "",
+    profileBuilderGeneration: 0,
+    profileBuilderRevision: 0,
+    setupDirty: false,
+    setupDraftRevision: 0,
+    setupEditorGeneration: 1,
+    storageViewTemplates: [{ id: "ses-auto", label: "SES Enclosure", kind: "ses_enclosure", default_slot_labels: {} }],
+    storageViews: [storageView],
+    selectedStorageViewId: storageView.id,
+  };
   const api = loadFunctions(
     [
       namedConstant("BUILDER_ORDERING_LABELS"),
@@ -1108,63 +1191,60 @@ test("layout editor and storage-view previews use printed bay numbers without sh
         "serializeProfileLayoutText", "parseProfileLayoutText", "layoutsEqual",
         "detectGeneratedLayoutOrdering", "buildProfileRows", "currentBuilderOrdering",
         "resolveBuilderDraftLayout", "readProfileBuilderDraft", "builderDraftUsesSourceLayout",
-        "loadProfileIntoBuilder", "renderProfileBuilder", "profileReferenceCount",
-        "describeProfileReferences", "lockActionsIfStopped", "saveCustomProfile",
-        "normalizeProfilePreviewRows", "normalizeProfilePreviewRowGroups",
+        "resetProfileBuilder", "loadProfileIntoBuilder", "renderProfileBuilder",
+        "profileReferenceCount", "describeProfileReferences", "lockActionsIfStopped",
+        "saveCustomProfile", "normalizeProfilePreviewRows", "normalizeProfilePreviewRowGroups",
         "inferProfilePreviewDriveScale", "inferProfilePreviewLayoutMode",
         "buildProfilePreviewGeometry", "splitProfilePreviewRowIntoGroups",
         "profilePreviewBreakpoints", "profilePreviewFlatGroupedTemplate",
         "defaultProfilePreviewCell", "renderProfilePreviewCells",
-        "storageViewSlotLabel", "isSatadomBootTemplate", "buildStorageViewPreviewCell",
+        "getProfileById", "currentPinnedProfileId", "currentPinnedProfile", "previewProfile",
+        "currentBuilderSourceProfile", "getStorageViewTemplate", "storageViewProfile",
+        "buildStorageViewRows", "storageViewSlotLabel", "storageViewSlotNumberBase",
+        "storageViewSlotSize", "orderedStorageViewSlotIndices",
+        "isSatadomBootTemplate", "buildStorageViewPreviewCell", "storageViewEditorValues",
+        "normalizeSlotLabelMap", "normalizeSlotSizeMap", "parseSlotLabelsText",
+        "serializeSlotLabelsText", "parseSlotSizesText", "serializeSlotSizesText",
+        "splitDelimitedLines", "syncStorageViewEditorFromState", "saveStorageViewEditorToState",
+        "updateSelectedStorageView", "adoptGeneratedStorageViews", "normalizeStorageViews",
+        "ensureStorageViewSelection", "getSelectedStorageView",
       ),
-      `function bindBaseToggle() {
-        elements.profileBuilderSlotNumberBase.addEventListener("change", () => {
-          const previousBase = profileSlotNumberBase(elements.profileBuilderSlotNumberBase.dataset.previousValue);
-          const nextBase = profileSlotNumberBase(elements.profileBuilderSlotNumberBase.value);
-          if (elements.profileBuilderLayoutText.value.trim()) {
-            if (elements.profileBuilderOrdering.value === "custom-layout") {
-              const draft = readProfileBuilderDraft({ allowFallback: true });
-              const parsed = parseProfileLayoutText(
-                elements.profileBuilderLayoutText.value, draft.rows, draft.columns, draft.slot_count, previousBase
-              );
-              if (!parsed.error && parsed.layout) {
-                elements.profileBuilderLayoutText.value = serializeProfileLayoutText(parsed.layout, nextBase);
-              }
-            } else {
-              elements.profileBuilderLayoutText.value = "";
-            }
-          }
-          renderProfileBuilder();
-        });
-      }`,
+      bindEventsSource,
     ],
     [
-      "loadProfileIntoBuilder", "renderProfileBuilder", "saveCustomProfile",
-      "storageViewSlotLabel", "buildStorageViewPreviewCell", "bindBaseToggle",
+      "bindEvents", "resetProfileBuilder", "loadProfileIntoBuilder", "renderProfileBuilder",
+      "saveCustomProfile", "storageViewSlotLabel", "buildStorageViewPreviewCell",
+      "syncStorageViewEditorFromState", "saveStorageViewEditorToState",
     ],
     {
       state, elements,
-      currentBuilderSourceProfile: () => sourceProfile,
+      document: { querySelectorAll: () => [] },
+      window: { addEventListener() {}, location: { search: "" } },
+      ALLOWED_M2_SIZES: new Set(["2230", "2242", "2260", "2280", "22110"]),
       suggestedCustomProfileId: (p) => `custom-${p.id}`,
       parseRowGroupsText: () => [], profileRowGroupsText: () => "",
-      getProfileById: (id) => profiles.find((p) => p.id === id) || null,
       escapeHtml: String, applyProfilePreviewGeometry() {}, clearProfilePreviewGeometry() {},
-      retireAdminEditorControls() {}, setBanner() {},
+      retireAdminEditorControls() {},
+      setBanner: (message, tone) => banners.push({ message, tone }),
       captureAdminEditorOperation: () => ({ owns: () => true, advance() {} }),
       fetchJson: async (_url, opts) => {
         requests.push(JSON.parse(opts.body));
         throw new Error("stop after capturing payload");
       },
       recordAdminEditorOutcome() {}, describeMutationFailure: (a) => `${a} failed`,
-      getStorageViewTemplate: () => null,
-      storageViewProfile: () => oneBasedProfile,
-      storageViewSlotSize: () => "2280",
       storageViewPreviewBindingValue: () => "",
+      renderProfileOptions() {}, renderProfilePreview() {}, renderStorageViews() {},
+      setupDraftSnapshot: () => "", recordSetupDraftChange() {},
+      flushStorageViewRender() {}, uniqueStorageViewId: (v) => v, nextStorageViewOrder: () => 10,
+      syncStorageViewFieldVisibility() {}, serializeDelimitedLines: (v) => (v || []).join("\n"),
+      storageViewAddHelpText: () => "", liveEnclosureMatchesForProfile: () => [],
+      currentSetupPlatform: () => "core", haTargetOptions: () => [],
+      normalizeStorageView: (v) => v,
     }
   );
-  api.bindBaseToggle();
+  api.bindEvents();
 
-  // 1-based built-in shows printed bays 01..07 and saves typed 01..07 as internal 0..6.
+  // 1-based built-in shows printed bays 01..07; untouched copy omits slot_number_base.
   api.loadProfileIntoBuilder(oneBasedProfile);
   assert.equal(baseSelect.value, "1");
   assert.equal(elements.profileBuilderLayoutText.value, "01 02 03 --\n04 05 06 07");
@@ -1176,9 +1256,9 @@ test("layout editor and storage-view previews use printed bay numbers without sh
   elements.profileBuilderLayoutText.value = "01 02 03 --\n04 05 06 07";
   await api.saveCustomProfile();
   assert.deepEqual(requests.at(-1).slot_layout, [[0, 1, 2, null], [3, 4, 5, 6]]);
-  assert.equal(requests.at(-1).slot_number_base, 1);
+  assert.equal("slot_number_base" in requests.at(-1), false);
 
-  // Toggling base from 1 -> 0 updates the text and preview without shifting internal slots.
+  // Toggling base from 1 -> 0 through the shipped listener updates text/preview and sends explicit 0.
   baseSelect.value = "0";
   baseSelect.dispatch("change");
   assert.equal(elements.profileBuilderLayoutText.value, "00 01 02 --\n03 04 05 06");
@@ -1187,28 +1267,118 @@ test("layout editor and storage-view previews use printed bay numbers without sh
   assert.deepEqual(requests.at(-1).slot_layout, [[0, 1, 2, null], [3, 4, 5, 6]]);
   assert.equal(requests.at(-1).slot_number_base, 0);
 
-  // Existing saved layouts round-trip with identical internal slots and printed numbers.
-  sourceProfile = savedLegacyZero;
-  api.loadProfileIntoBuilder(savedLegacyZero);
-  assert.equal(baseSelect.value, "0");
-  assert.equal(elements.profileBuilderLayoutText.value, "02 03\n00 01");
-  orderingSelect.value = "custom-layout";
+  // Inheriting layout under LAYOUT_SLOT_NUMBER_BASE=1 shows 01..04 and omits base on untouched save.
+  state.selectedProfileId = savedLegacyInherit.id;
+  elements.setupProfile.value = savedLegacyInherit.id;
+  api.loadProfileIntoBuilder(savedLegacyInherit);
+  assert.equal(baseSelect.value, "1");
+  assert.equal(elements.profileBuilderLayoutText.value, "03 04\n01 02");
+  elements.profileBuilderSummary.value = "Edited summary";
   await api.saveCustomProfile();
-  assert.deepEqual(requests.at(-1).slot_layout, [[2, 3], [0, 1]]);
+  assert.equal("slot_number_base" in requests.at(-1), false);
+  assert.equal(requests.at(-1).slot_layout, null);
+
+  // Explicitly choosing 0 on an inheriting layout sends 0.
+  baseSelect.value = "0";
+  baseSelect.dispatch("change");
+  await api.saveCustomProfile();
   assert.equal(requests.at(-1).slot_number_base, 0);
 
-  sourceProfile = savedCustomOne;
+  // Copy without Load (after reset and after loading a 0-based layout) keeps source layout base.
+  api.resetProfileBuilder();
+  state.selectedProfileId = oneBasedProfile.id;
+  elements.setupProfile.value = oneBasedProfile.id;
+  api.renderProfileBuilder();
+  elements.profileBuilderId.value = "copy-unvr-reset";
+  elements.profileBuilderLabel.value = "Copy UNVR Reset";
+  elements.profileBuilderRows.value = "2";
+  elements.profileBuilderColumns.value = "4";
+  elements.profileBuilderSlotCount.value = "7";
+  assert.equal(baseSelect.value, "1");
+  await api.saveCustomProfile();
+  assert.equal(requests.at(-1).source_profile_id, oneBasedProfile.id);
+  assert.equal("slot_number_base" in requests.at(-1), false);
+
+  state.selectedProfileId = zeroBasedProfile.id;
+  elements.setupProfile.value = zeroBasedProfile.id;
+  api.loadProfileIntoBuilder(zeroBasedProfile);
+  assert.equal(baseSelect.value, "0");
+  elements.profileCatalog.dispatch("click", {
+    target: { closest: (sel) => sel === "[data-profile-id]" ? { dataset: { profileId: oneBasedProfile.id } } : null },
+  });
+  elements.profileBuilderId.value = "copy-unvr-click";
+  elements.profileBuilderLabel.value = "Copy UNVR Click";
+  assert.equal(baseSelect.value, "1");
+  await api.saveCustomProfile();
+  assert.equal(requests.at(-1).source_profile_id, oneBasedProfile.id);
+  assert.equal("slot_number_base" in requests.at(-1), false);
+
+  // Explicit saved 1 round-trips without sending an override when untouched.
+  state.selectedProfileId = savedCustomOne.id;
+  elements.setupProfile.value = savedCustomOne.id;
   api.loadProfileIntoBuilder(savedCustomOne);
   assert.equal(baseSelect.value, "1");
   assert.equal(elements.profileBuilderLayoutText.value, "01 02 03 04");
   orderingSelect.value = "custom-layout";
   await api.saveCustomProfile();
   assert.deepEqual(requests.at(-1).slot_layout, [[0, 1, 2, 3]]);
+  assert.equal("slot_number_base" in requests.at(-1), false);
+
+  // Typing past the last bay is refused and not silently shifted when changing First bay number.
+  state.selectedProfileId = zeroBasedProfile.id;
+  elements.setupProfile.value = zeroBasedProfile.id;
+  api.loadProfileIntoBuilder(zeroBasedProfile);
+  orderingSelect.value = "custom-layout";
+  elements.profileBuilderLayoutText.value = "1 2 3 4";
+  elements.profileBuilderLayoutText.dispatch("input");
+  assert.match(elements.profileBuilderPreviewSummary.textContent, /\b4\b.*\b3\b/);
+  const beforeRefused = requests.length;
+  await api.saveCustomProfile();
+  assert.equal(requests.length, beforeRefused);
+  baseSelect.value = "1";
+  baseSelect.dispatch("change");
+  assert.equal(elements.profileBuilderLayoutText.value, "1 2 3 4");
+  await api.saveCustomProfile();
+  assert.deepEqual(requests.at(-1).slot_layout, [[0, 1, 2, 3]]);
   assert.equal(requests.at(-1).slot_number_base, 1);
 
-  // Storage-view previews honor base for ses_enclosure, drop duplicate "slot N", keep NVMe size.
-  assert.equal(api.storageViewSlotLabel({ kind: "ses_enclosure" }, 0), "01");
-  assert.doesNotMatch(api.buildStorageViewPreviewCell({ kind: "ses_enclosure" }, 0), /slot 0/);
+  // Offset drawer preserves its higher internal slot indices while refusing past the last bay.
+  state.selectedProfileId = drawerBottom.id;
+  elements.setupProfile.value = drawerBottom.id;
+  api.loadProfileIntoBuilder(drawerBottom);
+  orderingSelect.value = "custom-layout";
+  elements.profileBuilderLayoutText.value = "43 44 45 46";
+  elements.profileBuilderLayoutText.dispatch("input");
+  await api.saveCustomProfile();
+  assert.deepEqual(requests.at(-1).slot_layout, [[42, 43, 44, 45]]);
+  elements.profileBuilderLayoutText.value = "43 44 45 47";
+  elements.profileBuilderLayoutText.dispatch("input");
+  assert.match(elements.profileBuilderPreviewSummary.textContent, /\b47\b.*\b46\b/);
+
+  // Bay names box uses printed numbers and keeps saved names pointing at the same bay.
+  api.syncStorageViewEditorFromState();
+  assert.equal(elements.setupStorageViewSlotLabels.value, "1=Left bay");
+  assert.match(elements.setupStorageViewSlotLabels.placeholder, /^1=/);
+  elements.setupStorageViewSlotLabels.value = "1=Top left";
+  elements.setupStorageViewSlotLabels.dispatch("change");
+  assert.deepEqual(JSON.parse(JSON.stringify(storageView.layout_overrides.slot_labels)), { 0: "Top left" });
+  assert.equal(api.storageViewSlotLabel(storageView, 0), "Top left");
+  assert.equal(api.storageViewSlotLabel(storageView, 1), "02");
+
+  // Changing the view's profile from 1-based to 0-based keeps slot 0 mapped to "Top left".
+  api.syncStorageViewEditorFromState();
+  elements.setupStorageViewProfile.value = zeroBasedProfile.id;
+  elements.setupStorageViewProfile.dispatch("change");
+  assert.deepEqual(JSON.parse(JSON.stringify(storageView.layout_overrides.slot_labels)), { 0: "Top left" });
+  api.syncStorageViewEditorFromState();
+  assert.equal(elements.setupStorageViewSlotLabels.value, "0=Top left");
+
+  // Inheriting ses_enclosure view honors site-wide layoutSlotNumberBase = 1.
+  storageView.profile_id = savedLegacyInherit.id;
+  storageView.layout_overrides = null;
+  assert.equal(api.storageViewSlotLabel(storageView, 0), "01");
+  storageView.profile_id = oneBasedProfile.id;
+  assert.doesNotMatch(api.buildStorageViewPreviewCell({ kind: "ses_enclosure", profile_id: oneBasedProfile.id }, 0), /slot 0/);
   assert.doesNotMatch(api.buildStorageViewPreviewCell({ kind: "manual" }, 0), /slot 0/);
   assert.doesNotMatch(api.buildStorageViewPreviewCell({ kind: "boot_devices", template_id: "boot-2" }, 0), /slot 0/);
   assert.doesNotMatch(api.buildStorageViewPreviewCell({ kind: "boot_devices", template_id: "satadom-pair-2" }, 0), /slot 0/);

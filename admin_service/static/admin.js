@@ -18,6 +18,8 @@
     systems: Array.isArray(bootstrap.systems) ? bootstrap.systems : [],
     defaultSystemId: bootstrap.default_system_id || null,
     profiles: Array.isArray(bootstrap.profiles) ? bootstrap.profiles : [],
+    layoutSlotNumberBase: profileSlotNumberBase(bootstrap.layout_slot_number_base),
+    profileBuilderSlotNumberBaseEdited: false,
     configurationWarnings: Array.isArray(bootstrap.configuration_warnings) ? bootstrap.configuration_warnings : [],
     storageViewTemplates: Array.isArray(bootstrap.storage_view_templates) ? bootstrap.storage_view_templates : [],
     platformDefaults: bootstrap.setup_platform_defaults || {},
@@ -2249,7 +2251,7 @@
     if (slotValue === null || slotValue === undefined) {
       return '<div class="profile-preview-cell is-gap">Gap</div>';
     }
-    return `<div class="profile-preview-cell">${escapeHtml(formatProfileSlotLabel(slotValue, profile))}</div>`;
+    return `<div class="profile-preview-cell">${escapeHtml(formatProfileSlotLabel(slotValue, profile, 2, state.layoutSlotNumberBase))}</div>`;
   }
 
   function renderProfilePreviewCells(previewRows, columnCount, { profile = null, cellRenderer = defaultProfilePreviewCell } = {}) {
@@ -2323,12 +2325,19 @@
     }
 
     if (ordering === "custom-layout") {
+      const sourceSlots = sourceLayout.flat().filter((value) => Number.isInteger(value));
+      const sourceSlotCount = Number(sourceProfile?.slot_count) || sourceSlots.length;
+      const sourceMaxSlot = sourceSlots.length ? Math.max(...sourceSlots) : -1;
+      const maxSlot = sourceMaxSlot >= sourceSlotCount && Number(draft.slot_count) === sourceSlotCount
+        ? sourceMaxSlot
+        : null;
       const parsed = parseProfileLayoutText(
         draft.layout_text,
         draft.rows,
         draft.columns,
         draft.slot_count,
-        draft.slot_number_base
+        draft.slot_number_base,
+        maxSlot
       );
       if (parsed.error) {
         return {
@@ -2425,9 +2434,10 @@
 
     const hasBaseField = Boolean(elements.profileBuilderSlotNumberBase);
     const rawBase = elements.profileBuilderSlotNumberBase?.value;
-    const slotNumberBase = hasBaseField && rawBase !== "" && rawBase !== undefined
-      ? profileSlotNumberBase(rawBase)
-      : profileSlotNumberBase(sourceProfile);
+    const slotNumberBaseEdited = Boolean(hasBaseField && state.profileBuilderSlotNumberBaseEdited);
+    const slotNumberBase = slotNumberBaseEdited && rawBase !== "" && rawBase !== undefined
+      ? profileSlotNumberBase(rawBase, state.layoutSlotNumberBase)
+      : profileSlotNumberBase(sourceProfile, state.layoutSlotNumberBase);
     const fallbackLayoutText = allowFallback && sourceProfile
       ? serializeProfileLayoutText(buildProfileRows(sourceProfile), slotNumberBase)
       : "";
@@ -2447,7 +2457,8 @@
       columns: resolvedColumns,
       slot_count: resolvedSlotCount,
       ordering_preset: currentBuilderOrdering(sourceProfile, resolvedRows, resolvedColumns, resolvedSlotCount, { allowFallback }),
-      slot_number_base: hasBaseField ? slotNumberBase : (sourceProfile?.slot_number_base ?? null),
+      slot_number_base: slotNumberBase,
+      slot_number_base_edited: slotNumberBaseEdited,
       layout_text: elements.profileBuilderLayoutText?.value || fallbackLayoutText,
       row_groups: parseRowGroupsText(elements.profileBuilderRowGroups?.value || (allowFallback ? profileRowGroupsText(sourceProfile) : "")),
     };
@@ -2469,10 +2480,19 @@
     if (!select) {
       return;
     }
-    const normalized = String(profileSlotNumberBase(base));
-    if (typeof select.querySelectorAll === "function") {
-      select.querySelectorAll('option[data-custom-base="true"]').forEach((option) => option.remove());
+    const normalized = String(profileSlotNumberBase(base, state.layoutSlotNumberBase));
+    const customOptions = typeof select.querySelectorAll === "function"
+      ? Array.from(select.querySelectorAll('option[data-custom-base="true"]'))
+      : [];
+    const customMatches = customOptions.length === 1 && customOptions[0].value === normalized;
+    if (
+      String(select.value) === normalized
+      && (!select.dataset || select.dataset.previousValue === normalized)
+      && (customOptions.length === 0 || customMatches)
+    ) {
+      return;
     }
+    customOptions.forEach((option) => option.remove());
     const options = Array.isArray(select.options)
       ? select.options
       : Array.from(select.options || []);
@@ -2538,7 +2558,8 @@
     if (elements.profileBuilderOrdering) {
       elements.profileBuilderOrdering.value = "source-layout";
     }
-    setProfileBuilderSlotNumberBase(0);
+    state.profileBuilderSlotNumberBaseEdited = false;
+    setProfileBuilderSlotNumberBase(profileSlotNumberBase(currentBuilderSourceProfile(), state.layoutSlotNumberBase));
     if (elements.profileBuilderRowGroups) {
       elements.profileBuilderRowGroups.value = "";
     }
@@ -2602,7 +2623,8 @@
     if (elements.profileBuilderOrdering) {
       elements.profileBuilderOrdering.value = detectedOrdering || "source-layout";
     }
-    const slotNumberBase = profileSlotNumberBase(profile);
+    state.profileBuilderSlotNumberBaseEdited = false;
+    const slotNumberBase = profileSlotNumberBase(profile, state.layoutSlotNumberBase);
     setProfileBuilderSlotNumberBase(slotNumberBase);
     if (elements.profileBuilderRowGroups) {
       elements.profileBuilderRowGroups.value = profileRowGroupsText(profile);
@@ -2644,7 +2666,7 @@
       elements.profileBuilderDeleteButton.disabled = true;
       elements.profileBuilderOrdering.dataset.previousValue = "source-layout";
       if (elements.profileBuilderSlotNumberBase?.dataset) {
-        elements.profileBuilderSlotNumberBase.dataset.previousValue = String(profileSlotNumberBase(elements.profileBuilderSlotNumberBase.value));
+        elements.profileBuilderSlotNumberBase.dataset.previousValue = String(profileSlotNumberBase(elements.profileBuilderSlotNumberBase.value, state.layoutSlotNumberBase));
       }
       elements.profileBuilderLayoutEditor.classList.add("hidden");
       return;
@@ -2664,9 +2686,12 @@
       buildProfilePreviewGeometry(draft, previewRows, columnCount)
     );
     elements.profileBuilderPreviewGrid.innerHTML = renderProfilePreviewCells(previewRows, columnCount, { profile: draft });
+    if (!draft.slot_number_base_edited) {
+      setProfileBuilderSlotNumberBase(draft.slot_number_base);
+    }
     elements.profileBuilderOrdering.dataset.previousValue = draft.ordering_preset;
     if (elements.profileBuilderSlotNumberBase?.dataset) {
-      elements.profileBuilderSlotNumberBase.dataset.previousValue = String(profileSlotNumberBase(draft.slot_number_base));
+      elements.profileBuilderSlotNumberBase.dataset.previousValue = String(profileSlotNumberBase(draft.slot_number_base, state.layoutSlotNumberBase));
     }
     elements.profileBuilderLayoutEditor.classList.toggle("hidden", draft.ordering_preset !== "custom-layout");
     const chips = [
@@ -3184,9 +3209,16 @@
       return templateLabels[slotValue] || templateLabels[String(slotValue)];
     }
     if (storageView?.kind === "ses_enclosure" && selectedProfile) {
-      return formatProfileSlotLabel(slotValue, selectedProfile);
+      return formatProfileSlotLabel(slotValue, selectedProfile, 2, state.layoutSlotNumberBase);
     }
     return `Slot ${Number(slotValue) + 1}`;
+  }
+
+  function storageViewSlotNumberBase(storageView) {
+    if (storageView?.kind === "ses_enclosure") {
+      return profileSlotNumberBase(storageViewProfile(storageView), state.layoutSlotNumberBase);
+    }
+    return 1;
   }
 
   function storageViewSlotSize(storageView, slotValue) {
@@ -3548,7 +3580,16 @@
       elements.setupStorageViewDeviceNames.value = serializeDelimitedLines(storageView.binding?.device_names);
     }
     if (elements.setupStorageViewSlotLabels) {
-      elements.setupStorageViewSlotLabels.value = serializeSlotLabelsText(storageView.layout_overrides?.slot_labels);
+      const labelBase = storageViewSlotNumberBase(storageView);
+      const visibleSlots = orderedStorageViewSlotIndices(storageView);
+      const firstBay = (visibleSlots.length ? Math.min(...visibleSlots) : 0) + labelBase;
+      elements.setupStorageViewSlotLabels.value = serializeSlotLabelsText(storageView.layout_overrides?.slot_labels, labelBase);
+      elements.setupStorageViewSlotLabels.placeholder = storageView.kind === "nvme_carrier"
+        ? "1=M2-1\n2=M2-2"
+        : `${firstBay}=Left bay\n${firstBay + 1}=Right bay`;
+      if (elements.setupStorageViewSlotLabels.dataset) {
+        elements.setupStorageViewSlotLabels.dataset.slotNumberBase = String(labelBase);
+      }
     }
     if (elements.setupStorageViewSlotSizes) {
       elements.setupStorageViewSlotSizes.value = serializeSlotSizesText(storageView.layout_overrides?.slot_sizes);
@@ -3749,12 +3790,20 @@
       ([field, value]) => state.storageViewEditorValues?.has(field)
         && state.storageViewEditorValues.get(field) !== value
     ) : [];
+    const editedSlotLabels = edits.some(([field]) => field === elements.setupStorageViewSlotLabels);
+    const rawDisplayedLabelBase = sameEditor ? elements.setupStorageViewSlotLabels?.dataset?.slotNumberBase : undefined;
     flushStorageViewRender();
     edits.forEach(([field, value]) => {
       if (field.type === "checkbox") field.checked = value;
       else field.value = value;
     });
     updateSelectedStorageView((storageView) => {
+      const fallbackLabelBase = storageViewSlotNumberBase(storageView);
+      const labelBase = editedSlotLabels && rawDisplayedLabelBase !== undefined
+        ? profileSlotNumberBase(rawDisplayedLabelBase, fallbackLabelBase)
+        : (elements.setupStorageViewSlotLabels?.dataset?.slotNumberBase !== undefined
+          ? profileSlotNumberBase(elements.setupStorageViewSlotLabels.dataset.slotNumberBase, fallbackLabelBase)
+          : fallbackLabelBase);
       const previousId = storageView.id;
       const editedLabel = String(elements.setupStorageViewLabel?.value || "");
       storageView.label = editedLabel;
@@ -3785,7 +3834,7 @@
         pcie_addresses: splitDelimitedLines(elements.setupStorageViewPcieAddresses?.value),
         device_names: splitDelimitedLines(elements.setupStorageViewDeviceNames?.value),
       };
-      const slotLabels = parseSlotLabelsText(elements.setupStorageViewSlotLabels?.value);
+      const slotLabels = parseSlotLabelsText(elements.setupStorageViewSlotLabels?.value, labelBase);
       const slotSizes = parseSlotSizesText(elements.setupStorageViewSlotSizes?.value);
       storageView.layout_overrides =
         Object.keys(slotLabels).length || Object.keys(slotSizes).length
@@ -7123,6 +7172,9 @@
       state.systems = Array.isArray(payload.systems) ? payload.systems : [];
       state.defaultSystemId = payload.default_system_id || null;
       state.profiles = Array.isArray(payload.profiles) ? payload.profiles : [];
+      if (payload.layout_slot_number_base !== undefined) {
+        state.layoutSlotNumberBase = profileSlotNumberBase(payload.layout_slot_number_base);
+      }
       state.configurationWarnings = Array.isArray(payload.configuration_warnings) ? payload.configuration_warnings : [];
       state.storageViewTemplates = Array.isArray(payload.storage_view_templates) ? payload.storage_view_templates : [];
       state.platformDefaults = payload.setup_platform_defaults || {};
@@ -8507,7 +8559,7 @@
       slot_count: draft.slot_count,
       row_groups: draft.row_groups,
       slot_layout: layoutResolution.slotLayoutForSave,
-      ...(draft.slot_number_base !== undefined ? { slot_number_base: draft.slot_number_base } : {}),
+      ...(draft.slot_number_base_edited ? { slot_number_base: draft.slot_number_base } : {}),
     };
 
     const owner = captureAdminEditorOperation("profile-save", { builder: true });
@@ -9009,22 +9061,18 @@
     });
     elements.profileBuilderSlotNumberBase?.addEventListener("change", () => {
       state.profileBuilderRevision = (state.profileBuilderRevision || 0) + 1;
+      state.profileBuilderSlotNumberBaseEdited = true;
       retireAdminEditorControls({ builderOnly: true });
-      const previousBase = profileSlotNumberBase(elements.profileBuilderSlotNumberBase.dataset?.previousValue);
-      const nextBase = profileSlotNumberBase(elements.profileBuilderSlotNumberBase.value);
+      const previousBase = profileSlotNumberBase(elements.profileBuilderSlotNumberBase.dataset?.previousValue, state.layoutSlotNumberBase);
+      const nextBase = profileSlotNumberBase(elements.profileBuilderSlotNumberBase.value, state.layoutSlotNumberBase);
       if (elements.profileBuilderLayoutText?.value?.trim()) {
         if (elements.profileBuilderOrdering?.value === "custom-layout") {
+          const sourceProfile = currentBuilderSourceProfile();
           const draft = readProfileBuilderDraft({ allowFallback: true });
           if (draft) {
-            const parsed = parseProfileLayoutText(
-              elements.profileBuilderLayoutText.value,
-              draft.rows,
-              draft.columns,
-              draft.slot_count,
-              previousBase
-            );
-            if (!parsed.error && parsed.layout) {
-              elements.profileBuilderLayoutText.value = serializeProfileLayoutText(parsed.layout, nextBase);
+            const previousResolution = resolveBuilderDraftLayout({ ...draft, slot_number_base: previousBase }, sourceProfile);
+            if (!previousResolution.error && previousResolution.slotLayoutForSave) {
+              elements.profileBuilderLayoutText.value = serializeProfileLayoutText(previousResolution.slotLayoutForSave, nextBase);
             }
           }
         } else {
@@ -9365,7 +9413,7 @@
   if (elements.profileBuilderOrdering) {
     elements.profileBuilderOrdering.value = "source-layout";
   }
-  setProfileBuilderSlotNumberBase(0);
+  setProfileBuilderSlotNumberBase(profileSlotNumberBase(currentBuilderSourceProfile(), state.layoutSlotNumberBase));
   if (elements.profileBuilderLayoutText) {
     elements.profileBuilderLayoutText.value = "";
   }
