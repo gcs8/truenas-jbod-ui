@@ -14,6 +14,7 @@ secrets/*
 data/slot_mappings.json
 data/sas_fabric_aliases.json
 data/slot_detail_cache.json
+data/*.lock
 data/last_seen_version.json
 data/known_hosts
 data/*.tmp
