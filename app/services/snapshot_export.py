@@ -1712,6 +1712,10 @@ class SnapshotExportService:
             "window": history_window_hours if history_window_hours is not None else "all",
             "storage_view_runtime": self._dump_model_cached(storage_view_runtime, _dump_cache),
         }
+        storage_view_runtime = storage_view_runtime.model_copy(update={"views": [
+            view.model_copy(update={"slots": [slot for slot in view.slots if not slot.held_for_missing_drive]})
+            for view in storage_view_runtime.views
+        ]})
         history_cache_key = "storage-views|" + hashlib.sha1(
             json.dumps(cache_key_basis, sort_keys=True, separators=(",", ":")).encode("utf-8")
         ).hexdigest()
