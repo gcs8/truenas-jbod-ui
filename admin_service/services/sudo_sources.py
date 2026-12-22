@@ -21,12 +21,12 @@ function commands(spec,    i,n,parts,name,args,risky,negative) {
     gsub(/\(,\[/, "(\034[", spec)
     # Protect commas inside later runas lists before splitting compact lists.
     gsub(/,[ \t]*\([^)]*\)/, ", ()", spec)
-    # Sudo prints CWD/CHROOT paths unescaped. Refuse even a literal ALL
-    # argument here rather than guess where the path ends. Wrapped lines indent by eight.
+    # Sudo prints option values such as CWD= or ROLE= unescaped. Refuse even a literal
+    # ALL argument here rather than guess where a value ends. Wrapped lines indent by eight.
     if (active) {
-        if ($0 !~ /^        /) path_option=0
-        if (spec ~ /(^|[ \t,])(CWD|CHROOT)=/) path_option=1
-        if (path_option && spec ~ /(^|[^[:alnum:]_!])ALL([^[:alnum:]_]|$)/) spec="ALL"
+        if ($0 !~ /^        /) value_option=0
+        if (spec ~ /(^|[ \t,])[A-Z_]+=/) value_option=1
+        if (value_option && spec ~ /(^|[^[:alnum:]_!])ALL([^[:alnum:]_]|$)/) spec="ALL"
     }
     n=split(spec,parts,/,[ \t]*/)
     for (i=1;i<=n;i++) {
