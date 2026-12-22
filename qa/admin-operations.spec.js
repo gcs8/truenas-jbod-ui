@@ -17,9 +17,13 @@ async function gotoAdmin(page) {
 // Override /api/admin/state runtime so each test exercises its intended mode.
 async function showRuntime(page, runtime = { mode: "docker", available: true, containers: [] }) {
   await page.route("**/api/admin/state", async (route) => {
-    const response = await route.fetch();
-    const state = await response.json();
-    await route.fulfill({ response, json: { ...state, runtime } });
+    try {
+      const response = await route.fetch();
+      const state = await response.json();
+      await route.fulfill({ response, json: { ...state, runtime } });
+    } catch {
+      // Ignore teardown disposal from an in-flight post-restore refresh.
+    }
   });
   await page.locator("#refresh-state-button").click();
   await expect(page.locator("#admin-status-banner")).toContainText("Refreshed.");
@@ -514,8 +518,11 @@ test.describe("admin backups library", () => {
     await expect(dialog).toContainText("Admin can't pause the main UI and History here. If they write during the restore, recent readings can be lost or the restore can fail.");
     await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
     expect(seen.some((call) => call.key.endsWith("/restore/import"))).toBe(false);
+    const refreshed = page.waitForResponse("**/api/admin/state");
     await dialog.getByRole("button", { name: "Restore anyway" }).click();
+    await refreshed;
     await expect(dialog).toContainText("Restored.");
+    await expect(page.locator("#admin-status-banner")).toContainText("Backup restored.");
     const imported = seen.find((call) => call.key.endsWith("/restore/import"));
     expect(imported.search).toBe("?stop_services=false&restart_services=false&confirm_unpaused=true");
   });
