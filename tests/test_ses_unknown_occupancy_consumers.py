@@ -1296,6 +1296,21 @@ class SavedViewStableSlotTests(unittest.TestCase):
         )
         self.assertEqual(r_rep.warnings, ["NVMe Card (M2-1): saved drive SER-A not found."])
 
+        # In a tight 2-slot view, an unmatched secondary alias placeholder must not push a live drive off-screen.
+        two_slot = StorageViewConfig.model_validate({
+            "id": "pair-2", "label": "Pair", "kind": "boot_devices", "template_id": "satadom-pair-2",
+            "binding": {"mode": "hybrid", "serials": ["SER-A"], "device_names": ["ada0", "ada1"]},
+        })
+        r_two = service._build_candidate_storage_view_runtime(
+            two_slot, snap, [
+                {"candidate_id": "d1", "serial": None, "device_names": ["ada1"], "transport_address": "p1", "health": "ONLINE"},
+            ], set(),
+        )
+        self.assertEqual(
+            [(s.serial, s.device_name, s.state, s.presence_known) for s in r_two.slots],
+            [("SER-A", None, "unknown", False), (None, "ada1", "matched", True)],
+        )
+
         # A drive already claimed by an earlier view (even disabled) says "shown in another view".
         first = StorageViewConfig.model_validate({
             "id": "first", "label": "First", "kind": "nvme_carrier", "template_id": "nvme-carrier-4",

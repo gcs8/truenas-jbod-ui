@@ -42,7 +42,7 @@ from app.services.history_backend import (
     HistoryBackendBusyError,
     HistoryBackendPolicyError,
 )
-from app.services.storage_view_placement import is_missing_saved_drive_slot
+from app.models.domain import is_missing_saved_drive_slot
 from app.services.truenas_ws import TrueNASAPIError
 from history_service.operation_bounds import (
     HistoryBudgetExceeded,

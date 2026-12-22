@@ -46,6 +46,12 @@ def slot_occupancy(slot: Any) -> SlotOccupancy:
     return "present" if flag else "empty"
 
 
+def is_missing_saved_drive_slot(slot: Any) -> bool:
+    """True when a storage-view slot is a display-only placeholder for a missing or claimed saved drive."""
+    source = slot.get("source") if isinstance(slot, Mapping) else getattr(slot, "source", None)
+    return source == "placeholder" and slot_occupancy(slot) == "unknown"
+
+
 def trim_optional_text(value: str | None, *, max_length: int) -> str | None:
     if value is None:
         return None

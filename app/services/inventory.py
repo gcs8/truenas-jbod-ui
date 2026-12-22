@@ -61,6 +61,7 @@ from app.models.domain import (
     SourceStatus,
     SystemOption,
     SystemLocatorStatusView,
+    is_missing_saved_drive_slot,
     slot_occupancy,
 )
 from app.metrics import (
@@ -142,7 +143,7 @@ from app.services.profile_registry import (
 )
 from app.services.storage_view_templates import get_storage_view_template
 from app.services.storage_view_placement import (
-    SavedDriveSlotSpec, is_missing_saved_drive_slot, missing_saved_warning,
+    SavedDriveSlotSpec, missing_saved_warning,
     placeholder_runtime_slot_kwargs, plan_candidate_storage_view_slots,
 )
 from app.services.storage_views import (

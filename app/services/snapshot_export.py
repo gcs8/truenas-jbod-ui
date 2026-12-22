@@ -27,10 +27,9 @@ from app.metrics import (
     observe_snapshot_export_cache_request,
     observe_snapshot_export_cache_size,
 )
-from app.models.domain import InventorySnapshot, SasFabricSnapshot, StorageViewRuntimePayload
+from app.models.domain import InventorySnapshot, SasFabricSnapshot, StorageViewRuntimePayload, is_missing_saved_drive_slot
 from app.perf import add_perf_metadata, perf_stage
 from app.services.history_backend import HistoryBackendClient
-from app.services.storage_view_placement import is_missing_saved_drive_slot
 from app.services.snapshot_redaction import (
     FQDN_CONTINUATION_PATTERN as FQDN_CONTINUATION_PATTERN,
     IP_ADDRESS_PATTERN as IP_ADDRESS_PATTERN,

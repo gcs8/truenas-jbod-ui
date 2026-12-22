@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from typing import Any
 
 from app.config import StorageViewConfig
-from app.models.domain import slot_occupancy
 from app.services.parsers import normalize_device_name, normalize_text
 
 
@@ -37,12 +36,6 @@ class SavedSlotPlacement:
     candidate: dict[str, Any] | None = None
     missing: SavedDriveSlotSpec | None = None
     claimed_elsewhere: bool = False
-
-
-def is_missing_saved_drive_slot(slot: Any) -> bool:
-    """True when a storage-view slot is a display-only placeholder for a missing or claimed saved drive."""
-    source = slot.get("source") if isinstance(slot, dict) else getattr(slot, "source", None)
-    return source == "placeholder" and slot_occupancy(slot) == "unknown"
 
 
 def _spec_for_token(field_name: str, token: str) -> SavedDriveSlotSpec:
@@ -157,6 +150,23 @@ def plan_candidate_storage_view_slots(
             SavedSlotPlacement(candidate={**cand, "_placement_key": "fallback inventory order"})
             for cand in leftover
         )
+
+    while (
+        len(ordered_placements) > visible_slot_count
+        and any(p.candidate is not None for p in ordered_placements[visible_slot_count:])
+        and any(p.missing is not None and p.missing.serial for p in ordered_placements[:visible_slot_count])
+    ):
+        drop_idx = next(
+            (
+                idx
+                for idx in range(visible_slot_count - 1, -1, -1)
+                if ordered_placements[idx].missing is not None and ordered_placements[idx].missing.serial is None
+            ),
+            None,
+        )
+        if drop_idx is None:
+            break
+        ordered_placements.pop(drop_idx)
 
     placements = ordered_placements[:visible_slot_count]
     while len(placements) < visible_slot_count:
