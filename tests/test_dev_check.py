@@ -170,9 +170,9 @@ class DevCheckPlanTests(unittest.TestCase):
             node_argv,
             [
                 ("node", "--check", "app/static/app.js"),
+                ("node", "--check", "app/static/app_inventory_age.js"),
                 ("node", "--check", "app/static/app_smart_formatters.js"),
                 ("node", "--check", "app/static/app_storage_view_tiles.js"),
-                ("node", "--check", "app/static/app_inventory_age.js"),
                 ("node", "--check", "app/static/sas_fabric_view.js"),
                 ("node", "--check", "app/static/sas_fabric_topology_layout.js"),
                 ("node", "--check", "app/static/sas_fabric_topology_ui.js"),
