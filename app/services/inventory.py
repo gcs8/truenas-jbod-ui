@@ -12880,9 +12880,7 @@ class InventoryService(
             if incomplete is not None:
                 incomplete_reads.append(incomplete)
             # A node without enclosure devices is a note, unless a device it had just failed.
-            failures_by_host[host] = [
-                *cached_failures, *(item for item in host_failures if item not in host_overlay.ses_notes)
-            ] if not devices else host_failures
+            failures_by_host[host] = cached_failures if host_overlay.ses_notes else host_failures
             if not devices:
                 notes.extend([] if cached_failures else host_overlay.ses_notes)
                 failures.extend(host_failures)

@@ -183,6 +183,17 @@ class UnreadNodeTests(PairCase):
                 self.assertEqual((off["identify_active"], off["confirmed"]), (None, False))
                 self.assertIn("may still be on", off["warning"])
 
+    async def test_a_node_that_fails_after_a_good_read_is_named_once(self) -> None:
+        for state in ("down", "page-fails", "gone"):
+            with self.subTest(state=state):
+                pair = self.pair()
+                await self.read(pair)  # Both enclosure devices are remembered now.
+                pair.node_state[HOSTS["node-b"]] = state
+                raw = await pair.service.truenas_client.fetch_all()
+                overlay, failures = await pair.service._fetch_quantastor_ses_overlay(raw)
+                self.assertEqual(overlay.ses_unread_nodes, [HOSTS["node-b"]])
+                self.assertEqual(len(failures), 1, failures)
+
     async def test_a_pair_that_answers_is_quiet_and_confirms_off(self) -> None:
         for state in ("ok", "no-ses"):
             with self.subTest(node_b=state):

@@ -105,7 +105,8 @@ class Pair:
     ) -> None:
         self.rows = rest_rows(nodes)
         self.failing: dict[str, Exception] = {}
-        # Per host: "ok", "down" (SSH refused), "no-ses" (no enclosure device) or "page-fails".
+        # Per host: "ok", "down" (SSH refused), "no-ses" (no enclosure device),
+        # "page-fails", or "gone" (a device it had no longer answers).
         self.node_state = {HOSTS[node]: "ok" for node in nodes} | {host: "ok" for host in extra_hosts}
         self.lit: set[str] = set()
         self.ssh_log: list[tuple[str | None, str]] = []
@@ -165,7 +166,7 @@ class Pair:
                 command=command, ok=False, exit_code=255, local_failure=SSHLocalFailure("connection_refused"),
             )
         if command == self.service._build_sg_ses_discovery_command():
-            return reply("skipped-not-enclosure 3\n" if state == "no-ses" else "/dev/sg5\n")
+            return reply("skipped-not-enclosure 3\n" if state in {"no-ses", "gone"} else "/dev/sg5\n")
         if "smartctl" in command:
             for node, node_host in HOSTS.items():
                 for disk in range(3):
@@ -183,7 +184,7 @@ class Pair:
             self.lit.add(host or "")
             return reply()
         if "-p aes" in command:
-            return reply(ok=False) if state == "page-fails" else reply(aes_page())
+            return reply(ok=False) if state in {"page-fails", "gone"} else reply(aes_page())
         if "-p ec" in command:
             return reply(ec_page((host or "") in self.lit))
         return reply()
