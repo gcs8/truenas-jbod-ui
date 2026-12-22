@@ -1266,6 +1266,8 @@ class SavedViewStableSlotTests(unittest.TestCase):
         self.assertEqual(runtime.warnings, [])
 
     def test_a_held_slot_is_display_only_and_history_records_no_change(self) -> None:
+        from app import main as app_main
+        from app import routes as app_routes
         from app.models.domain import StorageViewRuntimePayload
         from app.services.snapshot_export import SnapshotExportService
         from app.services.snapshot_redaction import SnapshotRedactor
@@ -1302,6 +1304,16 @@ class SavedViewStableSlotTests(unittest.TestCase):
                             get_scopes_history=AsyncMock(return_value={"scopes": []}))
         exporter = SnapshotExportService(self.service.settings, backend, MagicMock())
         asyncio.run(exporter._collect_storage_view_histories(_snapshot(), payload, history_window_hours=24))
+        self.assertEqual(backend.get_scopes_history.await_args.kwargs["scopes"][0]["slots"], [0, 2, 3])
+
+        backend.get_scopes_history.reset_mock()
+        registry = MagicMock()
+        registry.get_service.return_value = self.service
+        route = next(item for item in app_main.app.routes if getattr(item, "path", "") == "/api/storage-views/{view_id}/history")
+        with (patch.object(app_routes, "get_inventory_registry", return_value=registry),
+              patch.object(app_routes, "get_history_backend", return_value=backend)):
+            asyncio.run(route.endpoint(view_id="card", system_id="s", enclosure_id=None, window_hours=24,
+                                       metrics=["temperature_c"], event_limit=1, metric_limit=1))
         self.assertEqual(backend.get_scopes_history.await_args.kwargs["scopes"][0]["slots"], [0, 2, 3])
 
         # A redacted export masks the serials that only a warning names.
