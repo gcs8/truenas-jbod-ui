@@ -119,14 +119,21 @@ async function selectSavedTile(page) {
 
 // Exercise the real mapping handlers, renderers and read owners together. Only
 // HTTP is simulated. The two disks deliberately reuse a physical bay.
-async function openBay(page, manual = false) {
+async function openBay(page, kind = "live") {
   const http = await open(page);
   await page.waitForFunction(() => !smartTest.state.storageViewsRuntimeLoading);
   const view = http.runtime.views[0];
-  Object.assign(view, { kind: "ses_enclosure", backing_enclosure_id: "enc-a" });
-  Object.assign(view.slots[0], manual ? { manual_mapping_only: true } : {
-    snapshot_slot: 0, snapshot_enclosure_id: "enc-a",
-  });
+  if (kind === "live" || kind === "manual") {
+    Object.assign(view, { kind: "ses_enclosure", backing_enclosure_id: "enc-a" });
+  } else {
+    view.kind = kind;
+    view.template_id = kind === "boot_devices" ? "satadom-pair-2" : "aoc-slg4-2h8m2-2";
+  }
+  if (kind === "live") {
+    Object.assign(view.slots[0], { snapshot_slot: 0, snapshot_enclosure_id: "enc-a" });
+  } else {
+    Object.assign(view.slots[0], { manual_mapping_only: kind === "manual", serial: "SANITIZED-VIEW" });
+  }
   Object.assign(http.snapshot.slots[0], { mapping_revision: "one", mapping_clear_revision: "one" });
   await page.evaluate(({ snapshot, runtime }) => {
     smartTest.state.writePolicy = { enabled: true, mode: "network" };
@@ -201,19 +208,36 @@ test("bay save refused for a disk change replaces Connections even if the view r
   expect(http.errors).toEqual([]);
 });
 
-test("manual-only bay keeps its reading after an ordinary refresh failure", async ({ page }) => {
-  const http = await openBay(page, true);
-  await page.route("**/api/storage-views?**", route => route.fulfill({ status: 500, json: { detail: "Unavailable" } }));
-  await page.route("**/api/inventory?**", route => route.fulfill({ json: fixture.snapshot }));
-  await page.evaluate(() => smartTest.refreshSnapshot(false));
-  await expect(page.locator("#storage-view-runtime-retry")).toBeVisible();
-  expect(await bayHistory(page)).toBe("SANITIZED-OWNER-A");
-  await expect(page.locator("#detail-kv-grid")).toContainText("SANITIZED-OWNER-A");
-  expect(http.errors).toEqual([]);
-});
+for (const kind of ["nvme_carrier", "boot_devices", "manual"]) {
+  test(`${kind} keeps its reading during an ordinary refresh and after a failed read`, async ({ page }) => {
+    const http = await openBay(page, kind);
+    const tile = page.locator('.slot-tile[data-slot="0"]');
+    const label = await tile.textContent();
+    const counts = await page.locator("#mapping-health-summary").textContent();
+    let pending;
+    await page.route("**/api/storage-views?**", route => { pending = route; });
+    await page.route("**/api/inventory?**", route => route.fulfill({ json: fixture.snapshot }));
+    await page.evaluate(() => smartTest.refreshSnapshot(true));
+    await expect.poll(() => Boolean(pending)).toBe(true);
+    await page.waitForFunction(() => !smartTest.state.sasFabric.loading);
+    const checkReading = async () => {
+      await expect(tile).toBeVisible();
+      await expect(tile).toHaveText(label);
+      await expect(page.locator("#mapping-health-summary")).toHaveText(counts);
+      await expect(page.locator("#detail-kv-grid")).toBeVisible();
+      await expect(page.locator("#detail-kv-grid")).toContainText("SANITIZED-VIEW");
+      expect(await bayHistory(page)).toBe("SANITIZED-VIEW");
+    };
+    await checkReading();
+    await pending.fulfill({ status: 500, json: { detail: "Unavailable" } });
+    await expect(page.locator("#storage-view-runtime-retry")).toBeVisible();
+    await checkReading();
+    expect(http.errors).toEqual([]);
+  });
+}
 
 test("manual-only bay withholds the old reading after restore and failed reload", async ({ page }) => {
-  const http = await openBay(page, true);
+  const http = await openBay(page, "manual");
   await page.route("**/api/storage-views?**", route => route.fulfill({ status: 500, json: { detail: "Unavailable" } }));
   await restoreBays(page, http);
   await expect(page.locator("#storage-view-runtime-retry")).toBeVisible();
