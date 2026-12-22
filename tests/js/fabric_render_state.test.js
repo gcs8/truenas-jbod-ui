@@ -113,6 +113,13 @@ function makeElement(id, focusLog) {
     id,
     _innerHTML: "",
     innerHTMLWrites: 0,
+    get options() {
+      return Array.from(element.innerHTML.matchAll(/<option value="([^"]*)"[^>]*>([^<]*)<\/option>/g),
+        ([, value, textContent]) => ({ value, textContent }));
+    },
+    get selectedIndex() {
+      return this.options.findIndex((option) => option.value === this.value);
+    },
     textContent: "",
     value: "",
     disabled: false,
@@ -165,7 +172,7 @@ function makeElement(id, focusLog) {
   return element;
 }
 
-function loadFabricPage({ baseURI = "http://nas.example.test/sas-fabric", backLink = null, controlled = false } = {}) {
+function loadFabricPage({ baseURI = "http://nas.example.test/sas-fabric", backLink = null, controlled = false, writePolicy = null } = {}) {
   const fabric = buildFabric();
   const elements = new Map();
   const handlers = new Map();
@@ -222,7 +229,7 @@ function loadFabricPage({ baseURI = "http://nas.example.test/sas-fabric", backLi
       scrollX: 0,
       scrollY: 0,
       SAS_FABRIC_BOOTSTRAP: {
-        ...(controlled ? { writePolicy: { enabled: true, mode: "network" } } : {}),
+        ...(controlled ? { writePolicy: writePolicy || { enabled: true, mode: "network" } } : {}),
         snapshot: { slots: fabric.snapshot.slots, systems: [{ id: "demo", label: "nas.example.test" }], enclosures: [{ id: "enc-1", label: "Demo JBOD" }], selected_system_id: "demo", selected_enclosure_id: "enc-1" },
         fabric,
       },
@@ -232,7 +239,7 @@ function loadFabricPage({ baseURI = "http://nas.example.test/sas-fabric", backLi
   const source = FABRIC_SOURCE
     .replace("function render() {", "function render() { __counters.renders += 1;")
     .replace(/\}\)\(\);\s*$/, `
-    window.__fabricTest = { state, elements, render, handleFabricActivation, refreshFabric, scopedUrl, syncLocation, applyFabric, nodeMap, traceMap, slotByNumber, fabricViewCopy, formatKind, renderTraceSummaryButton };
+    window.__fabricTest = { state, elements, render, handleFabricActivation, refreshFabric, scopedUrl, syncLocation, applyFabric, nodeMap, traceMap, slotByNumber, fabricViewCopy, formatKind, renderTraceSummaryButton, submitFabricReadUiSignIn, signOutFabricReadUi };
   })();`);
   vm.runInContext(source, sandbox);
   return {
@@ -455,7 +462,7 @@ test("node, trace, slot and copy lookups are cached per fabric object", () => {
   assert.equal(page.slotByNumber(3), page.slotByNumber(3));
   assert.equal(page.slotByNumber(3).serial, "SANITIZED-0003");
   const nextFabric = { ...buildFabric(8), nodes: buildFabric(8).nodes.slice(0, 3) };
-  page.applyFabric(nextFabric);
+  page.applyFabric(nextFabric, page.state.snapshot);
   assert.notEqual(page.nodeMap(nextFabric), page.nodeMap(page.fabric));
   assert.equal(page.nodeMap(nextFabric).size, 3);
 });
@@ -533,17 +540,24 @@ function fabricResponse(system = "demo", enclosure = "enc-1", label = "Fresh gra
   return fabric;
 }
 
-function resolveFabricRefresh(page, fabric) {
+function resolveFabricRefresh(page, fabric, { graph = fabric, error = null } = {}) {
   const requests = page.requests.filter((request) => request.url.includes("force=false") && !request.settled);
   assert.equal(requests.length, 2, "one complete refresh is pending");
   for (const request of requests) {
     request.settled = true;
-    request.resolve(request.url.includes("/api/inventory") ? {
+    if (request.url.includes("/api/sas-fabric")) {
+      if (error) request.reject(new Error(error));
+      else request.resolve(graph);
+      continue;
+    }
+    request.resolve({
       selected_system_id: fabric.system_id, selected_enclosure_id: fabric.selected_enclosure_id,
       systems: [{ id: "demo", label: "First System" }, { id: "second", label: "Second System" }],
-      enclosures: [{ id: "enc-1", label: "First Shelf" }, { id: "enc-2", label: "Second Shelf" }],
+      enclosures: fabric.selected_enclosure_id == null ? [] : [
+        { id: "enc-1", label: "First Shelf" }, { id: "enc-2", label: "Second Shelf" },
+      ],
       slots: fabric.snapshot.slots,
-    } : fabric);
+    });
   }
 }
 
@@ -553,7 +567,7 @@ for (const kind of ["enclosure", "system"]) {
     const { form } = openFabricAlias(page);
     navigateFabric(page, kind, kind === "system" ? "second" : "enc-2");
     assert.equal(page.state.aliasEditObjectId, null, "switch already clears the old editor");
-    if (kind === "system") assert.equal(page.state.selectedEnclosureId, null);
+    if (kind === "system") assert.doesNotMatch(page.requests.at(-1).url, /enclosure_id=/);
     // Reenter through the old graph card, not an editor supposedly kept open.
     clickFabricMarkup(page, "data-fabric-node", "expander:0:1");
     const target = new page.Element();
@@ -573,7 +587,7 @@ for (const kind of ["enclosure", "system"]) {
     assert.equal(page.state.aliasEditObjectId, null, "failed refresh does not restore old graph authority");
     assert.equal(page.requests.filter((request) => request.options.method === "POST").length, 0);
     assert.match(page.state.error, /Synthetic refresh failure/);
-    page.elements.get("fabric-refresh-button").eventHandlers.get("click")();
+    navigateFabric(page, kind, kind === "system" ? "second" : "enc-2");
     resolveFabricRefresh(page, fabricResponse(kind === "system" ? "second" : "demo", "enc-2"));
     await drainFabricTasks();
     const fresh = openFabricAlias(page, "expander:0:1", "New scope label");
@@ -735,17 +749,179 @@ test("alias ownership: failed same-scope refresh stays inert and mismatched succ
   submitFabricAlias(page, form);
   assert.equal(page.requests.filter((request) => request.options.method === "POST").length, 0);
   assert.equal(page.elements.get("fabric-map-panel").inert, true);
+  const smartCountBeforeMismatch = page.requests.filter((request) => request.url.includes("/smart")).length;
   navigateFabric(page, "enclosure", "enc-2");
-  const pending = page.requests.filter((request) => request.url.includes("force=false") && !request.settled);
-  pending.find((request) => request.url.includes("inventory")).resolve({
-    ...page.state.snapshot, selected_system_id: "demo", selected_enclosure_id: "enc-2",
-  });
-  pending.find((request) => request.url.includes("sas-fabric")).resolve(fabricResponse("demo", "enc-1"));
+  resolveFabricRefresh(page, fabricResponse("demo", "enc-2"), { graph: fabricResponse() });
   await drainFabricTasks();
   assert.equal(page.elements.get("fabric-map-panel").inert, true, "displayed and selected enclosure must agree");
+  assert.equal(page.requests.filter((request) => request.url.includes("/smart")).length, smartCountBeforeMismatch, "mismatched scope must not request SMART");
   submitFabricAlias(page, form);
   assert.equal(page.requests.filter((request) => request.options.method === "POST").length, 0);
 });
+
+function diskPage(bay, options = {}) {
+  const page = loadFabricPage({ controlled: true, ...options });
+  page.state.snapshot.systems.push({ id: "second", label: "Second System" });
+  page.state.snapshot.enclosures.push({ id: "enc-2", label: "Second Shelf" });
+  page.state.snapshot.slots[bay].health = "ONLINE";
+  page.state.mode = "disk";
+  page.state.selectedTraceId = `bay:${bay}`;
+  page.render();
+  return page;
+}
+
+function diskPanels(page) {
+  return ["fabric-map-panel", "fabric-inspector-body"].map((id) => page.elements.get(id).innerHTML);
+}
+
+test("Storage Fabric accepts an explicit no-shelf system but not a missing shelf field", async () => {
+  const page = diskPage(0);
+  const next = fabricResponse("second", null);
+  next.available = false;
+  next.snapshot.slots = [];
+  navigateFabric(page, "system", "second");
+  resolveFabricRefresh(page, next);
+  await drainFabricTasks();
+  assert.equal(page.elements.get("fabric-system-select").value, "second");
+  assert.match(page.elements.get("fabric-api-chip").textContent, /OFF$/);
+  assert.equal(page.replaceStateLog.at(-1), "/sas-fabric?system_id=second&mode=disk");
+
+  const refresh = page.refreshFabric();
+  assert.match(page.elements.get("fabric-status-text").textContent, /Still showing Second System\.$/);
+  const missing = { ...next };
+  delete missing.selected_enclosure_id;
+  resolveFabricRefresh(page, missing);
+  await refresh;
+  assert.match(page.elements.get("fabric-api-chip").textContent, /ERR$/);
+});
+
+test("a failed shelf switch keeps the pending SMART reading for the bay still shown", async () => {
+  const page = diskPage(0);
+  const smart = page.requests.find((request) => request.url.includes("/slots/0/smart"));
+  navigateFabric(page, "enclosure", "enc-2");
+  smart.resolve({ available: true, smart_health_status: "FAILED", temperature_c: 61 });
+  await drainFabricTasks();
+  resolveFabricRefresh(page, fabricResponse("demo", "enc-2"), { error: "Synthetic map failure" });
+  await drainFabricTasks();
+  for (const html of diskPanels(page)) {
+    assert.match(html, /SANITIZED-0000/);
+    assert.match(html, /FAILED \/ 61 C/);
+  }
+});
+
+test("Disk Path never replaces FAILED with inventory ONLINE on an unsuccessful refresh", async () => {
+  const page = diskPage(0);
+  const smart = page.requests.find((request) => request.url.includes("/slots/0/smart"));
+  smart.resolve({ available: true, smart_health_status: "FAILED", temperature_c: 61 });
+  await drainFabricTasks();
+  const checkHealth = () => {
+    const [map, inspector] = diskPanels(page);
+    assert.match(map, /FAILED \/ 61 C/);
+    assert.match(inspector, /FAILED/);
+  };
+  checkHealth();
+  const refresh = page.refreshFabric();
+  page.signOutFabricReadUi();
+  checkHealth();
+  resolveFabricRefresh(page, fabricResponse(), { error: "Synthetic map failure" });
+  await refresh;
+  checkHealth();
+});
+
+test("a pending FAILED reading survives same-disk refreshes and a late map failure", async () => {
+  const page = diskPage(0);
+  for (const error of [null, null, "Synthetic map failure"]) {
+    const refresh = page.refreshFabric();
+    resolveFabricRefresh(page, fabricResponse(), { error });
+    await refresh;
+  }
+  const reads = page.requests.filter((request) => request.url.includes("/slots/0/smart"));
+  assert.equal(reads.length, 1);
+  reads[0].resolve({ available: true, smart_health_status: "FAILED", temperature_c: 61 });
+  await drainFabricTasks();
+  for (const html of diskPanels(page)) assert.match(html, /FAILED/);
+});
+
+for (const kind of ["enclosure", "system"]) {
+  test(`Disk Path rejects ${kind} replies that disagree with each other or the request`, async () => {
+    const page = diskPage(0);
+    const inventory = fabricResponse("demo", kind === "system" ? "enc-1" : "enc-2");
+    inventory.snapshot.slots[0].serial = "SANITIZED-NEW";
+    navigateFabric(page, kind, kind === "system" ? "second" : "enc-2");
+    resolveFabricRefresh(page, inventory, { graph: fabricResponse() });
+    await drainFabricTasks();
+    assert.match(page.elements.get("fabric-api-chip").textContent, /ERR$/);
+    assert.equal(page.elements.get("fabric-map-panel").inert, true);
+    for (const html of diskPanels(page)) {
+      assert.match(html, /SANITIZED-0000/);
+      assert.doesNotMatch(html, /SANITIZED-NEW/);
+    }
+  });
+
+  test(`failed ${kind} switch keeps the selected bay, SMART, links and load error together`, async () => {
+    const backLink = {};
+    const page = diskPage(3, { backLink, writePolicy: { enabled: true, mode: "basic" } });
+    const late = page.requests.find((request) => request.url.includes("/slots/0/smart"));
+    const oldSmart = page.requests.find((request) => request.url.includes("/slots/3/smart"));
+    oldSmart.resolve({ available: true, smart_health_status: "FAILED", temperature_c: 61 });
+    await drainFabricTasks();
+    const nextSystem = kind === "system" ? "second" : "demo";
+    const target = kind === "system" ? nextSystem : "enc-2";
+    const next = fabricResponse(nextSystem, "enc-2");
+    next.snapshot.slots[0].serial = "SANITIZED-NEXT";
+    const checkDisplayed = () => {
+      assert.equal(page.elements.get("fabric-system-select").value, "demo");
+      assert.equal(page.elements.get("fabric-enclosure-select").value, "enc-1");
+      assert.equal(page.replaceStateLog.at(-1), "/sas-fabric?system_id=demo&enclosure_id=enc-1&mode=disk");
+      assert.equal(backLink.href, "/?system_id=demo&enclosure_id=enc-1");
+      for (const html of diskPanels(page)) {
+        assert.match(html, /SANITIZED-0003/);
+        assert.match(html, /FAILED/);
+      }
+    };
+    navigateFabric(page, kind, target);
+    checkDisplayed();
+    assert.match(page.elements.get("fabric-status-text").textContent, /nas\.example\.test \/ Demo JBOD/);
+    resolveFabricRefresh(page, next, { error: "Synthetic map failure" });
+    await drainFabricTasks();
+    checkDisplayed();
+    assert.equal(page.requests.some((request) => request.url.includes("/smart") && request.url.includes(target)), false);
+    page.signOutFabricReadUi();
+    assert.match(page.elements.get("fabric-status-text").textContent, /Synthetic map failure/);
+    assert.equal(page.elements.get("fabric-map-panel").inert, true);
+
+    for (const status of [401, 200]) {
+      page.elements.get("fabric-read-ui-auth-username").value = "operator";
+      page.elements.get("fabric-read-ui-auth-password").value = "synthetic";
+      const auth = page.submitFabricReadUiSignIn({ preventDefault() {} });
+      page.requests.at(-1).resolve({ ok: status === 200 }, status);
+      await auth;
+      assert.equal(page.state.writePolicy.enabled, status === 200);
+      assert.match(page.elements.get("fabric-status-text").textContent, /Synthetic map failure/);
+      assert.equal(page.elements.get("fabric-map-panel").inert, true);
+    }
+    navigateFabric(page, kind, target);
+    resolveFabricRefresh(page, next);
+    await drainFabricTasks();
+    const query = `system_id=${nextSystem}&enclosure_id=enc-2`;
+    assert.equal(page.replaceStateLog.at(-1), `/sas-fabric?${query}&mode=disk`);
+    assert.equal(backLink.href, `/?${query}`);
+    assert.equal(page.elements.get("fabric-system-select").title, nextSystem === "second" ? "Second System" : "First System");
+    assert.equal(page.elements.get("fabric-enclosure-select").title, "Second Shelf");
+    assert.equal(page.elements.get("fabric-map-panel").inert, false);
+    const fresh = page.requests.find((request) => request.url.includes(`/slots/0/smart?${query}`));
+    late.resolve({ available: true, smart_health_status: "LATE-OLD-SMART" });
+    await drainFabricTasks();
+    for (const html of diskPanels(page)) assert.doesNotMatch(html, /LATE-OLD-SMART/);
+    fresh.resolve({ available: true, smart_health_status: "PASSED", temperature_c: 33 });
+    await drainFabricTasks();
+    for (const html of diskPanels(page)) {
+      assert.match(html, /SANITIZED-NEXT/);
+      assert.match(html, /PASSED/);
+      assert.doesNotMatch(html, /FAILED|LATE-OLD-SMART/);
+    }
+  });
+}
 
 // The Recent event sample's scroll region is keyboard-focusable (a narrow screen
 // scrolls the wide table without a mouse). A pending SMART read that completes

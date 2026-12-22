@@ -3,7 +3,6 @@ from __future__ import annotations
 import http.client
 import json
 import logging
-import os
 import socket
 import threading
 from collections.abc import Iterable, Iterator
@@ -16,6 +15,7 @@ from typing import Any
 
 from admin_service.config import AdminSettings
 from admin_service.services.runtime_health import health_payload
+from app.compose_profiles import kubernetes_runtime
 from app.request_context import request_id_headers
 
 
@@ -108,9 +108,7 @@ class DockerRuntimeService:
 
     @property
     def mode(self) -> str:
-        override = os.getenv("ADMIN_RUNTIME", "").strip().lower()
-        in_cluster = bool(os.getenv("KUBERNETES_SERVICE_HOST", "").strip())
-        if override == "kubernetes" or (in_cluster and override != "docker"):
+        if kubernetes_runtime():
             return "kubernetes"
         try:
             if self.socket_path and Path(self.socket_path).exists():
@@ -259,7 +257,10 @@ class DockerRuntimeService:
         connection = UnixSocketHTTPConnection(self.socket_path, timeout=effective_timeout)
         try:
             connection.request(method, path, body=body, headers={"Content-Type": "application/json"})
-            response = connection.getresponse()
+            try:
+                response = connection.getresponse()
+            except ValueError as exc:
+                raise DockerRuntimeError("Docker runtime returned an invalid Content-Length.", status=502) from exc
             payload = response.read()
         except (OSError, http.client.HTTPException) as exc:
             raise DockerRuntimeError(f"Unable to talk to the Docker runtime: {exc}.") from exc

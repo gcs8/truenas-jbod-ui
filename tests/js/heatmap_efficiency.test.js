@@ -7,7 +7,7 @@ const test = require("node:test");
 const vm = require("node:vm");
 
 const ROOT = path.resolve(__dirname, "../..");
-const APP_SOURCE = ["app/static/app.js", "app/static/app_smart_formatters.js"].map((file) => fs.readFileSync(path.join(ROOT, file), "utf8")).join("\n");
+const APP_SOURCE = ["app/static/app.js", "app/static/app_smart_formatters.js", "app/static/app_history_view_helpers.js"].map((file) => fs.readFileSync(path.join(ROOT, file), "utf8")).join("\n");
 
 function functionSource(name) {
   const start = APP_SOURCE.indexOf(`function ${name}(`);
