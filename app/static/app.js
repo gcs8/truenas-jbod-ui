@@ -7295,7 +7295,7 @@
       bays.push({ width: box.right - left - borders.right, height: box.bottom - top - borders.bottom, parts });
       tiles.push(tile);
     });
-    if (typeof slotScrollHint !== "undefined") slotScrollHint?.classList.toggle("is-visible", bays.length > 0 && chassisShell.scrollWidth > chassisShell.clientWidth + 1);
+    slotScrollHint?.classList.toggle("is-visible", bays.length > 0 && chassisShell.scrollWidth > chassisShell.clientWidth + 1);
     if (!bays.length) {
       delete chassisShell.dataset.chipSpot;
       delete chassisShell.dataset.chipSize;

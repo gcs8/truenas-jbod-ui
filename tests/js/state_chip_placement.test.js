@@ -375,6 +375,7 @@ test("fitHeatmapBadges and placeStateChips preserve exact output while batching 
       parseFloat,
       grid,
       chassisShell,
+      slotScrollHint: null,
       getComputedStyle,
       chooseStateChipSpot: choose,
       stateChipFrameId: null,
