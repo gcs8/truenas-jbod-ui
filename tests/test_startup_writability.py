@@ -370,81 +370,41 @@ class HostRepairInstructionTests(unittest.TestCase):
 
 
 class WriterAdmissionTests(unittest.TestCase):
-    def test_locked_takeover_recovers_future_heartbeat_and_zeroed_owner(self):
-        import subprocess
-        import sys
-        import time
-
-        claim = """
-import logging
-import sys
-from pathlib import Path
-from unittest.mock import patch
-from app import writer_claim
-logging.basicConfig(level=logging.WARNING)
-with patch.object(writer_claim.time, 'sleep'):
-    writer_claim.claim_writer(Path(sys.argv[1]), 'ui')
-"""
-        with tempfile.TemporaryDirectory() as temp:
-            marker = Path(temp) / ".tnj-ui.lock"
-            for data, stamp in ((b"tnj:" + b"a" * 32, time.time() + 3600), (bytes(36), 1)):
-                with self.subTest(stamp=stamp):
-                    marker.write_bytes(data)
-                    os.utime(marker, (stamp, stamp))
-                    result = subprocess.run([sys.executable, "-c", claim, temp], capture_output=True, timeout=10)
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertIn(b"WARNING", result.stderr)
-                    self.assertEqual(marker.read_bytes(), b"")
-
-    def test_ui_and_history_refuse_live_peers_then_recover_after_crash_and_clean_exit(self) -> None:
+    def test_ui_and_history_wait_for_the_owner_then_request_restart(self):
+        import fcntl
         import select
         import subprocess
         import sys
 
-        # Both roles can use one directory, but neither can start twice.
-        owner_code = """
-from app.main import app
-from history_service import main
-assert hasattr(app.state, 'writable_directories') and main.store is not None
-print('ready', flush=True)
-input()
-"""
-        peer_code = """
+        peer = """
 import asyncio, importlib, sys
 from tests.test_metrics import invoke_asgi, response_body
 module = importlib.import_module(sys.argv[1])
-app = module.app
-assert asyncio.run(invoke_asgi(app, '/livez'))[0]['status'] == 200
-assert asyncio.run(invoke_asgi(app, '/not-a-route', method='POST'))[0]['status'] == 503, 'peer served requests'
-health = asyncio.run(invoke_asgi(app, '/healthz'))
-assert health[0]['status'] == 503 and 'another instance owns this data directory' in response_body(health).lower()
-if hasattr(module, 'store'):
-    assert module.store is None and module.collector is None
+async def run():
+    async with module.app.router.lifespan_context(module.app):
+        health = await invoke_asgi(module.app, '/healthz')
+        assert health[0]['status'] == 503 and 'Another instance owns' in response_body(health)
+        assert (await invoke_asgi(module.app, '/', method='POST'))[0]['status'] == 503
+        assert getattr(module, 'store', None) is None
+        print('waiting', flush=True)
+        await asyncio.Event().wait()
+asyncio.run(run())
 """
         with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            environment = dict(os.environ, APP_CONFIG_PATH=str(root / "config.yaml"),
-                               PATH_MAPPING_FILE=str(root / "mapping.json"), HISTORY_SQLITE_PATH=str(root / "history.db"))
-            command = [sys.executable, "-c", owner_code]
-            with subprocess.Popen(command, env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as owner:
-                try:
-                    assert owner.stdout is not None
-                    self.assertTrue(select.select([owner.stdout], [], [], 30)[0])
-                    self.assertEqual(owner.stdout.readline().strip(), b"ready")
-                    for module in ("app.main", "history_service.main"):
-                        with self.subTest(module=module):
-                            subprocess.run([sys.executable, "-c", peer_code, module], env=environment, timeout=30, check=True)
-                finally:
-                    owner.kill()
-                    owner.wait(timeout=10)
-            for role in ("ui", "history"):
-                marker = root / f".tnj-{role}.lock"
-                self.assertTrue(marker.read_bytes())
-                os.utime(marker, (1, 1))  # Simulate the crash grace period elapsing.
-            subprocess.run(command, env=environment, input=b"\n", timeout=30, check=True)
-            for role in ("ui", "history"):
-                self.assertEqual((root / f".tnj-{role}.lock").read_bytes(), b"")
-            subprocess.run(command, env=environment, input=b"\n", timeout=30, check=True)
+            env = dict(PATH=os.environ["PATH"], HOME=temp, APP_CONFIG_PATH=f"{temp}/fixture.yaml",
+                       HISTORY_SQLITE_PATH=f"{temp}/history.db", RELEASE_CHECK_ENABLED="false")
+            for role, module in (("ui", "app.main"), ("history", "history_service.main")):
+                with self.subTest(role=role), (Path(temp) / f".tnj-{role}.lock").open("wb") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    with subprocess.Popen([sys.executable, "-c", peer, module], env=env, stdout=subprocess.PIPE) as proc:
+                        try:
+                            assert proc.stdout is not None
+                            self.assertTrue(select.select([proc.stdout], [], [], 30)[0])
+                            self.assertEqual(proc.stdout.readline().strip(), b"waiting")
+                            fcntl.flock(lock, fcntl.LOCK_UN)
+                            self.assertEqual(proc.wait(timeout=15), 75)
+                        finally:
+                            proc.kill()
 
 
 class HistoryRuntimeStartupTests(unittest.TestCase):

@@ -4,7 +4,6 @@ import asyncio
 import threading
 import time
 from contextlib import asynccontextmanager
-from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -15,7 +14,7 @@ from app.config import current_service_role, get_settings
 from app.http_compression import SmartGZipMiddleware
 from app.http_auth import configured_origin_identity
 from app.logging_config import configure_logging
-from app.metrics import install_metrics
+from app.metrics import install_metrics, metrics_path
 from app.perf import install_perf_timing_middleware
 from app.read_ui_auth_config import load_read_ui_auth_settings
 from app.route_support import (
@@ -48,19 +47,22 @@ from app.services.storage_writability import (
     check_known_hosts_files,
     probe_writable_directories,
 )
-from app.writer_claim import WriterClaimError, claim_writer, writer_heartbeat
+from app.writer_claim import WriterLock, admit_ui
 
 
-def _refused_ui(reason: str) -> FastAPI:
+def _refused_ui(writer: WriterLock) -> FastAPI:
     """Keep liveness up without installing the UI, its tasks or its write routes."""
-    logger.error("%s", reason)
-    refused = FastAPI(openapi_url=None)
+    logger.error("%s", writer.reason)
+    refused = FastAPI(openapi_url=None, lifespan=writer.refused)
+    install_metrics(refused, service_name="enclosure-ui", version=__version__)
 
     @refused.middleware("http")
     async def unavailable(request: Request, call_next):
         if request.url.path == "/livez" and request.method == "GET":
             return JSONResponse({"status": "ok", "version": __version__})
-        return JSONResponse({"status": "down", "reason": reason}, status_code=503)
+        if request.url.path == metrics_path():
+            return await call_next(request)
+        return JSONResponse({"status": "down", "reason": writer.reason}, status_code=503)
 
     return refused
 
@@ -77,16 +79,16 @@ def create_app() -> FastAPI:
         raise ValueError(
             "APP_PUBLIC_ORIGIN must be an absolute HTTP(S) origin when ADMIN_AUTH_MODE=basic."
         )
-    try:
-        claim_writer(Path(startup_settings.paths.mapping_file).parent, "ui")
-    except WriterClaimError as exc:
-        return _refused_ui(str(exc))
+    writer = admit_ui(startup_settings.paths)
+    if writer.busy:
+        return _refused_ui(writer)
     configure_logging(startup_settings)
     for warning in build_profile_reference_warnings(startup_settings):
         logger.warning("Configuration warning: %s", warning["message"])
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
+        writer.check_worker()
         warm_task: asyncio.Task[None] | None = None
         release_task: asyncio.Task[None] | None = None
         if startup_settings.app.startup_warm_cache_enabled:
@@ -100,8 +102,7 @@ def create_app() -> FastAPI:
             target=warm_admin_probe, args=(startup_settings,), name="admin-probe-warm", daemon=True,
         ).start()
         try:
-            with writer_heartbeat(Path(startup_settings.paths.mapping_file).parent, "ui"):
-                yield
+            yield
         finally:
             if release_task is not None and not release_task.done():
                 release_task.cancel()
@@ -123,6 +124,7 @@ def create_app() -> FastAPI:
         redoc_url="/redoc" if startup_settings.app.debug else None,
         lifespan=lifespan,
     )
+    app.state.writer = writer
     app.state.operator_auth_settings = operator_auth_settings
     app.state.read_ui_public_origin = startup_settings.app.public_origin
     writable_directories = tuple(ui_writable_directories(startup_settings))

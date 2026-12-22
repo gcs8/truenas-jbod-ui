@@ -25,7 +25,7 @@ from app.http_compression import SmartGZipMiddleware
 from app.logging_config import configure_service_logging
 from app.metrics import install_metrics
 from app.script_json import register_script_json_filters
-from app.writer_claim import writer_heartbeat
+from app.writer_claim import writer_lock
 from app.services.history_status import project_public_collector_status
 from app.services.release_status import ReleaseStatusService
 from history_service.collector import (
@@ -103,7 +103,7 @@ SEGMENT_CATALOG_UNREADABLE_REASON = (
 
 def _configured_history_directory() -> Path:
     """Where history lives, resolved for the operator line without creating it."""
-    configured = os.getenv("HISTORY_SQLITE_PATH")
+    configured = os.getenv("HISTORY_SQLITE_PATH", "").strip()
     if configured:
         return Path(configured).parent
     return Path(HistorySettings().sqlite_path).parent
@@ -123,10 +123,12 @@ def open_history_runtime(
     """
 
     def factory() -> tuple[HistorySettings, HistoryStore]:
-        from app.writer_claim import claim_writer
+        from app.writer_claim import writer_lock
 
         loaded = get_history_settings()
-        claim_writer(Path(loaded.sqlite_path).parent, "history")
+        writer = writer_lock(Path(loaded.sqlite_path).absolute().parent, "history")
+        if not writer.acquire():
+            raise HistoryStartupError(writer.reason)
         # SQLite's sort and VACUUM spill goes to the history volume whatever
         # TMPDIR the Compose file sets (#1094). This runs before the store
         # opens the database and before the collector starts any thread.
@@ -168,6 +170,7 @@ def load_history_runtime(
     return loaded, opened, None
 
 
+history_writer = writer_lock(_configured_history_directory().absolute(), "history")
 settings, store, startup_failure_reason = load_history_runtime()
 collector = HistoryCollector(settings, store) if store is not None else None
 logger = logging.getLogger(__name__)
@@ -506,6 +509,11 @@ def get_release_status_service() -> ReleaseStatusService:
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    history_writer.check_worker()
+    if history_writer.busy:
+        async with history_writer.refused(_):
+            yield
+        return
     if collector is None:
         # Storage is unavailable; /healthz reports the reason and every other
         # route answers 503 rather than the service crash-looping.
@@ -514,8 +522,7 @@ async def lifespan(_: FastAPI):
     release_task = asyncio.create_task(get_release_status_service().run_periodic_refresh())
     await collector.start()
     try:
-        with writer_heartbeat(Path(settings.sqlite_path).parent, "history"):
-            yield
+        yield
     finally:
         if release_task is not None and not release_task.done():
             release_task.cancel()
@@ -544,7 +551,7 @@ async def _refuse_while_storage_is_unavailable(request: Request, call_next):
     """Answer 503 everywhere but the probes while the store could not open."""
     if store is None and request.url.path not in {"/healthz", "/livez", "/metrics"}:
         return JSONResponse(
-            {"detail": HISTORY_UNAVAILABLE_DETAIL},
+            {"detail": history_writer.reason if history_writer.busy else HISTORY_UNAVAILABLE_DETAIL},
             status_code=503,
         )
     return await call_next(request)

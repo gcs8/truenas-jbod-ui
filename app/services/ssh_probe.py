@@ -29,6 +29,7 @@ import paramiko
 from paramiko.transport import Transport
 
 from app.config import SSHConfig
+from app.writer_claim import check_ui_write
 from app.log_limiter import RepeatedLogLimiter
 from app.services.atomic_write import temporary_path_for
 from app.services.bootstrap_grants import normalize_ssh_host
@@ -828,6 +829,7 @@ class AutoPinHostKeyPolicy(paramiko.MissingHostKeyPolicy):
                 raise paramiko.BadHostKeyException(hostname, key, expected)
             hashed = any(alias.startswith("|1|") for alias in host_keys.keys())
             host_keys.add(paramiko.HostKeys.hash_host(hostname) if hashed else hostname, key.get_name(), key)
+            check_ui_write(Path(self.known_hosts_path).parent)
             client.save_host_keys(self.known_hosts_path)
         logger.info(
             "Pinned new SSH host key for %s (%s) in %s",
@@ -1799,6 +1801,7 @@ class SSHProbe:
         path = Path(path_value)
         path.parent.mkdir(parents=True, exist_ok=True)
         if not path.exists():
+            check_ui_write(path.parent)
             path.touch()
         return str(path)
 

@@ -23,6 +23,8 @@ from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import IO, Any
 
+from app.writer_claim import check_ui_write
+
 TEMP_SUFFIX = ".tmp"
 _CREATE_ATTEMPTS = 128
 
@@ -108,6 +110,7 @@ def write_atomically(
     """
 
     path = Path(path)
+    check_ui_write(path.parent)
     if binary:
         open_mode, open_kwargs = "xb", {}
     else:

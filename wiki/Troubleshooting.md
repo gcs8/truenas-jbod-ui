@@ -43,34 +43,25 @@ the same words: `down` (HTTP 503) when its database could not be opened,
 
 ## Another instance owns this data directory
 
-Run one UI process per mapping directory (`data` by default) and one History
-process per database directory (`history` by default). Each holds an exclusive
-kernel lock for its lifetime. The files `.tnj-ui.lock` and `.tnj-history.lock`
-contain a random instance ID while in use. Their modification times are
-heartbeats, updated every five seconds. Never remove or replace these files
-while a service might be running. This is separate from the shared
-`writer-fence` used by the ownership helper.
+Run one UI per mapping folder and one History service per database folder.
+Each holds a separate kernel lock (`.tnj-ui.lock` or `.tnj-history.lock`)
+until exit. Never delete or replace these files while a service might be
+running. Their contents and age do not matter, even after a crash.
 
-A second process stays live (`/livez` returns 200) but not ready (`/healthz`
-returns 503 with the reason). It does not start serving application requests.
-Stop the duplicate. To transfer ownership, stop the old writer, confirm it has
-exited and restart the intended service. A normal exit clears the ID. After a
-crash the new process must acquire the kernel lock and wait up to 15 seconds
-for the last heartbeat to expire. A zero-filled instance ID or a clock that
-moved backwards produces a warning, not a permanent refusal. A live lock or
-a heartbeat that changes during the wait still blocks startup. If the claim
-cannot be opened or locked, check directory permissions, the service user
-and filesystem locking before restarting.
+A duplicate reports 503 on `/healthz` while `/livez` and `/metrics` remain
+available. Stop the unwanted instance. The waiting process retries every
+three seconds. Once it obtains the lock it exits with code 75 so the
+supervisor can restart it normally. Outside a supervisor, start it again.
 
-- **Compose:** Check for a second project sharing the same bind mounts. Stop
-  it before restarting `enclosure-ui` or `enclosure-history` in the intended
-  project. Stop older versions without this guard before upgrading.
-- **Kubernetes:** Use one replica, non-overlapping replacements and a volume
-  with reliable POSIX locks shared by all writers. Use `/livez` for liveness
-  and `/healthz` for readiness. Allow for the crash wait in the startup probe.
-  Confirm the old pod is gone and its volume detached before rescheduling.
-  Local-only locks on shared storage cannot fence another node. Keep storage
-  fencing in place. This guard is not a distributed failover protocol.
+- **Compose:** Check for another project using the same bind mounts. Keep
+  the supplied restart policy. Stop older, unguarded versions first.
+- **Kubernetes:** Use one replica and stop the old pod before requiring the
+  new one to be ready (for example, use `Recreate`). After a node failure,
+  fence the old node and allow time for storage to release its locks.
+
+Use one worker without preloading. This guard needs working `flock` across
+all writers. Locks local to one machine cannot protect another node. Keep
+storage fencing and the separate ownership helper's `writer-fence` in place.
 
 ## A container keeps restarting
 

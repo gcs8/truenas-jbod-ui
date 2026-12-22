@@ -22,6 +22,7 @@ from typing import Any, BinaryIO, TypeAlias
 from pydantic import ValidationError
 
 from app.models.domain import ManualMapping
+from app.writer_claim import check_ui_write
 from app.services.profile_registry import ENCLOSURE_SUB_VIEW_PROFILE_IDS
 from app.services.config_change_journal import record_config_change
 from app.services.json_state_budget import (
@@ -463,8 +464,11 @@ class MappingStore:
         flags |= getattr(os, "O_NONBLOCK", 0)
         existed = os.path.lexists(lock_path)
         try:
+            check_ui_write(self.file_path.parent)
             descriptor = os.open(lock_path, flags, 0o660)
         except OSError as exc:
+            if exc.errno in _UNSUPPORTED_LOCK_ERRNOS:
+                raise MappingWriterLockUnavailable(lock_path, "unsupported") from exc
             if exc.errno in _NOT_REGULAR_LOCK_ERRNOS:
                 raise MappingWriterLockUnavailable(lock_path, "not_regular") from exc
             if existed and exc.errno in (errno.EACCES, errno.EPERM):

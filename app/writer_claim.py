@@ -1,120 +1,111 @@
-"""One UI and one History process per data directory, independent of the helper fence."""
-
+"""One UI and one History writer per directory, separate from the helper fence."""
 from __future__ import annotations
 
-import atexit
-import logging
+import asyncio
+import errno
 import os
-import re
 import stat
 import threading
-import time
-import uuid
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, suppress
+from functools import cache
 from pathlib import Path
-from typing import Literal
-
-_HEARTBEAT_SECONDS = 5
-_STALE_SECONDS = 3 * _HEARTBEAT_SECONDS
-# App factories and History startup retries in the same process share its claim.
-_owned: dict[tuple[int, int, int], int] = {}
-_guard = threading.Lock()
 
 
-class WriterClaimError(RuntimeError):
-    """A fixed, public-safe reason for refusing writer startup."""
+class WriterLock:
+    def __init__(self, directory: Path, role: str):
+        self.path = directory / f".tnj-{role}.lock"
+        self.pid = os.getpid()
+        self.fd: int | None = None
+        self.busy = False
+        self.guard = threading.Lock()
+        self.reason = (f"Another instance owns this data directory ({role}). "
+                       "Stop the other instance. This service retries automatically.")
 
+    def _after_fork(self) -> None:
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
 
-@contextmanager
-def writer_heartbeat(directory: Path, role: Literal["ui", "history"]):
-    """Run only while serving. Importing a service must not start threads."""
-    info = (directory / f".tnj-{role}.lock").lstat()
-    fd = _owned[os.getpid(), info.st_dev, info.st_ino]
-    stop = threading.Event()
+    def check_worker(self) -> None:
+        if self.pid != os.getpid():
+            raise RuntimeError("Cannot serve a preloaded app in a forked worker. Use one worker without preload.")
 
-    def heartbeat() -> None:
-        while not stop.wait(_HEARTBEAT_SECONDS):
+    def acquire(self) -> bool:
+        """False only for contention. Keep the descriptor until process exit."""
+        self.check_worker()
+        with self.guard:
+            if self.fd is not None or os.name != "posix":
+                return True
+            import fcntl
+
+            flags = os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
             try:
-                os.utime(fd)
-            except OSError:
-                # The kernel lock remains authoritative even if the clock stops.
-                logging.getLogger(__name__).error("Cannot refresh the writer heartbeat.")
-                return
-
-    worker = threading.Thread(target=heartbeat, name="writer-heartbeat", daemon=True)
-    worker.start()
-    try:
-        yield
-    finally:
-        stop.set()
-        worker.join()
-
-
-def _hold_until_exit(fd: int, identity: tuple[int, int, int]) -> None:
-    def release() -> None:
-        if os.getpid() != identity[0]:
-            return
-        try:
-            os.ftruncate(fd, 0)
-            os.fsync(fd)
-        finally:
-            os.close(fd)  # Never unlink: every contender must lock the same inode.
-
-    atexit.register(release)
-    _owned[identity] = fd
-
-
-def claim_writer(directory: Path, role: Literal["ui", "history"]) -> None:
-    """Claim before opening stores, starting collectors or installing write handlers."""
-    try:
-        import fcntl
-
-        directory.mkdir(parents=True, exist_ok=True)
-        path = directory / f".tnj-{role}.lock"
-        flags = os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
-        with _guard:
-            fd = os.open(path, flags, 0o600)
+                fd = os.open(self.path, flags | os.O_CREAT | os.O_EXCL, 0o660)
+            except FileExistsError:
+                fd = os.open(self.path, flags)
+            else:
+                with suppress(OSError):  # Some mounts enforce their own group mode.
+                    os.fchmod(fd, 0o660)
             try:
                 info = os.fstat(fd)
                 if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                    raise WriterClaimError("The writer claim must be a regular file with one link.")
-                identity = (os.getpid(), info.st_dev, info.st_ino)
-                if identity in _owned:
-                    return
+                    raise OSError(errno.EINVAL, "Expected a regular writer lock")
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
-                    raise WriterClaimError(f"Another instance owns this data directory ({role}).") from None
-                # A clean exit leaves an empty file. After a crash wait out the
-                # last heartbeat *under* the lock; age alone never evicts a peer.
-                previous = os.fstat(fd)
-                if previous.st_size:
-                    marker = os.pread(fd, 37, 0)
-                    if previous.st_size <= 36 and marker == bytes(previous.st_size):
-                        logging.getLogger(__name__).warning("Recovering a zero-filled writer claim (%s).", role)
-                    elif not re.fullmatch(rb"tnj:[0-9a-f]{32}", marker):
-                        raise WriterClaimError("Unexpected writer claim contents. Check the data directory.")
-                    stale_at = previous.st_mtime + _STALE_SECONDS
-                    remaining = stale_at - time.time()
-                    if remaining > 0:
-                        time.sleep(min(remaining, _STALE_SECONDS))
-                    if os.fstat(fd).st_mtime_ns != previous.st_mtime_ns:
-                        raise WriterClaimError("Writer heartbeat changed during startup.")
-                    if time.time() < stale_at:
-                        logging.getLogger(__name__).warning(
-                            "Writer heartbeat is still fresh after the bounded wait (%s). Check the clock.", role,
-                        )
-                if not os.path.samestat(previous, path.lstat()) or os.fstat(fd).st_nlink != 1:
-                    raise WriterClaimError("The writer claim changed during startup.")
-                owner = f"tnj:{uuid.uuid4().hex}".encode("ascii")
-                if os.write(fd, owner) != len(owner):
-                    raise WriterClaimError("Could not save the writer claim.")
-                os.ftruncate(fd, len(owner))
-                os.fsync(fd)
-                _hold_until_exit(fd, identity)
-                fd = -1
+                    self.busy = True
+                    return False
+                self.fd = fd
+                self.busy = False
+                os.register_at_fork(after_in_child=self._after_fork)
+                return True
             finally:
-                if fd >= 0:
+                if self.fd is None:
                     os.close(fd)
-    except (ImportError, OSError) as exc:
-        raise WriterClaimError("Cannot claim the data directory. Check write access and filesystem locking.") from exc
+
+    def probe_ui(self) -> bool:
+        try:
+            return self.acquire()
+        except OSError:
+            return True  # The folder probe and save handlers own storage errors.
+
+    @asynccontextmanager
+    async def refused(self, app):
+        self.check_worker()
+
+        async def retry():
+            while True:
+                await asyncio.sleep(3)
+                with suppress(OSError):
+                    if await asyncio.to_thread(self.acquire):
+                        # No store or collector started here. Let the supervisor
+                        # run normal startup, which must win the lock again.
+                        os._exit(75)
+
+        task = asyncio.create_task(retry())
+        try:
+            yield
+        finally:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
+
+# Repeated app factories and History startup retries share the same handle.
+writer_lock = cache(WriterLock)
+_ui_dirs: dict[Path, WriterLock] = {}
+
+
+def admit_ui(paths) -> WriterLock:
+    writer = writer_lock(Path(paths.mapping_file).absolute().parent, "ui")
+    if writer.probe_ui() and writer.fd is None:
+        for path in (paths.mapping_file, paths.sas_fabric_alias_file, paths.slot_detail_cache_file):
+            _ui_dirs[Path(path).absolute().parent] = writer
+    return writer
+
+
+def check_ui_write(directory: Path) -> None:
+    # A save or cache write can race the next folder probe after repair.
+    writer = _ui_dirs.get(directory.absolute()) if _ui_dirs else None
+    if writer and not writer.acquire():
+        raise PermissionError(errno.EACCES, writer.reason)
