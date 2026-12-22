@@ -761,6 +761,29 @@ class BootstrapRemoteExecTests(BootstrapRemoteExecFixture):
             }]), preflight=True, install_sudo_rules=install)
             self.assertEqual(core.returncode == 0, allowed)
 
+    def test_linux_restricted_key_warns_even_when_sudo_is_unverified(self):
+        ssh_dir = Path(self.temp.name) / ".ssh"
+        ssh_dir.mkdir()
+        keys = ssh_dir / "authorized_keys"
+        original = f'command="echo a b",no-pty {SYNTHETIC_PUBLIC_KEY}\n'
+        keys.write_text(original)
+        marker = subprocess.check_output(
+            ["sh", "-ec", "id() { :; }; chown() { :; }; " + account_bootstrap._LINUX_KEYS],
+            env={**os.environ, "ssh_dir": str(ssh_dir), "authorized_keys_path": str(keys),
+                 "svc_user": "fixture", "pubkey": SYNTHETIC_PUBLIC_KEY}, text=True,
+        )
+        self.assertEqual(keys.read_text(), original)
+        for sudo in (False, True):
+            with self.subTest(sudo=sudo), patch.object(FakeProbe, "run_command_sync", return_value=SSHCommandResult(
+                "setup", True, marker, exit_code=0,
+            )):
+                result = self.service.bootstrap_service_account(self.payload("linux", install_sudo_rules=sudo))
+                self.assertEqual(result["ok"], not sudo)
+                row, = cast(list[dict[str, str]], result["results"])
+                self.assertEqual((row["status"], row["code"]), ("warn", "key_restricted"))
+                self.assertIn("may be restricted", row["guidance"])
+                self.assertEqual("could not be verified" in row["guidance"], sudo)
+
     def test_middleware_preserves_restricted_and_unrelated_keys_without_duplicates(self):
         root, payload, _ = self.scale_fixture()
         identity = " ".join(SYNTHETIC_PUBLIC_KEY.split()[:2])
