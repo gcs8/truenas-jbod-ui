@@ -74,6 +74,15 @@ service logs.
 | `Cleanup resumes by` | The deadline after which retention prunes anyway. |
 | `Full refresh available` | When the next manual full refresh is allowed, instead of a refusal after the fact. |
 
+On ESXi, `storcli_missing` means History skipped the bay map because StorCLI
+is not installed. History keeps the last known disks and their SMART readings
+at the original observation time. Other systems still update the failed-disk
+count and maximum temperature. This skip alone does not degrade health if
+History can record another scope. If every scope has this skip, `/healthz`
+reports `degraded` and explains why no bays could be read. A failed BMC read
+on the same host also degrades health (`bmc_untrusted`). To restore the map,
+install the matching Broadcom StorCLI VIB and, on ESXi 8, reboot the host.
+
 The collector waits `HISTORY_REQUEST_TIMEOUT_SECONDS` (default 45) for
 ordinary reads from the main UI. Fresh SMART reads and forced inventory or
 storage-view reads wait on the appliance itself and get their own deadline,

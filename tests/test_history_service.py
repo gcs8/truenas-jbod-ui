@@ -6967,6 +6967,10 @@ class HistoryCollectorTests(unittest.TestCase):
         cases = (
             ({"selected_system_platform": "core", "sources": {"api": {"enabled": True, "ok": False}}}, "api_untrusted"),
             ({"selected_system_platform": "ipmi", "sources": {"bmc": {"enabled": True, "ok": False}}}, "bmc_untrusted"),
+            ({"selected_system_platform": "esxi", "sources": {
+                "ssh": {"enabled": True, "ok": False, "required_ok": False, "unavailable_reason": "storcli_missing"},
+                "bmc": {"enabled": True, "ok": False, "message": "BMC timeout"},
+            }}, "bmc_untrusted"),
             ({"selected_system_platform": "quantastor", "sources": {"api": {"enabled": True, "ok": True}},
               "platform_context": {"topology_complete": False}}, "topology_incomplete"),
             ({"selected_system_platform": "esxi",
@@ -11173,6 +11177,7 @@ class HistorySkippedScopeVisibilityTests(unittest.IsolatedAsyncioTestCase):
         self.extra_enclosures: dict[str, str] = {}
         self.no_enclosure: set[str] = set()
         self.storage_views_fail: set[str] = set()
+        self.smart_summary = {"available": True, "smart_health_status": "PASSED", "temperature_c": 30}
         transport = patch.object(self.collector, "_fetch_json_sync", side_effect=self._source)
         transport.start()
         self.addCleanup(transport.stop)
@@ -11208,9 +11213,7 @@ class HistorySkippedScopeVisibilityTests(unittest.IsolatedAsyncioTestCase):
                 raise HistorySourceError.unreachable("Synthetic host.example.test storage views unavailable")
             return {"views": []}
         if path.endswith("smart-batch"):
-            return {"summaries": [{"slot": 0, "summary": {
-                "available": True, "smart_health_status": "PASSED", "temperature_c": 30,
-            }}]}
+            return {"summaries": [{"slot": 0, "summary": dict(self.smart_summary)}]}
         raise AssertionError(f"Unexpected synthetic request: {path}")
 
     async def _pass(self, **kwargs):
@@ -11254,8 +11257,14 @@ class HistorySkippedScopeVisibilityTests(unittest.IsolatedAsyncioTestCase):
         previous = self._recorded("esx")
         self.slot_overrides["esx"] = [{"slot": 0, "present": False, "state": "unknown"}]
         self.ssh["esx"].update(ok=False, required_ok=False, unavailable_reason="storcli_missing")
+        self.smart_summary.update(smart_health_status="FAILED", temperature_c=71)
+        first_read = isoformat_utc(self.now)
         self.now += timedelta(minutes=5)
         status = await self._pass()
+        self.assertEqual(status["last_smart_failure_evidence_disks"], 1)
+        self.assertEqual(status["last_max_temperature_celsius"], 71)
+        self.assertEqual(status["last_smart_failure_evidence_at"], first_read)
+        self.assertEqual(status["last_temperature_evidence_at"], first_read)
         self.assertEqual(self._recorded("esx"), previous)
         self.assertIsNone(self.collector.degraded_reason())
         self.assertEqual(status["last_skipped_scopes"][0]["reason"], "storcli_missing")

@@ -15912,6 +15912,8 @@ class InventoryServiceMutationRefreshTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             system = SystemConfig(
                 id="esxi-no-storcli",
+                default_profile_id=SUPERMICRO_FATTWIN_FRONT_6_PROFILE_ID,
+                bmc=BMCConfig(enabled=True, host="bmc.example.test"),
                 truenas=TrueNASConfig(platform="esxi"),
                 ssh=SSHConfig(enabled=True, host="192.0.2.31", user="root",
                               commands=["vmware -v", "esxcli software vib list", binary]),
@@ -15931,9 +15933,20 @@ class InventoryServiceMutationRefreshTests(unittest.IsolatedAsyncioTestCase):
                 return results
 
             probe.run_planned_commands = AsyncMock(side_effect=run_planned_commands)
-            service = build_inventory_service(Settings(systems=[system]), system, AsyncMock(), probe, temp_dir)
+            bmc = MagicMock()
+            bmc.fetch_inventory.return_value = BMCInventory(drives=[
+                BMCDriveRecord(controller_id=0, physical_index=0, slot_number=0, serial="SANITIZED-BMC-01"),
+            ])
+            service = build_inventory_service(Settings(systems=[system]), system, AsyncMock(), probe, temp_dir, bmc)
 
             bundle = await service._get_inventory_source_bundle(force_refresh=True)
+            snapshot = await service.get_snapshot()
+            self.assertEqual(snapshot.slots[0].serial, "SANITIZED-BMC-01")
+            summaries = await service.get_slot_smart_summaries([0, 1])
+            self.assertEqual([item.slot for item in summaries], [0, 1])
+            for item in summaries:
+                self.assertFalse(item.summary.available)
+                self.assertIn("StorCLI is not installed", item.summary.message or "")
 
             self.assertEqual(len(bundle.warnings), 1)
             self.assertIn("install the Broadcom StorCLI VIB", bundle.warnings[0])

@@ -8,6 +8,20 @@ from history_service.domain import normalize_text
 
 STORAGE_VIEW_SCOPE_PREFIX = "storage-view:"
 
+# Why a scan read a scope's inventory but did not record it (#927). The codes
+# and sentences are the only skip text /healthz and the dashboard publish.
+SCOPE_SKIP_REASONS: dict[str, str] = {
+    "api_untrusted": "The platform API was unreachable or returned degraded data.",
+    "ssh_required_failed": "SSH commands needed for the bay map failed.",
+    "storcli_missing": ("Bay map unavailable: StorCLI is not installed on ESXi. Install the Broadcom StorCLI VIB; "
+                        "on ESXi 8, reboot the host after installation."),
+    "bmc_untrusted": "The BMC could not be read.",
+    "topology_incomplete": "The storage topology was incomplete.",
+    "inventory_unavailable": "The inventory could not be read.",
+    "storage_views_unavailable": "The storage views could not be read.",
+    "untrusted": "The inventory was degraded or untrusted.",
+}
+
 
 @dataclass(frozen=True, slots=True)
 class ScopeSnapshot:
@@ -72,6 +86,8 @@ def scope_skip_reason(snapshot: dict[str, Any]) -> str | None:
     if isinstance(api_source, dict) and api_source.get("enabled") and not api_source.get("ok"):
         return "api_untrusted"
     platform = normalize_text(snapshot.get("selected_system_platform"))
+    bmc_source = sources.get("bmc")
+    bmc_failed = isinstance(bmc_source, dict) and bmc_source.get("enabled") and not bmc_source.get("ok")
     if platform in {"linux", "esxi"}:
         # These host inventories come from SSH, not the disabled API.
         # SSH remains optional enrichment on API-backed platforms. The
@@ -86,12 +102,10 @@ def scope_skip_reason(snapshot: dict[str, Any]) -> str | None:
         ):
             if (platform == "esxi" and ssh_source.get("required_ok") is False
                     and ssh_source.get("unavailable_reason") == "storcli_missing"):
-                return "storcli_missing"
+                return "bmc_untrusted" if bmc_failed else "storcli_missing"
             return "ssh_required_failed"
-    if platform == "ipmi":
-        bmc_source = sources.get("bmc")
-        if isinstance(bmc_source, dict) and bmc_source.get("enabled") and not bmc_source.get("ok"):
-            return "bmc_untrusted"
+    if platform == "ipmi" and bmc_failed:
+        return "bmc_untrusted"
     if platform == "quantastor":
         platform_context = snapshot.get("platform_context")
         if isinstance(platform_context, dict) and platform_context.get("topology_complete") is False:

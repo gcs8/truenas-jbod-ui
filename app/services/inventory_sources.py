@@ -26,7 +26,7 @@ from datetime import datetime, timezone
 from types import ModuleType
 from typing import Any, Iterable, Literal
 
-from app.models.domain import SourceStatus
+from app.models.domain import SlotView, SourceStatus
 from app.perf import perf_stage
 from app.services.core_expander_counters import (
     CAPABILITY_DENIED,
@@ -553,6 +553,14 @@ class InventorySourceCollectionMixin:
             unifi_led_states=dict(base.unifi_led_states),
         )
         return merged
+
+    @staticmethod
+    def _annotate_esxi_smart_availability(slots: Iterable[SlotView], ssh: SourceStatus | None) -> None:
+        # BMC occupancy says nothing about the controller data needed for SMART.
+        if ssh is not None and ssh.unavailable_reason == "storcli_missing":
+            for slot in slots:
+                if not isinstance(slot.raw_status.get("storcli_physical_drive"), dict):
+                    slot.raw_status["storcli_missing"] = True
 
     @staticmethod
     def _storcli_absence(

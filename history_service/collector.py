@@ -23,6 +23,7 @@ from history_service.config import HistorySettings
 from history_service.operation_bounds import MAX_RESPONSE_BYTES
 from history_service.metric_observations import DISK_IDENTITY_FIELDS, build_metric_samples
 from history_service.scope_enumeration import (
+    SCOPE_SKIP_REASONS,
     EnumerationRead as _EnumerationRead,
     ScopeSnapshot,
     SystemEnumerationResult as _SystemEnumerationResult,
@@ -105,19 +106,6 @@ TOPOLOGY_FIELDS = ("pool_name", "vdev_name", "topology_label")
 TOPOLOGY_CHANGE_CONFIRMATION_COUNT = 2
 MASS_TOPOLOGY_DEGRADATION_MIN_SLOTS = 4
 MASS_TOPOLOGY_DEGRADATION_RATIO = 0.25
-# Why a scan read a scope's inventory but did not record it (#927). The codes
-# and sentences are the only skip text /healthz and the dashboard publish.
-SCOPE_SKIP_REASONS: dict[str, str] = {
-    "api_untrusted": "The platform API was unreachable or returned degraded data.",
-    "ssh_required_failed": "SSH commands needed for the bay map failed.",
-    "storcli_missing": ("Bay map unavailable: StorCLI is not installed on ESXi. Install the Broadcom StorCLI VIB; "
-                        "on ESXi 8, reboot the host after installation."),
-    "bmc_untrusted": "The BMC could not be read.",
-    "topology_incomplete": "The storage topology was incomplete.",
-    "inventory_unavailable": "The inventory could not be read.",
-    "storage_views_unavailable": "The storage views could not be read.",
-    "untrusted": "The inventory was degraded or untrusted.",
-}
 SMART_FAILURE_STATUSES = {
     "BAD",
     "CRITICAL",
@@ -527,8 +515,6 @@ class HistoryCollector:
         smart_failure_evidence: set[str] = set()
         smart_temperatures: dict[str, float] = {}
         smart_evidence_unread: set[str] = set()
-        trusted_smart_scope_observed = False
-        smart_scope_unavailable = False
         smart_scopes_succeeded = 0
         smart_scopes_failed = 0
         force_inventory = self._should_force_inventory_for_collection(
@@ -550,18 +536,21 @@ class HistoryCollector:
         # tiers alone cannot prove that a degraded SSH bay map kept its disks.
         skip_reasons = [self._scope_history_skip_reason(scope) for scope in scopes]
         untrusted_scopes = [scope for scope, reason in zip(scopes, skip_reasons, strict=True) if reason is not None]
-        self._publish_skipped_scopes(
-            scopes, skip_reasons, root_only=bool(enumerate_kwargs.get("cached_root_only"))
-        )
+        root_only = bool(enumerate_kwargs.get("cached_root_only"))
+        self._publish_skipped_scopes(scopes, skip_reasons, root_only=root_only)
         for scope in untrusted_scopes:
             self._clear_pending_topology_changes_for_scope(scope.system_id, scope.enclosure_id)
-        # A missing tool blocks capture and SMART evidence, not service health.
+        # Missing StorCLI leaves a known scope unread. Other failures and
+        # root-only scans still cannot establish fleet-wide SMART evidence.
         enumeration_failed = any(reason not in (None, "storcli_missing") for reason in skip_reasons) or (
-            not self._scope_enumeration_complete and not enumerate_kwargs.get("cached_root_only")
+            not self._scope_enumeration_complete and not root_only
+        )
+        has_trusted_scopes = len(untrusted_scopes) < len(scopes)
+        update_smart_evidence = (
+            (collect_fast or collect_slow) and has_trusted_scopes and not enumeration_failed and not root_only
         )
         if untrusted_scopes:
             self._scope_enumeration_complete = False
-        smart_scope_unavailable = not self._scope_enumeration_complete
         self._raise_if_stopping()
         self._record_collection_stage(
             "enumerate.scopes",
@@ -571,7 +560,7 @@ class HistoryCollector:
         )
         self.last_scope_count = len(scopes)
         if enumeration_failed:
-            if len(untrusted_scopes) == len(scopes):
+            if not has_trusted_scopes:
                 self._scope_collection_degraded_reason = "No trusted history inventory scopes were available."
                 raise HistorySourceError.error_reply(self._scope_collection_degraded_reason)
             self._scope_collection_degraded_reason = (
@@ -586,7 +575,12 @@ class HistoryCollector:
             self._set_collection_activity(f"recording {scope_label} ({scope_index}/{len(scopes)})")
             skip_reason = skip_reasons[scope_index - 1]
             if skip_reason is not None:
-                smart_scope_unavailable = True
+                if skip_reason == "storcli_missing" and update_smart_evidence:
+                    recorded = self.store.get_slot_states(scope.system_id, scope.enclosure_id)
+                    smart_evidence_unread.update(
+                        self._smart_evidence_disk_key(disk)
+                        for disk in recorded.values() if slot_occupancy(disk) == "present"
+                    )
                 logger.log(
                     logging.INFO if skip_reason == "storcli_missing" else logging.WARNING,
                     "Skipping history capture for %s%s: %s",
@@ -605,7 +599,6 @@ class HistoryCollector:
                     reason=skip_reason,
                 )
                 continue
-            trusted_smart_scope_observed = True
             slot_records = [
                 SlotStateRecord.from_snapshot_slot(scope.snapshot, slot_payload)
                 for slot_payload in scope.snapshot.get("slots", [])
@@ -776,7 +769,7 @@ class HistoryCollector:
                 },
             )
 
-        if self._scope_enumeration_complete and not enumerate_kwargs.get("cached_root_only"):
+        if self._scope_enumeration_complete and not root_only:
             # A complete census is authoritative: a scope that left it owes nothing.
             census_keys = {(scope.system_id, scope.enclosure_id) for scope in scopes}
             for pending_key in list(self._pending_smart_metric_bays):
@@ -794,11 +787,7 @@ class HistoryCollector:
         elif smart_scopes_succeeded or collect_fast or collect_slow:
             self._smart_metric_degraded_reason = SMART_METRICS_PARTIAL_REASON
 
-        if (
-            (collect_fast or collect_slow)
-            and trusted_smart_scope_observed
-            and not smart_scope_unavailable
-        ):
+        if update_smart_evidence:
             # Failure and temperature are separate readings with their own
             # times: a summary may carry one without the other.
             failure_at = dict.fromkeys(smart_failure_health_observed, observed_at)
@@ -937,9 +926,14 @@ class HistoryCollector:
                 backup_at=retention_backup_at,
             )
         self._enter_failure_stage("completion")
-        self.last_success_at = observed_at
-        if not enumeration_failed and not enumerate_kwargs.get("cached_root_only"):
+        if not has_trusted_scopes and untrusted_scopes:
+            # Other all-skipped passes raised above. A selected-root refresh
+            # must not replace an existing fleet failure with a capability note.
+            if not root_only or not self._scope_collection_degraded_reason:
+                self._scope_collection_degraded_reason = "No bays could be read because StorCLI is not installed on ESXi."
+        elif not enumeration_failed and not root_only:
             self._scope_collection_degraded_reason = None
+        self.last_success_at = observed_at
         self.clear_failure_diagnostics()
         self._set_collection_activity("collection completed")
         self._clear_background_failure_backoff()

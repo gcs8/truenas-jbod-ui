@@ -15,7 +15,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 from history_service import main as history_main
-from history_service.collector import HistoryCollector
+from history_service.collector import HistoryCollector, ScopeSnapshot
 from history_service.config import HistorySettings
 from history_service.diagnostics import RETENTION_FAILURE_SENTENCES
 from history_service.segment_catalog import MIGRATION_PENDING_MARKER
@@ -32,6 +32,17 @@ def _collector(**settings: Any) -> HistoryCollector:
 class DegradedDefinitionTests(unittest.TestCase):
     def test_a_healthy_collector_is_not_degraded(self) -> None:
         self.assertIsNone(_collector().degraded_reason())
+
+    def test_only_missing_storcli_scopes_explain_why_no_bays_were_read(self) -> None:
+        collector = _collector()
+        scope = ScopeSnapshot("esx", None, None, None, {
+            "selected_system_platform": "esxi",
+            "sources": {"ssh": {"enabled": True, "ok": False, "required_ok": False,
+                                "unavailable_reason": "storcli_missing"}},
+        })
+        with patch.object(collector, "_enumerate_scopes", return_value=[scope]):
+            asyncio.run(collector.run_once(include_due_intervals=False))
+        self.assertRegex(collector.degraded_reason() or "", "No bays.*StorCLI")
 
     def test_a_failed_manual_refresh_alone_is_not_degraded(self) -> None:
         collector = _collector()
