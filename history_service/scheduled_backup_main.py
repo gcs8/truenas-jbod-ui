@@ -59,7 +59,7 @@ def main() -> int:
         )
         return 0
     except Exception as exc:  # noqa: BLE001 - CLI must return a bounded failure status
-        logger.error("Scheduled state backup failed with %s.", describe_error(exc))
+        logger.error("Scheduled state backup failed: %s", describe_error(exc))
         return 1
 
 

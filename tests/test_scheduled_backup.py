@@ -886,6 +886,7 @@ class BackupJobsReadOnlyHistoryTests(unittest.TestCase):
         from history_service.backup_archive.policy import load_backup_policy
         from history_service.backup_scheduler.main import build_scheduler
         from history_service.backup_scheduler.service import read_archive_status
+        from history_service.startup import HistoryStartupError
 
         before = sorted(self.db.parent.iterdir())
         self.oneshot.unlink(missing_ok=True)
@@ -901,7 +902,7 @@ class BackupJobsReadOnlyHistoryTests(unittest.TestCase):
             if success:
                 scheduler.run_now("full")
             else:
-                with self.assertRaises((ValueError, sqlite3.DatabaseError)):
+                with self.assertRaises((ValueError, sqlite3.DatabaseError, HistoryStartupError)):
                     scheduler.run_now("full")
         self.assertEqual(sorted(self.db.parent.iterdir()), before)
         result = read_archive_status(self.archive)
@@ -962,13 +963,14 @@ class BackupJobsReadOnlyHistoryTests(unittest.TestCase):
     def test_install_without_history_backs_up_other_groups_without_creating_db(self) -> None:
         from history_service.config import get_history_settings
 
-        for catalog in ("", str(self.db.parent / "segments" / "catalog.json")):
-            with self.subTest(catalog=catalog), patch.dict(os.environ, HISTORY_SEGMENT_CATALOG_PATH=catalog):
-                get_history_settings.cache_clear()
-                absent = self._both_jobs(success=True)["last_absent_groups"]
-                self.assertIn("history_db", absent)
-                self.assertNotIn("config_file", absent)
-                self.assertFalse(self.db.exists())
+        absent = self._both_jobs(success=True)["last_absent_groups"]
+        self.assertIn("history_db", absent)
+        self.assertNotIn("config_file", absent)
+        self.assertFalse(self.db.exists())
+        # Only used History is ever segmented, so an empty folder is then a loss.
+        with patch.dict(os.environ, HISTORY_SEGMENT_CATALOG_PATH=str(self.db.parent / "segments" / "catalog.json")):
+            get_history_settings.cache_clear()
+            self._both_jobs(success=False)
 
     def test_healthy_history_backup_preserves_wal_rows(self) -> None:
         from history_service.config import get_history_settings
@@ -1010,6 +1012,90 @@ class BackupJobsReadOnlyHistoryTests(unittest.TestCase):
         self.db.unlink()
         self._both_jobs(success=False)
         self.assertEqual(wal.read_bytes(), log[wal])
+
+    def test_every_state_of_history_keeps_the_last_good_full_and_can_be_restored_over(self) -> None:
+        """The backup jobs, the clean-up rule (#2053) and a restore (#2010) together."""
+        from app.services.backup_health import backup_archive_problems
+        from history_service.backup_archive.policy import load_backup_policy
+        from history_service.backup_scheduler.main import build_scheduler
+        from history_service.config import get_history_settings
+        from history_service.store import HistoryStore
+        from history_service.system_backup import SystemBackupService
+
+        self.config.write_text(self.config.read_text() + "    local_keep: 1\n", encoding="utf-8")
+        HistoryStore(str(self.db))
+        with closing(sqlite3.connect(self.db)) as history, history:
+            history.execute("INSERT INTO history_maintenance_state VALUES ('synthetic', '', 'ready')")
+        healthy = self.db.read_bytes()
+        damaged = healthy[:100] + b"\xff" * 100 + healthy[200:]
+        aside = f"{self.db}.damaged-before-restore-20260901T000000.000000Z"
+
+        def copies() -> tuple[dict[str, bool], list[str]]:
+            with closing(build_scheduler(load_backup_policy(self.config, os.environ))) as scheduler:
+                records = scheduler.catalog.list(backup_class="full", location="local")
+                return {r.name: "history_db" in (r.contents or ()) for r in records}, scheduler.library()["notices"]
+
+        def restore(source: Path) -> None:
+            SystemBackupService(get_history_settings(), HistoryStore(
+                str(self.db), recover_unreadable_database=False, initialize=False,
+            )).import_bundle_from_file(source, passphrase="synthetic-passphrase")
+
+        def marked() -> bool:
+            with closing(sqlite3.connect(self.db)) as history:
+                query = "SELECT count(*) FROM history_maintenance_state WHERE name = 'synthetic'"
+                return history.execute(query).fetchone() == (1,)
+
+        activate = SystemBackupService._activate_import_bundle
+
+        def fail_late(*args, **options):
+            activate(*args, **options)
+            raise RuntimeError("synthetic late failure")
+
+        # What is in the History folder, whether the jobs succeed, and whether that FULL contains History.
+        for label, content, extra, success, contains in (
+            ("healthy", healthy, None, True, True),
+            ("folder empty", None, None, True, False),
+            ("no bytes", b"", None, False, False),
+            ("damaged", damaged, None, False, False),
+            ("only the copy an earlier restore set aside", None, aside, False, False),
+            ("restore interrupted", healthy, f"{aside}.pending", False, False),
+            ("set aside by History", damaged, None, True, False),
+        ):
+            with self.subTest(label):
+                for path in self.db.parent.glob("history.db*"):
+                    path.unlink()
+                self.db.write_bytes(healthy)
+                self._both_jobs(success=True)
+                [good], _ = copies()
+                source = self.db.parents[1] / "restore.tar.zst.enc"
+                shutil.copy(self.db.parents[1] / "local" / good, source)
+                self.db.unlink()
+                if content is not None:
+                    self.db.write_bytes(content)
+                if extra is not None:
+                    Path(extra).write_bytes(damaged)
+                if label == "set aside by History":
+                    HistoryStore(str(self.db))
+
+                def check_jobs() -> None:
+                    self._both_jobs(success=success, advice=label != "restore interrupted")
+                    kept, notices = copies()
+                    self.assertEqual(good in kept, not contains, "only a FULL with History replaces one with it")
+                    self.assertEqual(list(kept.values()), [True] if contains or not success else [True, False])
+                    self.assertEqual(bool(backup_archive_problems(self.archive)), not success)
+                    self.assertEqual(any("does not contain History" in n for n in notices), success and not contains)
+
+                check_jobs()
+                with patch.object(SystemBackupService, "_activate_import_bundle", fail_late):
+                    with self.assertRaisesRegex(RuntimeError, "synthetic late failure"):
+                        restore(source)
+                # The undone restore leaves the jobs exactly where they were.
+                check_jobs()
+                restore(source)
+                self.assertTrue(marked())
+                self._both_jobs(success=True)
+                # History that was set aside counts again once someone acknowledges it.
+                self.assertEqual(list(copies()[0].values()), [True, False] if success and content is damaged else [True])
 
     def test_lost_segmented_history_does_not_rotate_a_full(self) -> None:
         from history_service.config import get_history_settings

@@ -267,8 +267,10 @@ upgrades, sets aside or replaces it.
   backup in Admin. If you have none, restart History in Admin: it keeps a damaged
   file under another name and starts a new database. Segmented History can only
   be restored.
-- If the History folder was never used, the backup contains the other selected
-  groups and lists `history_db` as absent.
+- If the History folder is empty, the app takes it as never used: the backup
+  contains the other selected groups and lists `history_db` as absent. With
+  segmented History an empty folder is a failure too, because only used History
+  is ever segmented.
 - If another program keeps the database locked, the backup fails and the next
   run tries again.
 

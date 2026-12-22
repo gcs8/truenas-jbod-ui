@@ -2709,19 +2709,9 @@ class HistoryStore:
             # hot file meanwhile, so the source identity is recorded first and
             # re-checked under the publication lock; a copy of a replaced file is
             # discarded instead of published as a current backup.
-            oversized_timestamps = None
-            if self._initialize_enabled or count_oversized_timestamps:
-                source_identity = self._database_file_identity()
-                with closing(self._connect()) as source_connection, closing(
-                    sqlite3.connect(f"/proc/self/fd/{temp_fd}")
-                ) as backup_connection:
-                    backup_connection.execute("PRAGMA journal_mode=MEMORY")
-                    source_connection.backup(backup_connection)
-                    backup_connection.commit()
-                    if count_oversized_timestamps:
-                        oversized_timestamps = count_oversized_restored_timestamps(backup_connection)
-            else:
-                source_identity = store_backup.copy_snapshot(self, f"/proc/self/fd/{temp_fd}")
+            source_identity, oversized_timestamps = store_backup.copy_history(
+                self, f"/proc/self/fd/{temp_fd}", count_oversized=count_oversized_timestamps
+            )
             with history_write_lock(self.file_path, blocking=True):
                 with self._lock:
                     if source_identity is None or self._database_file_identity() != source_identity:

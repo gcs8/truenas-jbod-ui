@@ -6,7 +6,7 @@ import os
 import sqlite3
 from contextlib import closing, nullcontext
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from history_service.segment_catalog import path_entry_exists
 
@@ -40,13 +40,29 @@ def has_history(store: HistoryStore) -> bool:
         store._require_no_pending_lifecycle_markers()
         if complete():
             return True  # Another process was replacing it.
-        # A log, a set-aside copy, a pause marker or a segment outlives a lost database.
-        left = [name for name in os.listdir(db.parent) if name.startswith(db.name)]
-        if catalog is not None and catalog.parent.is_dir():
-            left += [name for name in os.listdir(catalog.parent) if name.endswith((catalog.name, ".sqlite3"))]
-    if left:
-        raise HistoryBackupError(HISTORY_UNUSABLE)
+        # Only used History is ever segmented, and a log, a set-aside copy or a
+        # pause marker outlives a lost database.
+        if catalog is not None or any(name.startswith(db.name) for name in os.listdir(db.parent)):
+            raise HistoryBackupError(HISTORY_UNUSABLE)
     return False
+
+
+def copy_history(store: HistoryStore, target: str, *, count_oversized: bool) -> tuple[tuple[int, int] | None, Any]:
+    """Copy for ``HistoryStore._write_backup``: the identity of the copied file and any over-long fields.
+
+    History's own copies and the rollback copy of a restore (``count_oversized``)
+    use the ordinary open, which folds the log into the database when it closes.
+    """
+    from history_service.store import count_oversized_restored_timestamps
+
+    if not store._initialize_enabled and not count_oversized:
+        return copy_snapshot(store, target), None
+    identity = store._database_file_identity()
+    with closing(store._connect()) as source, closing(sqlite3.connect(target)) as copy:
+        copy.execute("PRAGMA journal_mode=MEMORY")
+        source.backup(copy)
+        copy.commit()
+        return identity, count_oversized_restored_timestamps(copy) if count_oversized else None
 
 
 def copy_snapshot(store: HistoryStore, target: str | Path, *, lock_held: bool = False) -> tuple[int, int] | None:
