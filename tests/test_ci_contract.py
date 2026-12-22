@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import importlib.util
 import json
 import os
@@ -1463,7 +1464,14 @@ class CIRunsOncePerPullRequestTests(unittest.TestCase):
         workflow = yaml.safe_load(self.read(CI_WORKFLOW))
         contributing = self.read(ROOT / "CONTRIBUTING.md")
 
-        self.assertEqual(workflow["concurrency"]["group"], "ci-preflight-${{ github.ref }}")
+        self.assertEqual(
+            workflow["concurrency"]["group"],
+            "ci-preflight-${{ github.ref }}${{ github.ref == 'refs/heads/main' && format('-{0}', github.run_id) || '' }}",
+        )
+        self.assertEqual(
+            workflow["concurrency"]["cancel-in-progress"],
+            "${{ github.ref != 'refs/heads/main' }}",
+        )
         self.assertIn(
             "A branch push whose branch already has an open pull request skips",
             contributing,
@@ -1823,14 +1831,56 @@ class TopologyMutationScopeTests(unittest.TestCase):
         job = yaml.safe_load(CI_WORKFLOW.read_text(encoding="utf-8"))["jobs"]["topology-mutants"]
         return next(step["run"] for step in job["steps"] if step.get("id") == "scope")
 
-    def _pattern(self) -> re.Pattern[str]:
-        found = re.search(r"^\s*pattern='([^']+)'$", self._step(), re.M)
+    def _pattern(self, name: str = "pattern") -> re.Pattern[str]:
+        found = re.search(rf"^\s*{name}='([^']+)'$", self._step(), re.M)
         self.assertIsNotNone(found)
         return re.compile(found.group(1))
 
+    def _backend_runner(self):
+        spec = importlib.util.spec_from_file_location("topology_backend_scope", ROOT / "tests" / "mutation" / "run_topology_backend_mutants.py")
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def _frontend_tests(self) -> dict:
+        with (ROOT / "tests" / "mutation" / "topology_frontend_tests.json").open(encoding="utf-8") as handle:
+            return json.load(handle)
+
+    def _python_non_prod_imports(self) -> set[str]:
+        # Follow local tests.* and scripts.* imports (including in-method ones)
+        # from the backend runner's MODULES. Skip tests/test_inventory.py: a
+        # 24k-line file from which tests/test_sas_fabric.py:88 only imports
+        # build_inventory_service (re-exported from tests/inventory_fixtures.py);
+        # edits to it wait for pushes to main.
+        queue = [f"{module.replace('.', '/')}.py" for module in self._backend_runner().MODULES]
+        seen: set[str] = set()
+        while queue:
+            relpath = queue.pop()
+            if relpath in seen:
+                continue
+            seen.add(relpath)
+            tree = ast.parse((ROOT / relpath).read_text(encoding="utf-8"), filename=relpath)
+            names: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    names.update(alias.name for alias in node.names)
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    names.add(node.module)
+                    names.update(f"{node.module}.{alias.name}" for alias in node.names)
+            for name in names:
+                parts = name.split(".")
+                if parts[0] not in {"tests", "scripts"}:
+                    continue
+                for length in range(len(parts), 0, -1):
+                    candidate = Path(*parts[:length]).with_suffix(".py").as_posix()
+                    if candidate != "tests/test_inventory.py" and (ROOT / candidate).is_file():
+                        queue.append(candidate)
+                        break
+        return seen
+
     def _python_closure(self) -> set[str]:
-        runner = (ROOT / "tests" / "mutation" / "run_topology_backend_mutants.py").read_text(encoding="utf-8")
-        modules = re.findall(r'"(tests\.test_[a-z0-9_]+)"', runner.split("MODULES = [", 1)[1].split("]", 1)[0])
+        modules = list(self._backend_runner().MODULES)
         self.assertTrue(modules)
         script = (
             "import importlib, os, sys\n"
@@ -1843,31 +1893,20 @@ class TopologyMutationScopeTests(unittest.TestCase):
         files: set[str] = set()
         # The import closure needs the application's dependencies; a job that
         # installs only the workflow tooling still checks everything else.
-        import importlib.util
-
         if importlib.util.find_spec("pydantic") is not None:
             result = subprocess.run([sys.executable, "-c", script], cwd=ROOT, capture_output=True, text=True, env=env, check=True)
             files = set(filter(None, result.stdout.splitlines()))
             self.assertIn("app/services/sas_fabric_core.py", files)
-        # Modules the tests import inside a test, which the import above misses.
-        for module in modules:
-            source = (ROOT / (module.replace(".", "/") + ".py")).read_text(encoding="utf-8")
-            files |= {f"tests/{name}.py" for name in re.findall(r"from tests import ([a-z0-9_]+)", source)}
+        files |= self._python_non_prod_imports()
         files |= {path for _name, (path, _old, _new) in self._backend_mutants().items()}
         return files
 
     def _backend_mutants(self) -> dict:
-        import importlib.util
-
-        spec = importlib.util.spec_from_file_location("topology_backend_scope", ROOT / "tests" / "mutation" / "run_topology_backend_mutants.py")
-        assert spec is not None and spec.loader is not None
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        return module.MUTANTS
+        return self._backend_runner().MUTANTS
 
     def _javascript_closure(self) -> set[str]:
-        listed = json.loads((ROOT / "tests" / "mutation" / "topology_frontend_tests.json").read_text(encoding="utf-8"))
-        queue = [ROOT / file for file in listed["stages"] for file in []] + [ROOT / file for stage in listed["stages"] for file in stage]
+        listed = self._frontend_tests()
+        queue = [ROOT / file for stage in listed["stages"] for file in stage]
         seen: set[Path] = set()
         files: set[str] = set()
         while queue:
@@ -1894,19 +1933,57 @@ class TopologyMutationScopeTests(unittest.TestCase):
 
     def test_the_scope_covers_every_file_the_runners_mutate_import_or_read(self) -> None:
         pattern = self._pattern()
+        pr_pattern = self._pattern("pr_pattern")
         harness = {path.relative_to(ROOT).as_posix() for path in (ROOT / "tests" / "mutation").iterdir() if path.is_file()}
-        expected = self._python_closure() | self._javascript_closure() | harness | {
+        js_closure = self._javascript_closure()
+        shared = {
             "app/templates/sas_fabric.html", "app/static/sas_fabric_transport.js", "package.json", "package-lock.json",
             "requirements.txt", "requirements.lock", "requirements-dev.txt", ".github/workflows/ci.yml",
         }
+        expected = self._python_closure() | js_closure | harness | shared
         for required in ("tests/js/helpers/fabric_topology_geometry.js", "app/static/sas_fabric_topology_evidence.js", "tests/mutation/topology_frontend_mutants.json"):
             self.assertIn(required, expected)
         uncovered = sorted(path for path in expected if not pattern.match(path))
         self.assertEqual(uncovered, [])
         # A change elsewhere does not run the job.
         self.assertIsNone(pattern.match("docs/USAGE.md"))
+        # On pull requests (#1191), the narrow filter still covers every mutated
+        # file, listed topology test, fixture/helper they read (derived from the
+        # tests' own imports and reads, except tests/test_inventory.py),
+        # mutation harness file, lock file, and ci.yml, and is a subset of the
+        # wide pattern.
+        pr_expected = (
+            {path for _name, (path, _old, _new) in self._backend_mutants().items()}
+            | self._python_non_prod_imports()
+            | {path for path in js_closure if not path.startswith(("app/", "history_service/"))}
+            | {path.relative_to(ROOT).as_posix() for path in (ROOT / "app" / "static").glob("sas_fabric_topology*.js")}
+            | {path.relative_to(ROOT).as_posix() for path in (ROOT / "qa" / "ui-crawl").rglob("*") if path.is_file()}
+            | {path.relative_to(ROOT).as_posix() for path in (ROOT / "tests" / "fixtures" / "sas_fabric").rglob("*") if path.is_file()}
+            | {path.relative_to(ROOT).as_posix() for path in (ROOT / "tests" / "mutation").rglob("*") if path.is_file()}
+            | shared
+            | {
+                "app/static/sas_fabric_view.js",
+                "app/static/sas_fabric_topology.css",
+                "qa/ui-states.json",
+                "scripts/preview_system_sas_fabric.py",
+                "tests/test_topology_mutation_runners.py",
+                "tests/js/fabric_aggregate_provenance.test.js",
+            }
+        )
+        self.assertEqual(sorted(path for path in pr_expected if not pr_pattern.match(path)), [])
+        self.assertEqual(sorted(path for path in pr_expected if not pattern.match(path)), [])
+        self.assertIsNotNone(pattern.match("tests/test_inventory.py"))
+        for unrelated in (
+            "app/services/backup_health.py",
+            "app/static/app.js",
+            "app/static/style.css",
+            "history_service/service.py",
+            "tests/test_inventory.py",
+            "docs/USAGE.md",
+        ):
+            self.assertIsNone(pr_pattern.match(unrelated), unrelated)
 
-    def _run_scope(self, changes: list[str]) -> str:
+    def _run_scope(self, changes: list[str], *, event_name: str = "push") -> str:
         with tempfile.TemporaryDirectory() as scratch:
             repo = Path(scratch)
             git = ["git", "-c", "user.name=ci", "-c", "user.email=ci@example.invalid", "-c", "commit.gpgsign=false"]
@@ -1922,7 +1999,14 @@ class TopologyMutationScopeTests(unittest.TestCase):
             subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
             subprocess.run([*git, "commit", "-q", "-m", "change"], cwd=repo, check=True)
             output = repo / "output"
-            env = {**os.environ, "EVENT_NAME": "push", "BEFORE_SHA": base, "PR_BASE_SHA": "", "GITHUB_OUTPUT": str(output), "RUNNER_TEMP": scratch}
+            env = {
+                **os.environ,
+                "EVENT_NAME": event_name,
+                "BEFORE_SHA": base if event_name == "push" else "",
+                "PR_BASE_SHA": base if event_name == "pull_request" else "",
+                "GITHUB_OUTPUT": str(output),
+                "RUNNER_TEMP": scratch,
+            }
             subprocess.run(["bash", "-c", self._step()], cwd=repo, env=env, check=True, capture_output=True, text=True)
             return output.read_text(encoding="utf-8").strip()
 
@@ -1936,17 +2020,30 @@ class TopologyMutationScopeTests(unittest.TestCase):
         self.assertEqual(self._run_scope(many), "run=true")
         self.assertNotIn("| grep", self._step())
 
+    @unittest.skipIf(os.name == "nt", "the CI step is Bash on Linux")
+    def test_pull_requests_narrow_the_scope_while_pushes_and_dispatch_stay_wide(self) -> None:
+        self.assertEqual(self._run_scope(["app/services/backup_health.py"], event_name="pull_request"), "run=false")
+        self.assertEqual(self._run_scope(["tests/test_inventory.py"], event_name="pull_request"), "run=false")
+        self.assertEqual(self._run_scope(["app/static/sas_fabric_topology.js"], event_name="pull_request"), "run=true")
+        self.assertEqual(self._run_scope(["app/services/sas_fabric_core.py"], event_name="pull_request"), "run=true")
+        self.assertEqual(self._run_scope(["qa/ui-states.json"], event_name="pull_request"), "run=true")
+        self.assertEqual(self._run_scope(["app/services/backup_health.py"], event_name="push"), "run=true")
+        self.assertEqual(self._run_scope(["tests/test_inventory.py"], event_name="push"), "run=true")
+        self.assertEqual(self._run_scope(["docs/only.md"], event_name="workflow_dispatch"), "run=true")
+
     def test_the_scope_covers_the_files_the_tests_read_at_run_time(self) -> None:
         # Read only while the tests run (an import inside a test, a script a
         # test runs as a child process, a JSON file a helper opens), so no
         # import-time closure sees them; the runners' traced unmutated run
         # (tests/mutation/read_trace/) found each, and fails on any new one.
         pattern = self._pattern()
+        pr_pattern = self._pattern("pr_pattern")
         for path in ("qa/ui-states.json", "scripts/build_current_source_browser_fixture.py", "scripts/build_ui_crawl_fixture.py",
                      "scripts/preview_system_sas_fabric.py", "tests/js/fabric_aggregate_provenance.test.js",
                      "tests/test_history_bulk_bounds.py", "tests/test_snapshot_export.py", "tests/wait_bounds.py",
                      "tests/mutation/read_trace/sitecustomize.py", "tests/mutation/read_trace/trace.cjs"):
             self.assertIsNotNone(pattern.match(path), path)
+            self.assertIsNotNone(pr_pattern.match(path), path)
         # Both runners hold their traced reads to this same pattern line of
         # this workflow.
         for runner in ("run_topology_backend_mutants.py", "run_topology_frontend_mutants.cjs"):
@@ -1972,10 +2069,20 @@ class TopologyMutationScopeTests(unittest.TestCase):
             subprocess.run([*git, "commit", "-q", "-m", "move"], cwd=repo, check=True)
             status = subprocess.run(["git", "diff", "--name-status", "-M", f"{base}..HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout
             self.assertTrue(status.startswith("R100"), status)
-            output = repo / "output"
-            env = {**os.environ, "EVENT_NAME": "push", "BEFORE_SHA": base, "PR_BASE_SHA": "", "GITHUB_OUTPUT": str(output), "RUNNER_TEMP": scratch}
-            subprocess.run(["bash", "-c", self._step()], cwd=repo, env=env, check=True, capture_output=True, text=True)
-            self.assertEqual(output.read_text(encoding="utf-8").strip(), "run=true")
+            for event_name in ("push", "pull_request"):
+                with self.subTest(event_name=event_name):
+                    output = repo / f"output-{event_name}"
+                    env = {
+                        **os.environ,
+                        "EVENT_NAME": event_name,
+                        "BEFORE_SHA": base if event_name == "push" else "",
+                        "PR_BASE_SHA": base if event_name == "pull_request" else "",
+                        "GITHUB_OUTPUT": str(output),
+                        "RUNNER_TEMP": scratch,
+                    }
+                    subprocess.run(["bash", "-c", self._step()], cwd=repo, env=env, check=True, capture_output=True, text=True)
+                    with output.open(encoding="utf-8") as handle:
+                        self.assertEqual(handle.read().strip(), "run=true")
 
 
 if __name__ == "__main__":
