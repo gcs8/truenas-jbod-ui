@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import tempfile
 import unittest
+from pathlib import Path
 
+from admin_service.route_support import serialize_systems
+from app.config import Settings
 from app.models.domain import ESXiHostPrepInstallRequest
 from app.models.domain import QuantastorNodeDiscoveryRequest
 from app.models.domain import StorageViewRequest
@@ -66,6 +70,165 @@ class AdminSecretFlowModelTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "saved secret"):
             resolver(system_setup.PRESERVE_SECRET_SENTINEL, None)
         self.assertEqual(resolver("replacement", "saved-secret"), "replacement")
+
+    def test_ssh_host_never_defaults_from_bmc_address(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / "config.yaml"
+            config_path.write_text("{}\n", encoding="utf-8")
+            service = system_setup.SystemSetupService(str(config_path))
+
+            cases = [
+                ("ipmi", "", "bmc.example.test"),
+                ("core", "https://BMC.example.test.:443/", "bmc.example.test"),
+                ("scale", "HTTPS://bmc.example.test:8443/", "bmc.example.test."),
+                ("linux", "ssh://bmc.example.test:22", "BMC.EXAMPLE.TEST"),
+            ]
+            for platform, truenas_host, bmc_host in cases:
+                with self.subTest(platform=platform, ssh_enabled=True):
+                    with self.assertRaisesRegex(ValueError, "Enter an SSH host"):
+                        SystemSetupRequest(
+                            system_id=f"{platform}-on",
+                            label=f"{platform} on",
+                            platform=platform,
+                            truenas_host=truenas_host,
+                            bmc_enabled=True,
+                            bmc_host=bmc_host,
+                            bmc_username="ADMIN",
+                            bmc_password="synthetic",
+                            ssh_enabled=True,
+                            ssh_host=None,
+                            ssh_user="jbodmap",
+                        )
+                with self.subTest(platform=platform, ssh_enabled=False):
+                    saved, _ = service.save_system(
+                        SystemSetupRequest(
+                            system_id=f"{platform}-off",
+                            label=f"{platform} off",
+                            platform=platform,
+                            truenas_host=truenas_host,
+                            bmc_enabled=True,
+                            bmc_host=bmc_host,
+                            bmc_username="ADMIN",
+                            bmc_password="synthetic",
+                            ssh_enabled=False,
+                            ssh_host=None,
+                        )
+                    )
+                    self.assertEqual(saved.ssh.host, "")
+
+            serialized = serialize_systems(Settings(config_file=str(config_path), systems=[
+                service.save_system(
+                    SystemSetupRequest(
+                        system_id="legacy-bmc-ssh",
+                        label="Legacy BMC SSH",
+                        platform="core",
+                        truenas_host="https://nas.example.test",
+                        bmc_enabled=True,
+                        bmc_host="bmc.example.test",
+                        bmc_username="ADMIN",
+                        bmc_password="synthetic",
+                        ssh_enabled=True,
+                        ssh_host="bmc.example.test",
+                        ssh_user="jbodmap",
+                    )
+                )[0],
+                service.save_system(
+                    SystemSetupRequest(
+                        system_id="distinct-core",
+                        label="Distinct CORE",
+                        platform="core",
+                        truenas_host="https://nas.example.test",
+                        bmc_enabled=True,
+                        bmc_host="bmc.example.test",
+                        bmc_username="ADMIN",
+                        bmc_password="synthetic",
+                        ssh_enabled=True,
+                        ssh_host=None,
+                        ssh_user="jbodmap",
+                    )
+                )[0],
+            ]))
+            by_id = {entry["id"]: entry for entry in serialized}
+            self.assertEqual(by_id["legacy-bmc-ssh"]["ssh_host"], "bmc.example.test")
+            self.assertEqual(by_id["distinct-core"]["ssh_host"], "nas.example.test")
+
+            with self.subTest(platform="quantastor", ha_nodes="with-hosts"):
+                ha_saved, _ = service.save_system(
+                    SystemSetupRequest(
+                        system_id="qs-ha-shared",
+                        label="QS HA shared",
+                        platform="quantastor",
+                        truenas_host="https://shared.example.test",
+                        bmc_enabled=True,
+                        bmc_host="shared.example.test",
+                        bmc_username="ADMIN",
+                        bmc_password="synthetic",
+                        ssh_enabled=True,
+                        ssh_host=None,
+                        ssh_user="jbodmap",
+                        ssh_password="synthetic-ssh-password",
+                        ha_enabled=True,
+                        ha_nodes=[{"system_id": "node-a", "host": "node1.example.test"}],
+                    )
+                )
+                self.assertEqual(ha_saved.ssh.host, "")
+                ha_resaved, _ = service.save_system(
+                    SystemSetupRequest(
+                        system_id="qs-ha-shared",
+                        label="QS HA shared updated",
+                        platform="quantastor",
+                        truenas_host="https://shared.example.test",
+                        bmc_enabled=True,
+                        bmc_host="shared.example.test",
+                        bmc_username="ADMIN",
+                        bmc_password=system_setup.PRESERVE_SECRET_SENTINEL,
+                        ssh_enabled=True,
+                        ssh_host=None,
+                        ssh_user="jbodmap",
+                        ssh_password=system_setup.PRESERVE_SECRET_SENTINEL,
+                        ha_enabled=True,
+                        ha_nodes=[{"system_id": "node-a", "host": "node1.example.test"}],
+                        replace_existing=True,
+                    )
+                )
+                self.assertEqual(ha_resaved.ssh.host, "")
+                self.assertEqual(ha_resaved.ssh.password, "synthetic-ssh-password")
+
+            with self.subTest(platform="quantastor", ha_nodes="hostless"):
+                with self.assertRaisesRegex(ValueError, "Enter an SSH host"):
+                    SystemSetupRequest(
+                        system_id="qs-ha-hostless",
+                        label="QS HA hostless",
+                        platform="quantastor",
+                        truenas_host="https://shared.example.test",
+                        bmc_enabled=True,
+                        bmc_host="shared.example.test",
+                        bmc_username="ADMIN",
+                        bmc_password="synthetic",
+                        ssh_enabled=True,
+                        ssh_host=None,
+                        ssh_user="jbodmap",
+                        ha_enabled=True,
+                        ha_nodes=[{"label": "Node A"}],
+                    )
+
+            with self.subTest(platform="quantastor", ssh_host="explicit-shared"):
+                typed_saved, _ = service.save_system(
+                    SystemSetupRequest(
+                        system_id="qs-shared-typed",
+                        label="QS shared typed",
+                        platform="quantastor",
+                        truenas_host="https://shared.example.test",
+                        bmc_enabled=True,
+                        bmc_host="shared.example.test",
+                        bmc_username="ADMIN",
+                        bmc_password="synthetic",
+                        ssh_enabled=True,
+                        ssh_host="shared.example.test",
+                        ssh_user="jbodmap",
+                    )
+                )
+                self.assertEqual(typed_saved.ssh.host, "shared.example.test")
 
 
 if __name__ == "__main__":

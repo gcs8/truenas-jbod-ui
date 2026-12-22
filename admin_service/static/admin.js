@@ -236,6 +236,7 @@
     setupSshEnabled: document.getElementById("setup-ssh-enabled"),
     setupSshHostLabel: document.getElementById("setup-ssh-host-label"),
     setupSshHost: document.getElementById("setup-ssh-host"),
+    setupSshHostBmcWarning: document.getElementById("setup-ssh-host-bmc-warning"),
     setupSshHostHelp: document.getElementById("setup-ssh-host-help"),
     setupHaToggle: document.getElementById("setup-ha-toggle"),
     setupHaEnabled: document.getElementById("setup-ha-enabled"),
@@ -1737,7 +1738,10 @@
     if (systemLabel) {
       return systemLabel;
     }
-    return suggestedConnectionHost() || "trusted-remote";
+    return suggestedConnectionHost()
+      || normalizeConnectionHost(elements.setupTruenasHost?.value)
+      || (setupPlatformUsesBmcOnlyHost() ? normalizeConnectionHost(elements.setupBmcHost?.value) : "")
+      || "trusted-remote";
   }
 
   function formatTlsValidityDate(value) {
@@ -4481,6 +4485,9 @@
         elements.setupBmcHelp.textContent = "";
       }
     }
+    if (elements.setupSshHostBmcWarning) {
+      syncSshHostBmcWarning();
+    }
   }
 
   function maybeLoadRecommendedCommands(force = false) {
@@ -4686,8 +4693,8 @@
     if (!rawValue) {
       return "";
     }
-    let normalized = rawValue.replace(/^(https?|ssh):\/\//i, "");
-    normalized = normalized.split("/")[0];
+    let normalized = rawValue.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "");
+    normalized = normalized.split(/[/?#]/)[0];
     if (normalized.startsWith("[") && normalized.includes("]")) {
       return normalized.slice(1, normalized.indexOf("]"));
     }
@@ -4698,16 +4705,58 @@
     return normalized;
   }
 
+  function comparableConnectionHost(value) {
+    return normalizeConnectionHost(value).replace(/\.+$/, "").toLowerCase();
+  }
+
+  function sameConnectionHost(left, right) {
+    const normalizedLeft = comparableConnectionHost(left);
+    return Boolean(normalizedLeft && normalizedLeft === comparableConnectionHost(right));
+  }
+
   function suggestedConnectionHost() {
-    const explicitBmcHost = normalizeConnectionHost(elements.setupBmcHost?.value);
-    if (explicitBmcHost) {
-      return explicitBmcHost;
-    }
     const explicitSshHost = normalizeConnectionHost(elements.setupSshHost?.value);
     if (explicitSshHost) {
       return explicitSshHost;
     }
-    return normalizeConnectionHost(elements.setupTruenasHost?.value);
+    if (setupPlatformUsesBmcOnlyHost()) {
+      return "";
+    }
+    const primaryHost = normalizeConnectionHost(elements.setupTruenasHost?.value);
+    if (sameConnectionHost(primaryHost, elements.setupBmcHost?.value)) {
+      return "";
+    }
+    return primaryHost;
+  }
+
+  const autoBootstrapHosts = new WeakMap();
+
+  function syncBootstrapHost(suggestedHost = suggestedConnectionHost()) {
+    const field = elements.setupBootstrapHost;
+    if (!field) {
+      return;
+    }
+    const current = field.value.trim();
+    const autoValue = autoBootstrapHosts.get(field) || "";
+    if (!current || current.toLowerCase() === autoValue.toLowerCase()) {
+      field.value = suggestedHost;
+      if (suggestedHost) {
+        autoBootstrapHosts.set(field, suggestedHost);
+      } else {
+        autoBootstrapHosts.delete(field);
+      }
+    }
+  }
+
+  function syncSshHostBmcWarning() {
+    const warning = elements.setupSshHostBmcWarning;
+    if (!warning) {
+      return;
+    }
+    const matchesBmc = Boolean(elements.setupSshEnabled?.checked)
+      && sameConnectionHost(elements.setupSshHost?.value, elements.setupBmcHost?.value);
+    warning.textContent = matchesBmc ? "This is also the BMC's address." : "";
+    warning.classList.toggle("hidden", !matchesBmc);
   }
 
   function collectTlsServerName() {
@@ -4968,8 +5017,11 @@
     if (enabled) {
       maybeLoadRecommendedSshUser();
     }
-    if (enabled && elements.setupBootstrapHost && !elements.setupBootstrapHost.value.trim()) {
-      elements.setupBootstrapHost.value = suggestedConnectionHost();
+    if (enabled && elements.setupBootstrapHost) {
+      syncBootstrapHost();
+    }
+    if (elements.setupSshHostBmcWarning) {
+      syncSshHostBmcWarning();
     }
     syncPlatformSpecificSetupFields();
     syncBootstrapFields();
@@ -5487,6 +5539,7 @@
     }
     if (elements.setupBootstrapHost) {
       elements.setupBootstrapHost.value = "";
+      if (typeof autoBootstrapHosts !== "undefined") autoBootstrapHosts.delete(elements.setupBootstrapHost);
       if (elements.setupBootstrapCleanup) elements.setupBootstrapCleanup.checked = false;
     }
     if (elements.setupBootstrapEnabled) {
@@ -5680,6 +5733,7 @@
     }
     if (elements.setupBootstrapHost) {
       elements.setupBootstrapHost.value = "";
+      if (typeof autoBootstrapHosts !== "undefined") autoBootstrapHosts.delete(elements.setupBootstrapHost);
       if (elements.setupBootstrapCleanup) elements.setupBootstrapCleanup.checked = false;
     }
     if (elements.setupBootstrapEnabled) {
@@ -9390,18 +9444,29 @@
       if (elements.setupSshEnabled?.checked && elements.setupSshHost && !elements.setupSshHost.value.trim()) {
         elements.setupSshHost.value = suggestedHost;
       }
-      if (elements.setupBootstrapHost && !elements.setupBootstrapHost.value.trim()) {
-        elements.setupBootstrapHost.value = suggestedHost;
+      if (elements.setupSshEnabled?.checked && elements.setupBootstrapHost) {
+        syncBootstrapHost(suggestedHost);
+      }
+      if (elements.setupSshHostBmcWarning) {
+        syncSshHostBmcWarning();
       }
       if (elements.setupSshKeyMode?.value === "generate" && elements.setupGenerateKeyName && !normalizeKeyName(elements.setupGenerateKeyName.value)) {
         elements.setupGenerateKeyName.value = suggestedKeyName();
       }
       syncKeyHelp();
     });
-    elements.setupSshHost?.addEventListener("change", () => {
-      if (elements.setupBootstrapHost && !elements.setupBootstrapHost.value.trim()) {
-        elements.setupBootstrapHost.value = suggestedConnectionHost();
+    const handleSshHostEdit = () => {
+      if (elements.setupSshEnabled?.checked && elements.setupBootstrapHost) {
+        syncBootstrapHost();
       }
+      if (elements.setupSshHostBmcWarning) {
+        syncSshHostBmcWarning();
+      }
+    };
+    elements.setupSshHost?.addEventListener("input", handleSshHostEdit);
+    elements.setupSshHost?.addEventListener("change", handleSshHostEdit);
+    elements.setupBootstrapHost?.addEventListener("input", () => {
+      autoBootstrapHosts.delete(elements.setupBootstrapHost);
     });
     [elements.setupSystemLabel, elements.setupSystemId].forEach((field) => {
       field?.addEventListener("input", () => {
