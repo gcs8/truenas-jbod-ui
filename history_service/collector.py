@@ -515,6 +515,7 @@ class HistoryCollector:
         smart_failure_evidence: set[str] = set()
         smart_temperatures: dict[str, float] = {}
         smart_evidence_unread: set[str] = set()
+        storcli_unread: set[str] = set()
         smart_scopes_succeeded = 0
         smart_scopes_failed = 0
         force_inventory = self._should_force_inventory_for_collection(
@@ -575,9 +576,9 @@ class HistoryCollector:
             self._set_collection_activity(f"recording {scope_label} ({scope_index}/{len(scopes)})")
             skip_reason = skip_reasons[scope_index - 1]
             if skip_reason is not None:
-                if skip_reason == "storcli_missing" and update_smart_evidence:
+                if skip_reason == "storcli_missing" and not root_only:
                     recorded = self.store.get_slot_states(scope.system_id, scope.enclosure_id)
-                    smart_evidence_unread.update(
+                    storcli_unread.update(
                         self._smart_evidence_disk_key(disk)
                         for disk in recorded.values() if slot_occupancy(disk) == "present"
                     )
@@ -792,6 +793,7 @@ class HistoryCollector:
             # times: a summary may carry one without the other.
             failure_at = dict.fromkeys(smart_failure_health_observed, observed_at)
             temperature_at = dict.fromkeys(smart_temperature_observed, observed_at)
+            smart_evidence_unread.update(storcli_unread)
             for key in smart_evidence_unread - smart_evidence_expected:
                 if (failure := self._smart_failure_by_disk.get(key)) is not None:
                     smart_failure_health_observed.add(key)
@@ -802,7 +804,8 @@ class HistoryCollector:
                     smart_temperature_observed.add(key)
                     smart_temperatures[key] = temperature[0]
                     temperature_at[key] = temperature[1]
-            if smart_evidence_expected.issubset(smart_failure_health_observed):
+            evidence_disks = smart_evidence_expected | smart_evidence_unread
+            if evidence_disks.issubset(smart_failure_health_observed):
                 self._smart_failure_by_disk = {
                     key: (key in smart_failure_evidence, failure_at[key]) for key in smart_failure_health_observed
                 }
@@ -810,7 +813,7 @@ class HistoryCollector:
                 self.last_smart_failure_evidence_at = min(
                     [observed_at, *(at for _failed, at in self._smart_failure_by_disk.values())]
                 )
-            if smart_evidence_expected.issubset(smart_temperature_observed):
+            if evidence_disks.issubset(smart_temperature_observed):
                 self._smart_temperature_by_disk = {
                     key: (value, temperature_at[key])
                     for key, value in smart_temperatures.items()
@@ -926,13 +929,15 @@ class HistoryCollector:
                 backup_at=retention_backup_at,
             )
         self._enter_failure_stage("completion")
-        if not has_trusted_scopes and untrusted_scopes:
-            # Other all-skipped passes raised above. A selected-root refresh
-            # must not replace an existing fleet failure with a capability note.
-            if not root_only or not self._scope_collection_degraded_reason:
+        if not root_only:
+            if not has_trusted_scopes and untrusted_scopes:
                 self._scope_collection_degraded_reason = "No bays could be read because StorCLI is not installed on ESXi."
-        elif not enumeration_failed and not root_only:
-            self._scope_collection_degraded_reason = None
+            elif storcli_unread - self._smart_failure_by_disk.keys():
+                self._scope_collection_degraded_reason = (
+                    "Some history inventory scopes were unavailable; collection was partial."
+                )
+            elif not enumeration_failed:
+                self._scope_collection_degraded_reason = None
         self.last_success_at = observed_at
         self.clear_failure_diagnostics()
         self._set_collection_activity("collection completed")

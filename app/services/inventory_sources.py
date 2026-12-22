@@ -565,20 +565,25 @@ class InventorySourceCollectionMixin:
     @staticmethod
     def _storcli_absence(
         command_results: list[SSHCommandResult], outputs: dict[str, str],
-    ) -> Literal["confirmed", "unconfirmed"] | None:
+    ) -> Literal["confirmed", "perccli_installed", "unconfirmed"] | None:
         """Exit 127 alone cannot distinguish a missing package from a failed invocation."""
         failures = [item for item in command_results if not item.ok]
-        if not failures or not all(
-            item.exit_code == 127 and item.local_failure is None and esxi_storcli_fallback_command(item.command)
-            for item in failures
-        ):
+        if not failures:
             return None
         normalized = {canonicalize_ssh_command(command): output for command, output in outputs.items()}
         packages = (normalized.get("esxcli software vib list") or "").lower()
-        if "storcli" in packages or "perccli" in packages or any(key.startswith("storcli ") for key in normalized):
+        if "storcli" in packages or any(key.startswith("storcli ") for key in normalized):
             return None
+        vib_read = "esxcli software vib list" in normalized
+        for item in failures:
+            fallback = esxi_storcli_fallback_command(item.command)
+            if item.local_failure is not None or not fallback:
+                return None
+            plugin = not fallback.startswith("esxcli ")
+            if item.exit_code != 127 and not (plugin and vib_read and item.exit_code == 1):
+                return None
         if any(driver in packages for driver in ("lsi-mr3", "megaraid", "lsuv2-lsiv2-drivers-plugin")):
-            return "confirmed"
+            return "perccli_installed" if "perccli" in packages else "confirmed"
         return "unconfirmed"
 
     @classmethod
@@ -631,7 +636,7 @@ class InventorySourceCollectionMixin:
 
         absence = cls._storcli_absence(command_results, outputs)
         if absence:
-            if absence == "confirmed":
+            if absence in {"confirmed", "perccli_installed"}:
                 warning = (
                     "StorCLI is not installed on this ESXi host, so drive details behind the RAID "
                     "controller are missing. The Broadcom driver packages alone (lsi-mr3, "
@@ -1013,6 +1018,15 @@ class InventorySourceCollectionMixin:
             dropped.update(id(result) for result in attempts if result is not keep)
             if self._storcli_answered(keep):
                 self._esxi_storcli_swapped = keep.command not in self.system.ssh.commands
+        if self._esxi_storcli_swapped and not any(
+            self._storcli_answered(result) for attempts in reads.values() for result in attempts
+        ) and any(
+            result.ok
+            and canonicalize_ssh_command(result.command) == "esxcli software vib list"
+            and "storcli" not in result.stdout.lower()
+            for result in command_results
+        ):
+            self._esxi_storcli_swapped = False
         return [result for result in command_results if id(result) not in dropped]
 
     @staticmethod

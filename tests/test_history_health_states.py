@@ -47,6 +47,83 @@ class DegradedDefinitionTests(unittest.TestCase):
             asyncio.run(collector.run_once(include_due_intervals=False))
         self.assertRegex(collector.degraded_reason() or "", "No bays.*StorCLI")
 
+    def test_quick_refresh_on_missing_storcli_root_keeps_fleet_healthy(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        path = str(Path(temp.name) / "history.db")
+        collector = HistoryCollector(HistorySettings(sqlite_path=path), HistoryStore(path))
+        esx = ScopeSnapshot("esx", None, None, None, {
+            "selected_system_platform": "esxi",
+            "sources": {"ssh": {"enabled": True, "ok": False, "required_ok": False,
+                                "unavailable_reason": "storcli_missing"}},
+        })
+        nvr = ScopeSnapshot("nvr", None, "nvr-bay", None, {
+            "selected_system_id": "nvr", "selected_system_platform": "linux",
+            "selected_enclosure_id": "nvr-bay",
+            "sources": {"ssh": {"enabled": True, "ok": True, "required_ok": True}},
+            "slots": [{"slot": 0, "present": True, "serial": "SYN-NVR-0", "state": "healthy"}],
+        })
+        with patch.object(collector, "_enumerate_scopes", return_value=[esx, nvr]):
+            asyncio.run(collector.run_once(include_due_intervals=False))
+        self.assertIsNone(collector.degraded_reason())
+        with patch.object(collector, "_enumerate_scopes", return_value=[esx]):
+            asyncio.run(collector.run_once(include_due_intervals=False, cached_root_only=True))
+        self.assertIsNone(collector.degraded_reason())
+
+    def test_restart_with_recorded_missing_storcli_disk_stays_degraded_with_empty_evidence_time(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        path = str(Path(temp.name) / "history.db")
+        store = HistoryStore(path)
+        esx_ok = ScopeSnapshot("esx", None, "esx-bay", None, {
+            "selected_system_id": "esx", "selected_system_platform": "esxi",
+            "selected_enclosure_id": "esx-bay",
+            "sources": {"ssh": {"enabled": True, "ok": True, "required_ok": True}},
+            "slots": [{"slot": 0, "present": True, "serial": "SYN-ESX-0", "state": "fault"}],
+        })
+        esx_missing = ScopeSnapshot("esx", None, "esx-bay", None, {
+            "selected_system_id": "esx", "selected_system_platform": "esxi",
+            "selected_enclosure_id": "esx-bay",
+            "sources": {"ssh": {"enabled": True, "ok": False, "required_ok": False,
+                                "unavailable_reason": "storcli_missing"}},
+        })
+        nvr = ScopeSnapshot("nvr", None, "nvr-bay", None, {
+            "selected_system_id": "nvr", "selected_system_platform": "linux",
+            "selected_enclosure_id": "nvr-bay",
+            "sources": {"ssh": {"enabled": True, "ok": True, "required_ok": True}},
+            "slots": [{"slot": 0, "present": True, "serial": "SYN-NVR-0", "state": "healthy"}],
+        })
+
+        async def smart(scope, _slots, **_kwargs):
+            status = ("FAILED", 60) if scope.system_id == "esx" else ("PASSED", 30)
+            return {0: {"available": True, "smart_health_status": status[0], "temperature_c": status[1]}}
+
+        first = HistoryCollector(HistorySettings(sqlite_path=path), store)
+        with (patch.object(first, "_enumerate_scopes", return_value=[esx_ok, nvr]),
+              patch.object(first, "_fetch_smart_summaries", side_effect=smart)):
+            asyncio.run(first.run_once(force_fast=True, include_due_intervals=False))
+        self.assertEqual(first.last_smart_failure_evidence_disks, 1)
+
+        restarted = HistoryCollector(HistorySettings(sqlite_path=path), store)
+        with (patch.object(restarted, "_enumerate_scopes", return_value=[esx_missing, nvr]),
+              patch.object(restarted, "_fetch_smart_summaries", side_effect=smart)):
+            asyncio.run(restarted.run_once(force_fast=True, include_due_intervals=False))
+        self.assertEqual(restarted.degraded_reason(), "Some history inventory scopes were unavailable; collection was partial.")
+        self.assertIsNone(restarted.last_smart_evidence_at)
+        self.assertIsNone(restarted.last_smart_failure_evidence_at)
+        self.assertIsNone(restarted.last_temperature_evidence_at)
+
+        with patch.object(restarted, "_enumerate_scopes", return_value=[esx_missing, nvr]):
+            asyncio.run(restarted.run_once(include_due_intervals=False))
+        self.assertEqual(restarted.degraded_reason(), "Some history inventory scopes were unavailable; collection was partial.")
+
+        with (patch.object(restarted, "_enumerate_scopes", return_value=[esx_ok, nvr]),
+              patch.object(restarted, "_fetch_smart_summaries", side_effect=smart)):
+            asyncio.run(restarted.run_once(force_fast=True, include_due_intervals=False))
+        self.assertIsNone(restarted.degraded_reason())
+        self.assertEqual(restarted.last_smart_failure_evidence_disks, 1)
+        self.assertIsNotNone(restarted.last_smart_evidence_at)
+
     def test_a_failed_manual_refresh_alone_is_not_degraded(self) -> None:
         collector = _collector()
         collector.last_error = "History full refresh failed; see service logs."
