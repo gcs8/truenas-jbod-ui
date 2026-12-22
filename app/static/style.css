@@ -6129,6 +6129,15 @@ button.fabric-trace-crumb:hover {
   gap: 8px;
 }
 
+.detail-light-notice {
+  margin: 0 0 16px;
+  overflow-wrap: anywhere;
+}
+
+.detail-light-notice:empty {
+  display: none;
+}
+
 .detail-led-controls {
   margin: 0;
   border: 0;
@@ -7218,6 +7227,7 @@ button.fabric-trace-crumb:hover {
   .status-strip .status-chip,
   .detail-panel-actions,
   .detail-led-controls,
+  .detail-light-notice,
   .detail-panel button,
   .history-drawer-actions,
   .slot-tooltip {

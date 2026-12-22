@@ -463,17 +463,20 @@ test("a light notice stands out, survives a failed automatic refresh and leaves 
       ...original, selected_enclosure_id: selected, slots: original.slots.map(slot => ({...slot, enclosure_id: selected})),
     })});
   });
-  const status = page.locator("#status-text");
+  const status = page.locator("#status-text"), panel = page.locator("#detail-light-notice");
   await page.locator('[data-led-action="IDENTIFY"]').click();
   await expect(status).toContainText(notice);
+  await expect(panel).toHaveText(notice);
   await expect(status).toHaveCSS("color", "rgb(255, 228, 155)");
   await page.clock.fastForward(15 * 60 * 1000);
   await expect.poll(() => failed).toBeGreaterThan(0);
   await page.clock.runFor(1000);
   await expect(status).toContainText(notice);
+  await expect(panel).toHaveText(notice);
   await page.locator('[data-led-action="CLEAR"]').click();
   await expect(status).toContainText("Locate light off");
   await expect(status).not.toContainText(notice);
+  await expect(panel).toBeHidden();
   failing = false;
   await page.locator('[data-led-action="IDENTIFY"]').click();
   await expect(status).toContainText(notice);
@@ -482,7 +485,79 @@ test("a light notice stands out, survives a failed automatic refresh and leaves 
   // The clock moved, so the page may call this inventory old instead of up to date.
   await expect(status).not.toContainText(notice);
   await expect(status).not.toHaveAttribute("data-tone", "warning");
+  await expect(panel).toBeHidden();
 });
+
+for (const [width, height] of [[390, 844], [1366, 768]]) {
+  test(`at ${width} px the light notice is in view where the light was tapped, and only for its own bay`, async ({page}) => {
+    await page.addInitScript(() => {
+      Object.defineProperty(window, "APP_BOOTSTRAP", {configurable: true, set(value) {
+        value.writePolicy = {enabled: true, mode: "network", reason: "Synthetic fixture write policy"};
+        value.snapshot.capabilities.write_rules_installed = {status: "available"};
+        value.snapshot.slots[0].led_supported = true;
+        value.snapshot.slots.push({...value.snapshot.slots[0], slot: 1, slot_label: "01"});
+        Object.assign(value.snapshot, {layout_rows: [[0, 1]], layout_slot_count: 2, layout_columns: 2});
+        Object.defineProperty(window, "APP_BOOTSTRAP", {value, writable: true, configurable: true});
+      }});
+    });
+    await openFixture(page);
+    const original = await page.evaluate(() => structuredClone(window.APP_BOOTSTRAP.snapshot));
+    await page.route("**/api/inventory?**", route => route.fulfill({contentType: "application/json", body: JSON.stringify(original)}));
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send("Emulation.setDeviceMetricsOverride", {width, height, deviceScaleFactor: 1, mobile: width < 500});
+    const notice = "Bay 00: the hardware reports no disk at this light, but the page shows SYNTHETIC-B. "
+      + "Check the serial number before you pull a drive.";
+    const replies = [];
+    await page.route("**/api/slots/0/led?**", route => { replies.push(route); });
+    const reply = fields => replies.shift().fulfill({contentType: "application/json", body: JSON.stringify({
+      ok: true, slot: 0, requested_active: true, identify_active: true, confirmed: true, ...fields,
+    })});
+    const tap = async () => { await button.click(); await expect.poll(() => replies.length).toBe(1); };
+    const button = page.locator('[data-led-action="IDENTIFY"]'), panel = page.locator("#detail-light-notice");
+    const box = locator => locator.evaluate(node => node.getBoundingClientRect().toJSON());
+
+    expect(await page.evaluate(() => innerWidth)).toBe(width);
+    // Safari has no scroll anchoring, so the page itself must keep the button still.
+    await page.addStyleTag({content: "* { overflow-anchor: none; }"});
+    for (const block of ["end", "center"]) {
+      await page.locator("#refresh-button").evaluate(node => node.click());
+      await expect(panel).toBeHidden();
+      await button.evaluate((node, block) => node.scrollIntoView({block}), block);
+      await tap();
+      const before = await box(button);
+      await reply({warning: notice});
+      await expect(panel).toHaveText(notice);
+      const shown = await box(panel), after = await box(button);
+      expect(after.top).toBeGreaterThanOrEqual(0);
+      expect(shown.top).toBeGreaterThanOrEqual(after.bottom);
+      expect(shown.bottom).toBeLessThanOrEqual(height);
+      expect(shown.left).toBeGreaterThanOrEqual(0);
+      expect(shown.right).toBeLessThanOrEqual(width);
+      if (block === "center") expect(Math.abs(after.top - before.top)).toBeLessThanOrEqual(1);
+    }
+    await expect(panel).toHaveCSS("color", "rgb(255, 228, 155)");
+    await expect(panel).not.toHaveAttribute("aria-live");
+    await expect(panel).not.toHaveAttribute("role");
+    await page.emulateMedia({media: "print"});
+    await expect(panel).toBeHidden();
+    await page.emulateMedia({media: "screen"});
+
+    await page.locator('#slot-grid [data-slot="1"]').click();
+    await expect(panel).toBeHidden();
+    // A slow reply that lands after another bay was picked stays out of that bay's panel.
+    await page.locator('#slot-grid [data-slot="0"]').click();
+    await tap();
+    await page.locator('#slot-grid [data-slot="1"]').click();
+    await reply({warning: notice});
+    await expect(page.locator("#status-text")).toContainText(notice);
+    await expect(panel).toBeHidden();
+    // Other light warnings use the same place.
+    await page.locator('#slot-grid [data-slot="0"]').click();
+    await tap();
+    await reply({confirmed: false});
+    await expect(panel).toHaveText("The enclosure did not confirm the locate light is on for slot 00.");
+  });
+}
 
 for (const underlying of ["healthy", "fault", "empty", "unknown", "unmapped"]) {
  for (const phase of ["local-toggle", "initial-prelit", "refresh-prelit",

@@ -856,28 +856,30 @@ for (const [action, warning] of [["IDENTIFY", "Bay 00: synthetic notice."], ["ID
 }
 
 test("only the person replaces a light notice, by acting or by picking another bay or shelf", () => {
-  const statusText = {textContent: "", dataset: {}};
+  const statusText = {textContent: "", dataset: {}}, detailLightNotice = {textContent: "", dataset: {}};
   const state = {selectedSystemId: "a", selectedEnclosureId: "one", selectedSlot: 0};
   const c = load(["currentUiScopeKey", "setStatus", "dropLightNoticeOfAnotherBay"], {
-    state, statusText, setTextIfChanged: (node, text) => { node.textContent = text; },
+    state, statusText, detailLightNotice, detailLedControls: {getBoundingClientRect: () => ({top: -1})}, setTextIfChanged: (node, text) => { node.textContent = text; },
   });
   const show = () => {
-    Object.assign(state, {selectedEnclosureId: "one", selectedSlot: 0});
-    c.setStatus("Light on. Synthetic notice.", "warning");
-    state.lightNotice = {scope: c.currentUiScopeKey(), slot: 0};
+    Object.assign(state, {selectedEnclosureId: "one", selectedSlot: 0, selectedStorageViewRuntimeId: ""});
+    c.setStatus("Light on. Synthetic notice.", "warning", false, {scope: c.currentUiScopeKey(), view: "", slot: 0, text: "Synthetic notice."});
+    assert.deepEqual([detailLightNotice.textContent, detailLightNotice.dataset.tone], ["Synthetic notice.", "warning"]);
   };
   show();
   c.setStatus("Refresh failed: synthetic", "error", true);
   c.dropLightNoticeOfAnotherBay();
   assert.deepEqual([statusText.textContent, statusText.dataset.tone], ["Light on. Synthetic notice.", "warning"]);
+  assert.equal(detailLightNotice.textContent, "Synthetic notice.");
   c.setStatus("Refreshing...");
+  assert.equal(detailLightNotice.textContent, "");
   c.setStatus("Up to date.", "info", true);
   assert.equal(statusText.textContent, "Up to date.");
-  for (const move of [{selectedSlot: 1}, {selectedEnclosureId: "two"}]) {
+  for (const move of [{selectedSlot: 1}, {selectedEnclosureId: "two"}, {selectedStorageViewRuntimeId: "view"}]) {
     show();
     Object.assign(state, move);
     c.dropLightNoticeOfAnotherBay();
-    assert.equal(statusText.textContent, "Ready.");
+    assert.deepEqual([statusText.textContent, detailLightNotice.textContent], ["Ready.", ""]);
   }
   for (const name of ["selectSlot", "clearSelectedSlot"]) assert.match(helpers.functionSource(source, name), /renderDetail\(\)/);
   assert.match(helpers.functionSource(source, "renderDetail"), /dropLightNoticeOfAnotherBay\(\)/);

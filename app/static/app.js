@@ -323,6 +323,7 @@
   const detailContent = document.getElementById("detail-content");
   const detailSecondary = document.getElementById("detail-secondary");
   const detailLedControls = document.getElementById("detail-led-controls");
+  const detailLightNotice = document.getElementById("detail-light-notice");
   const diskInventorySyncControls = document.getElementById("disk-inventory-sync-controls");
   const searchClearButton = document.getElementById("search-clear");
   const searchSummary = document.getElementById("search-summary");
@@ -3046,16 +3047,26 @@
   }
 
   // `automatic` messages never replace the notice of a light that needs a check.
-  function setStatus(message, tone = "info", automatic = false) {
+  function setStatus(message, tone = "info", automatic = false, lightNotice = null) {
     if (automatic && state.lightNotice) return;
-    state.lightNotice = null;
+    state.lightNotice = lightNotice;
+    const buttonTop = lightNotice?.text ? detailLedControls.getBoundingClientRect().top : -1;
     setTextIfChanged(statusText, message);
     statusText.dataset.tone = tone;
+    if (!detailLightNotice) return;
+    detailLightNotice.textContent = lightNotice?.text || "";
+    detailLightNotice.dataset.tone = tone;
+    if (buttonTop < 0 || buttonTop > window.innerHeight) return;
+    // The status line above can grow. Keep the tapped button still, and scroll only as far as the notice needs.
+    const moved = detailLedControls.getBoundingClientRect().top - buttonTop;
+    const below = detailLightNotice.getBoundingClientRect().bottom + 12 - moved - window.innerHeight;
+    window.scrollBy({ top: moved + Math.max(0, below), behavior: "instant" });
   }
 
   function dropLightNoticeOfAnotherBay() {
-    const { scope, slot } = state.lightNotice || {};
-    if (scope && (scope !== currentUiScopeKey() || ![null, slot].includes(state.selectedSlot))) setStatus("Ready.");
+    const { scope, view, slot } = state.lightNotice || {};
+    if (scope && (scope !== currentUiScopeKey() || view !== (state.selectedStorageViewRuntimeId || "")
+      || ![null, slot].includes(state.selectedSlot))) setStatus("Ready.");
   }
 
   function noteServerAppVersion(serverVersion) {
@@ -11200,8 +11211,10 @@
     const reportLocate = (message, tone) => {
       const stillCurrent = mutation.scope === currentUiScopeKey() && inventoryScopeMatchesSelection();
       const text = notice ? `${message} ${notice}` : message;
-      setStatus(stillCurrent || !originLabel ? text : `${originLabel}: ${text}`, notice ? "warning" : tone);
-      if (notice) state.lightNotice = { scope: currentUiScopeKey(), slot: state.selectedSlot };
+      const here = { scope: currentUiScopeKey(), view: state.selectedStorageViewRuntimeId || "", slot: state.selectedSlot };
+      const sameBay = stillCurrent && mutation.view === here.view && mutation.slot === here.slot;
+      setStatus(stillCurrent || !originLabel ? text : `${originLabel}: ${text}`, notice ? "warning" : tone, false,
+        notice || tone ? { ...here, text: sameBay ? notice || message : "" } : null);
     };
     let retainedSnapshot = null;
     let succeeded = false;
