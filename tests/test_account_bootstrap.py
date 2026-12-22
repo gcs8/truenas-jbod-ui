@@ -46,7 +46,7 @@ from app.services.slot_detail_store import SlotDetailStore
 from app.services.ssh_key_manager import SSHKeyManager
 from app.services.ssh_probe import SSHCommandResult, SSHProbe
 from app.services.system_setup import default_ssh_commands_for_platform
-from tests.account_bootstrap_fixture import SYNTHETIC_PUBLIC_KEY, BootstrapRemoteExecFixture, FakeProbe
+from tests.account_bootstrap_fixture import SCALE_MIDCLT, SYNTHETIC_PUBLIC_KEY, BootstrapRemoteExecFixture, FakeProbe
 from tests.sudo_policy_fixture import check_effective_arguments, policy_stubs, review_matrix
 
 
@@ -416,6 +416,13 @@ class ServiceAccountBootstrapServiceTests(unittest.TestCase):
             with self.subTest(platform=platform):
                 self.assertFalse(set(expected_reads[platform]) & set(expected_writes[platform]))
 
+    def test_scale_resolved_grants_survive_middleware_readback(self):
+        for requested in ([], ["sudo -n /usr/bin/sg_ses -p aes /dev/sg0"]):
+            for writes in (False, True):
+                commands = ServiceAccountBootstrapService._resolve_sudo_commands("scale", requested, allow_write_commands=writes)
+                for install in (False, True):
+                    self.assertLessEqual(set(commands), set(json.loads(account_bootstrap._replaceable("scale", install))))
+
     def test_default_policy_is_read_only_and_one_opt_in_adds_only_known_writes(self) -> None:
         for platform in ("core", "scale", "linux", "quantastor"):
             with self.subTest(platform=platform):
@@ -703,30 +710,11 @@ class BootstrapRemoteExecTests(BootstrapRemoteExecFixture):
         self.scale_user: dict[str, object] = {
             "id": 61, "uid": 3001, "username": "jbodmap", "home": SYNTHETIC_CORE_HOME,
             "local": True, "builtin": False, "immutable": False, "group": {"id": 42},
-            "groups": [], "sudo_commands": [], "sudo_commands_nopasswd": [], "sshpubkey": None,
+            "roles": [], "groups": [], "sudo_commands": [], "sudo_commands_nopasswd": [], "sshpubkey": None,
         }
         self.drift = {}
         self.save = "yes"
-        (root / "midclt").write_text(
-            f"#!{sys.executable}\n"
-            "import json, os, sys\n"
-            "from pathlib import Path\n"
-            "with open('calls', 'a') as log: print(json.dumps(sys.argv[1:]), file=log)\n"
-            "if sys.argv[1:3] == ['call', 'user.query']:\n"
-            "    row = json.loads(os.environ['ACCOUNT'])\n"
-            "    if row and Path('installed').exists():\n"
-            "        row.update(json.loads(Path('installed').read_text()))\n"
-            "        row.update(json.loads(os.environ['DRIFT']))\n"
-            "    print(json.dumps([{k: row[k] for k in json.loads(sys.argv[4])['select']}] if row else []))\n"
-            "elif sys.argv[1:3] == ['call', 'group.query']:\n"
-            "    groups = {'builtin_administrators': 17, 'builtin_readonly_administrators': 18}\n"
-            "    print(json.dumps([{'id': groups[json.loads(sys.argv[3])[0][2]]}]))\n"
-            "elif sys.argv[1:4] == ['call', 'user.update', '61']:\n"
-            "    if os.environ['SAVE'] == 'fail': sys.exit(1)\n"
-            "    saved = json.loads(Path('installed').read_text()) if Path('installed').exists() else {}\n"
-            "    Path('installed').write_text(json.dumps(saved | json.loads(sys.argv[4])))\n"
-            "else: sys.exit(1)\n"
-        )
+        (root / "midclt").write_text(f"#!{sys.executable}\n" + SCALE_MIDCLT)
         for name in ("mkdir", "chmod", "touch", "grep", "id", "chown"):
             (root / name).write_text('#!/bin/sh\necho "[]" >> calls\n')
         for stub in root.iterdir():
@@ -822,7 +810,7 @@ class BootstrapRemoteExecTests(BootstrapRemoteExecFixture):
         script = self.service._build_remote_script(payload, SYNTHETIC_PUBLIC_KEY)
         self.assertNotIn("sudoers.d", script)
         self.assertNotIn("useradd", script)
-        self.scale_user["groups"] = [18]  # builtin_readonly_administrators
+        self.scale_user.update(groups=[18], roles=["READONLY_ADMIN"])  # truenas_readonly_administrators
         result = self.service.bootstrap_service_account(payload)
         self.assertEqual(result["results"][0]["sudo_path"], "middleware")
         self.assertEqual(result["permission_target"], "midclt:user.update:61")
@@ -848,7 +836,11 @@ class BootstrapRemoteExecTests(BootstrapRemoteExecFixture):
         self.assertEqual(receipt.read_text(), "scale:read\n")
         self.assertEqual(json.loads((root / "installed").read_text())["sudo_commands_nopasswd"],
                          list(SUDO_COMMANDS_BY_PLATFORM["scale"]))
-        for self.drift in ({"id": 62}, {"home": SYNTHETIC_CORE_HOME + "-moved"}, {"sudo_commands_nopasswd": []}):
+        self.scale_user.pop("roles")
+        self.assertTrue(self.service.bootstrap_service_account(payload)["write_rules_installed"])
+        self.scale_user["roles"] = ["READONLY_ADMIN"]
+        for self.drift in ({"id": 62}, {"home": SYNTHETIC_CORE_HOME + "-moved"}, {"sudo_commands_nopasswd": []},
+                           {"roles": ["FULL_ADMIN"]}, {"groups": [44]}):
             with self.subTest(drift=self.drift):
                 (root / "installed").unlink()
                 with self.assertRaisesRegex(ValueError, "verify"):
@@ -864,8 +856,15 @@ class BootstrapRemoteExecTests(BootstrapRemoteExecFixture):
         root, payload, receipt = self.scale_fixture()
         account = dict(self.scale_user)
         calls = root / "calls"
+        legacy = {k: v for k, v in account.items() if k != "roles"}
         for changes, reason in (
             ({"immutable": True}, "immutable"), ({"uid": 950}, "UID 950"),
+            ({"roles": ["FULL_ADMIN"]}, "full admin"),
+            ({"roles": None}, "read.*roles"),
+            ({"roles": "FULL_ADMIN"}, "read.*roles"),
+            ({"roles": [1]}, "read.*roles"),
+            ({"group": {"id": 43}}, "group sudo"), ({"groups": [18, 44]}, "group sudo"),
+            ({"groups": [77]}, "verify"),
             ({"groups": [18, 17]}, "builtin_administrators"),
             ({"group": {"id": 17}}, "builtin_administrators"),
             ({"sudo_commands": ["/usr/bin/id"]}, "password-required"),
@@ -877,11 +876,29 @@ class BootstrapRemoteExecTests(BootstrapRemoteExecFixture):
                 self.scale_user = account | changes if changes is not None else {}
                 calls.unlink(missing_ok=True)
                 (root / "installed").unlink(missing_ok=True)
-                with self.assertRaisesRegex(ValueError, reason):
+                with self.assertRaisesRegex(ValueError, reason) as caught:
                     self.service.bootstrap_service_account(payload)
+                self.assertNotIn("Users and Groups", str(caught.exception))
                 self.assertFalse(receipt.exists())
                 for line in calls.read_text().splitlines():
                     self.assertIn(json.loads(line)[:2], (["call", "user.query"], ["call", "group.query"]))
+        for changes, reason in (
+            ({"groups": [44]}, "group sudo"),
+            ({"groups": [17]}, "builtin_administrators"),
+            ({"sudo_commands": ["/usr/bin/id"]}, "password-required"),
+        ):
+            with self.subTest(legacy_changes=changes):
+                self.scale_user = legacy | changes
+                (root / "installed").unlink(missing_ok=True)
+                with self.assertRaisesRegex(ValueError, reason):
+                    self.service.bootstrap_service_account(payload)
+                self.assertFalse((root / "installed").exists())
+        self.scale_user = account
+        (root / "missing-admin").touch()
+        with self.assertRaisesRegex(ValueError, "verify builtin_administrators") as caught:
+            self.service.bootstrap_service_account(payload)
+        self.assertNotIn("Users and Groups", str(caught.exception))
+        self.assertFalse((root / "installed").exists())
         (root / "midclt").unlink()
         with self.assertRaisesRegex(ValueError, "Linux"):
             self.service.bootstrap_service_account(payload)

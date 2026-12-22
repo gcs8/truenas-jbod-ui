@@ -138,7 +138,7 @@
             <p class="subtle action-note field-span">Passphrases preserve all spaces. Encrypted exports with history use <code>.tar.zst.enc</code> (restores on this app version and later) or <code>.7z</code>; other encrypted exports use <code>.7z</code>.</p>
           </div>
 
-          <div class="toggle-group">
+          <div class="toggle-group hidden">
             <label class="toggle">
               <input id="backup-export-stop-toggle" type="checkbox">
               <span>Pause the main UI and history while exporting (usually not needed)</span>
@@ -198,7 +198,7 @@
               </p>
             </div>
 
-            <div class="toggle-group">
+            <div class="toggle-group hidden">
               <label class="toggle">
                 <input id="debug-export-stop-toggle" type="checkbox">
                 <span>Pause the main UI and history while exporting (usually not needed)</span>
@@ -400,7 +400,7 @@
               </label>
               <p class="subtle action-note field-span proxmox-hide">
                 Credentials provided by the platform only to the main UI are not visible to Admin.
-                For QuantaStor discovery, enter the API password here if Admin has no saved password.
+                <span class="quantastor-only">For QuantaStor discovery, enter the API password here if Admin has no saved password.</span>
               </p>
               <p id="setup-api-secret-reentry-note" class="subtle action-note field-span secret-reentry-note hidden" role="status"></p>
             </div>
