@@ -3038,8 +3038,9 @@
     return true;
   }
 
-  // A new device name alone is not another disk (#525).
+  // A new device name alone is not another disk (#525), nor is an unread bay.
   function bayHoldsAnotherDisk(before, now) {
+    if (now && slotOccupancy(now) === "unknown") return false;
     if (smartDiskIdentity(before) || smartDiskIdentity(now)) return !savedSmartIdentityMatchesLive(before, now);
     return slotOccupancy(before) !== slotOccupancy(now) || (before?.device_name || "") !== (now?.device_name || "");
   }
@@ -4301,7 +4302,7 @@
     const liveEnclosureId = view.backing_enclosure_id || currentLiveEnclosureId();
     const usesLiveSlotHistory = Number.isInteger(slot.snapshot_slot) && !storageViewSlotIsManualOnly(slot)
       && storageViewSlotBayInEnclosure(slot, liveEnclosureId);
-    const identitySlot = getLiveBackedStorageViewSlot(view, slot) || slot;
+    const identitySlot = (state.storageViewsOutdated && getLiveBackedStorageViewSlot(view, slot)) || slot;
     return {
       slot: usesLiveSlotHistory ? slot.snapshot_slot : slot.slot_index,
       slot_label: slot.slot_label,
@@ -11053,7 +11054,7 @@
       if (!background) {
         setStatus("Up to date.");
       }
-      if (readback) setStatus(readback.light || "Up to date.", readback.light ? "warning" : "info");
+      if (readback && readback.scope === currentUiScopeKey()) setStatus(readback.light || "Up to date.", readback.light ? "warning" : "info");
     } catch (error) {
       if (completionIsCurrent && !completionIsCurrent()) {
         if (perfRun && state.uiPerf.currentRun?.id === perfRun.id) {
@@ -11075,7 +11076,7 @@
         renderHeatmapControls();
         setStatus(`Refresh failed: ${error.message || error}`, "error");
         // The bays are still hidden after a write: go on waiting for the server.
-        if (state.mappingReadback && busyReadRetryDelayMs(error) !== null) void refreshSnapshot(false, "mapping-readback");
+        if (state.mappingReadback && state.mappingReadback.scope === currentUiScopeKey() && busyReadRetryDelayMs(error) !== null) void refreshSnapshot(false, "mapping-readback");
       }
     } finally {
       state.refreshesInFlight = Math.max(0, state.refreshesInFlight - 1);
@@ -11568,10 +11569,13 @@
 
   function applyMappingChangeSnapshot(mutation, result) {
     const current = mutationContextIsCurrent(mutation);
-    if (!current && mutation.scope !== currentUiScopeKey()) {
+    const elsewhere = !current && mutation.scope !== currentUiScopeKey();
+    // Until the other shelf loads, the page still holds the written one's old bays.
+    if (elsewhere && mutation.scope !== JSON.stringify([state.snapshot?.selected_system_id || null, state.snapshot?.selected_enclosure_id || null])) {
       // Saved views belong to the system, so a write on another shelf outdates them too.
       if (mutation.systemId === state.selectedSystemId && !state.mappingReadback) {
         state.storageViewsOutdated = true;
+        if (state.selectedStorageViewRuntimeId && selectedSasFabricTrace()?.kind === "bay") syncSasFabricTraceToSlot(sasFabricBayForViewSlot(state.selectedSlot));
         renderAll();
         void fetchStorageViewRuntime(false, true);
       }
@@ -11580,13 +11584,14 @@
 
     // Also retire reads started *during* the write. A newer draft, selection
     // or refresh owns the UI, not this reply. Read its shelf again instead.
-    state.latestRefreshToken += 1;
+    if (!elsewhere) state.latestRefreshToken += 1;
     // readback_after_write puts its warning first in the fallback snapshot. The
     // write result alone also carries a warning about the locate light.
     const beforeChange = result.snapshot?.warnings?.[0];
     const stale = Boolean(beforeChange && result.warning?.endsWith(beforeChange));
     if (!current || stale) {
       state.mappingReadback = {
+        scope: mutation.scope,
         warning: stale ? result.warning : "Bay assignments changed. The bays are hidden until they are read again.",
         light: (stale ? result.warning.slice(0, -beforeChange.length) : result.warning || "").trim(),
       };
@@ -11604,7 +11609,7 @@
         state.mappingFormDirty = false;
         state.mappingFormScopeKey = null;
       }
-      void refreshSnapshot(false, "mapping-readback");
+      if (!elsewhere) void refreshSnapshot(false, "mapping-readback");
       return false;
     }
     applySnapshot(result.snapshot, true);

@@ -208,15 +208,20 @@ test("bay save refused for a disk change replaces Connections even if the view r
   expect(http.errors).toEqual([]);
 });
 
-for (const kind of ["nvme_carrier", "boot_devices", "manual"]) {
-  test(`${kind} keeps its reading during an ordinary refresh and after a failed read`, async ({ page }) => {
+for (const [kind, unread] of [["nvme_carrier"], ["boot_devices"], ["manual"], ["boot_devices", true]]) {
+  test(`${kind} keeps its reading during an ordinary refresh and after a failed read${unread ? " with an unread bay" : ""}`, async ({ page }) => {
     const http = await openBay(page, kind);
     const tile = page.locator('.slot-tile[data-slot="0"]');
     const label = await tile.textContent();
     const counts = await page.locator("#mapping-health-summary").textContent();
     let pending;
+    const snapshot = structuredClone(fixture.snapshot);
+    if (unread) {
+      Object.assign(snapshot.slots[0], { present: false, presence_known: false, state: "unknown",
+        device_name: null, serial: null, gptid: null, logical_unit_id: null });
+    }
     await page.route("**/api/storage-views?**", route => { pending = route; });
-    await page.route("**/api/inventory?**", route => route.fulfill({ json: fixture.snapshot }));
+    await page.route("**/api/inventory?**", route => route.fulfill({ json: snapshot }));
     await page.evaluate(() => smartTest.refreshSnapshot(true));
     await expect.poll(() => Boolean(pending)).toBe(true);
     await page.waitForFunction(() => !smartTest.state.sasFabric.loading);
