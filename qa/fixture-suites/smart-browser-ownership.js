@@ -250,6 +250,82 @@ test("manual-only bay withholds the old reading after restore and failed reload"
   expect(http.errors).toEqual([]);
 });
 
+test("a refused bay save keeps the refresh that was already running", async ({ page }) => {
+  const http = await openBay(page);
+  let refresh;
+  await page.route("**/api/inventory?**", route => { refresh = route; });
+  await page.route("**/api/slots/0/mapping?**", route => route.fulfill({ status: 403, json: { detail: "Refused." } }));
+  await page.evaluate(() => { void smartTest.refreshSnapshot(true); });
+  await expect.poll(() => Boolean(refresh)).toBe(true);
+  await page.locator(saveButton).click();
+  await expect(page.locator("#status-text")).toContainText("Refused.");
+  await refresh.fulfill({ json: http.snapshot });
+  await expect(page.locator("#detail-kv-grid")).toContainText("SANITIZED-OWNER-B");
+  expect(await bayHistory(page)).toBe("SANITIZED-OWNER-B");
+  expect(http.errors).toEqual([]);
+});
+
+test("Connections names no disk for a card slot whose old bay holds another disk", async ({ page }) => {
+  const http = await openBay(page, "boot_devices");
+  await page.evaluate(() => {
+    Object.assign(smartTest.state.storageViewsRuntime.views[0].slots[0], { snapshot_slot: 0, snapshot_enclosure_id: "enc-a" });
+  });
+  await page.route("**/api/storage-views?**", route => route.fulfill({ status: 500, json: { detail: "Unavailable" } }));
+  await page.evaluate(() => { void smartTest.refreshSnapshot(true); });
+  await expect(page.locator("#storage-view-runtime-retry")).toBeVisible();
+  await expect.poll(() => http.maps).toBeGreaterThan(0);
+  await expect(page.locator("#sas-fabric-inspector-body")).toHaveText("Storage view not yet verified.");
+  await expect(page.locator('.slot-tile[data-slot="0"]')).not.toContainText(/sdx|sdy|SANITIZED/);
+  expect(http.errors).toEqual([]);
+});
+
+test("a before-change answer is read again until the server is done and keeps the light warning", async ({ page }) => {
+  const http = await openBay(page);
+  const stale = "Saved. The bays shown are from before this change.";
+  let reads = 0;
+  await page.route("**/api/inventory?**", route => (++reads > 4 ? route.fulfill({ json: http.snapshot })
+    : route.fulfill({ status: 503, headers: { "Retry-After": "1" }, json: { detail: "Still refreshing." } })));
+  await page.route("**/api/slots/0/mapping?**", route => route.fulfill({ json: {
+    snapshot: { ...fixture.snapshot, warnings: [stale] }, warning: `The light is still on. ${stale}`,
+  } }));
+  await page.locator(saveButton).click();
+  await expect(page.locator("#inventory-scope-note")).toContainText(stale);
+  await expect(page.locator("main.content-grid")).toBeHidden();
+  await expect(page.locator("#detail-kv-grid")).toContainText("SANITIZED-OWNER-B", { timeout: 15000 });
+  await expect(page.locator("#status-text")).toHaveText("The light is still on.");
+  expect(http.errors).toEqual([]);
+});
+
+test("a bay save finishing on another shelf reads the system's saved views again", async ({ page }) => {
+  const http = await openBay(page, "manual");
+  const shelf = { ...http.snapshot.enclosures[0], id: "enc-b", label: "Shelf B" };
+  http.snapshot.enclosures.push(shelf);
+  await page.evaluate(added => { smartTest.state.snapshot.enclosures.push(added); smartTest.renderAll(); }, shelf);
+  await page.locator("#enclosure-select").selectOption("enclosure:enc-a");
+  await page.route("**/api/inventory?**", route => route.fulfill({ json: { ...http.snapshot,
+    selected_enclosure_id: new URL(route.request().url()).searchParams.get("enclosure_id") } }));
+  await page.route("**/api/storage-views?**", route => route.fulfill({ json: http.runtime }));
+  const views = () => page.waitForFunction(() => !smartTest.state.storageViewsRuntimeLoading);
+  await page.evaluate(() => smartTest.refreshSnapshot(true));
+  await views();
+  let save, reload;
+  await page.route("**/api/slots/0/mapping?**", route => { save = route; });
+  await page.locator('.slot-tile[data-slot="0"]').click();
+  await page.locator(saveButton).click();
+  await expect.poll(() => Boolean(save)).toBe(true);
+  await page.locator("#enclosure-select").selectOption("enclosure:enc-b");
+  await page.waitForFunction(() => smartTest.state.snapshot.selected_enclosure_id === "enc-b");
+  await views();
+  await page.route("**/api/storage-views?**", route => { reload = route; });
+  await save.fulfill({ json: { snapshot: http.snapshot } });
+  await expect.poll(() => Boolean(reload)).toBe(true);
+  const saved = page.locator('#enclosure-select option[value="view:saved-chassis"]');
+  await expect(saved).toBeDisabled();
+  await reload.fulfill({ json: http.runtime });
+  await expect(saved).toBeEnabled();
+  expect(http.errors).toEqual([]);
+});
+
 const knownLiveIdentity = {
   serial: "SANITIZED-OWNER-A", logical_unit_id: "SANITIZED-LUID", gptid: "synthetic-gptid-0",
 };

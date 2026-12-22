@@ -11074,6 +11074,8 @@
         renderHistoryPanel();
         renderHeatmapControls();
         setStatus(`Refresh failed: ${error.message || error}`, "error");
+        // The bays are still hidden after a write: go on waiting for the server.
+        if (state.mappingReadback && busyReadRetryDelayMs(error) !== null) void refreshSnapshot(false, "mapping-readback");
       }
     } finally {
       state.refreshesInFlight = Math.max(0, state.refreshesInFlight - 1);
