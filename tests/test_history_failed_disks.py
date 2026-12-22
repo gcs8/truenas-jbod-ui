@@ -1,0 +1,390 @@
+"""A failed disk that cannot be read stays failed, also after History restarts (#2063)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sqlite3
+import tempfile
+import time
+import unittest
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+from history_service import main as history_main
+from history_service.collector import HistoryCollector
+from history_service.config import HistorySettings
+from history_service.diagnostics import HistorySourceError
+from history_service.failed_disks import FailedDiskMemory, old_failures_notice
+from history_service.store import HistoryStore
+
+PLATFORMS = ("core", "scale", "linux", "quantastor", "esxi", "ipmi")
+START = datetime(2030, 1, 1, tzinfo=timezone.utc)
+FIRST_READ = "2030-01-01 00:05:00 UTC"
+OLD = f"1 failed disk has not been read again. This view keeps the result read at {FIRST_READ}."
+
+A = {"serial": "SANITIZED-A", "model": "SYN-1", "gptid": "syn-a", "persistent_id_label": "GPTID"}
+B = {"serial": "SANITIZED-B", "model": "SYN-1", "gptid": "syn-b", "persistent_id_label": "GPTID"}
+C = {"serial": "SANITIZED-C", "model": "SYN-1", "gptid": "syn-c", "persistent_id_label": "GPTID"}
+UNREAD = {"present": False, "presence_known": False, "state": "unknown"}
+EMPTY = {"present": False, "state": "empty"}
+NO_NAME = {"present": True, "state": "unknown"}
+Shelves = dict[str, dict[int, dict[str, Any]] | None]
+
+
+class Fleet:
+    """A made-up fleet behind the real collector and database. ``restart`` is a new process."""
+
+    def __init__(self, test: unittest.TestCase, platform: str = "linux") -> None:
+        temp = tempfile.TemporaryDirectory()
+        test.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.path = str(self.root / "history.db")
+        self.platform = platform
+        self.now = START
+        # system -> shelf -> bay -> slot fields. A shelf that is None does not answer.
+        self.systems: dict[str, Shelves] = {}
+        self.views: dict[str, list[dict[str, Any]]] = {}
+        self.failed = {"SANITIZED-B"}
+        self.silent: set[str | None] = set()
+        self.offline: set[str] = set()
+        self.sources: dict[str, dict[str, Any]] = {}
+        self.restart()
+
+    def restart(self) -> None:
+        self.store = HistoryStore(self.path)
+        self.history = HistoryCollector(HistorySettings(
+            sqlite_path=self.path, backup_dir=str(self.root / "backups"), long_term_backup_dir=None,
+            startup_grace_seconds=0,
+        ), self.store)
+        self.history._fetch_json_sync = self.reply  # type: ignore[method-assign]
+
+    def slots(self, system: str, shelf: str) -> list[dict[str, Any]]:
+        return [{"slot": slot, "present": True, "state": "healthy", **bay}
+                for slot, bay in (self.systems[system][shelf] or {}).items()]
+
+    def reply(self, path: str, params: dict, method: str, body: bytes | None, headers: dict, timeout: int) -> dict:
+        system = params.get("system_id") or next(iter(self.systems))
+        if system in self.offline:
+            raise HistorySourceError.unreachable("Synthetic host does not answer")
+        shelves = self.systems[system]
+        shelf = params.get("enclosure_id") or next(iter(shelves), None)
+        if path == "/api/inventory":
+            if shelf is not None and shelves[shelf] is None:
+                raise HistorySourceError.unreachable("Synthetic shelf does not answer")
+            over_ssh = self.platform in ("linux", "esxi")
+            return {
+                "systems": [{"id": name} for name in self.systems], "selected_system_id": system,
+                "selected_system_platform": self.platform, "selected_enclosure_id": shelf,
+                "enclosures": [{"id": name} for name in shelves],
+                "sources": self.sources.get(system) or {
+                    "api": {"enabled": not over_ssh and self.platform != "ipmi", "ok": True},
+                    "ssh": {"enabled": over_ssh, "ok": True, "required_ok": True},
+                    "bmc": {"enabled": self.platform == "ipmi", "ok": True},
+                },
+                "slots": self.slots(system, shelf) if shelf else [],
+            }
+        if path == "/api/storage-views":
+            return {"views": self.views.get(system, [])}
+        if path.endswith("smart-batch"):
+            wanted = json.loads(body or b"{}")["slots"]
+            if "storage-views" in path:
+                rows = {row["slot_index"]: row for view in self.views[system] for row in view["slots"]}
+            else:
+                rows = {row["slot"]: row for row in self.slots(system, shelf or "")}
+            return {"summaries": [{"slot": slot, "summary": self.smart(rows[slot].get("serial"))} for slot in wanted]}
+        raise AssertionError(path)
+
+    def smart(self, serial: str | None) -> dict[str, Any]:
+        if serial in self.silent or serial is None:
+            return {"available": False, "unavailable_reason": "unavailable"}
+        return {"available": True, "temperature_c": 30,
+                "smart_health_status": "FAILED" if serial in self.failed else "PASSED"}
+
+    def step(self, *, restart: bool = False, startup: bool = False) -> tuple[int, str | None]:
+        """One pass: the number of failed disks and what /healthz says, None for OK."""
+        if restart:
+            self.restart()
+        self.now += timedelta(minutes=5)
+        with patch("history_service.collector.utcnow", return_value=self.now):
+            try:
+                asyncio.run(self.history.run_once(force_fast=True, include_due_intervals=False,
+                                                  cached_root_only=startup))
+            except HistorySourceError:
+                pass
+        return self.said()
+
+    def said(self) -> tuple[int, str | None]:
+        with (patch.object(history_main, "collector", self.history), patch.object(history_main, "store", self.store),
+              patch.object(history_main, "startup_failure_reason", None)):
+            health = json.loads(asyncio.run(history_main.healthz()).body)
+        if health["status"] == "ok":
+            assert health["detail"] is None
+        return health["collector"]["last_smart_failure_evidence_disks"], health["detail"]
+
+
+class FailedDiskTests(unittest.TestCase):
+    def assert_old(self, said: tuple[int, str | None]) -> None:
+        self.assertEqual(said[0], 1)
+        self.assertIn(OLD, said[1] or "OK")
+
+    def fleet(self, shelves: Shelves | None = None, platform: str = "linux", **systems: Shelves) -> Fleet:
+        """Bay 1 of ``s1`` holds the failed disk B, which the first pass reads."""
+        fleet = Fleet(self, platform)
+        fleet.systems = {"s": shelves or {"s1": {0: A, 1: B, 2: C}}, **systems}
+        self.assertEqual(fleet.step(), (1, None))
+        return fleet
+
+    def test_not_reading_a_failed_disk_changes_nothing_on_any_platform(self) -> None:
+        def bay(fleet: Fleet) -> None:
+            fleet.systems["s"]["s1"][1] = UNREAD
+
+        def present_without_an_answer(fleet: Fleet) -> None:
+            fleet.silent = {"SANITIZED-B"}
+
+        def present_without_its_serial(fleet: Fleet) -> None:
+            fleet.systems["s"]["s1"][1] = NO_NAME
+
+        def shelf(fleet: Fleet) -> None:
+            fleet.systems["s"] = {"s0": {0: C}, "s1": None}
+
+        def shelf_not_listed(fleet: Fleet) -> None:
+            fleet.systems["s"] = {"s0": {0: C}}
+
+        def host(fleet: Fleet) -> None:
+            fleet.systems = {"other": {"o1": {0: C}}, "s": {"s1": {}}}
+            fleet.offline = {"s"}
+
+        def default_host(fleet: Fleet) -> None:
+            fleet.offline = {"s"}
+
+        for platform in PLATFORMS:
+            for change in (bay, present_without_an_answer, present_without_its_serial, shelf, shelf_not_listed,
+                           host, default_host):
+                for restart in (True, False) if platform == "core" else (True,):
+                    with self.subTest(platform=platform, unread=change.__name__, restart=restart):
+                        fleet = self.fleet(platform=platform)
+                        change(fleet)
+                        self.assert_old(fleet.step(restart=restart, startup=restart))
+                        self.assert_old(fleet.step())
+                        self.assert_old(fleet.step(restart=restart))
+
+    def test_a_reading_of_the_disk_or_its_bay_ends_the_failure(self) -> None:
+        shelf = "s1"
+
+        def healthy(fleet: Fleet) -> None:
+            fleet.systems["s"][shelf][1] = B
+            fleet.failed = set()
+
+        def pulled(fleet: Fleet) -> None:
+            fleet.systems["s"][shelf][1] = EMPTY
+
+        def replaced(fleet: Fleet) -> None:
+            fleet.systems["s"][shelf][1] = {**A, "serial": "SANITIZED-D", "gptid": "syn-d"}
+
+        def healthy_in_another_bay(fleet: Fleet) -> None:
+            fleet.systems["s"][shelf][3] = B
+            fleet.failed = set()
+
+        def healthy_in_another_shelf(fleet: Fleet) -> None:
+            fleet.systems["s"] = {"s2": {5: B}}
+            fleet.failed = set()
+
+        def healthy_in_another_system(fleet: Fleet) -> None:
+            fleet.systems["t"] = {"t1": {5: {**B, "gptid": "other", "persistent_id_label": "WWN"}}}
+            fleet.failed = set()
+
+        def system_removed(fleet: Fleet) -> None:
+            fleet.systems = {"t": {"t1": {0: C}}}
+
+        for platform in PLATFORMS:
+            for end in (healthy, pulled, replaced, healthy_in_another_bay, healthy_in_another_shelf,
+                        healthy_in_another_system, system_removed):
+                for restart in (True, False) if platform == "core" else (True,):
+                    with self.subTest(platform=platform, end=end.__name__, restart=restart):
+                        fleet = self.fleet(platform=platform)
+                        fleet.systems["s"][shelf][1] = UNREAD
+                        self.assert_old(fleet.step(restart=restart))
+                        end(fleet)
+                        self.assertEqual(fleet.step(restart=restart), (0, None))
+                        # Nothing brings it back: not the unread bay, not a restart.
+                        if "s" in fleet.systems:
+                            fleet.systems["s"] = {"s0": {0: C}, "s1": {0: A, 1: UNREAD}}
+                        self.assertEqual(fleet.step(restart=True), (0, None))
+
+    def test_the_failed_disk_moved_and_still_failing_counts_once_where_it_is(self) -> None:
+        fleet = self.fleet()
+        fleet.systems["s"]["s1"][1] = UNREAD
+        fleet.systems["t"] = {"t1": {5: {**B, "gptid": "other", "persistent_id_label": "WWN"}}}
+        self.assertEqual(fleet.step(restart=True), (1, None))
+        fleet.systems["t"]["t1"][5] = EMPTY
+        self.assertEqual(fleet.step(), (0, None))
+
+    def test_a_disk_that_two_systems_share_counts_once_and_ends_for_both(self) -> None:
+        for now_in_the_bay in (EMPTY, {**A, "serial": "SANITIZED-D", "gptid": "syn-d"}):
+            with self.subTest(now_in_the_bay):
+                fleet = self.fleet(t={"t1": {1: B}})
+                fleet.offline = {"t"}
+                self.assertEqual(fleet.step()[0], 1)
+                fleet.systems["s"]["s1"][1] = now_in_the_bay
+                self.assertEqual(fleet.step(restart=True)[0], 0)
+
+    def test_a_changed_enclosure_id_loses_nothing_until_the_bays_are_read(self) -> None:
+        for bays, count in (({0: A, 1: B, 2: C}, 1), ({0: A, 1: EMPTY, 2: C}, 0),
+                            ({0: A, 1: {**B, "serial": "SANITIZED-D", "gptid": "syn-d"}, 2: C}, 0)):
+            for restart in (False, True):
+                with self.subTest(bays=bays, restart=restart):
+                    fleet = self.fleet()
+                    fleet.systems["s"] = {"new-id": dict.fromkeys(range(3), UNREAD)}
+                    self.assert_old(fleet.step(restart=restart))
+                    self.assert_old(fleet.step())
+                    fleet.systems["s"] = {"new-id": bays}
+                    self.assertEqual(fleet.step(restart=restart), (count, None))
+
+    def test_an_esxi_default_system_without_storcli_is_not_ok_after_a_restart(self) -> None:
+        missing = {"ssh": {"enabled": True, "ok": False, "required_ok": False, "unavailable_reason": "storcli_missing"}}
+        for shelf in ("s1", "new-id"):
+            with self.subTest(shelf):
+                fleet = self.fleet(platform="esxi")
+                fleet.sources = {"s": missing}
+                fleet.systems["s"] = {shelf: dict.fromkeys(range(3), UNREAD)}
+                self.assert_old(fleet.step(restart=True, startup=True))
+                self.assert_old(fleet.step())
+        # No failure is recorded, but the disks were: the first pass says so, too.
+        fleet = Fleet(self, "esxi")
+        fleet.systems, fleet.failed = {"s": {"s1": {0: A}}}, set()
+        self.assertEqual(fleet.step(), (0, None))
+        fleet.sources = {"s": missing}
+        self.assertRegex(fleet.step(restart=True, startup=True)[1] or "OK", "scopes were unavailable")
+
+    def test_the_failure_is_known_before_the_first_pass(self) -> None:
+        fleet = self.fleet()
+        fleet.restart()
+
+        async def start_and_stop() -> tuple[int, str | None]:
+            with patch.object(fleet.history, "_run_loop", new=lambda: asyncio.sleep(0)):
+                await fleet.history.start()
+                await fleet.history.stop()
+            return fleet.history.last_smart_failure_evidence_disks, fleet.history.degraded_reason()
+
+        self.assertEqual(asyncio.run(start_and_stop()), (1, OLD))
+        # A failed disk that can be read is an ordinary current result again.
+        self.assertEqual(fleet.step(restart=True, startup=True), (1, None))
+
+    def test_a_lookup_that_fails_never_reads_as_no_failed_disk(self) -> None:
+        fleet = self.fleet()
+        fleet.systems["s"]["s1"][1] = UNREAD
+        fleet.history._failed_disks.forget()
+        with patch.object(fleet.store, "_read_connection", side_effect=sqlite3.OperationalError("synthetic")):
+            with self.assertRaises(sqlite3.OperationalError):
+                fleet.step()
+        self.assertEqual(fleet.said()[0], 1)
+
+    def test_a_disk_moved_out_of_a_shelf_that_is_off_does_not_rename_the_shelf(self) -> None:
+        fleet = self.fleet({"s1": {0: A, 1: B}})
+        fleet.systems["s"] = {"s0": {0: A, 1: C}}
+        self.assert_old(fleet.step(restart=True))
+
+    def test_a_padded_serial_number_is_not_another_disk(self) -> None:
+        for lun, count in (("0x5000000000000001", 1), ("0x5000000000000002", 0)):
+            with self.subTest(lun):
+                fleet = self.fleet({"s1": {0: A, 1: {**B, "logical_unit_id": "0x5000000000000001"}}})
+                fleet.systems["s"]["s1"][1] = {"serial": "SANITIZED-B000", "logical_unit_id": lun}
+                fleet.silent = {"SANITIZED-B000"}
+                self.assertEqual(fleet.step(restart=True)[0], count)
+
+    def test_a_storage_view_follows_the_configuration_and_never_ends_a_shelf_failure(self) -> None:
+        view = {"id": "v", "label": "View", "source": "inventory_binding",
+                "slots": [{"slot_index": 0, "occupied": True, **B}]}
+        fleet = Fleet(self)
+        fleet.systems, fleet.views = {"s": {"s1": {0: A, 1: B}}}, {"s": [view]}
+        self.assertEqual(fleet.step(), (1, None))
+        fleet.systems["s"]["s1"][1] = UNREAD
+        fleet.views = {"s": [{**view, "slots": [{"slot_index": 0, "occupied": True, **C}]}]}
+        self.assert_old(fleet.step(restart=True))
+        # A disk that only the view shows is gone with the view.
+        fleet = Fleet(self)
+        fleet.systems, fleet.views = {"s": {"s1": {0: A}}}, {"s": [view]}
+        self.assertEqual(fleet.step(), (1, None))
+        fleet.views = {}
+        self.assertEqual(fleet.step(restart=True), (0, None))
+
+    def test_an_answer_without_a_result_does_not_end_the_failure(self) -> None:
+        fleet = self.fleet()
+        unknown = {"available": True, "smart_health_status": "UNKNOWN", "temperature_c": 30}
+        with patch.object(fleet, "smart", return_value=unknown):
+            self.assert_old(fleet.step(restart=True))
+
+    def test_a_healthy_reading_in_the_bay_ends_it_without_a_serial_number(self) -> None:
+        fleet = self.fleet()
+        fleet.systems["s"]["s1"][1] = NO_NAME
+        healthy = {"available": True, "smart_health_status": "PASSED", "temperature_c": 30}
+        with patch.object(fleet, "smart", return_value=healthy):
+            self.assertEqual(fleet.step(restart=True), (0, None))
+
+    def test_a_bay_missing_from_the_list_ends_it_only_when_every_source_answered(self) -> None:
+        for answered in (True, False):
+            with self.subTest(answered=answered):
+                fleet = self.fleet(platform="core")
+                del fleet.systems["s"]["s1"][1]
+                fleet.sources = {"s": {"api": {"enabled": True, "ok": True}, "ssh": {"enabled": True, "ok": answered}}}
+                self.assertEqual(fleet.step(restart=True)[0], 0 if answered else 1)
+
+    def test_fresh_and_older_databases_raise_no_alarm(self) -> None:
+        fleet = Fleet(self)
+        fleet.systems = {"s": {"s1": {0: A, 1: UNREAD}}}
+        self.assertEqual(fleet.step(), (0, None))
+        # A database from before this change has the bays and no recorded result.
+        fleet = self.fleet()
+        with closing(sqlite3.connect(fleet.path)) as connection, connection:
+            connection.execute("DELETE FROM history_maintenance_state")
+            connection.execute("INSERT INTO history_maintenance_state VALUES ('failed_disk:[', '', 'ready')")
+        fleet.systems["s"]["s1"][1] = UNREAD
+        self.assertEqual(fleet.step(restart=True), (0, None))
+
+    def test_a_copy_that_waited_reads_the_failures_again(self) -> None:
+        fleet = self.fleet()
+        waited = fleet.history
+        fleet.restart()
+        fleet.failed = set()
+        self.assertEqual(fleet.step(), (0, None))
+        fleet.systems["s"]["s1"][1] = UNREAD
+        note = json.dumps({"last_success_at": "2030-01-01T00:10:00+00:00"})
+        with patch.object(waited._collector_lock, "read_note", return_value=note):
+            waited._follow_collecting_copy()
+        fleet.history = waited
+        self.assertEqual(fleet.step(), (0, None))
+
+    def test_the_lookup_stays_small_with_a_thousand_failed_bays(self) -> None:
+        fleet = Fleet(self)
+        names = [f"SANITIZED-{number}" for number in range(1000)]
+        fleet.failed = set(names)
+        fleet.systems = {"s": {"s1": {slot: {"serial": name, "model": "SYN-1"} for slot, name in enumerate(names)}}}
+        self.assertEqual(fleet.step(), (1000, None))
+        started = time.perf_counter()
+        memory = FailedDiskMemory(fleet.store)
+        memory.load()
+        self.assertLess(time.perf_counter() - started, 2.0)
+        self.assertEqual(memory.summary()[:2], (1000, 1000))
+
+    def test_the_page_says_how_many_disks_failed_and_how_old_that_is(self) -> None:
+        old = {"last_smart_failure_unread_disks": 1, "last_smart_failure_unread_at": "2030-01-01T00:05:00+00:00"}
+        for status, text in (
+            ({}, "not recorded"),
+            ({"last_smart_failure_evidence_disks": 0}, "not read"),
+            ({"last_smart_failure_evidence_disks": 0, "last_smart_failure_evidence_at": "x"}, "none"),
+            ({"last_smart_failure_evidence_disks": 2}, "2"),
+            ({"last_smart_failure_evidence_disks": 2, **old}, f"2. {OLD}"),
+        ):
+            with self.subTest(text):
+                self.assertEqual(history_main.failed_disks_label(status), text)
+        self.assertEqual(old_failures_notice(3, "2030-01-01T00:05:00+00:00"),
+                         "3 failed disks have not been read again. This view keeps the results, "
+                         f"the oldest read at {FIRST_READ}.")
+
+
+if __name__ == "__main__":
+    unittest.main()

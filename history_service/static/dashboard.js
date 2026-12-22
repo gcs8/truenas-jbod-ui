@@ -95,6 +95,19 @@
     return parts.join(" ");
   }
 
+  // #2063: a failed disk that was not read again keeps its result, with the date.
+  function failedDisksLabel(collector) {
+    const count = collector.last_smart_failure_evidence_disks;
+    if (!Number.isInteger(count)) return "not recorded";
+    if (count === 0) return collector.last_smart_failure_evidence_at ? "none" : "not read";
+    const old = collector.last_smart_failure_unread_disks;
+    if (!Number.isInteger(old) || old < 1) return String(count);
+    const readAt = formatTimestamp(collector.last_smart_failure_unread_at, "an unknown time");
+    return old === 1
+      ? `${count}. 1 failed disk has not been read again. This view keeps the result read at ${readAt}.`
+      : `${count}. ${old} failed disks have not been read again. This view keeps the results, the oldest read at ${readAt}.`;
+  }
+
   function collectionInventoryLabel(value) {
     if (value === true) {
       return "fresh inventory";
@@ -222,6 +235,11 @@
     document.getElementById("status-last-skipped-scopes")?.classList?.toggle(
       "status-error",
       skippedLabel !== "none" && skippedLabel !== "not recorded",
+    );
+    setText("status-failed-disks", failedDisksLabel(collector));
+    document.getElementById("status-failed-disks")?.classList?.toggle(
+      "status-error",
+      collector.last_smart_failure_evidence_disks > 0,
     );
     setText("status-last-fast-metrics-at", formatTimestamp(collector.last_fast_metrics_at));
     setText("status-last-slow-metrics-at", formatTimestamp(collector.last_slow_metrics_at));

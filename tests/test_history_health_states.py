@@ -121,7 +121,9 @@ class DegradedDefinitionTests(unittest.TestCase):
             asyncio.run(restarted.run_once(force_fast=True, include_due_intervals=False))
         self.assertEqual(restarted.degraded_reason(), "Some history inventory scopes were unavailable; collection was partial.")
         self.assertIsNone(restarted.last_smart_evidence_at)
-        self.assertIsNone(restarted.last_smart_failure_evidence_at)
+        # The failure is known again after the restart, with its old date (#2063).
+        self.assertEqual(restarted.last_smart_failure_evidence_disks, 1)
+        self.assertEqual(restarted.last_smart_failure_evidence_at, first.last_smart_failure_evidence_at)
         self.assertIsNone(restarted.last_temperature_evidence_at)
 
         with patch.object(restarted, "_enumerate_scopes", return_value=[esx_missing, nvr]):

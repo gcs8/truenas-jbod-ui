@@ -323,11 +323,11 @@ These gauges use only the `service` label:
 | `truenas_jbod_ui_history_collection_consecutive_failures` | Current consecutive background failure count |
 | `truenas_jbod_ui_history_collection_failure_backoff_seconds` | Retry delay after the latest failure |
 | `truenas_jbod_ui_history_collection_failure_backoff_max_seconds` | Configured retry-delay limit |
-| `truenas_jbod_ui_history_smart_failure_evidence_disks` | Deduplicated disks with SMART or predictive-failure evidence in the latest complete evidence pass |
+| `truenas_jbod_ui_history_smart_failure_evidence_disks` | Deduplicated disks whose last SMART reading had failure or predictive-failure evidence, also when that reading is old |
 | `truenas_jbod_ui_history_max_temperature_celsius` | Maximum disk temperature in the latest complete evidence pass |
 | `truenas_jbod_ui_history_smart_evidence_timestamp_seconds` | Completion time of the evidence pass represented by the SMART and temperature gauges |
 
-The collector deduplicates references to the same physical disk. It updates SMART failure count and maximum temperature only after a complete evidence pass. When a pass is partial, it retains the last complete values and timestamp instead of clearing failure evidence.
+The collector deduplicates references to the same physical disk. The failed-disk count follows each disk's own last reading and survives a restart (see [Failed disks that cannot be read](History-Maintenance-and-Recovery#failed-disks-that-cannot-be-read)). It updates the maximum temperature and the evidence time only after a complete evidence pass. When a pass is partial, it retains the last complete values and timestamp instead of clearing failure evidence.
 
 ### Prometheus example
 

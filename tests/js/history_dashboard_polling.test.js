@@ -359,6 +359,29 @@ test(`skipped scopes ${recoveryFixture}: health names each skipped scope and its
   }
 });
 
+test("the page says when the failed-disk result is old and when it was read (#2063)", async () => {
+  const readAt = "2030-01-01T00:05:00+00:00";
+  const local = new Date(readAt).toLocaleString();
+  const d = recoveryDashboard({ initial: { collector_running: true } });
+  const known = { last_smart_failure_evidence_at: readAt, last_smart_failure_unread_at: readAt };
+  for (const [collector, text, warning] of [
+    [{}, "not recorded", false],
+    [{ last_smart_failure_evidence_disks: 0 }, "not read", false],
+    [{ ...known, last_smart_failure_evidence_disks: 0, last_smart_failure_unread_disks: 0 }, "none", false],
+    [{ ...known, last_smart_failure_evidence_disks: 2, last_smart_failure_unread_disks: 0 }, "2", true],
+    [{ ...known, last_smart_failure_evidence_disks: 2, last_smart_failure_unread_disks: 1 },
+      `2. 1 failed disk has not been read again. This view keeps the result read at ${local}.`, true],
+    [{ ...known, last_smart_failure_evidence_disks: 2, last_smart_failure_unread_disks: 2 },
+      `2. 2 failed disks have not been read again. This view keeps the results, the oldest read at ${local}.`, true],
+  ]) {
+    const index = d.requests.length;
+    d.poll.pollCollectorStatus();
+    await d.reply(index, { status: "ok", collector: { collector_running: true, ...collector } });
+    assert.equal(d.element("status-failed-disks").textContent, text);
+    assert.equal(d.element("status-failed-disks").classList.contains("status-error"), warning);
+  }
+});
+
 test("status template uses semantic terms and plain labels", () => {
   const template = fs.readFileSync(path.resolve(__dirname, "../../history_service/templates/dashboard.html"), "utf8");
   assert.match(template, /<dl/);

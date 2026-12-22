@@ -33,6 +33,13 @@ from history_service.scope_enumeration import (
     skip_entry,
     skipped_scope_entry,
 )
+from history_service.failed_disks import (
+    FailedDiskMemory,
+    old_failures_notice,
+    smart_evidence_disk_key,
+    smart_summary_has_failure_health_evidence,
+    smart_summary_indicates_failure,
+)
 from history_service.diagnostics import (
     COLLECTION_FAILURE_CONTEXT_ATTRIBUTE,
     COLLECTION_FAILURE_EVENT,  # noqa: F401
@@ -114,15 +121,6 @@ TOPOLOGY_FIELDS = ("pool_name", "vdev_name", "topology_label")
 TOPOLOGY_CHANGE_CONFIRMATION_COUNT = 2
 MASS_TOPOLOGY_DEGRADATION_MIN_SLOTS = 4
 MASS_TOPOLOGY_DEGRADATION_RATIO = 0.25
-SMART_FAILURE_STATUSES = {
-    "BAD",
-    "CRITICAL",
-    "FAIL",
-    "FAILED",
-    "FAILING",
-    "FAULT",
-    "OFFLINE",
-}
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -164,6 +162,8 @@ SHARED_PASS_FIELDS = (
     "last_slow_metrics_at",
     "last_smart_failure_evidence_disks",
     "last_smart_failure_evidence_at",
+    "last_smart_failure_unread_disks",
+    "last_smart_failure_unread_at",
     "last_max_temperature_celsius",
     "last_temperature_evidence_at",
     "last_smart_evidence_at",
@@ -270,15 +270,21 @@ class HistoryCollector:
         self.background_backoff_delay_seconds: int = 0
         self.background_backoff_until: datetime | None = None
         self.last_smart_failure_evidence_disks: int = 0
+        # Failed disks the last full SMART pass could not read again, and the
+        # time of the oldest of those readings (#2063).
+        self.last_smart_failure_unread_disks: int = 0
+        self.last_smart_failure_unread_at: str | None = None
+        self._failed_disks = FailedDiskMemory(store)
+        self._configured_system_ids: set[str | None] | None = None
         self.last_max_temperature_celsius: float | None = None
         self.last_smart_failure_evidence_at: str | None = None
         self.last_temperature_evidence_at: str | None = None
         self.last_smart_evidence_at: str | None = None
-        # Per-disk evidence behind the two aggregates above, keyed like
-        # smart_evidence_expected: (failed or temperature, observed at). A disk
-        # in an unread bay keeps only its own entry; a disk in no current scope
-        # is dropped when the aggregate is next replaced (#1218).
-        self._smart_failure_by_disk: dict[str, tuple[bool, str]] = {}
+        # When each disk's SMART result was read, and its temperature with that
+        # time, keyed like smart_evidence_expected. A disk in an unread bay
+        # keeps only its own entry; a disk in no current scope is dropped when
+        # the aggregate is next replaced (#1218). Failed disks stay longer.
+        self._smart_failure_by_disk: dict[str, str] = {}
         self._smart_temperature_by_disk: dict[str, tuple[float, str]] = {}
         self._scope_enumeration_complete = True
         self._scope_collection_degraded_reason: str | None = None
@@ -332,6 +338,11 @@ class HistoryCollector:
             return
         self._stopping.clear()
         self._index_build_stopping.clear()
+        try:
+            await asyncio.to_thread(self._failed_disks.load)
+        except Exception:  # noqa: BLE001 - every pass looks them up again before it reports anything.
+            logger.warning("Could not look up the failed disks yet.", exc_info=True)
+        self._publish_failed_disks()
         self._task = asyncio.create_task(self._run_loop(), name="history-collector")
         set_history_collector_running(HISTORY_METRICS_SERVICE_NAME, True)
 
@@ -403,6 +414,7 @@ class HistoryCollector:
                 self._pause_for_damage(exc)
             raise
         finally:
+            self._publish_failed_disks()
             self.last_collection_duration_seconds = round(time.perf_counter() - collection_started_monotonic, 3)
             self.last_collection_inventory_forced = self.current_collection_inventory_forced
             self.last_collection_stage_timings = list(self.current_collection_stage_timings)
@@ -412,6 +424,11 @@ class HistoryCollector:
             self.current_collection_inventory_forced = None
             self.current_collection_stage_timings = []
             self._run_lock.release()
+
+    def _publish_failed_disks(self) -> None:
+        if (summary := self._failed_disks.summary()) is not None:
+            (self.last_smart_failure_evidence_disks, self.last_smart_failure_unread_disks,
+             self.last_smart_failure_unread_at) = summary
 
     async def _run_once_unlocked(
         self,
@@ -447,7 +464,6 @@ class HistoryCollector:
         smart_evidence_expected: set[str] = set()
         smart_failure_health_observed: set[str] = set()
         smart_temperature_observed: set[str] = set()
-        smart_failure_evidence: set[str] = set()
         smart_temperatures: dict[str, float] = {}
         smart_evidence_unread: set[str] = set()
         storcli_unread: set[str] = set()
@@ -465,6 +481,8 @@ class HistoryCollector:
         if cached_root_only and not force_inventory:
             enumerate_kwargs["cached_root_only"] = True
         self._scope_enumeration_complete = True
+        root_only = bool(enumerate_kwargs.get("cached_root_only"))
+        reading = self._failed_disks.begin_pass(full=(collect_fast or collect_slow) and not root_only)
         self._enter_failure_stage("inventory_read")
         scopes = await self._enumerate_scopes(**enumerate_kwargs)
         self._enter_failure_stage("scope_enumeration")
@@ -472,7 +490,6 @@ class HistoryCollector:
         # tiers alone cannot prove that a degraded SSH bay map kept its disks.
         skip_reasons = [self._scope_history_skip_reason(scope) for scope in scopes]
         untrusted_scopes = [scope for scope, reason in zip(scopes, skip_reasons, strict=True) if reason is not None]
-        root_only = bool(enumerate_kwargs.get("cached_root_only"))
         self._publish_skipped_scopes(scopes, skip_reasons, root_only=root_only)
         for scope in untrusted_scopes:
             self._clear_pending_topology_changes_for_scope(scope.system_id, scope.enclosure_id)
@@ -511,7 +528,7 @@ class HistoryCollector:
             self._set_collection_activity(f"recording {scope_label} ({scope_index}/{len(scopes)})")
             skip_reason = skip_reasons[scope_index - 1]
             if skip_reason is not None:
-                if skip_reason == "storcli_missing" and not root_only:
+                if skip_reason == "storcli_missing":
                     recorded = self.store.get_slot_states(scope.system_id, scope.enclosure_id)
                     storcli_unread.update(
                         self._smart_evidence_disk_key(disk)
@@ -542,6 +559,7 @@ class HistoryCollector:
             slot_state_started = time.perf_counter()
             self._raise_if_stopping()
             self._record_slot_changes(slot_records, observed_at)
+            reading.add_bays(scope, slot_records)
             self._record_collection_stage(
                 "db.slot_state",
                 time.perf_counter() - slot_state_started,
@@ -657,11 +675,10 @@ class HistoryCollector:
                 if summary.get("unavailable_since"):
                     # A retained value neither clears a SMART alert nor dates a new one.
                     summary = {**summary, "temperature_c": None, "smart_health_status": None, "predictive_errors": None}
+                reading.add_smart(record, summary, observed_at)
                 evidence_key = self._smart_evidence_disk_key(record)
                 if self._smart_summary_has_failure_health_evidence(summary):
                     smart_failure_health_observed.add(evidence_key)
-                    if self._smart_summary_indicates_failure(summary):
-                        smart_failure_evidence.add(evidence_key)
                 temperature = self._smart_summary_temperature(summary)
                 if temperature is not None:
                     smart_temperature_observed.add(evidence_key)
@@ -705,6 +722,11 @@ class HistoryCollector:
                 },
             )
 
+        self._failed_disks.end_pass(
+            reading, scopes, skip_reasons, self._unreadable_scopes,
+            configured=self._configured_system_ids, root_only=root_only,
+        )
+        self._publish_failed_disks()
         if self._scope_enumeration_complete and not root_only:
             # A complete census is authoritative: a scope that left it owes nothing.
             census_keys = {(scope.system_id, scope.enclosure_id) for scope in scopes}
@@ -729,24 +751,21 @@ class HistoryCollector:
             failure_at = dict.fromkeys(smart_failure_health_observed, observed_at)
             temperature_at = dict.fromkeys(smart_temperature_observed, observed_at)
             for key in (smart_evidence_unread | storcli_unread) - smart_evidence_expected:
-                if (failure := self._smart_failure_by_disk.get(key)) is not None:
+                if (failure_read_at := self._smart_failure_by_disk.get(key)) is not None:
                     smart_failure_health_observed.add(key)
-                    if failure[0]:
-                        smart_failure_evidence.add(key)
-                    failure_at[key] = failure[1]
+                    failure_at[key] = failure_read_at
                 if (temperature := self._smart_temperature_by_disk.get(key)) is not None:
                     smart_temperature_observed.add(key)
                     smart_temperatures[key] = temperature[0]
                     temperature_at[key] = temperature[1]
+            for disk in self._failed_disks.disks:
+                key = self._smart_evidence_disk_key(disk)
+                smart_failure_health_observed.add(key)
+                failure_at[key] = disk.read_at
             evidence_disks = smart_evidence_expected | storcli_unread
             if evidence_disks.issubset(smart_failure_health_observed):
-                self._smart_failure_by_disk = {
-                    key: (key in smart_failure_evidence, failure_at[key]) for key in smart_failure_health_observed
-                }
-                self.last_smart_failure_evidence_disks = len(smart_failure_evidence)
-                self.last_smart_failure_evidence_at = min(
-                    [observed_at, *(at for _failed, at in self._smart_failure_by_disk.values())]
-                )
+                self._smart_failure_by_disk = failure_at
+                self.last_smart_failure_evidence_at = min([observed_at, *failure_at.values()])
             if evidence_disks.issubset(smart_temperature_observed):
                 self._smart_temperature_by_disk = {
                     key: (value, temperature_at[key])
@@ -863,15 +882,14 @@ class HistoryCollector:
                 backup_at=retention_backup_at,
             )
         self._enter_failure_stage("completion")
-        if not root_only:
-            if not has_trusted_scopes and untrusted_scopes:
-                self._scope_collection_degraded_reason = "No bays could be read because StorCLI is not installed on ESXi."
-            elif storcli_unread - (self._smart_failure_by_disk.keys() & self._smart_temperature_by_disk.keys()):
-                self._scope_collection_degraded_reason = (
-                    "Some history inventory scopes were unavailable; collection was partial."
-                )
-            elif not enumeration_failed:
-                self._scope_collection_degraded_reason = None
+        if not root_only and not has_trusted_scopes and untrusted_scopes:
+            self._scope_collection_degraded_reason = "No bays could be read because StorCLI is not installed on ESXi."
+        elif storcli_unread - (self._smart_failure_by_disk.keys() & self._smart_temperature_by_disk.keys()):
+            self._scope_collection_degraded_reason = (
+                "Some history inventory scopes were unavailable; collection was partial."
+            )
+        elif not root_only and not enumeration_failed:
+            self._scope_collection_degraded_reason = None
         self.last_success_at = observed_at
         self.clear_failure_diagnostics()
         self._set_collection_activity("collection completed")
@@ -927,7 +945,11 @@ class HistoryCollector:
             return INDEX_BUILD_PAUSED_REASON
         if self._index_build_failures > 0:
             return INDEX_BUILD_DEGRADED_REASON
-        return self._scope_collection_degraded_reason or self._smart_metric_degraded_reason
+        return (
+            self._scope_collection_degraded_reason
+            or self._smart_metric_degraded_reason
+            or old_failures_notice(self.last_smart_failure_unread_disks, self.last_smart_failure_unread_at)
+        )
 
     def readiness_busy_expired(self, *, busy: bool, now: float) -> bool:
         """Called on the event loop only, once per completed probe read."""
@@ -971,6 +993,8 @@ class HistoryCollector:
             "last_fast_metrics_at": self.last_fast_metrics_at,
             "last_slow_metrics_at": self.last_slow_metrics_at,
             "last_smart_failure_evidence_disks": self.last_smart_failure_evidence_disks,
+            "last_smart_failure_unread_disks": self.last_smart_failure_unread_disks,
+            "last_smart_failure_unread_at": self.last_smart_failure_unread_at,
             "last_max_temperature_celsius": self.last_max_temperature_celsius,
             "last_smart_failure_evidence_at": self.last_smart_failure_evidence_at,
             "last_temperature_evidence_at": self.last_temperature_evidence_at,
@@ -1227,6 +1251,7 @@ class HistoryCollector:
             except (ValueError, AttributeError):
                 return  # Half written; the next check reads it again.
             self._collector_note = note
+            self._failed_disks.forget()
             if self._collector_lock.held_elsewhere:
                 self._collector_lock.waiting_since = time.monotonic()
             for name, value in values.items():
@@ -2273,18 +2298,9 @@ class HistoryCollector:
         else:
             self._pending_smart_metric_bays.pop(scope_key, None)
 
-    @staticmethod
-    def _smart_evidence_disk_key(record: SlotStateRecord) -> str:
-        if record.disk_identity_key:
-            return record.disk_identity_key
-        serial = (normalize_text(record.serial) or "").casefold()
-        logical_unit_id = (normalize_text(record.logical_unit_id) or "").casefold()
-        sas_address = (normalize_text(record.sas_address) or "").casefold()
-        if serial and logical_unit_id:
-            return "\x1f".join(("logical-unit", serial, logical_unit_id))
-        if serial and sas_address:
-            return "\x1f".join(("sas", serial, sas_address))
-        return "\x1f".join(("slot", record.system_id, record.enclosure_key, str(record.slot)))
+    _smart_evidence_disk_key = staticmethod(smart_evidence_disk_key)
+    _smart_summary_has_failure_health_evidence = staticmethod(smart_summary_has_failure_health_evidence)
+    _smart_summary_indicates_failure = staticmethod(smart_summary_indicates_failure)
 
     @staticmethod
     def _smart_summary_has_alert_evidence(summary: dict[str, Any]) -> bool:
@@ -2292,29 +2308,6 @@ class HistoryCollector:
             HistoryCollector._smart_summary_has_failure_health_evidence(summary)
             or HistoryCollector._smart_summary_temperature(summary) is not None
         )
-
-    @staticmethod
-    def _smart_summary_has_failure_health_evidence(summary: dict[str, Any]) -> bool:
-        if normalize_text(summary.get("smart_health_status")):
-            return True
-        predictive_errors = summary.get("predictive_errors")
-        if isinstance(predictive_errors, bool):
-            return False
-        # An integer is always finite; converting a huge one to float would raise.
-        return isinstance(predictive_errors, int) or (
-            isinstance(predictive_errors, float) and math.isfinite(predictive_errors)
-        )
-
-    @staticmethod
-    def _smart_summary_indicates_failure(summary: dict[str, Any]) -> bool:
-        health_status = (normalize_text(summary.get("smart_health_status")) or "").upper()
-        predictive_errors = summary.get("predictive_errors")
-        has_predictive_errors = (
-            isinstance(predictive_errors, int | float)
-            and not isinstance(predictive_errors, bool)
-            and predictive_errors > 0
-        )
-        return health_status in SMART_FAILURE_STATUSES or has_predictive_errors
 
     @staticmethod
     def _smart_summary_temperature(summary: dict[str, Any]) -> float | None:
@@ -2365,6 +2358,10 @@ class HistoryCollector:
                 "id": root_snapshot.get("selected_system_id") or "default",
                 "label": root_snapshot.get("selected_system_label"),
             }]
+        self._configured_system_ids = None
+        if root_snapshot is None or root_snapshot.get("systems"):
+            self._configured_system_ids = {normalize_text(system.get("id")) for system in systems if isinstance(system, dict)}
+            self._configured_system_ids.update(entry["system_id"] for entry in self._unreadable_scopes)
         self._record_collection_stage(
             "inventory.root",
             time.perf_counter() - root_started,

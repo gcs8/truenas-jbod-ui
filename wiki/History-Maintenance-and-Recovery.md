@@ -68,6 +68,7 @@ service logs.
 | `Last error` | A collection pass failed. The text stays generic on purpose. |
 | `What went wrong` | The classified reason for that failure, such as not reaching the main UI, a request timeout, or a rejected request with its status code. |
 | `Last known skipped scopes` | Each system or enclosure that was not recorded when it was last scanned, and why: its inventory could not be read, or its bay map is not trustworthy (for example SSH commands needed for the bay map failed). A scan of every system replaces the whole list. `Quick refresh` and the first collection after the service starts read only the selected system, so an entry for another system, or a storage-view failure, stays listed from the last scan that saw it. `none` means every scope was recorded. A failed optional SSH command, such as `lsscsi -g -t` on a UNVR, does not skip a scope. `/healthz` carries the same list as `collector.last_skipped_scopes`. |
+| `Failed disks` | How many disks SMART last reported as failed. A result that could not be read again says so, with the time it was read. `not read` means that no complete SMART reading exists yet. |
 | `Backup error` | The last snapshot attempt failed, named in plain words: a full disk, an unwritable backup directory, or a read-only database. |
 | `Cleanup error` | The last retention pass failed, named in plain words (read-only database, full disk, missing permission). Retention selects each batch with a bounded subquery, so any `HISTORY_RETENTION_BATCH_SIZE` works; a very large value only makes each cleanup transaction longer. |
 | `Cleanup waiting` | Retention is holding off because no recent backup exists. |
@@ -82,12 +83,46 @@ History can record another scope and already holds both failure and temperature
 evidence for those disks. If every scope has this skip on a full pass,
 `/healthz` reports `degraded` and explains why no bays could be read; a Quick
 refresh does not overwrite fleet health with that message. If History restarts
-or lacks carried-forward failure or temperature evidence while previously
+or lacks carried-forward SMART or temperature evidence while previously
 recorded ESXi disks cannot be read, it leaves the affected fleet SMART evidence
 time empty and reports `degraded` until those disks are read again. A failed
 BMC read on the same host also degrades health (`bmc_untrusted`). To restore
 the map, install the matching Broadcom StorCLI VIB and, on ESXi 8, reboot the
 host.
+
+### Failed disks that cannot be read
+
+A disk that SMART last reported as failed keeps counting as failed, also after
+History restarts, until one of these happens:
+
+- the disk is read healthy, in any bay, enclosure or system of this
+  installation
+- its bay is read and is empty or holds another disk
+- its system, or the only storage view that shows it, is removed from the
+  configuration
+
+A bay, enclosure or host that does not answer changes nothing. `/healthz` is
+then `degraded`, and its `detail` and the `Failed disks` cell say:
+
+```text
+1 failed disk has not been read again. This view keeps the result read at 2030-01-01 00:05:00 UTC.
+```
+
+The same text can appear for a few minutes after a restart, until the first
+collection from every system has read the disk again.
+
+In these cases the data cannot tell what happened, and the failure stays, with
+its date:
+
+- An enclosure is missing from the list. It can be switched off or removed. If
+  it is gone for good, the failure ends when the disk is read healthy
+  elsewhere or the system is removed from the configuration.
+- A disk is in the bay, but no identifier of it can be read.
+- Another system shows the disk with the same serial number, but no second
+  identifier (model, persistent ID, LUN ID or SAS address) matches.
+
+A failure that an earlier version recorded only in memory is not known after
+the upgrade until the disk is read again.
 
 The collector waits `HISTORY_REQUEST_TIMEOUT_SECONDS` (default 45) for
 ordinary reads from the main UI. Fresh SMART reads and forced inventory or
