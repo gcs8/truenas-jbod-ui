@@ -1,190 +1,110 @@
-"""Read-only History backup helpers behind the ``HistoryStore`` compatibility methods.
-
-``HistoryStore`` keeps ownership of paths, locks, and lifecycle checks. Helpers
-here look up mutable module globals (``sqlite3``, ``history_write_lock``,
-``time``, ``logger``, and constants) on ``store_module`` at call time, matching
-``store_schema`` and ``store_retention_pass`` so existing replacements on
-``history_service.store`` still apply.
-"""
+"""History exports: read an existing generation without running store startup."""
 
 from __future__ import annotations
 
-import errno
 import os
 import sqlite3
 import stat
-from contextlib import ExitStack, closing, contextmanager, nullcontext
+import time
+from contextlib import closing, nullcontext
 from pathlib import Path
-from types import ModuleType
-from typing import Any, Iterator
+from typing import TYPE_CHECKING
+
+from history_service import migration_lock
+from history_service.segment_catalog import path_entry_exists
+
+if TYPE_CHECKING:
+    from history_service.store import HistoryStore
 
 
-def _is_lock_busy_error(exc: sqlite3.OperationalError) -> bool:
-    cause = exc.__cause__
-    return isinstance(cause, BlockingIOError) or getattr(cause, "errno", None) == errno.EADDRINUSE
+def _sidecar_size(path: Path, suffix: str) -> int:
+    try:
+        info = Path(f"{path}{suffix}").lstat()
+    except FileNotFoundError:
+        return 0
+    if not stat.S_ISREG(info.st_mode):
+        raise sqlite3.OperationalError("History sidecar is not a regular file.")
+    return info.st_size
 
 
-@contextmanager
-def backup_write_lock(store_module: ModuleType, store: Any) -> Iterator[None]:
-    """Acquire the History write lock, bounded to the connect timeout for non-init stores."""
-
-    if store._initialize_enabled:
-        with store_module.history_write_lock(store.file_path, blocking=True):
-            yield
-        return
-
-    deadline = store_module.time.monotonic() + store_module.SQLITE_CONNECT_TIMEOUT_SECONDS
-    with ExitStack() as stack:
-        while True:
-            try:
-                stack.enter_context(store_module.history_write_lock(store.file_path, blocking=False))
-                break
-            except sqlite3.OperationalError as exc:
-                if not _is_lock_busy_error(exc):
-                    raise
-                remaining = deadline - store_module.time.monotonic()
-                if remaining <= 0:
-                    raise
-                store_module.time.sleep(min(0.05, remaining))
-        yield
-
-
-def has_history_source(store: Any) -> bool:
-    """Return whether a non-initializing store has a database or segment catalog to back up."""
-
-    if store._initialize_enabled:
+def has_history_source(store: HistoryStore) -> bool:
+    """Only an unused History directory can give a reduced backup."""
+    if store._initialize_enabled or store._database_file_identity() is not None:
         return True
-    return store._database_file_identity() is not None or (
-        store.segment_catalog_path is not None and store.segment_catalog_path.exists()
-    )
-
-
-def open_backup_source(
-    store_module: ModuleType,
-    store: Any,
-    *,
-    migration_lock_held: bool = False,
-) -> sqlite3.Connection:
-    """Open History for backup reading without creating, upgrading, repairing, or moving it."""
-
-    if store._initialize_enabled:
-        return store._connect(migration_lock_held=migration_lock_held)
-
-    lock_context = nullcontext() if migration_lock_held else backup_write_lock(store_module, store)
-    with lock_context:
+    with migration_lock.history_snapshot_lock(store.file_path):
         store._require_no_pending_quarantine_intent()
         store._require_no_pending_lifecycle_markers()
-        metadata = os.lstat(store.file_path)
-        if not stat.S_ISREG(metadata.st_mode):
-            raise ValueError(f"History database path {store.file_path} is not a regular file.")
-        if metadata.st_size == 0:
-            raise sqlite3.DatabaseError("History database file is empty (0 bytes).")
-        store._require_supported_schema_version()
-        connection = store_module.sqlite3.connect(
-            f"{store.file_path.absolute().as_uri()}?mode=ro",
-            uri=True,
-            timeout=store_module.SQLITE_CONNECT_TIMEOUT_SECONDS,
-        )
-        connection.row_factory = store_module.sqlite3.Row
-        return connection
+        if store._database_file_identity() is not None:
+            return True
+        if (
+            (store.segment_catalog_path is not None and path_entry_exists(store.segment_catalog_path))
+            or any(_sidecar_size(store.file_path, suffix) for suffix in ("-wal", "-journal", "-shm"))
+            or store._quarantine_evidence_timestamps()
+            or store.read_collection_pause()[0]
+        ):
+            raise sqlite3.OperationalError("History database is missing but History recovery evidence remains.")
+        return False
 
 
-def write_backup(
-    store_module: ModuleType,
-    store: Any,
-    backup_dir: str | Path,
-    *,
-    snapshot_label: str | None,
-    retention_count: int,
-    long_term_backup_dir: str | Path | None,
-    weekly_retention_count: int,
-    monthly_retention_count: int,
-    count_oversized_timestamps: bool,
-) -> tuple[Path | None, Any]:
-    """Copy, publish and rotate one backup.
+def open_source(store: HistoryStore, *, lock_held: bool = False) -> sqlite3.Connection:
+    from history_service.store import require_restorable_schema_version
 
-    With ``count_oversized_timestamps`` the over-long timestamp fields are
-    counted on the private copy before it is published (#1292).
-    """
+    path = store.file_path
+    with nullcontext() if lock_held else migration_lock.history_snapshot_lock(path):
+        store._require_no_pending_quarantine_intent()
+        store._require_no_pending_lifecycle_markers()
+        if not path.lstat().st_size:
+            raise sqlite3.DatabaseError("History database file is empty.")
+        # Do not let a read-write SQLite open roll back a hot journal.
+        if _sidecar_size(path, "-journal"):
+            raise sqlite3.OperationalError("History rollback journal requires recovery.")
+        header = store._read_schema_version_from_header(path)
+        if header is not None:
+            require_restorable_schema_version(header)
+        wal = _sidecar_size(path, "-wal")
+        shm = path_entry_exists(f"{path}-shm")
+        # SQLite can silently downgrade mode=rw to read-only. Such an open
+        # can create WAL sidecars in a writable directory but cannot retire them.
+        if not os.access(path, os.W_OK) and not (wal and shm) and os.access(path.parent, os.W_OK):
+            raise sqlite3.OperationalError("Cannot safely create History sidecars for a read-only database.")
+        # Unlike mode=ro, rw never creates the main file but lets the last
+        # connection retire its empty WAL and SHM. Never unlink them ourselves.
+        source = sqlite3.connect(f"{path.absolute().as_uri()}?mode=rw", uri=True, timeout=0)
+        try:
+            source.execute("PRAGMA query_only=ON")
+            if wal:
+                # A byte copy can succeed even when later archive validation
+                # finds damage. Protect the old log on both success and failure.
+                source.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+                if not shm:
+                    # A stopped writer left a WAL without its index. Rebuild
+                    # the index in memory, not as a backup-user-owned SHM.
+                    source.execute("PRAGMA locking_mode=EXCLUSIVE")
+            return source
+        except BaseException:
+            source.close()
+            raise
 
-    if not store._initialize_enabled:
-        with backup_write_lock(store_module, store):
-            store._require_no_pending_quarantine_intent()
-            store._require_no_pending_lifecycle_markers()
-            catalog_exists = (
-                store.segment_catalog_path is not None and store.segment_catalog_path.exists()
-            )
-            if store._database_file_identity() is None and not catalog_exists:
-                if store._quarantine_evidence_timestamps() or store.read_collection_pause()[0]:
-                    raise sqlite3.OperationalError(
-                        "History database is missing while history recovery or pause is active."
-                    )
-                return None, None
-    store._require_unsegmented_operation("v1 backup")
-    backup_root = Path(backup_dir)
-    store._ensure_backup_directory(backup_root)
-    store._normalize_shared_path_permissions(backup_root, is_dir=True)
-    backup_name = f"{store.file_path.stem}-{store._backup_stamp(snapshot_label)}.sqlite3"
-    final_path = backup_root / backup_name
-    temp_fd, temp_path = store._create_private_replacement_file(
-        backup_root,
-        prefix=f".{backup_name}.",
-        suffix=".tmp",
-    )
-    temp_metadata = os.fstat(temp_fd)
 
-    try:
-        # The copy is an ordinary WAL read: it needs neither the cross-process
-        # lifecycle lock nor the in-process write lock, so readers in other
-        # containers and this collector's own writes keep going while it runs.
-        # A restore, quarantine or segmented lifecycle step may replace the
-        # hot file meanwhile, so the source identity is recorded first and
-        # re-checked under the publication lock; a copy of a replaced file is
-        # discarded instead of published as a current backup.
-        source_identity = store._database_file_identity()
-        with closing(open_backup_source(store_module, store)) as source_connection, closing(
-            store_module.sqlite3.connect(f"/proc/self/fd/{temp_fd}")
-        ) as backup_connection:
-            backup_connection.execute("PRAGMA journal_mode=MEMORY")
-            source_connection.backup(backup_connection)
-            backup_connection.commit()
-            oversized_timestamps = (
-                store_module.count_oversized_restored_timestamps(backup_connection)
-                if count_oversized_timestamps
-                else None
-            )
-        with backup_write_lock(store_module, store):
-            with store._lock:
-                if source_identity is None or store._database_file_identity() != source_identity:
-                    raise store_module.HistoryBackupSourceReplacedError(
-                        "The history database was replaced while the backup copy ran; "
-                        "the copy was discarded and the next backup pass will retry."
-                    )
-                publish_descriptor = temp_fd
-                temp_fd = None
-                store._publish_replacement(
-                    temp_path,
-                    final_path,
-                    temp_descriptor=publish_descriptor,
-                )
-                store._prune_backup_snapshots(backup_root, retention_count)
-                try:
-                    store._promote_long_term_backups(
-                        final_path,
-                        snapshot_label=snapshot_label,
-                        long_term_backup_dir=long_term_backup_dir,
-                        weekly_retention_count=weekly_retention_count,
-                        monthly_retention_count=monthly_retention_count,
-                    )
-                except Exception as exc:  # noqa: BLE001 - best-effort archival path should not break local backup rotation.
-                    store_module.logger.warning(
-                        "History long-term backup promotion failed for %s: %s",
-                        final_path,
-                        exc,
-                    )
-    finally:
-        if temp_fd is not None:
-            os.close(temp_fd)
-        store._discard_owned_path(temp_path, temp_metadata)
+def copy_snapshot(store: HistoryStore, target: str | Path, *, lock_held: bool = False) -> None:
+    from history_service.store import require_restorable_schema_version
 
-    return final_path, oversized_timestamps
+    # Connection.backup retries BUSY/LOCKED indefinitely even with timeout=0.
+    # Time only a continuous stall, never the duration of a healthy copy.
+    stalled_since: float | None = None
+
+    def progress(status: int, remaining: int, total: int) -> None:
+        nonlocal stalled_since
+        if status not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            stalled_since = None
+        elif stalled_since is None:
+            stalled_since = time.monotonic()
+        elif time.monotonic() - stalled_since >= migration_lock.SNAPSHOT_WAIT_SECONDS:
+            raise sqlite3.OperationalError("History SQLite backup stalled for five minutes.")
+
+    with closing(open_source(store, lock_held=lock_held)) as source, closing(sqlite3.connect(target)) as copy:
+        copy.execute("PRAGMA journal_mode=MEMORY")
+        source.backup(copy, progress=progress)
+        # Check the WAL-inclusive version on the snapshot, not a second live
+        # mode=ro connection that could leave its own shared-memory file.
+        require_restorable_schema_version(copy.execute("PRAGMA user_version").fetchone()[0])

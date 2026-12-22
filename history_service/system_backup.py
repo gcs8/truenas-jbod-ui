@@ -37,7 +37,7 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
-from history_service import backup_7z, backup_capacity, backup_known_hosts, backup_tar
+from history_service import backup_7z, backup_capacity, backup_known_hosts, backup_tar, store_backup
 from history_service.backup_archive import stream_envelope
 from history_service.backup_archive.documents import MAX_STRUCTURED_YAML_MEMBER_BYTES
 # The six JSON limits are re-exported so existing imports keep working. The
@@ -98,7 +98,7 @@ from history_service.segment_catalog import (
     require_unchanged,
     validate_segmented_manifest,
 )
-from history_service.migration_lock import history_write_lock
+from history_service.migration_lock import history_snapshot_lock, history_write_lock
 from history_service.segment_reader import SegmentedHistoryReader
 from history_service.segment_sealer import SEGMENT_DIRECTORY_MODE, SEGMENT_FILE_MODE
 from history_service.segmented_restore import (
@@ -2601,7 +2601,7 @@ class SystemBackupService:
             segmented_snapshot: _SegmentedExportSnapshot | None = None
             history_snapshot_path: Path | None = None
             if HISTORY_DB_KEY in selected_groups:
-                if self.store.segment_catalog_path is not None and self.store._has_history_source():
+                if self.store.segment_catalog_path is not None and store_backup.has_history_source(self.store):
                     segmented_snapshot = self._build_segmented_history_snapshot_to_directory(
                         workspace / "history-snapshot"
                     )
@@ -3331,7 +3331,7 @@ class SystemBackupService:
             history_snapshot_path: Path | None = None
             history_segment_paths: tuple[Path, ...] = ()
             if HISTORY_DB_KEY in selected_groups:
-                if self.store.segment_catalog_path is not None:
+                if self.store.segment_catalog_path is not None and store_backup.has_history_source(self.store):
                     segmented_snapshot = self._build_segmented_history_snapshot_to_directory(
                         workspace / "history-snapshot"
                     )
@@ -4772,7 +4772,7 @@ class SystemBackupService:
         segment_digests: dict[Path, tuple[int, str]] = {}
         catalog: dict[str, Any]
         catalog_record: dict[str, Any]
-        with history_write_lock(self.store.file_path, blocking=False):
+        with history_snapshot_lock(self.store.file_path):
             with self.store._lock:
                 catalog_record = record_restore_file(catalog_path)
                 raw_catalog, catalog_segments, _ = SegmentedHistoryReader.load_catalog_metadata(
@@ -4780,12 +4780,7 @@ class SystemBackupService:
                     catalog_path=catalog_path,
                     enforce_segment_limit=True,
                 )
-                with closing(self.store._open_backup_source(migration_lock_held=True)) as source_connection, closing(
-                    sqlite3.connect(hot_path)
-                ) as snapshot_connection:
-                    snapshot_connection.execute("PRAGMA journal_mode=DELETE")
-                    source_connection.backup(snapshot_connection)
-                    snapshot_connection.commit()
+                store_backup.copy_snapshot(self.store, hot_path, lock_held=True)
                 os.chmod(hot_path, 0o600)
                 with hot_path.open("rb", buffering=0) as stream:
                     os.fsync(stream.fileno())
@@ -7471,7 +7466,7 @@ class SystemBackupService:
                 for system in app_settings.systems
             ],
             "paths": describe_bundle_groups(app_settings, self.history_settings),
-            "history_counts": self.store.counts(),
+            "history_counts": self.store.counts() if self.store.file_path.is_file() else None,
             "runtime": runtime_payload,
             "maintenance": maintenance_payload,
         }
