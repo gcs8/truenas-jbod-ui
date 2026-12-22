@@ -91,7 +91,7 @@ test("slot selection updates targeted domains without rebuilding the grid", () =
     confirmMappingDraftDiscard: () => true,
     syncSasFabricTraceToSlot(slot) { calls.push(`sync:${slot}`); },
     sasFabricBayForViewSlot: (slot) => slot,
-    refreshGridSelectionState() { calls.push("grid-state"); },
+    refreshGridSelectionState(options) { calls.push(options?.scrollSelected ? "grid-state:scroll" : "grid-state"); },
     renderSasFabric() { calls.push("fabric"); },
     renderDetail() { calls.push("detail"); },
     renderAll() { calls.push("full-render"); },
@@ -101,7 +101,7 @@ test("slot selection updates targeted domains without rebuilding the grid", () =
 
   assert.equal(state.selectedSlot, 7);
   assert.equal(state.history.panelError, null);
-  assert.deepEqual(calls, ["sync:7", "grid-state", "fabric", "detail"]);
+  assert.deepEqual(calls, ["sync:7", "grid-state:scroll", "fabric", "detail"]);
 });
 
 test("clearing selection updates targeted domains without rebuilding the grid", () => {
@@ -251,4 +251,32 @@ test("SMART requests rely on the backend operation bounds", () => {
       `${name} must not abort before the bounded backend operation finishes`,
     );
   }
+});
+
+test("scrollTileIntoShell scrolls only clipped bays in overflowing shells", () => {
+  const { scrollTileIntoShell } = require("../../app/static/app_storage_view_tiles.js")({});
+  const makeShell = (clientWidth, scrollWidth, scrollLeft = 0) => ({
+    clientWidth,
+    clientLeft: 0,
+    scrollWidth,
+    scrollLeft,
+    getBoundingClientRect: () => ({ left: 100 }),
+  });
+  const makeTile = (left, width) => ({ getBoundingClientRect: () => ({ left, right: left + width, width }) });
+
+  const fitting = makeShell(500, 500, 0);
+  scrollTileIntoShell(fitting, makeTile(620, 60));
+  assert.equal(fitting.scrollLeft, 0);
+
+  const visible = makeShell(400, 800, 100);
+  scrollTileIntoShell(visible, makeTile(200, 60));
+  assert.equal(visible.scrollLeft, 100);
+
+  const clippedRight = makeShell(400, 800, 0);
+  scrollTileIntoShell(clippedRight, makeTile(480, 60));
+  assert.equal(clippedRight.scrollLeft, 40);
+
+  const clippedLeft = makeShell(400, 800, 200);
+  scrollTileIntoShell(clippedLeft, makeTile(50, 60));
+  assert.equal(clippedLeft.scrollLeft, 150);
 });

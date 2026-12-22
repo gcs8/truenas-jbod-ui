@@ -3583,6 +3583,13 @@ button.fabric-trace-crumb:hover {
 
 .slot-scroll-hint {
   display: none;
+  margin: 0 0 10px;
+  color: var(--muted);
+  font-size: 0.86rem;
+}
+
+.slot-scroll-hint.is-visible {
+  display: block;
 }
 
 .enclosure-face {
@@ -3606,6 +3613,8 @@ button.fabric-trace-crumb:hover {
   --slot-bay-aspect: 0.8 / 1;
   --chassis-min-height: auto;
   --slot-grid-justify: flex-start;
+  scrollbar-color: rgba(188, 199, 212, 0.55) rgba(12, 17, 22, 0.6);
+  scrollbar-width: thin;
   position: relative;
   flex: 0 0 auto;
   display: flex;
@@ -3640,7 +3649,7 @@ button.fabric-trace-crumb:hover {
 }
 
 .chassis-shell[data-face-style="top-loader"] {
-  --slot-track-min-width: 76px;
+  --slot-track-min-width: 58px;
 }
 
 .chassis-shell[data-face-style="front-drive"] .service-zone,
@@ -7043,13 +7052,6 @@ button.fabric-trace-crumb:hover {
 
   .summary-strip {
     grid-template-columns: 1fr 1fr;
-  }
-
-  .slot-scroll-hint {
-    display: block;
-    margin: 0 0 10px;
-    color: var(--muted);
-    font-size: 0.86rem;
   }
 
   /* #1114, #1115: faces scroll inside the shell; bays never overlap. */

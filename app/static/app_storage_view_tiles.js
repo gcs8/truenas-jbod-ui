@@ -367,10 +367,25 @@
     return scanFree(exactShapes, null);
   }
 
+  function scrollTileIntoShell(shell, tile) {
+    if (!shell || !tile || shell.scrollWidth <= shell.clientWidth + 1) {
+      return;
+    }
+    const shellRect = shell.getBoundingClientRect();
+    const tileRect = tile.getBoundingClientRect();
+    const left = shellRect.left + (shell.clientLeft || 0);
+    const right = left + shell.clientWidth;
+    if (tileRect.left < left || tileRect.width > shell.clientWidth) {
+      shell.scrollLeft -= Math.ceil(left - tileRect.left);
+    } else if (tileRect.right > right) {
+      shell.scrollLeft += Math.ceil(tileRect.right - right);
+    }
+  }
+
   return {
     buildNvmeRuntimeTileMarkup, buildSatadomRuntimeTileMarkup, isSatadomBootTemplate,
     buildEmbeddedBootMediaRuntimeTileMarkup, nvmeCarrierBoardLayout, nvmeCarrierSlotMetrics,
     storageViewRuntimeShortLabel, storageViewRuntimeSecondaryLabel, storageViewRuntimeTertiaryLabel,
-    chooseStateChipSpot,
+    chooseStateChipSpot, scrollTileIntoShell,
   };
 });

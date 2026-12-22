@@ -503,7 +503,15 @@ test("public demo desktop accessibility contract holds at supported viewports", 
     await expect(page.locator("main")).toHaveCount(1);
     await expect(page.getByRole("heading", { level: 1 })).toHaveCount(1);
     await expect(page.locator("#enclosure-select")).toHaveAccessibleName(/enclosure|view/i);
-    await expect(page.locator("#slot-scroll-hint")).toBeHidden();
+    if (currentSourceDemo) {
+      const overflows = await page.locator("#chassis-shell").evaluate(
+        (shell) => shell.scrollWidth > shell.clientWidth + 1,
+      );
+      if (overflows) await expect(page.locator("#slot-scroll-hint")).toBeVisible();
+      else await expect(page.locator("#slot-scroll-hint")).toBeHidden();
+    } else {
+      await expect(page.locator("#slot-scroll-hint")).toBeHidden();
+    }
     const geometry = await page.evaluate(() => ({
       clientWidth: document.documentElement.clientWidth,
       scrollWidth: document.documentElement.scrollWidth,

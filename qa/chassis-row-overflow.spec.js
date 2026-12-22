@@ -204,3 +204,82 @@ for (const [name, face] of Object.entries(FACES)) {
     });
   }
 }
+
+test("60-bay 15-column top-loader fits at 1600 px and overflowing shelves show a hint and scroll on selection (#2011)", async ({ page }) => {
+  const top60 = JSON.parse(execFileSync(process.env.PYTHON || "python3", ["-c", `
+import json
+import scripts.build_current_source_browser_fixture as builder
+from app.config import Settings
+from app.models.domain import StorageViewRuntimePayload
+from app.services.public_demo_fixture import build_public_demo_snapshot_bundle, load_public_demo_fixture
+bundle = build_public_demo_snapshot_bundle(fixture=load_public_demo_fixture(), settings=Settings())
+snapshot = bundle.primary_snapshot
+builder.build_synthetic_live_snapshot = lambda: snapshot
+runtime = StorageViewRuntimePayload(system_id="synthetic-system", views=[])
+print(json.dumps(dict(html=builder.build_live_fixture_html(runtime), snapshot=snapshot.model_dump(mode="json"))))
+`], { cwd: root, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 }));
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  await page.route("**/*", async (route) => {
+    const url = new URL(route.request().url());
+    if (url.origin !== "https://synthetic.invalid") throw new Error(`Unexpected external request ${url.origin}`);
+    if (url.pathname === "/") return route.fulfill({ contentType: "text/html", body: top60.html });
+    if (url.pathname.startsWith("/static/")) {
+      const file = path.join(root, "app", url.pathname);
+      return fs.existsSync(file) ? route.fulfill({ path: file }) : route.fulfill({ status: 404, body: "" });
+    }
+    let data = { ok: true, available: false };
+    if (url.pathname === "/api/inventory") data = top60.snapshot;
+    if (url.pathname === "/api/storage-views") data = { system_id: "synthetic-system", views: [] };
+    return route.fulfill({ contentType: "application/json", body: JSON.stringify(data) });
+  });
+  await page.setViewportSize({ width: 1600, height: 1000 });
+  await page.goto("https://synthetic.invalid/");
+  await page.locator("#auto-refresh-toggle").uncheck();
+  await expect(page.locator("#slot-grid [data-slot]")).toHaveCount(60);
+  await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+  const topBox = await shellBox(page);
+  expect(topBox.scrollWidth).toBeLessThanOrEqual(topBox.clientWidth + 1);
+  await expect(page.locator("#slot-scroll-hint")).toBeHidden();
+  const readability = await page.locator("#slot-grid .slot-tile[data-slot]").evaluateAll((tiles) => {
+    const hiddenChips = tiles.filter((tile) => "chipHidden" in tile.dataset).length;
+    const overlap = tiles.some((tile) => {
+      const num = tile.querySelector(".slot-number")?.getBoundingClientRect();
+      const led = tile.querySelector(".slot-status-led")?.getBoundingClientRect();
+      return num && led && Math.min(num.right, led.right) - Math.max(num.left, led.left) > 0.5
+        && Math.min(num.bottom, led.bottom) - Math.max(num.top, led.top) > 0.5;
+    });
+    return { hiddenChips, overlap };
+  });
+  expect(readability).toEqual({ hiddenChips: 0, overlap: false });
+  expect(errors).toEqual([]);
+
+  for (const [name, width] of [
+    ["24-bay 2.5-inch single-row front", 1600],
+    ["16-bay 3.5-inch single-row face", 1920],
+  ]) {
+    const bays = FACES[name].bays;
+    await page.setViewportSize({ width, height: 1000 });
+    const faceErrors = await openChassis(page, name);
+    await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+    const box = await shellBox(page);
+    expect(box.scrollWidth, `${name} overflows at ${width} px`).toBeGreaterThan(box.clientWidth + 1);
+    await expect(page.locator("#slot-scroll-hint"), `${name} shows scroll hint at ${width} px`).toBeVisible();
+
+    await scrollShell(page, 0);
+    await bay(page, 0).focus();
+    for (let step = 0; step < bays - 1; step += 1) {
+      await page.keyboard.press("ArrowRight");
+    }
+    const lastAfterArrow = await bayRect(page, bays - 1);
+    expect(lastAfterArrow.right, `${name} arrow navigation scrolls last bay into view`).toBeLessThanOrEqual(box.right + 0.5);
+    await page.keyboard.press("Enter");
+    await expect(bay(page, bays - 1)).toHaveAttribute("aria-pressed", "true");
+
+    await scrollShell(page, "max");
+    await bay(page, 0).dispatchEvent("click");
+    const firstAfterSelect = await bayRect(page, 0);
+    expect(firstAfterSelect.left, `${name} selection scrolls first bay into view`).toBeGreaterThanOrEqual(box.left - 0.5);
+    expect(faceErrors).toEqual([]);
+  }
+});
