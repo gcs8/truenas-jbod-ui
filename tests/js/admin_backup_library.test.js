@@ -1149,7 +1149,7 @@ test("clean up shows the dry-run plan and applies exactly its token", async () =
   // The plan knows only the catalogue's check result, which can be a size
   // check at upload, so it promises no more than that (#1202).
   assert.match(text, /These 2 copies will be deleted, if newer copies that contain everything in them pass a fresh check\. Kept copies are never deleted\./);
-  assert.match(text, /1 more is over a limit but kept, because too few newer copies contain everything in it\./);
+  assert.match(text, /1 more is over a limit but can't go, because too few newer copies contain everything in it\./);
   assert.doesNotMatch(text, /newest verified copy/);
   assert.equal(action(elements.dialog, "cleanup-apply").textContent, "Delete 2");
   await library.actions.applyCleanup();
@@ -1185,9 +1185,9 @@ test("clean up that kept copies after a failed keeper check says so, not plain s
   await library.actions.openCleanup();
   assert.match(elements.dialog.textContent, /These 2 copies will be deleted/);
   await library.actions.applyCleanup();
-  const text = "Deleted 0 copies. 1 of the copies it kept failed the size and SHA-256 check and was marked unverified. "
-    + "2 planned deletions were not carried out, because those copies are still needed or were not checked this time. "
-    + "Run Verify on the copy marked unverified: if it passes, clean up again; if not, back up again to replace it.";
+  const text = "Deleted 0 copies. 1 of the copies meant to stay was damaged or not found and is now marked unverified. "
+    + "2 planned deletions were not carried out, because those copies can't go now or were not checked this time. "
+    + "Run Verify on the copy marked unverified: if it passes, clean up again; if not, make a new backup that contains everything it had.";
   assert.ok(elements.dialog.textContent.includes(text), elements.dialog.textContent);
   assert.deepEqual(banners.at(-1), [text, "error"]);
   // Once a result is shown, the plan's introduction no longer promises deletions.
@@ -1220,9 +1220,9 @@ test("several kept copies that failed the check read in the plural, with no copy
   await library.load();
   await library.actions.openCleanup();
   await library.actions.applyCleanup();
-  const text = "Deleted 1 copy. 3 of the copies it kept failed the size and SHA-256 check and were marked unverified. "
-    + "1 planned deletion was not carried out, because that copy is still needed or was not checked this time. "
-    + "Run Verify on the copies marked unverified: if they pass, clean up again; if not, back up again to replace them.";
+  const text = "Deleted 1 copy. 3 of the copies meant to stay were damaged or not found and are now marked unverified. "
+    + "1 planned deletion was not carried out, because that copy can't go now or was not checked this time. "
+    + "Run Verify on the copies marked unverified: if they pass, clean up again; if not, make a new backup that contains everything they had.";
   assert.ok(elements.dialog.textContent.includes(text), elements.dialog.textContent);
   assert.doesNotMatch(LIBRARY_SOURCE, /copy\/copies|deletion\/deletions/);
 });
@@ -1414,8 +1414,8 @@ test("a stopped or refused clean-up answered with ok: false shows its result thr
       { ok: false, deleted: [], already_missing: [], failed: { id: "cfg-old", error: reason }, not_attempted: [],
         downgraded: ["full-a", "full-b", "full-c"], kept_after_replan: [] },
       `Clean up stopped after 0 of 1: ${reason} `
-        + "3 of the copies it kept failed the size and SHA-256 check and were marked unverified. "
-        + "Run Verify on the copies marked unverified, or back up again to replace them.",
+        + "3 of the copies meant to stay were damaged or not found and are now marked unverified. "
+        + "Run Verify on the copies marked unverified, or make a new backup that contains everything they had.",
     ],
     "a deletion failed": [
       { ok: false, deleted: [], already_missing: [], failed: { id: "cfg-old", error: "permission denied" }, not_attempted: [],
@@ -1599,12 +1599,12 @@ test("the admin banner has a warning tone (#1188)", () => {
 test("the status line shows a clean-up that finished but marked copies unverified (#1188)", async () => {
   const api = fakeApi();
   api.data.grooming = { at: "2026-09-24T12:00:00Z", ok: true, deleted: 0,
-    detail: "1 of the copies it kept failed the size and SHA-256 check and was marked unverified.", failed_locations: {} };
+    detail: "1 of the copies meant to stay was damaged or not found and is now marked unverified.", failed_locations: {} };
   const { elements, library } = mount({ api });
   await library.load();
   assert.equal(elements.status.querySelector("span.backup-run-status.is-ok"), null);
   assert.equal(elements.status.querySelector("span.backup-run-status.is-bad").textContent,
-    "Last clean-up: T(2026-09-24T12:00:00Z), 0 removed. 1 of the copies it kept failed the size and SHA-256 check and was marked unverified.");
+    "Last clean-up: T(2026-09-24T12:00:00Z), 0 removed. 1 of the copies meant to stay was damaged or not found and is now marked unverified.");
 });
 
 test("clean up with nothing to do, or without a token, never applies", async () => {
@@ -2224,8 +2224,11 @@ test("the page says why older copies stay, without the problem colour, and drops
     assert.doesNotMatch(node.className || "", /is-bad/);
   }
   payload.notices = [];
+  payload.problems = ["Office: the last full backup with History can't be used. It was damaged when last checked."];
   await library.load();
   assert.doesNotMatch(elements.status.textContent, /older copies|Older copies/);
+  const problem = Array.from(elements.status.children).find((child) => child.textContent === payload.problems[0]);
+  assert.match(problem.className, /is-bad/, "a last copy that can't be used is a problem (#2075)");
 });
 
 test("the model script keeps the library's source rules", () => {

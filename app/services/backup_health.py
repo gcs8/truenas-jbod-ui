@@ -55,4 +55,8 @@ def backup_archive_problems(path: str | Path | None = None) -> list[str]:
     grooming = payload.get("grooming")
     if isinstance(grooming, dict) and grooming.get("ok") is False:
         problems.append(f"Backup grooming stopped: {_short(grooming.get('detail'))}")
+    unusable = payload.get("unusable")
+    if isinstance(unusable, list):
+        # The last backup with something in it is damaged or missing (#2075).
+        problems.extend(_short(text) for text in unusable if isinstance(text, str) and text)
     return problems

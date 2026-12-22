@@ -618,6 +618,15 @@ that each hold half of the old one do not replace it.
   notice, not a problem: `/healthz` does not change. If you removed a file on
   purpose, you can ignore it. The older copies and the notice stay until newer
   backups contain that file again.
+- **When the last copy with something in it is damaged or missing,** the page
+  says that it can't be used, and `/healthz` reports it. It does not if another
+  copy with it, in any place, passed its last check or has not been checked: the
+  page then names that place. The report ends once a backup contains that part
+  again. If you left it out on purpose, delete the damaged file yourself, and
+  take off Preserve first if it has that. A later clean-up sees that it is gone.
+  A file that was never found damaged and is simply missing stays reported.
+  Damage in a kept copy shows only when something reads it: run **Verify** on
+  the last copy of something you need.
 
 Some copies are never deleted:
 
@@ -640,12 +649,12 @@ replaces nothing. A missing copy is marked only if another one there matches,
 because an empty mount says nothing about the files. The clean-up result
 and the backup page's "Last clean-up" status line both say how many copies were
 marked unverified, even when the clean-up otherwise finished, in the same words
-("3 of the copies it kept failed the size and SHA-256 check and were marked
+("3 of the copies meant to stay were damaged or not found and are now marked
 unverified."). The clean-up result also says how many planned deletions were
-not carried out, because those copies are still needed or were not checked this
-time, and what to do next: run Verify on the copies marked
-unverified, then clean up again if they pass, or back up again to replace them
-if they do not. In the clean-up dialog that result is shown in the problem
+not carried out, because those copies can't go now or were not checked this
+time, and what to do next: run Verify on the copies marked unverified, then
+clean up again if they pass, or make a new backup that contains everything they
+had if they do not. In the clean-up dialog that result is shown in the problem
 colour, directly under the plan's introduction, which changes to say the
 copies were in the plan rather than that they will be deleted.
 
@@ -683,8 +692,9 @@ tried for longest. If it matches, it counts as verified again. If it is damaged
 it is deleted, and if it is missing its entry is removed, but only when a newer
 copy that contains everything in it matches in the same run. Otherwise it stays
 and the result names it. The one exception is a copy that was read, is damaged
-or missing, and had something that the newer copies there lack: it only counts
-in the notice above. A copy that cannot be read is always a failure. A settings
+or missing, and had something that the newer copies there lack: the clean-up
+does not fail because of it, and the page reports it as described above. A copy
+that cannot be read is always a failure. A settings
 backup does not download a FULL again for this. It repeats what the last read
 found, and the next FULL backup or clean-up from Admin reads the copy again.
 
