@@ -16206,7 +16206,11 @@ class InventoryServiceMutationRefreshTests(unittest.IsolatedAsyncioTestCase):
             service._cache_until["node-a"] = datetime.now(timezone.utc) - timedelta(seconds=1)
             service._build_snapshot = AsyncMock(return_value=incomplete_snapshot)
 
-            returned = await service.get_snapshot(selected_enclosure_id="node-a")
+            from app.services.inventory_snapshot_reads import inventory_reply
+
+            internal = await service.get_snapshot(selected_enclosure_id="node-a")
+            self.assertIs(internal, trusted_snapshot)
+            returned = inventory_reply(service, internal)
 
             # The answer keeps the trusted facts and their read time but says
             # the latest refresh was incomplete (#1208); the cache is unchanged.

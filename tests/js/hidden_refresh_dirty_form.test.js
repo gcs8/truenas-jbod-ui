@@ -212,13 +212,13 @@ test("paused scheduling creates no timers and visible resume creates exactly one
   assert.equal(state.timerDelayMs, 15000);
 });
 
-test("visibility return restarts a full interval without an immediate refresh", () => {
+test("visibility return asks for the next refresh at once through the normal timer", () => {
   const events = [];
   const document = { visibilityState: "hidden" };
   const handleAutoRefreshVisibilityChange = loadFunction("handleAutoRefreshVisibilityChange", {
     document,
     cancelAutoRefreshTimer() { events.push("cancel"); },
-    scheduleAutoRefresh() { events.push("schedule"); },
+    scheduleAutoRefresh(delayMs) { events.push(delayMs); },
     renderTimingSurfaces() { events.push("render"); },
   });
 
@@ -226,7 +226,7 @@ test("visibility return restarts a full interval without an immediate refresh", 
   assert.deepEqual(events, ["cancel", "render"]);
   document.visibilityState = "visible";
   handleAutoRefreshVisibilityChange();
-  assert.deepEqual(events, ["cancel", "render", "schedule"]);
+  assert.deepEqual(events, ["cancel", "render", 0]);
 });
 
 test("dirty mapping manual refresh requires confirmation and cancel performs no request", async () => {

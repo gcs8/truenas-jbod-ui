@@ -35,6 +35,9 @@ At the start of a work session:
    - what was intentionally deferred, with a tracked follow-up issue rather
      than only a closure comment
 
+Read `docs/DESIGN_RULES.md` for how the app is meant to behave before you write
+code, a review or an issue.
+
 For release or release-adjacent work, review `docs/RELEASE_CHECKLIST.md` before
 changes. Older cycle plans and release records under `docs/archive/` are
 historical records, not active scope.
@@ -708,11 +711,32 @@ the same script's longer `hardened`, `interrupted-migration` and
 `segmented-catalog` scenarios on every pull request and is report-only until
 branch protection adds it.
 `Topology mutation tests (<part>)` runs the Storage Fabric Topology mutation
-harness under `tests/mutation/` (four frontend shards and the backend) when any
-file the runners mutate, import or read changes (a contract test holds the
-scope to that set, a rename counts as both of its paths, and each runner's
-unmutated run fails when its tests read a tracked file the job's path filter
-misses), and on manual dispatch; otherwise it reports that it does not apply.
+harness under `tests/mutation/` (four frontend shards and the backend). On pull
+requests it runs when any of these change: Storage Fabric Topology files
+(`app/services/sas_fabric*.py`, `app/static/sas_fabric*.js`,
+`app/static/sas_fabric_topology.css`, `app/templates/sas_fabric.html`), the
+listed topology tests plus `tests/js/fabric_aggregate_provenance.test.js` and
+`tests/test_topology_mutation_runners.py`, the fixtures and helpers those tests
+read (`tests/fixtures/sas_fabric/**`,
+`tests/js/helpers/fabric_topology*.js`,
+`tests/js/helpers/topology_node_names.js`, `qa/ui-states.json`,
+`qa/ui-crawl/**`, `scripts/build_ui_crawl_fixture.py`,
+`scripts/build_current_source_browser_fixture.py`,
+`scripts/preview_system_sas_fabric.py`, `tests/inventory_fixtures.py`,
+`tests/topology_generality_fixtures.py`, `tests/test_snapshot_export.py`,
+`tests/test_history_bulk_bounds.py`, `tests/wait_bounds.py`),
+`tests/mutation/**`, package or requirements locks, or
+`.github/workflows/ci.yml`. Other `app/**` and `history_service/**` production
+imports and `tests/test_inventory.py` (only `build_inventory_service`,
+re-exported from `tests/inventory_fixtures.py`, is imported by
+`tests/test_sas_fabric.py`) wait for pushes to `main`. On pushes it keeps the
+full read-closure scope (any file the runners mutate, import or read; a contract
+test holds the scope to that set, a rename counts as both of its paths, and each
+runner's unmutated run fails when its tests read a tracked file the wide filter
+misses), and pushes to `main` run in their own uncancelled concurrency group so
+back-to-back pushes cannot cancel an in-progress or queued run and drop the
+mutation check. On manual dispatch it always runs; otherwise it reports that it
+does not apply.
 On Linux, pass `--trace-opens` to the frontend runner to use the same `strace`
 child-process coverage as CI, including children that clear their environment.
 A selected backend module with only skipped tests is not an exercised baseline.

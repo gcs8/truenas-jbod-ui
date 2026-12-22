@@ -62,8 +62,8 @@ from history_service.segment_reader import (
 from history_service.sqlite_temp import effective_sqlite_temporary_directory
 from history_service import store_retention, store_retention_pass
 from history_service.restore_timestamps import require_orderable_restored_timestamps
-from history_service import store_schema
-from history_service.startup import HistorySchemaVersionError, HistoryStartupError
+from history_service import restore_damaged_history, store_schema
+from history_service.startup import HistorySchemaVersionError, HistoryStartupError, recovery_command
 
 logger = logging.getLogger(__name__)
 # The schema helpers in store_schema and the retention helpers in
@@ -1087,15 +1087,12 @@ class HistoryStore:
         restore_note = (
             " If the interrupted run was a backup restore that also restored "
             "configuration, run the same command through the admin service instead, "
-            "which also checks the configuration folders: docker compose "
-            "run --rm --no-deps -e APP_SERVICE_ROLE=admin --entrypoint python "
-            f"enclosure-admin {arguments}."
+            f"which also checks the configuration folders: {recovery_command(arguments, admin=True)}."
             if admin_for_restore
             else ""
         )
         return (
-            f"{summary} Inspect it with: docker compose run --rm --entrypoint python "
-            f"enclosure-history {arguments}"
+            f"{summary} Inspect it with: {recovery_command(arguments)}"
             f" (add --apply to carry it out), then start the history service again.{restore_note}"
             f"{catalog_note} Marker file: {marker_path}."
         )
@@ -1462,7 +1459,7 @@ class HistoryStore:
         finally:
             os.close(descriptor)
 
-    def _quarantine_intent_paths(self) -> list[Path]:
+    def _quarantine_intent_paths(self, *, restoring: bool = False) -> list[Path]:
         prefix = f"{self.file_path.name}{QUARANTINE_INTENT_PREFIX}"
         parent = self.file_path.parent
         initial_parent = parent.lstat()
@@ -1492,6 +1489,8 @@ class HistoryStore:
                             errno.E2BIG,
                             "History quarantine evidence directory exceeds the inspection bound.",
                         )
+                    if not restoring:
+                        restore_damaged_history.check_restore_intent(self.file_path, entry.name)
                     if not entry.name.startswith(prefix) or not entry.name.endswith(QUARANTINE_INTENT_SUFFIX):
                         continue
                     encoded = entry.name[len(prefix) : -len(QUARANTINE_INTENT_SUFFIX)]
@@ -1503,9 +1502,9 @@ class HistoryStore:
         finally:
             os.close(directory_descriptor)
 
-    def _require_no_pending_quarantine_intent(self) -> None:
+    def _require_no_pending_quarantine_intent(self, *, restoring: bool = False) -> None:
         try:
-            intents = self._quarantine_intent_paths()
+            intents = self._quarantine_intent_paths(restoring=restoring)
         except OSError as exc:
             raise HistoryStartupError(
                 "History database quarantine state could not be inspected. History storage "
@@ -1660,7 +1659,9 @@ class HistoryStore:
             with self._readonly_connection(timeout=0) as connection:
                 yield connection
 
-    def read_quarantine_recovery(self, *, readonly: bool = False, probe: bool = False) -> datetime | None:
+    def read_quarantine_recovery(
+        self, *, readonly: bool = False, probe: bool = False, archived: sqlite3.Connection | None = None
+    ) -> datetime | None:
         """Return when history was quarantined, or None once it is acknowledged.
 
         The row lives in `history_maintenance_state` beside the retention
@@ -1669,29 +1670,27 @@ class HistoryStore:
         first installation (#417). Retained broken database files are fallback
         evidence if writing that row failed. An unreadable marker is not repaired
         here; the caller fails closed on it rather than reporting health.
-        `readonly=True` reads through a `mode=ro` connection (recovery CLI).
+        `readonly=True` reads through a `mode=ro` connection (recovery CLI);
+        `archived` asks about the history copy inside a backup instead.
         """
-
-        if probe:
+        if archived is not None:
+            reader = nullcontext(archived)
+        elif probe:
             reader = self._probe_recovery_connection()
         else:
             reader = self._readonly_connection() if readonly else self._read_connection()
         with reader as connection:
             row = connection.execute(
-                """
-                SELECT backup_at, state
-                FROM history_maintenance_state
-                WHERE name = ?
-                """,
+                "SELECT backup_at, state FROM history_maintenance_state WHERE name = ?",
                 (QUARANTINE_RECOVERY_STATE_NAME,),
             ).fetchone()
         evidence = self._quarantine_evidence_timestamps()
         if row is None:
             return evidence[0] if evidence else None
-        state = str(row["state"])
+        state = str(row[1])
         if state not in QUARANTINE_RECOVERY_STATES:
             raise ValueError("History quarantine recovery state is invalid.")
-        marked_at, _ = self._normalize_retention_backup_at(str(row["backup_at"]))
+        marked_at, _ = self._normalize_retention_backup_at(str(row[0]))
         if state == QUARANTINE_RECOVERY_REQUIRED_STATE:
             return marked_at
         later_evidence = [timestamp for timestamp in evidence if timestamp > marked_at]
@@ -2898,6 +2897,7 @@ class HistoryStore:
         member_check: Callable[[sqlite3.Connection], None] | None = None,
         validated_content: tuple[int, str] | None = None,
         import_seeds: tuple[tuple[str, int], ...] | None = None,
+        damaged: restore_damaged_history.DamagedHistory | None = None,
     ) -> None:
         source = Path(source_path)
         if not source.exists():
@@ -2983,6 +2983,9 @@ class HistoryStore:
                         self._recount_restored_table_counts(restore_connection)
                         restore_connection.commit()
 
+                if damaged is not None and validated_content is not None:
+                    damaged.publish(temp_path, temp_fd, validated_content, import_seeds)
+                    return
                 os.fchown(temp_fd, ownership_metadata.st_uid, ownership_metadata.st_gid)
                 publish_descriptor = temp_fd
                 temp_fd = None
@@ -2997,17 +3000,9 @@ class HistoryStore:
                     Path(f"{self.file_path}{suffix}").unlink(missing_ok=True)
                 self._normalize_database_permissions()
                 self._journal_mode_identity = None
-                if self._initialize_enabled:
-                    self._initialize_schema(migration_lock_held=True, import_seeds=import_seeds)
-                elif validated_content is not None or import_seeds:
-                    # Admin skips schema startup. Install count triggers (and any
-                    # verified seeds) so mutations keep counters exact before restart.
-                    with closing(self._connect(migration_lock_held=True)) as connection, connection:
-                        if import_seeds:
-                            connection.execute(f"CREATE TABLE IF NOT EXISTS history_table_counts {_COUNT_TABLE_COLUMNS}")
-                        self._ensure_table_count_triggers(connection)
-                        if import_seeds:
-                            self._seed_import_counts(connection, import_seeds)
+                restore_damaged_history.finish_restore(
+                    self, import_seeds, initialize=self._initialize_enabled, validated=validated_content is not None
+                )
         finally:
             if temp_fd is not None:
                 os.close(temp_fd)
@@ -3029,6 +3024,7 @@ class HistoryStore:
         sha256: str,
         member_check: Callable[[sqlite3.Connection], None],
         import_seeds: tuple[tuple[str, int], ...] | None = None,
+        damaged: restore_damaged_history.DamagedHistory | None = None,
     ) -> None:
         """Install an import's staged history member exactly as it was validated.
 
@@ -3042,11 +3038,12 @@ class HistoryStore:
         """
         self._require_unsegmented_operation("v1 restore")
         try:
-            with history_write_lock(self.file_path, blocking=False):
+            with damaged.hold_for_decision(self) if damaged else history_write_lock(self.file_path, blocking=False):
                 self._restore_backup_locked(
                     source_path,
                     member_check=member_check,
                     validated_content=(size_bytes, sha256),
+                    damaged=damaged,
                     import_seeds=import_seeds,
                 )
         finally:
