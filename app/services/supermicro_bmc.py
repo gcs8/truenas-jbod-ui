@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import http.cookiejar
+import ipaddress
 import json
 import logging
 import re
@@ -9,7 +10,7 @@ import ssl
 import xml.etree.ElementTree as ET
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from http.client import HTTPConnection, HTTPException, HTTPSConnection, InvalidURL
+from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
@@ -19,7 +20,6 @@ from app.config import BMCConfig, normalize_text, normalize_value_text
 from app.services.tls_context import SameOriginRedirectHandler
 from app.services.truenas_ws import (
     INTERNAL_FAILURE_CATEGORY,
-    LOCAL_FAILURE_CATEGORY,
     LocalServiceError,
     TrueNASAPIError,
     classify_remote_failure,
@@ -123,6 +123,42 @@ def _normalize_bmc_host(host: str) -> str:
     if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", trimmed):
         return trimmed.rstrip("/")
     return f"https://{trimmed.rstrip('/')}"
+
+
+def _validate_bmc_base_url(base_url: str, *, method: str | None = None) -> str:
+    if not base_url:
+        raise LocalServiceError("BMC host is not configured.", method=method)
+    if not all(0x21 <= ord(ch) <= 0x7E for ch in base_url):
+        raise LocalServiceError("BMC host URL is invalid.", method=method)
+    try:
+        parsed = urlsplit(base_url)
+        port = parsed.port
+    except ValueError as exc:
+        raise LocalServiceError("BMC host URL is invalid.", method=method) from exc
+    if parsed.scheme.lower() not in {"http", "https"}:
+        raise LocalServiceError("BMC host URL is invalid.", method=method)
+    host = parsed.hostname
+    if not host:
+        raise LocalServiceError("BMC host URL is invalid.", method=method)
+    if port is not None and not 1 <= port <= 65535:
+        raise LocalServiceError("BMC host URL is invalid.", method=method)
+    hostport = parsed.netloc.rpartition("@")[2]
+    if hostport.endswith(":"):
+        raise LocalServiceError("BMC host URL is invalid.", method=method)
+    if "[" in hostport or "]" in hostport:
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError as exc:
+            raise LocalServiceError("BMC host URL is invalid.", method=method) from exc
+    else:
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            try:
+                host.encode("idna")
+            except UnicodeError as exc:
+                raise LocalServiceError("BMC host URL is invalid.", method=method) from exc
+    return base_url
 
 
 def bmc_request_url(base_url: str, path: str) -> str:
@@ -300,18 +336,18 @@ class SupermicroBMCService:
             + base64.b64encode(f"{config.username}:{config.password}".encode("utf-8")).decode("ascii")
         }
 
+    def _require_base_url(self, method: str | None = None) -> str:
+        return _validate_bmc_base_url(self.base_url, method=method)
+
     def fetch_inventory(self) -> BMCInventory:
         inventory = BMCInventory()
         if not self.config.enabled:
             return inventory
-        if not self.base_url:
-            raise LocalServiceError("BMC host is not configured.")
+        self._require_base_url()
 
         try:
             self._populate_redfish_inventory(inventory)
         except TrueNASAPIError as exc:
-            if classify_remote_failure(exc)[0] == LOCAL_FAILURE_CATEGORY:
-                raise
             _log_bmc_failure("BMC Redfish inventory", exc)
             inventory.warnings.append(_bmc_warning(exc, "BMC Redfish inventory", "BMC Redfish inventory unavailable."))
             inventory.source_details["redfish_ok"] = False
@@ -319,8 +355,6 @@ class SupermicroBMCService:
         try:
             self._populate_web_inventory(inventory)
         except TrueNASAPIError as exc:
-            if classify_remote_failure(exc)[0] == LOCAL_FAILURE_CATEGORY:
-                raise
             _log_bmc_failure("BMC web inventory", exc)
             inventory.warnings.append(_bmc_warning(exc, "BMC web inventory", "BMC web inventory unavailable."))
             inventory.source_details["web_xml_ok"] = False
@@ -392,8 +426,6 @@ class SupermicroBMCService:
         try:
             self._redfish_get_json("/redfish/v1/Systems/1/Storage")
         except TrueNASAPIError as exc:
-            if classify_remote_failure(exc)[0] == LOCAL_FAILURE_CATEGORY:
-                raise
             _log_bmc_failure("BMC Redfish storage inventory", exc)
             inventory.source_details["redfish_storage_ok"] = False
             inventory.source_details["redfish_storage_error"] = _bmc_warning(
@@ -411,8 +443,6 @@ class SupermicroBMCService:
             try:
                 drives = self._read_redfish_simple_storage(path, BMC_MAX_DRIVES_PER_INVENTORY - len(inventory.drives))
             except TrueNASAPIError as exc:
-                if classify_remote_failure(exc)[0] == LOCAL_FAILURE_CATEGORY:
-                    raise
                 if exc.code != 404:
                     failed = True
                 if exc.category == "response_invalid":
@@ -638,10 +668,9 @@ class SupermicroBMCService:
         )
 
     def _redfish_get_json(self, path: str) -> dict[str, Any]:
-        if not self.base_url:
-            raise LocalServiceError("BMC host is not configured.")
+        base_url = self._require_base_url(path)
         request = Request(
-            bmc_request_url(self.base_url, path),
+            bmc_request_url(base_url, path),
             headers={
                 "Accept": "application/json",
                 **self._basic_auth_header,
@@ -676,8 +705,6 @@ class SupermicroBMCService:
                 category="response_invalid",
                 method=path,
             ) from exc
-        except InvalidURL as exc:
-            raise LocalServiceError("BMC host URL is invalid.", method=path) from exc
         except (URLError, OSError, HTTPException) as exc:
             category, _code = classify_remote_failure(exc)
             raise TrueNASAPIError(
@@ -696,13 +723,12 @@ class SupermicroBMCService:
         return payload
 
     def _open_web_session(self):
-        if not self.base_url:
-            raise LocalServiceError("BMC host is not configured.")
+        base_url = self._require_base_url(SUPER_MICRO_LOGIN_PATH)
         cookie_jar = http.cookiejar.CookieJar()
         opener = self._build_https_opener(cookie_jar)
         login_body = urlencode({"name": self.config.username, "pwd": self.config.password}).encode("utf-8")
         request = Request(
-            bmc_request_url(self.base_url, SUPER_MICRO_LOGIN_PATH),
+            bmc_request_url(base_url, SUPER_MICRO_LOGIN_PATH),
             data=login_body,
             headers={"Content-Type": "application/x-www-form-urlencoded"},
         )
@@ -719,7 +745,7 @@ class SupermicroBMCService:
                 category="authentication_failed",
                 method=SUPER_MICRO_LOGIN_PATH,
             )
-        page = self._fetch_web_text(opener, bmc_request_url(self.base_url, SUPER_MICRO_STORAGE_PAGE))
+        page = self._fetch_web_text(opener, bmc_request_url(base_url, SUPER_MICRO_STORAGE_PAGE))
         csrf_match = re.search(r'SmcCsrfInsert\s*\(\s*"CSRF-TOKEN"\s*,\s*"([^"]+)"', page)
         if not csrf_match:
             raise LocalServiceError("Supermicro BMC storage page did not expose a CSRF token.", category="response_invalid")
@@ -745,8 +771,9 @@ class SupermicroBMCService:
         csrf: str,
         referer: str,
     ) -> str:
+        base_url = self._require_base_url(path)
         request = Request(
-            bmc_request_url(self.base_url, path),
+            bmc_request_url(base_url, path),
             data=urlencode(params).encode("utf-8"),
             headers={
                 "Content-Type": "application/x-www-form-urlencoded",
@@ -758,14 +785,13 @@ class SupermicroBMCService:
         return self._open_web_text(opener, request, path, "Supermicro BMC request failed.")
 
     def _fetch_web_text(self, opener, url: str) -> str:
+        self._require_base_url()
         return self._open_web_text(opener, url, urlsplit(url).path, "Supermicro BMC request failed.")
 
     def _open_web_text(self, opener, target: Request | str, path: str, failure_message: str) -> str:
         try:
             with opener.open(target, timeout=self.config.timeout_seconds) as response:
                 return _read_reply(response, path).decode("utf-8", "replace")
-        except InvalidURL as exc:
-            raise LocalServiceError("BMC host URL is invalid.", method=path) from exc
         except (HTTPError, URLError, OSError, HTTPException) as exc:
             category, code = classify_remote_failure(exc)
             raise TrueNASAPIError(

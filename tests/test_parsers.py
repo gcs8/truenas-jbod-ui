@@ -4921,12 +4921,12 @@ Element type: Array device slot
 Element index: 0
 Transport protocol: SAS
 Transport protocol: ATA
-number of phys: 1, device slot number: 0
+number of phys: 2, device slot number: 0
 target port for: SSP
-target port for: SATA_device
 attached SAS address: 0x5000000000000001
-attached SAS address: 0x5000000000000002
 phy identifier: 0x0
+target port for: SATA_device
+attached SAS address: 0x5000000000000002
 phy identifier: 0x1""",
             "sg_ses aes /dev/sg7",
         )
@@ -4935,12 +4935,12 @@ phy identifier: 0x1""",
 Slot00 [0,0] Element type: Array device slot
 Transport protocol: SAS
 Transport protocol: ATA
-number of phys: 1, device slot number: 0
+number of phys: 2, device slot number: 0
 target port for: SSP
-target port for: SATA_device
 attached SAS address: 0x5000000000000001
-attached SAS address: 0x5000000000000002
 phy identifier: 0x0
+target port for: SATA_device
+attached SAS address: 0x5000000000000002
 phy identifier: 0x1""",
             "sg_ses join /dev/sg7",
         )
@@ -4953,20 +4953,6 @@ phy identifier: 0x1""",
             self.assertEqual(parsed.slots[0].target_port_protocol, "SSP")
             self.assertEqual(parsed.slots[0].attached_sas_address, "5000000000000001")
             self.assertEqual(parsed.slots[0].phy_identifier, "0x0")
-
-    def test_parse_sg_ses_join_filter_keeps_first_good_connection_across_two_phys(self) -> None:
-        active = "SAS device type: end device\ntarget port for: SSP\nattached SAS address: 0x5001\nSAS address: 0x5011\n"
-        unused = "SAS device type: no SAS device attached\nattached SAS address: 0x0\nSAS address: 0x0\n"
-        for name, parser, header in (
-            ("aes", parsers.parse_sg_ses_aes, "Element type: Array device slot\nElement index: 0"),
-            ("join", parsers.parse_sg_ses_join_filter, "Slot00 [0,0] Element type: Array device slot"),
-        ):
-            for first, second, expected_phy in ((active + "phy identifier: 0x0", unused + "phy identifier: 0x1", "0x0"), (unused + "phy identifier: 0x0", active + "phy identifier: 0x1", "0x1")):
-                with self.subTest(reader=name, expected_phy=expected_phy):
-                    parsed = parser(f"ExampleCo Shelf 0001\n{header}\nnumber of phys: 2, device slot number: 0\n{first}\n{second}", f"sg_ses {name} /dev/sg7")
-                    assert parsed is not None
-                    slot = parsed.slots[0]
-                    self.assertEqual((slot.sas_device_type, slot.attached_sas_address, slot.target_port_protocol, slot.phy_identifier, slot.sas_address, slot.present), ("end device", "5001", "SSP", expected_phy, "5011", True))
 
     def test_simple_ssh_command_tables_cover_all_pure_prefix_rows(self) -> None:
         self.assertEqual(

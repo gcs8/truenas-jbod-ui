@@ -10,6 +10,7 @@ from __future__ import annotations
 import http.client
 import io
 import json
+import socket
 import unittest
 from email.message import Message
 from typing import Any
@@ -346,34 +347,137 @@ class BMCProtocolFailureTests(unittest.TestCase):
                 service._redfish_get_json(SYSTEM_PATH)
 
     def test_malformed_bmc_host_url_reports_local_configuration_error(self) -> None:
-        for host in ("https://bmc.example.test:abc", "https://bmc.example.test/bad space"):
-            with self.subTest(host=host):
-                service = self._service(host)
-                web_called: list[bool] = []
-                with patch.object(
-                    service, "_populate_web_inventory", side_effect=lambda _inv: web_called.append(True)
-                ):
-                    with self.assertRaises(LocalServiceError) as caught:
-                        service.fetch_inventory()
-                self.assertEqual(str(caught.exception), "BMC host URL is invalid.")
-                self.assertNotIn(host, str(caught.exception))
-                self.assertEqual(classify_remote_failure(caught.exception), (LOCAL_FAILURE_CATEGORY, None))
-                self.assertTrue(is_local_failure_message(caught.exception))
-                self.assertEqual(web_called, [])
-
-                opener = service._build_https_opener()
-                for name, call in (
-                    ("redfish", lambda: service._redfish_get_json(SYSTEM_PATH)),
-                    ("login", lambda: service._open_web_session()),
-                    ("post", lambda: service._post_web_text(opener, "/cgi/op.cgi", {"op": "misc_uid"}, csrf="tok", referer=f"{host}/")),
-                    ("fetch", lambda: service._fetch_web_text(opener, f"{host}/cgi/url_redirect.cgi")),
-                    ("identify", lambda: service.set_drive_identify(0, 1, True)),
-                ):
-                    with self.subTest(host=host, call=name):
+        bad_hosts = (
+            "https://[::1",
+            "https://[2001:db8::1",
+            "https://",
+            "https:///path",
+            "https://bmc..example.test",
+            "https://bmc\u200b.example.test",
+            "https://bmc\x00.example.test",
+            "ftp://bmc.example.test",
+            "https://bmc.example.test:abc",
+            "https://bmc.example.test:99999",
+            "https://bmc.example.test:0",
+            "https://bmc.example.test/bad space",
+            "bmc example",
+        )
+        with (
+            patch.object(socket, "getaddrinfo", side_effect=AssertionError("DNS called")),
+            patch.object(socket, "create_connection", side_effect=AssertionError("connect called")),
+        ):
+            for host in bad_hosts:
+                with self.subTest(host=host):
+                    service = self._service(host)
+                    web_called: list[bool] = []
+                    with patch.object(
+                        service, "_populate_web_inventory", side_effect=lambda _inv: web_called.append(True)
+                    ):
                         with self.assertRaises(LocalServiceError) as caught:
-                            call()
-                        self.assertEqual(str(caught.exception), "BMC host URL is invalid.")
-                        self.assertEqual(classify_remote_failure(caught.exception), (LOCAL_FAILURE_CATEGORY, None))
+                            service.fetch_inventory()
+                    self.assertEqual(str(caught.exception), "BMC host URL is invalid.")
+                    self.assertNotIn(host, str(caught.exception))
+                    self.assertEqual(classify_remote_failure(caught.exception), (LOCAL_FAILURE_CATEGORY, None))
+                    self.assertTrue(is_local_failure_message(caught.exception))
+                    self.assertEqual(web_called, [])
+
+                    opener = service._build_https_opener()
+                    for name, call in (
+                        ("redfish", lambda: service._redfish_get_json(SYSTEM_PATH)),
+                        ("login", lambda: service._open_web_session()),
+                        ("post", lambda: service._post_web_text(opener, "/cgi/op.cgi", {"op": "misc_uid"}, csrf="tok", referer=f"{host}/")),
+                        ("fetch", lambda: service._fetch_web_text(opener, f"{host}/cgi/url_redirect.cgi")),
+                        ("identify", lambda: service.set_drive_identify(0, 1, True)),
+                    ):
+                        with self.subTest(host=host, call=name):
+                            with self.assertRaises(LocalServiceError) as caught:
+                                call()
+                            self.assertEqual(str(caught.exception), "BMC host URL is invalid.")
+                            self.assertNotIn(host, str(caught.exception))
+                            self.assertEqual(classify_remote_failure(caught.exception), (LOCAL_FAILURE_CATEGORY, None))
+
+    def test_bad_bmc_redirect_stays_a_bmc_fault(self) -> None:
+        class _BytesSocket:
+            def __init__(self, payload: bytes) -> None:
+                self._buf = io.BytesIO(payload)
+
+            def makefile(self, _mode: str) -> io.BytesIO:
+                return self._buf
+
+        def make_redirect(location: str):
+            raw = (
+                f"HTTP/1.1 302 Found\r\n"
+                f"Location: {location}\r\n"
+                f"Content-Length: 0\r\n\r\n"
+            ).encode("latin-1")
+
+            def fake_getresponse(_self):
+                resp = http.client.HTTPResponse(_BytesSocket(raw))
+                resp.begin()
+                return resp
+
+            return fake_getresponse
+
+        cases = (
+            ("https://bmc.example.test:badport/redfish/v1/Systems/1", "remote_error", 302, None),
+            ("https://bmc.example.test/bad space", "remote_error", 302, None),
+            ("https://bmc.example.test/bad\x7fpath", "remote_error", 302, None),
+            (
+                "https://bmc.example.test/next",
+                "response_invalid",
+                None,
+                http.client.InvalidURL("URL can't contain control characters"),
+            ),
+        )
+        orig_putrequest = http.client.HTTPSConnection.putrequest
+        for location, expected_category, expected_code, hop_error in cases:
+            with self.subTest(location=location, hop_error=type(hop_error).__name__ if hop_error else None):
+                service = self._service("https://bmc.example.test")
+
+                def make_putrequest(err: BaseException | None):
+                    calls = 0
+
+                    def spy_putrequest(conn, method, url, *args, **kwargs):
+                        nonlocal calls
+                        calls += 1
+                        if err is not None and calls == 2:
+                            raise err
+                        return orig_putrequest(conn, method, url, *args, **kwargs)
+
+                    return spy_putrequest
+
+                with (
+                    patch.object(socket, "getaddrinfo", side_effect=AssertionError("DNS called")),
+                    patch.object(socket, "create_connection", side_effect=AssertionError("connect called")),
+                    patch.object(http.client.HTTPSConnection, "connect", lambda _self: None),
+                    patch.object(http.client.HTTPSConnection, "send", lambda _self, _data: None),
+                    patch.object(http.client.HTTPSConnection, "putrequest", make_putrequest(hop_error)),
+                    patch.object(http.client.HTTPConnection, "getresponse", make_redirect(location)),
+                ):
+                    with self.assertRaises(TrueNASAPIError) as caught:
+                        service._redfish_get_json(SYSTEM_PATH)
+                    self.assertNotIsInstance(caught.exception, LocalServiceError)
+                    self.assertEqual(caught.exception.category, expected_category)
+                    self.assertEqual(caught.exception.code, expected_code)
+
+                web_called: list[bool] = []
+                with (
+                    patch.object(socket, "getaddrinfo", side_effect=AssertionError("DNS called")),
+                    patch.object(socket, "create_connection", side_effect=AssertionError("connect called")),
+                    patch.object(http.client.HTTPSConnection, "connect", lambda _self: None),
+                    patch.object(http.client.HTTPSConnection, "send", lambda _self, _data: None),
+                    patch.object(http.client.HTTPSConnection, "putrequest", make_putrequest(hop_error)),
+                    patch.object(http.client.HTTPConnection, "getresponse", make_redirect(location)),
+                    patch.object(
+                        service, "_populate_web_inventory", side_effect=lambda _inv: web_called.append(True)
+                    ),
+                    self.assertLogs("app.services.supermicro_bmc", level="WARNING") as logs,
+                ):
+                    inventory = service.fetch_inventory()
+                self.assertEqual(web_called, [True])
+                self.assertEqual(inventory.warnings, [REDFISH_UNAVAILABLE])
+                self.assertIs(inventory.source_details["redfish_ok"], False)
+                self.assertTrue(any(f"category={expected_category}" in line for line in logs.output), logs.output)
 
 
 if __name__ == "__main__":
