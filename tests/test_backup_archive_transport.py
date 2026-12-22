@@ -906,6 +906,30 @@ class FtpTargetTests(_TempCase):
         self.assertEqual(size, len(data))
         self.assertNotEqual(digest, _sha(data))
 
+    def test_oversized_get_reconnects_before_next_command(self) -> None:
+        for use_tls in (False, True):
+            with self.subTest(use_tls=use_tls):
+                FakeFTP.instances = []
+                shared_files: dict[str, bytes] = {}
+                real_init = FakeFTP.__init__
+
+                def init_shared(self_ftp, *args, **kwargs):
+                    real_init(self_ftp, *args, **kwargs)
+                    self_ftp.files = shared_files
+
+                with mock.patch.object(FakeFTP, "__init__", init_shared):
+                    with open_target(self.settings(use_tls=use_tls)) as target:
+                        target.put(self.source(b"x" * 100), "full/oversized.tar.zst")
+                        with self.assertRaises(transport.ArchiveDownloadTooLargeError):
+                            target.get("full/oversized.tar.zst", self.tmp / "out.bin", limit=10)
+                        target.delete("full/oversized.tar.zst")
+                self.assertEqual(len(FakeFTP.instances), 2)
+                self.assertNotIn("quit", FakeFTP.instances[0].log)
+                if use_tls:
+                    self.assertIn("prot_p", FakeFTP.instances[1].log)
+                self.assertEqual(FakeFTP.instances[1].log[-1], "quit")
+                self.assertEqual(shared_files, {})
+
 
 # --------------------------------------------------------------------------
 # SFTP (fake paramiko client)
@@ -2083,6 +2107,33 @@ class S3TargetTests(_TempCase):
             secret_access_key_file=self.secret("s3-secret", "secretexample"),
             **kw,
         )
+
+    def test_s3_read_distinguishes_sign_in_from_one_unreadable_object(self) -> None:
+        with open_target(self.settings()) as target:
+            client = self.clients[0]
+            for code in ("InvalidAccessKeyId", "ExpiredToken", "NoSuchKey", "AccessDenied"):
+                class ProviderError(RuntimeError):
+                    response = {"Error": {"Code": code}}
+
+                error = ProviderError("provider detail")
+                expected = RuntimeError if code in {"NoSuchKey", "AccessDenied"} else ConnectionError
+                with self.subTest(code=code), mock.patch.object(client, "get_object", side_effect=error):
+                    with self.assertRaises(expected) as caught:
+                        target.get("full/a", self.tmp / "out")
+                    if expected is ConnectionError:
+                        self.assertEqual(str(caught.exception), "S3 archive sign-in failed.")
+
+    def test_s3_read_connection_failure_in_request_or_body(self) -> None:
+        with open_target(self.settings()) as target:
+            client = self.clients[0]
+            failure = FakeS3ConnectionError()
+            body = mock.Mock()
+            body.read.side_effect = failure
+            with mock.patch.object(client, "get_object", side_effect=[failure, {"Body": body}]):
+                for phase in ("request", "stream"):
+                    with self.subTest(phase=phase), self.assertRaises(ConnectionError):
+                        target.get("full/a", self.tmp / "out")
+            body.close.assert_called_once()
 
     def test_delete_connection_failure_is_reported_as_location_unavailable(self) -> None:
         with open_target(self.settings()) as target:

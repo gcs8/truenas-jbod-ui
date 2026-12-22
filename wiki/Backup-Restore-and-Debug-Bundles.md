@@ -458,6 +458,11 @@ journal. Restart the scheduler to apply a save:
 | `nfs` | No | Needs the NFS overlay below |
 | `filesystem` | n/a | An absolute path, for example a mounted USB disk |
 
+If an FTP download exceeds the recorded size, the scheduler drops that
+connection. The next command signs in again and restores data encryption for
+FTPS. S3 readback reports a connection or sign-in failure for the location,
+not as evidence that a particular object is missing.
+
 A `filesystem` target must be a different place from the local archive
 (`BACKUP_ARCHIVE_DIR`, `/app/backups/archive` by default). The scheduler refuses
 a root that is the local archive, sits inside it, or contains it, including
