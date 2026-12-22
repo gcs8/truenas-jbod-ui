@@ -68,7 +68,7 @@ service logs.
 | `Last error` | A collection pass failed. The text stays generic on purpose. |
 | `What went wrong` | The classified reason for that failure, such as not reaching the main UI, a request timeout, or a rejected request with its status code. |
 | `Last known skipped scopes` | Each system or enclosure that was not recorded when it was last scanned, and why: its inventory could not be read, or its bay map is not trustworthy (for example SSH commands needed for the bay map failed). A scan of every system replaces the whole list. `Quick refresh` and the first collection after the service starts read only the selected system, so an entry for another system, or a storage-view failure, stays listed from the last scan that saw it. `none` means every scope was recorded. A failed optional SSH command, such as `lsscsi -g -t` on a UNVR, does not skip a scope. `/healthz` carries the same list as `collector.last_skipped_scopes`. |
-| `Failed disks` | How many disks SMART last reported as failed. A result that could not be read again says so, with the time it was read. `not read` means that no complete SMART reading exists yet. |
+| `Failed disks` | How many disks SMART last reported as failed. A result that could not be read again says so, with the time it was read. `not read` means that no complete SMART reading exists yet, or that History could not look up the failed disks when it started. |
 | `Backup error` | The last snapshot attempt failed, named in plain words: a full disk, an unwritable backup directory, or a read-only database. |
 | `Cleanup error` | The last retention pass failed, named in plain words (read-only database, full disk, missing permission). Retention selects each batch with a bounded subquery, so any `HISTORY_RETENTION_BATCH_SIZE` works; a very large value only makes each cleanup transaction longer. |
 | `Cleanup waiting` | Retention is holding off because no recent backup exists. |
@@ -97,10 +97,11 @@ History restarts, until one of these happens:
 
 - its bay gives a healthy result (`PASSED`, `PASS`, `OK` or `HEALTHY`); if only
   predictive errors made it a failed disk, a count of 0 is enough
-- the same disk is read healthy in another bay, enclosure or system of this
-  installation, and its LUN ID, persistent ID or SAS address proves that it is
-  the same one
-- its bay is read and is empty or holds another disk
+- the same disk is read healthy in another bay, enclosure, system or storage
+  view of this installation, and its LUN ID, its persistent ID, or its SAS
+  address together with its serial number proves that it is the same one
+- its bay is read and is empty or holds another disk; if the disk was read as
+  failed in more than one place, each place has to be read
 - its system, or the only storage view that shows it, is removed from the
   configuration
 
@@ -128,6 +129,8 @@ its date:
   its old bay is read. This is common on Linux and IPMI systems, and for ESXi
   disks behind a RAID controller, because these often give only the serial number
   and model.
+- Two systems share an enclosure, and a failed disk is pulled while one of them
+  does not answer. The disk counts as failed until that system answers, too.
 - An enclosure has a new ID, and fewer than two of its other disks, or not most
   of them, can be recognized by such an identifier.
 

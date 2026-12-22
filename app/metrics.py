@@ -127,7 +127,7 @@ HISTORY_COLLECTION_FAILURE_BACKOFF_MAX_SECONDS = Gauge(
 )
 HISTORY_SMART_FAILURE_EVIDENCE_DISKS = Gauge(
     "history_smart_failure_evidence_disks",
-    "Physical disks with SMART failure or predictive-failure evidence in the latest complete evidence pass.",
+    "Physical disks whose last SMART reading had failure or predictive-failure evidence, also when that reading is old.",
     labelnames=("service",),
     namespace=METRICS_NAMESPACE,
 )

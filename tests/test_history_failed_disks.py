@@ -40,6 +40,12 @@ NO_NAME = {"present": True, "state": "unknown"}
 Shelves = dict[str, dict[int, dict[str, Any]] | None]
 
 
+def view(*disks: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    """One storage view of the system ``s``, with a place for each disk."""
+    slots = [{"slot_index": place, "occupied": disk.get("present", True), **disk} for place, disk in enumerate(disks)]
+    return {"s": [{"id": "v", "label": "View", "source": "inventory_binding", "slots": slots}]}
+
+
 class Fleet:
     """A made-up fleet behind the real collector and database. ``restart`` is a new process."""
 
@@ -226,15 +232,149 @@ class FailedDiskTests(unittest.TestCase):
         fleet.systems["t"] = {"t1": {5: {**B, "gptid": "other", "persistent_id_label": "WWN"}}}
         self.assertEqual(fleet.step(restart=True), (1, None))
         fleet.systems["t"]["t1"][5] = EMPTY
+        self.assert_old(fleet.step())  # Its old bay was not read yet.
+        fleet.systems["s"]["s1"][1] = EMPTY
         self.assertEqual(fleet.step(), (0, None))
 
-    def test_a_disk_that_two_systems_share_counts_once_and_ends_for_both(self) -> None:
-        for now_in_the_bay in (EMPTY, D):
-            with self.subTest(now_in_the_bay):
-                fleet = self.fleet(t={"t1": {1: B}})
-                fleet.offline = {"t"}
-                fleet.systems["s"]["s1"][1] = now_in_the_bay
-                self.assertEqual(fleet.step(restart=True)[0], 0)
+    def test_a_disk_that_two_systems_share_counts_once_until_both_answer(self) -> None:
+        for now_in_the_bay in (EMPTY, D, None):
+            for read_again in (False, True):
+                with self.subTest(now_in_the_bay, read_again=read_again):
+                    fleet = self.fleet(t={"t1": {1: B}})
+                    fleet.offline = {"t"}
+                    if read_again:  # Here only. That is no reading for the other system.
+                        self.assertEqual(fleet.step()[0], 1)
+                    if now_in_the_bay is None:
+                        del fleet.systems["s"]["s1"][1]
+                    else:
+                        fleet.systems["s"]["s1"][1] = now_in_the_bay
+                    self.assert_old(fleet.step(restart=True))
+                    fleet.offline = set()
+                    fleet.systems["t"]["t1"][1] = EMPTY
+                    self.assertEqual(fleet.step(), (0, None))
+
+    def test_a_bay_never_answers_for_the_same_disk_in_another_place(self) -> None:
+        """Failed in two places in one pass; then one bay is empty or replaced and the other place is unread."""
+        for place in ("shelf", "system", "view"):
+            for now_in_the_bay in (EMPTY, D):
+                with self.subTest(place, now_in_the_bay=now_in_the_bay):
+                    fleet = Fleet(self)
+                    fleet.systems = {"s": {"s1": {0: A, 1: B}, "s2": {0: C}}, "t": {"t1": {0: C}}}
+                    other = fleet.systems["s"]["s2"] if place == "shelf" else fleet.systems["t"]["t1"]
+                    if place == "view":
+                        fleet.views = view(B)
+                    else:
+                        other[5] = B
+                    self.assertEqual(fleet.step(), (1, None))
+                    fleet.systems["s"]["s1"][1] = now_in_the_bay
+                    if place == "view":
+                        fleet.views = view(UNREAD)
+                    else:
+                        other[5] = UNREAD
+                    self.assert_old(fleet.step(restart=True))
+
+    def test_what_smart_said_stays_with_the_disk_when_only_predictive_errors_follow(self) -> None:
+        def answers(status: str | None, errors: int) -> Any:
+            return patch.object(fleet, "smart", side_effect=lambda serial: {
+                "available": True, "smart_health_status": status if serial == "SANITIZED-B" else "PASSED",
+                "predictive_errors": errors if serial == "SANITIZED-B" else 0})
+
+        # In its own bay it needs no strong identifier.
+        fleet = self.fleet({"s1": {1: {"serial": "SANITIZED-B"}}})
+        with answers(None, 3):
+            self.assertEqual(fleet.step(), (1, None))
+        with answers(None, 0):
+            self.assertEqual(fleet.step()[0], 1)
+        fleet = self.fleet({"s1": {0: A, 1: B}, "s2": {0: C}})
+        fleet.systems["s"]["s1"][1], fleet.systems["s"]["s2"][5] = UNREAD, B
+        with answers(None, 3):
+            self.assertEqual(fleet.step(), (1, None))
+        fleet.systems["s"]["s1"][1], fleet.systems["s"]["s2"][5] = EMPTY, UNREAD
+        self.assertEqual(fleet.step(restart=True)[0], 1)
+        fleet.systems["s"]["s2"][5] = B
+        with answers(None, 0):
+            self.assertEqual(fleet.step()[0], 1)
+        with answers("PASSED", 0):
+            self.assertEqual(fleet.step(), (0, None))
+
+    def test_a_predictive_count_of_0_ends_no_result_of_another_system(self) -> None:
+        """One system read only the count and the other one FAILED, on one shelf."""
+        fleet = Fleet(self)
+        padded = {**B, "serial": "SANITIZED-B0"}
+        fleet.systems = {"s": {"s1": {1: B}}, "t": {"t1": {1: padded}}}
+
+        def smart(serial: str | None) -> dict[str, Any]:
+            said = "FAILED" if serial == "SANITIZED-B0" else None
+            return {"available": True, "smart_health_status": said, "predictive_errors": errors}
+
+        with patch.object(fleet, "smart", side_effect=smart):
+            errors = 3
+            self.assertEqual(fleet.step(), (1, None))
+            fleet.offline, errors = {"t"}, 0
+            self.assertEqual(fleet.step(restart=True)[0], 1)
+
+    def test_a_bay_and_a_storage_view_of_one_system_count_one_disk_once(self) -> None:
+        for name, ids, two_bays in (
+            ("ata link", {"gptid": "ata-SYN-1_SANITIZED-B", "persistent_id_label": "Disk ID"}, 2),
+            ("WWN without a label", {"gptid": "wwn-syn"}, 2),
+            ("serial number only", {"gptid": "SANITIZED-B"}, 2),
+            ("Serial/LUN ID", {"gptid": "SANITIZED-B_syn", "persistent_id_label": "Serial/LUN ID"}, 1),
+            ("LUN with the serial number in it", {"logical_unit_id": "syn-SANITIZED-B"}, 1),
+        ):
+            with self.subTest(name):
+                disk = {"serial": "SANITIZED-B", "model": "SYN-1", **ids}
+                fleet = Fleet(self)
+                fleet.systems, fleet.views = {"s": {"s1": {0: A, 1: disk}}}, view(disk)
+                self.assertEqual(fleet.step(), (1, None))
+                # The newest reading of the two counts, whichever place it came from.
+                fleet.systems["s"]["s1"][1] = UNREAD
+                self.assertEqual(fleet.step(restart=True), (1, None))
+                fleet.systems["s"]["s1"][1], fleet.views = disk, view(UNREAD)
+                self.assertEqual(fleet.step(), (1, None))
+                # Two bays are two disks unless a strong identifier says they are one.
+                fleet = Fleet(self)
+                fleet.systems, fleet.views = {"s": {"s1": {0: disk, 1: disk}}}, view(disk, disk)
+                self.assertEqual(fleet.step(), (two_bays, None))
+        # A view of another system is another disk without that proof.
+        fleet = Fleet(self)
+        disk = {"serial": "SANITIZED-B", "gptid": "wwn-syn"}
+        fleet.systems, fleet.views = {"s": {"s1": {0: A}}, "t": {"t1": {1: disk}}}, view(disk)
+        self.assertEqual(fleet.step(), (2, None))
+
+    def test_a_disk_that_moves_up_in_a_storage_view_stays_failed(self) -> None:
+        """The places of a view follow the list of disks. Only the list says that a disk is gone."""
+        for disk in (B, {"serial": "SANITIZED-B", "gptid": "SANITIZED-B"}):
+            for after in (view(disk, EMPTY), view(disk, C)):
+                with self.subTest(disk=disk, after=after):
+                    fleet = Fleet(self)
+                    fleet.systems, fleet.views = {"s": {"s1": {0: C}}}, view(A, disk)
+                    self.assertEqual(fleet.step(), (1, None))
+                    fleet.views, fleet.silent = after, {"SANITIZED-B"}
+                    self.assert_old(fleet.step(restart=True))
+                    fleet.failed, fleet.silent = set(), set()
+                    self.assertEqual(fleet.step(), (0, None))
+        for answered in (True, False):
+            with self.subTest("not in the list any more", answered=answered):
+                fleet = Fleet(self, "core")
+                fleet.systems, fleet.views = {"s": {"s1": {0: C}}}, view(A, B)
+                self.assertEqual(fleet.step(), (1, None))
+                fleet.sources = {"s": {"api": {"enabled": True, "ok": True}, "ssh": {"enabled": True, "ok": answered}}}
+                fleet.views = view(A, EMPTY)
+                self.assertEqual(fleet.step(restart=True)[0], 0 if answered else 1)
+
+    def test_a_sas_address_of_the_bay_says_nothing_about_the_disk(self) -> None:
+        """A SATA disk shows its bay's address, so the next disk there has the same one."""
+        for serial, count in ((None, 1), ("SANITIZED-B0", 1), ("SANITIZED-B", 0)):
+            with self.subTest(serial):
+                fleet = Fleet(self)
+                bay = {"serial": "SANITIZED-B", "sas_address": "syn-bay"}
+                fleet.systems = {"t": {"t1": {1: bay}}, "s": {"s1": {1: bay}}}
+                self.assertEqual(fleet.step(), (1, None))
+                fleet.offline = {"s"}
+                fleet.systems["t"]["t1"][1] = {**bay, "serial": serial}
+                healthy = {"available": True, "smart_health_status": "PASSED"}
+                with patch.object(fleet, "smart", return_value=healthy):
+                    self.assertEqual(fleet.step(restart=True)[0], count)
 
     def test_a_changed_enclosure_id_loses_nothing_until_the_bays_are_read(self) -> None:
         for bays, count in (({0: A, 1: B, 2: C}, 1), ({0: A, 1: EMPTY, 2: C}, 0),
@@ -468,6 +608,22 @@ class FailedDiskTests(unittest.TestCase):
                     }):
                         self.assertEqual(fleet.step(), (1, None))
                     self.assertEqual(len(fleet.history._failed_disks.disks), 1)
+
+    def test_a_small_shelf_with_a_new_id_keeps_one_row_for_its_failed_disk(self) -> None:
+        """Too few other disks to recognize the shelf, but the disk itself was read in it."""
+        fleet = self.fleet({"s1": {0: A, 1: B}})
+        for shelf in ("s2", "s3", "s4"):
+            fleet.systems = {"s": {shelf: {0: A, 1: B}}}
+            self.assertEqual(fleet.step(), (1, None))
+            self.assertEqual(len(fleet.history._failed_disks.disks), 1)
+        fleet.systems["s"]["s4"][1] = D
+        self.assertEqual(fleet.step(restart=True), (0, None))
+        # The shelf of another system is another shelf.
+        fleet = self.fleet({"s1": {0: A, 1: B}}, t={"t1": {1: B}})
+        fleet.systems["s"] = {"s0": {0: C}}
+        self.assertEqual(fleet.step(), (1, None))
+        fleet.systems["t"]["t1"][1] = EMPTY
+        self.assert_old(fleet.step())
 
     def test_only_a_healthy_result_ends_a_failure(self) -> None:
         def answer(status: str | None, errors: int | None) -> dict[str, Any]:
