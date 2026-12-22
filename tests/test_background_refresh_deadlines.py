@@ -628,10 +628,10 @@ class MappingWriteDuringARunningRefreshTests(RefreshDeadlineTests):
         self.assertGreater(self.service._snapshot_published_sequence[SHELF], published_before)
         bay = next(slot for slot in payload["snapshot"]["slots"] if slot["slot"] == 0)
         self.assertEqual(bay["serial"], "SANITIZED-SN-0300")
-        # Setup, the running refresh, then the save's readback: the pre-write
-        # read reused the joined refresh and added no read of its own.
+        # Setup and the running refresh only. Rebuild the saved view from
+        # the sources that the pre-write read just joined.
         await self.settle()
-        self.assertEqual(self.appliance.reads, 3)
+        self.assertEqual(self.appliance.reads, 2)
         self.assertEqual(self.appliance.limiter.active, 0)
         self.assert_budget_respected()
 
@@ -660,8 +660,8 @@ class MappingWriteDuringARunningRefreshTests(RefreshDeadlineTests):
         self.assertTrue(json.loads(content)["ok"])
         self.assertIsNone(self.stored_serial(0))
         await self.settle()
-        # The running refresh, then the clear's readback.
-        self.assertEqual(self.appliance.reads, reads + 2)
+        # Clearing the local mapping needs only the running refresh.
+        self.assertEqual(self.appliance.reads, reads + 1)
         self.assertEqual(self.appliance.limiter.active, 0)
         self.assert_budget_respected()
 
@@ -830,9 +830,8 @@ class MappingWriteDuringARunningRefreshTests(RefreshDeadlineTests):
                 if status == 503:
                     self.assertIn("retry-after", headers)
         await self.settle()
-        # Afterwards each request makes at most one read of its own (two for a
-        # stored save: its pre-write read and its readback), one at a time.
-        self.assertLessEqual(self.appliance.reads, 2 + len(refreshes) + len(saves) + 1)
+        # The saves and their readback use the same sources as the refreshes.
+        self.assertLessEqual(self.appliance.reads, 2 + len(refreshes))
         self.assertEqual(self.appliance.limiter.active, 0)
         self.assert_budget_respected()
 
