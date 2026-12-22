@@ -22,7 +22,7 @@ if sys.argv[1:3] == ['call', 'user.query']:
     if row and Path('installed').exists():
         row.update(json.loads(Path('installed').read_text()))
         row.update(json.loads(os.environ['DRIFT']))
-    print(json.dumps([{k: row[k] for k in json.loads(sys.argv[4])['select']}] if row else []))
+    print(json.dumps([{k: row[k] for k in json.loads(sys.argv[4])['select'] if k in row}] if row else []))
 elif sys.argv[1:3] == ['call', 'group.query']:
     groups = [
         dict(id=17, name='builtin_administrators'),

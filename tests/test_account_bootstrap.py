@@ -813,6 +813,9 @@ class BootstrapRemoteExecTests(BootstrapRemoteExecFixture):
         self.assertEqual(receipt.read_text(), "scale:read\n")
         self.assertEqual(json.loads((root / "installed").read_text())["sudo_commands_nopasswd"],
                          list(SUDO_COMMANDS_BY_PLATFORM["scale"]))
+        self.scale_user.pop("roles")
+        self.assertTrue(self.service.bootstrap_service_account(payload)["write_rules_installed"])
+        self.scale_user["roles"] = ["READONLY_ADMIN"]
         for self.drift in ({"id": 62}, {"home": SYNTHETIC_CORE_HOME + "-moved"}, {"sudo_commands_nopasswd": []},
                            {"roles": ["FULL_ADMIN"]}, {"groups": [44]}):
             with self.subTest(drift=self.drift):
@@ -830,9 +833,13 @@ class BootstrapRemoteExecTests(BootstrapRemoteExecFixture):
         root, payload, receipt = self.scale_fixture()
         account = dict(self.scale_user)
         calls = root / "calls"
+        legacy = {k: v for k, v in account.items() if k != "roles"}
         for changes, reason in (
             ({"immutable": True}, "immutable"), ({"uid": 950}, "UID 950"),
-            ({"roles": ["FULL_ADMIN"]}, "full admin"), ({"roles": None}, "verify"),
+            ({"roles": ["FULL_ADMIN"]}, "full admin"),
+            ({"roles": None}, "read.*roles"),
+            ({"roles": "FULL_ADMIN"}, "read.*roles"),
+            ({"roles": [1]}, "read.*roles"),
             ({"group": {"id": 43}}, "group sudo"), ({"groups": [18, 44]}, "group sudo"),
             ({"groups": [77]}, "verify"),
             ({"groups": [18, 17]}, "builtin_administrators"),
@@ -846,15 +853,28 @@ class BootstrapRemoteExecTests(BootstrapRemoteExecFixture):
                 self.scale_user = account | changes if changes is not None else {}
                 calls.unlink(missing_ok=True)
                 (root / "installed").unlink(missing_ok=True)
-                with self.assertRaisesRegex(ValueError, reason):
+                with self.assertRaisesRegex(ValueError, reason) as caught:
                     self.service.bootstrap_service_account(payload)
+                self.assertNotIn("Users and Groups", str(caught.exception))
                 self.assertFalse(receipt.exists())
                 for line in calls.read_text().splitlines():
                     self.assertIn(json.loads(line)[:2], (["call", "user.query"], ["call", "group.query"]))
+        for changes, reason in (
+            ({"groups": [44]}, "group sudo"),
+            ({"groups": [17]}, "builtin_administrators"),
+            ({"sudo_commands": ["/usr/bin/id"]}, "password-required"),
+        ):
+            with self.subTest(legacy_changes=changes):
+                self.scale_user = legacy | changes
+                (root / "installed").unlink(missing_ok=True)
+                with self.assertRaisesRegex(ValueError, reason):
+                    self.service.bootstrap_service_account(payload)
+                self.assertFalse((root / "installed").exists())
         self.scale_user = account
         (root / "missing-admin").touch()
-        with self.assertRaisesRegex(ValueError, "verify builtin_administrators"):
+        with self.assertRaisesRegex(ValueError, "verify builtin_administrators") as caught:
             self.service.bootstrap_service_account(payload)
+        self.assertNotIn("Users and Groups", str(caught.exception))
         self.assertFalse((root / "installed").exists())
         (root / "midclt").unlink()
         with self.assertRaisesRegex(ValueError, "Linux"):

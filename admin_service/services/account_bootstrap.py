@@ -135,8 +135,12 @@ _BOOTSTRAP_REFUSALS = {
     "scale_admin_group": (
         "Use a dedicated service account without full admin access, builtin_administrators membership or group sudo grants."
     ),
+    "scale_roles_unverified": (
+        "Could not read the service user's roles from TrueNAS SCALE user.query. Nothing was changed on the host."
+    ),
     "scale_groups_unverified": (
-        "Could not verify builtin_administrators, service user roles or group sudo grants. Check Users and Groups in TrueNAS."
+        "Could not verify builtin_administrators or the service user's local group sudo grants from TrueNAS SCALE middleware. "
+        "Nothing was changed on the host."
     ),
     "scale_password_sudo": "This user has password-required sudo commands. Use a dedicated service account.",
     "scale_foreign_sudo": (
@@ -1078,11 +1082,12 @@ if type(user["uid"]) is not int or user["uid"] <= 0:
     sys.exit(1)
 if user["uid"] == 950:
     refuse("scale_admin_uid")
-roles = user.get("roles")
-if not isinstance(roles, list) or not all(isinstance(role, str) for role in roles):
-    refuse("scale_groups_unverified")
-if "FULL_ADMIN" in roles:
-    refuse("scale_admin_group")
+if "roles" in user:
+    roles = user["roles"]
+    if not isinstance(roles, list) or not all(isinstance(role, str) for role in roles):
+        refuse("scale_roles_unverified")
+    if "FULL_ADMIN" in roles:
+        refuse("scale_admin_group")
 # SCALE membership uses middleware IDs, not Unix GIDs. Request only these
 # groups and the built-in admin group, never the full directory or its grants.
 groups = user["groups"] + [user["group"]["id"]]
