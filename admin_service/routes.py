@@ -671,9 +671,10 @@ def build_router(admin_settings: Any) -> APIRouter:
                         )
                     raise HTTPException(status_code=409, detail=detail) from exc
                 except ImportRollbackIncompleteError as exc:
+                    # Log formats leave out exception text, and only this names the folder with the earlier files.
+                    logging.getLogger(__name__).error("Restore could not be fully undone. %s", exc, exc_info=exc)
                     if not _is_history_busy_error(exc.__cause__):
                         raise
-                    logging.getLogger(__name__).error("Restore could not be fully undone.", exc_info=exc)
                     detail = (
                         "History was busy and the restore could not be fully undone. "
                         f"Check the settings and history before you continue. {exc}"

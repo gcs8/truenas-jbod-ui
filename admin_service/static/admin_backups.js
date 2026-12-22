@@ -1014,6 +1014,7 @@
           state.restoreInspection = inspection;
           scope.result("");
           const body = scope.body();
+          body?.querySelector?.(".backup-restore-confirmation")?.remove?.();
           body?.append(el("p", { className: "backup-restore-confirmation", text: deps.describeBackupRestoreConfirmation(inspection) }));
           const withoutDocker = Boolean(deps.restoreWithoutDocker?.());
           scope.actions(primary("Restore", withoutDocker ? "restore-confirm-unpaused" : "restore-import", "danger"), cancelButton());

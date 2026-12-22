@@ -486,6 +486,7 @@ class MaintenanceQuiesceTests(unittest.TestCase):
         from contextlib import ExitStack, closing
         from fastapi import HTTPException
         from admin_service.services.backup_receipts import BackupInspectionReceiptStore
+        from app.logging_config import JsonFormatter, SafeTextFormatter
         from history_service.migration_lock import history_write_lock
         from history_service.store import HistoryStore
         from history_service.system_backup import CONFIG_FILE_KEY, HISTORY_DB_KEY, _ImportActivationTransaction
@@ -505,6 +506,7 @@ class MaintenanceQuiesceTests(unittest.TestCase):
             (False, True, "database is locked", undone),
             (False, False, "database is locked", partial),
             (False, True, "disk I/O error", None),
+            (False, False, "disk I/O error", None),
         )
         build = RollbackSnapshotTimestampBoundTests()._service
         for case in cases:
@@ -562,17 +564,24 @@ class MaintenanceQuiesceTests(unittest.TestCase):
                 temporary = root / "tmp"
                 temporary.mkdir()
                 patches.enter_context(patch.object(tempfile, "tempdir", str(temporary)))
-                with self.assertRaises(HTTPException if answer else sqlite3.OperationalError) as refused:
+                undo_failed = not hold_early and not free_for_rollback
+                expected = HTTPException if answer else RuntimeError if undo_failed else sqlite3.OperationalError
+                logs = patches.enter_context(self.assertLogs("admin_service.routes", "ERROR")) if undo_failed else None
+                with self.assertRaises(expected) as refused:
                     asyncio.run(helper._maintenance("import", receipts, stop=False, content=content))
                 left = list(temporary.iterdir())
+                if logs:
+                    self.assertEqual(len(left), 1)
+                    for formatter in (JsonFormatter(), SafeTextFormatter()):
+                        self.assertIn(str(left[0]), formatter.format(logs.records[0]))
                 self.assertEqual(during_rollback, [True])
                 self.assertIn("target", config.read_text())
                 if answer:
                     self.assertEqual(refused.exception.status_code, 409)
-                if answer == partial:
-                    self.assertIn(partial, refused.exception.detail)
-                    self.assertEqual(len(left), 1)
-                    self.assertIn(str(left[0]), refused.exception.detail)
+                if undo_failed:
+                    if answer:
+                        self.assertIn(partial, refused.exception.detail)
+                        self.assertIn(str(left[0]), refused.exception.detail)
                     self.assertEqual(_metric_rows(live)[0][0], imported)
                 else:
                     self.assertEqual(getattr(refused.exception, "detail", None), answer)

@@ -83,13 +83,15 @@ Admin pause its own parts before a restore.
 
 - `History was busy, nothing was changed. Try again.` Settings that were already
   replaced are back, History was not touched, and saved readings are still there.
-- `History was busy and the restore was undone.` The new history was already in
-  place. The copy made just before is back, so readings saved during the restore
-  can be missing.
+- `History was busy and the restore was undone.` If the new history was already
+  in place, the copy made just before is back, so readings saved during the
+  restore can be missing.
 - `History was busy and the restore could not be fully undone.` Settings and
   history may not match. The message names the folder in the Admin container
   that keeps the earlier files; the Backups page hides the path, so look in the
-  Admin log there. Copy the folder before you recreate the container.
+  Admin log there. Copy the folder before you recreate the container. If a
+  restore fails for another reason and can't be undone, the Admin log names the
+  folder too.
 
 Check the backup again before you retry. After a refused restore the page reads
 the container state again and offers what works now.
