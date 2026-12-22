@@ -2112,6 +2112,9 @@ class InventoryService(
                 }
             )
             self._cache[cache_key] = adopted_snapshot
+            # Keep saved bays tied to this read, not the latest (possibly failed) sources.
+            if inputs := previous._opening_order_inputs_for(snapshot):
+                self._view_order_read_inputs[id(adopted_snapshot)] = (weakref.ref(adopted_snapshot), *inputs)
             if cache_key in previous._retained_reads:
                 self._retained_reads[cache_key] = previous._retained_reads[cache_key]
             self._remember_led_snapshot(cache_key, adopted_snapshot)
@@ -3947,8 +3950,8 @@ class InventoryService(
             try:
                 self._schedule_missing_export_inventory(active_snapshot.selected_enclosure_id, view_inputs=True)
             except ExportInventoryUnavailable:
-                # A settings reload can carry the exact snapshot and its source publication
-                # without the optional view-order inputs. Never substitute a different read.
+                # The view-order inputs are optional and bounded, so the exact snapshot can
+                # outlive them. Never substitute a different read.
                 source_bundle = self._source_bundle
                 if (source_bundle is None or self._cache.get(key) is not active_snapshot
                         or self._snapshot_source_publications.get(key) != source_bundle.publication):
@@ -5679,6 +5682,8 @@ class InventoryService(
                 self._observe_background_snapshot_refresh("abandoned", exc.reason)
             return SnapshotRefreshOutcome.FAILED
         except Exception as exc:  # noqa: BLE001 - background refreshes should stay best-effort.
+            if not _background_refresh_abandoned():
+                self._record_interrupted_read("The inventory refresh failed.")
             log_failure(logger, "Background snapshot refresh", exc, level=logging.ERROR)
             self._observe_background_snapshot_refresh("failed", "unexpected")
             return SnapshotRefreshOutcome.FAILED

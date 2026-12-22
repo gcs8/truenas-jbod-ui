@@ -1438,8 +1438,11 @@ def build_health_payload(
             if status is not None and status.enabled and not status.ok:
                 message = status.message or "no details recorded"
                 remote.append(f"{HEALTH_SOURCE_LABELS[name]} degraded: {message}")
-    if not remote and (notice := getattr(snapshot, "stale_notice", None)):
-        remote.append(notice)
+        # An incomplete refresh that no source above explains still degrades
+        # health, unless the host only lacks a tool such as StorCLI (#1941).
+        lacks_tool = any(getattr(status, "unavailable_reason", None) for status in snapshot.sources.values())
+        if snapshot.stale_notice and not remote and not lacks_tool:
+            remote.append(snapshot.stale_notice)
     remote.extend(str(problem) for problem in remote_problems if problem)
 
     problems = [*unwritable, *remote]

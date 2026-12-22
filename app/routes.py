@@ -861,6 +861,7 @@ def build_router() -> APIRouter:
             upgrade_notice_payload=upgrade_notice_payload,
             system_notice=system_notice,
         )
+        context["inventory_server_time"] = datetime.now(timezone.utc).isoformat()
         context["write_policy"] = live_write_policy(request)
         context["write_policy_json"] = json.dumps(context["write_policy"])
         return templates.TemplateResponse(request, "index.html", context)
@@ -917,8 +918,9 @@ def build_router() -> APIRouter:
         fabric = await service.get_sas_fabric_snapshot(
             selected_enclosure_id=snapshot.selected_enclosure_id or enclosure_id,
         )
+        snapshot = inventory_reply(service, snapshot)
         bootstrap = {
-            "snapshot": inventory_reply(service, snapshot).model_dump(mode="json"),
+            "snapshot": snapshot.model_dump(mode="json"),
             "fabric": fabric.model_dump(mode="json"),
             "systemId": snapshot.selected_system_id or service.system.id,
             "enclosureId": snapshot.selected_enclosure_id or enclosure_id,

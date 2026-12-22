@@ -177,7 +177,9 @@ class InventorySnapshotReadMixin:
                 sources.update({k: v for k, v in failure.sources.items() if v.enabled and not v.ok})
         return snapshot.model_copy(update={
             "sources": sources,
-            "stale_notice": notice, "warnings": list(dict.fromkeys([notice, *extra, *snapshot.warnings])),
+            # A slow refresh has not failed: it stays a warning (#1125).
+            "stale_notice": notice if failure else None,
+            "warnings": list(dict.fromkeys([notice, *extra, *snapshot.warnings])),
         })
 
     async def get_snapshot(

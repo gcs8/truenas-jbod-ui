@@ -1,42 +1,89 @@
-// Live page only. Age the displayed read, not the last successful HTTP
-// request. No polling: one boundary timer, independent of request completion.
+// Live page only: says when the bays on screen are old or a source failed.
+// Age compares the read time with the server's clock. The browser only counts
+// the time since the last answer, so a wrong clock there changes nothing.
 (() => {
-  const banner = document.getElementById("inventory-stale-notice");
-  if (!banner) return;
+  const notice = document.getElementById("inventory-stale-notice");
+  if (!notice) return;
+  const action = document.getElementById("status-text");
+  const chips = ["api-status-chip", "ssh-status-chip"].map((id) => document.getElementById(id));
+  let serverAtStart = Date.parse(notice.dataset.serverTime) - performance.now();
   let timer;
   let redraw;
+  let retriedRead;
 
   function recheck() {
     if (!document.hidden) redraw?.();
   }
-
   document.addEventListener("visibilitychange", recheck);
   window.addEventListener("pageshow", recheck);
 
-  globalThis.renderInventoryAge = (snapshot, refreshSeconds, renderStatus) => {
+  globalThis.noteServerTime = (date) => {
+    const sample = Date.parse(date) - performance.now();
+    if (Number.isFinite(sample)) serverAtStart = sample;
+  };
+
+  // An old read is retried sooner once. After that the normal interval applies,
+  // so a slow host is not asked more often.
+  globalThis.inventoryRefreshDelay = (state, interval) => {
+    const readAt = state.snapshot.last_updated;
+    if (!state.inventoryStale || state.snapshot.stale_notice || interval <= 15000 || readAt === retriedRead) return interval;
+    retriedRead = readAt;
+    return 15000;
+  };
+
+  // The server writes read times in UTC for logs and /healthz.
+  globalThis.localInventoryTimes = (text) => text.replace(
+    /(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}) UTC/g,
+    (_, day, time) => new Date(`${day}T${time}Z`).toLocaleString(),
+  );
+
+  function describe(snapshot, apiName) {
+    const labels = { api: apiName || "API", ssh: "SSH", bmc: "BMC" };
+    const failed = !snapshot.stale_notice ? [] : Object.keys(labels).filter((key) => {
+      const source = snapshot.sources?.[key];
+      return source && source.enabled !== false && !source.ok
+        && !source.required_ok // only optional reads failed
+        && !source.unavailable_reason; // a tool is missing on the host (#1941)
+    });
+    let reason = "This inventory is old.";
+    if (failed.length) {
+      const names = new Intl.ListFormat("en").format(failed.map((key) => labels[key]));
+      reason = `${names} couldn't be read.`;
+    } else if (snapshot.stale_notice) {
+      reason = "The last refresh was incomplete.";
+    }
+    return {
+      tone: failed.length ? "error" : "warning",
+      text: `${reason} These bays were read at ${new Date(snapshot.last_updated).toLocaleString()}.`,
+    };
+  }
+
+  // Returns whether the bays on screen are old or kept after a failed refresh.
+  globalThis.renderInventoryAge = ({ snapshot, refreshIntervalSeconds }, apiName, renderStatus) => {
     window.clearTimeout(timer);
     redraw = renderStatus;
-    const readAt = Date.parse(snapshot.last_updated);
-    const age = Date.now() - readAt;
-    // Storage Fabric's three intervals (5–15 min), using the active page
-    // setting. A custom longer interval also needs time for revalidation.
-    const interval = Number(refreshSeconds) || Number(snapshot.refresh_interval_seconds) || 30;
-    const limit = Math.max(300, Math.min(900, interval * 3), interval * 2 + 30) * 1000;
-    let message = snapshot.stale_notice || "";
-    if (!message) {
-      if (!Number.isFinite(age) || age < -120000) {
-        message = "The inventory read time is unknown. Refresh before acting on these bays.";
-      } else if (age > limit) {
-        message = `Showing cached inventory read at ${new Date(readAt).toLocaleString()}. Refresh before acting on these bays.`;
-      } else if (!document.hidden) {
-        timer = window.setTimeout(recheck, Math.min(2147483647, limit - Math.max(0, age) + 1));
-      }
+    const age = serverAtStart + performance.now() - Date.parse(snapshot.last_updated);
+    // Three intervals, between 5 and 15 minutes as on Storage Fabric, and
+    // always room for two long custom intervals.
+    const limit = Math.max(300, Math.min(900, refreshIntervalSeconds * 3), refreshIntervalSeconds * 2 + 30) * 1000;
+    const stale = Boolean(snapshot.stale_notice) || age > limit;
+    if (age <= limit) timer = window.setTimeout(recheck, Math.min(limit, limit - age) + 1);
+
+    const { tone, text } = stale ? describe(snapshot, apiName) : { tone: "info", text: "" };
+    if (notice.textContent !== text) notice.textContent = text;
+    notice.dataset.tone = tone;
+    notice.classList.toggle("hidden", !stale);
+    if (!stale) {
+      if (!action.textContent) action.textContent = "Ready.";
+      return false;
     }
-    // Only retire a previous refresh success, never a Locate or edit result.
-    const action = document.getElementById("status-text");
-    if (message && action?.textContent === "Up to date.") action.textContent = "";
-    if (banner.textContent !== message) banner.textContent = message;
-    banner.classList.toggle("hidden", !message);
-    return Boolean(message);
+    // Only idle text gives way. A Locate or edit result stays.
+    if (["Ready.", "Up to date."].includes(action.textContent)) action.textContent = "";
+    for (const chip of chips) {
+      if (!chip.classList.contains("ok")) continue;
+      chip.classList.replace("ok", "partial");
+      chip.textContent = chip.textContent.replace(/OK$/, "stale");
+    }
+    return true;
   };
 })();

@@ -166,46 +166,90 @@ test("header, bay status, and status-line copy avoids developer vocabulary", () 
   assert.doesNotMatch(TEMPLATE, /Calibration Mapping|Inventory evidence counters|Prefill From Slot|Evidence source and snapshot freshness/);
 });
 
-test("a displayed read ages without another request and recovers without clearing a Locate error", () => {
+// The shipped age module and renderStatus, on clocks the test moves.
+function livePage(serverTime) {
+  const clock = { elapsed: 0, skew: 0 };
   const events = {};
-  const clock = { now: 0 };
-  let timer;
-  const banner = { textContent: "", classList: { toggle() {} } };
-  const document = { getElementById: () => banner, addEventListener: (name, fn) => { events[name] = fn; } };
-  const window = {
-    addEventListener: document.addEventListener,
-    setTimeout(fn, ms) { timer = { fn, ms }; }, clearTimeout() { timer = null; },
+  const element = (className = "") => {
+    const names = new Set(className.split(" ").filter(Boolean));
+    return {
+      textContent: "", title: "", dataset: {}, classList: {
+        contains: (name) => names.has(name),
+        replace(from, to) { names.delete(from); names.add(to); },
+        toggle: (name, on) => (on ? names.add(name) : names.delete(name)),
+      },
+      get className() { return [...names].join(" "); },
+      set className(value) { names.clear(); value.split(" ").forEach((name) => names.add(name)); },
+    };
   };
-  const sandbox = vm.createContext({ document, window, clock });
-  vm.runInContext("Date.now = () => clock.now", sandbox);
+  const elements = {
+    "inventory-stale-notice": element("status-text hidden"), "status-text": element("status-text"),
+    "api-status-chip": element("status-chip"), "ssh-status-chip": element("status-chip"),
+  };
+  elements["inventory-stale-notice"].dataset.serverTime = serverTime;
+  const document = { getElementById: (id) => elements[id], addEventListener(name, run) { events[name] = run; } };
+  const page = { clock, document, elements, events, timer: null };
+  const sandbox = vm.createContext({
+    document, performance: { now: () => clock.elapsed }, clock,
+    window: { addEventListener() {}, setTimeout(run, ms) { page.timer = { run, ms }; }, clearTimeout() { page.timer = null; } },
+  });
+  vm.runInContext("Date.now = () => clock.skew + clock.elapsed", sandbox);
   vm.runInContext(fs.readFileSync(path.join(ROOT, "app/static/app_inventory_age.js"), "utf8"), sandbox);
-  const apiStatusChip = chip();
-  const state = {
-    snapshot: { sources: { api: { ok: true } }, last_updated: new Date(0).toISOString() },
+  page.state = {
+    snapshot: { sources: { api: { ok: true }, ssh: { enabled: true, ok: true } }, last_updated: serverTime },
     refreshIntervalSeconds: 300, history: { configured: false },
   };
-  const { renderStatus } = loadFunctions([
+  page.render = loadFunctions([
     "renderStatus", "apiStatusChipState", "sshStatusChipState", "platformApiName", "currentPlatform",
   ], {
-    state, renderInventoryAge: sandbox.renderInventoryAge, apiStatusChip, snapshotStatusChip: chip(),
-    sshStatusChip: chip(), historyStatusChip: chip(), lastUpdated: {}, formatTimestamp: String,
-    setStatus() { assert.fail("must not overwrite an action result"); },
-    renderTimezoneLabel() {}, renderSnapshotBanner() {}, syncLocation() {},
-  });
-  renderStatus();
-  assert.ok(timer.ms > 330000);
-  clock.now = timer.ms;
-  timer.fn();
-  assert.ok(banner.textContent);
-  assert.doesNotMatch(apiStatusChip.className, /\bok\b/);
-  state.snapshot.last_updated = new Date(clock.now).toISOString();
-  renderStatus();
-  assert.equal(banner.textContent, "");
-  document.hidden = true;
-  clock.now += timer.ms;
-  timer.fn();
-  document.hidden = false;
-  events.visibilitychange();
-  assert.ok(banner.textContent);
-  assert.doesNotMatch(apiStatusChip.className, /\bok\b/);
+    state: page.state, renderInventoryAge: sandbox.renderInventoryAge, snapshotStatusChip: element(), historyStatusChip: element(),
+    apiStatusChip: elements["api-status-chip"], sshStatusChip: elements["ssh-status-chip"],
+    lastUpdated: {}, formatTimestamp: String, renderTimezoneLabel() {}, renderSnapshotBanner() {}, syncLocation() {},
+  }).renderStatus;
+  page.nextRefresh = (interval) => sandbox.inventoryRefreshDelay(page.state, interval);
+  page.noteServerTime = sandbox.noteServerTime;
+  return page;
+}
+
+test("a displayed read gets old without another request, keeps a Locate error, and recovers", () => {
+  const readAt = Date.parse("2026-01-02T03:04:05Z");
+  const page = livePage(new Date(readAt).toISOString());
+  const { "inventory-stale-notice": notice, "status-text": action, "api-status-chip": api, "ssh-status-chip": ssh } = page.elements;
+  page.render();
+  assert.equal(notice.textContent, "");
+  assert.equal(api.textContent, "TrueNAS API: OK");
+
+  action.textContent = "Locate failed.";
+  page.document.hidden = true;
+  page.clock.elapsed = page.timer.ms;
+  page.timer.run();
+  assert.equal(notice.textContent, "", "a hidden page waits");
+  page.document.hidden = false;
+  page.events.visibilitychange();
+  assert.ok(notice.textContent.includes(new Date(readAt).toLocaleString()));
+  assert.equal(notice.dataset.tone, "warning");
+  assert.equal(api.textContent, "TrueNAS API: stale");
+  assert.equal(ssh.className, "status-chip partial");
+  assert.equal(page.nextRefresh(300000), 15000);
+  assert.equal(page.nextRefresh(300000), 300000, "one early retry per read");
+
+  page.state.snapshot.last_updated = new Date(readAt + page.clock.elapsed).toISOString();
+  page.render();
+  assert.equal(notice.textContent, "");
+  assert.equal(action.textContent, "Locate failed.");
+  assert.equal(ssh.className, "status-chip ok");
+});
+
+test("a wrong browser clock causes no notice and no extra request", () => {
+  for (const [skew, seconds] of [[-180000, 300], [360000, 30], [960000, 300]]) {
+    const now = Date.parse("2026-01-02T03:04:05Z");
+    const page = livePage(new Date(now).toISOString());
+    page.clock.skew = now + skew;
+    page.state.refreshIntervalSeconds = seconds;
+    page.render();
+    page.noteServerTime(new Date(now).toUTCString());
+    page.render();
+    assert.equal(page.elements["inventory-stale-notice"].textContent, "");
+    assert.equal(page.nextRefresh(seconds * 1000), seconds * 1000);
+  }
 });

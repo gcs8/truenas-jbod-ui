@@ -10168,7 +10168,7 @@
   }
 
   function renderWarnings() {
-    const warnings = state.snapshot.warnings || [];
+    const warnings = (state.snapshot.warnings || []).map((text) => globalThis.localInventoryTimes?.(text) ?? text);
     warningList.innerHTML = warnings.length
       ? warnings.map((warning) => `<div class="warning-item">${escapeHtml(warning)}</div>`).join("")
       : '<div class="warning-item muted">No warnings.</div>';
@@ -10200,7 +10200,7 @@
 
   // The API chip never says OK for an API the platform does not use; a
   // BMC-only system shows its BMC there instead (#1066).
-  function apiStatusChipState(sources, platform, snapshotMode, stale = false) {
+  function apiStatusChipState(sources, platform, snapshotMode) {
     const key = String(platform || "core").toLowerCase();
     let label = platformApiName(key);
     let source = sources?.api || { ok: false, message: "Unavailable" };
@@ -10211,25 +10211,30 @@
     const used = source.enabled !== false;
     const prefix = label || "API";
     const suffix = snapshotMode ? " at capture" : "";
-    const captured = snapshotMode ? "snapshot" : "";
-    const isStale = !snapshotMode && stale && source.ok;
-    const stateText = !used ? "not used" : isStale ? "stale" : source.ok ? "OK" : "error";
-    const tone = captured || (!used ? "" : isStale ? "partial" : source.ok ? "ok" : "error");
-    const className = tone ? `status-chip ${tone}` : "status-chip";
-    const title = snapshotMode ? `Recorded when this copy was saved. No ${prefix} is connected.`
-      : typeof source.message === "string" ? source.message : "";
+    let className = "status-chip";
+    let stateText = "not used";
+    if (used) {
+      stateText = source.ok ? "OK" : "error";
+      className = snapshotMode ? "status-chip snapshot" : `status-chip ${source.ok ? "ok" : "error"}`;
+    } else if (snapshotMode) {
+      className = "status-chip snapshot";
+    }
+    let title = typeof source.message === "string" ? source.message : "";
+    if (snapshotMode) {
+      title = `Recorded when this copy was saved. No ${label || "API"} is connected.`;
+    }
     return { className, textContent: `${prefix}: ${stateText}${suffix}`, title };
   }
 
   // OK, partial when only optional reads failed (`required_ok`), or error
   // when a command the bay map needs failed (#927, #1066).
-  function sshStatusChipState(ssh, stale = false) {
+  function sshStatusChipState(ssh) {
     if (!ssh.enabled) {
       // SSH that was never turned on is a normal setup, so it keeps the neutral chip style.
       return { className: "status-chip", textContent: "SSH: off" };
     }
     if (ssh.ok) {
-      return stale ? { className: "status-chip partial", textContent: "SSH: stale" } : { className: "status-chip ok", textContent: "SSH: OK" };
+      return { className: "status-chip ok", textContent: "SSH: OK" };
     }
     return ssh.required_ok === true
       ? { className: "status-chip partial", textContent: "SSH: partial" }
@@ -10237,26 +10242,44 @@
   }
 
   function renderStatus() {
-    state.inventoryStale = !state.snapshotMode && (globalThis.renderInventoryAge?.(
-      state.snapshot, state.refreshIntervalSeconds, renderStatus,
-    ) ?? Boolean(state.snapshot.stale_notice));
     const ssh = state.snapshot.sources?.ssh || { enabled: false, ok: true, message: "Disabled" };
-    Object.assign(apiStatusChip, apiStatusChipState(state.snapshot.sources, currentPlatform(), state.snapshotMode, state.inventoryStale));
+    const apiChip = apiStatusChipState(state.snapshot.sources, currentPlatform(), state.snapshotMode);
+    apiStatusChip.className = apiChip.className;
+    apiStatusChip.textContent = apiChip.textContent;
+    apiStatusChip.title = apiChip.title;
 
     if (snapshotStatusChip) {
-      const generatedAt = state.snapshotExportMeta?.generated_at;
-      snapshotStatusChip.className = state.snapshotMode ? "status-chip snapshot" : "status-chip hidden";
-      snapshotStatusChip.textContent = "SNAPSHOT";
-      snapshotStatusChip.title = !state.snapshotMode ? "" : generatedAt
-        ? `Offline copy saved ${formatTimestamp(generatedAt)}.` : "Offline copy.";
+      if (state.snapshotMode) {
+        const generatedAt = state.snapshotExportMeta?.generated_at;
+        snapshotStatusChip.className = "status-chip snapshot";
+        snapshotStatusChip.textContent = "SNAPSHOT";
+        snapshotStatusChip.title = generatedAt
+          ? `Offline copy saved ${formatTimestamp(generatedAt)}.`
+          : "Offline copy.";
+      } else {
+        snapshotStatusChip.className = "status-chip hidden";
+        snapshotStatusChip.textContent = "SNAPSHOT";
+        snapshotStatusChip.title = "";
+      }
     }
 
     const sshMessage = typeof ssh.message === "string" ? ssh.message : "";
-    Object.assign(sshStatusChip, state.snapshotMode ? snapshotSshStatus(ssh) : sshStatusChipState(ssh, state.inventoryStale));
-    sshStatusChip.title = state.snapshotMode ? [
-      "Recorded when this copy was saved. No SSH session is connected.",
-      ssh.enabled && !ssh.ok && ssh.required_ok === true ? sshMessage : "",
-    ].filter(Boolean).join(" ") : sshMessage;
+    if (state.snapshotMode) {
+      const snapshotSsh = snapshotSshStatus(ssh);
+      sshStatusChip.className = snapshotSsh.className;
+      sshStatusChip.textContent = snapshotSsh.textContent;
+      // A partial read names the optional reads that failed.
+      sshStatusChip.title = [
+        "Recorded when this copy was saved. No SSH session is connected.",
+        ssh.enabled && !ssh.ok && ssh.required_ok === true ? sshMessage : "",
+      ].filter(Boolean).join(" ");
+    } else {
+      const sshChip = sshStatusChipState(ssh);
+      sshStatusChip.className = sshChip.className;
+      sshStatusChip.textContent = sshChip.textContent;
+      sshStatusChip.title = sshMessage;
+    }
+    state.inventoryStale = Boolean(globalThis.renderInventoryAge?.(state, platformApiName(currentPlatform()), renderStatus));
 
     if (historyStatusChip) {
       if (!state.history.configured) {
@@ -11227,6 +11250,7 @@
       failure.retryAfterSeconds = /^\s*\d+\s*$/.test(retryAfter ?? "") ? Number(retryAfter) : null;
       throw failure;
     }
+    globalThis.noteServerTime?.(response.headers?.get?.("Date"));
     return payload;
   }
 
@@ -11553,9 +11577,8 @@
       scheduleSmartPrefetch();
       ensureHeatmapData();
       maybeFinalizeUiPerfRun(perfRun);
-      if (!background && state.inventoryStale) setStatus("");
-      if (!background && !state.inventoryStale) {
-        setStatus("Up to date.");
+      if (!background) {
+        setStatus(state.inventoryStale ? "" : "Up to date.");
       }
     } catch (error) {
       if (completionIsCurrent && !completionIsCurrent()) {
@@ -12596,13 +12619,7 @@
       renderTimingSurfaces();
       return;
     }
-    if (state.snapshotMode || !state.autoRefresh || autoRefreshPauseReason()
-      || state.refreshesInFlight > 0
-      || Object.values(state.mutationsInFlight || {}).some(mutationContextIsCurrent)) {
-      scheduleAutoRefresh();
-      return;
-    }
-    void refreshSnapshot(false, "auto-refresh");
+    scheduleAutoRefresh(0);
   }
 
   async function requestManualRefresh() {
@@ -12639,7 +12656,7 @@
       return;
     }
     const interval = Number.isFinite(delayMs) ? delayMs : state.refreshIntervalSeconds * 1000;
-    const waitMs = Math.max(1000, state.inventoryStale && !state.snapshot?.stale_notice ? Math.min(15000, interval) : interval);
+    const waitMs = Math.max(1000, globalThis.inventoryRefreshDelay?.(state, interval) ?? interval);
     state.timerScheduledAt = Date.now();
     state.timerDueAt = state.timerScheduledAt + waitMs;
     state.timerDelayMs = waitMs;
@@ -12665,10 +12682,6 @@
       }
       await refreshSnapshot(false, "auto-refresh");
     }, waitMs);
-  }
-
-  function resetTimer() {
-    scheduleAutoRefresh();
   }
 
   document.getElementById("storage-view-runtime-retry")?.addEventListener("click", () => {
@@ -12850,15 +12863,15 @@
   }
   autoRefreshToggle.addEventListener("change", (event) => {
     state.autoRefresh = event.target.checked;
-    resetTimer();
+    scheduleAutoRefresh();
     renderRefreshControls();
   });
   refreshIntervalSelect.addEventListener("change", (event) => {
     const selected = Number(event.target.value);
     state.refreshIntervalSeconds = refreshIntervalOptions.includes(selected) ? selected : 30;
-    resetTimer();
     renderRefreshControls();
     renderStatus();
+    scheduleAutoRefresh();
     setStatus(`Auto-refresh interval set to ${formatRefreshInterval(state.refreshIntervalSeconds)}.`);
   });
   if (upgradeNoticeDismiss) {
@@ -13216,6 +13229,6 @@
   void refreshHistoryStatus(true);
   scheduleReleaseNoteRefresh();
   scheduleSmartPrefetch();
-  resetTimer();
+  scheduleAutoRefresh();
   queueIdentifyVerify("startup");
 })();
