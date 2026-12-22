@@ -6131,6 +6131,7 @@ button.fabric-trace-crumb:hover {
 
 .detail-light-notice {
   margin: 0 0 16px;
+  scroll-margin-bottom: 12px;
   overflow-wrap: anywhere;
 }
 

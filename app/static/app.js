@@ -2901,11 +2901,9 @@
   }
 
   function mutationContextIsCurrent(context) {
-    return Boolean(context && context.scope === currentUiScopeKey()
+    return Boolean(context && isSelectedBay(context)
       && context.epoch === (state.latestRefreshToken || 0)
       && context.selectionEpoch === (state.selectionEpoch || 0)
-      && context.slot === state.selectedSlot
-      && context.view === (state.selectedStorageViewRuntimeId || "")
       && context.draft === (state.mappingDraftRevision || 0));
   }
 
@@ -3121,27 +3119,21 @@
     replaceLocationIfChanged(query ? `/?${query}` : "/");
   }
 
-  // `automatic` messages never replace the notice of a light that needs a check.
-  function setStatus(message, tone = "info", automatic = false, lightNotice = null) {
-    if (automatic && state.lightNotice) return;
-    state.lightNotice = lightNotice;
-    const buttonTop = lightNotice?.text ? detailLedControls.getBoundingClientRect().top : -1;
+  function setStatus(message, tone = "info") {
     setTextIfChanged(statusText, message);
     statusText.dataset.tone = tone;
-    if (!detailLightNotice) return;
-    detailLightNotice.textContent = lightNotice?.text || "";
-    detailLightNotice.dataset.tone = tone;
-    if (buttonTop < 0 || buttonTop > window.innerHeight) return;
-    // The status line above can grow. Keep the tapped button still, and scroll only as far as the notice needs.
-    const moved = detailLedControls.getBoundingClientRect().top - buttonTop;
-    const below = detailLightNotice.getBoundingClientRect().bottom + 12 - moved - window.innerHeight;
-    window.scrollBy({ top: moved + Math.max(0, below), behavior: "instant" });
   }
 
-  function dropLightNoticeOfAnotherBay() {
-    const { scope, view, slot } = state.lightNotice || {};
-    if (scope && (scope !== currentUiScopeKey() || view !== (state.selectedStorageViewRuntimeId || "")
-      || slot !== state.selectedSlot)) setStatus("Ready.");
+  function isSelectedBay({ scope, view, slot }) {
+    return scope === currentUiScopeKey() && view === (state.selectedStorageViewRuntimeId || "") && slot === state.selectedSlot;
+  }
+
+  // The notice below the light buttons. It belongs to one bay and is separate from the status line.
+  function showLightNotice(notice = state.lightNotice) {
+    state.lightNotice = notice && isSelectedBay(notice) ? notice : null;
+    if (!detailLightNotice) return;
+    setTextIfChanged(detailLightNotice, state.lightNotice?.text || "");
+    detailLightNotice.dataset.tone = state.lightNotice?.tone || "info";
   }
 
   function noteServerAppVersion(serverVersion) {
@@ -3156,7 +3148,7 @@
     state.appUpdated = updated;
     renderAppVersionNote();
     if (updated) {
-      setStatus("The app was updated. Reload this page.", "error", true);
+      setStatus("The app was updated. Reload this page.", "error");
     }
   }
 
@@ -9169,7 +9161,7 @@
   }
 
   function renderDetail() {
-    dropLightNoticeOfAnotherBay();
+    showLightNotice();
     const selectedStorageView = getSelectedStorageViewRuntime();
     const storageViewSlot = selectedStorageView ? getSelectedStorageViewRuntimeSlot(state.selectedSlot) : null;
     if (selectedStorageView) {
@@ -10876,7 +10868,7 @@
       state.storageViewsRuntimeError = error.message || String(error);
       // The note beside the grid names this failure. Keep a refusal or light warning on the status line.
       if (!replacingBays || !["error", "warning"].includes(statusText.dataset.tone)) {
-        setStatus(`Storage view refresh failed: ${state.storageViewsRuntimeError}. Retry storage views.`, "error", quiet);
+        setStatus(`Storage view refresh failed: ${state.storageViewsRuntimeError}. Retry storage views.`, "error");
       }
     } finally {
       if (isCurrent()) {
@@ -11002,7 +10994,7 @@
     });
     try {
       if (!background) {
-        setStatus(refreshStatusMessage(force, reason), "info", reason === "mapping-readback");
+        setStatus(refreshStatusMessage(force, reason));
       }
       const params = buildSelectionParams();
       params.set("force", force ? "true" : "false");
@@ -11017,7 +11009,7 @@
           isCurrent: () => refreshToken === state.latestRefreshToken && (!completionIsCurrent || completionIsCurrent()),
           // After a write the bays stay hidden, so that read waits for the server.
           limit: reason === "mapping-readback" ? Infinity : null,
-          onRetry: (attempt, delayMs) => reason === "mapping-readback" || setStatus(`${refreshStatusMessage(force, reason)} ${busyReadRetryMessage(attempt, delayMs)}`, "info", true),
+          onRetry: (attempt, delayMs) => reason === "mapping-readback" || setStatus(`${refreshStatusMessage(force, reason)} ${busyReadRetryMessage(attempt, delayMs)}`),
         });
       if (refreshToken !== state.latestRefreshToken || (completionIsCurrent && !completionIsCurrent())) {
         if (perfRun && state.uiPerf.currentRun?.id === perfRun.id) {
@@ -11029,7 +11021,7 @@
         if (perfRun && state.uiPerf.currentRun?.id === perfRun.id) {
           archiveUiPerfRun(perfRun, "mapping-draft");
         }
-        setStatus("Refresh result set aside because you started editing a bay while it ran.", "info", true);
+        setStatus("Refresh result set aside because you started editing a bay while it ran.");
         // A system or enclosure switch left the storage views loading; finish
         // that reload so the selector does not stay on "(previous)".
         if (state.storageViewsRuntimeLoading) {
@@ -11076,13 +11068,9 @@
       ensureHeatmapData();
       maybeFinalizeUiPerfRun(perfRun);
       if (!background) {
-        setStatus(state.inventoryStale ? "" : "Up to date.", "info", true);
+        setStatus(state.inventoryStale ? "" : "Up to date.");
       }
-      if (readback && readback.scope === currentUiScopeKey()) {
-        // A light notice that came after the save stays, beside the save's own light warning.
-        if (readback.light) setStatus(state.lightNotice ? `${statusText.textContent} ${readback.light}` : readback.light, "warning", false, state.lightNotice);
-        else setStatus(state.inventoryStale ? "" : "Up to date.", "info", true);
-      }
+      if (readback && readback.scope === currentUiScopeKey()) setStatus(readback.light || (state.inventoryStale ? "" : "Up to date."), readback.light ? "warning" : "info");
     } catch (error) {
       if (completionIsCurrent && !completionIsCurrent()) {
         if (perfRun && state.uiPerf.currentRun?.id === perfRun.id) {
@@ -11102,7 +11090,7 @@
         markHistoryCachesStale(error);
         renderHistoryPanel();
         renderHeatmapControls();
-        setStatus(`Refresh failed: ${error.message || error}`, "error", true);
+        setStatus(`Refresh failed: ${error.message || error}`, "error");
         // The bays are still hidden after a write: go on waiting for the server.
         if (state.mappingReadback && state.mappingReadback.scope === currentUiScopeKey() && busyReadRetryDelayMs(error) !== null) void refreshSnapshot(false, "mapping-readback");
       }
@@ -11154,11 +11142,15 @@
     const reportLocate = (message, tone) => {
       const stillCurrent = mutation.scope === currentUiScopeKey() && inventoryScopeMatchesSelection();
       const text = notice ? `${message} ${notice}` : message;
-      const here = { scope: currentUiScopeKey(), view: state.selectedStorageViewRuntimeId || "", slot: state.selectedSlot };
-      // Bays hidden for a readback come back with this bay still selected.
-      const sameBay = (stillCurrent || state.mappingReadback?.scope === mutation.scope) && mutation.scope === here.scope && mutation.view === here.view && mutation.slot === here.slot;
-      setStatus(stillCurrent || !originLabel ? text : `${originLabel}: ${text}`, notice ? "warning" : tone, false,
-        notice || tone ? { ...here, text: sameBay ? notice || message : "" } : null);
+      const buttonTop = detailLedControls.getBoundingClientRect().top;
+      setStatus(stillCurrent || !originLabel ? text : `${originLabel}: ${text}`, notice ? "warning" : tone);
+      // A failed request says nothing new about the light, so an earlier warning stays.
+      if (!isSelectedBay(mutation) || (tone === "error" && state.lightNotice?.tone === "warning")) return;
+      showLightNotice(notice || tone ? { ...mutation, text: notice || message, tone: notice ? "warning" : tone } : null);
+      if (!state.lightNotice || buttonTop < 0 || buttonTop > window.innerHeight) return;
+      // The status line above can grow. Keep the tapped button still, and scroll only as far as the notice needs.
+      window.scrollBy({ top: detailLedControls.getBoundingClientRect().top - buttonTop, behavior: "instant" });
+      detailLightNotice.scrollIntoView({ block: "nearest", behavior: "instant" });
     };
     let retainedSnapshot = null;
     let succeeded = false;
@@ -11624,11 +11616,15 @@
     // the notice of a failed host. A light warning is only in the write result.
     const beforeChange = result.snapshot?.warnings?.find((text) => text && result.warning?.endsWith(text));
     const stale = Boolean(beforeChange);
+    const light = (stale ? result.warning.slice(0, -beforeChange.length) : result.warning || "").trim();
+    // This save turned the light off, so the notice goes. Not if the light was tapped again since, or still reads as on.
+    if (mutation.clearsNotice && mutation.clearsNotice === state.lightNotice && !light
+      && (stale || !result.snapshot?.slots?.some((item) => item.slot === result.mapping?.slot && item.identify_active))) showLightNotice(null);
     if (!current || stale) {
       state.mappingReadback = {
         scope: mutation.scope,
         warning: stale ? result.warning : "Bay assignments changed. The bays are hidden until they are read again.",
-        light: (stale ? result.warning.slice(0, -beforeChange.length) : result.warning || "").trim(),
+        light,
       };
       state.storageViewsOutdated = true;
       state.storageViewsRuntimeRequestToken += 1;
@@ -11700,6 +11696,7 @@
 
     const mutation = captureMutationContext("saveMapping");
     if (!mutation) return;
+    if (payload.clear_identify_after_save) mutation.clearsNotice = state.lightNotice;
     let succeeded = false;
     try {
       setStatus(`Saving bay assignment for bay ${slot.slot_label}...`);
@@ -12181,6 +12178,7 @@
       setStatus("Refresh canceled. Your unsaved changes were kept.");
       return false;
     }
+    showLightNotice(null);
     await refreshSnapshot(true, "manual-refresh");
     return true;
   }
