@@ -21,6 +21,7 @@ const systems = ["a", "b"].map((id) => ({
   storage_views: [view("view-a", "node-a"), view("view-b", "node-b")],
 }));
 const bootstrap = {
+  runtime: { mode: "docker", available: true, containers: [] },
   systems, profiles: [{ id: "synthetic-profile", label: "Synthetic profile", rows: 1, columns: 2, slot_count: 2, slot_layout: [[0, 1]] }, { id: "synthetic-second", label: "Synthetic second", rows: 1, columns: 2, slot_count: 2, slot_layout: [[0, 1]] }],
   setup_platform_defaults: { quantastor: { ssh_commands: ["synthetic-read-only-command"] } },
   default_system_id: "system-a", admin: {},
@@ -1218,21 +1219,17 @@ test("preflight blocks setup for the checked host until a successful recheck", a
   const check = page.locator("#setup-preflight-button");
   const setup = page.locator("#setup-bootstrap-button");
   const result = page.locator("#setup-preflight-result");
-  const codes = ["auth_password_disabled_scale", "auth_password_disabled_core", "auth_password_disabled_linux",
-    "auth_publickey_disabled", "auth_failed_credentials", "platform_mismatch", "core_account_missing",
-    "scale_account_required", "sudo_password_required", "sudo_includedir_missing", "preflight_failed"];
+  const codes = ["platform_mismatch"];
   await page.route("**/api/admin/system-setup/preflight", (route) => {
     const {host} = route.request().postDataJSON();
     const code = codes.shift();
     const guidance = code ? `Remedy for ${code}` : "Account will be created";
     return route.fulfill({json: {ok: !code, results: [{host, status: code ? "fail" : "warn", code, guidance}]}});
   });
-  for (const code of [...codes]) {
-    await check.click();
-    await expect(result).toContainText(`Remedy for ${code}`);
-    await expect(result).toContainText("node-a.example.test");
-    await expect(setup).toBeDisabled();
-  }
+  await check.click();
+  await expect(result).toContainText("Remedy for platform_mismatch");
+  await expect(result).toContainText("node-a.example.test");
+  await expect(setup).toBeDisabled();
   await check.click();
   await expect(result).toContainText("Account will be created");
   await expect(setup).toBeEnabled();

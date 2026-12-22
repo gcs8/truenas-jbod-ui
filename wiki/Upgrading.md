@@ -5,6 +5,11 @@ Use this page when a new release is out. The main UI header shows
 
 ## Before you start
 
+- If a proxy filters Admin routes, allow `POST /api/admin/system-setup/preflight`
+  for **Check setup**. Select a service key for both the check and setup.
+  On SCALE, a non-root setup user needs a valid home directory and login
+  shell before you can allow SSH password login.
+
 For [v0.24.7](https://github.com/gcs8/truenas-jbod-ui/blob/main/docs/RELEASE_NOTES_0.24.7.md):
 
 - Remove `ADMIN_CLEAN_BACKUP_TARGETS_JSON=[]` before updating. Admin now
