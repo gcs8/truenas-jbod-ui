@@ -36,9 +36,9 @@ for (const action of ["saveMapping", "clearMapping", "importMappingsFromFile"]) 
       const pending = deferred();
       const state = { snapshotMode:false, snapshot:{selected_system_id:"a",selected_enclosure_id:"one"}, selectedSystemId:"a", selectedEnclosureId:"one", selectedSlot:0, latestRefreshToken:1, mappingDraftRevision:0, snapshotReuseCache:{}, mappingFormScopeKey:"a|one||0", mappingFormBaseRevision:"r" };
       let applied=0, requests=0;
-      const context = {state, URLSearchParams, mappingForm:{}, FormData:class { get() { return "draft"; } }, window:{confirm:()=>true}, mappingImportFile:{value:""}, mappingImportUnavailableReason:()=>"", mappingImportPreviewMessage:()=>"confirm", writeBlockedByPolicy:()=>false, getSlotById:()=>({slot:0,slot_label:"00",led_supported:true,mapping_revision:"r",mapping_clear_revision:"r"}), setStatus(){}, sendScopedRequest:async url=>{requests++; return url.endsWith("preview") ? {revision:"r"} : pending.promise;}, applySnapshot(){applied++;}, invalidateHistoryCaches(){}, renderAll(){}, scheduleSmartPrefetch(){}, locateLightSourceLabel:()=>"synthetic", handleWriteRejection(){} };
+      const context = {state, URLSearchParams, mappingForm:{}, FormData:class { get() { return "draft"; } }, window:{confirm:()=>true}, mappingImportFile:{value:""}, mappingImportUnavailableReason:()=>"", mappingImportPreviewMessage:()=>"confirm", writeBlockedByPolicy:()=>false, getSlotById:()=>({slot:0,slot_label:"00",led_supported:true,mapping_revision:"r",mapping_clear_revision:"r"}), setStatus(){}, sendScopedRequest:async url=>{requests++; return url.endsWith("preview") ? {revision:"r"} : pending.promise;}, applySnapshot(){applied++;}, invalidateHistoryCaches(){}, resetSasFabricData(){}, fetchStorageViewRuntime(){}, fetchSasFabric(){}, renderAll(){}, scheduleSmartPrefetch(){}, locateLightSourceLabel:()=>"synthetic", handleWriteRejection(){} };
       // Before the fix the handlers have no completion guard. Load new helpers only once present.
-      const available = [...guardNames, "selectedLiveActionSlot", "reportStorageViewActionMismatch"]
+      const available = [...guardNames, "selectedLiveActionSlot", "reportStorageViewActionMismatch", "applyMappingChangeSnapshot"]
         .filter(n => source.includes(`function ${n}(`));
       const c=load([...available, "mappingFormScopeKey", action],context);
       const args = action === "saveMapping" ? [{preventDefault(){}}] : action === "importMappingsFromFile" ? [{name:"synthetic.json",text:async()=>"{}"}] : ["IDENTIFY"];
@@ -593,12 +593,12 @@ function importFixture() {
   const state = {snapshotMode:false, snapshot:{selected_system_id:"a",selected_enclosure_id:"one"}, selectedSystemId:"a",selectedEnclosureId:"one",selectedSlot:0,latestRefreshToken:1,mappingDraftRevision:0};
   const input = {value:"",files:[]};
   const requests = [], applied = [], errors = [];
-  const c = load([...guardNames,"importMappingsFromFile"], {
+  const c = load([...guardNames, "applyMappingChangeSnapshot", "importMappingsFromFile"].filter(n => source.includes(`function ${n}(`)), {
     state, mappingImportFile:input, window:{confirm:()=>true},
     mappingImportUnavailableReason:()=>"", mappingImportPreviewMessage:()=>"confirm",
     writeBlockedByPolicy:()=>false, setStatus(){},
     sendScopedRequest:async url => { requests.push(url); return url.endsWith("preview") ? {revision:"r"} : {snapshot:{},imported:1}; },
-    applySnapshot:s=>applied.push(s), invalidateHistoryCaches(){}, renderAll(){}, scheduleSmartPrefetch(){},
+    applySnapshot:s=>applied.push(s), invalidateHistoryCaches(){}, resetSasFabricData(){}, fetchStorageViewRuntime(){}, fetchSasFabric(){}, renderAll(){}, scheduleSmartPrefetch(){},
     handleWriteRejection:e=>errors.push(e),
   });
   function select(file) { input.files=[file]; input.value=file.name; }
