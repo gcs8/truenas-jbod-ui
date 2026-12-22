@@ -261,11 +261,14 @@ class LostHistoryTests(unittest.TestCase):
             for meta in scheduler._meta.values():
                 meta.pop("history_checked")
             scheduler._save_meta()
+            damaged = scheduler._local_path(scheduler.catalog.list(backup_class="full")[-1])
+        damaged.write_bytes(b"X" * damaged.stat().st_size)  # the next one is read instead
         good = self.files()
         self.lose()
         self.nights(1, 2, 3)
         self.assertLessEqual(good["scheduler"], self.files()["scheduler"])
-        self.assert_said(True, date=self.start - timedelta(days=2))
+        self.assert_said(True)
+        self.assertIn(f"{self.start - timedelta(days=3):%Y-%m-%d %H:%M} UTC", self.texts["Backups page"])
 
     def test_history_keeps_its_own_old_copies_and_they_are_a_sign(self) -> None:
         store = self.history()

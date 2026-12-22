@@ -117,6 +117,7 @@ KEEPER_SCRATCH_HEADROOM_BYTES = 64 * 1024 * 1024
 # Older FULLs that one run reads to see whether they really have History. The
 # last one may go over it. Archives without History are small.
 HISTORY_CHECK_BYTES = 256 * 1024 * 1024
+HISTORY_CHECK_FAILURES = 3
 LOST_HISTORY_CHECK_SECONDS = 60.0
 # Verify and download read a remote copy into a ``backup-fetch-*`` directory
 # under the state directory (#1290). One whose clean-up failed is reclaimed by
@@ -965,10 +966,7 @@ class BackupScheduler:
         """Take History out of a new FULL's contents if older FULLs hold a different, lost one."""
         if contents is None or (HISTORY_GROUP in contents and started_at is None):
             return contents
-        try:
-            self._check_claimed_history(runner)
-        except Exception as exc:  # noqa: BLE001 - an older copy that cannot be read keeps counting as History
-            logger.warning("An older FULL could not be checked for History (%s).", type(exc).__name__)
+        self._check_claimed_history(runner)
         earlier = [(record.created_at, meta.get("history_started_at")) for record, meta in self._fulls_with_history()]
         return contents - {HISTORY_GROUP} if is_another_history(started_at, earlier) else contents
 
@@ -976,20 +974,30 @@ class BackupScheduler:
         """Read older FULLs that claim History, newest first, until one really has it.
 
         Earlier releases also counted an empty database, which the backup job itself
-        had made for an installation that never used History.
+        had made for an installation that never used History. A copy that cannot be
+        read keeps its claim.
         """
-        read = 0
-        while claims := self._fulls_with_history():
-            record, meta = claims[0]
-            if meta.get("history_checked") is True or read > HISTORY_CHECK_BYTES:
+        read, failed, seen = 0, 0, set()
+        for record, meta in self._fulls_with_history():
+            if meta.get("history_checked") is True or read > HISTORY_CHECK_BYTES or failed >= HISTORY_CHECK_FAILURES:
                 return
+            if (record.name, record.sha256) in seen:
+                continue
             read += record.size
-            with self.materialize(record.artifact_id) as (_, handle):
-                found = self.backup_service.preflight_scheduled_bundle_file(
-                    Path(f"/proc/self/fd/{handle.fileno()}").resolve(), passphrase=runner._read_passphrase(),
-                    expected_groups=None, archived_at=record.created_at,
-                )
+            try:
+                with self.materialize(record.artifact_id) as (_, handle):
+                    found = self.backup_service.preflight_scheduled_bundle_file(
+                        Path(f"/proc/self/fd/{handle.fileno()}").resolve(), passphrase=runner._read_passphrase(),
+                        expected_groups=None, archived_at=record.created_at,
+                    )
+            except Exception as exc:  # noqa: BLE001 - the next copy may be readable
+                failed += 1
+                logger.warning("An older FULL could not be checked for History (%s).", type(exc).__name__)
+                continue
+            seen.add((record.name, record.sha256))
             self.catalog.record_contents(record.name, record.sha256, frozenset(found["contents"]))
+            if HISTORY_GROUP not in found["contents"]:
+                continue
             with self._state_lock:
                 for copy_ in self.catalog.list(backup_class="full"):
                     if (copy_.name, copy_.sha256) == (record.name, record.sha256):
@@ -997,6 +1005,7 @@ class BackupScheduler:
                             history_checked=True, history_started_at=found["history_started_at"],
                         )
                 self._save_meta()
+            return
 
     def _lost_history(self) -> dict[str, str | None] | None:
         """What is left of a History that new FULLs no longer contain, until someone decides."""
