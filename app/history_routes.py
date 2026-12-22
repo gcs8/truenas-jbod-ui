@@ -42,6 +42,7 @@ from app.services.history_backend import (
     HistoryBackendBusyError,
     HistoryBackendPolicyError,
 )
+from app.services.storage_view_bays import storage_view_history_bay
 from app.services.truenas_ws import TrueNASAPIError
 from history_service.operation_bounds import (
     HistoryBudgetExceeded,
@@ -344,23 +345,10 @@ def add_history_routes(router: APIRouter, routes: ModuleType) -> None:
 
         display_slot_by_target: dict[tuple[str | None, int], list[int]] = {}
         slots_by_enclosure: dict[str | None, set[int]] = {}
-        bay_enclosure_id = (
-            runtime_view.backing_enclosure_id
-            if getattr(runtime_view, "source", None) == "selected_enclosure_snapshot"
-            and runtime_view.backing_enclosure_id
-            else enclosure_id or runtime_view.backing_enclosure_id
-        )
         for runtime_slot in runtime_view.slots:
             if getattr(runtime_slot, "held_for_missing_drive", False):
                 continue
-            # A bay number only names a disk inside its own enclosure; a candidate
-            # from another enclosure reads the view's own history scope instead.
-            if runtime_slot.snapshot_slot is not None and runtime_slot.snapshot_enclosure_id in {None, bay_enclosure_id}:
-                history_slot = int(runtime_slot.snapshot_slot)
-                history_enclosure_id = bay_enclosure_id
-            else:
-                history_slot = int(runtime_slot.slot_index)
-                history_enclosure_id = f"storage-view:{runtime_view.id}"
+            history_slot, history_enclosure_id = storage_view_history_bay(runtime_view, runtime_slot, enclosure_id)
             slots_by_enclosure.setdefault(history_enclosure_id, set()).add(history_slot)
             display_slot_by_target.setdefault(
                 (history_enclosure_id, history_slot),

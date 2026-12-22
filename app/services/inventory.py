@@ -100,11 +100,13 @@ from app.services.bay_lights import (
     LED_READING_SOURCES,
     BayLights,
     bay_readings,
+    led_readback_result,
     note_bay_readings,
     note_empty_bay,
     note_other_disk,
     point_light_at,
     slot_has_live_empty_evidence,
+    withhold_light_off,
 )
 from app.services import inventory_projection as _inventory_projection
 from app.services import inventory_sources as _inventory_sources
@@ -206,6 +208,10 @@ from app.services.placement_index import AMBIGUOUS, AliasClaims
 from app.services.platform_pool_members import build_esxi_topology_members, build_linux_topology_members, storcli_printed_bays
 from app.services.quantastor_smart import canonical_lun, is_placeholder_lun, quantastor_lun, reported_lun, smart_map_lookup
 from app.services.quantastor_placement import quantastor_bay_claims
+from app.services.quantastor_reads import (
+    add_node_failures, bays_unread, hosts_that_reported, unread_context,
+)
+from app.services.storage_view_bays import storage_view_history_bay, storage_view_live_bay
 from app.services.parsers import (
     CORE_ZPOOL_STATUS_BY_DEVICE_OPTIONAL_COMMAND,  # noqa: F401
     fixed_device_sg_ses_note,  # noqa: F401
@@ -4336,11 +4342,10 @@ class InventoryService(
         if not runtime_slot:
             raise LocalServiceError(f"This bay is not part of {runtime_view.label}.")
 
-        smart_enclosure_id = selected_enclosure_id or runtime_view.backing_enclosure_id
-        if runtime_slot.snapshot_slot is not None and runtime_slot.snapshot_enclosure_id in {None, smart_enclosure_id}:
+        if live_bay := storage_view_live_bay(runtime_view, runtime_slot, selected_enclosure_id):
             return await self.get_slot_smart_summary(
-                runtime_slot.snapshot_slot,
-                selected_enclosure_id=smart_enclosure_id,
+                live_bay[0],
+                selected_enclosure_id=live_bay[1],
                 allow_stale_cache=allow_stale_cache,
                 bypass_negative_cache=bypass_negative_cache,
             )
@@ -4392,20 +4397,17 @@ class InventoryService(
         if not ordered:
             return []
 
-        smart_enclosure_id = selected_enclosure_id or runtime_view.backing_enclosure_id
-        # A bay number only means something in its own enclosure; a candidate
-        # from another enclosure (a rear BMC disk) goes through the synthetic path.
-        snapshot_slot_by_index = {
-            slot_index: runtime_slots[slot_index].snapshot_slot
-            for slot_index in ordered
-            if runtime_slots[slot_index].snapshot_slot is not None
-            and runtime_slots[slot_index].snapshot_enclosure_id in {None, smart_enclosure_id}
+        # A bay without a live one (a rear BMC disk) goes through the synthetic path.
+        live_bays = {
+            slot_index: live_bay for slot_index in ordered
+            if (live_bay := storage_view_live_bay(runtime_view, runtime_slots[slot_index], selected_enclosure_id))
         }
+        snapshot_slot_by_index = {slot_index: bay for slot_index, (bay, _enclosure) in live_bays.items()}
         summaries: dict[int, SmartSummaryView] = {}
         if snapshot_slot_by_index:
             batch = await self.get_slot_smart_summaries(
                 list(dict.fromkeys(snapshot_slot_by_index.values())),
-                selected_enclosure_id=smart_enclosure_id,
+                selected_enclosure_id=next(iter(live_bays.values()))[1],  # One view, one enclosure.
                 max_concurrency=max_concurrency,
                 allow_stale_cache=allow_stale_cache,
                 bypass_negative_cache=bypass_negative_cache,
@@ -4472,17 +4474,7 @@ class InventoryService(
         if runtime_slot.held_for_missing_drive:
             raise StorageViewHistoryTargetNotFound(runtime_slot.description)
 
-        history_enclosure_id = (
-            runtime_view.backing_enclosure_id
-            if runtime_view.source == "selected_enclosure_snapshot" and runtime_view.backing_enclosure_id
-            else selected_enclosure_id or runtime_view.backing_enclosure_id
-        )
-        # A bay number only names a disk inside its own enclosure; a candidate
-        # from another enclosure reads the view's own history scope instead.
-        if runtime_slot.snapshot_slot is not None and runtime_slot.snapshot_enclosure_id in {None, history_enclosure_id}:
-            return runtime_slot.snapshot_slot, history_enclosure_id
-
-        return runtime_slot.slot_index, f"storage-view:{runtime_view.id}"
+        return storage_view_history_bay(runtime_view, runtime_slot, selected_enclosure_id)
 
     @classmethod
     def _storage_view_runtime_slot_state(
@@ -5303,12 +5295,13 @@ class InventoryService(
     async def cached_storage_view_export_smart(
         self, view: StorageViewRuntimeView, occupied: list[StorageViewRuntimeSlot], snapshot: InventorySnapshot,
     ) -> dict[str, dict[str, Any]]:
-        physical = {slot.slot: slot for slot in snapshot.slots}
         slots = {}
         for slot in occupied:
             candidate = self._build_slot_view_from_storage_view_runtime_slot(view, slot)
-            if slot.snapshot_slot is not None and slot.snapshot_enclosure_id in {None, snapshot.selected_enclosure_id}:
-                mapped = physical.get(slot.snapshot_slot)
+            if live_bay := storage_view_live_bay(view, slot, snapshot.selected_enclosure_id):
+                if live_bay[1] not in {None, snapshot.selected_enclosure_id}:
+                    snapshot = await self.cached_export_snapshot(live_bay[1])
+                mapped = next((bay for bay in snapshot.slots if bay.slot == live_bay[0]), None)
                 if mapped is None or self._smart_disk_identity(mapped) != self._smart_disk_identity(candidate):
                     continue
                 candidate = mapped
@@ -8612,6 +8605,7 @@ class InventoryService(
                 selected_system_id = self._quantastor_option_owner_id(raw_data, selected_option_id)
             with perf_stage("inventory.quantastor.build_platform_context"):
                 platform_context = self._build_quantastor_platform_context(raw_data, selected_system_id)
+                platform_context.update(unread_context(raw_data))
                 self._annotate_quantastor_slot_context(slots, raw_data, selected_system_id, platform_context)
         elif self.system.truenas.platform == "esxi":
             with perf_stage("inventory.esxi.build_platform_context"):
@@ -10103,10 +10097,11 @@ class InventoryService(
             slot_hints["stale_manual_mapping"] = resolution.stale_manual_mapping
             # A failed disk match is not an empty report when SES reached this
             # bay and left occupancy undecided: the final status keeps it
-            # unknown. Without SES, the appliance disk list decides (#1218).
+            # unknown. Without SES, the appliance disk list decides (#1218),
+            # unless a request that places disks failed (#1962).
             disputed_bay = bay_claims.resolve("bay", [(selected_option.id, slot)]).state == AMBIGUOUS
             occupancy_undecided = (
-                disk is None and (bool(ses_candidate) or disputed_bay)
+                disk is None and (bool(ses_candidate) or disputed_bay or bays_unread(raw_data))
                 and not self._slot_has_live_empty_evidence(slot_hints)
             )
             light_disk = disk if _profile_is_manual_only(selected_profile) else bay_lights.placed.get(slot)
@@ -10126,6 +10121,8 @@ class InventoryService(
                 "sas_address_hint": normalize_hex_identifier(disk.raw.get("sasAddress")) if disk else None,
                 "disk_raw": disk.raw if disk else None,
             }
+            if quantastor_ses_data.ses_unread_nodes:
+                raw_slot_status["ses_unread_nodes"] = len(quantastor_ses_data.ses_unread_nodes)
             self._merge_quantastor_ses_candidate(raw_slot_status, ses_candidate)
             raw_slot_status["mapping_resolution_source"] = resolution.source
             raw_slot_status["stale_manual_mapping"] = resolution.stale_manual_mapping
@@ -11640,6 +11637,7 @@ class InventoryService(
                     "quantastor_fence_owner_system_id": fence_owner_id,
                     "quantastor_presented_by_system_id": presented_by_id,
                     "quantastor_pool_device_system_id": pool_device_node_id,
+                    "quantastor_reported_by_system_ids": visible_on_ids,
                     "quantastor_ssh_hosts_by_system_id": hosts_by_system,
                 }
             )
@@ -12552,10 +12550,22 @@ class InventoryService(
             hosts,
             failure_prefix="Quantastor SSH SES",
             merge_hosts=True,
+            nodes=self._configured_quantastor_nodes(raw_data),
         )
         if best_host:
             self._quantastor_preferred_ses_host = best_host
         return overlay, failures
+
+    def _configured_quantastor_nodes(self, raw_data: TrueNASRawData | None) -> set[str]:
+        """The hosts whose failure is reported. An address only learned from the appliance is an extra way in."""
+        order = collection_destination_plan(self.system).quantastor_hosts(
+            clustered=raw_data is not None and self._quantastor_has_cluster_peers(raw_data),
+        )
+        hosts = {*order.before_learned, *order.after_learned} if order else set()
+        for node in self.system.ssh.ha_nodes or []:
+            if host := self._configured_quantastor_host_for_system(node.system_id, raw_data=raw_data):
+                hosts.add(host)
+        return hosts
 
     async def _fetch_scale_ses_overlay(self) -> tuple[ParsedSSHData, list[str]]:
         overlay, failures, best_host = await self._fetch_sg_ses_overlay(
@@ -12701,12 +12711,8 @@ class InventoryService(
                 # caller decides whether enclosure evidence was expected.
                 logger.info("%s discovery found no sg_ses devices on %s%s.", failure_prefix, host, skipped_note)
                 return [], ParsedSSHData(), [], None
-            return (
-                [],
-                ParsedSSHData(),
-                [f"{failure_prefix} discovery found no usable sg_ses devices on {host}{skipped_note}."],
-                None,
-            )
+            note = f"{failure_prefix} discovery found no usable sg_ses devices on {host}{skipped_note}."
+            return [], ParsedSSHData(ses_notes=[note]), [note], None
         page_results = [result for result in results if result.command != discovery_command]
         overlay, failures = await self._fetch_sg_ses_host_overlay(
             host,
@@ -12827,6 +12833,7 @@ class InventoryService(
         failure_prefix: str,
         merge_hosts: bool = False,
         report_empty_discovery: bool = True,
+        nodes: Iterable[str] = (),
     ) -> tuple[ParsedSSHData, list[str], str | None]:
         best_overlay = ParsedSSHData()
         best_score = 0
@@ -12837,6 +12844,8 @@ class InventoryService(
         # Like incomplete reads, a refused page on any host is reported whichever host is selected (#1308).
         page_refusals: list[str] = []
         successful_overlays: list[ParsedSSHData] = []
+        failures_by_host: dict[str, list[str]] = {}
+        notes: list[str] = []
 
         for host in hosts:
             cached_devices = self._get_cached_sg_ses_devices(host)
@@ -12870,7 +12879,12 @@ class InventoryService(
             )
             if incomplete is not None:
                 incomplete_reads.append(incomplete)
+            # A node without enclosure devices is a note, unless a device it had just failed.
+            failures_by_host[host] = [
+                *cached_failures, *(item for item in host_failures if item not in host_overlay.ses_notes)
+            ] if not devices else host_failures
             if not devices:
+                notes.extend([] if cached_failures else host_overlay.ses_notes)
                 failures.extend(host_failures)
                 if cached_failures:
                     failures.extend(cached_failures)
@@ -12898,6 +12912,8 @@ class InventoryService(
             return ParsedSSHData(), failures, None
         if merge_hosts and successful_overlays:
             best_overlay = self._augment_ses_targets_from_redundant_hosts(best_overlay, successful_overlays)
+            best_overlay.ses_notes = notes
+            best_failures = add_node_failures(best_overlay, best_failures, best_host, failures_by_host, nodes)
         for warning in (*page_refusals, *incomplete_reads):
             if warning not in best_failures:
                 best_failures.append(warning)
@@ -12955,7 +12971,8 @@ class InventoryService(
             host = normalize_text(value)
             if host and host not in hosts:
                 hosts.append(host)
-        return hosts
+        configured = dict(collection_destination_plan(self.system).quantastor_node_hosts)
+        return hosts_that_reported(hosts, slot_view.raw_status, configured) if slot_view else hosts
 
     def _configured_quantastor_host_for_system(
         self,
@@ -16687,33 +16704,11 @@ class InventoryService(
                     error.not_dispatched = True
                 raise error
             result.update(partial=True, failures=[failure[:240] for failure in failures[:8]])
+        if not requested_active and slot_view.raw_status.get("ses_unread_nodes"):
+            withhold_light_off(slot_view.slot_label, result)
         return result
 
-    @staticmethod
-    def _led_readback_result(
-        requested_active: bool,
-        paths: list[dict[str, Any]],
-    ) -> dict[str, Any]:
-        observed = [
-            path["identify_active"]
-            for path in paths
-            if isinstance(path.get("identify_active"), bool)
-        ]
-        every_path_read = bool(observed) and len(observed) == len(paths)
-        # One path reading "on" means the light is on. "Off" needs every path:
-        # an unread path may still be lighting it, so that state is unknown.
-        if any(observed):
-            identify_active: bool | None = True
-        elif every_path_read:
-            identify_active = False
-        else:
-            identify_active = None
-        return {
-            "identify_active": identify_active,
-            "confirmed": every_path_read and identify_active is requested_active,
-            "readback_supported": True,
-            "paths": paths,
-        }
+    _led_readback_result = staticmethod(led_readback_result)
 
     async def _run_led_ssh_sequence(
         self,

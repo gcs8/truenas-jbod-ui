@@ -1058,6 +1058,8 @@ class TrueNASRawData:
     cli_hw_disks: list[dict[str, Any]] = field(default_factory=list)
     cli_hw_enclosures: list[dict[str, Any]] = field(default_factory=list)
     cli_network_ports: list[dict[str, Any]] = field(default_factory=list)
+    # QuantaStor requests that failed. Their lists above are unread, not empty (#1962).
+    failed_requests: tuple[str, ...] = ()
 
 
 # #1072: a connection that closes while its login is still running leaves an

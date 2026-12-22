@@ -1,0 +1,274 @@
+"""QuantaStor: a failed request, an unread node and the node a view reads from (#1962, #1985, #1986).
+
+Every case runs the real REST client, SES reader, page build and light action
+against the made-up pair in ``tests/quantastor_pair.py``.
+"""
+from __future__ import annotations
+
+import tempfile
+import unittest
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from app.config import StorageViewConfig
+from app.models.domain import InventorySnapshot, LedAction, slot_occupancy
+from app.services.inventory_snapshot_reads import inventory_reply
+from history_service.collector import HistoryCollector
+from history_service.config import HistorySettings
+from history_service.scope_enumeration import ScopeSnapshot, scope_skip_reason
+from history_service.store import HistoryStore
+from tests.quantastor_pair import HOSTS, Pair, serial
+
+CHASSIS = StorageViewConfig(
+    id="primary-chassis", label="Chassis", kind="ses_enclosure", template_id="ses-auto", binding={"mode": "auto"},
+)
+
+
+class PairCase(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        patcher = patch("app.services.quantastor_api.logger")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def pair(self, **options) -> Pair:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        return Pair(directory.name, **options)
+
+    @staticmethod
+    async def read(pair: Pair, enclosure_id: str | None = None) -> InventorySnapshot:
+        return await pair.service.get_snapshot(force_refresh=True, selected_enclosure_id=enclosure_id)
+
+    @staticmethod
+    def bays(snapshot: InventorySnapshot) -> list[str]:
+        return [slot_occupancy(slot) for slot in snapshot.slots]
+
+    @staticmethod
+    def skipped(snapshot: InventorySnapshot) -> str | None:
+        return scope_skip_reason(snapshot.model_dump(mode="json"))
+
+
+class FailedRequestTests(PairCase):
+    async def test_a_failed_request_never_empties_a_bay(self) -> None:
+        full = ["present", "present", "present", "empty"]
+        cases = {
+            "hwDiskEnum": (["unknown", "unknown", "present", "unknown"], "topology_incomplete"),
+            "storagePoolDeviceEnum": (["present", "present", "unknown", "unknown"], "topology_incomplete"),
+            # These place no disks in a pair with one shelf: the bays are complete and History goes on.
+            "hwEnclosureEnum": (full, None),
+            "haGroupEnum": (full, None),
+        }
+        for request, (bays, skipped) in cases.items():
+            with self.subTest(request):
+                pair = self.pair(ssh=False)
+                pair.fail(request)
+                snapshot = await self.read(pair)
+                self.assertEqual(self.bays(snapshot), bays)
+                api = snapshot.sources["api"]
+                self.assertEqual((api.ok, api.required_ok), (False, True))
+                self.assertIn(request, api.message)
+                self.assertEqual(sum(request in warning for warning in snapshot.warnings), 1, snapshot.warnings)
+                self.assertEqual(self.skipped(snapshot), skipped)
+
+    async def test_a_complete_read_is_unchanged(self) -> None:
+        for nodes in (("node-a", "node-b"), ("node-a",)):
+            with self.subTest(nodes=nodes):
+                snapshot = await self.read(self.pair(ssh=False, nodes=nodes))
+                self.assertEqual(self.bays(snapshot), ["present", "present", "present", "empty"])
+                self.assertEqual((snapshot.sources["api"].ok, snapshot.sources["api"].required_ok), (True, None))
+                self.assertNotIn("bays_unread", snapshot.platform_context)
+                self.assertFalse([warning for warning in snapshot.warnings if "did not answer" in warning])
+                self.assertIsNone(self.skipped(snapshot))
+
+    async def test_only_an_empty_list_is_an_empty_answer(self) -> None:
+        for answer, failed in (
+            ([], False), ({"list": []}, False),
+            ({"result": None}, True), ({}, True), ("", True), ({"RestError": "denied"}, True),
+        ):
+            with self.subTest(answer=answer):
+                pair = self.pair(ssh=False)
+                pair.failing["hwDiskEnum"] = answer
+                raw = await pair.service.truenas_client.fetch_all()
+                self.assertEqual((raw.hw_disks, raw.failed_requests), ([], ("hwDiskEnum",) if failed else ()))
+
+    async def test_the_same_list_over_ssh_counts_as_read(self) -> None:
+        pair = self.pair()
+        pair.cli = {"cli_hw_disks": pair.rows["hwDiskEnum"]}
+        pair.node_state = dict.fromkeys(pair.node_state, "no-ses")
+        pair.fail("hwDiskEnum")
+        snapshot = await self.read(pair)
+        self.assertEqual(self.bays(snapshot), ["present", "present", "present", "empty"])
+        self.assertFalse(snapshot.sources["api"].ok)
+        self.assertIsNone(self.skipped(snapshot))
+
+    async def test_a_bay_the_enclosure_reports_empty_stays_empty(self) -> None:
+        pair = self.pair()
+        pair.fail("hwDiskEnum")
+        self.assertEqual(self.bays(await self.read(pair)), ["present", "present", "present", "empty"])
+
+    async def test_without_the_shelf_list_the_last_page_stays(self) -> None:
+        pair = self.pair(ssh=False, nodes=("node-a",))
+        pair.rows["hwEnclosureEnum"] = [{"id": f"shelf-{n}", "storageSystemId": "node-a"} for n in (1, 2)]
+        for number, row in enumerate(pair.rows["hwDiskEnum"], start=1):
+            row.update(enclosureId=f"shelf-{number}", slot=0)
+        await self.read(pair, "shelf-2")
+        pair.fail("hwEnclosureEnum")
+        page = inventory_reply(pair.service, await self.read(pair, "shelf-2"))
+        self.assertEqual(page.selected_enclosure_id, "shelf-2")
+        self.assertEqual(page.slots[0].serial, serial(1))
+        self.assertTrue(page.stale_notice)
+        self.assertEqual((page.sources["api"].ok, page.sources["api"].required_ok), (False, True))
+        self.assertTrue(any("hwEnclosureEnum" in warning for warning in page.warnings))
+
+    async def test_history_records_no_removal(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        store = HistoryStore(str(root / "history.db"))
+        store.create_backup = MagicMock(return_value=None)  # type: ignore[method-assign]
+        collector = HistoryCollector(HistorySettings(
+            sqlite_path=str(root / "history.db"), backup_dir=str(root / "backups"), startup_grace_seconds=0,
+        ), store)
+        collector._fetch_smart_summaries = AsyncMock(return_value={})  # type: ignore[method-assign]
+        start = datetime(2026, 9, 5, 12, 0, tzinfo=UTC)
+        pair = self.pair(ssh=False)
+
+        async def collect(minutes: int) -> None:
+            snapshot = (await self.read(pair)).model_dump(mode="json")
+            collector._enumerate_scopes = AsyncMock(return_value=[  # type: ignore[method-assign]
+                ScopeSnapshot("synthetic-qs", "QS", "node-a", "node-a", snapshot),
+            ])
+            with patch("history_service.collector.utcnow", return_value=start + timedelta(minutes=minutes)):
+                try:
+                    await collector.run_once(force_fast=True, include_due_intervals=False)
+                except Exception as exc:  # noqa: BLE001 - a pass with no trusted scope says so.
+                    self.assertIn("No trusted history inventory scopes", str(exc))
+
+        await collect(0)
+        pair.fail("hwDiskEnum")
+        await collect(5)
+        rows = store.get_slot_states("synthetic-qs", "node-a")
+        self.assertEqual([rows[bay].serial for bay in range(3)], [serial(bay) for bay in range(3)])
+        self.assertTrue(all(rows[bay].present for bay in range(3)))
+        pair.failing.clear()
+        await collect(10)
+        for bay in range(3):
+            events = store.list_slot_events("synthetic-qs", "node-a", bay)
+            self.assertFalse([event for event in events if '"present"' in (event.get("details_json") or "")], events)
+
+
+class UnreadNodeTests(PairCase):
+    async def light(self, pair: Pair, action: LedAction) -> dict:
+        return await pair.service.set_slot_led(0, action, invalidate_snapshot=False)
+
+    async def test_each_unread_node_is_named_and_off_is_not_confirmed(self) -> None:
+        for node, state in (
+            ("node-b", "down"), ("node-a", "down"), ("node-b", "page-fails"), ("node-a", "page-fails"),
+        ):
+            with self.subTest(node=node, state=state):
+                pair = self.pair()
+                pair.node_state[HOSTS[node]] = state
+                snapshot = await self.read(pair)
+                self.assertEqual(self.bays(snapshot), ["present", "present", "present", "empty"])
+                ssh = snapshot.sources["ssh"]
+                self.assertEqual((ssh.ok, ssh.required_ok), (False, True))
+                named = [warning for warning in snapshot.warnings if HOSTS[node] in warning]
+                self.assertEqual(len(named), 1, snapshot.warnings)
+                self.assertIn("can't be confirmed off", named[0])
+
+                on = await self.light(pair, LedAction.identify)
+                self.assertEqual((on["identify_active"], on["confirmed"], on.get("warning")), (True, True, None))
+                off = await self.light(pair, LedAction.clear)
+                self.assertEqual((off["identify_active"], off["confirmed"]), (None, False))
+                self.assertIn("may still be on", off["warning"])
+
+    async def test_a_pair_that_answers_is_quiet_and_confirms_off(self) -> None:
+        for state in ("ok", "no-ses"):
+            with self.subTest(node_b=state):
+                pair = self.pair()
+                pair.node_state[HOSTS["node-b"]] = state
+                snapshot = await self.read(pair)
+                self.assertTrue(snapshot.sources["ssh"].ok)
+                self.assertFalse([warning for warning in snapshot.warnings if "example.test" in warning])
+                # A node without enclosure devices is a note on the SSH chip, not an error.
+                self.assertEqual(HOSTS["node-b"] in snapshot.sources["ssh"].message, state == "no-ses")
+                await self.light(pair, LedAction.identify)
+                off = await self.light(pair, LedAction.clear)
+                self.assertEqual((off["identify_active"], off["confirmed"], off.get("warning")), (False, True, None))
+
+    async def test_a_single_node_is_unchanged(self) -> None:
+        pair = self.pair(nodes=("node-a",))
+        snapshot = await self.read(pair)
+        self.assertEqual(snapshot.warnings, [])
+        self.assertTrue((await self.light(pair, LedAction.clear))["confirmed"])
+
+    async def test_an_address_only_the_appliance_reported_is_not_a_failed_node(self) -> None:
+        pair = self.pair()
+        learned = "192.0.2.77"
+        pair.service._auto_quantastor_ssh_hosts = lambda _raw=None: [learned]  # type: ignore[method-assign]
+        snapshot = await self.read(pair)
+        self.assertIn(learned, pair.service._build_configured_quantastor_hosts())
+        self.assertTrue(snapshot.sources["ssh"].ok, snapshot.warnings)
+        self.assertTrue((await self.light(pair, LedAction.clear))["confirmed"])
+
+
+class OneNodeRuleTests(PairCase):
+    async def test_smart_export_and_history_use_the_node_of_the_view(self) -> None:
+        for page in ("node-a", "node-b"):
+            for ssh in (False, True):
+                with self.subTest(page=page, ssh=ssh):
+                    pair = self.pair(ssh=ssh, views=(CHASSIS,))
+                    for row in pair.rows["physicalDiskEnum"]:
+                        row.update(smartHealthTest="PASSED", ssdLifeLeft=91 if row["storageSystemId"] == "node-a" else 12)
+                    service = pair.service
+                    await self.read(pair, page)
+                    runtime = await service.get_storage_view_runtime(selected_enclosure_id=page)
+                    view = next(view for view in runtime.views if view.id == CHASSIS.id)
+                    self.assertEqual(view.backing_enclosure_id, "node-a")
+                    pair.ssh_log.clear()
+
+                    one = await service.get_storage_view_slot_smart_summary(view.id, 0, selected_enclosure_id=page)
+                    batch = await service.get_storage_view_slot_smart_summaries(
+                        view.id, [0, 1, 2], selected_enclosure_id=page,
+                    )
+                    self.assertEqual(
+                        [item.endurance_remaining_percent for item in (one, *(entry.summary for entry in batch))], [91] * 4,
+                    )
+                    self.assertEqual(pair.smart_hosts(), [HOSTS["node-a"]] if ssh else [])
+                    snapshot = await service.get_snapshot(selected_enclosure_id=page)
+                    occupied = [slot for slot in view.slots if slot.occupied]
+                    preview = await service.cached_storage_view_export_smart(view, occupied, snapshot)
+                    self.assertEqual(
+                        {bay: item["endurance_remaining_percent"] for bay, item in preview.items()},
+                        {"0": 91, "1": 91, "2": 91},
+                    )
+                    self.assertEqual(
+                        await service.resolve_storage_view_slot_history_target(view.id, 0, selected_enclosure_id=page),
+                        (0, "node-a"),
+                    )
+
+    async def test_no_node_is_asked_for_a_disk_it_did_not_report(self) -> None:
+        for page in ("node-a", "node-b"):
+            for down in (None, "node-a", "node-b"):
+                with self.subTest(page=page, down=down):
+                    pair = self.pair(views=(CHASSIS,))
+                    # Disk 1 is in node A's list only.
+                    for request in ("physicalDiskEnum", "hwDiskEnum"):
+                        pair.rows[request] = [
+                            row for row in pair.rows[request]
+                            if (row["storageSystemId"], row["serialNumber"]) != ("node-b", serial(1))
+                        ]
+                    if down:
+                        pair.node_state[HOSTS[down]] = "down"
+                    await self.read(pair, page)
+                    pair.ssh_log.clear()
+                    summary = await pair.service.get_storage_view_slot_smart_summary(
+                        CHASSIS.id, 1, selected_enclosure_id=page,
+                    )
+                    self.assertEqual(pair.smart_hosts(), [HOSTS["node-a"]])
+                    self.assertEqual(summary.power_on_hours, None if down == "node-a" else 101)
+
+
+if __name__ == "__main__":
+    unittest.main()

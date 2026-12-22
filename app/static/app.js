@@ -9694,8 +9694,8 @@
     let className = "status-chip";
     let stateText = "not used";
     if (used) {
-      stateText = source.ok ? "OK" : "error";
-      className = snapshotMode ? "status-chip snapshot" : `status-chip ${source.ok ? "ok" : "error"}`;
+      stateText = source.ok ? "OK" : source.required_ok === true ? "partial" : "error";
+      className = snapshotMode ? "status-chip snapshot" : `status-chip ${stateText.toLowerCase()}`;
     } else if (snapshotMode) {
       className = "status-chip snapshot";
     }

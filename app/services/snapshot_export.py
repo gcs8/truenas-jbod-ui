@@ -30,6 +30,7 @@ from app.metrics import (
 from app.models.domain import InventorySnapshot, SasFabricSnapshot, StorageViewRuntimePayload
 from app.perf import add_perf_metadata, perf_stage
 from app.services.history_backend import HistoryBackendClient
+from app.services.storage_view_bays import storage_view_history_bay
 from app.services.snapshot_redaction import (
     FQDN_CONTINUATION_PATTERN as FQDN_CONTINUATION_PATTERN,
     IP_ADDRESS_PATTERN as IP_ADDRESS_PATTERN,
@@ -1739,10 +1740,8 @@ class SnapshotExportService:
                 payload: dict[str, dict[str, Any]] = {}
                 for runtime_view in storage_view_runtime.views:
                     for runtime_slot in runtime_view.slots:
-                        history_slot, history_enclosure_id = self._storage_view_history_target(
-                            runtime_view,
-                            runtime_slot,
-                            fallback_enclosure_id=snapshot.selected_enclosure_id,
+                        history_slot, history_enclosure_id = storage_view_history_bay(
+                            runtime_view, runtime_slot, snapshot.selected_enclosure_id,
                         )
                         payload[self._build_history_cache_key(system_id, history_enclosure_id, history_slot)] = (
                             self._build_unavailable_history_payload(
@@ -1759,10 +1758,8 @@ class SnapshotExportService:
         all_display_targets: dict[tuple[str | None, int], list[int]] = {}
         for runtime_view in storage_view_runtime.views:
             for runtime_slot in runtime_view.slots:
-                history_slot, history_enclosure_id = self._storage_view_history_target(
-                    runtime_view,
-                    runtime_slot,
-                    fallback_enclosure_id=snapshot.selected_enclosure_id,
+                history_slot, history_enclosure_id = storage_view_history_bay(
+                    runtime_view, runtime_slot, snapshot.selected_enclosure_id,
                 )
                 all_slots_by_enclosure.setdefault(history_enclosure_id, set()).add(history_slot)
                 all_display_targets.setdefault((history_enclosure_id, history_slot), []).append(runtime_slot.slot_index)
@@ -1804,10 +1801,8 @@ class SnapshotExportService:
             display_slot_by_target: dict[tuple[str | None, int], list[int]] = {}
             slots_by_enclosure: dict[str | None, set[int]] = {}
             for runtime_slot in runtime_view.slots:
-                history_slot, history_enclosure_id = self._storage_view_history_target(
-                    runtime_view,
-                    runtime_slot,
-                    fallback_enclosure_id=snapshot.selected_enclosure_id,
+                history_slot, history_enclosure_id = storage_view_history_bay(
+                    runtime_view, runtime_slot, snapshot.selected_enclosure_id,
                 )
                 slots_by_enclosure.setdefault(history_enclosure_id, set()).add(history_slot)
                 display_slot_by_target.setdefault((history_enclosure_id, history_slot), []).append(runtime_slot.slot_index)
@@ -1958,15 +1953,6 @@ class SnapshotExportService:
     @staticmethod
     def _history_since_for_window(window_hours: int) -> str:
         return (datetime.now(timezone.utc) - timedelta(hours=window_hours)).isoformat()
-
-    @staticmethod
-    def _storage_view_history_target(runtime_view: Any, runtime_slot: Any, *, fallback_enclosure_id: str | None) -> tuple[int, str | None]:
-        enclosure_id = runtime_view.backing_enclosure_id or fallback_enclosure_id
-        # A bay number only names a disk inside its own enclosure; a candidate
-        # from another enclosure keys the view's own history scope instead.
-        if runtime_slot.snapshot_slot is not None and runtime_slot.snapshot_enclosure_id in {None, enclosure_id}:
-            return int(runtime_slot.snapshot_slot), enclosure_id
-        return int(runtime_slot.slot_index), f"storage-view:{runtime_view.id}"
 
     @staticmethod
     def _build_unavailable_history_payload(
