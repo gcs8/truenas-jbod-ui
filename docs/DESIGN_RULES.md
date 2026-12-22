@@ -12,7 +12,7 @@ If you need a rule that isn't here, write it as your own proposal and say so. Do
 
 ## Bays and disks
 
-- **The locate light belongs to the bay. [M]** It acts on the bay's own hardware position, whatever disk is assigned or reported there. A saved assignment never picks, moves or disables a light. Lighting the bay is how a person finds out which disk is in it. (#1957; known bug: #2048)
+- **The locate light belongs to the bay. [M]** It acts on the bay's own hardware position, whatever disk is assigned or reported there. A saved assignment never picks, moves or disables a light, except where the bay can't be read, has no other light and nothing contradicts the assignment. Lighting the bay is how a person finds out which disk is in it. (#1957)
 - **Disk data belongs to the disk. [M]** Its readings and their history belong to the disk in every bay, shelf and system of the instance, with no "adopt this disk" step, and are never joined to a different identity. Today only a bay's History view follows a disk, and only while serial number, ID type and ID value all stay the same (#2052). Bulk history, the heat map and the saved last SMART reading stay with the bay. [C]
 - **The bay keeps** its assignment, its note and its events ("disk swapped here"). [C]
 - **To decide whether a bay still holds the same disk, use only serial number, LUN ID and persistent ID. [C]** Names such as `da3` or `sdb`, bay numbers, models and a bay's SAS address aren't proof of a match: the next disk there gets the same ones. (#525) The maintainer's order for identifying a disk is serial number, then the drive's own SAS address, then other trusted IDs. [M] Placing disks in bays, counting disks and following history each use their own keys. Read that code before you change one, and don't unify them. If it isn't certain that two records are one disk, keep them apart. [M] (#987)
@@ -68,7 +68,7 @@ If you need a rule that isn't here, write it as your own proposal and say so. Do
 - **Damaged history is kept and collection pauses. [M]** The app never carries on with an empty database. (#463)
 - **There are two kinds of backup: small settings backups after a change, and scheduled full ones. [M]** History's own daily database copies are a safety net, not a third kind. [C]
 - **Keys and certificates go into encrypted full backups only. [M]** Scheduled ones don't include them yet. (#1966)
-- **Before the keep limits delete a backup, a kept copy in the same place is read back and compared. [C]** (#1188) A copy that failed its check can still go after a day without that. A stricter rule is on its way: a full backup may go only when enough newer ones in the same place contain everything it contains. [P] (#1965)
+- **A backup may go only when enough newer ones in the same place contain everything it contains. [M]** (#1965) One of those is read back and compared first. [C] (#1188) When older copies stay for this reason, the Backups page says so. It isn't a health problem.
 - **History clean-up has two modes. [C]** A single-file history may prune without a backup after a limited wait, so that a full disk can't stop it. (#455) A segmented history always needs a recent successful full backup that contains history and hasn't been used for a clean-up before.
 - **A restore checks the archive before it stops or changes anything, and rolls back if putting the files in place fails. [C]** A group that is missing from a backup never causes live data to be deleted.
 - **There are no down-migrations. [M]** Going back means restoring the backup taken before the upgrade. (#416)

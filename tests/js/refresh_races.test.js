@@ -80,19 +80,35 @@ function smartDeadlineHelpers(source) {
     : "";
 }
 
+const MAPPING_CHANGE_NAMES = new Set(["saveMapping", "clearMapping", "importMappingsFromFile"]);
+function mappingChangeHelpers(source, names) {
+  return names.some((name) => MAPPING_CHANGE_NAMES.has(name))
+    ? `${functionSource(source, "applyMappingChangeSnapshot")}\n`
+    : "";
+}
+
+function raceSandbox(context) {
+  return vm.createContext({
+    inventoryScopeMatchesSelection: () => true, currentUiScopeKey: () => "scope",
+    captureMutationContext: () => ({}), mutationContextIsCurrent: () => true, finishMutationContext() {},
+    renderStorageViewRuntimeStatus() {}, fetchStorageViewRuntime() {}, fetchSasFabric() {},
+    AbortSignal, SMART_SUMMARY_REQUEST_TIMEOUT_MS: 15000, ...context,
+  });
+}
+
 function loadFunction(source, name, context = {}) {
-  const sandbox = vm.createContext({ inventoryScopeMatchesSelection: () => true, currentUiScopeKey: () => "scope", captureMutationContext: () => ({}), mutationContextIsCurrent: () => true, finishMutationContext() {}, renderStorageViewRuntimeStatus() {}, AbortSignal, SMART_SUMMARY_REQUEST_TIMEOUT_MS: 15000, ...context });
-  vm.runInContext(`${smartDeadlineHelpers(source)}\n${functionSource(source, name)}\nthis.__loaded = ${name};`, sandbox, {
+  const sandbox = raceSandbox(context);
+  vm.runInContext(`${smartDeadlineHelpers(source)}\n${mappingChangeHelpers(source, [name])}${functionSource(source, name)}\nthis.__loaded = ${name};`, sandbox, {
     filename: `${name}.behavior.js`,
   });
   return { fn: sandbox.__loaded, context: sandbox };
 }
 
 function loadFunctions(source, names, context = {}) {
-  const sandbox = vm.createContext({ inventoryScopeMatchesSelection: () => true, currentUiScopeKey: () => "scope", captureMutationContext: () => ({}), mutationContextIsCurrent: () => true, finishMutationContext() {}, renderStorageViewRuntimeStatus() {}, ...context });
+  const sandbox = raceSandbox(context);
   const declarations = names.map((name) => functionSource(source, name)).join("\n");
   vm.runInContext(
-    `${declarations}\n${names.map((name) => `this.${name} = ${name};`).join("\n")}`,
+    `${mappingChangeHelpers(source, names)}${declarations}\n${names.map((name) => `this.${name} = ${name};`).join("\n")}`,
     sandbox,
     { filename: "combined.behavior.js" },
   );

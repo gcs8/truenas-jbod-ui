@@ -56,6 +56,7 @@ const UI_SOURCES = {
   ],
   scripts: [
     "app/static/app.js",
+    "app/static/app_inventory_age.js",
     "app/static/app_smart_formatters.js",
     "app/static/app_storage_view_tiles.js",
     "app/static/app_history_view_helpers.js",

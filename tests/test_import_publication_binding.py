@@ -20,6 +20,7 @@ from history_service.store import HistoryStore, VALIDATED_MEMBER_CHANGED_MESSAGE
 from history_service.system_backup import SystemBackupService
 from tests import test_import_validated_member as validated
 from tests import test_restore_refusal_cleanup as refusal
+from tests.test_admin_maintenance import FakeRuntimeService
 from tests.test_restore_history_schema_gate import _write_bundle
 
 
@@ -166,7 +167,7 @@ class ImportPublicationBindingTests(refusal._ImportRootCleanup):
         _write_bundle(archive, source.read_bytes(), segmented=False)
         with patch.object(route_support, "get_history_settings", return_value=self.target.history_settings):
             self.target.store = route_support.get_history_store.__wrapped__()
-        admin = AdminMaintenanceService(self.target, None, clean_backup_targets=())
+        admin = AdminMaintenanceService(self.target, FakeRuntimeService([]), clean_backup_targets=())
         with patch.object(HistoryStore, "_initialize_schema", side_effect=AssertionError("admin ran schema startup")):
             admin.import_bundle_from_file(archive)
         with closing(sqlite3.connect(self.live)) as db:
@@ -210,7 +211,7 @@ class ImportPublicationBindingTests(refusal._ImportRootCleanup):
         _write_bundle(archive, source.read_bytes(), segmented=False)
         with patch.object(route_support, "get_history_settings", return_value=self.target.history_settings):
             self.target.store = route_support.get_history_store.__wrapped__()
-        admin = AdminMaintenanceService(self.target, None, clean_backup_targets=())
+        admin = AdminMaintenanceService(self.target, FakeRuntimeService([]), clean_backup_targets=())
         with patch.object(HistoryStore, "_initialize_schema", side_effect=AssertionError("admin ran schema startup")):
             admin.import_bundle_from_file(archive)
 
