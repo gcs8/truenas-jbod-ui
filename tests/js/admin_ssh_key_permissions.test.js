@@ -34,7 +34,7 @@ test("edit, refresh, manual setup and New system preserve key ownership", async 
   const state = { sshKeys: [managed, key] };
   const ctx = vm.createContext({ state, elements, escapeHtml: String });
   vm.runInContext(["sshKeyOption", "renderSshKeyOptions", "getSshKeyByName", "normalizeKeyMode", "applySelectedKey",
-    "loadSetupSshKey", "defaultKeyMode", "syncKeyMode", "syncKeyHelp", "resolveBootstrapServiceKey"].map(fn).join("\n"), ctx);
+    "loadSetupSshKey", "defaultKeyMode", "offerKeyName", "isEditingLoadedSystem", "syncKeyMode", "syncKeyHelp", "resolveBootstrapServiceKey"].map(fn).join("\n"), ctx);
   const edit = (system) => { ctx.loadSetupSshKey(system); ctx.syncKeyMode(); };
   edit({ ssh_key_path: key.runtime_private_path });
   assert.equal(elements.setupSshKeyPath.value, key.runtime_private_path);

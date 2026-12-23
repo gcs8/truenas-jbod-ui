@@ -75,7 +75,7 @@ function printedAfterSave(body, siteFirstBay) {
 const form = (id, columns) => [["id", id], ["label", id], ["columns", columns], ["slot-count", columns]];
 for (const [name, steps, printed, sent] of [
   ["another card while editing", [["load", "shifted"], ["typed"], ["card", "one"]], [1, 2, 3, 4]],
-  ["a copy after clicking another card", [["load", "shifted"], ["id", "new"], ["typed"], ["card", "one"]], [1, 2, 3, 4], 0],
+  ["a copy after clicking another card", [["load", "shifted"], ["id", "new"], ["typed"], ["card", "one"]], [1, 2, 3, 4]],
   ["an ID typed through an existing one", [["load", "shifted"], ["typed"], ["keys", "one-b"]], [1, 2, 3, 4]],
   ["saving over a layout that counts differently", [["load", "zero"], ["id", " One_ "]], [0, 1, 2, 3], 0],
   ["a drawer that loses a bay", [["load", "drawer"], ["typed"], ["slot-count", 3], ["layout-text", "45 --\n43 44"]], [45, 43, 44]],
@@ -162,7 +162,7 @@ test("a saved chassis view prints the numbers of the live shelf behind it (#2061
     const p = page({ siteFirstBay, view: { ...view, profile_id } });
     p.set(NAMES, `${p.node(NAMES).value}\n${Number(p.node(NAMES).value.split("=")[0]) + 1}=Third`);
     p.state.systems = [{ id: "nas" }];
-    p.state.loadedSystemId = p.state.liveEnclosuresSystemId = "nas";
+    p.state.loadedSystemId = p.state.liveEnclosuresSystemId = p.node("setup-system-id").value = "nas";
     p.state.liveEnclosures = live.map((profile, index) => (profile === "virtual"
       ? { id: "virtual-system:nas" } : { id: `shelf-${index}`, profile_id: profile }));
     p.renderStorageViews();
@@ -181,4 +181,19 @@ test("a saved chassis view prints the numbers of the live shelf behind it (#2061
   assert.equal(printed(["inherits"], { profile_id: "one" }), 0);
   assert.equal(printed(["one", "zero"]), 0, "shelves that count differently: the view's own layout");
   assert.equal(printed(["zero"], { profile_id: "by-hand" }), 1, "bays assigned by hand don't follow the shelf");
+});
+
+test("the preview names saved drives in the page's order: serials, addresses, names (#2074)", () => {
+  const shown = (binding) => {
+    const p = page({ view: { kind: "nvme_carrier", template_id: "m2", binding } });
+    p.renderStorageViews();
+    p.paint();
+    const html = p.node("setup-storage-view-preview-grid").innerHTML;
+    return [...html.matchAll(/storage-view-binding-summary">([^<]*)</g)].map((match) => match[1]);
+  };
+  const saved = { serials: ["SER-B"], pcie_addresses: ["ADDR-B", "ADDR-A"], device_names: ["name-b", "name-a"] };
+  for (const mode of ["auto", "serial", "hybrid", "pool"]) {
+    assert.deepEqual(shown({ ...saved, mode, pool_names: ["fast"] }), ["SER-B", "ADDR-A"], mode);
+  }
+  assert.deepEqual(shown({ mode: "pool", device_names: ["name-b", "name-a"] }), ["name-b", "name-a"]);
 });
