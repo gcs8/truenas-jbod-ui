@@ -57,6 +57,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib
 import json
 import os
 import platform
@@ -126,6 +127,7 @@ SHARDS: dict[str, tuple[str, ...]] = {
         "test_mapping_store",
         "test_mapping_store_writer_lock",
         "test_metrics",
+        "test_network_guard",
         "test_perf",
         "test_perf_harness",
         "test_perf_harness_readiness",
@@ -677,6 +679,9 @@ def run_shard(
     runner = unittest.TextTestRunner(
         stream=stream, verbosity=2, warnings=warnings, resultclass=IdentityRecordingResult
     )
+    # Discovery loads the modules without their package. Its import stops a test
+    # from reaching another machine.
+    importlib.import_module("tests")
     suite, collected_ids = build_suite_and_ids(modules, tests_dir)
     result = runner.run(suite)
 

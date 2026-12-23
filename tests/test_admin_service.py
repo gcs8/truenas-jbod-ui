@@ -3067,7 +3067,7 @@ class AdminStatePayloadTests(unittest.TestCase):
                         api_key="API-KEY-1",
                         verify_ssl=False,
                         tls_ca_bundle_path="/app/config/tls/archive-core.pem",
-                        tls_server_name="TrueNAS.gcs8.io",
+                        tls_server_name="TrueNAS.example.test",
                         enclosure_filter="front",
                     ),
                     ssh=SSHConfig(
@@ -3164,7 +3164,7 @@ class AdminStatePayloadTests(unittest.TestCase):
         self.assertEqual(payload["systems"][0]["truenas_host"], "https://archive-core.local")
         self.assertFalse(payload["systems"][0]["verify_ssl"])
         self.assertEqual(payload["systems"][0]["tls_ca_bundle_path"], "/app/config/tls/archive-core.pem")
-        self.assertEqual(payload["systems"][0]["tls_server_name"], "TrueNAS.gcs8.io")
+        self.assertEqual(payload["systems"][0]["tls_server_name"], "TrueNAS.example.test")
         self.assertTrue(payload["systems"][0]["ssh_enabled"])
         self.assertFalse(payload["systems"][0]["bmc_enabled"])
         self.assertEqual(payload["systems"][0]["ssh_key_path"], "/run/ssh/id_truenas")
@@ -3563,7 +3563,7 @@ class AdminStatePayloadTests(unittest.TestCase):
                     id="example-qs-ha",
                     label="ExampleQS HA",
                     truenas=TrueNASConfig(
-                        host="https://10.13.37.40",
+                        host="https://192.0.2.40",
                         api_user="jbodmap",
                         api_password="secret",
                         platform="quantastor",
@@ -4047,7 +4047,7 @@ class AdminSudoPreviewRouteTests(unittest.TestCase):
                     id="qs-cryostorage",
                     label="QS CryoStorage",
                     truenas=TrueNASConfig(
-                        host="https://10.13.37.40",
+                        host="https://192.0.2.40",
                         platform="quantastor",
                     ),
                 ),
@@ -4109,7 +4109,7 @@ class AdminSudoPreviewRouteTests(unittest.TestCase):
                     id="qs-cryostorage",
                     label="QS CryoStorage",
                     truenas=TrueNASConfig(
-                        host="https://10.13.37.40",
+                        host="https://192.0.2.40",
                         platform="quantastor",
                     ),
                 ),
@@ -4179,7 +4179,7 @@ class AdminSudoPreviewRouteTests(unittest.TestCase):
                     id="qs-cryostorage",
                     label="QS CryoStorage",
                     truenas=TrueNASConfig(
-                        host="https://10.13.37.40",
+                        host="https://192.0.2.40",
                         platform="quantastor",
                     ),
                 )
@@ -4491,7 +4491,7 @@ class AdminSudoPreviewRouteTests(unittest.TestCase):
                     id="example-qs-ha",
                     label="ExampleQS HA",
                     truenas=TrueNASConfig(
-                        host="https://10.13.37.40",
+                        host="https://192.0.2.40",
                         platform="quantastor",
                     ),
                 )
@@ -4529,7 +4529,7 @@ class AdminSudoPreviewRouteTests(unittest.TestCase):
                     id="example-qs-ha",
                     label="ExampleQS HA",
                     truenas=TrueNASConfig(
-                        host="https://10.13.37.40",
+                        host="https://192.0.2.40",
                         platform="quantastor",
                     ),
                 )
@@ -4661,7 +4661,7 @@ class AdminSudoPreviewRouteTests(unittest.TestCase):
                     id="example-qs-ha",
                     label="ExampleQS HA",
                     truenas=TrueNASConfig(
-                        host="https://10.13.37.40",
+                        host="https://192.0.2.40",
                         platform="quantastor",
                     ),
                 )
@@ -4755,7 +4755,7 @@ class AdminSudoPreviewRouteTests(unittest.TestCase):
                 {"id": "cluster", "name": "Cluster View", "storageSystemClusterId": "cluster-a"},
                 {"id": "node-a", "name": "ExampleQS Left", "mainIpAddress": "192.0.2.30", "storageSystemClusterId": "cluster-a"},
                 {"id": "node-b", "name": "ExampleQS Right", "managementIpAddress": "192.0.2.31", "storageSystemClusterId": "cluster-a", "isMaster": True},
-                {"id": "qs-cryostorage", "name": "QS CryoStorage", "hostname": "10.88.88.30", "storageSystemClusterId": "cluster-a"},
+                {"id": "qs-cryostorage", "name": "QS CryoStorage", "hostname": "198.51.100.130", "storageSystemClusterId": "cluster-a"},
             ],
             disks=[],
             pools=[],
@@ -4774,7 +4774,7 @@ class AdminSudoPreviewRouteTests(unittest.TestCase):
             response = asyncio.run(
                 route.endpoint(
                     QuantastorNodeDiscoveryRequest(
-                        truenas_host="https://10.13.37.40",
+                        truenas_host="https://192.0.2.40",
                         api_user="jbodmap",
                         api_password="secret",
                         verify_ssl=False,
@@ -5543,7 +5543,7 @@ class AdminSudoPreviewRouteTests(unittest.TestCase):
                     route.endpoint(
                         SystemSetupBootstrapRequest(
                             platform="esxi",
-                            host="10.88.88.20",
+                            host="198.51.100.120",
                             bootstrap_user="root",
                             bootstrap_password="secret",
                             service_user="root",

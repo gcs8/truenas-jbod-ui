@@ -37,13 +37,13 @@ systems:
     label: Archive CORE
     default_profile_id: supermicro-cse-946-top-60
     truenas:
-      host: https://10.13.37.10
+      host: https://192.0.2.10
       api_key: ""
       platform: core
       verify_ssl: true
     ssh:
       enabled: true
-      host: 10.13.37.10
+      host: 192.0.2.10
       user: jbodmap
       key_path: /run/ssh/id_truenas
       known_hosts_path: /app/data/known_hosts

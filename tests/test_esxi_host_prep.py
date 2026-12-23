@@ -778,7 +778,7 @@ class ESXiHostPrepServiceTests(unittest.TestCase):
 
             result = service.install_package(
                 ESXiHostPrepInstallRequest(
-                    host="10.13.37.121",
+                    host="192.0.2.121",
                     user="root",
                     password="secret",
                     upload_token=staged["token"],
@@ -799,7 +799,7 @@ class ESXiHostPrepServiceTests(unittest.TestCase):
                 result["verification"]["summary"]["megaraid_passthrough_addresses"],
                 ["0000:3b:00.0"],
             )
-            self.assertEqual(FakeProbe.last_config.host, "10.13.37.121")
+            self.assertEqual(FakeProbe.last_config.host, "192.0.2.121")
             self.assertEqual(FakeProbe.last_config.password, "secret")
             self.assertEqual(FakeProbe.next_client.sftp.uploads[0][1], remote_path)
 
@@ -826,7 +826,7 @@ class ESXiHostPrepServiceTests(unittest.TestCase):
 
             result = service.install_package(
                 ESXiHostPrepInstallRequest(
-                    host="10.13.37.121",
+                    host="192.0.2.121",
                     user="root",
                     password="secret",
                     upload_token=staged["token"],
@@ -856,7 +856,7 @@ class ESXiHostPrepServiceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, r"not a simple existing-file conflict"):
                 service.install_package(
                     ESXiHostPrepInstallRequest(
-                        host="10.13.37.121",
+                        host="192.0.2.121",
                         user="root",
                         password="secret",
                         upload_token=staged["token"],
@@ -976,7 +976,7 @@ class ESXiHostPrepServiceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, r"Timed out while installing or verifying .* after 15 seconds"):
                 service.install_package(
                     ESXiHostPrepInstallRequest(
-                        host="10.13.37.122",
+                        host="192.0.2.122",
                         user="root",
                         password="secret",
                         timeout_seconds=15,

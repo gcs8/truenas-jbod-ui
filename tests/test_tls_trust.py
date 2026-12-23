@@ -206,19 +206,19 @@ class TLSTrustStoreServiceTests(unittest.TestCase):
         build_tls_client_context_mock.return_value = context
 
         result = self.service.validate_bundle_for_host(
-            "https://10.13.37.10",
+            "https://192.0.2.10",
             str(bundle_path),
             timeout_seconds=5,
-            tls_server_name="TrueNAS.gcs8.io",
+            tls_server_name="TrueNAS.example.test",
         )
 
         self.assertTrue(result["validated"])
-        self.assertEqual(result["connect_host"], "10.13.37.10")
-        self.assertEqual(result["server_hostname"], "TrueNAS.gcs8.io")
+        self.assertEqual(result["connect_host"], "192.0.2.10")
+        self.assertEqual(result["server_hostname"], "TrueNAS.example.test")
         config = build_tls_client_context_mock.call_args.args[0]
-        self.assertEqual(config.host, "https://10.13.37.10")
-        self.assertEqual(config.tls_server_name, "TrueNAS.gcs8.io")
-        context.wrap_socket.assert_called_once_with(raw_socket, server_hostname="TrueNAS.gcs8.io")
+        self.assertEqual(config.host, "https://192.0.2.10")
+        self.assertEqual(config.tls_server_name, "TrueNAS.example.test")
+        context.wrap_socket.assert_called_once_with(raw_socket, server_hostname="TrueNAS.example.test")
 
     @patch("admin_service.services.tls_trust.socket.create_connection")
     @patch("admin_service.services.tls_trust.build_tls_client_context")
@@ -516,12 +516,12 @@ class TLSContextTests(unittest.TestCase):
     def test_resolve_tls_server_name_prefers_override(self) -> None:
         server_name = resolve_tls_server_name(
             TrueNASConfig(
-                host="https://10.13.37.10",
-                tls_server_name="TrueNAS.gcs8.io",
+                host="https://192.0.2.10",
+                tls_server_name="TrueNAS.example.test",
             )
         )
 
-        self.assertEqual(server_name, "TrueNAS.gcs8.io")
+        self.assertEqual(server_name, "TrueNAS.example.test")
 
     def test_build_tls_client_context_loads_custom_bundle_when_present(self) -> None:
         pem = build_self_signed_pem("archive-core.local")
@@ -576,10 +576,10 @@ class TLSContextTests(unittest.TestCase):
         urlopen_mock: MagicMock,
         build_opener_mock: MagicMock,
     ) -> None:
-        request = Request("https://10.13.37.40/qstorapi/storageSystemEnum?flags=0")
+        request = Request("https://192.0.2.40/qstorapi/storageSystemEnum?flags=0")
         context = build_tls_client_context(
             TrueNASConfig(
-                host="https://10.13.37.40",
+                host="https://192.0.2.40",
                 verify_ssl=False,
             )
         )
@@ -588,7 +588,7 @@ class TLSContextTests(unittest.TestCase):
             request,
             timeout=5,
             context=context,
-            server_hostname="TrueNAS.gcs8.io",
+            server_hostname="TrueNAS.example.test",
         )
 
         # #737: the opener still carries the same-origin redirect handler,

@@ -477,11 +477,11 @@ class QuantastorRESTClientTests(unittest.IsolatedAsyncioTestCase):
     ) -> None:
         client = QuantastorRESTClient(
             TrueNASConfig(
-                host="https://10.13.37.10",
+                host="https://192.0.2.10",
                 api_user="admin",
                 api_password="secret",
                 platform="quantastor",
-                tls_server_name="TrueNAS.gcs8.io",
+                tls_server_name="TrueNAS.example.test",
                 # The override is presented only while host names are verified.
                 verify_ssl=True,
             )
@@ -500,7 +500,7 @@ class QuantastorRESTClientTests(unittest.IsolatedAsyncioTestCase):
         payload = client._request_json("storageSystemEnum", {"flags": 0})
 
         self.assertEqual(payload, [])
-        self.assertEqual(urlopen_with_tls_config_mock.call_args.kwargs["server_hostname"], "TrueNAS.gcs8.io")
+        self.assertEqual(urlopen_with_tls_config_mock.call_args.kwargs["server_hostname"], "TrueNAS.example.test")
 
         # Without verification the transport presents the URL host instead.
         client.config = client.config.model_copy(update={"verify_ssl": False})
