@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import sqlite3
 import sys
 from collections.abc import Sequence
 from contextlib import closing
@@ -35,6 +36,8 @@ EXIT_OK = 0
 EXIT_REFUSED = 2
 
 _ACKNOWLEDGE = "run python -m history_service.recovery acknowledge in the History container"
+
+_NOTICE_TABLE = next(sql for sql in SCHEMA.split(";") if "EXISTS history_maintenance_state" in sql)
 
 logger = logging.getLogger(__name__)
 
@@ -102,33 +105,60 @@ def _not_checked(paused: bool, reason: str) -> str:
     return f"The restored History could not be checked ({reason}), so {left}. Restore the backup again, or {_ACKNOWLEDGE}."
 
 
+def _made_at(exported_at: Any) -> datetime | None:
+    """When the backup was made, or None if it doesn't say so in a usable way."""
+    try:
+        made_at = datetime.fromisoformat(exported_at)
+    except (TypeError, ValueError):
+        return None
+    return made_at if made_at.tzinfo is not None else None
+
+
 def _settle(store: HistoryStore, exported_at: Any, paused: bool) -> list[str]:
-    """End what belongs to the replaced database; return what is left to do."""
+    """End what belongs to the replaced database; return what is left to do.
+
+    Nothing is written to the database before it has passed the check, and then
+    only to acknowledge a notice.
+    """
     # Imported here so that the command still loads where fcntl does not exist.
     from history_service.migration_lock import history_snapshot_lock
 
     left: list[str] = []
+    made_at = _made_at(exported_at)
     with history_snapshot_lock(store.file_path):
-        with closing(store._connect(migration_lock_held=True)) as connection:
-            # A backup from before v0.22.2 has no place for a notice yet.
-            connection.execute(next(sql for sql in SCHEMA.split(";") if "EXISTS history_maintenance_state" in sql))
-            notice = store.read_quarantine_recovery(archived=connection)
+        store._require_no_pending_quarantine_intent()
+        store._require_no_pending_lifecycle_markers()
+        if (check := store.quick_check()) != "ok":
+            return [_not_checked(paused, check)]
+        with store._readonly_connection() as restored, closing(sqlite3.connect(":memory:")) as no_notice:
+            no_notice.execute(_NOTICE_TABLE)
+            has_table = restored.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'history_maintenance_state'"
+            ).fetchone()
+            # A backup from before v0.22.2 has no place for a notice. Only kept files can speak then.
+            source = restored if has_table else no_notice
+            notice = store.read_quarantine_recovery(archived=source)
             # A notice that was there when the backup was made is about the restored
             # readings and stays. A later one is about the database that was replaced.
-            carried = notice and store.read_quarantine_recovery(
-                archived=connection, archived_at=datetime.fromisoformat(str(exported_at)),
+            # If the backup doesn't say when it was made, any notice stays.
+            stays = notice and store.read_quarantine_recovery(archived=source, archived_at=made_at)
+        if stays:
+            why = "The restored History has a notice of its own" if made_at else (
+                "The backup does not say when it was made, so a notice stays"
             )
-            if paused or (notice and not carried):
-                if (check := store.quick_check()) != "ok":
-                    return [_not_checked(paused, check)]
-            if carried:
-                left.append(
-                    f"The restored History has a notice of its own: on {carried:%Y-%m-%d %H:%M} UTC an earlier "
-                    "database was damaged and set aside, so older readings can be missing. Restore a backup made "
-                    f"before that, or {_ACKNOWLEDGE}."
-                )
-            elif notice:
+            left.append(
+                f"{why}: on {stays:%Y-%m-%d %H:%M} UTC an earlier database was damaged and set aside, so older "
+                f"readings can be missing. Restore a backup made before that, or {_ACKNOWLEDGE}."
+            )
+        elif notice:
+            try:
+                if not has_table:
+                    with closing(store._connect(migration_lock_held=True)) as connection, connection:
+                        connection.execute(_NOTICE_TABLE)
                 _acknowledge_all(store, migration_lock_held=True)
+            except (sqlite3.Error, OSError) as exc:
+                logger.exception("The notice about the replaced History could not be ended.")
+                left.append(f"The notice about the replaced database stays ({exc}). To end it, {_ACKNOWLEDGE}.")
         if paused:
             try:
                 store.clear_collection_pause()
@@ -137,7 +167,7 @@ def _settle(store: HistoryStore, exported_at: Any, paused: bool) -> list[str]:
                 if store.read_collection_pause()[0]:
                     left.append(
                         f"History stays paused, because Admin could not delete {store.collection_pause_marker_path} "
-                        f"({exc.strerror}). Delete it, and History records again without a restart."
+                        f"({exc.strerror or exc}). Delete it, and History records again without a restart."
                     )
     return left
 

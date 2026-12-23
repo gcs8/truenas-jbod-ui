@@ -449,6 +449,89 @@ class RestoreEndsPauseTests(unittest.TestCase):
                 self.assertTrue(running.collection_pause()[0])
                 self.assertRegex(result["history_follow_up"], r"could not be checked \(.+\), so History stays paused")
 
+    def _settle_files(self, store: HistoryStore, exported_at: object = "2030-06-01T00:00:00+00:00") -> str:
+        """The last step alone, over a database that is already in place."""
+        with patch.object(recovery.logger, "exception"):
+            result = recovery.end_pause_after_restore(
+                store, {"restored_history_database": True, "exported_at": exported_at},
+            )
+        return result.get("history_follow_up", "")
+
+    def test_a_database_that_fails_the_check_is_not_written_to(self) -> None:
+        for mode in ("DELETE", "WAL"):
+            for table in (True, False):
+                with self.subTest(mode=mode, table=table):
+                    store = self._service(f"{mode}{table}").store
+                    path = store.file_path
+                    with contextlib.closing(sqlite3.connect(path)) as connection:
+                        if not table:
+                            connection.execute("DROP TABLE history_maintenance_state")
+                        page = connection.execute(
+                            "SELECT rootpage FROM sqlite_master WHERE name = 'metric_samples'"
+                        ).fetchone()[0]
+                        size = connection.execute("PRAGMA page_size").fetchone()[0]
+                        connection.execute(f"PRAGMA journal_mode={mode}").fetchall()
+                    with path.open("r+b") as stream:
+                        stream.seek((page - 1) * size)
+                        stream.write(b"X" * 64)
+                    store.record_collection_pause(self.DAMAGED_AT)
+                    path.with_name("history.sqlite3.broken-20990101T000000Z").write_bytes(b"kept")
+                    before = _digest_tree(path.parent)
+                    self.assertEqual(path.read_bytes()[18:20], b"\1\1" if mode == "DELETE" else b"\2\2")
+
+                    # As Admin after its start: this store has not opened the file yet.
+                    admin = HistoryStore(str(path), recover_unreadable_database=False, initialize=False)
+                    self.assertIn("so History stays paused", self._settle_files(admin))
+
+                    self.assertEqual(_digest_tree(path.parent), before)
+
+    def test_nothing_is_written_when_only_the_pause_ends(self) -> None:
+        for table in (True, False):
+            with self.subTest(table=table):
+                store = self._service(f"readonly{table}").store
+                path = store.file_path
+                with contextlib.closing(sqlite3.connect(path)) as connection:
+                    if not table:
+                        connection.execute("DROP TABLE history_maintenance_state")
+                    connection.execute("PRAGMA journal_mode=DELETE").fetchall()
+                store.record_collection_pause(self.DAMAGED_AT)
+                path.chmod(0o444)
+                before = path.read_bytes()
+
+                # Root may write to a 0444 file, so a writable open is refused here as well.
+                with patch.object(HistoryStore, "_connect", side_effect=AssertionError("opened for writing")):
+                    self.assertEqual(self._settle_files(store), "")
+
+                self.assertEqual(store.read_collection_pause(), (False, None))
+                self.assertEqual(path.read_bytes(), before)
+
+    def test_a_backup_that_does_not_say_when_it_was_made_keeps_the_notice_and_ends_the_pause(self) -> None:
+        for number, exported_at in enumerate((None, "", "yesterday", 20300601, "2030-06-01T00:00:00")):
+            for notice in (True, False):
+                with self.subTest(exported_at=exported_at, notice=notice):
+                    store = self._service(f"date{number}{notice}").store
+                    store.record_collection_pause(self.DAMAGED_AT)
+                    if notice:
+                        store.file_path.with_name("history.sqlite3.broken-20310101T000000Z").write_bytes(b"kept")
+
+                    left = self._settle_files(store, exported_at)
+
+                    self.assertEqual(store.read_collection_pause(), (False, None))
+                    self.assertIs(store.quarantine_recovery_status()["history_recovery_required"], notice)
+                    self.assertNotIn("could not be checked", left)
+                    self.assertEqual("does not say when it was made, so a notice stays: on 2031-01-01" in left, notice)
+                    self.assertEqual(bool(left), notice)
+
+    def test_a_notice_that_cannot_be_acknowledged_does_not_keep_the_pause(self) -> None:
+        store = self._service("target").store
+        store.record_collection_pause(self.DAMAGED_AT)
+        store.file_path.with_name("history.sqlite3.broken-20310101T000000Z").write_bytes(b"kept")
+        full = sqlite3.OperationalError("database or disk is full")
+        with patch.object(HistoryStore, "acknowledge_quarantine_recovery", side_effect=full):
+            left = self._settle_files(store)
+        self.assertEqual(store.read_collection_pause(), (False, None))
+        self.assertIn("The notice about the replaced database stays (database or disk is full)", left)
+
     def test_restore_names_a_marker_that_cannot_be_removed(self) -> None:
         target, archive, running = self._damaged()
         marker = target.store.collection_pause_marker_path
