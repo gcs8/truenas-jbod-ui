@@ -65,6 +65,7 @@ from app.services.parsers import (
     parse_esxcli_smart_get,
 )
 from app.services.proxmox_api import MIN_CLUSTER_REFRESH_SECONDS, Cluster, ReadFailure
+from app.services.quantastor_reads import report_failed_requests
 from app.services.sas_fabric import (
     CORE_DMIDECODE_SLOT_OPTIONAL_COMMAND,
     CORE_MPR_DMESG_EVENTS_COMMAND,
@@ -1866,6 +1867,8 @@ class InventorySourceCollectionMixin:
                     enabled=True,
                     ok=False,
                     message="Quantastor CLI/SES enrichment completed with some failures.",
+                    # Another node gave the bays, so the read is partial (#1985).
+                    required_ok=True if quantastor_ses_loaded and not quantastor_cli_failures and not ssh_failures else None,
                 )
             elif quantastor_cli_loaded:
                 sources["ssh"] = SourceStatus(
@@ -1889,6 +1892,9 @@ class InventorySourceCollectionMixin:
                         else "Quantastor SES overlay completed with some failures."
                     ),
                 )
+            if quantastor_ses_data.ses_notes:
+                sources["ssh"].message = " ".join([sources["ssh"].message or "", *quantastor_ses_data.ses_notes]).strip()
+        report_failed_requests(raw_data, sources, warnings)
 
         return InventorySourceBundle(
             raw_data=raw_data,

@@ -12,6 +12,7 @@ import ssl
 import stat
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -28,6 +29,7 @@ DEVICE = r"(?:sd[a-z]{1,4}|nvme[0-9]{1,5}n[0-9]{1,8})"
 MAX_BODY = 4 * 1024 * 1024
 MAX_MEMBERS = 64
 MAX_DISKS = 512
+MAX_PARALLEL_MEMBERS = 8
 # One cluster read can wake disks on every member. Space even forced reads apart.
 MIN_CLUSTER_REFRESH_SECONDS = 30
 
@@ -175,6 +177,22 @@ def _response_class(timeout: float, deadline: float) -> type[http.client.HTTPRes
     return DeadlineResponse
 
 
+def _read_smart(get, prefix: str, member: Member, disk: LocalDisk, warnings: list[str]) -> None:
+    try:
+        data = get(prefix + "/disks/smart?" + urlencode({"disk": "/dev/" + disk.device_name,
+                                                        "healthonly": 1}))
+        health = text(data.get("health")) if isinstance(data, dict) else None
+        if health == "FAILED!":
+            health = "FAILED"
+        if health not in ("PASSED", "OK", "FAILED", "SMART Disabled", "UNKNOWN"):
+            raise ReadFailure("unknown")
+        disk.smart_state = "observed"
+        disk.health = health
+    except ReadFailure as exc:
+        disk.smart_state = str(exc)
+        warnings.append(f"{member.name}: {disk.device_name} SMART {exc}.")
+
+
 class ProxmoxClient:
     def __init__(self, config: TrueNASConfig):
         self.config = config
@@ -274,20 +292,40 @@ class ProxmoxClient:
             cluster.storage = definitions
         except ReadFailure as exc:
             cluster.warnings.append(f"Storage definitions: {exc}.")
+        # A member that hangs must not spend the time of the members after it, and one
+        # that is slow must not lose disks that would still fit: every member is started,
+        # waiting at most an equal share of the remaining time for it, and a slow read
+        # runs on until the overall deadline instead of being cut at its share.
+        # A node the cluster already reports offline is kept in the inventory but not read.
+        pending = []
         for member in cluster.members:
+            if member.cached_status == "offline":
+                member.disk_census = "offline"
+                cluster.warnings.append(f"{member.name}: offline, disks not read.")
+            else:
+                pending.append(member)
+
+        def read_member(member: Member) -> list[str]:
+            warnings: list[str] = []
             prefix = "/nodes/" + member.name
+
+            def get_member(route):
+                return self.get(route, secret, timeout=10, context=context, deadline=deadline)
+
             try:
-                status = get(prefix + "/status")
+                status = get_member(prefix + "/status")
                 if not isinstance(status, dict):
                     raise ReadFailure("invalid response")
                 member.uptime = unsigned(status.get("uptime"))
             except ReadFailure as exc:
-                cluster.warnings.append(f"{member.name}: node status {exc}.")
+                member.disk_census = str(exc)
+                warnings.append(f"{member.name}: node status {exc}.")
+                return warnings  # a member that did not answer its status is not asked for disks
             try:
-                self._read_disks(get, prefix, member, cluster.warnings)
+                self._read_disks(get_member, prefix, member, warnings)
             except ReadFailure as exc:
                 member.disk_census = str(exc)
-                cluster.warnings.append(f"{member.name}: disk census {exc}.")
+                warnings.append(f"{member.name}: disk census {exc}.")
             if san_reader is not None:
                 try:
                     member.san = san_reader(member.name)
@@ -295,6 +333,16 @@ class ProxmoxClient:
                     member.san = str(exc)
                 except Exception:
                     member.san = "unavailable"
+            return warnings
+
+        with ThreadPoolExecutor(max_workers=MAX_PARALLEL_MEMBERS) as pool:
+            jobs = []
+            for index, member in enumerate(pending):
+                jobs.append((member, pool.submit(read_member, member)))
+                left = max(0.0, deadline - time.monotonic())
+                wait([jobs[-1][1]], timeout=left / (len(pending) - index))
+        for member, job in jobs:
+            cluster.warnings.extend(job.result())
         return cluster
 
     @staticmethod
@@ -329,18 +377,7 @@ class ProxmoxClient:
                 unsigned(row.get("size")),
             )
             member.disks.append(disk)
-            try:
-                data = get(prefix + "/disks/smart?" + urlencode({"disk": path, "healthonly": 1}))
-                health = text(data.get("health")) if isinstance(data, dict) else None
-                if health == "FAILED!":
-                    health = "FAILED"
-                if health not in ("PASSED", "OK", "FAILED", "SMART Disabled", "UNKNOWN"):
-                    raise ReadFailure("unknown")
-                disk.smart_state = "observed"
-                disk.health = health
-            except ReadFailure as exc:
-                disk.smart_state = str(exc)
-                warnings.append(f"{member.name}: {disk.device_name} SMART {exc}.")
+            _read_smart(get, prefix, member, disk, warnings)
         member.disk_census = "partial" if unresolved else "observed"
         if unresolved:
             warnings.append(
