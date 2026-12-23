@@ -1027,8 +1027,7 @@ class AdminLaunchState:
     """What the System Setup button shows.
 
     ``url`` is set when admin answered its health probe; ``stopped`` is set when
-    admin is configured but did not answer, the normal state once it has
-    stopped itself after its idle timeout.
+    admin is configured but did not answer.
     """
 
     url: str | None
@@ -1090,8 +1089,8 @@ def _start_admin_probe_refresh(service_url: str, timeout_seconds: float) -> None
 def admin_service_reachable(service_url: str, timeout_seconds: float) -> bool:
     """Answer from the last admin health probe; never wait for a new one if there is an answer.
 
-    Admin is stopped by design most of the time, and a probe of a stopped
-    admin costs a refused connection, a timeout or a DNS miss. A fresh answer
+    Admin is optional, and a probe of an admin that isn't there costs a
+    refused connection, a timeout or a DNS miss. A fresh answer
     is used as is. An expired answer is still returned at once, and one
     background probe per URL replaces it, so the next page load sees the new
     state. Only the very first lookup for a URL, before startup has warmed it,
@@ -1118,12 +1117,21 @@ def admin_service_reachable(service_url: str, timeout_seconds: float) -> bool:
     return cached.reachable if cached is not None else False
 
 
-def warm_admin_probe(settings: Settings) -> None:
-    """Probe admin once at startup so the first page load has an answer ready."""
+# Compose starts admin beside the main UI, so it often isn't up yet at the first try.
+ADMIN_PROBE_WARM_RETRY_SECONDS = (5, 10, 20, 40)
+
+
+def warm_admin_probe(settings: Settings, stopping: threading.Event) -> None:
+    """Probe admin at startup so the first page load has an answer ready; end when the app stops."""
 
     service_url = str(settings.admin.service_url or "").strip()
-    if service_url:
-        admin_service_reachable(service_url, settings.admin.timeout_seconds)
+    if not service_url:
+        return
+    reachable = admin_service_reachable(service_url, settings.admin.timeout_seconds)
+    for delay_seconds in ADMIN_PROBE_WARM_RETRY_SECONDS:
+        if reachable or stopping.wait(delay_seconds):
+            return
+        reachable = _refresh_admin_probe(service_url, settings.admin.timeout_seconds)
 
 
 def resolve_admin_launch_url(request: Request, settings: Settings) -> AdminLaunchState | None:

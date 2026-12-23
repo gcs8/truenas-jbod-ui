@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from weakref import WeakValueDictionary
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, SecretStr, ValidationError, field_validator, model_validator
 
 from app.config_errors import ConfigurationError, describe_validation_error, format_location
 from app.env_values import LOG_LEVELS, annotation_is_text, env_is_set, env_text, parse_env_scalar
@@ -103,33 +103,6 @@ def known_hosts_placeholder_paths(config_path: str | Path) -> set[str]:
         _legacy_container_layout_paths()["known_hosts_path"],
         _derive_runtime_layout_paths(config_path)["known_hosts_path"],
     }
-
-
-def known_hosts_path_for_target(
-    settings: "Settings",
-    *,
-    system_id: str | None = None,
-    target_host: str | None = None,
-) -> str | None:
-    """The known-hosts file a connection to a saved system should use.
-
-    A system may set its own ``ssh.known_hosts_path``; the default system's
-    value is only right for systems that do not. Match the saved system by id
-    first, then by the target host (primary, extra or HA node host), and fall
-    back to the top-level file for unsaved targets.
-    """
-    wanted_id = normalize_text(system_id)
-    wanted_host = (normalize_text(target_host) or "").lower()
-    if wanted_id:
-        for system in settings.systems:
-            if system.id == wanted_id:
-                return system.ssh.known_hosts_path
-    if wanted_host:
-        for system in settings.systems:
-            hosts = [system.ssh.host, *system.ssh.extra_hosts, *(node.host for node in system.ssh.ha_nodes)]
-            if any((normalize_text(candidate) or "").lower() == wanted_host for candidate in hosts):
-                return system.ssh.known_hosts_path
-    return settings.ssh.known_hosts_path
 
 
 def is_placeholder_known_hosts_path(value: Any, placeholders: set[str]) -> bool:
@@ -223,6 +196,9 @@ def proxmox_token_secret_path(host: str, token_id: str | None, tls_leaf_sha256: 
     return PROXMOX_TOKEN_SECRET_PREFIX + hashlib.sha256(binding).hexdigest()
 
 
+PIN_NEEDS_HTTPS = "A pinned certificate needs an address that starts with https://. Change the address and save again."
+
+
 class TrueNASConfig(BaseModel):
     model_config = ConfigDict(hide_input_in_errors=True)
 
@@ -263,8 +239,10 @@ class TrueNASConfig(BaseModel):
     def validate_leaf_pin(self) -> "TrueNASConfig":
         if self.tls_pin_leaf:
             url = urlsplit(self.host if "://" in self.host else f"https://{self.host}")
+            if url.scheme != "https":
+                raise ValueError(f"tls_pin_leaf: {PIN_NEEDS_HTTPS}")
             if (self.platform not in {"core", "scale", "quantastor"} or not self.verify_ssl
-                    or url.scheme != "https" or not url.hostname or not (self.tls_ca_bundle_path or "").strip()):
+                    or not url.hostname or not (self.tls_ca_bundle_path or "").strip()):
                 raise ValueError("tls_pin_leaf requires verified HTTPS and a tls_ca_bundle_path for CORE, SCALE or QuantaStor.")
         return self
 
@@ -755,6 +733,19 @@ class Settings(BaseModel):
     paths: PathConfig = Field(default_factory=PathConfig)
     profiles: list[EnclosureProfileConfig] = Field(default_factory=list)
     config_file: str = Field(default_factory=_default_config_file)
+    # ``ssh`` becomes the default system's section after loading; this stays the top-level file.
+    _shared_known_hosts_path: str | None = PrivateAttr(default=None)
+
+    @model_validator(mode="after")
+    def remember_shared_known_hosts_path(self) -> "Settings":
+        self._shared_known_hosts_path = self.ssh.known_hosts_path
+        return self
+
+    def loaded_known_hosts_path(self, saved: str | None) -> str | None:
+        """The trust file the loader gives a system whose saved value is ``saved``."""
+        if is_placeholder_known_hosts_path(saved, known_hosts_placeholder_paths(self.config_file)):
+            return self._shared_known_hosts_path
+        return saved
 
     @model_validator(mode="after")
     def validate_proxmox_token_secret_bindings(self) -> "Settings":

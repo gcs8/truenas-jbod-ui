@@ -134,9 +134,13 @@ Open:
 http://your-docker-host:8082
 ```
 
-The admin UI stops itself one hour after it starts. Run the same
-`docker compose up -d enclosure-admin` command to start it
-again.
+The admin UI has no login by default: anyone who can reach port `8082` can use
+it while it runs. It keeps running until you run
+`docker compose stop enclosure-admin`. To make it stop by itself, set
+`ADMIN_AUTO_STOP_SECONDS` in `.env`, for example `3600` for one hour. For a
+sign-in, see
+[[Admin UI and System Setup|Admin-UI-and-System-Setup#optional-authentication]].
+Compose files up to v0.24.8 stop it after an hour unless you set `0`.
 
 ## Update
 

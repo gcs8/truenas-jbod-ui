@@ -37,7 +37,7 @@ from app.services.inventory_registry import SystemNotConfiguredError
 async def validation_error_handler(_: Request, exc: RequestValidationError) -> JSONResponse:
     # Pydantic's input and context can contain the entire credential-bearing body.
     detail = [
-        {key: error[key] for key in ("type", "loc", "msg")}
+        {key: error.get(key) for key in ("type", "loc", "msg")}
         for error in exc.errors()
     ]
     return admin_error_response(detail, 422)

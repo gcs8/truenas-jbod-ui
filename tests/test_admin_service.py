@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import ANY, AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
 
 from fastapi import HTTPException
 from fastapi import Request
@@ -1557,6 +1557,7 @@ class MainAppBoundaryTests(unittest.TestCase):
             admission = kwargs.get("admission_callback")
             assert callable(admission)
             admission(hashlib.sha256(observed["content"]).hexdigest(), "plaintext")
+            kwargs["starting_callback"]()
             return (
                 {
                     "ok": True,
@@ -1621,13 +1622,17 @@ class MainAppBoundaryTests(unittest.TestCase):
         self.assertFalse(archive_path.exists())
         self.assertFalse(archive_path.parent.exists())
         service.import_bundle_from_file.assert_called_once()
-        receipt_store.consume_digest.assert_called_once_with(
-            "server-receipt",
-            hashlib.sha256(b"archive-bytes").hexdigest(),
-            expected_encryption_mode="plaintext",
-            admission="admission-token",
-            now=100,
-        )
+        self.assertEqual(receipt_store.consume_digest.call_args_list, [
+            call(
+                "server-receipt",
+                hashlib.sha256(b"archive-bytes").hexdigest(),
+                expected_encryption_mode="plaintext",
+                admission="admission-token",
+                now=100,
+                check_only=check_only,
+            )
+            for check_only in (True, False)
+        ])
         receipt_store.release_admission.assert_called_once_with("admission-token")
         receipt_store.consume.assert_not_called()
         service.import_bundle.assert_not_called()
@@ -1637,6 +1642,7 @@ class MainAppBoundaryTests(unittest.TestCase):
         self.assertGreaterEqual(observed_metric["duration_seconds"], 0)
 
     def test_admin_backup_import_consumes_receipt_after_preflight_before_stop(self) -> None:
+        """The receipt is checked before the stop and used up when the restore starts (#1861)."""
         request, _receive_probe = make_streaming_request([b"archive-bytes"])
         request.scope["headers"].extend(
             [
@@ -1659,6 +1665,7 @@ class MainAppBoundaryTests(unittest.TestCase):
             if callable(admission):
                 admission(hashlib.sha256(Path(path).read_bytes()).hexdigest(), "plaintext")
             events.append("stop")
+            kwargs["starting_callback"]()
             return (
                 {
                     "ok": True,
@@ -1671,8 +1678,8 @@ class MainAppBoundaryTests(unittest.TestCase):
 
         service.import_bundle_from_file.side_effect = import_from_file
         receipt_store = MagicMock()
-        receipt_store.consume_digest.side_effect = lambda *_args, **_kwargs: events.append(
-            "consume"
+        receipt_store.consume_digest.side_effect = lambda *_args, **kwargs: events.append(
+            "check" if kwargs["check_only"] else "consume"
         )
         receipt_store.consume.side_effect = lambda *_args, **_kwargs: events.append("consume")
         runtime_service = MagicMock()
@@ -1699,7 +1706,7 @@ class MainAppBoundaryTests(unittest.TestCase):
                 )
             )
 
-        self.assertEqual(events, ["preflight", "consume", "stop"])
+        self.assertEqual(events, ["preflight", "check", "stop", "consume"])
         self.assertEqual(json.loads(response.body)["final_running_containers"], [])
 
     def test_admin_backup_inspection_streams_file_and_returns_only_sanitized_metadata(self) -> None:

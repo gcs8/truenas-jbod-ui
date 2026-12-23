@@ -251,7 +251,7 @@ with `--keep-overlay` so it stays in the chain. A kept overlay may set only
 the shipped files define, nothing else: environment, ports, labels, logging,
 resource limits and every other setting are refused, and there is no flag to
 allow them. Setting `restart: always` or `unless-stopped` on the admin service
-undoes its auto-stop, because Docker starts it again after it exits. The deployment directory, `.env` and every Compose file must be
+undoes an auto-stop timer, because Docker starts it again after it exits. The deployment directory, `.env` and every Compose file must be
 owned by root or the user running the helper and not writable by group or
 others, and every directory from / down to the deployment must be owned by
 root and not writable by group or others, so keep the deployment under a
@@ -294,10 +294,25 @@ HA pairs, use **Add for other controller** after inspecting the second node.
 Reload any admin page that was open before the upgrade: an older page can show
 a clean-up whose answer did not arrive as "Deleted 0 copies."
 
-The published Compose files set `ADMIN_AUTO_STOP_SECONDS=3600`, so the admin UI
-stops itself an hour after it starts. A plain `docker compose up -d` starts it
-again if `admin` is in `COMPOSE_PROFILES`. For a one-time session, leave it out
-and start it by name:
+From v0.24.9 the Compose files keep Admin running; until v0.24.8 they stopped it
+after an hour. What you get depends on your files:
+
+- `ADMIN_AUTO_STOP_SECONDS` is set in `.env`: nothing changes. An `.env` copied
+  from an older `.env.example` has `3600`; set `0` to keep Admin running.
+- It isn't set and you take the new Compose file: Admin keeps running. To get
+  the timer back, set `ADMIN_AUTO_STOP_SECONDS=3600`.
+- It isn't set and you keep the old Compose file: Admin still stops after an
+  hour. Set `0` to keep it running.
+
+After a change, run `docker compose up -d --force-recreate enclosure-admin`.
+
+Admin has no login by default, so anyone who can reach its port can use it
+while it runs. If more people than its operators can reach it, restrict the
+port, set the timer or turn on
+[[Basic sign-in|Admin-UI-and-System-Setup#optional-authentication]].
+
+A plain `docker compose up -d` starts Admin if `admin` is in `COMPOSE_PROFILES`.
+For a one-time session, leave it out and start it by name:
 
 ```bash
 docker compose up -d enclosure-admin

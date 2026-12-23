@@ -39,7 +39,7 @@
     esxiHostPrep: bootstrap.esxi_host_prep || { temp_dir: "", staged_packages: [] },
     runtime: bootstrap.runtime || { available: false, detail: null, containers: [] },
     get restoreWithoutDocker() {
-      return !this.runtime?.available;
+      return !this.runtime?.available || this.runtime.can_pause_writers === false;
     },
     runtimeBehavior: bootstrap.runtime_behavior || { fields: [] },
     backupDefaults: bootstrap.backup_defaults || {},
@@ -697,7 +697,10 @@
   }
 
   function describeAutoStopDuration() {
-    const seconds = Number(state.admin.auto_stop_seconds) > 0 ? Number(state.admin.auto_stop_seconds) : 3600;
+    const seconds = Number(state.admin.auto_stop_seconds);
+    if (!Number.isFinite(seconds) || seconds <= 0) {
+      return "";
+    }
     if (seconds % 3600 === 0) {
       const hours = seconds / 3600;
       return hours === 1 ? "1 hour" : `${hours} hours`;
@@ -724,8 +727,9 @@
       } else {
         const command = document.createElement("code");
         command.textContent = ADMIN_START_COMMAND;
+        const duration = describeAutoStopDuration();
         elements.sessionBanner.replaceChildren(
-          `Admin has stopped (it stops itself after ${describeAutoStopDuration()}). To start it again run `,
+          `Admin has stopped${duration ? ` (it stops itself after ${duration})` : ""}. To start it again run `,
           command,
           ", then reload this page."
         );
@@ -1420,8 +1424,7 @@
   }
 
   // Mirrors the server's API credential authority (platform, host, user, TLS
-  // settings). An empty bundle path or verify-as name keeps the saved value on
-  // save, so it is not a change here either.
+  // settings). Clearing the certificate file or verify-as name is a change too.
   function apiCredentialSettingsChanged(system) {
     if (!system) {
       return false;
@@ -1432,8 +1435,8 @@
       apiEndpointIdentity(elements.setupTruenasHost?.value),
       text(elements.setupApiUser?.value),
       Boolean(elements.setupVerifySsl?.checked),
-      text(elements.setupTlsCaBundlePath?.value) || text(system.tls_ca_bundle_path),
-      text(collectTlsServerName()) || text(system.tls_server_name),
+      text(elements.setupTlsCaBundlePath?.value),
+      text(collectTlsServerName()),
     ];
     const saved = [
       text(system.platform || "core").toLowerCase(),
@@ -5809,9 +5812,9 @@
         preserve: preserveRedactedSecrets,
       }),
       verify_ssl: Boolean(elements.setupVerifySsl?.checked),
-      tls_ca_bundle_path: elements.setupTlsCaBundlePath?.value?.trim() || null,
+      tls_ca_bundle_path: elements.setupTlsCaBundlePath?.value?.trim() ?? null,
       tls_pin_leaf: draftPinsLeaf(),
-      tls_server_name: collectTlsServerName() || null,
+      tls_server_name: elements.setupTlsServerName?.value?.trim() ?? null,
       enclosure_filter: elements.setupEnclosureFilter?.value?.trim() || null,
       ssh_enabled: sshEnabled,
       ssh_host: sshHost,
@@ -5909,7 +5912,7 @@
     const platform = elements.setupPlatform?.value || "core";
     const saved = state.loadedSystemId ? getSystemById(state.loadedSystemId) : null;
     const savedPath = saved?.tls_ca_bundle_path?.trim();
-    const path = elements.setupTlsCaBundlePath?.value?.trim() || savedPath;
+    const path = elements.setupTlsCaBundlePath?.value?.trim() ?? savedPath;
     return Boolean(path && elements.setupVerifySsl?.checked
       && ["core", "scale", "quantastor"].includes(platform)
       && (!saved || saved.platform === platform)
@@ -6038,7 +6041,8 @@
         validateResult: validHaNodesResult,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          system_id: setupPayload.system_id,
+          system_id: setupPayload.replace_existing ? setupPayload.system_id : null,
+          new_system: !setupPayload.replace_existing,
           truenas_host: setupPayload.truenas_host,
           api_user: setupPayload.api_user,
           api_password: setupPayload.api_password,
@@ -6144,6 +6148,7 @@
     return {
       platform: setupPayload.platform,
       system_id: setupPayload.replace_existing ? setupPayload.system_id : null,
+      new_system: !setupPayload.replace_existing,
       host: bootstrapHost,
       port: setupPayload.ssh_port || 22,
       bootstrap_user: elements.setupBootstrapUser?.value?.trim() || "root",
@@ -6190,7 +6195,8 @@
     }
     const requestedTimeout = Number(setupPayload.ssh_timeout_seconds) || 15;
     return {
-      system_id: setupPayload.system_id,
+      system_id: setupPayload.replace_existing ? setupPayload.system_id : null,
+      new_system: !setupPayload.replace_existing,
       host: setupPayload.ssh_host,
       port: setupPayload.ssh_port || 22,
       user: setupPayload.ssh_user,
@@ -7001,11 +7007,7 @@
       setBanner("Enter the HTTPS host first.", "error");
       return;
     }
-    const existingPath = addMode
-      ? (elements.setupTlsCaBundlePath?.value?.trim()
-        || (typeof getSystemById === "function" ? getSystemById(state.loadedSystemId)?.tls_ca_bundle_path?.trim() : "")
-        || null)
-      : null;
+    const existingPath = addMode ? elements.setupTlsCaBundlePath?.value?.trim() || null : null;
     const owner = captureTlsEditorOperation("tls-trust-remote", host);
     if (elements.setupTrustRemoteTlsButton) {
       elements.setupTrustRemoteTlsButton.disabled = true;
@@ -7057,6 +7059,7 @@
       syncTlsServerNameHelp();
       renderTlsServerNameSuggestions();
       syncApiSecretReentry();
+      const reentry = String(elements.setupApiSecretReentryNote?.textContent || "");
       const trusted = syncTlsTrustStatus(payload.validation || null);
       const validationDetail = buildTlsValidationSuggestion(payload.validation);
       if (elements.setupTlsImportResult) {
@@ -7064,8 +7067,8 @@
           ? (addMode
             ? (payload.added === false
               ? `This server certificate is already in the pin file (${payload.certificate_count} pinned). Save changes to keep any other edits.`
-              : `Added this server certificate to the pin file (${payload.certificate_count} of 4 pinned). Compare its SHA-256 fingerprint on the box itself before saving.`)
-            : `Verified the server certificate for ${payload.validation?.host || host}. Compare its SHA-256 fingerprint on the box itself before saving.`)
+              : `Added this server certificate to the pin file (${payload.certificate_count} of 4 pinned). Compare its SHA-256 fingerprint on the box itself before saving. ${reentry}`.trim())
+            : `Verified the server certificate for ${payload.validation?.host || host}. Compare its SHA-256 fingerprint on the box itself before saving. ${reentry}`.trim())
           : `Saved the presented remote certificate material to ${payload.bundle_path}, but the validation check still needs attention. ${validationDetail || ""}${leftOff ? " Certificate checks were left off." : " Certificate checks are still on, so refreshes will fail until this passes."}`.trim();
       }
       setBanner(
@@ -7449,7 +7452,7 @@
     const containers = Array.isArray(state.runtime?.containers) ? state.runtime.containers : [];
     const label = containers.find((container) => container?.key === containerKey)?.label || containerKey;
     throw new Error(
-      `Timed out waiting for ${label} to ${verb} (still: ${lastState}).${pollError} Check the service status in your deployment or try again.`
+      `Timed out waiting for ${label} to ${verb} (still: ${lastState}).${pollError} Check \`docker compose ps\` or try again.`
     );
   }
 
@@ -8335,7 +8338,7 @@
       try {
         const saved = await fetchJson("/api/admin/ssh-keys/trust-host", {
           method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ host, port, system_id: systemId, action, fingerprint, previous_fingerprint: previous }),
+          body: JSON.stringify({ host, port, system_id: systemId, new_system: !systemId, action, fingerprint, previous_fingerprint: previous }),
           validateResult: (value) => value?.ok === true && value.action === action && value.fingerprint === fingerprint,
         });
         if (!owner.owns()) return;

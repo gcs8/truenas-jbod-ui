@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from admin_service.config import AdminSettings
-from admin_service.services.runtime_health import health_payload, with_history_problem
+from admin_service.services.runtime_health import health_payload, port_answers, with_history_problem
 from app.compose_profiles import kubernetes_runtime
 from app.request_context import request_id_headers
 
@@ -27,6 +27,8 @@ DOCKER_DENIED = "Docker denied access to the socket. Check its permissions."
 DOCKER_NOT_FOUND = "Docker did not find any of the configured containers. Check their names."
 # Docker reports these states only for a container that isn't running.
 _STOPPED_STATES = ("created", "exited", "dead", "removing")
+# These write settings and history, so a restore needs them stopped.
+_WRITERS = {"ui": "ADMIN_CONTAINER_UI_NAME", "history": "ADMIN_CONTAINER_HISTORY_NAME"}
 DOCKER_FAILURES = (DOCKER_UNAVAILABLE, DOCKER_DENIED, DOCKER_NOT_FOUND, DOCKER_ERROR)
 
 
@@ -167,10 +169,12 @@ class DockerRuntimeService:
             self._build_status_payload(key, by_name.get(meta["name"]))
             for key, meta in self.managed_containers.items()
         ]
+        writers_known = any(self.managed_containers[key]["name"] in by_name for key in _WRITERS)
         self._annotate_versions(container_payloads)
         version_state, version_detail = self._summarize_version_alignment(container_payloads)
         return {
             "available": True,
+            "can_pause_writers": writers_known,
             "mode": "docker",
             "detail": None,
             "version_state": version_state,
@@ -216,11 +220,28 @@ class DockerRuntimeService:
                     "are stopped without Docker control. Confirm the unpaused restore to continue."
                 ) from exc
             raise
-        for key in ("ui", "history"):
+        unknown = [
+            key for key in _WRITERS
+            if key not in stopped and self.managed_containers[key]["name"] not in by_name
+        ]
+        for key in unknown:
+            # Not found can also mean that it runs under another name (#1861).
+            meta = self.managed_containers[key]
+            if port_answers(meta["livez_url"], self.settings.container_version_probe_timeout_seconds):
+                raise DockerRuntimeError(
+                    f"Restore refused: {meta['label']} is running in a container that Admin doesn't know. "
+                    f"Set {_WRITERS[key]} to the container's name, or stop it yourself, then restore again."
+                )
+        if len(unknown) == len(_WRITERS) and not confirm_unpaused:
+            raise DockerRuntimeError(
+                "Restore refused: Admin found neither the main UI nor History in Docker, so it can't pause them. "
+                "Confirm the unpaused restore to continue."
+            )
+        for key in _WRITERS:
+            if key in unknown:
+                continue
             meta = self.managed_containers[key]
             container = by_name.get(meta["name"])
-            if container is None and key not in stopped:
-                continue
             if not container or str(container.get("State") or "").lower() not in _STOPPED_STATES:
                 raise DockerRuntimeError(
                     f"Restore refused: could not verify that {meta['label']} is stopped. "

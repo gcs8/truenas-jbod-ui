@@ -46,9 +46,10 @@ http://your-docker-host:8082
 
 The default setup has no login. Anyone who can reach port `8082` can change
 configuration and control the app's containers. The mounted Docker socket gives
-the sidecar host-level container authority. Auto-stop limits exposure; it is not
-authentication. Confirm the page loads, then stop the sidecar or continue with
-the optional hardening below. Cross-site browser mutations are rejected
+the sidecar host-level container authority. Admin keeps running until you stop
+it, so restrict the port, turn on Basic sign-in below or set the
+[auto-stop timer](#auto-stop-timer). Auto-stop limits exposure; it is not
+authentication. Cross-site browser mutations are rejected
 automatically and require no first-run setting.
 
 Read the
@@ -79,15 +80,23 @@ Segmentation limits reachability but does not authenticate a client. See
 With the shipped Compose file, the Admin service:
 
 - listens on port `8082`
-- auto-stops after `3600` seconds unless you change
-  `ADMIN_AUTO_STOP_SECONDS`
+- keeps running until you stop it, unless you set the timer below
 - stays separate from the main UI so the read path can remain standalone if
   you do not want the extra write-capable maintenance surface up all the time
 
-The application default is `0`, which disables auto-stop. A positive integer is the
-number of seconds before shutdown; negative or malformed values are rejected.
-The published Compose files explicitly set the Compose default to `3600`. If you change this
-environment value, recreate the admin container so the process receives it:
+### Auto-stop timer
+
+To make Admin stop by itself, set how many seconds it may run in `.env`, for
+example one hour:
+
+```dotenv
+ADMIN_AUTO_STOP_SECONDS=3600
+```
+
+The application default is `0`, which keeps Admin running, and the Compose files
+use `0` too. Compose files up to v0.24.8 use `3600`; with one of those, set `0`
+to keep Admin running. Negative or malformed values are rejected. Recreate the
+admin container so it receives a changed value:
 
 ```bash
 docker compose up -d --force-recreate enclosure-admin
@@ -336,7 +345,9 @@ the SSH port. For an unknown host, compare the presented SHA256 fingerprint
 with a trusted channel before choosing **Trust this host key**. A changed key
 blocks setup. Verify the rotation independently before choosing **Replace the
 saved host key**. The action checks the key again without logging in and
-updates only this endpoint in the selected system's trust file. For hashed
+updates only this endpoint in the selected system's trust file. A system that
+isn't saved yet uses the shared trust file, even if a saved system with the same
+host name has its own. For hashed
 entries, the hostname must match the configured spelling or its lowercase
 form, including the brackets and port for a nondefault port. Setup can read
 linked trust files, but Trust and Replace refuse symlinks, shared hard links
@@ -454,6 +465,10 @@ its SHA-256 fingerprint on the storage box itself.
 - Importing a CA bundle, changing platform, switching to HTTP, or turning off
   certificate checks clears pinning when you save. Admin warns before a save
   turns pinning off.
+- If the system now has a certificate from a public CA, empty **Extra certificate
+  file (PEM)**, enter the API key or password again and save. Certificate checks
+  stay on.
+- Pinning needs an address that starts with `https://`.
 
 ### Runtime control
 
@@ -474,18 +489,20 @@ a timeout, a redirect or an invalid reply. It does not mean the container
 stopped. Cards show the reported version and response time when available.
 There are no service controls in this mode. Backup and debug exports run
 without pausing services. Debug snapshots report the container state as
-**Unknown** because a health check cannot confirm that a writer stopped.
+**Unknown** because a health check cannot confirm that a writer stopped. They
+keep the reason and the health check result in separate fields.
 
 The optional backup scheduler has its own read-only card in this mode.
 Admin checks `/internal/healthz` on the shared `BACKUP_SCHEDULER_SOCKET`
-within the same deadline. A missing or unreachable socket means **Unknown**.
+within the same deadline. A missing or unreachable socket shows **Not running or
+not reachable**.
 A successful check means the scheduler answers, not that backups are current.
 
 On Kubernetes (including k3s), a nonblank `KUBERNETES_SERVICE_HOST` selects
 same-pod checks even with a mounted socket. Set `ADMIN_RUNTIME=kubernetes` to
 force this mode or `ADMIN_RUNTIME=docker` to use a mounted Docker socket instead.
 Restart or update services through your deployment (GitOps or kubectl).
-Set `ADMIN_AUTO_STOP_SECONDS=0` on Kubernetes. Otherwise the timer stops Admin
+Leave `ADMIN_AUTO_STOP_SECONDS` at `0` on Kubernetes. Otherwise the timer stops Admin
 and Kubernetes normally starts it again, repeating the cycle.
 
 No Kubernetes API access or service account token is needed. Admin displays

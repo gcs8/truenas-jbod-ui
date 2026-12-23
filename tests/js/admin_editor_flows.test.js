@@ -416,7 +416,11 @@ test("Quantastor discovery uses canonical preserved secrets and SSH timeout", as
 
   assert.deepEqual(JSON.parse(JSON.stringify(collectOptions[0])), { preserveRedactedSecrets: true });
   assert.deepEqual(collectOptions.slice(1), [undefined, undefined], "local comparisons do not request preservation authority");
-  assert.equal(requestBody.system_id, "saved-quantastor");
+  // A typed ID that is already in use is not the saved system.
+  assert.deepEqual([requestBody.system_id, requestBody.new_system], [null, true]);
+  setupPayload.replace_existing = true;
+  await discoverQuantastorHaNodes();
+  assert.deepEqual([requestBody.system_id, requestBody.new_system], ["saved-quantastor", false]);
   assert.equal(requestBody.api_password, PRESERVE_SECRET_SENTINEL);
   assert.equal(requestBody.ssh_password, PRESERVE_SECRET_SENTINEL);
   assert.equal(requestBody.ssh_timeout_seconds, 45);
@@ -698,8 +702,14 @@ test("ESXi host prep uses canonical preserved secrets and configured timeout", (
     }
   );
 
+  // A typed ID that is already in use is not the saved system.
+  const draft = collectEsxiHostPrepInstallPayload();
+  assert.deepEqual([draft.system_id, draft.new_system], [null, true]);
+
+  setupPayload.replace_existing = true;
   const payload = collectEsxiHostPrepInstallPayload();
 
+  assert.equal(payload.new_system, false);
   assert.deepEqual(JSON.parse(JSON.stringify(collectOptions)), { preserveRedactedSecrets: true });
   assert.equal(payload.system_id, "saved-esxi");
   assert.equal(payload.password, PRESERVE_SECRET_SENTINEL);

@@ -148,15 +148,17 @@ Important framing:
 
 - It is intended for LAN/headless/local infrastructure use, not public Internet
   exposure.
-- It is explicitly started when needed.
-- The published Compose files set `ADMIN_AUTO_STOP_SECONDS=3600`, so it stops
-  itself after one hour. The application default is `0` (no auto-stop), so set
-  it explicitly when running admin any other way.
+- It is optional and explicitly started.
+- It keeps running by default. `ADMIN_AUTO_STOP_SECONDS` is `0` in the app, the
+  Compose files and `.env.example`. A positive number, for example `3600`, turns
+  on a timer that stops it that many seconds after it starts.
+- It has no login by default, so anyone who can reach its port can use it while
+  it runs. The timer and Basic sign-in are opt-in.
 - It is powerful because it can touch config, runtime state, backups, and Docker
   control paths.
 
 Do not describe the intended LAN/headless model as inherently wrong. Do keep the
-operator guardrails clear: explicit start, time-limited runtime, no public-facing
+operator guardrails clear: explicit start, restricted port, no public-facing
 assumptions, cautious backup/import handling, and careful treatment of secrets.
 
 ## Validation Tiers

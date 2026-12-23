@@ -140,7 +140,7 @@
         {% if admin_kubernetes %}
         Admin is not reachable. Check the Admin container and pod logs in Kubernetes.
         {% else %}
-        {% if admin_profile_omitted %}Admin is not reachable and is not listed in COMPOSE_PROFILES.{% else %}Admin is not running. It may have stopped on its own: the published Compose files stop it after an hour by default.{% endif %}
+        {% if admin_profile_omitted %}Admin is not reachable and is not listed in COMPOSE_PROFILES.{% else %}Admin is not answering. It stops on its own only if ADMIN_AUTO_STOP_SECONDS is set.{% endif %}
         Start it on the Docker host: <code>docker compose up -d enclosure-admin</code>
         {% endif %}
       </span>

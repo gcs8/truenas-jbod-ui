@@ -335,7 +335,9 @@ class TLSTrustStoreService:
             raw_value = f"https://{raw_value}"
         parsed = urlsplit(raw_value)
         if parsed.scheme.lower() != "https":
-            raise ValueError("TLS inspection only supports HTTPS targets.")
+            raise ValueError(
+                f"This address starts with {parsed.scheme}://. Change it to https:// to check or pin its certificate."
+            )
         if not parsed.hostname:
             raise ValueError("A valid HTTPS host is required for TLS inspection.")
 

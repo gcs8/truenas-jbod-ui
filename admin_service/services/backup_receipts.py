@@ -204,6 +204,7 @@ class BackupInspectionReceiptStore:
         expected_encryption_mode: str,
         admission: str | None = None,
         now: int | None = None,
+        check_only: bool = False,
     ) -> None:
         expected_mode = self._validate_mode(expected_encryption_mode)
         if not re.fullmatch(r"[0-9a-f]{64}", archive_digest):
@@ -229,6 +230,8 @@ class BackupInspectionReceiptStore:
                     raise ValueError("Backup inspection receipt is already being imported.")
             elif self._admissions.get(admission) != nonce:
                 raise ValueError("Backup inspection receipt admission is invalid.")
+            if check_only:
+                return
             self._issued[nonce] = (*record[:4], True)
             if admission is not None:
                 self._admissions.pop(admission, None)

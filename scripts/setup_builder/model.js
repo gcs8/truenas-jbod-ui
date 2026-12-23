@@ -112,6 +112,7 @@ const SetupPackage = (() => {
       }
     }
     if (o.basic) { env.ADMIN_AUTH_MODE = 'basic'; env.ADMIN_AUTH_USERNAME = o.login; secret('admin_auth_password', o.password); }
+    if (o.admin) env.ADMIN_AUTO_STOP_SECONDS = '0'; // Compose files up to v0.24.8 default to an hour.
     if (o.admin) env.ADMIN_PUBLIC_ORIGIN = `http://${adminLan ? browserHost : loopback}:${m.defaults.ADMIN_PORT}`;
     if (o.history) {
       env.HISTORY_PUBLIC_ORIGIN = `http://${env.HISTORY_BIND_ADDRESS}:${m.defaults.HISTORY_PORT}`;
@@ -139,7 +140,7 @@ sudo install -d -o 0 -g ${o.gid} -m 2750 backup-status`);
     manual.push('After the files above are in place, validate and start:', 'docker compose config --quiet',
       'docker compose pull && docker compose up -d', 'docker compose ps', `Open ${uiUrl} in your browser. Look for the selected system and its disks.`,
       ...(!lan ? [`Using a remote Docker host? From your own computer, forward the UI port over SSH: ssh -N -L ${m.defaults.APP_PORT}:${bind}:${m.defaults.APP_PORT} USER@DOCKER-HOST. Replace USER and DOCKER-HOST with your Linux login and Docker host address, then open http://127.0.0.1:${m.defaults.APP_PORT}.`] : []),
-      ...(o.admin ? [`Admin stops after one hour. Remove admin from COMPOSE_PROFILES when you no longer need it.`,
+      ...(o.admin ? [`Admin keeps running until you stop it. To stop it by itself, set ADMIN_AUTO_STOP_SECONDS in .env, for example 3600 for one hour. Remove admin from COMPOSE_PROFILES when you no longer need it.`,
         ...(adminLan ? ['Admin is published on the LAN. Use an encrypted VPN or HTTPS for sign-in.'] :
           [`For remote Admin, run this on your own computer: ssh -N -L ${m.defaults.ADMIN_PORT}:${loopback}:${m.defaults.ADMIN_PORT} USER@DOCKER-HOST. Replace USER and DOCKER-HOST, then open ${env.ADMIN_PUBLIC_ORIGIN}.`])] : []),
       ...(!sshOnly(o.platform) && o.trust === 'first' ? ["If your storage certificate changes, first confirm its new fingerprint independently. For a legitimate rotation, delete only installation/.accepted-storage.pem in the extracted folder and rerun ./install.sh. Compare the new fingerprint before typing yes."] : []),

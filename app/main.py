@@ -95,12 +95,14 @@ def create_app() -> FastAPI:
             )
         release_task = asyncio.create_task(get_release_status_service().run_periodic_refresh())
         # A daemon thread, so a slow DNS miss here never holds up shutdown.
+        stopping = threading.Event()
         threading.Thread(
-            target=warm_admin_probe, args=(startup_settings,), name="admin-probe-warm", daemon=True,
+            target=warm_admin_probe, args=(startup_settings, stopping), name="admin-probe-warm", daemon=True,
         ).start()
         try:
             yield
         finally:
+            stopping.set()
             if release_task is not None and not release_task.done():
                 release_task.cancel()
                 try:
