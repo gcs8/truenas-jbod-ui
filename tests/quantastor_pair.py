@@ -109,6 +109,7 @@ class Pair:
         # "page-fails", or "gone" (a device it had no longer answers).
         self.node_state = {HOSTS[node]: "ok" for node in nodes} | {host: "ok" for host in extra_hosts}
         self.lit: set[str] = set()
+        self.occupied: tuple[int, ...] = (0, 1, 2)
         self.ssh_log: list[tuple[str | None, str]] = []
         profile = EnclosureProfileConfig(
             id="synthetic-4-bay", label="Synthetic bays", rows=1, columns=BAYS, slot_layout=[list(range(BAYS))],
@@ -151,6 +152,17 @@ class Pair:
         for endpoint in endpoints:
             self.failing[endpoint] = TrueNASAPIError(f"synthetic {endpoint} failure", category="timeout")
 
+    def name_disks_by_sas(self) -> None:
+        """Let the enclosure alone place every disk, as SAS shelves do."""
+        for row in self.rows["physicalDiskEnum"]:
+            row["sasAddress"] = f"5000c5000000{int(row['id'][-1]) + 1:04x}"
+
+    def add_boot_disk(self) -> None:
+        self.rows["physicalDiskEnum"].append({
+            "id": "node-a-boot", "storageSystemId": "node-a", "devicePath": "/dev/sdm",
+            "serialNumber": "SANITIZED-QS-BOOT", "healthStatus": "ONLINE",
+        })
+
     async def _cli(self, _raw: Any = None) -> tuple[dict[str, list[dict[str, Any]]], list[str]]:
         return dict(self.cli), []
 
@@ -184,9 +196,9 @@ class Pair:
             self.lit.add(host or "")
             return reply()
         if "-p aes" in command:
-            return reply(ok=False) if state in {"page-fails", "gone"} else reply(aes_page())
+            return reply(ok=False) if state in {"page-fails", "gone"} else reply(aes_page(self.occupied))
         if "-p ec" in command:
-            return reply(ec_page((host or "") in self.lit))
+            return reply(ec_page((host or "") in self.lit, self.occupied))
         return reply()
 
     def smart_hosts(self) -> list[str | None]:

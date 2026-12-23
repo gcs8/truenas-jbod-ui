@@ -163,8 +163,12 @@ virtual storage views.
 | Every request and node answers | Both source chips say `OK`. |
 | One node has no enclosure (SES) device | `SSH: OK`. The chip's tooltip names the node. Lights work through the other node. |
 | One node is down, for example for maintenance | `SSH: partial` and a warning that names the node. The bays come from the other node. Turning a light off isn't confirmed, so check it at the bay. |
-| `hwDiskEnum` or `storagePoolDeviceEnum` fails | `QuantaStor API: partial` and a warning. Bays that may hold a disk are `Unknown`, not `Empty`, or the last complete page stays with its date. History waits for a complete read. |
+| `hwDiskEnum` fails, but the enclosure names every disk over SSH | `QuantaStor API: partial` and a warning. The bays are complete and History goes on. |
+| `hwDiskEnum` fails, and a disk is left without its bay | `QuantaStor API: partial` and two warnings. Bays that may hold a disk are `Unknown`, not `Empty`. History waits for a complete read. |
+| `storagePoolDeviceEnum` fails | The same, or the last complete page stays with its date. Pool details are missing, so History always waits. |
 | `haGroupEnum` fails, or `hwEnclosureEnum` on nodes with one shelf | `QuantaStor API: partial` and a warning. The bays are complete and History goes on. |
+
+A damaged answer counts as a failed request. An empty list is a valid answer.
 
 If a request keeps failing, check what the API user may read. With SSH on, the
 app also reads the disk and enclosure lists with `qs`, and uses those instead.

@@ -207,9 +207,9 @@ from app.services.quantastor_api import QuantastorRESTClient, quantastor_request
 from app.services.placement_index import AMBIGUOUS, AliasClaims
 from app.services.platform_pool_members import build_esxi_topology_members, build_linux_topology_members, storcli_printed_bays
 from app.services.quantastor_smart import canonical_lun, is_placeholder_lun, quantastor_lun, reported_lun, smart_map_lookup
-from app.services.quantastor_placement import quantastor_bay_claims
+from app.services.quantastor_placement import merge_ses_candidate, quantastor_bay_claims
 from app.services.quantastor_reads import (
-    add_node_failures, bays_unread, hosts_that_reported, unread_context,
+    NodeNames, add_node_failures, bays_may_look_empty, hosts_that_reported, note_unread_bays,
 )
 from app.services.storage_view_bays import storage_view_history_bay, storage_view_live_bay
 from app.services.parsers import (
@@ -2055,6 +2055,7 @@ class InventoryService(
         self._smart_refresh_tasks: dict[SmartCacheKey, asyncio.Task[None]] = {}
         self._scale_preferred_ses_host: str | None = None
         self._quantastor_preferred_ses_host: str | None = None
+        self._quantastor_learned_names: dict[str, list[Any]] = {}
         self._core_ses_enclosure_id_cache: tuple[list[Any], dict[tuple[str | None, str], str]] | None = None
         self._sg_ses_device_cache: dict[str, tuple[list[str], datetime]] = {}
 
@@ -7466,10 +7467,11 @@ class InventoryService(
                 self.system.ssh.enabled
                 and candidates
                 and self._summary_needs_ssh_enrichment(summary, slot_view, candidates)
+                and (hosts := self._build_quantastor_preferred_hosts(slot_view)) is not None
             ):
                 ssh_summary, ssh_error = await self._fetch_smart_summary_over_ssh(
                     candidates,
-                    hosts=self._build_quantastor_preferred_hosts(slot_view),
+                    hosts=hosts,
                     device_type=smartctl_device_type,
                     slot_view=slot_view,
                 )
@@ -8605,7 +8607,11 @@ class InventoryService(
                 selected_system_id = self._quantastor_option_owner_id(raw_data, selected_option_id)
             with perf_stage("inventory.quantastor.build_platform_context"):
                 platform_context = self._build_quantastor_platform_context(raw_data, selected_system_id)
-                platform_context.update(unread_context(raw_data))
+                if raw_data.failed_requests:
+                    note_unread_bays(
+                        raw_data, slots, self._build_quantastor_disk_records(raw_data, selected_system_id),
+                        {option.id for option in available_enclosures}, platform_context, warnings,
+                    )
                 self._annotate_quantastor_slot_context(slots, raw_data, selected_system_id, platform_context)
         elif self.system.truenas.platform == "esxi":
             with perf_stage("inventory.esxi.build_platform_context"):
@@ -10029,6 +10035,7 @@ class InventoryService(
         for disk in disk_records:
             for key in disk.lookup_keys:
                 disks_by_key[key] = disk
+        may_look_empty = bays_may_look_empty(raw_data, disk_records, selected_hw_enclosure_id)
         bay_claims = quantastor_bay_claims(disk_records, selected_option.id, selected_hw_enclosure_id is None)
         disks_by_slot = bay_claims.unique("bay")
         disks_by_sas = index_disks_by_sas(
@@ -10098,10 +10105,10 @@ class InventoryService(
             # A failed disk match is not an empty report when SES reached this
             # bay and left occupancy undecided: the final status keeps it
             # unknown. Without SES, the appliance disk list decides (#1218),
-            # unless a request that places disks failed (#1962).
+            # unless a failed request left a disk without its bay (#1962).
             disputed_bay = bay_claims.resolve("bay", [(selected_option.id, slot)]).state == AMBIGUOUS
             occupancy_undecided = (
-                disk is None and (bool(ses_candidate) or disputed_bay or bays_unread(raw_data))
+                disk is None and (bool(ses_candidate) or disputed_bay or may_look_empty)
                 and not self._slot_has_live_empty_evidence(slot_hints)
             )
             light_disk = disk if _profile_is_manual_only(selected_profile) else bay_lights.placed.get(slot)
@@ -12515,7 +12522,7 @@ class InventoryService(
                 if payload is None:
                     host_failures.append(f"Quantastor SSH CLI {label} returned invalid JSON on {host}.")
                     continue
-                rows = QuantastorRESTClient._ensure_list(payload)
+                rows = QuantastorRESTClient.read_rows(payload)
                 if not rows:
                     host_failures.append(f"Quantastor SSH CLI {label} returned no usable rows on {host}.")
                     continue
@@ -12551,6 +12558,7 @@ class InventoryService(
             failure_prefix="Quantastor SSH SES",
             merge_hosts=True,
             nodes=self._configured_quantastor_nodes(raw_data),
+            names=self._quantastor_node_names(raw_data),
         )
         if best_host:
             self._quantastor_preferred_ses_host = best_host
@@ -12833,7 +12841,8 @@ class InventoryService(
         failure_prefix: str,
         merge_hosts: bool = False,
         report_empty_discovery: bool = True,
-        nodes: Iterable[str] = (),
+        nodes: set[str] = frozenset(),
+        names: NodeNames | None = None,
     ) -> tuple[ParsedSSHData, list[str], str | None]:
         best_overlay = ParsedSSHData()
         best_score = 0
@@ -12911,7 +12920,9 @@ class InventoryService(
         if merge_hosts and successful_overlays:
             best_overlay = self._augment_ses_targets_from_redundant_hosts(best_overlay, successful_overlays)
             best_overlay.ses_notes = notes
-            best_failures = add_node_failures(best_overlay, best_failures, best_host, failures_by_host, nodes)
+            best_failures = add_node_failures(
+                best_overlay, best_failures, best_host, failures_by_host, nodes, names or self._quantastor_node_names(),
+            )
         for warning in (*page_refusals, *incomplete_reads):
             if warning not in best_failures:
                 best_failures.append(warning)
@@ -12937,7 +12948,8 @@ class InventoryService(
         self,
         slot_view: SlotView | None = None,
         raw_data: TrueNASRawData | None = None,
-    ) -> list[str]:
+    ) -> list[str] | None:
+        """The hosts to ask for this bay's disk, best first, or None when no node that reported it can be asked."""
         hosts: list[str] = []
         preferred_system_ids: list[str] = []
         if slot_view and isinstance(slot_view.raw_status, dict):
@@ -12969,8 +12981,25 @@ class InventoryService(
             host = normalize_text(value)
             if host and host not in hosts:
                 hosts.append(host)
-        configured = dict(collection_destination_plan(self.system).quantastor_node_hosts)
-        return hosts_that_reported(hosts, slot_view.raw_status, configured) if slot_view else hosts
+        if not slot_view:
+            return hosts
+        return hosts_that_reported(hosts, slot_view.raw_status, self._quantastor_node_names(slot_view=slot_view))
+
+    def _quantastor_node_names(
+        self, raw_data: TrueNASRawData | None = None, *, slot_view: SlotView | None = None,
+    ) -> NodeNames:
+        if raw_data is not None:
+            gateways = self._admit_quantastor_gateway_hosts(raw_data)[0]
+            self._quantastor_learned_names = {
+                node: [row.get("name"), *self._admit_quantastor_system_hosts(row)[0], *gateways.get(node, [])]
+                for row in raw_data.systems if (node := normalize_value_text(row.get("id")))
+            }
+        configured = collection_destination_plan(self.system).quantastor_node_hosts
+        in_bay = slot_view.raw_status.get("quantastor_ssh_hosts_by_system_id") if slot_view else None
+        return NodeNames(
+            self._normalize_host_identity, self._quantastor_learned_names,
+            *({node: [host]} for node, host in (*configured, *(in_bay or {}).items())),
+        )
 
     def _configured_quantastor_host_for_system(
         self,
@@ -13405,58 +13434,7 @@ class InventoryService(
             return reported
         return configured_url_hostname(host)
 
-    @staticmethod
-    def _merge_quantastor_ses_candidate(target: dict[str, Any], ses_candidate: Any) -> None:
-        if not isinstance(ses_candidate, dict):
-            return
-        if ses_candidate.get("descriptor"):
-            target["descriptor"] = ses_candidate.get("descriptor")
-        if ses_candidate.get("status"):
-            target["status"] = ses_candidate.get("status")
-        if ses_candidate.get("ses_device"):
-            target["ses_device"] = ses_candidate.get("ses_device")
-        if isinstance(ses_candidate.get("ses_element_id"), int):
-            target["ses_element_id"] = ses_candidate.get("ses_element_id")
-        if isinstance(ses_candidate.get("ses_targets"), list) and ses_candidate.get("ses_targets"):
-            target["ses_targets"] = ses_candidate.get("ses_targets")
-        for field_name in ("ses_slot_number", "slot_number_source", "slot_number_warning"):
-            if field_name in ses_candidate:
-                target[field_name] = ses_candidate[field_name]
-        if ses_candidate.get("sas_address_hint"):
-            target["sas_address_hint"] = ses_candidate.get("sas_address_hint")
-            target["sas_address_source"] = ses_candidate.get("sas_address_source")
-        if ses_candidate.get("sas_address_conflict") is True:
-            target["sas_address_conflict"] = True
-        if ses_candidate.get("sas_device_type"):
-            target["sas_device_type"] = ses_candidate.get("sas_device_type")
-        if ses_candidate.get("attached_sas_address"):
-            target["attached_sas_address"] = ses_candidate.get("attached_sas_address")
-        if ses_candidate.get("transport_protocol"):
-            target["transport_protocol"] = ses_candidate.get("transport_protocol")
-        if ses_candidate.get("phy_identifier"):
-            target["phy_identifier"] = ses_candidate.get("phy_identifier")
-        if ses_candidate.get("target_port_protocol"):
-            target["target_port_protocol"] = ses_candidate.get("target_port_protocol")
-        for field_name in (
-            "ses_predicted_failure",
-            "ses_disabled",
-            "ses_hot_spare",
-            "ses_swapped",
-            "ses_do_not_remove",
-            "ses_fault_sensed",
-            "ses_fault_requested",
-        ):
-            if field_name in ses_candidate:
-                target[field_name] = ses_candidate.get(field_name)
-        if isinstance(ses_candidate.get("identify_active"), bool):
-            target["identify_active"] = bool(target.get("identify_active")) or ses_candidate.get("identify_active")
-        if isinstance(ses_candidate.get("present"), bool):
-            # Occupancy moves as one decision: the value, its source and any
-            # equal-strength conflict. Without the source and conflict a weaker
-            # zero SAS hint is re-read as live empty evidence (#1214).
-            target["present"] = ses_candidate.get("present")
-            target["presence_source"] = ses_candidate.get("presence_source")
-            target["presence_conflict"] = ses_candidate.get("presence_conflict") is True
+    _merge_quantastor_ses_candidate = staticmethod(merge_ses_candidate)
 
     @staticmethod
     def _parse_quantastor_cli_json(stdout: str) -> Any | None:

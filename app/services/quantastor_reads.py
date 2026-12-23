@@ -1,12 +1,15 @@
 """What a QuantaStor read left unanswered, and which nodes may be asked for a disk."""
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
-from typing import Any
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any
 
-from app.models.domain import SourceStatus
+from app.models.domain import SlotView, SourceStatus, slot_occupancy
 from app.services.parsers import ParsedSSHData, normalize_value_text
 from app.services.truenas_ws import TrueNASRawData
+
+if TYPE_CHECKING:
+    from app.services.inventory import DiskRecord
 
 
 def _unanswered(raw_data: TrueNASRawData) -> set[str]:
@@ -15,29 +18,76 @@ def _unanswered(raw_data: TrueNASRawData) -> set[str]:
     return {request for request in raw_data.failed_requests if not over_ssh.get(request)}
 
 
-def _shelves_unread(raw_data: TrueNASRawData) -> bool:
-    """Whether the shelf list failed where a node may have several shelves."""
-    unanswered = _unanswered(raw_data)
-    if "hwEnclosureEnum" not in unanswered:
+def _shelves_merged(raw_data: TrueNASRawData) -> bool:
+    """Whether a node's disks name several shelves while the shelf list failed, so one page holds them all."""
+    if "hwEnclosureEnum" not in _unanswered(raw_data):
         return False
     shelves: dict[str | None, set[str]] = {}
-    for row in raw_data.cli_hw_disks or raw_data.hw_disks:
+    for row in raw_data.cli_hw_disks or raw_data.hw_disks or raw_data.disks:
         if shelf := normalize_value_text(row.get("enclosureId") or row.get("enclosure_id")):
             shelves.setdefault(normalize_value_text(row.get("storageSystemId")), set()).add(shelf)
-    return "hwDiskEnum" in unanswered or any(len(ids) > 1 for ids in shelves.values())
+    return any(len(ids) > 1 for ids in shelves.values())
 
 
-def bays_unread(raw_data: TrueNASRawData) -> bool:
-    """Whether a bay without a disk may only look empty, because a request that places disks failed (#1962)."""
-    return bool(_unanswered(raw_data) & {"hwDiskEnum", "storagePoolDeviceEnum"}) or _shelves_unread(raw_data)
+def bays_may_look_empty(raw_data: TrueNASRawData, disks: Sequence[DiskRecord], shelf_id: str | None) -> bool:
+    """Whether a bay without a disk may hold one, because a request that places disks failed (#1962).
+
+    A disk without a bay may be in any of them. When every disk has its bay, the others are empty.
+    ``shelf_id`` is the shelf this page shows, or None for a page that shows a whole node.
+    """
+    if _shelves_merged(raw_data):
+        return True
+    if not _unanswered(raw_data) & {"hwDiskEnum", "storagePoolDeviceEnum"}:
+        return False
+    homeless = [disk.slot is None or (shelf_id is not None and disk.enclosure_id != shelf_id) for disk in disks]
+    placed = {disk.serial for disk, lost in zip(disks, homeless) if not lost and disk.serial}
+    return any(lost and disk.serial not in placed for disk, lost in zip(disks, homeless))
 
 
-def unread_context(raw_data: TrueNASRawData) -> dict[str, Any]:
-    """Page context that keeps an incomplete bay map out of History. Without the shelf list, the last good page stays."""
-    context: dict[str, Any] = {"bays_unread": True} if bays_unread(raw_data) else {}
-    if _shelves_unread(raw_data):
-        context.update(topology_complete=False, topology_source="incomplete")
-    return context
+def _bay_unread(slot: SlotView) -> bool:
+    occupancy = slot_occupancy(slot)
+    if occupancy != "present":
+        return occupancy == "unknown"
+    return not (slot.raw_status.get("disk_raw") or slot.serial or slot.logical_unit_id or slot.gptid)
+
+
+def _page_incomplete(
+    raw_data: TrueNASRawData, slots: Sequence[SlotView], disks: Sequence[DiskRecord], shelf_ids: set[str], node_id: Any,
+) -> bool:
+    if _shelves_merged(raw_data):
+        # Only the enclosure itself can say which shelf's bay this is.
+        return any(_bay_unread(slot) or (slot.present and not slot.ssh_ses_targets) for slot in slots)
+    shown = {disk.get("id") for slot in slots if isinstance(disk := slot.raw_status.get("disk_raw"), dict)}
+    serials = {slot.serial for slot in slots if slot.serial}
+    missing = [disk for disk in disks if disk.raw.get("id") not in shown and disk.serial not in serials]
+    if missing and any(_bay_unread(slot) for slot in slots):
+        return True
+    # A disk without a shelf carries its node's ID. Where the page lists shelves, it may be in another one.
+    return any(
+        disk.slot is not None and (disk.enclosure_id == node_id) == (disk.enclosure_id in shelf_ids) for disk in missing
+    )
+
+
+def note_unread_bays(
+    raw_data: TrueNASRawData, slots: Sequence[SlotView], disks: Sequence[DiskRecord], shelf_ids: set[str],
+    context: dict[str, Any], warnings: list[str],
+) -> None:
+    """Keep this page out of History if a failed request left something on it unknown.
+
+    That is a disk that is not on the page while a bay is unknown or holds a disk
+    nobody named, or a disk whose bay is on no page. A page that is complete
+    without the failed request goes to History, also when it fails for good.
+    """
+    unanswered = _unanswered(raw_data) & {"hwDiskEnum", "storagePoolDeviceEnum", "hwEnclosureEnum"}
+    if not unanswered:
+        return
+    if _page_incomplete(raw_data, slots, disks, shelf_ids, context.get("selected_view_id")):
+        context["bays_unread"] = True
+        if "hwEnclosureEnum" in unanswered:
+            # Its shelves may be missing from the page, so the last good page stays.
+            context.update(topology_complete=False, topology_source="incomplete")
+    if context.get("bays_unread") or "storagePoolDeviceEnum" in unanswered:
+        warnings.append("Some bay or pool details are missing, so History waits for a complete read.")
 
 
 def report_failed_requests(raw_data: TrueNASRawData, sources: dict[str, SourceStatus], warnings: list[str]) -> None:
@@ -48,27 +98,42 @@ def report_failed_requests(raw_data: TrueNASRawData, sources: dict[str, SourceSt
     sources["api"] = SourceStatus(
         enabled=True, ok=False, required_ok=True, message=f"QuantaStor API answered, but these requests failed: {names}.",
     )
-    if bays_unread(raw_data):
-        effect = "Some bays may be shown as unknown, and History waits for a complete read."
-    elif _unanswered(raw_data):
-        effect = "The bays are complete, but some cluster or enclosure details may be missing."
-    else:
-        effect = "The same data was read over SSH."
     warnings.append(
-        f"QuantaStor did not answer these requests: {names}. {effect} "
+        f"QuantaStor did not answer these requests: {names}. "
         "Refresh to try again. If this stays, check what the API user may read."
     )
 
 
+class NodeNames:
+    """Every name and address each node is known by, so that one node is never taken for two."""
+
+    def __init__(self, normalize: Callable[[str], str | None], *sources: Mapping[str, Iterable[Any]]) -> None:
+        self._normalize = normalize
+        self._nodes: dict[str, set[str]] = {}
+        for source in sources:
+            for node, names in source.items():
+                for name in names:
+                    if isinstance(name, str) and (identity := normalize(name)):
+                        self._nodes.setdefault(identity, set()).add(node)
+
+    def of(self, host: str) -> set[str]:
+        return self._nodes.get(self._normalize(host) or "", set())
+
+
 def add_node_failures(
     overlay: ParsedSSHData, failures: list[str], best_host: str | None,
-    failures_by_host: Mapping[str, list[str]], nodes: Iterable[str],
+    failures_by_host: Mapping[str, list[str]], configured: set[str], names: NodeNames,
 ) -> list[str]:
     """Report every configured node that could not be read, not only the one whose bays are shown (#1985)."""
-    configured = set(nodes)
+    # A floating address belongs to both nodes, so its answer does not say which one was read.
+    owners = [names.of(host) for host, host_failures in failures_by_host.items() if not host_failures]
+    read = {node for nodes in owners if len(nodes) == 1 for node in nodes}
     combined = list(failures)
     for host, host_failures in failures_by_host.items():
         if not host_failures or host not in configured:
+            continue
+        if host != best_host and names.of(host) & read:
+            overlay.ses_notes.extend(host_failures)  # The node answered under another address.
             continue
         overlay.ses_unread_nodes.append(host)
         if host != best_host:
@@ -80,14 +145,13 @@ def add_node_failures(
     return combined
 
 
-def hosts_that_reported(
-    hosts: list[str], raw_status: Mapping[str, Any], configured: Mapping[str, str],
-) -> list[str]:
+def hosts_that_reported(hosts: list[str], raw_status: Mapping[str, Any], names: NodeNames) -> list[str] | None:
     """Leave out each host known to belong to a node that did not report this disk (#1434).
 
-    Nothing is left out where this read does not say who reported it, as in a saved drive view.
+    None means that no host is left to ask. Nothing is left out where this read
+    does not say who reported the disk, as in a saved drive view.
     """
-    learned = raw_status.get("quantastor_ssh_hosts_by_system_id")
-    nodes = {**(learned if isinstance(learned, dict) else {}), **configured}
-    allowed = {nodes[node] for node in raw_status.get("quantastor_reported_by_system_ids") or [] if node in nodes}
-    return [host for host in hosts if host in allowed or host not in nodes.values()] if allowed else hosts
+    reported = set(raw_status.get("quantastor_reported_by_system_ids") or [])
+    if not reported or not hosts:
+        return hosts
+    return [host for host in hosts if not (nodes := names.of(host)) or nodes & reported] or None

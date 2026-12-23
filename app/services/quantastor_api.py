@@ -164,13 +164,38 @@ class QuantastorRESTClient:
         if self._is_error_payload(payload):
             logger.warning("Quantastor endpoint %s returned an API error payload; continuing without it.", endpoint)
             return None
-        rows = self._ensure_list(payload)
-        if rows == [payload] and any(key in payload for key in SUPPORTED_COLLECTION_KEYS):
-            rows = []  # A wrapper such as {"result": null}, not a row.
-        if not rows and not self._is_explicit_empty_collection(payload):
+        rows = self.read_rows(payload)
+        if rows is None:
             logger.warning("Quantastor endpoint %s returned no usable rows; continuing without it.", endpoint)
             return None
         return rows
+
+    @classmethod
+    def read_rows(cls, payload: Any) -> list[dict[str, Any]] | None:
+        """The rows of a valid answer, or None when any part of it is not a row (#1962).
+
+        Besides the lists that required requests accept, this reads what the
+        app has accepted from optional requests since 0.5: one row without a
+        list, or rows keyed by ID. Such rows must name their ID and their node,
+        pool or cluster, so that a gateway's error object is never one of them.
+        """
+        if cls._is_valid_collection_payload(payload):
+            return cls._ensure_list(payload)
+        if not isinstance(payload, dict) or cls._is_error_payload(payload):
+            return None
+        wrapped = [key for key in SUPPORTED_COLLECTION_KEYS if key in payload]
+        content = payload[wrapped[0]] if len(wrapped) == 1 else payload
+        if not isinstance(content, dict) or not content:
+            return None
+        rows = list(content.values()) if all(isinstance(value, dict) for value in content.values()) else [content]
+        return rows if all(cls._is_owned_row(row) for row in rows) else None
+
+    @staticmethod
+    def _is_owned_row(row: dict[str, Any]) -> bool:
+        owners = ("systemid", "clusterid", "poolid", "controllerid")
+        return bool(row.get("id")) and any(
+            value and key.lower().replace("_", "").endswith(owners) for key, value in row.items()
+        )
 
     def _request_json(self, endpoint: str, params: dict[str, Any] | None = None) -> Any:
         if not self.config.api_user or not self.config.api_password:
