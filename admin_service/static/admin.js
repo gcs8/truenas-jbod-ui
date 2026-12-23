@@ -6,7 +6,7 @@
     layoutsEqual, detectGeneratedLayoutOrdering, buildProfileRows, normalizeProfilePreviewRows,
     normalizeProfilePreviewRowGroups, inferProfilePreviewDriveScale, buildProfilePreviewGeometry,
     splitProfilePreviewRowIntoGroups, profilePreviewBreakpoints, profilePreviewFlatGroupedTemplate,
-    slugify, splitDelimitedLines,
+    slugify, splitDelimitedLines, buildSequentialLayout, storageViewKindLabel,
     serializeDelimitedLines, normalizeSlotLabelMap, ALLOWED_M2_SIZES, normalizeSlotSizeMap,
     parseSlotLabelsText, serializeSlotLabelsText, parseSlotSizesText, serializeSlotSizesText,
   } = globalThis.AdminProfileModel;
@@ -1084,7 +1084,8 @@
     }
     const runtime = state.runtime || {};
     const containers = Array.isArray(runtime.containers) ? runtime.containers : [];
-    const canControl = runtime.available === true && runtime.mode !== "kubernetes";
+    const managed = state.admin?.config_managed === true;
+    const canControl = runtime.available === true && runtime.mode !== "kubernetes" && !managed;
     for (const toggle of [elements.backupExportStopToggle, elements.debugExportStopToggle]) {
       toggle?.closest(".toggle-group")?.classList.toggle("hidden", !canControl);
     }
@@ -1098,6 +1099,8 @@
       ].filter(Boolean).join(" · ");
       detail = "Managed by Kubernetes. Restart or update services through your deployment.";
       if (identity) detail += ` ${identity}`;
+    } else if (managed) {
+      detail = "This installation is managed outside Admin. Start, stop and restart services where it is managed.";
     } else if (canControl) {
       detail = `Container controls are available.${runtime.version_detail ? ` ${runtime.version_detail}` : ""}`;
     } else {
@@ -3143,14 +3146,6 @@
     return getSelectedStorageView();
   }
 
-  function buildSequentialLayout(rows, columns, slotCount) {
-    // Top-down, left-to-right numbering with every row padded to the full width.
-    const safeColumns = Math.max(1, Number(columns) || 1);
-    return buildRectangularProfileLayout(rows, safeColumns, slotCount, "row-major-top").map((row) =>
-      row.concat(Array.from({ length: safeColumns - row.length }, () => null))
-    );
-  }
-
   function storageViewProfile(storageView, { fallbackToPinned = true } = {}) {
     const explicitProfile = getProfileById(storageView?.profile_id);
     if (explicitProfile) {
@@ -3172,13 +3167,6 @@
       return template.slot_layout;
     }
     return buildSequentialLayout(template?.rows || 1, template?.columns || 1, template?.slot_count || 1);
-  }
-
-  function storageViewKindLabel(storageView) {
-    if (storageView?.kind === "ses_enclosure") {
-      return "Saved Chassis View";
-    }
-    return "Virtual Storage View";
   }
 
   function storageViewSlotLabel(storageView, slotValue) {
@@ -6215,9 +6203,14 @@
   }
 
   async function readJsonResponse(response, signal) {
+    // A proxy in front of Admin can refuse a request in its own words (#1863).
+    const refused = response.status >= 400;
+    const plainText = refused && /^text\/plain\b/i.test(response.headers?.get?.("Content-Type") || "");
+    let refusal = "";
     let payload;
     try {
-      payload = await response.json();
+      if (plainText) refusal = (await response.text()).replace(/\s+/g, " ").trim().slice(0, 300);
+      else payload = await response.json();
     } catch (_) {
       payload = null;
     }
@@ -6227,7 +6220,9 @@
     if (!payload || typeof payload !== "object" || Array.isArray(payload) || !Object.keys(payload).length) {
       const rawId = validatedRequestId(response.headers?.get?.("X-Request-ID"));
       const requestId = rawId ? ` (request id ${rawId})` : "";
-      const error = new Error(`Invalid JSON response (${response.status || "unknown status"}). Check the admin connection.${requestId}`);
+      const error = new Error(refused
+        ? `HTTP ${response.status}${refusal ? ` (${refusal})` : " without a readable reason"}. If a proxy in front of Admin sent this, ask the person who runs it.${requestId}`
+        : `Invalid JSON response (${response.status || "unknown status"}). Check the admin connection.${requestId}`);
       error.requestId = requestId;
       throw error;
     }
@@ -7595,7 +7590,7 @@
       elements.backupExportResult.textContent = "Preparing backup bundle...";
     }
     try {
-      const stopServices = state.runtime?.available === true && state.runtime.mode !== "kubernetes"
+      const stopServices = state.runtime?.available === true && state.runtime.mode !== "kubernetes" && !state.admin?.config_managed
         && Boolean(elements.backupExportStopToggle?.checked);
       const restartServices = stopServices && Boolean(elements.backupExportRestartToggle?.checked);
       const { response, body: download } = await fetchWithTimeout(
@@ -7674,7 +7669,7 @@
       elements.debugExportResult.textContent = "Preparing debug bundle...";
     }
     try {
-      const stopServices = state.runtime?.available === true && state.runtime.mode !== "kubernetes"
+      const stopServices = state.runtime?.available === true && state.runtime.mode !== "kubernetes" && !state.admin?.config_managed
         && Boolean(elements.debugExportStopToggle?.checked);
       const restartServices = stopServices && Boolean(elements.debugExportRestartToggle?.checked);
       const { response, body: download } = await fetchWithTimeout(

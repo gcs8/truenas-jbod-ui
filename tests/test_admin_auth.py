@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import errno
 import json
 import os
 import re
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -15,6 +17,8 @@ import yaml
 from pydantic import SecretStr, ValidationError
 from fastapi import HTTPException
 from fastapi.routing import APIRoute
+from starlette.background import BackgroundTask
+from starlette.responses import Response, StreamingResponse
 
 # Must precede admin_service.main, which builds its app at import time.
 from tests.admin_test_env import ADMIN_TEST_PUBLIC_ORIGIN
@@ -24,6 +28,7 @@ from admin_service.route_support import (
     _basic_auth_matches,
     validate_admin_export_policy,
 )
+from app import config as app_config
 from app.models.domain import DebugBundleExportRequest, SystemBackupExportRequest
 
 
@@ -113,6 +118,217 @@ def assert_cross_origin_rejection_body(test_case, body: bytes, opened_at: str, a
     test_case.assertEqual(payload["detail"], json.loads(cross_origin_body(opened_at, accepted))["detail"])
     test_case.assertRegex(payload["request_id"], r"^[0-9a-f]{32}$")
     test_case.assertEqual(set(payload), {"ok", "detail", "request_id"})
+
+
+class AdminManagedConfigTests(unittest.TestCase):
+    """Settings that Admin does not own, or cannot save (#1863)."""
+
+    WRITERS = (
+        "POST system-setup", "DELETE system-setup/example", "POST system-setup/demo",
+        "POST profiles", "DELETE profiles/example", "POST runtime-behavior", "PUT backups/policy",
+        "POST ssh-keys/generate", "POST tls/import", "POST tls/trust-remote",
+        "POST backup/import", "POST backups/example/restore/import",
+        "POST runtime/containers/ui/start", "POST runtime/containers/ui/stop", "POST runtime/containers/ui/restart",
+    )
+    KEPT = (
+        "GET backups", "POST tls/inspect", "POST system-setup/preflight", "POST system-setup/bootstrap",
+        "POST ssh-keys/trust-host", "POST backups/run", "POST backup/inspect", "POST history/purge-orphaned",
+        "POST backup/export", "POST debug/export",
+    )
+
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.config = Path(folder.name) / "config"
+        self.config.mkdir()
+        self.data = Path(folder.name) / "data"
+        self.data.mkdir()
+        environment = patch.dict(os.environ, {
+            "APP_CONFIG_PATH": str(self.config / "config.yaml"),
+            "PATH_LOG_FILE": str(Path(folder.name) / "app.log"),
+        })
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.addCleanup(app_config.get_settings.cache_clear)
+
+    def make_app(self, **settings: Any):
+        with patch("admin_service.main.get_admin_settings", return_value=AdminSettings(
+            public_origin=ADMIN_TEST_PUBLIC_ORIGIN, **settings,
+        )):
+            return create_app()
+
+    @staticmethod
+    def send(app, action: str, body: bytes = b"", query: bytes = b"", **headers: Any):
+        method, path = action.split()
+
+        async def with_query(scope, receive, send):
+            await app({**scope, "query_string": query}, receive, send)
+
+        headers.setdefault("origin", ADMIN_TEST_PUBLIC_ORIGIN)
+        status, _, answer = asyncio.run(invoke_asgi(
+            with_query, f"/api/admin/{path}", method=method, request_body=body, **headers,
+        ))
+        return status, answer
+
+    def test_managed_settings_refuse_every_writer_and_keep_the_rest(self) -> None:
+        for declared in (False, True):
+            app = self.make_app(**({"config_source": "managed"} if declared else {}))
+            # No real handler may run, even on a regression: every route answers 204.
+            for route in app.routes:
+                if isinstance(route, APIRoute):
+                    route.app = Response(status_code=204)
+            pausing = [(action, b"stop_services=" + value) for action in ("POST backup/export", "POST debug/export")
+                       for value in (b"true", b"1", b"ON", b"false&stop_services=yes")]
+            for action, query in [*((action, b"") for action in self.WRITERS), *pausing]:
+                with self.subTest(declared=declared, action=action, query=query):
+                    status, answer = self.send(app, action, query=query)
+                    if not declared:
+                        self.assertEqual(status, 204)
+                        continue
+                    self.assertEqual(status, 409)
+                    payload = json.loads(answer)
+                    self.assertEqual(payload["code"], "config_managed")
+                    self.assertIn("managed outside Admin", payload["detail"])
+                    self.assertRegex(payload["detail"], "Make the change where it is managed|Export without pausing")
+            for action in self.KEPT:
+                with self.subTest(declared=declared, action=action):
+                    self.assertEqual(self.send(app, action, query=b"stop_services=false")[0], 204)
+
+    def test_origin_and_sign_in_are_checked_before_the_managed_refusal(self) -> None:
+        app = self.make_app(
+            config_source="managed", auth_mode="basic", auth_username="operator", auth_password=SecretStr(MARKER_ALPHA),
+        )
+        self.assertEqual(self.send(app, "POST profiles")[0], 401)
+        signed_in = {"authorization": basic_header("operator", MARKER_ALPHA)}
+        self.assertEqual(self.send(app, "POST profiles", origin="https://other.example.test", **signed_in)[0], 403)
+        self.assertEqual(self.send(app, "POST profiles", **signed_in)[0], 409)
+
+    @unittest.skipIf(os.name != "posix" or os.geteuid() == 0, "needs a folder that refuses this user")
+    def test_a_folder_that_refuses_writes_is_named_and_other_saves_still_work(self) -> None:
+        app = self.make_app()
+        layout = json.dumps({"label": "Box", "rows": 1, "columns": 4}).encode()
+        key = json.dumps({"name": "id_example"}).encode()
+        self.config.chmod(0o555)
+        self.addCleanup(self.config.chmod, 0o755)
+        for action, body in (("POST profiles", layout), ("POST ssh-keys/generate", key)):
+            with self.subTest(action=action):
+                status, answer = self.send(app, action, body)
+                payload = json.loads(answer)
+                self.assertEqual((status, payload.get("code")), (409, "config_managed"))
+                self.assertIn(f"Admin cannot write to {self.config}, so this was not saved.", payload["detail"])
+                self.assertIn("Make that folder writable", payload["detail"])
+        # Nothing was turned on: a save whose own folder is writable must go on working.
+        with patch.dict(os.environ, {"PATH_PROFILE_FILE": str(self.data / "profiles.yaml")}):
+            self.assertEqual(self.send(app, "POST profiles", layout)[0], 200)
+
+    def test_other_file_errors_reach_the_log_and_the_client_as_without_this_feature(self) -> None:
+        def fail(error: OSError) -> None:
+            raise error
+
+        def broken_download(error: OSError) -> StreamingResponse:
+            def chunks():
+                yield b"first part"
+                raise error
+            return StreamingResponse(chunks())
+
+        denied = PermissionError(errno.EACCES, "denied", str(self.config / "config.yaml"))
+        dropped = ConnectionResetError("client went away")
+
+        async def broken_file(scope, receive, send):
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            fail(dropped)
+
+        async def raise_before(scope, receive, send):
+            fail(denied)
+
+        async def disk_full(scope, receive, send):
+            raise OSError(errno.ENOSPC, "full", str(self.config / "config.yaml"))
+
+        cases = {
+            "file breaks off": (
+                "GET backups/example/download", lambda: broken_file, ("ConnectionResetError", 200)),
+            "stream breaks off": (
+                "GET backups/example/download", lambda: broken_download(dropped), ("ConnectionResetError", 200)),
+            "stream breaks off in a settings action": (
+                "POST profiles", lambda: broken_download(denied), ("PermissionError", 200)),
+            "cleanup after the answer": (
+                "POST profiles", lambda: Response(b"done", background=BackgroundTask(fail, denied)),
+                ("PermissionError", 200)),
+            "disk full": ("POST profiles", lambda: disk_full, ("NoneType", 500)),
+            "refused, but not a settings action": ("POST backups/run", lambda: raise_before, ("NoneType", 500)),
+        }
+
+        def outcome(action: str, answer, unchanged: bool):
+            with patch("admin_service.main.install_managed_config") if unchanged else nullcontext():
+                app = self.make_app()
+            for route in app.routes:
+                if isinstance(route, APIRoute):
+                    route.app = answer()
+            method, path = action.split()
+            sent: list[dict[str, Any]] = []
+
+            asked = False
+
+            async def receive():
+                nonlocal asked
+                if asked:  # The client says nothing more.
+                    await asyncio.Event().wait()
+                asked = True
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            async def send(message):
+                sent.append(message)
+
+            scope = {
+                "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": method, "scheme": "http",
+                "path": f"/api/admin/{path}", "raw_path": b"", "query_string": b"", "client": ("127.0.0.1", 1),
+                "server": ("admin.example.test", 8082),
+                "headers": [(b"host", b"admin.example.test"), (b"origin", ADMIN_TEST_PUBLIC_ORIGIN.encode())],
+            }
+            raised = None
+            with self.assertLogs(level="WARNING") as logs:
+                try:
+                    asyncio.run(app(scope, receive, send))
+                except Exception as exc:
+                    raised = exc
+            lines = [(line.name, line.levelname, re.sub(r"[0-9a-f]{32}", "ID", line.getMessage()),
+                      line.exc_info[0] if line.exc_info else None) for line in logs.records]
+            body = b"".join(message.get("body", b"") for message in sent)
+            return type(raised), str(raised), lines, [m.get("status") for m in sent], re.sub(rb"[0-9a-f]{32}", b"ID", body)
+
+        with patch("admin_service.managed_config._folder_refuses_writes", return_value=True):
+            for name, (action, answer, expected) in cases.items():
+                with self.subTest(name):
+                    usual = outcome(action, answer, unchanged=True)
+                    self.assertEqual((usual[0].__name__, usual[3][0]), expected)
+                    self.assertEqual(outcome(action, answer, unchanged=False), usual)
+            # The same refusal before the answer, from a settings action, is the one that is explained.
+            self.assertEqual(outcome("POST profiles", lambda: raise_before, unchanged=False)[3][0], 409)
+
+    def test_the_page_says_why_and_offers_no_change(self) -> None:
+        def page(app) -> str:
+            _, _, answer = asyncio.run(invoke_asgi(app, "/"))
+            return answer.decode()
+
+        usual = page(self.make_app())
+        self.assertNotIn("managed-config-notice", usual)
+        self.assertIn("press Save", usual)
+        self.assertIn("<body>", usual)
+        with patch("admin_service.managed_config.os.access", return_value=False):
+            blocked = page(self.make_app())
+        self.assertIn(f"cannot write to <code>{self.config}</code>", blocked)
+        self.assertIn("<body>", blocked)
+        managed = page(self.make_app(config_source="managed"))
+        self.assertIn("managed outside Admin", managed)
+        self.assertIn('<body class="settings-managed">', managed)
+        self.assertNotIn("press Save", managed)
+        # A renamed button must not come back as one that only ever refuses.
+        stylesheet = (Path(__file__).parents[1] / "admin_service/static/admin.css").read_text(encoding="utf-8")
+        rule = stylesheet.split(".settings-managed :is(", 1)[1].split("{", 1)[0]
+        hidden = re.findall(r"#([a-z-]+)", rule)
+        self.assertGreater(len(hidden), 10)
+        for control in hidden:
+            self.assertIn(f'id="{control}"', managed)
 
 
 class AdminAuthenticationTests(unittest.TestCase):

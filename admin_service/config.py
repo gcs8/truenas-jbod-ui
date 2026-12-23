@@ -19,6 +19,8 @@ def _default_host_prep_temp_dir() -> str:
 
 
 class AdminSettings(ReadUiAuthSettings):
+    # "managed": something else supplies the settings, so Admin must not change them (#1863).
+    config_source: Literal["admin", "managed"] = "admin"
     app_name: str = "TrueNAS JBOD Admin Service"
     host: str = "0.0.0.0"
     port: int = 8002
@@ -41,8 +43,13 @@ class AdminSettings(ReadUiAuthSettings):
     host_prep_max_packages: StrictInt = Field(default=8, ge=1, le=1000)
     host_prep_max_bytes: StrictInt = Field(default=2 * 1024 * 1024 * 1024, ge=1)
 
+    @property
+    def config_managed(self) -> bool:
+        return self.config_source == "managed"
+
 
 ENV_OVERRIDES: dict[str, str] = {
+    "ADMIN_CONFIG_SOURCE": "config_source",
     "ADMIN_APP_NAME": "app_name",
     "ADMIN_HOST": "host",
     "ADMIN_PORT": "port",
@@ -69,7 +76,9 @@ FILE_SECRET_ENV_OVERRIDES = frozenset({"ADMIN_AUTH_PASSWORD"})
 
 # Blank keeps the default here, as in the other services. A blank number stops
 # Admin instead, because it could switch off auto-stop without a word (#782).
-BLANK_IS_DEFAULT_FIELDS = frozenset({"allow_plaintext_backup_export", "clean_backup_targets", "host_prep_temp_dir"})
+BLANK_IS_DEFAULT_FIELDS = frozenset({
+    "allow_plaintext_backup_export", "clean_backup_targets", "config_source", "host_prep_temp_dir",
+})
 
 
 def _field_is_text(field_name: str) -> bool:
