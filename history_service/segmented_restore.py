@@ -40,6 +40,10 @@ CONFIGURATION_RECOVERY_INCOMPLETE = "configuration-recovery-incomplete"
 # the history lock holds more than its scan bounds.
 RECOVERY_SCAN_LIMIT_REACHED = "recovery-scan-limit-reached"
 MAX_ACTIVATION_JOURNAL_BYTES = 1024 * 1024
+SEGMENTED_CATALOG_NOT_SET_MESSAGE = (
+    "This backup contains segmented history but HISTORY_SEGMENT_CATALOG_PATH is not "
+    "set on this deployment."
+)
 RESTORE_PHASES = frozenset(
     {
         "prepared",

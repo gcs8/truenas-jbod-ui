@@ -245,6 +245,17 @@ test("restore reports set-aside damaged history files in result and banner", asy
   assert.equal(fixture.banners.at(-1).tone, "info");
 });
 
+test("restore says what is left to do when History stays paused", async () => {
+  const left = "History stays paused, because Admin could not delete /synthetic/history.db.collection-paused (Permission denied).";
+  const fixture = uploadFixture({
+    imported: () => jsonResponse(200, restoreResult({ restored_history_database: true, history_follow_up: left })),
+  });
+  await fixture.api.runImportBackup();
+  assert.ok(fixture.elements.backupImportResult.textContent.endsWith(` ${left}`));
+  assert.ok(fixture.banners.at(-1).message.endsWith(`. ${left}`));
+  assert.equal(fixture.banners.at(-1).tone, "warning");
+});
+
 test("a failed follow-up refresh cannot turn a decided restore into a failed apply", async () => {
   const fixture = uploadFixture({ refreshError: true });
   await fixture.api.runImportBackup();
