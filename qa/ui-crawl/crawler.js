@@ -229,10 +229,12 @@ class Crawler {
   // `awaitRequests` (synthetic pages) its requests are answered first; drawing
   // can send the next one, so look again after it. A live page can hold a slow
   // appliance read open for minutes, so there the state is taken as it is.
+  // One limit covers all rounds: a page that never stops asking is an error.
   async settled() {
     const owner = this.document;
+    const until = Date.now() + REQUEST_SETTLE_MS;
     do {
-      if (this.awaitRequests) await this.waitForRequests(owner);
+      if (this.awaitRequests) await this.waitForRequests(owner, until - Date.now());
       await this.painted();
     } while (this.awaitRequests && owner?.needsQuiet && !owner.timedOut);
   }
@@ -521,7 +523,7 @@ class Crawler {
 
   // Wait for response bodies or failures and then a quiet interval: the page
   // can issue another request as soon as the previous one finishes.
-  async waitForRequests(owner) {
+  async waitForRequests(owner, limitMs = REQUEST_SETTLE_MS) {
     if (!owner?.needsQuiet || owner.timedOut) return;
     await new Promise((resolve) => {
       let quiet;
@@ -541,7 +543,7 @@ class Crawler {
           this.documentFinding(owner, "settle-timeout", "error", `${requestName(request)} did not settle within ${REQUEST_SETTLE_MS} ms`);
         }
         done();
-      }, REQUEST_SETTLE_MS);
+      }, Math.max(0, limitMs));
       owner.onPendingChange = () => {
         clearTimeout(quiet);
         if (!owner.pending.size) quiet = setTimeout(done, REQUEST_QUIET_MS);
