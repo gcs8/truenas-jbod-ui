@@ -27,7 +27,7 @@
     hasHistoryCounterScaleDiscontinuity, summarizeHistoryCounterChanges, computeHistoryCounterAverage,
     formatHistoryWindowDelta, formatHistoryAverage, formatHistoryRateValue, historyMetricCard,
     buildHistorySummary, buildHistoryChartScale, buildHistoryRateSamples, buildHistoryChartPoints,
-    buildHistoryPointHoverMarkup,
+    buildHistoryPointHoverMarkup, normalizePersistedHistoryWindowHours,
   } = window.createHistoryViewHelpers({ formatMetricBytes, nullableMetricNumber, escapeHtml, formatTimestamp });
   const bootstrap = window.APP_BOOTSTRAP || {};
   const supportedRefreshIntervals = [15, 30, 60, 300];
@@ -7569,16 +7569,6 @@
 
   function normalizePersistedPackaging(value) {
     return value === "zip" ? "zip" : value === "html" ? "html" : "auto";
-  }
-
-  function normalizePersistedHistoryWindowHours(value, fallbackValue = DEFAULT_HISTORY_TIMEFRAME_HOURS) {
-    if (value === null || value === "all") {
-      return null;
-    }
-    const numericValue = Number(value);
-    return Number.isFinite(numericValue) && numericValue > 0
-      ? numericValue
-      : fallbackValue;
   }
 
   function normalizePersistedIoChartMode(value) {

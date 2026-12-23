@@ -6,7 +6,7 @@
     layoutsEqual, detectGeneratedLayoutOrdering, buildProfileRows, normalizeProfilePreviewRows,
     normalizeProfilePreviewRowGroups, inferProfilePreviewDriveScale, buildProfilePreviewGeometry,
     splitProfilePreviewRowIntoGroups, profilePreviewBreakpoints, profilePreviewFlatGroupedTemplate,
-    slugify, splitDelimitedLines,
+    slugify, splitDelimitedLines, buildSequentialLayout, storageViewKindLabel,
     serializeDelimitedLines, normalizeSlotLabelMap, ALLOWED_M2_SIZES, normalizeSlotSizeMap,
     parseSlotLabelsText, serializeSlotLabelsText, parseSlotSizesText, serializeSlotSizesText,
   } = globalThis.AdminProfileModel;
@@ -3145,14 +3145,6 @@
     return getSelectedStorageView();
   }
 
-  function buildSequentialLayout(rows, columns, slotCount) {
-    // Top-down, left-to-right numbering with every row padded to the full width.
-    const safeColumns = Math.max(1, Number(columns) || 1);
-    return buildRectangularProfileLayout(rows, safeColumns, slotCount, "row-major-top").map((row) =>
-      row.concat(Array.from({ length: safeColumns - row.length }, () => null))
-    );
-  }
-
   function storageViewProfile(storageView, { fallbackToPinned = true } = {}) {
     const explicitProfile = getProfileById(storageView?.profile_id);
     if (explicitProfile) {
@@ -3174,13 +3166,6 @@
       return template.slot_layout;
     }
     return buildSequentialLayout(template?.rows || 1, template?.columns || 1, template?.slot_count || 1);
-  }
-
-  function storageViewKindLabel(storageView) {
-    if (storageView?.kind === "ses_enclosure") {
-      return "Saved Chassis View";
-    }
-    return "Virtual Storage View";
   }
 
   function storageViewSlotLabel(storageView, slotValue) {

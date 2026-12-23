@@ -421,13 +421,28 @@
       .join("\n");
   }
 
+  function buildSequentialLayout(rows, columns, slotCount) {
+    // Top-down, left-to-right numbering with every row padded to the full width.
+    const safeColumns = Math.max(1, Number(columns) || 1);
+    return buildRectangularProfileLayout(rows, safeColumns, slotCount, "row-major-top").map((row) =>
+      row.concat(Array.from({ length: safeColumns - row.length }, () => null))
+    );
+  }
+
+  function storageViewKindLabel(storageView) {
+    if (storageView?.kind === "ses_enclosure") {
+      return "Saved Chassis View";
+    }
+    return "Virtual Storage View";
+  }
+
   return {
     firstBayNumber, shiftLayoutNumbers, describeHighestBay, describeBaysOutsideView,
     countSlots, buildRectangularProfileLayout, serializeProfileLayoutText, parseProfileLayoutText,
     layoutsEqual, detectGeneratedLayoutOrdering, buildProfileRows, normalizeProfilePreviewRows,
     normalizeProfilePreviewRowGroups, inferProfilePreviewDriveScale, buildProfilePreviewGeometry,
     splitProfilePreviewRowIntoGroups, profilePreviewBreakpoints, profilePreviewFlatGroupedTemplate,
-    slugify, splitDelimitedLines,
+    slugify, splitDelimitedLines, buildSequentialLayout, storageViewKindLabel,
     serializeDelimitedLines, normalizeSlotLabelMap, ALLOWED_M2_SIZES, normalizeSlotSizeMap,
     parseSlotLabelsText, serializeSlotLabelsText, parseSlotSizesText, serializeSlotSizesText,
   };
