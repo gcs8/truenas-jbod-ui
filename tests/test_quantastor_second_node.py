@@ -13,8 +13,9 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from app import routes as app_routes
-from app.config import StorageViewConfig
+from app.config import HANodeConfig, StorageViewConfig
 from app.models.domain import InventorySnapshot, LedAction, MappingRequest, slot_occupancy
+from app.services import inventory
 from app.services.inventory_snapshot_reads import inventory_reply
 from app.services.ssh_probe import SSHCommandResult
 from history_service.collector import HistoryCollector
@@ -109,17 +110,22 @@ class FailedRequestTests(PairCase):
                 self.assertEqual((raw.hw_disks, raw.failed_requests), ([ROW], ()))
 
     async def test_a_partly_broken_list_over_ssh_does_not_replace_the_rest_list(self) -> None:
-        pair = self.pair()
-        del pair.service._fetch_quantastor_cli_overlay  # The real reader.
+        for reply in (
+            [ROW, "corrupt"], {"RestError": "denied", "list": [ROW]}, {"error": "partial", "result": [ROW]},
+            {"status": "error", "data": [ROW]},
+        ):
+            with self.subTest(reply=reply):
+                pair = self.pair()
+                del pair.service._fetch_quantastor_cli_overlay  # The real reader.
 
-        async def answer(commands: list[str], _host: str | None = None, **_kwargs: object) -> list[SSHCommandResult]:
-            return [SSHCommandResult(command=command, ok=True, stdout=json.dumps([ROW, "corrupt"]), exit_code=0)
-                    for command in commands]
+                async def answer(commands: list[str], _host: str | None = None, **_kwargs: object) -> list[SSHCommandResult]:
+                    return [SSHCommandResult(command=command, ok=True, stdout=json.dumps(reply), exit_code=0)
+                            for command in commands]
 
-        pair.service._run_ssh_commands = answer  # type: ignore[method-assign]
-        overlay, failures = await pair.service._fetch_quantastor_cli_overlay()
-        self.assertFalse(any(overlay.values()))
-        self.assertTrue(failures)
+                pair.service._run_ssh_commands = answer  # type: ignore[method-assign]
+                overlay, failures = await pair.service._fetch_quantastor_cli_overlay()
+                self.assertFalse(any(overlay.values()))
+                self.assertTrue(failures)
 
     async def test_history_goes_on_when_the_page_is_complete_without_the_request(self) -> None:
         for nodes in (("node-a",), ("node-a", "node-b")):
@@ -321,10 +327,17 @@ class UnreadNodeTests(PairCase):
         for row in pair.rows["storageSystemEnum"]:
             row["ipAddress"] = ADDRESSES[row["id"]]
         pair.node_state[HOSTS["node-b"]] = "down"
-        snapshot = await self.read(pair)
-        self.assertTrue(snapshot.sources["ssh"].ok, snapshot.warnings)
-        self.assertIn(HOSTS["node-b"], snapshot.sources["ssh"].message)
-        self.assertTrue((await self.light(pair, LedAction.clear))["confirmed"])
+        start = inventory.utcnow()
+        for refresh in range(3):  # From the second one on, the enclosure devices are remembered.
+            now = start + timedelta(minutes=2 * refresh)
+            with self.subTest(refresh=refresh), patch.object(inventory, "utcnow", return_value=now):
+                snapshot = await pair.service.get_snapshot(selected_enclosure_id="node-a")
+                self.assertTrue(snapshot.sources["ssh"].ok, snapshot.warnings)
+                self.assertIn(HOSTS["node-b"], snapshot.sources["ssh"].message)
+                off = await pair.service.set_slot_led(
+                    0, LedAction.clear, selected_enclosure_id="node-a", invalidate_snapshot=False,
+                )
+                self.assertTrue(off["confirmed"])
 
     async def test_a_floating_address_does_not_vouch_for_a_node(self) -> None:
         floating = "192.0.2.30"
@@ -390,6 +403,41 @@ class OneNodeRuleTests(PairCase):
                     pair.ssh_log.clear()
                     await pair.service.get_storage_view_slot_smart_summary(CHASSIS.id, 1, selected_enclosure_id=page)
                     self.assertEqual(pair.smart_hosts(), [HOSTS["node-a"]])
+
+    async def test_who_is_asked_for_a_disk_that_only_node_a_reported(self) -> None:
+        full = {node: f"{node}.storage.example.test" for node in HOSTS}
+        named = {node: {"name": f"QS {node}", "hostname": host} for node, host in full.items()}
+        v6 = {"node-a": "2001:db8::1", "node-b": "2001:db8::2"}
+        floating = {node: {"ipAddresses": [address, "192.0.2.30"]} for node, address in ADDRESSES.items()}
+        strange = {"left": HOSTS["node-a"], "right": HOSTS["node-b"]}
+        only = "qs1.example.test"
+        # Settings (node list, further address), what the appliance reports, and who is asked.
+        for case, nodes, extra, reported, asked in (
+            ("floating address of both nodes", HOSTS, "192.0.2.30", floating, [HOSTS["node-a"]]),
+            ("IPv6 in another spelling", v6, "2001:0db8::2", {}, [v6["node-a"]]),
+            ("short name of node B", full, "node-b", named, [full["node-a"]]),
+            ("short name of node A", full, "node-a", named, [full["node-a"], "node-a"]),
+            ("address of no known node", HOSTS, "198.51.100.7", {}, [HOSTS["node-a"]]),
+            # Without its own address for node A, the settings may hold the only way in.
+            ("no node list", {}, only, {}, [only]),
+            ("node IDs that the appliance does not have", strange, None, {}, [HOSTS["node-a"]]),
+        ):
+            with self.subTest(case):
+                pair = self.pair(extra_hosts=(extra,) if extra else ())
+                ssh = pair.service.system.ssh
+                ssh.host, ssh.ha_enabled = "" if nodes else only, bool(nodes)
+                ssh.ha_nodes = [HANodeConfig(system_id=node, host=host) for node, host in nodes.items()]
+                pair.node_state |= dict.fromkeys(nodes.values(), "ok")
+                for row in pair.rows["storageSystemEnum"]:
+                    row.update(reported.get(row["id"], {}))
+                for request in ("physicalDiskEnum", "hwDiskEnum"):
+                    pair.rows[request] = [
+                        row for row in pair.rows[request]
+                        if (row["storageSystemId"], row["serialNumber"]) != ("node-b", serial(1))
+                    ]
+                slot = (await self.read(pair, "node-a")).slots[1]
+                self.assertEqual(slot.serial, serial(1))
+                self.assertEqual(pair.service._build_quantastor_preferred_hosts(slot), asked)
 
     async def test_nobody_is_asked_when_only_other_nodes_have_an_address(self) -> None:
         pair = self.pair()

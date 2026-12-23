@@ -109,15 +109,30 @@ class NodeNames:
 
     def __init__(self, normalize: Callable[[str], str | None], *sources: Mapping[str, Iterable[Any]]) -> None:
         self._normalize = normalize
+        self.nodes: set[str] = set()
         self._nodes: dict[str, set[str]] = {}
+        self._by_label: dict[str, set[str]] = {}
         for source in sources:
             for node, names in source.items():
+                self.nodes.add(node)
                 for name in names:
                     if isinstance(name, str) and (identity := normalize(name)):
                         self._nodes.setdefault(identity, set()).add(node)
+                        self._by_label.setdefault(self._label(identity), set()).add(node)
+
+    @staticmethod
+    def _label(identity: str) -> str:
+        """The short form of a host name. An IP address has none."""
+        return "" if ":" in identity or identity.rpartition(".")[2].isdigit() else identity.partition(".")[0]
 
     def of(self, host: str) -> set[str]:
-        return self._nodes.get(self._normalize(host) or "", set())
+        """The nodes this host may be. More than one if it floats, or if a short name fits several."""
+        identity = self._normalize(host) or ""
+        label = self._label(identity)
+        if identity in self._nodes or not label:
+            return self._nodes.get(identity, set())
+        # Two different full names are never the same host; one of the two has to be short.
+        return self._by_label.get(label, set()) if label in {identity, *self._nodes} else set()
 
 
 def add_node_failures(
@@ -132,7 +147,7 @@ def add_node_failures(
     for host, host_failures in failures_by_host.items():
         if not host_failures or host not in configured:
             continue
-        if host != best_host and names.of(host) & read:
+        if host != best_host and (nodes := names.of(host)) and nodes <= read:
             overlay.ses_notes.extend(host_failures)  # The node answered under another address.
             continue
         overlay.ses_unread_nodes.append(host)
@@ -145,13 +160,19 @@ def add_node_failures(
     return combined
 
 
-def hosts_that_reported(hosts: list[str], raw_status: Mapping[str, Any], names: NodeNames) -> list[str] | None:
-    """Leave out each host known to belong to a node that did not report this disk (#1434).
+def hosts_that_reported(
+    hosts: list[str], raw_status: Mapping[str, Any], names: NodeNames, configured: set[str],
+) -> list[str] | None:
+    """Leave out each host that may be a node that did not report this disk (#1434).
 
-    None means that no host is left to ask. Nothing is left out where this read
-    does not say who reported the disk, as in a saved drive view.
+    A host that fits no node may be any of them. It is still asked while no node
+    that reported the disk has its own address in the settings, because it may
+    then be the only way in. None means that no host is left to ask. Nothing is
+    left out where this read does not say who reported the disk, as in a saved
+    drive view.
     """
     reported = set(raw_status.get("quantastor_reported_by_system_ids") or [])
     if not reported or not hosts:
         return hosts
-    return [host for host in hosts if not (nodes := names.of(host)) or nodes & reported] or None
+    ask_unknown = names.nodes <= reported or not configured & reported
+    return [host for host in hosts if (nodes <= reported if (nodes := names.of(host)) else ask_unknown)] or None

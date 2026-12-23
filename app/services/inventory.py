@@ -12878,6 +12878,7 @@ class InventoryService(
                         best_score = cached_score
                         best_host = host
                         best_failures = []
+                    failures_by_host[host] = []
                     continue
                 self._sg_ses_device_cache.pop(normalize_text(host), None)
 
@@ -12983,7 +12984,8 @@ class InventoryService(
                 hosts.append(host)
         if not slot_view:
             return hosts
-        return hosts_that_reported(hosts, slot_view.raw_status, self._quantastor_node_names(slot_view=slot_view))
+        names = self._quantastor_node_names(slot_view=slot_view)
+        return hosts_that_reported(hosts, slot_view.raw_status, names, set(self._quantastor_known_node_hosts()))
 
     def _quantastor_node_names(
         self, raw_data: TrueNASRawData | None = None, *, slot_view: SlotView | None = None,
@@ -12994,12 +12996,17 @@ class InventoryService(
                 node: [row.get("name"), *self._admit_quantastor_system_hosts(row)[0], *gateways.get(node, [])]
                 for row in raw_data.systems if (node := normalize_value_text(row.get("id")))
             }
-        configured = collection_destination_plan(self.system).quantastor_node_hosts
         in_bay = slot_view.raw_status.get("quantastor_ssh_hosts_by_system_id") if slot_view else None
         return NodeNames(
             self._normalize_host_identity, self._quantastor_learned_names,
-            *({node: [host]} for node, host in (*configured, *(in_bay or {}).items())),
+            *({node: [host]} for hosts in (self._quantastor_known_node_hosts(), in_bay or {}) for node, host in hosts.items()),
         )
+
+    def _quantastor_known_node_hosts(self) -> dict[str, str]:
+        """The configured node hosts, without node IDs that the appliance does not have."""
+        learned = self._quantastor_learned_names
+        configured = collection_destination_plan(self.system).quantastor_node_hosts
+        return {node: host for node, host in configured if not learned or node in learned}
 
     def _configured_quantastor_host_for_system(
         self,
@@ -13429,10 +13436,11 @@ class InventoryService(
             return None
         # A bare address or host name is read directly; only a configured
         # URL-like value is URL-parsed, and an unparseable one has no identity.
-        reported = _parse_reported_host(host)
-        if reported is not None:
-            return reported
-        return configured_url_hostname(host)
+        identity = _parse_reported_host(host) or configured_url_hostname(host)
+        try:
+            return str(ipaddress.ip_address(identity or ""))  # One spelling per IPv6 address.
+        except ValueError:
+            return identity
 
     _merge_quantastor_ses_candidate = staticmethod(merge_ses_candidate)
 

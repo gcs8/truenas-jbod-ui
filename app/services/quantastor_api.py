@@ -179,9 +179,11 @@ class QuantastorRESTClient:
         list, or rows keyed by ID. Such rows must name their ID and their node,
         pool or cluster, so that a gateway's error object is never one of them.
         """
+        if cls._is_error_payload(payload):
+            return None
         if cls._is_valid_collection_payload(payload):
             return cls._ensure_list(payload)
-        if not isinstance(payload, dict) or cls._is_error_payload(payload):
+        if not isinstance(payload, dict):
             return None
         wrapped = [key for key in SUPPORTED_COLLECTION_KEYS if key in payload]
         content = payload[wrapped[0]] if len(wrapped) == 1 else payload
