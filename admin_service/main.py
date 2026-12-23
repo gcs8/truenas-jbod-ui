@@ -107,7 +107,6 @@ def create_app() -> FastAPI:
         redoc_url=None,
         lifespan=lifespan,
     )
-
     install_managed_config(app, admin_settings)
 
     @app.middleware("http")
