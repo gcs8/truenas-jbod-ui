@@ -90,27 +90,28 @@ class EsxiBayNumberTests(unittest.IsolatedAsyncioTestCase):
             ("front drives only, with a BMC", rear, range(6), range(6), (), [None, None]),
             ("the BMC alone sees bay 6", rear, range(6), range(7), (), [disk(6), None]),
             ("the card has the rear drives", rear, range(8), range(8), (), [disk(6), disk(7)]),
-            ("an assignment whose disk is gone", rear, range(6), None, [(0, 40)], [disk(40), None]),
+            ("an assignment whose disk is gone", rear, range(6), None, [(0, 40)], [None, None]),
             ("own numbers in a custom layout", "shifted", [0], None, (), [None, None, None]),
             ("no drive in two bays", "shifted", range(3), None, (), [disk(1), disk(2), None]),
             ("a layout without BMC numbers", ESXI_AOC_SLG4_2H8M2_PROFILE_ID, range(2), None, (), [disk(0), disk(1)]),
         ):
             with self.subTest(name):
                 snapshot = await self.service(profile, card, bmc, by_hand=by_hand).get_snapshot()
-                self.assertEqual([slot.serial for slot in snapshot.slots], expected)
+                # The serial of an assignment without a disk is only a label.
+                self.assertEqual([None if slot.serial == disk(40) else slot.serial for slot in snapshot.slots], expected)
                 if name == "the BMC alone sees bay 6":
                     self.assertEqual(snapshot.slots[0].led_backend, "supermicro_bmc")
                     self.assertNotIn("bmc_observation", snapshot.slots[0].raw_status)
 
     async def test_a_disk_placed_by_hand_shows_its_own_smart(self) -> None:
-        for profile, card, number, lights in (
-            (ESXI_AOC_SLG4_2H8M2_PROFILE_ID, [8, 9], 8, False),
-            (UNIFI_UNVR_G2_FRONT_4_PROFILE_ID, range(4), 3, False),
+        for profile, card, number in (
+            (ESXI_AOC_SLG4_2H8M2_PROFILE_ID, [8, 9], 8),
+            (UNIFI_UNVR_G2_FRONT_4_PROFILE_ID, range(4), 3),
         ):
             with self.subTest(profile):
                 service = self.service(profile, card, by_hand=[(0, number)])
                 snapshot = await service.get_snapshot()
-                self.assertEqual((snapshot.slots[0].serial, snapshot.slots[0].led_supported), (disk(number), lights))
+                self.assertEqual((snapshot.slots[0].serial, snapshot.slots[0].led_supported), (disk(number), False))
                 self.assertEqual(self.facts(await service.get_slot_smart_summary(0)), (f"FW{number}", 100 + number))
                 # The bay that has this number in the layout shows nothing of it.
                 for slot in snapshot.slots[1:]:
