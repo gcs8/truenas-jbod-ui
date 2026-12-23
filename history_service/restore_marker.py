@@ -272,12 +272,15 @@ def _separate(kept: Path, target: Path) -> None:
     _fsync_directory(kept.parent)
 
 
-def _remove_named(folders: Iterable[Path], attempt_id: str, parts: Collection[str]) -> None:
+def _remove_named(
+    folders: Iterable[Path], attempt_id: str, parts: Collection[str], *, retired: bool = False,
+) -> None:
     """Remove what one restore left next to its targets. Its ID is in every name."""
     for folder in folders:
         # A finished restore first moves what it deletes into a folder of its own.
-        retired = f"{restore_remainders.PREFIX}*/"
-        for path in [found for place in ("", retired) for found in folder.glob(f"{place}.*{attempt_id}*")]:
+        # The recovery command only reports those; a complete new restore replaces them.
+        places = ("", f"{restore_remainders.PREFIX}*/") if retired else ("",)
+        for path in [found for place in places for found in folder.glob(f"{place}.*{attempt_id}*")]:
             if not any(part in path.name for part in parts):
                 continue
             try:
@@ -407,7 +410,8 @@ class RestoreMarker:
     def _discard_leftovers(self, attempt: Attempt) -> None:
         # The marker lies where others can write too. Only its ID is used, and
         # only next to this restore's own targets.
-        _remove_named({target.parent for target in self.targets}, attempt.id, (".previous-", ".restore-", ".next-", "-import-seal-"))
+        _remove_named({target.parent for target in self.targets}, attempt.id,
+                      (".previous-", ".restore-", ".next-", "-import-seal-"), retired=True)
         if self.history in self.targets:
             for copy in self.history.parent.glob(f".history-replacement-*/.{self.history.name}.*.restore"):
                 with suppress(OSError):

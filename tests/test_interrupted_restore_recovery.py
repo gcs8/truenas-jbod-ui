@@ -819,7 +819,7 @@ class InterruptedRestoreRecoveryTests(unittest.TestCase):
                             size = os.fstat(fd).st_size
                             assert size > 1
                             os.ftruncate(fd, 0 if event == "empty-write" else size // 2)
-                        kind = ("folder" if folder else "journal" if path == activation_pending_path(target.hot)
+                        kind = ("folder" if folder else "journal" if activation_pending_path(target.hot).name in path.name
                                 else "seal" if "import-seal" in path.name else "stage")
                         observed.write_text(kind)
                         os._exit(CRASH_EXIT)
