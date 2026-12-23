@@ -62,6 +62,7 @@ from history_service.refresh_auth import (
 from history_service.startup import (
     DEFAULT_ATTEMPTS,
     DEFAULT_INITIAL_BACKOFF_SECONDS,
+    HistoryStartupBusy,
     HistoryStartupError,
     open_history_store_with_retries,
 )
@@ -163,6 +164,8 @@ def load_history_runtime(
         loaded, opened = open_history_runtime(**kwargs)  # type: ignore[arg-type]
     except HistoryStartupError as exc:
         return HistorySettings(), None, exc.reason
+    except HistoryStartupBusy:
+        raise SystemExit(1) from None  # Logged. A restart helps here, a traceback does not.
     return loaded, opened, None
 
 
