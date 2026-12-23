@@ -21,6 +21,11 @@ from history_service.diagnostics import RETENTION_FAILURE_SENTENCES, HistorySour
 from history_service.domain import isoformat_utc
 from history_service.segment_catalog import MIGRATION_PENDING_MARKER
 from history_service.store import HistoryStore
+from history_service.storcli_unread import storcli_unread_text
+
+# One disk that was read on ESXi before StorCLI went away; the pass runs at the real time.
+ESX_DISK_UNREAD = (r"^1 disk on esx can't be read because StorCLI is missing there\. "
+                   r"Last read on [A-Z][a-z]{2} \d{1,2} \(UTC\)\. Install StorCLI on the host\.$")
 
 
 def _collector(**settings: Any) -> HistoryCollector:
@@ -119,14 +124,14 @@ class DegradedDefinitionTests(unittest.TestCase):
         with (patch.object(restarted, "_enumerate_scopes", return_value=[esx_missing, nvr]),
               patch.object(restarted, "_fetch_smart_summaries", side_effect=smart)):
             asyncio.run(restarted.run_once(force_fast=True, include_due_intervals=False))
-        self.assertEqual(restarted.degraded_reason(), "Some history inventory scopes were unavailable; collection was partial.")
+        self.assertRegex(restarted.degraded_reason() or "", ESX_DISK_UNREAD)
         self.assertIsNone(restarted.last_smart_evidence_at)
         self.assertIsNone(restarted.last_smart_failure_evidence_at)
         self.assertIsNone(restarted.last_temperature_evidence_at)
 
         with patch.object(restarted, "_enumerate_scopes", return_value=[esx_missing, nvr]):
             asyncio.run(restarted.run_once(include_due_intervals=False))
-        self.assertEqual(restarted.degraded_reason(), "Some history inventory scopes were unavailable; collection was partial.")
+        self.assertRegex(restarted.degraded_reason() or "", ESX_DISK_UNREAD)
 
         with (patch.object(restarted, "_enumerate_scopes", return_value=[esx_ok, nvr]),
               patch.object(restarted, "_fetch_smart_summaries", side_effect=smart)):
@@ -246,14 +251,14 @@ class DegradedDefinitionTests(unittest.TestCase):
         with (patch.object(collector, "_enumerate_scopes", return_value=[esx_missing, nvr]),
               patch.object(collector, "_fetch_smart_summaries", side_effect=smart_hot)):
             asyncio.run(collector.run_once(force_fast=True, include_due_intervals=False))
-        self.assertEqual(collector.degraded_reason(), "Some history inventory scopes were unavailable; collection was partial.")
+        self.assertRegex(collector.degraded_reason() or "", ESX_DISK_UNREAD)
         self.assertIsNone(collector.last_max_temperature_celsius)
         self.assertIsNone(collector.last_temperature_evidence_at)
         self.assertIsNone(collector.last_smart_evidence_at)
 
         with patch.object(collector, "_enumerate_scopes", return_value=[esx_missing, nvr]):
             asyncio.run(collector.run_once(include_due_intervals=False))
-        self.assertEqual(collector.degraded_reason(), "Some history inventory scopes were unavailable; collection was partial.")
+        self.assertRegex(collector.degraded_reason() or "", ESX_DISK_UNREAD)
 
         with (patch.object(collector, "_enumerate_scopes", return_value=[esx_ok, nvr]),
               patch.object(collector, "_fetch_smart_summaries", side_effect=smart_hot)):
@@ -752,6 +757,41 @@ class MissingStorCLISkippedScopeTests(unittest.IsolatedAsyncioTestCase):
         self.now += timedelta(minutes=5)
         await self._pass()
         self.assertEqual(self.collector.degraded_reason(), self.PARTIAL)
+
+    async def test_disks_lost_with_storcli_are_named_with_their_last_reading(self):
+        self.now = datetime(2030, 9, 23, tzinfo=timezone.utc)
+        self.slot_overrides["esx"] = [
+            {"slot": slot, "present": slot < 2, "serial": f"TESTSER-esx-{slot}" if slot < 2 else None,
+             "state": "healthy" if slot < 2 else "empty"} for slot in range(3)
+        ]
+        self.ssh["esx"].update(ok=True, required_ok=True)
+        self.smart_summary = {"available": False}
+        await self._pass(force_fast=False, force_slow=False)
+        self.ssh["esx"].update(ok=False, required_ok=False, unavailable_reason="storcli_missing")
+        lost = "2 disks on Synthetic ESXi can't be read because StorCLI is missing there. Last read on Sep 23{} (UTC). Install StorCLI on the host."
+        for later, year in ((timedelta(days=91), ""), (timedelta(days=120), ", 2030")):
+            self.now = datetime(2030, 9, 23, tzinfo=timezone.utc) + later
+            await self._pass(force_fast=False, force_slow=False)
+            self.assertEqual(self.collector.degraded_reason(), lost.format(year))
+        # Another failure of the same pass is still said, and said first.
+        self.extra_enclosures["nvr"] = "nvr-rear"
+        self.unreachable.add(("nvr", "nvr-rear"))
+        for _ in range(2):
+            await self._pass(force_fast=False, force_slow=False)
+            self.assertEqual(self.collector.degraded_reason(), f"{self.PARTIAL} {lost.format(', 2030')}")
+
+    def test_the_lost_disks_are_counted_per_host_with_the_newest_reading_of_a_renamed_shelf(self):
+        store = MagicMock()
+        store.list_scopes.return_value = [
+            {"system_id": system, "enclosure_key": "bay", "last_seen_at": read} for system, read in (
+                ("a", "2030-12-20T23:30:00-05:00"), ("a", "2030-10-01T00:00:00+00:00"), ("b", "2030-11-05T00:00:00+00:00"))
+        ]
+        store.get_slot_states.side_effect = lambda system, _shelf: {0: f"disk of {system}"}
+        scopes = [MagicMock(system_id=system, system_label="Same name", enclosure_id="bay") for system in ("a", "b")]
+        text = storcli_unread_text(store, [(scope, "storcli_missing") for scope in scopes], {"disk of a", "disk of b"}, str,
+                                   datetime(2030, 12, 23, tzinfo=timezone.utc))
+        lost = "1 disk on Same name can't be read because StorCLI is missing there. Last read on "
+        self.assertEqual(text, f"{lost}Dec 21 (UTC). {lost}Nov 5 (UTC). Install StorCLI on the hosts.")
 
 
 if __name__ == "__main__":

@@ -31,6 +31,7 @@ from history_service.scope_enumeration import (
     build_storage_view_scopes,
     can_reuse_root_snapshot,
     fresh_read_key,
+    scope_activity_label,
     scope_skip_reason,
     skip_entry,
     skipped_scope_entry,
@@ -71,6 +72,7 @@ from history_service.domain import (
 from history_service.backup_scheduler.service import read_archive_status
 from history_service.migration_lock import HistoryWriteLockBusy
 from history_service.scheduled_backup import read_scheduled_backup_status
+from history_service.storcli_unread import storcli_unread_text
 from history_service.store import (
     HistoryIndexBuildCancelled,
     HistoryIndexBuildSpaceError,
@@ -512,7 +514,7 @@ class HistoryCollector:
         for scope_index, scope in enumerate(scopes, start=1):
             self._raise_if_stopping()
             self._enter_failure_stage("slot_state_write", scope.system_id)
-            scope_label = self._scope_activity_label(scope)
+            scope_label = scope_activity_label(scope)
             self._set_collection_activity(f"recording {scope_label} ({scope_index}/{len(scopes)})")
             skip_reason = skip_reasons[scope_index - 1]
             if skip_reason is not None:
@@ -871,9 +873,10 @@ class HistoryCollector:
         if not root_only:
             if not has_trusted_scopes and untrusted_scopes:
                 self._scope_collection_degraded_reason = "No bays could be read because StorCLI is not installed on ESXi."
-            elif storcli_unread - (self._smart_failure_by_disk.keys() & self._smart_temperature_by_disk.keys()):
-                self._scope_collection_degraded_reason = (
-                    "Some history inventory scopes were unavailable; collection was partial."
+            elif unread := storcli_unread - (self._smart_failure_by_disk.keys() & self._smart_temperature_by_disk.keys()):
+                other = f"{self._scope_collection_degraded_reason} " if enumeration_failed else ""
+                self._scope_collection_degraded_reason = other + storcli_unread_text(
+                    self.store, zip(scopes, skip_reasons, strict=True), unread, self._smart_evidence_disk_key, run_started,
                 )
             elif not enumeration_failed:
                 self._scope_collection_degraded_reason = None
@@ -1947,12 +1950,6 @@ class HistoryCollector:
         if started_at.tzinfo is None:
             started_at = started_at.replace(tzinfo=timezone.utc)
         return max(0, int((utcnow() - started_at.astimezone(timezone.utc)).total_seconds()))
-
-    @staticmethod
-    def _scope_activity_label(scope: ScopeSnapshot) -> str:
-        system_label = scope.system_label or scope.system_id or "unknown system"
-        enclosure_label = scope.enclosure_label or scope.enclosure_id or "default view"
-        return f"{system_label} / {enclosure_label}"
 
     def _record_slot_changes(self, slot_records: list[SlotStateRecord], observed_at: str) -> None:
         suppressed_topology_degradations = 0
