@@ -101,6 +101,10 @@ class DeploymentError(RuntimeError):
     """A bounded update, verification, or rollback failure."""
 
 
+class _NonzeroRestartError(DeploymentError):
+    """First pre-probe runtime check observed a nonzero restart count."""
+
+
 class RetentionTotalsUnavailable(DeploymentError):
     """The inventory answered normally but its summary has no retention totals."""
 
@@ -1623,6 +1627,7 @@ def _verify_runtime(
     *,
     run: RunCommand,
     probe: Probe,
+    disallowed_containers: dict[str, str] | None = None,
 ) -> JsonObject:
     compose_names = [str(item["live"]) for item in receipt["compose_files"]]
     profiles = [str(value) for value in receipt["profiles"]]
@@ -1635,7 +1640,7 @@ def _verify_runtime(
     deadline = time.monotonic() + 120
     container_ids: dict[str, str] = {}
 
-    def inspect_runtime() -> list[JsonObject]:
+    def inspect_runtime(*, allow_untouched_signal: bool = False) -> list[JsonObject]:
         running = sorted(_parse_lines(run([*prefix, "ps", "--services", "--status", "running"], cwd=root)))
         if running != sorted(services):
             raise DeploymentError(f"running service set does not match the recorded service set: {running!r}")
@@ -1647,6 +1652,10 @@ def _verify_runtime(
             container = containers[0]
             if container_ids.setdefault(service, container) != container:
                 raise DeploymentError(f"service container identity changed during readiness: {service}")
+            if disallowed_containers and disallowed_containers.get(service) == container:
+                raise DeploymentError(
+                    f"rollback recovery did not obtain a fresh container instance: {service}"
+                )
             row = {"service": service, **_inspect_container(run, root, container)}
             _validate_container_compose_contract(row, root, str(receipt["project_name"]), compose_names)
             if row["status"] != "running":
@@ -1656,12 +1665,15 @@ def _verify_runtime(
             if row["health"] not in {"", "starting", "healthy"}:
                 raise DeploymentError(f"service health did not converge: {service}")
             if row["restart_count"] != 0:
-                raise DeploymentError(f"service restart count is nonzero after activation: {service}")
+                error_cls = _NonzeroRestartError if allow_untouched_signal else DeploymentError
+                raise error_cls(f"service restart count is nonzero after activation: {service}")
             rows.append(row)
         return rows
 
+    first_check = True
     while True:
-        runtime_rows = inspect_runtime()
+        runtime_rows = inspect_runtime(allow_untouched_signal=first_check)
+        first_check = False
         starting = [row["service"] for row in runtime_rows if row["health"] == "starting"]
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -1684,6 +1696,56 @@ def _verify_runtime(
     if any(row["health"] == "starting" for row in runtime_rows):
         raise DeploymentError("service health regressed to starting after readiness")
     return {"image": image, "image_id": expected_image_id, "services": runtime_rows, "health_urls": receipt["health_urls"]}
+
+
+def _untouched_restarted_services(
+    root: Path,
+    receipt: JsonObject,
+    image: str,
+    *,
+    run: RunCommand,
+) -> dict[str, str]:
+    previous_by_service = {str(row["service"]): row for row in receipt["previous_services"]}
+    if not any(int(row["restart_count"]) > 0 for row in previous_by_service.values()):
+        return {}
+    compose_names = [str(item["live"]) for item in receipt["compose_files"]]
+    profiles = [str(value) for value in receipt["profiles"]]
+    services = [str(value) for value in receipt["services"]]
+    prefix = _compose_prefix(root, str(receipt["project_name"]), compose_names, profiles)
+    expected_image_id = _image_id(run, root, image)
+    running = sorted(_parse_lines(run([*prefix, "ps", "--services", "--status", "running"], cwd=root)))
+    if running != sorted(services):
+        return {}
+    stale: dict[str, str] = {}
+    for service in services:
+        containers = _parse_lines(run([*prefix, "ps", "-q", service], cwd=root))
+        if len(containers) != 1:
+            return {}
+        row = {"service": service, **_inspect_container(run, root, containers[0])}
+        try:
+            _validate_container_compose_contract(row, root, str(receipt["project_name"]), compose_names)
+        except DeploymentError:
+            return {}
+        if (
+            row["status"] != "running"
+            or row["image_id"] != expected_image_id
+            or row["health"] not in {"", "starting", "healthy"}
+        ):
+            return {}
+        if row["restart_count"] == 0:
+            continue
+        prev = previous_by_service[service]
+        if (
+            row["container"] == prev["container"]
+            and row["image_id"] == prev["image_id"]
+            and row["health"] in {"", "healthy"}
+            and row["restart_count"] == prev["restart_count"]
+            and int(prev["restart_count"]) > 0
+        ):
+            stale[service] = str(prev["container"])
+        else:
+            return {}
+    return stale
 
 
 def _restore_previous(
@@ -1753,7 +1815,23 @@ def _restore_previous(
     run([*prefix, "pull", *services], cwd=root)
     _verify_inputs(root, identity, expected, mismatch)
     run([*prefix, "up", "-d", *services], cwd=root)
-    result = _verify_runtime(root, receipt, str(receipt["previous_image"]), run=run, probe=probe)
+    previous_image = str(receipt["previous_image"])
+    try:
+        result = _verify_runtime(root, receipt, previous_image, run=run, probe=probe)
+    except _NonzeroRestartError:
+        stale = _untouched_restarted_services(root, receipt, previous_image, run=run)
+        if not stale:
+            raise
+        _verify_inputs(root, identity, expected, mismatch)
+        run([*prefix, "up", "-d", "--force-recreate", "--no-deps", *stale], cwd=root)
+        result = _verify_runtime(
+            root,
+            receipt,
+            previous_image,
+            run=run,
+            probe=probe,
+            disallowed_containers=stale,
+        )
     _verify_inputs(root, identity, expected, mismatch)
     receipt["status"] = "rolled_back"
     receipt["result"] = result

@@ -3231,19 +3231,9 @@
     if (logicalIndex < 0) {
       return "";
     }
-    const preferredDevice = storageView?.binding?.device_names?.[logicalIndex];
-    if (preferredDevice) {
-      return preferredDevice;
-    }
-    const preferredSerial = storageView?.binding?.serials?.[logicalIndex];
-    if (preferredSerial) {
-      return preferredSerial;
-    }
-    const preferredAddress = storageView?.binding?.pcie_addresses?.[logicalIndex];
-    if (preferredAddress) {
-      return preferredAddress;
-    }
-    return "";
+    // The page's order, saved_values() on the server: serials, then addresses, then names.
+    const { serials, pcie_addresses: addresses, device_names: names } = storageView?.binding || {};
+    return serials?.[logicalIndex] || addresses?.[logicalIndex] || names?.[logicalIndex] || "";
   }
 
   function collectStorageViewMeta(storageView) {
@@ -6687,7 +6677,7 @@
       const payload = await fetchJson(url, options);
       requireMutationResult(validBackupRestoreResult(payload), "backup restore");
       const kept = Array.isArray(payload.set_aside_history_files) ? payload.set_aside_history_files.filter(Boolean) : [];
-      const detail = kept.length ? ` Set aside damaged history files: ${kept.join(", ")}.` : "";
+      const detail = [kept.length && `Set aside damaged history files: ${kept.join(", ")}.`, payload.history_follow_up].filter(Boolean).map((note) => ` ${note}`).join("");
       return { ...payload, restoreDetail: detail };
     } catch (error) {
       // An ok:false 2xx is not the route's documented pre-apply refusal.
@@ -7923,7 +7913,7 @@
       if (!outcome.ok) {
         setBanner(`Full backup imported from ${file.name}, but ${outcome.sentence} Use the Start button in the import result.${extraDetail}`, "error");
       } else if (extraDetail) {
-        setBanner(`Full backup imported from ${file.name}.${extraDetail}`, "info");
+        setBanner(`Full backup imported from ${file.name}.${extraDetail}`, payload.history_follow_up ? "warning" : "info");
       } else {
         setBanner(`Full backup imported from ${file.name}.`, "success");
       }
