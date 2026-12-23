@@ -24,7 +24,7 @@ planned_groups() {
         {
             hit=(($1 in given) || ($3 in given))
             n=split($4, list, ","); for (i=1;i<=n;i++) if (list[i] == user) hit=1
-            if (hit) print $1 ":" $3
+            if (hit && $1 !~ / /) print $1 ":" $3
         }')
     groups=$(printf '%s\n' "$planned" | cut -d: -f1 | tr '\n' ' ')
     gids=$(printf '%s\n' "$planned" | cut -d: -f2 | tr '\n' ' ')
@@ -107,7 +107,8 @@ create_account() {
     # userdel would also drop older entries for this name, so keep the account if there are any.
     name_used=0
     if grep -Eqs "(^|[:,])$svc_user([:,]|\$)" /etc/group /etc/gshadow /etc/shadow /etc/subuid /etc/subgid; then name_used=1; fi
-    base=$(useradd -D 2>/dev/null | sed -n 's/^HOME=//p')
+    base=$(useradd -D 2>/dev/null) || base=HOME=/home
+    base=$(printf '%s\n' "$base" | sed -n 's,/*$,,; s/^HOME=//p')
     planned_home=$base/$svc_user
     home_dir=$planned_home
     # home_listing stays empty unless the new folder is provably this run's own.
@@ -128,7 +129,7 @@ create_account() {
 """
 
 _PATH = r"/[A-Za-z0-9_.@+/-]{1,512}"
-_LEFT = re.compile(rf"TNJ_LEFT=(account|listed_account|created|saved|(?:key|folder|home|mail|sudo_file|sudo_backup|archive):{_PATH})")
+_LEFT = re.compile(rf"TNJ_LEFT=(account|listed_account|created|saved|saved_key|(?:key|folder|home|mail|sudo_file|sudo_backup|archive):{_PATH})")
 
 
 def setup_notes(stdout: str, platform: str, user: str, *, refused: bool, home: str | None = None) -> str:
@@ -150,6 +151,7 @@ def setup_notes(stdout: str, platform: str, user: str, *, refused: bool, home: s
                        "If you don't need it, delete the user in Accounts > Users, then the folder.",
             "saved": f"The SSH key and the sudo commands, already saved for {user}. If you don't want them, edit the user in "
                      "Credentials > Users: remove this app's key and clear Allowed sudo commands with no password.",
+            "saved_key": f"The SSH key, already saved for {user}. If you don't want it, remove it from the user in Credentials > Users.",
             "key": f"This app's SSH key. Delete its line in {path}",
             "folder": f"The folder {path}. If it isn't needed, empty it and run as root: rmdir {path}",
             "home": f"The home folder {path}. Check that it holds nothing you need, then run as root: rm -r {path}",
@@ -164,7 +166,7 @@ def setup_notes(stdout: str, platform: str, user: str, *, refused: bool, home: s
         notes += "\nStill on the host:\n- " + "\n- ".join(left) + "\nThen run Check setup again."
     if "TNJ_UNDO=done" in lines:
         return notes if left else notes + "\nNothing from this run is left on the host."
-    if refused:
+    if refused and platform in {"core", "scale"}:
         return notes
     # No report came back, so nothing is known about what the host kept.
     where = {

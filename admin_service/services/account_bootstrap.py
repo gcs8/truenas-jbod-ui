@@ -706,7 +706,7 @@ class ServiceAccountBootstrapService:
                     f'[ -d "$dir" ] && [ -w "$dir" ] && [ -x "$dir" ] || {_refusal_command("sudo_includedir_unwritable")}',
                     # Build the same rules as setup and drop them. Without writes this sends nothing to a shelf.
                     'if [ "$sudo_mode" = exact ]; then (',
-                    self._exact_sudo_script(user, payload.platform, mdadm=True, writes=False),
+                    self._exact_sudo_script(user, payload.platform, mdadm=payload.platform == "linux", writes=False),
                     ') >/dev/null; fi',
                 ])
         if payload.platform in {"core", "scale"}:
@@ -1067,7 +1067,7 @@ class ServiceAccountBootstrapService:
                 'case "$midclt_payload" in restricted:*) echo TNJ_KEY_RESTRICTED=1; midclt_payload=${midclt_payload#restricted:} ;; esac',
                 'midclt call user.update "$svc_id" "$midclt_payload" >/dev/null 2>&1 || '
                 + _refusal_command(f"{payload.platform}_update_failed"),
-                *(["echo TNJ_LEFT=saved"] if payload.platform == "scale" else []),
+                *([f"echo TNJ_LEFT={'saved' if payload.install_sudo_rules else 'saved_key'}"] if payload.platform == "scale" else []),
             ])
         else:
             # Last of all: a setup that stops earlier never leaves a key behind.

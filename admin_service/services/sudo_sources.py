@@ -118,8 +118,18 @@ scan_grants() {
         grep -Fxq "$file: parsed OK" "$policy_check" || continue
         summary=$(timeout 3 awk -v managed="$managed" -v user="$svc_user" -v uid="$uid" -v groups="$groups" -v gids="$gids" -v new="$new" -v mode="$sudo_mode" -v patterns="${managed_patterns:-}" '
 """ + _DISPLAY + r"""
-            # For a new account, only a rule for every host that names it or its group is certain.
-            function review(spec,sure) { admin=0; commands(spec); if (new && admin && sure) certain=1 }
+            # May this line refuse a new account? Only if all of it is plain: one user field that is the
+            # account, its group or ALL, then every host, then commands. The rest is a note, and setup asks sudo.
+            function applies(line) {
+                if (!new || pieces || line !~ /^[ \t]*[^ \t]+[ \t]+ALL[ \t]*=/) return 0
+                if ($1 != user && $1 != "ALL" && !($1 ~ /^%#[0-9]+$/ && index(" " gids " ", " " substr($1,3) " ")) &&
+                    !($1 ~ /^%[A-Za-z0-9_.-]+$/ && index(" " groups " ", " " substr($1,2) " "))) return 0
+                sub(/^[^=]*=/, ",", line)
+                gsub(/,[ \t]*\([A-Za-z0-9_.%, \t:!-]*\)/, ",", line)
+                while (gsub(/,[ \t]*[A-Z]+:/, ",", line)) continue
+                return line !~ /[^A-Za-z0-9_.\/*!, \t-]/
+            }
+            function review(spec,line) { admin=0; commands(spec); if (admin && applies(line)) certain=1 }
             function rejection(spec,    n,words,i,arg) {
                 if (spec ~ /^[ \t]*Defaults/) return "defaults"
                 if (index(spec,prefix)!=1) return "prefix"
@@ -142,7 +152,7 @@ scan_grants() {
                 }
                 return ""
             }
-            function inspect(line,    reason,relevant) {
+            function inspect(line,    reason,relevant,spec) {
                 $0=line
                 if ($0 == "Defaults:" user " !requiretty") { mentioned=1; return }
                 if (managed && index($0,prefix)==1 && substr($0,length(prefix)+1) ~ /^JBODMAP_(LINUX|QUANTASTOR)_CMDS$/) {
@@ -153,7 +163,7 @@ scan_grants() {
                 }
                 reason=rejection($0)
                 if (!reason) {
-                    grant=1; mentioned=1; review(substr($0,length(prefix)+1), 1); return
+                    grant=1; mentioned=1; review(substr($0,length(prefix)+1), line); return
                 }
                 if (!complex) complex=reason
                 relevant=0
@@ -162,7 +172,8 @@ scan_grants() {
                     ($1 ~ /^%/ && index(" " groups " ", " " substr($1,2) " "))) {
                     mentioned=1; relevant=1
                 }
-                if (relevant && sub(/^[^=]*=[ \t]*/, "")) review($0, line ~ /^[^ \t,:!]+[ \t]+ALL[ \t]*=/)
+                spec=$0
+                if (relevant && sub(/^[^=]*=[ \t]*/, "", spec)) review(spec, line)
             }
             function flush() {
                 if (overflow) mentioned=1

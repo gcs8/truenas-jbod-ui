@@ -55,7 +55,7 @@ elif name == "id":
            "-G": " ".join(g[2] for g in groups)}[args[0]])
 elif name == "useradd":
     if args == ["-D"]:
-        print(f"GROUP=100\nHOME={root}/home\nSKEL=/etc/skel"); sys.exit()
+        print(f"GROUP=100\nHOME={root}/home{'/' * ('slash' in faults)}\nSKEL=/etc/skel"); sys.exit()
     user, home = args[-1], root / "home" / args[-1]
     gid = "100"
     if "USERGROUPS_ENAB yes" in (root / "etc/login.defs").read_text():
@@ -207,6 +207,28 @@ class CheckMatchesSetupTests(PretendHost):
                     self.assertIn("NOPASSWD", (self.root / MANAGED).read_text())
                     self.assertEqual([p.name for p in (self.root / "etc/sudoers.d").iterdir()], ["truenas-jbod-ui-jbodmap"])
 
+    def test_only_a_rule_that_surely_applies_refuses_a_new_account(self):
+        # What sudo makes of these lines was read with visudo -cf and cvtsudoers 1.9.15.
+        sure = ("  jbodmap ALL=ALL", "%users ALL=(ALL:ALL) NOPASSWD:SETENV: ALL, !/bin/su", "%users ALL=(root) /bin/ls, (bob) NOEXEC: ALL",
+                "%users ALL=(root) NOPASSWD: /usr/bin/*", "jbodmap ALL=(root) NOPASSWD: /usr/local/bin/")
+        notes = (
+            "alice ALL=(root, jbodmap, staff) ALL",
+            "root ALL=(ALL:ALL) ALL # jbodmap",
+            "alice ALL=(root) NOPASSWD: /usr/local/bin/check jbodmap, /usr/local/bin/",
+            "jbodmap ALL=(root) /bin/ls : otherhost=(ALL) /bin/id, ALL",
+            "jbodmap ALL=(root) NOPASSWD: /usr/sbin/smartctl -x /dev/sda # disk 1, ALL others",
+            "+jbodmap ALL=(ALL) ALL", "#100 ALL=(ALL) ALL", "%:users ALL=(ALL) ALL", "%#1000 ALL=(ALL) ALL", "ALL, !jbodmap ALL=(ALL) ALL",
+            "jbodmap ALL, !thishost=(ALL) ALL", "jbodmap ALL=(ALL) !ALL", "jbodmap ALL=(root) /bin/echo x\\, /usr/bin/",
+            "jbodmap ALL=(ALL) NOTAFTER=20200101000000Z ALL", "alice ALL=(ALL) \\\n ALL\njbodmap ALL=(root) /bin/ls",
+        )
+        for lines, refused in ((sure, True), (notes, False)):
+            for line in lines:
+                with self.subTest(line=line):
+                    # Main refuses a continued line in /etc/sudoers itself, so that one goes into sudoers.d.
+                    self.build(own_group=False, **{"fragment" if "\\\n" in line else "sudoers": line + "\n"})
+                    report = self.service.preflight(self.request())
+                    self.assertEqual(report.get("code"), "linux_admin" if refused else None, report)
+
     def test_scale_23_10_leaves_out_an_empty_key(self):
         scale = bootstrap.BootstrapRemoteExecTests("test_bare_version_number_on_linux_is_not_mistaken_for_scale")
         scale.setUp()
@@ -251,6 +273,9 @@ class CheckMatchesSetupTests(PretendHost):
         scale.setUp()
         self.addCleanup(scale.doCleanups)
         _, payload, _ = scale.scale_fixture()
+        self.assertNotIn("sudo", setup_notes("TNJ_LEFT=saved_key", "scale", "jbodmap", refused=True))
+        script = scale.service._build_remote_script(payload.model_copy(update={"install_sudo_rules": False}), SYNTHETIC_PUBLIC_KEY)
+        self.assertIn("echo TNJ_LEFT=saved_key\n", script)
         scale.drift = {"sudo_commands_nopasswd": []}
         with self.assertRaisesRegex(ValueError, "Still on the host:\n- The SSH key and the sudo commands, already saved for jbodmap"):
             scale.service.bootstrap_service_account(payload)
@@ -260,7 +285,7 @@ class StoppedSetupTests(PretendHost):
     def test_removes_exactly_what_this_run_made(self):
         hosts = {
             "new account": {"fragment": HIDDEN_RULE},
-            "home folder was there": {"fragment": HIDDEN_RULE, "home": True},
+            "home folder was there": {"fragment": HIDDEN_RULE, "home": True, "faults": "slash"},
             "last sudo check fails": {"faults": "visudo"},
             "last sudo check fails, account was there": {"faults": "visudo", "account": True, "keys": "ssh-ed25519 OTHER me\n"},
             "last sudo check fails, no sudoers.d": {"faults": "visudo", "account": True, "include": False},
@@ -322,6 +347,8 @@ class StoppedSetupTests(PretendHost):
         self.run_script = lost
         message, _, _ = self.stopped()
         self.assertIn("Setup may have stopped halfway", message)
+        # Killed between the refusal and the end of the undo.
+        self.assertIn("Setup may have stopped halfway", setup_notes("", "linux", "jbodmap", refused=True))
         self.assertNotIn("Nothing from this run", message)
 
 
