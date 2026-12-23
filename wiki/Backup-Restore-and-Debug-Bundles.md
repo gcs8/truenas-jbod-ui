@@ -613,8 +613,10 @@ that each hold half of the old one do not replace it.
   optional files are not counted.
 - **When older copies stay because of what they contain,** the Backups page says
   so. If the newest backup in a place lacks something an older one there has, it
-  names the place and what is missing. It also says how many older copies stay
-  because newer ones are not known to contain everything in them. This is a
+  names the place and what is missing. If no older copy with it passed its last
+  check, it says that instead: run **Verify** to see whether one can be used. It
+  also says how many older copies stay listed because newer ones are not known to
+  contain everything they had. This is a
   notice, not a problem: `/healthz` does not change. If you removed a file on
   purpose, you can ignore it. The older copies and the notice stay until newer
   backups contain that file again.
