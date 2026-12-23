@@ -77,14 +77,16 @@ These are still open. All of them except #2077 are also in v0.24.7.
 - A disk is not counted as failed if smartctl reports it only as text, such as `FAILED!`. The disk's own page shows the text. [#2072](https://github.com/gcs8/truenas-jbod-ui/issues/2072)
 - If the History folder is empty at a start, for example because its drive isn't mounted, the app starts a new History and doesn't say so. After a few nights the backup scheduler has replaced the good backups; the one-shot job keeps them. **Keep a full backup in a place that the app doesn't clean up, and look at the History page after every restart.** If the old readings are gone, turn off the backup scheduler first, then restore. [#2059](https://github.com/gcs8/truenas-jbod-ui/issues/2059)
 - A Proxmox node that can't be read says "No disks are reported in this view." in green. [#2070](https://github.com/gcs8/truenas-jbod-ui/issues/2070)
-- A recent full backup that turns out to be damaged doesn't show in health. Check the Backups page. [#2076](https://github.com/gcs8/truenas-jbod-ui/issues/2076)
+- Health stays OK when a full backup turns out to be damaged, even if it is the last one with History. Check the Backups page. [#2076](https://github.com/gcs8/truenas-jbod-ui/issues/2076), [#2075](https://github.com/gcs8/truenas-jbod-ui/issues/2075)
+- With segmented History, a restore directly over a damaged database can fail. Restart History first, then restore. [#2100](https://github.com/gcs8/truenas-jbod-ui/issues/2100)
+- If the app starts before a storage system is up, an open page can keep saying "Requested enclosure is not available for this system." after the system is back. Open the plain address of the app, without anything after the host name and port. [#2098](https://github.com/gcs8/truenas-jbod-ui/issues/2098)
 - Emptying the certificate file in Admin doesn't turn pinning off, and a system saved as `wss://` can't be pinned. [#2077](https://github.com/gcs8/truenas-jbod-ui/issues/2077)
 - With a Supermicro BMC, there is no notice when TrueNAS and the shelf name different disks for a bay. [#2078](https://github.com/gcs8/truenas-jbod-ui/issues/2078)
 
 ## Other fixes
 
 - **Disks and bays:** a saved view no longer moves disks up when one disappears (#1978). Every view follows a changed assignment (#2025). The UniFi light check looks at the right bay (#2031). Storage Fabric keeps SMART readings with their own bay (#2024). A bad reply from a BMC no longer hides good bay details (#1975).
-- **Restore:** a full backup can be restored over a damaged History database, unless History is segmented (#2010). Admin makes sure that the main UI and History are stopped first. Where it can't, it asks you (#1944).
+- **Restore:** a full backup can be restored over a damaged History database (#2010). History records again by itself afterwards (#2097). Admin makes sure that the main UI and History are stopped first. Where it can't, it asks you (#1944).
 - **Backups:** FTP reconnects after a broken download, and S3 sign-in failures are named (#2049). A backup waits for History instead of failing at once (#1934).
 - **QuantaStor and ESXi:** more disks keep their identity on QuantaStor (#1930). A missing StorCLI on ESXi is named and doesn't make healthy systems look bad (#1941).
 - **Layout editor:** Admin uses the printed bay numbers, also in **Bay names** and **M.2 sizes**, and has a **First bay number** field. Saved names stay on their bay (#2029).
