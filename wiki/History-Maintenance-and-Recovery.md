@@ -120,9 +120,13 @@ collection from every system has read the disk again.
 
 It is the same disk if its LUN ID, WWN or other persistent ID matches, or its
 SAS address together with its serial number. Within one system, the same serial
-number and model are enough, unless two disks there have that serial number:
-one collection must have read both. A different serial number is always another
-disk.
+number and model are enough. A different serial number is always another disk.
+
+If two disks of a system have the same serial number and no better identifier,
+only their bays tell them apart. Each failed one then belongs to its bay: its
+failure ends when that bay is read healthy or empty or holds another disk, and
+it does not follow the disk to another bay. History knows that there are two
+disks if the collection that reads the failure, or the one before it, read both.
 
 In these cases the data cannot tell what happened, and the failure stays, with
 its date:
@@ -133,14 +137,12 @@ its date:
 - A disk is in the bay, but it has no name and gives no result.
 - A disk with only a serial number and model was moved to another system. It
   counts as failed until its old bay is read.
-- A disk with only a serial number and model failed while an earlier bay with
-  the same number could not be read, or was in an enclosure that is not in the
-  list. That bay can hold a second disk, so the failure stays until that bay or
-  the failed disk's own bay is read.
-- Two disks have the same serial number and no other identifier. Each one then
-  belongs to its bay. If only a storage view shows them, the failure is
-  forgotten when History restarts. The same holds for a disk without any
-  identifier.
+- Two disks with the same serial number and no better identifier, or a disk
+  without any identifier, are shown only by a storage view. The failure stays
+  until History restarts.
+
+Two disks with the same serial number that were not read in one collection count
+as one disk. A healthy reading of the other one then ends the failure.
 
 If History cannot look up the failed disks when it starts, health is `degraded`
 and `Failed disks` says `not read` until the next collection.

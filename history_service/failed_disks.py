@@ -42,9 +42,6 @@ _HARDWARE_IDS = {"LUN", "WWN", "EUI64", "Serial/LUN ID", "Disk ID"}
 _BARE_WWN = re.compile(r"(?:wwn-|naa\.|eui\.)?(?:0x)?([0-9a-f]{16}(?:[0-9a-f]{16})?)")
 
 Bay = tuple[str, str, int]  # System, enclosure or storage view, slot.
-# A bay that a pass could not read keeps its disk and gets the new time. ``identify`` is any bay with its light on.
-_NOT_READ = {"unknown", "unmapped", "identify"}
-_PROVEN: Bay = ("", "", -1)  # Among ``FailedDisk.twins``: one pass read two disks with this serial number.
 
 
 def smart_evidence_disk_key(record: Any) -> str:
@@ -92,8 +89,8 @@ class FailedDisk:
     gptid: str | None = None
     logical_unit_id: str | None = None
     sas_address: str | None = None
-    # Bays that can hold a second disk with this serial number. As long as there are any, it proves nothing (#987).
-    twins: tuple[Bay, ...] = ()
+    # Two disks have this serial number, so it proves nothing (#987). Without a better ID the record is about its bay.
+    by_bay: bool = False
     # A health word said so. A failure from the predictive error count alone also ends with a count of 0.
     by_word: bool = False
 
@@ -160,9 +157,8 @@ def _sources_answered(scope: ScopeSnapshot) -> bool:
 
 
 def _are_two_disks(bays: Iterable[Bay]) -> bool:
-    """Whether places with one serial number need two disks. A bay and a view, or two views, can show the same one."""
-    return any(one[0] == two[0] and not _in_view(one) and not _in_view(two) or one[:2] == two[:2]
-               for one, two in combinations(bays, 2))
+    """Whether these places of one system, all with one serial number, hold two disks. A bay and a view can show one."""
+    return any(not _in_view(one) and not _in_view(two) or one[:2] == two[:2] for one, two in combinations(bays, 2))
 
 
 @dataclass(slots=True)
@@ -170,8 +166,7 @@ class PassReading:
     """What one collection pass really read, and which failed disks are left after it."""
 
     observed_at: str
-    # The bays of a system and serial number before this pass, and when each was read. None: not in the last pass.
-    recorded: dict[tuple[str, str], dict[Bay, str | None]]
+    shared: set[tuple[str, str]]  # A system and a serial number that two of its disks have, as one pass read both.
     listed: set[tuple[str, str]] = field(default_factory=set)  # The enclosures and views that exist now.
     bays: dict[Bay, SlotStateRecord] = field(default_factory=dict)
     # True: a health word said so. False: only the predictive error count did.
@@ -198,6 +193,8 @@ class PassReading:
             if slot_occupancy(record) == "present":
                 for key in (*_ids(record).items(), *((bay[0], number) for number in _numbers(record))):
                     self.by_key.setdefault(key, []).append(bay)
+        self.shared |= {key for key, bays in self.by_key.items() if _are_two_disks(bays)}
+        self.shared |= {(disk.system_id, number) for disk in disks if disk.by_bay for number in _numbers(disk)}
         disks = [self._reread(disk) for disk in sorted(disks, key=lambda disk: not disk.has_a_name)]
         disks += [self._reread(self._first_reading(bay)) for bay in self.failed if bay not in self.claimed]
         known, unnamed = [], []
@@ -206,41 +203,24 @@ class PassReading:
             if in_view and any(_numbers(disk) & _numbers(other) and disk.system_id == other.system_id
                                and _compare(disk, other) in ("same", "serial") for other in known):
                 continue  # A view can list a disk that already counts.
-            usable = _ids(disk) or _numbers(disk) and _PROVEN not in disk.twins
+            usable = _ids(disk) or _numbers(disk) and not disk.by_bay
             (known if usable or not in_view else unnamed).append(disk)
         return known, unnamed
 
     def _first_reading(self, bay: Bay) -> FailedDisk:
         ids = (getattr(self.bays[bay], name) for name in _ID_FIELDS)
-        disk = FailedDisk((bay,), self.observed_at, *ids, by_word=self.failed[bay])
-        before = {other: read_at for number in _numbers(disk)
-                  for other, read_at in self.recorded.get((bay[0], number), {}).items()}
-        twins = tuple(other for other in before if other != bay and _are_two_disks((bay, other)))
-        if any(before[one] and before[one] == before[two] and _are_two_disks((one, two))
-               for one, two in combinations(before, 2)):
-            twins += (_PROVEN,)
-        return replace(disk, twins=twins)
+        return FailedDisk((bay,), self.observed_at, *ids, by_word=self.failed[bay])
 
     def _reread(self, disk: FailedDisk) -> FailedDisk | None:
         """One failed disk after this pass, or None if its failure ended."""
-        keys = [(place[0], number) for place in disk.places for number in sorted(_numbers(disk))]
-        alike = list(dict.fromkeys(bay for key in keys for bay in self.by_key.get(key, ())))
-        proven = [bay for key in _ids(disk).items() for bay in self.by_key.get(key, ())
-                  if _compare(disk, self.bays[bay]) == "same"]
-        own = [bay for bay in proven if not _in_view(bay)] or [
-            bay for bay in alike
-            if bay in disk.places and not _in_view(bay) and _compare(disk, self.bays[bay]) == "serial"]
-        if any(self._ends(disk, bay) for bay in own) and not any(bay in self.failed for bay in (*own, *proven)):
-            return None
-        left = tuple(bay for bay in disk.places if not self._gone(disk, bay))
-        can_be = [bay for bay in alike if bay not in self.claimed]
-        twins = [bay for bay in disk.twins if not self._elsewhere(disk, bay)]
-        if twins or _are_two_disks(alike):
-            twins += [bay for bay in (*alike, *[_PROVEN] * _are_two_disks(alike)) if bay not in (*twins, *disk.places)]
-            # It can only be one that is not a known twin, when it is no longer in its own bay.
-            can_be = [bay for bay in can_be if not _in_view(bay) and not {bay, _PROVEN} <= set(disk.twins)
-                      and not self._ends(disk, bay) and not any(place[0] == bay[0] for place in left)]
-        seen = [bay for bay in dict.fromkeys(can_be + proven) if _compare(disk, self.bays[bay]) in ("same", "serial")]
+        numbers = [(place[0], number) for place in disk.places for number in sorted(_numbers(disk))]
+        disk = replace(disk, by_bay=not self.shared.isdisjoint(numbers))
+        can_be = [bay for key in _ids(disk).items() for bay in self.by_key.get(key, ())]
+        # With a shared serial number, that number only speaks for its own bay, unless another bay shows its better ID.
+        own = disk.places if all(map(_in_view, can_be)) else ()
+        can_be += [bay for key in numbers for bay in self.by_key.get(key, ()) if bay not in self.claimed
+                   and (not disk.by_bay or bay in own and not _in_view(bay))]
+        seen = [bay for bay in dict.fromkeys(can_be) if _compare(disk, self.bays[bay]) in ("same", "serial")]
         if not seen:
             # A failed disk that could be this one, in its bay or anywhere in the views of its system, is this one.
             in_view = _in_view(disk.places[0])
@@ -249,7 +229,7 @@ class PassReading:
             if seen and not disk.has_a_name and disk.read_at != self.observed_at:
                 self.failed[seen[0]] |= disk.by_word
                 return self._reread(self._first_reading(seen[0]))  # It can have a name now.
-        disk = replace(disk, twins=tuple(bay for bay in twins if bay not in seen))
+        left = tuple(bay for bay in disk.places if not self._gone(disk, bay))
         if not seen:
             return replace(disk, places=left) if left else None
         self.claimed.update(seen)
@@ -257,7 +237,6 @@ class PassReading:
             disk = replace(disk, read_at=self.observed_at, by_word=disk.by_word or any(failed))
         elif any(self._ends(disk, bay) for bay in seen):
             return None
-        seen = [bay for bay in seen if not self._ends(disk, bay)]
         # A disk that only a view shows can still be in its unread bay.
         places = [bay for bay in seen if not _in_view(bay)] or [
             bay for bay in left if not _in_view(bay) and bay[0] in {place[0] for place in seen}] or seen
@@ -267,16 +246,17 @@ class PassReading:
         """Whether this pass proves that the failed disk is not in this place. A view stands for its whole system."""
         if _in_view(bay):
             return bay[0] in self.whole_systems and all(
-                self._elsewhere(disk, other) or self._ends(disk, other) or not disk.has_a_name and other in self.claimed
+                self._answers(disk, other) or not disk.has_a_name and other in self.claimed
                 for other in self.bays if other[0] == bay[0])
-        return self._elsewhere(disk, bay) or self._ends(disk, bay) or bay in self.claimed
+        return self._answers(disk, bay) or bay in self.claimed
 
-    def _elsewhere(self, disk: FailedDisk, bay: Bay) -> bool:
-        """Whether no disk with these identifiers is in this bay."""
+    def _answers(self, disk: FailedDisk, bay: Bay) -> bool:
+        """Whether this bay is empty, holds another disk or reads healthy, or left its enclosure's complete list."""
         if bay not in self.bays:
             return bay[0] in self.whole_systems and bay[:2] in self.listed
         occupancy = slot_occupancy(self.bays[bay])
-        return occupancy == "empty" or occupancy == "present" and _compare(disk, self.bays[bay]) == "other"
+        return occupancy == "empty" or occupancy == "present" and (
+            self._ends(disk, bay) or _compare(disk, self.bays[bay]) == "other")
 
     def _ends(self, disk: FailedDisk, bay: Bay) -> bool:
         return bay in self.healthy and (self.healthy[bay] or not disk.by_word)
@@ -312,10 +292,9 @@ class FailedDiskMemory:
         for name, read_at in rows if isinstance(rows, list) else ():
             try:
                 fields = json.loads(name[len(_STATE_PREFIX):])
-                for key in ("places", "twins"):
-                    fields[key] = tuple((str(system), str(scope), int(slot)) for system, scope, slot in fields[key])
-                if fields["places"]:
-                    known.append(FailedDisk(read_at=str(read_at), **fields))
+                places = tuple((str(system), str(scope), int(slot)) for system, scope, slot in fields.pop("places"))
+                if places:
+                    known.append(FailedDisk(places, str(read_at), **fields))
             except (AttributeError, KeyError, TypeError, ValueError):
                 continue  # Not written by this code; the next save removes it.
         self._known = sorted(known, key=_age)
@@ -334,15 +313,16 @@ class FailedDiskMemory:
         self.load()
         if full:
             self._current = set()
-        recorded: dict[tuple[str, str], dict[Bay, str | None]] = {}
+        together: dict[tuple[str, str, str], list[Bay]] = {}  # By system, serial number and time.
         with self._store._read_connection() as connection:
-            for *bay, read_at, state, serial, model, label, gptid in connection.execute(
-                "SELECT system_id, enclosure_key, slot, last_seen_at, state, serial, model, persistent_id_label, gptid "
-                "FROM slot_state_current WHERE present",
+            # A bay that a pass could not read keeps its disk and gets the new time, but its state says so.
+            for *bay, read_at, serial, model, label, gptid in connection.execute(
+                "SELECT system_id, enclosure_key, slot, last_seen_at, serial, model, persistent_id_label, gptid "
+                "FROM slot_state_current WHERE present AND state NOT IN ('unknown', 'unmapped')",
             ).fetchall():
-                for number in _numbers(FailedDisk((), "", serial, model, label, gptid)):
-                    recorded.setdefault((bay[0], number), {})[tuple(bay)] = None if state in _NOT_READ else read_at
-        return PassReading(observed_at, recorded)
+                for number in _numbers(FailedDisk((), read_at, serial, model, label, gptid)):
+                    together.setdefault((bay[0], number, read_at), []).append(tuple(bay))
+        return PassReading(observed_at, {key[:2] for key, bays in together.items() if _are_two_disks(bays)})
 
     def end_pass(self, reading: PassReading, scopes: list[ScopeSnapshot], skip_reasons: list[str | None],
                  unreadable: list[dict[str, Any]], *, configured: set[str | None] | None, root_only: bool) -> None:

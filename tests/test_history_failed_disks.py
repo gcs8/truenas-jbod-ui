@@ -36,7 +36,8 @@ A, B, C, D = ({
     "logical_unit_id": f"syn-lun-{name}",
 } for name in "ABCD")
 UNREAD = {"present": False, "presence_known": False, "state": "unknown"}
-LIT = {**UNREAD, "state": "identify", "identify_active": True}
+ON = {"state": "identify", "identify_active": True}
+LIT = {**UNREAD, **ON}
 EMPTY = {"present": False, "state": "empty"}
 NO_NAME = {"present": True, "state": "unknown"}
 Disk = dict[str, Any]
@@ -450,9 +451,9 @@ TABLE: tuple[tuple[str, list[tuple[dict[str, Any], tuple[int, int]]], *tuple[tup
     ("moved while its old bay was unread, also listed in a view", [
         (s1(good(WEAK), EMPTY, view=[good(WEAK)]), (0, 0)), (s1(UNREAD, bad(WEAK), view=[bad(WEAK)]), (1, 0)),
     ]),
-    ("new shelf ID before the failure, serial+model: can't be told", [
+    ("new shelf ID before the failure, serial+model", [
         (s1(good(WEAK), EMPTY), (0, 0)), ({"s": {"s2": [good(WEAK), EMPTY]}}, (0, 0)),
-        ({"s": {"s2": [bad(WEAK), EMPTY]}}, (1, 0)), ({"s": {"s2": [UNREAD, good(WEAK)]}}, (1, 1)),
+        ({"s": {"s2": [bad(WEAK), EMPTY]}}, (1, 0)), ({"s": {"s2": [UNREAD, good(WEAK)]}}, (0, 0)),
         ({"s": {"s2": [EMPTY, good(WEAK)]}}, (0, 0)),
     ]),
     ("shared shelf, LUN not read any more, healthy", [
@@ -470,7 +471,7 @@ TABLE: tuple[tuple[str, list[tuple[dict[str, Any], tuple[int, int]]], *tuple[tup
         (s1(EMPTY, good(DUP), view={2: mute(DUP)}), (0, 0)),
     ]),
     ("shared serial number, both new in their bays, one unclear: can't be told", [
-        (s1(bad(DUP), EMPTY, EMPTY), (1, 0)), (s1(EMPTY, good(DUP), mute(DUP)), (1, 1)),
+        (s1(bad(DUP), EMPTY, EMPTY), (1, 0)), (s1(EMPTY, good(DUP), mute(DUP)), (0, 0)),
     ]),
     ("view, shared serial number, own LUNs", [
         (s1(gC, view=[bad(DUP_1), good(DUP_2)]), (1, 0)), (s1(gC, view=[UNREAD, good(DUP_2)]), (1, 1)),
@@ -504,8 +505,8 @@ TABLE: tuple[tuple[str, list[tuple[dict[str, Any], tuple[int, int]]], *tuple[tup
         (s1(bad(DUP), good(DUP), EMPTY), (1, 0)), (s1(UNREAD, EMPTY, good(DUP)), (1, 1)),
         (s1(UNREAD, EMPTY, good(DUP)), (1, 1)), (s1(EMPTY, EMPTY, good(DUP)), (0, 0)),
     ]),
-    ("shared serial number, second one unread before the failure: can't be told", [
-        (s1(EMPTY, good(DUP)), (0, 0)), (s1(bad(DUP), UNREAD), (1, 0)), (s1(UNREAD, good(DUP)), (1, 1)),
+    ("shared serial number, no pass read both: can't be told", [
+        (s1(EMPTY, good(DUP)), (0, 0)), (s1(bad(DUP), UNREAD), (1, 0)), (s1(UNREAD, good(DUP)), (0, 0)),
         (s1(EMPTY, good(DUP)), (0, 0)),
     ]),
     ("link, serial number missing after a move", [(s1(bad(EUI), EMPTY), (1, 0)), (s1(EMPTY, mute(EUI_ONLY)), (1, 1))]),
@@ -553,8 +554,55 @@ TABLE: tuple[tuple[str, list[tuple[dict[str, Any], tuple[int, int]]], *tuple[tup
         (s1(good(WEAK), view=[good(WEAK)]), (0, 0)), (s1(UNREAD, view=[bad(WEAK)]), (1, 0)),
         (s1(UNREAD, view=[good(WEAK)]), (0, 0)),
     ]),
-    ("own bay holds a healthy disk with another LUN, the serial number is in a new bay", [
-        (s1(bad(DUP_1), EMPTY), (1, 0)), (s1(good(DUP_2), mute(DUP)), (1, 1)),
+    ("own bay holds another LUN, the serial number is in a new bay: can't be told", [
+        (s1(bad(DUP_1), EMPTY), (1, 0)), (s1(good(DUP_2), mute(DUP)), (0, 0)),
+    ]),
+    # One pass reads the disk healthy in its bay and failed through a view. It is still in that bay.
+    ("healthy in its bay and failed through a view, then pulled", [
+        (s1(good(B), view=[bB]), (1, 0)), (s1(EMPTY, view=[UNREAD]), (0, 0)),
+    ]),
+    ("healthy in its bay and failed through a view, then replaced", [
+        (s1(good(WEAK), view=[bad(WEAK)]), (1, 0)), (s1(gD, view=[UNREAD]), (0, 0)),
+    ]),
+    ("failed, then healthy in its bay and failed through a view, then pulled", [
+        (s1(bB, view=[bB]), (1, 0)), (s1(good(B), view=[bB]), (1, 0)), (s1(EMPTY, view=[UNREAD]), (0, 0)),
+    ]),
+    ("shared shelf, healthy through one system, then unread there and empty in the other", [
+        ({**s1(good(B)), "t": {"t1": [bB]}}, (1, 0)), ({**s1(UNREAD), "t": {"t1": [EMPTY]}}, (1, 1)),
+    ]),
+    ("shared shelf, one system loses the LUN and reads it as failed, then healthy", [
+        ({**s1(bB), "t": {"t1": [bB]}}, (1, 0)), ({**s1(good(B)), "t": {"t1": [bad(WEAK)]}}, (1, 0)),
+        ({**s1(good(B)), "t": OFF}, (0, 0)),
+    ]),
+    # With a shared serial number each bay is its own failed disk.
+    ("two failed in new bays, serial+model", [
+        (s1(bad(DUP), EMPTY, EMPTY), (1, 0)), (s1(EMPTY, bad(DUP), bad(DUP)), (2, 0)),
+        (s1(EMPTY, good(DUP), UNREAD), (1, 1)), (s1(EMPTY, UNREAD, EMPTY), (0, 0)),
+    ]),
+    ("one fails with the locate light on, the second one moves, serial+model", [
+        (s1({**good(DUP), **ON}, good(DUP), EMPTY), (0, 0)), (s1({**bad(DUP), **ON}, UNREAD, EMPTY), (1, 0)),
+        (s1(UNREAD, EMPTY, good(DUP)), (1, 1)), (s1(EMPTY, EMPTY, good(DUP)), (0, 0)),
+    ]),
+    ("second one with the locate light on, the failed one pulled, serial+model", [
+        (s1(good(DUP), {**good(DUP), **ON}), (0, 0)), (s1(bad(DUP), UNREAD), (1, 0)),
+        (s1(EMPTY, says(DUP, "STANDBY")), (0, 0)),
+    ]),
+    ("two failed in new bays, ata link", [
+        (s1(bad(ATA_ONLY), EMPTY, EMPTY), (1, 0)), (s1(EMPTY, bad(ATA_ONLY), bad(ATA_ONLY)), (2, 0)),
+        (s1(EMPTY, good(ATA_ONLY), UNREAD), (1, 1)), (s1(EMPTY, UNREAD, EMPTY), (0, 0)),
+    ]),
+    ("one fails with the locate light on, the second one moves, ata link", [
+        (s1({**good(ATA_ONLY), **ON}, good(ATA_ONLY), EMPTY), (0, 0)),
+        (s1({**bad(ATA_ONLY), **ON}, UNREAD, EMPTY), (1, 0)),
+        (s1(UNREAD, EMPTY, good(ATA_ONLY)), (1, 1)), (s1(EMPTY, EMPTY, good(ATA_ONLY)), (0, 0)),
+    ]),
+    ("second one with the locate light on, the failed one pulled, ata link", [
+        (s1(good(ATA_ONLY), {**good(ATA_ONLY), **ON}), (0, 0)), (s1(bad(ATA_ONLY), UNREAD), (1, 0)),
+        (s1(EMPTY, says(ATA_ONLY, "STANDBY")), (0, 0)),
+    ]),
+    ("shared serial number, both unread, then the second one fails, too", [
+        (s1(bad(DUP), good(DUP)), (1, 0)), (s1(UNREAD, UNREAD), (1, 1)), (s1(UNREAD, bad(DUP)), (2, 1)),
+        (s1(good(DUP), UNREAD), (1, 1)),
     ]),
     # Two readings of one disk in one pass: the failed one counts.
     ("shared shelf, healthy through one system and failed through the other", [
@@ -580,9 +628,9 @@ TABLE: tuple[tuple[str, list[tuple[dict[str, Any], tuple[int, int]]], *tuple[tup
     ("shared serial number, one shelf not listed when the disk fails", [
         (s1(good(DUP), s2=[good(DUP)]), (0, 0)), (s1(bad(DUP)), (1, 0)), (s1(UNREAD, s2=[good(DUP)]), (1, 1)),
     ]),
-    ("shared serial number, one shelf not listed for a while before the disk fails", [
+    ("shared serial number, one shelf not listed for a while before the failure: can't be told", [
         (s1(good(DUP), s2=[good(DUP)]), (0, 0)), (s1(good(DUP)), (0, 0)), (s1(bad(DUP)), (1, 0)),
-        (s1(UNREAD, s2=[good(DUP)]), (1, 1)), (s1(EMPTY, s2=[good(DUP)]), (0, 0)),
+        (s1(UNREAD, s2=[good(DUP)]), (0, 0)), (s1(EMPTY, s2=[good(DUP)]), (0, 0)),
     ]),
     ("ata link twins, never a serial number, second one unread when the first fails", [
         (s1(good(ATA_ONLY), good(ATA_ONLY)), (0, 0)), (s1(bad(ATA_ONLY), UNREAD), (1, 0)),
@@ -594,9 +642,10 @@ TABLE: tuple[tuple[str, list[tuple[dict[str, Any], tuple[int, int]]], *tuple[tup
     ("shared serial number labelled as a WWN", [
         (s1(bad(DUP_WWN), good(DUP_WWN)), (1, 0)), (s1(UNREAD, good(DUP_WWN)), (1, 1)),
     ]),
-    ("moved while its old bay was unread with the locate light on, healthy", [
+    ("moved while its old bay was unread with the locate light on: can't be told", [
         (s1(good(WEAK), EMPTY, EMPTY), (0, 0)), (s1(LIT, good(WEAK), EMPTY), (0, 0)),
-        (s1(LIT, bad(WEAK), EMPTY), (1, 0)), (s1(EMPTY, UNREAD, good(WEAK)), (0, 0)),
+        (s1(LIT, bad(WEAK), EMPTY), (1, 0)), (s1(EMPTY, UNREAD, good(WEAK)), (1, 1)),
+        (s1(EMPTY, EMPTY, good(WEAK)), (0, 0)),
     ]),
     ("healthy while another bay is unread, then unclear", [
         (s1(bad(P1), gC), (1, 0)), (s1(good(P1), UNREAD), (0, 0)), (s1(says(P1, "STANDBY"), gC), (0, 0)),
