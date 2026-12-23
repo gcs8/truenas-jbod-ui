@@ -368,6 +368,9 @@ TABLE: tuple[tuple[str, list[tuple[dict[str, Any], tuple[int, int]]], *tuple[tup
     ("shared serial number, name lost, then unread", [
         (s1(bad(DUP), good(DUP)), (1, 0)), (s1(mute(NONAME), mute(DUP)), (1, 1)), (s1(UNREAD, good(DUP)), (1, 1)),
     ]),
+    ("shared serial number, own LUNs, one in a bay and one only in a view", [
+        (s1(bad(DUP_1), view=[bad(DUP_1), bad(DUP_2)]), (2, 0)), (s1(UNREAD, view=[UNREAD, good(DUP_2)]), (1, 1)),
+    ]),
     ("shared serial number, serial+model, in bays and in a view", [
         (s1(bad(DUP), good(DUP), view=[bad(DUP), good(DUP)]), (1, 0)),
     ]),
