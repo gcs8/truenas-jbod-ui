@@ -109,6 +109,7 @@ SHARDS: dict[str, tuple[str, ...]] = {
         "test_disk_retention_accounting",
         "test_heap_probe",
         "test_history_backup_coupling",
+        "test_history_cadence_and_start",
         "test_history_config_contract",
         "test_history_deferred_indexes",
         "test_history_diagnostics",

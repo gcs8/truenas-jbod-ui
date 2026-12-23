@@ -4200,8 +4200,8 @@ class SystemBackupService:
                     "would not load it after a restore."
                 ) from exc
             except (UnicodeError, yaml.YAMLError, json.JSONDecodeError, sqlite3.Error, TypeError, ValueError) as exc:
-                error = store_backup.HistoryBackupError if group_key == HISTORY_DB_KEY else ValueError
-                raise error(f"Backup bundle selected {group_key} member is invalid.") from exc
+                raise (store_backup.member_error(exc) if group_key == HISTORY_DB_KEY
+                       else ValueError(f"Backup bundle selected {group_key} member is invalid.")) from exc
         return validated
 
     def _preflight_selected_group_members(
