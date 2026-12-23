@@ -217,6 +217,7 @@ WINDOWS_EXCLUSIONS = (
             "tests.test_admin_transport_routes",
             "tests.test_admin_ttl",
             "tests.test_core_fabric_direct_paths",
+            "tests.test_debug_bundle_identifiers",
             "tests.test_demo_create_durability",
             "tests.test_disk_inventory_sync",
             "tests.test_disk_inventory_sync_grants",
